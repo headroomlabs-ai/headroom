@@ -677,4 +677,12 @@ def factor_values(text: str) -> str:
     after = _decode(factored)
     if after is None or not same_json(after, before):
         return text
-    return json.dumps(factored, ensure_ascii=False) if wrapped else factored
+    candidate = json.dumps(factored, ensure_ascii=False) if wrapped else factored
+    # Include the shared header and any JSON wrapper escaping in the final cost.
+    if candidate.isascii() and text.isascii():
+        return candidate if len(candidate) < len(text) else text
+    return (
+        candidate
+        if len(candidate.encode(errors="surrogatepass")) < len(text.encode(errors="surrogatepass"))
+        else text
+    )
