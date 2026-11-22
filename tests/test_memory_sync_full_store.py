@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from headroom.memory.adapters.graph import InMemoryGraphStore
-from headroom.memory.adapters.hnsw import HNSWVectorIndex
+from headroom.memory.adapters.hnsw import HNSWVectorIndex, _check_hnswlib_available
 from headroom.memory.adapters.sqlite import SQLiteMemoryStore
 from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
 from headroom.memory.config import MemoryConfig
@@ -17,19 +17,9 @@ from headroom.memory.ports import MemoryFilter
 from headroom.memory.sync import sync, sync_export, sync_import
 from headroom.memory.sync_adapters.codex_agent import CodexAdapter
 
-# The fixtures build a HierarchicalMemory on HNSWVectorIndex, so the suite needs
-# hnswlib. Probe through the same helper the other HNSW suites use: it isolates
-# the import in a subprocess, where a SIGILL on CPUs without AVX cannot take
-# down the test run, and it is what makes this module skip instead of error
-# with ``ImportError: hnswlib is required``.
-try:
-    from headroom.memory.adapters.hnsw import _check_hnswlib_available
-
-    HNSW_AVAILABLE = _check_hnswlib_available()
-except ImportError:
-    HNSW_AVAILABLE = False
-
-pytestmark = pytest.mark.skipif(not HNSW_AVAILABLE, reason="hnswlib not available")
+# HierarchicalMemory requires hnswlib. The probe runs hnswlib in a subprocess and
+# can fail on some CI CPUs or under timeout, so skip instead of erroring at setup.
+pytestmark = pytest.mark.skipif(not _check_hnswlib_available(), reason="hnswlib not available")
 
 
 @pytest.fixture
