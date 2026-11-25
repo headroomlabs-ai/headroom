@@ -660,6 +660,7 @@ Keep carrying both yourself and send them upstream unchanged. Two consequences w
 | `target_ratio` | number | unset | Target compression ratio. |
 | `protect_recent` | integer | unset | Leave recent code uncompressed in the last N messages (non-code tool payloads are not shielded). |
 | `protect_analysis_context` | boolean | unset | Preserve analysis context blocks. |
+| `optimize` | boolean | `true` | `false` returns your messages untouched with zeroed metrics, `compression_skipped: true` and `skip_reason: "compression_disabled"`, like `--no-optimize` on the proxy path. In gateway mode the answer is a complete fail-open answer (below). |
 
 **`config.mode` values:**
 
@@ -701,7 +702,7 @@ Registered pipeline extensions see each `/v1/compress` call at `INPUT_COMPRESSED
 
 #### Headers
 
-`x-headroom-bypass: true` (case-insensitive) skips compression entirely and echoes your messages back with zeroed metrics. The bypass and empty-messages responses omit `transforms_summary`.
+`x-headroom-bypass: true` (case-insensitive), or `x-headroom-mode: passthrough` as on the proxy path, skips compression entirely and echoes your messages back with zeroed metrics. The bypass and empty-messages responses omit `transforms_summary`.
 
 #### Errors and fail-open
 
@@ -879,7 +880,7 @@ The response keeps every field above and adds six:
 | `gateway` | Echo of the capabilities Headroom honoured. |
 | `wire_shape` | The request shape Headroom read: `gemini`, `converse`, `openai_responses`, or `messages` (Chat Completions or Anthropic). `body` comes back in that shape. A caller that sent a native body and gets anything else, or no field (older Headroom), should forward its original body. |
 
-Fail-open answers (bypass header, empty `messages`, stateless timeout) carry the same six keys with your original body, `obligations: []` and `headers: {}`.
+Fail-open answers (bypass or passthrough header, `config.optimize: false`, empty `messages`, stateless timeout) carry the same six keys with your original body, `obligations: []` and `headers: {}`.
 
 **Savings on a gateway answer.** The token counts follow the proxy path, so a gateway can report the same figure `/stats` does. When compaction shortened `tools`, `tokens_before` and `tokens_after` also count the tool definitions before and after it, so `tokens_saved` includes the compaction saving. Two more fields carry the tool definitions kept out of the context, which no message count sees; both are absent on fail-open answers:
 

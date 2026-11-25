@@ -406,18 +406,12 @@ def test_gw208_responses_body_is_steered(make_headroom_client, monkeypatch) -> N
     assert STEERING_SENTINEL in json.dumps(body.get("instructions"))
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-209: config.optimize=false ignored"
-)
 def test_gw209_optimize_false_forwards_untouched(app_client) -> None:
     sent = {**chat_turns()[0], "config": {"optimize": False}, "gateway": {}}
     data = compress(app_client, sent).json()
     assert data["transforms_applied"] == [] and data["body"]["messages"] == sent["messages"]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-209: x-headroom-mode: passthrough ignored"
-)
 def test_gw209_passthrough_header_forwards_untouched(app_client) -> None:
     sent = {**chat_turns()[0], "gateway": {}}
     data = compress(app_client, sent, headers={"x-headroom-mode": "passthrough"}).json()

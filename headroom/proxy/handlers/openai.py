@@ -11865,8 +11865,9 @@ class OpenAIHandlerMixin:
                 client=classify_client(dict(request.headers)),
             )
 
-        # Check bypass header
-        if request.headers.get("x-headroom-bypass", "").lower() == "true":
+        # Bypass headers: ``x-headroom-bypass: true`` or, as on the proxy door,
+        # ``x-headroom-mode: passthrough`` (GW-209).
+        if self._headroom_bypass_enabled(request.headers):
             try:
                 body = await _read_request_json(request)
             except RequestBodyTooLarge:
@@ -11951,6 +11952,30 @@ class OpenAIHandlerMixin:
             _turn = _begin_turn(body)
         except CompressTurnError as e:
             return _gateway_invalid(e)
+
+        def _skipped(reason: str) -> JSONResponse:
+            # The caller's messages, untouched, as a complete answer: zeroed
+            # metrics, the skip reason, and (gateway mode) the contract keys.
+            payload = {
+                "messages": messages,
+                "tokens_before": 0,
+                "tokens_after": 0,
+                "tokens_saved": 0,
+                "compression_ratio": 1.0,
+                "transforms_applied": [],
+                "transforms_summary": {},
+                "ccr_hashes": [],
+                "compression_skipped": True,
+                "skip_reason": reason,
+            }
+            if _turn is not None:
+                payload.update(_turn.fail_open_fields(messages))
+            return JSONResponse(content=payload)
+
+        # ``config.optimize: false`` (GW-209): forward this turn as sent.
+        _config = body.get("config")
+        if isinstance(_config, dict) and _config.get("optimize") is False:
+            return _skipped("compression_disabled")
 
         if not messages:
             _empty_payload = {
@@ -12787,21 +12812,7 @@ class OpenAIHandlerMixin:
                     client=client,
                 )
             )
-            _timeout_payload = {
-                "messages": messages,
-                "tokens_before": 0,
-                "tokens_after": 0,
-                "tokens_saved": 0,
-                "compression_ratio": 1.0,
-                "transforms_applied": [],
-                "transforms_summary": {},
-                "ccr_hashes": [],
-                "compression_skipped": True,
-                "skip_reason": "compression_timeout",
-            }
-            if _turn is not None:
-                _timeout_payload.update(_turn.fail_open_fields(messages))
-            return JSONResponse(content=_timeout_payload)
+            return _skipped("compression_timeout")
         except Exception as e:
             logger.exception("Compression failed: %s", e)
             await self.metrics.record_failed(provider="compress")
