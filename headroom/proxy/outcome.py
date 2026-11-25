@@ -230,6 +230,10 @@ class RequestOutcome:
     tags: dict[str, Any] = field(default_factory=dict)
     client: str | None = None
     project: str | None = None
+    # Usage for a request already booked (a gateway relay that arrived after
+    # its turn expired): adds tokens and cost, never a request, failure or
+    # saving. See ``_book_usage_correction``.
+    usage_correction: bool = False
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -481,6 +485,54 @@ def _warn_estimated_input(provider: str, model: str) -> None:
     )
 
 
+async def _book_usage_correction(handler: Any, outcome: RequestOutcome) -> None:
+    """Add a late usage relay's tokens to the totals and the cost tracker. The
+    request itself was booked when its turn expired, so no request, failure,
+    beacon, request-log or savings counter moves; a failed late call adds
+    nothing (the provider billed nothing)."""
+    if outcome.status_code >= 400:
+        return
+    billed = outcome.provider_input_tokens
+    record = getattr(handler.metrics, "record_usage_correction", None)
+    if record is not None:
+        await record(
+            outcome.provider,
+            input_tokens=billed,
+            output_tokens=outcome.output_tokens,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_input_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            input_provider_reported=billed > 0,
+        )
+    cost_tracker = getattr(handler, "cost_tracker", None)
+    if cost_tracker is not None:
+        cost_tracker.record_tokens(
+            outcome.model,
+            0,
+            billed,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            output_tokens=outcome.output_tokens,
+            provider_reported=billed > 0,
+            count_request=False,
+        )
+    logger.info(
+        "event=usage_correction request_id=%s provider=%s model=%s in=%d out=%d",
+        log_token(outcome.request_id),
+        log_token(outcome.provider),
+        log_token(outcome.model),
+        billed,
+        outcome.output_tokens,
+    )
+
+
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     """Single funnel for per-request bookkeeping. The contract.
 
@@ -537,6 +589,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         import dataclasses
 
         outcome = dataclasses.replace(outcome, provider="copilot")
+
+    if outcome.usage_correction:
+        await _book_usage_correction(handler, outcome)
+        return
 
     # 0. Anonymous session beacon. Opt-in and a no-op unless HEADROOM_TELEMETRY
     #    is explicitly on, in which case it folds this outcome into an in-memory

@@ -40,6 +40,7 @@ import copy
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -57,6 +58,7 @@ from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VI
 from headroom.proxy.gateway_responses import carries_view, is_responses_body
 from headroom.proxy.gateway_shared_turns import (
     TOMBSTONE_SECONDS,
+    UNAVAILABLE,
     decode_outcome,
     encode_outcome,
 )
@@ -208,9 +210,14 @@ def parse_gateway_block(body: dict[str, Any]) -> GatewayCapabilities | None:
     values["plugin_version"] = str(plugin_version) if plugin_version is not None else None
     values["request_headers"] = _parse_request_headers(raw.get("request_headers"))
     ttl = raw.get("turn_ttl_seconds")
-    if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0):
+    if ttl is not None and (
+        isinstance(ttl, bool)
+        or not isinstance(ttl, (int, float))
+        or not math.isfinite(ttl)
+        or ttl <= 0
+    ):
         raise GatewayRequestError(
-            f"gateway.turn_ttl_seconds must be a positive number, got {ttl!r}."
+            f"gateway.turn_ttl_seconds must be a positive finite number, got {ttl!r}."
         )
     values["turn_ttl_seconds"] = min(float(ttl), MAX_TURN_TTL_SECONDS) if ttl else None
     return GatewayCapabilities(**values)
@@ -908,8 +915,8 @@ async def book_late_relay(
     latency_ms: float | None,
 ) -> Any:
     """Answer a relay for a turn already booked on expiry. Its usage is booked
-    as a correction row: usage only, no tokens saved, no transforms and no
-    savings ledger, because the expiry already booked the turn's savings."""
+    as a correction (``usage_correction``): tokens and cost only, never a
+    second request, failure or saving, because the expiry booked those."""
     from fastapi.responses import JSONResponse
 
     if usage is not None:
@@ -923,7 +930,7 @@ async def book_late_relay(
             tokens_saved=0,
             attempted_input_tokens=0,
             client=tombstone.get("client"),
-            tags={"gateway_late_usage": True},
+            usage_correction=True,
         )
         await proxy._record_request_outcome(
             complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
@@ -1687,12 +1694,22 @@ def register_pending_turn(
 def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
     """Take a shared turn's record before booking it; ``False`` when another
     replica already took it. Without the store (or with Redis failing) the
-    local copy is the only one that can book, so it may."""
+    local copy is the only one that can book, so it may; it then deletes the
+    record if it can, so no other replica books the turn too."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if not turn.shared or shared is None:
         return True
     turn.shared = False
-    return shared.take(turn.turn_id) is not None
+    record = shared.take(turn.turn_id)
+    if record is UNAVAILABLE:
+        if not shared.discard(turn.turn_id):
+            logger.warning(
+                "gateway turn %s: booked locally but its shared record could not be "
+                "deleted; another replica may book it too",
+                turn.turn_id,
+            )
+        return True
+    return record is not None
 
 
 def turn_from_shared_store(proxy: Any, turn_id: str) -> PendingTurn | None:
@@ -1994,10 +2011,17 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         except GatewayRequestError as e:
             return _error(400, "invalid_request", e.message)
 
+    round_no = body.get("round")
+    if round_no is not None and (
+        isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 0
+    ):
+        return _error(400, "invalid_request", "round must be a non-negative integer.")
+
     registry = getattr(proxy, "gateway_turns", None)
     turn: PendingTurn | None = registry.get(turn_id) if registry is not None else None
-    if turn is None:
-        # A usage-only turn registered on another replica (no affinity).
+    if turn is None and round_no in (None, 0):
+        # A usage-only turn registered on another replica (no affinity). Taken
+        # only once nothing below can reject the call, or the turn is lost.
         turn = turn_from_shared_store(proxy, turn_id)
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
@@ -2030,12 +2054,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     # (the `round` this endpoint returned). Without it a gateway whose socket
     # dropped after we answered "redrive" would re-post round 0 and the parked
     # hook would take it as the answer to a re-drive the gateway never sent —
-    # and the usage below would bill that response twice.
-    round_no = body.get("round")
-    if round_no is not None and (
-        isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 0
-    ):
-        return _error(400, "invalid_request", "round must be a non-negative integer.")
+    # and the usage below would bill that response twice. (Validated above.)
     if round_no is not None and round_no != turn.rounds:
         if round_no > turn.rounds:
             return _error(

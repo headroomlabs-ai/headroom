@@ -874,6 +874,36 @@ class PrometheusMetrics:
             "by_status": dict(self.inbound_responses_by_status),
         }
 
+    async def record_usage_correction(
+        self,
+        provider: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+        uncached_input_tokens: int = 0,
+        cache_inferred: bool = False,
+        input_provider_reported: bool = False,
+    ) -> None:
+        """Usage that arrived after its request was booked (a late gateway
+        relay): token totals only, no request, latency or savings counters."""
+        billed_write_tokens = 0 if cache_inferred else cache_write_tokens
+        async with self._lock:
+            self.tokens_input_total += input_tokens
+            if input_provider_reported:
+                self.tokens_input_provider_reported_total += input_tokens
+            self.tokens_output_total += output_tokens
+            if cache_read_tokens > 0 or cache_write_tokens > 0:
+                pc = self.cache_by_provider[provider]
+                pc["cache_read_tokens"] += cache_read_tokens
+                pc["cache_write_tokens"] += billed_write_tokens
+                pc["cache_write_5m_tokens"] += cache_write_5m_tokens
+                pc["cache_write_1h_tokens"] += cache_write_1h_tokens
+                pc["uncached_input_tokens"] += uncached_input_tokens
+
     async def record_request(
         self,
         provider: str,

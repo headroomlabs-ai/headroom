@@ -1134,8 +1134,12 @@ class CostTracker:
         provider: str | None = None,
         replayed_saved: int = 0,
         local_tokens: int = 0,
+        count_request: bool = True,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
+
+        ``count_request=False`` books tokens that belong to a request already
+        counted (a late gateway usage relay): cost, no extra request.
 
         Args:
             model: Model name.
@@ -1313,12 +1317,16 @@ class CostTracker:
             self._provider_tokens_sent_by_model[key] = (
                 self._provider_tokens_sent_by_model.get(key, 0) + tokens_sent
             )
-            self._provider_requests_by_model[key] = self._provider_requests_by_model.get(key, 0) + 1
+            if count_request:
+                self._provider_requests_by_model[key] = (
+                    self._provider_requests_by_model.get(key, 0) + 1
+                )
         okey = (key, long_context)
         self._output_tokens_by_tier[okey] = self._output_tokens_by_tier.get(okey, 0) + max(
             0, output_tokens
         )
-        self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
+        if count_request:
+            self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
         self._api_cache_read_by_model[key] = (
             self._api_cache_read_by_model.get(key, 0) + cache_read_tokens
         )

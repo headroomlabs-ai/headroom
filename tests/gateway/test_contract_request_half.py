@@ -294,6 +294,16 @@ def test_unknown_gateway_keys_are_ignored(headroom_client) -> None:
     assert set(resp.json()["gateway"]) == GATEWAY_ECHO_KEYS
 
 
+@pytest.mark.parametrize("ttl", [float("inf"), float("nan"), -1.0])
+def test_a_non_finite_turn_ttl_hint_is_rejected(ttl: float) -> None:
+    # Not over HTTP: a JSON client refuses to encode NaN/Infinity, but a
+    # server-side JSON parser accepts them.
+    from headroom.proxy.gateway_turn import GatewayRequestError, parse_gateway_block
+
+    with pytest.raises(GatewayRequestError):
+        parse_gateway_block({"gateway": {"turn_ttl_seconds": ttl}})
+
+
 def test_gateway_turn_ttl_hint_is_capped(headroom_client) -> None:
     """A gateway may ask for a longer pending-turn TTL, up to an hour."""
     gateway = {"can_relay_response": True, "turn_ttl_seconds": 86400}

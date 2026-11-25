@@ -81,6 +81,11 @@ class SharedTurns:
         Redis error. An unreadable record is dropped and reported absent."""
         return self._take(self._prefix + turn_id)
 
+    def discard(self, turn_id: str) -> bool:
+        """Delete the record; ``False`` when Redis failed."""
+        key = self._prefix + turn_id
+        return self._guard.call("write", lambda: self._client.delete(key), None) is not None
+
     def bury(self, turn_id: str, tombstone: dict[str, Any]) -> bool:
         return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS)
 

@@ -294,6 +294,54 @@ def test_gw103_a_relay_after_expiry_books_a_usage_correction_once(
     assert correction.original_tokens == 0 and not correction.transforms_applied
 
 
+def test_gw101_a_rejected_relay_does_not_lose_the_shared_turn(replicas, outcome_spy):
+    a, b, _ = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn = compress(a, _chat(big_tool_history(), "conv-101c")).json()
+    bad = b.post("/v1/compress/response", json={"turn_id": turn["turn_id"], "round": 3})
+    assert bad.status_code in (400, 404)
+    assert _relay(b, turn["turn_id"]).status_code == 200
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+def test_gw101_redis_down_at_expiry_books_locally_and_drops_the_record(
+    replicas, outcome_spy, shared_redis, monkeypatch
+):
+    from headroom.proxy.gateway_shared_turns import UNAVAILABLE
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spy = outcome_spy(a)
+    turn = compress(a, _chat(big_tool_history(), "conv-101d")).json()
+    assert shared_redis.exists(f"headroom:turn:{turn['turn_id']}")
+    monkeypatch.setattr(a.app.state.proxy.gateway_shared_turns, "take", lambda _id: UNAVAILABLE)
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert len(spy) == 1
+    assert not shared_redis.exists(f"headroom:turn:{turn['turn_id']}")
+
+
+def test_gw103_a_late_correction_is_not_another_request(replicas, monkeypatch):
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    metrics = a.app.state.proxy.metrics
+    turn = compress(a, _chat(big_tool_history(), "conv-103d")).json()
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    requests, failed, output = (
+        metrics.requests_total,
+        metrics.requests_failed,
+        (metrics.tokens_output_total),
+    )
+    saved = metrics.tokens_saved_total
+    assert _relay(a, turn["turn_id"]).json()["status"] == "late"
+    assert (metrics.requests_total, metrics.requests_failed) == (requests, failed)
+    assert metrics.tokens_output_total == output + 7
+    assert metrics.tokens_saved_total == saved
+
+
 async def _yield_loop() -> None:
     import asyncio
 
