@@ -20,25 +20,21 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from headroom.cache import shared_sessions  # noqa: E402
 from headroom.cache.backends.redis import RedisBackend  # noqa: E402
-from headroom.cache.compression_store import _create_default_ccr_backend  # noqa: E402
+from headroom.cache.compression_store import (  # noqa: E402
+    _create_default_ccr_backend,
+    reset_compression_store,
+)
 from headroom.exceptions import ConfigurationError  # noqa: E402
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from tests.gateway.replicas import share_one_redis  # noqa: E402
 from tests.test_compress_session_mode import _big_tool_history, _compress  # noqa: E402
 
 
 @pytest.fixture
 def redis_server(monkeypatch):
-    import redis
-
-    server = fakeredis.FakeServer()
-    monkeypatch.setenv(shared_sessions.STORE_ENV, "redis://127.0.0.1:6399/0")
-    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")  # CCR sharing is tested on its own
-    monkeypatch.setattr(
-        redis.Redis,
-        "from_url",
-        classmethod(lambda cls, *a, **k: fakeredis.FakeRedis(server=server)),
-    )
-    return fakeredis.FakeRedis(server=server)
+    # CCR sharing is tested on its own.
+    yield share_one_redis(monkeypatch, ccr_backend="memory")
+    reset_compression_store()
 
 
 def _replica() -> TestClient:

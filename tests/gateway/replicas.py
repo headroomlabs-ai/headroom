@@ -1,7 +1,7 @@
 """Several Headroom replicas in one process, sharing one fake Redis.
 
 * :func:`share_one_redis` - point every app built afterwards at one
-  ``fakeredis`` server (session store and, through it, the CCR store).
+  ``fakeredis`` server (session store and, by default, the CCR store).
 * :class:`RoundRobin` - a load balancer without affinity: each ``post`` goes
   to the next replica. Hand it to :class:`FakeGateway` as the headroom client.
 * :class:`FakeClock` - shifts ``time.time`` (Headroom, the pending-turn
@@ -16,18 +16,23 @@ from typing import Any
 import pytest
 
 from headroom.cache import shared_sessions
-from headroom.cache.compression_store import detach_compression_store, reset_compression_store
+from headroom.cache.compression_store import reset_compression_store
 
 
-def share_one_redis(monkeypatch: pytest.MonkeyPatch) -> Any:
+def share_one_redis(monkeypatch: pytest.MonkeyPatch, *, ccr_backend: str | None = None) -> Any:
     """Every replica created after this call shares one fake Redis; returns a
-    client on it. The global CCR store is rebuilt so it uses Redis too."""
+    client on it. The global CCR store is rebuilt from the settings: on Redis
+    too, unless ``ccr_backend`` names another (``HEADROOM_CCR_BACKEND``). The
+    caller resets the CCR store at teardown (``reset_compression_store``)."""
     import fakeredis
     import redis
 
     server = fakeredis.FakeServer()
     monkeypatch.setenv(shared_sessions.STORE_ENV, "redis://127.0.0.1:6399/0")
-    monkeypatch.delenv("HEADROOM_CCR_BACKEND", raising=False)
+    if ccr_backend is None:
+        monkeypatch.delenv("HEADROOM_CCR_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_CCR_BACKEND", ccr_backend)
     monkeypatch.setattr(
         redis.Redis,
         "from_url",
@@ -35,12 +40,6 @@ def share_one_redis(monkeypatch: pytest.MonkeyPatch) -> Any:
     )
     reset_compression_store()
     return fakeredis.FakeRedis(server=server)
-
-
-def forget_local_ccr() -> None:
-    """In-process replicas share one global CCR store object; drop it so the
-    next lookup builds a fresh one that can only answer from Redis."""
-    detach_compression_store()
 
 
 class RoundRobin:
@@ -68,9 +67,7 @@ class FakeClock:
         monkeypatch.setattr(time, "time", self.now)
         # The registry bound ``time.time`` as a default argument at import.
         for replica in replicas:
-            registry = getattr(replica.app.state.proxy, "gateway_turns", None)
-            if registry is not None:
-                monkeypatch.setattr(registry, "_clock", self.now)
+            monkeypatch.setattr(replica.app.state.proxy.gateway_turns, "_clock", self.now)
 
     def advance(self, seconds: float) -> None:
         self.offset += seconds
