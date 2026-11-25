@@ -109,8 +109,9 @@ class TurnContext:
     redrive_requests: set[str] = field(default_factory=set)
 
     def request_redrive(self, hook_name: str) -> None:
-        """Ask for this turn's response half: ``hook_name`` (the hook's ``name``)
-        changed the request in a way its ``on_response`` may need to re-drive.
+        """Ask for this turn's response half: ``hook_name`` changed the request
+        in a way its ``on_response`` may need to re-drive. Pass the hook's
+        ``name``, or its class name if the hook has no ``name``.
 
         Only consulted for hooks that set ``declares_redrive = True``; a hook
         without it is assumed to need every turn's response, as before."""
