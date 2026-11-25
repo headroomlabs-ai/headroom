@@ -12,6 +12,10 @@ that receives the relay, or the owner when its local copy expires. A replica
 whose ``GETDEL`` finds nothing knows another one booked it, so a turn is booked
 once. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
 the owner then books from its local copy, as without the store.
+
+A turn booked on expiry (without usage) leaves a tombstone,
+``<prefix>:turn:done:{turn_id}``, for :data:`TOMBSTONE_SECONDS`, so a relay that
+arrives later still books its usage as a correction on any replica.
 """
 
 from __future__ import annotations
@@ -28,8 +32,11 @@ from headroom.proxy.savings import ItemMeasure
 logger = logging.getLogger(__name__)
 
 #: Extra life of the shared record past the turn's own deadline, so the owner's
-#: expiry (which runs after the deadline) still finds it to claim.
-GRACE_SECONDS = 60.0
+#: expiry (the sweeper runs every HEADROOM_GATEWAY_TURN_SWEEP_SECONDS) still
+#: finds it to claim: a record gone by then reads as booked elsewhere.
+GRACE_SECONDS = 600.0
+#: How long a turn booked on expiry still accepts its late usage relay.
+TOMBSTONE_SECONDS = 3600.0
 #: Returned by :meth:`SharedTurns.take` when Redis could not be asked.
 UNAVAILABLE = object()
 
@@ -67,21 +74,32 @@ class SharedTurns:
 
     def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         """Store ``record``; ``False`` when it is not JSON or Redis failed."""
-        try:
-            value = json.dumps(record, default=str)
-        except (TypeError, ValueError) as exc:
-            logger.debug("gateway turn %s: record not shareable (%s)", turn_id, exc)
-            return False
-        ttl_ms = max(1000, int((ttl_seconds + GRACE_SECONDS) * 1000))
-        key = self._prefix + turn_id
-        return bool(
-            self._guard.call("write", lambda: self._client.set(key, value, px=ttl_ms), False)
-        )
+        return self._put(self._prefix + turn_id, record, ttl_seconds + GRACE_SECONDS)
 
     def take(self, turn_id: str) -> Any:
         """The record, removed; ``None`` when absent; :data:`UNAVAILABLE` on a
         Redis error. An unreadable record is dropped and reported absent."""
-        key = self._prefix + turn_id
+        return self._take(self._prefix + turn_id)
+
+    def bury(self, turn_id: str, tombstone: dict[str, Any]) -> bool:
+        return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS)
+
+    def dig_up(self, turn_id: str) -> Any:
+        """The tombstone, removed (see :meth:`take`)."""
+        return self._take(f"{self._prefix}done:{turn_id}")
+
+    def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> bool:
+        try:
+            value = json.dumps(record, default=str)
+        except (TypeError, ValueError) as exc:
+            logger.debug("gateway turns: %s not shareable (%s)", key, exc)
+            return False
+        ttl_ms = max(1000, int(ttl_seconds * 1000))
+        return bool(
+            self._guard.call("write", lambda: self._client.set(key, value, px=ttl_ms), False)
+        )
+
+    def _take(self, key: str) -> Any:
         raw = self._guard.call("read", lambda: self._client.getdel(key), UNAVAILABLE)
         if raw is None or raw is UNAVAILABLE:
             return raw
@@ -91,7 +109,7 @@ class SharedTurns:
                 raise ValueError("record is not an object")
             return record
         except (TypeError, ValueError) as exc:
-            logger.warning("gateway turn %s: unreadable shared record (%s)", turn_id, exc)
+            logger.warning("gateway turns: unreadable record %s (%s)", key, exc)
             return None
 
 

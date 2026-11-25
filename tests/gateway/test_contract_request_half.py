@@ -260,6 +260,8 @@ def test_route_provider_inferred_from_model(headroom_client) -> None:
         {"can_relay_response": 1},
         {"session_affinity": "no"},
         {"can_redrive": None},
+        {"turn_ttl_seconds": 0},
+        {"turn_ttl_seconds": "60"},
     ],
     ids=[
         "list",
@@ -270,6 +272,8 @@ def test_route_provider_inferred_from_model(headroom_client) -> None:
         "relay-int",
         "affinity-str",
         "redrive-null",
+        "ttl-zero",
+        "ttl-str",
     ],
 )
 def test_invalid_gateway_block_is_400(headroom_client, gateway: Any) -> None:
@@ -287,6 +291,15 @@ def test_unknown_gateway_keys_are_ignored(headroom_client) -> None:
     )
     assert resp.status_code == 200, resp.text
     assert set(resp.json()["gateway"]) == GATEWAY_ECHO_KEYS
+
+
+def test_gateway_turn_ttl_hint_is_capped(headroom_client) -> None:
+    """A gateway may ask for a longer pending-turn TTL, up to an hour."""
+    gateway = {"can_relay_response": True, "turn_ttl_seconds": 86400}
+    turn_id = compress(headroom_client, _body(gateway=gateway)).json()["turn_id"]
+    turn = registry_of(headroom_client).get(turn_id)
+    assert turn.ttl_seconds == 3600
+    assert turn.deadline - turn.created_at == pytest.approx(3600)
 
 
 def test_legacy_validation_still_applies_in_gateway_mode(headroom_client) -> None:

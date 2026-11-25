@@ -175,7 +175,7 @@ def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
     turn = compress(a, _chat(big_tool_history(), "conv-101b")).json()
     assert _relay(b, turn["turn_id"]).status_code == 200
     clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
-    a.app.state.proxy.gateway_turns.sweep()
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)  # on the loop, as the sweeper does
     a.portal.call(_yield_loop)
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
@@ -201,7 +201,6 @@ def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(gateway, fak
     assert result.final_response is not None and result.final_response["id"] == "final"
 
 
-@pytest.mark.xfail(strict=True, reason="GW-103: turn TTL is 120 s; a relay at 121 s is 404")
 def test_gw103_a_late_relay_is_still_booked(replicas, outcome_spy, monkeypatch):
     a = replicas[0]
     clock = FakeClock(monkeypatch, replicas)
@@ -213,11 +212,6 @@ def test_gw103_a_late_relay_is_still_booked(replicas, outcome_spy, monkeypatch):
     assert [o.output_tokens for o in spy] == [7]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GW-103: no timer sweep (HEADROOM_GATEWAY_TURN_SWEEP_SECONDS); "
-    "expiry runs only inside a request",
-)
 def test_gw103_pending_turns_expire_without_a_later_request(
     shared_redis, make_headroom_client, outcome_spy, monkeypatch
 ):
@@ -233,6 +227,25 @@ def test_gw103_pending_turns_expire_without_a_later_request(
     for _ in range(20):  # 0.2 s of loop time for the sweeper to run
         a.portal.call(_yield_loop)
     assert len(registry) == 0 and len(spy) == 1
+
+
+def test_gw103_a_relay_after_expiry_books_a_usage_correction_once(
+    replicas, outcome_spy, monkeypatch
+):
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn = compress(a, _chat(big_tool_history(), "conv-103c")).json()
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 120)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)  # on the loop, as the sweeper does
+    a.portal.call(_yield_loop)
+    late = _relay(b, turn["turn_id"])
+    assert late.status_code == 200 and late.json()["status"] == "late", late.text
+    assert _relay(b, turn["turn_id"]).status_code == 404  # the correction is booked once
+    expired, correction = [o for spy in spies for o in spy]
+    assert expired.output_tokens == 0 and expired.tokens_saved > 0
+    assert correction.output_tokens == 7 and correction.tokens_saved == 0
+    assert correction.original_tokens == 0 and not correction.transforms_applied
 
 
 async def _yield_loop() -> None:

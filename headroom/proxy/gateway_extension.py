@@ -351,6 +351,7 @@ class GatewayTurn:
             client=self.client,
             ccr_armed=self._ccr_armed,
             wire_shape="openai_responses" if self.responses_shape else None,
+            ttl_seconds=self.caps.turn_ttl_seconds,
         )
         return defer
 

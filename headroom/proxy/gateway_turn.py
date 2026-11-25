@@ -54,7 +54,11 @@ from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MAR
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
 from headroom.proxy.gateway_responses import carries_view, is_responses_body
-from headroom.proxy.gateway_shared_turns import decode_outcome, encode_outcome
+from headroom.proxy.gateway_shared_turns import (
+    TOMBSTONE_SECONDS,
+    decode_outcome,
+    encode_outcome,
+)
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
@@ -92,7 +96,12 @@ ANTHROPIC_BETA_HEADER = "anthropic-beta"
 # Request headers the gateway may hand over; every other name is ignored.
 GATEWAY_REQUEST_HEADERS: frozenset[str] = frozenset({ANTHROPIC_BETA_HEADER})
 
-DEFAULT_TURN_TTL_SECONDS = 120.0
+# Long agent turns (big outputs, slow providers, retries) outlive minutes; a
+# gateway may ask for a turn-specific TTL up to the cap (gateway.turn_ttl_seconds).
+DEFAULT_TURN_TTL_SECONDS = 900.0
+MAX_TURN_TTL_SECONDS = 3600.0
+TURN_SWEEP_ENV = "HEADROOM_GATEWAY_TURN_SWEEP_SECONDS"
+DEFAULT_TURN_SWEEP_SECONDS = 30.0
 DEFAULT_MAX_PENDING_TURNS = 10_000
 DEFAULT_MAX_REDRIVES = 8
 
@@ -144,6 +153,9 @@ class GatewayCapabilities:
     can_relay_response: bool = False
     session_affinity: bool = True
     plugin_version: str | None = None
+    # The gateway's own idea of how long this turn's response half may take
+    # (capped at MAX_TURN_TTL_SECONDS); None uses the registry TTL.
+    turn_ttl_seconds: float | None = None
     # Client request headers the gateway forwarded (lowercase name -> value),
     # only the ones Headroom merges into the ``headers`` it hands back
     # (``anthropic-beta`` today). Never forwarded anywhere by Headroom.
@@ -194,6 +206,12 @@ def parse_gateway_block(body: dict[str, Any]) -> GatewayCapabilities | None:
     plugin_version = raw.get("plugin_version")
     values["plugin_version"] = str(plugin_version) if plugin_version is not None else None
     values["request_headers"] = _parse_request_headers(raw.get("request_headers"))
+    ttl = raw.get("turn_ttl_seconds")
+    if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0):
+        raise GatewayRequestError(
+            f"gateway.turn_ttl_seconds must be a positive number, got {ttl!r}."
+        )
+    values["turn_ttl_seconds"] = min(float(ttl), MAX_TURN_TTL_SECONDS) if ttl else None
     return GatewayCapabilities(**values)
 
 
@@ -641,6 +659,7 @@ class PendingTurn:
     outcome_draft: RequestOutcome | None
     created_at: float
     deadline: float
+    ttl_seconds: float = DEFAULT_TURN_TTL_SECONDS
     rounds: int = 0
     max_rounds: int = DEFAULT_MAX_REDRIVES
     runner: SuspendedHookRunner | None = None
@@ -719,6 +738,20 @@ class PendingTurnRegistry:
         # Outcome drafts whose expiry ran with no event loop to record them
         # on; flushed by the next expiry that does (see on_turn_expired).
         self.orphaned_outcomes: list[RequestOutcome] = []
+        # Turns booked on expiry, when no shared store holds their tombstone:
+        # turn_id -> (expires_at, tombstone). Bounded like the turns.
+        self._tombstones: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def bury(self, turn_id: str, tombstone: dict[str, Any], ttl_seconds: float) -> None:
+        with self._lock:
+            self._tombstones[turn_id] = (self._clock() + ttl_seconds, tombstone)
+            while len(self._tombstones) > self.max_entries:
+                self._tombstones.popitem(last=False)
+
+    def dig_up(self, turn_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            expires_at, tombstone = self._tombstones.pop(turn_id, (0.0, None))
+        return tombstone if expires_at > self._clock() else None
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
@@ -801,6 +834,97 @@ def _spawn(coro: Any) -> asyncio.Task[Any] | None:
     return task
 
 
+async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: float) -> None:
+    """Expire pending turns on a timer, so a turn whose relay never comes is
+    booked even when no later request runs the lazy sweep."""
+    while True:
+        await asyncio.sleep(interval)
+        registry.sweep()
+
+
+def start_turn_sweeper(registry: PendingTurnRegistry | None) -> asyncio.Task[Any] | None:
+    """The sweep task on the running loop (``HEADROOM_GATEWAY_TURN_SWEEP_SECONDS``,
+    ``0`` turns it off); ``None`` without a registry."""
+    interval = _env_float(TURN_SWEEP_ENV, DEFAULT_TURN_SWEEP_SECONDS)
+    if registry is None or interval <= 0:
+        return None
+    return asyncio.get_running_loop().create_task(
+        sweep_turns_periodically(registry, interval), name="headroom-gateway-turn-sweeper"
+    )
+
+
+def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
+    """Leave a tombstone for a turn booked without usage, so its late relay
+    can still book the usage (see :func:`book_late_relay`)."""
+    tombstone = {
+        "request_id": draft.request_id,
+        "provider": draft.provider,
+        "model": draft.model,
+        "client": draft.client,
+    }
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None and shared.bury(turn.turn_id, tombstone):
+        return
+    registry = getattr(proxy, "gateway_turns", None)
+    if registry is not None:
+        registry.bury(turn.turn_id, tombstone, TOMBSTONE_SECONDS)
+
+
+def dig_up_turn(proxy: Any, turn_id: str) -> dict[str, Any] | None:
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None:
+        tombstone = shared.dig_up(turn_id)
+        if isinstance(tombstone, dict):
+            return tombstone
+    registry = getattr(proxy, "gateway_turns", None)
+    return registry.dig_up(turn_id) if registry is not None else None
+
+
+async def book_late_relay(
+    proxy: Any,
+    turn_id: str,
+    tombstone: dict[str, Any],
+    usage: NormalizedUsage | None,
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> Any:
+    """Answer a relay for a turn already booked on expiry. Its usage is booked
+    as a correction row: usage only, no tokens saved, no transforms and no
+    savings ledger, because the expiry already booked the turn's savings."""
+    from fastapi.responses import JSONResponse
+
+    if usage is not None:
+        correction = RequestOutcome(
+            request_id=f"{tombstone.get('request_id') or turn_id}:late",
+            provider=str(tombstone.get("provider") or ""),
+            model=str(tombstone.get("model") or ""),
+            original_tokens=0,
+            optimized_tokens=0,
+            output_tokens=0,
+            tokens_saved=0,
+            attempted_input_tokens=0,
+            client=tombstone.get("client"),
+            tags={"gateway_late_usage": True},
+        )
+        await proxy._record_request_outcome(
+            complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
+        )
+    logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
+    return JSONResponse(
+        {
+            "action": "done",
+            "status": "late",
+            "turn_id": turn_id,
+            "response": None,
+            "frozen_message_count": None,
+            "usage_applied": False,
+            "rounds": 0,
+            "billed_usage": usage.as_anthropic() if usage is not None else None,
+        }
+    )
+
+
 def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     """Registry ``on_expire`` hook: record the deferred outcome, drop the coroutine.
 
@@ -825,6 +949,8 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     turn.outcome_draft = None
     if draft is not None and not claim_shared_turn(proxy, turn):
         draft = None  # another replica took the relay and booked it
+    if draft is not None:
+        bury_turn(proxy, turn, draft)
     to_record: list[RequestOutcome] = []
     if orphans:
         to_record.extend(orphans)
@@ -1496,12 +1622,15 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    ttl_seconds: float | None = None,
 ) -> PendingTurn | None:
-    """Register the turn when there is something to wait for; ``None`` otherwise."""
+    """Register the turn when there is something to wait for; ``None`` otherwise.
+    ``ttl_seconds`` is the gateway's hint, already capped; else the registry's."""
     registry = getattr(proxy, "gateway_turns", None)
     if registry is None or not obligations:
         return None
     now = time.time()
+    ttl = ttl_seconds or registry.ttl_seconds
     turn = PendingTurn(
         turn_id=turn_id,
         session_key=session_key,
@@ -1513,7 +1642,8 @@ def register_pending_turn(
         obligations=list(obligations),
         outcome_draft=outcome_draft,
         created_at=now,
-        deadline=now + registry.ttl_seconds,
+        deadline=now + ttl,
+        ttl_seconds=ttl,
         max_rounds=_env_int("HEADROOM_GATEWAY_MAX_REDRIVES", DEFAULT_MAX_REDRIVES),
         tags=tags,
         client=client,
@@ -1532,7 +1662,7 @@ def register_pending_turn(
             "client": client,
             "wire_shape": wire_shape,
         }
-        turn.shared = shared.put(turn_id, record, registry.ttl_seconds)
+        turn.shared = shared.put(turn_id, record, ttl)
     return turn
 
 
@@ -1852,6 +1982,11 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         # A usage-only turn registered on another replica (no affinity).
         turn = turn_from_shared_store(proxy, turn_id)
     if turn is None:
+        tombstone = dig_up_turn(proxy, turn_id)
+        if tombstone is not None:
+            return await book_late_relay(
+                proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
+            )
         return _error(
             404,
             "unknown_turn",
@@ -1945,7 +2080,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                 step = Step("done", response=None)
             else:
                 # Refresh the deadline: the gateway is actively working the turn.
-                turn.deadline = time.time() + (registry.ttl_seconds if registry else 0)
+                turn.deadline = time.time() + turn.ttl_seconds
                 return JSONResponse(_redrive_payload(turn, step))
 
         final_response = step.response if step is not None else None
