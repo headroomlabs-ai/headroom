@@ -12246,6 +12246,13 @@ class OpenAIHandlerMixin:
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider, _session_cache_ttl
                 )
+                # With the idle gap since the last turn, the cache TTL lets the
+                # net-cost gate (off unless HEADROOM_NET_COST_POLICY) see a
+                # provider cache that has lapsed, as on the proxy door.
+                pipeline_kwargs["idle_seconds"] = getattr(
+                    session_tracker, "_idle_seconds_at_fetch", 0.0
+                )
+                pipeline_kwargs["cache_ttl_seconds"] = _session_cache_ttl
                 # The user's question lets transforms keep the tool-output
                 # rows relevant to it, as on the proxy door. It changes every
                 # turn, so only a session turn gets it: the session replays

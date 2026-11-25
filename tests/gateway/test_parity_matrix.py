@@ -330,9 +330,6 @@ def test_gw203_pipeline_gets_the_user_query(app_client, monkeypatch) -> None:
     assert [kwargs.get("context") for kwargs in seen] == ["Sort.", None]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-204: no idle_seconds / cache_ttl inputs"
-)
 def test_gw204_pipeline_gets_idle_and_cache_ttl(app_client, monkeypatch) -> None:
     seen = _spy_pipeline(monkeypatch)
     for body in anthropic_turns()[:2]:
