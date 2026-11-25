@@ -312,9 +312,6 @@ def _spy_pipeline(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return seen
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-201: no automatic session id on /v1/compress"
-)
 def test_gw201_claude_code_session_header_starts_a_session(app_client) -> None:
     resp = compress(app_client, _anthropic_body(), headers={"x-claude-code-session-id": "cc-1"})
     assert resp.status_code == 200, resp.text

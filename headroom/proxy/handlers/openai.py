@@ -336,6 +336,84 @@ def _responses_session_header(headers: Any) -> str | None:
     )
 
 
+def _compress_caller_scope(request: Any) -> str | None:
+    """The caller identity ``/v1/compress`` partitions derived sessions by.
+
+    An installed identity resolver's principal, else the proxy-token identity
+    (or the loopback user). Every caller behind one gateway that presents one
+    proxy token shares this scope, so it separates gateways and tenants, not
+    the gateway's own end users; a ``gateway.principal`` contract field
+    (planned, contract v2) will narrow it to the end user. ``None`` when a
+    resolver is installed but names no principal: the caller then gets no
+    derived session at all.
+    """
+    from headroom.proxy.identity import UnresolvedPrincipalError, resolve_authenticated_principal
+
+    try:
+        return resolve_authenticated_principal(request) or resolve_memory_identity(request)
+    except UnresolvedPrincipalError:
+        logger.debug("compress: identity resolver named no principal; no derived session")
+        return None
+
+
+def _leading_system(body: dict[str, Any]) -> Any:
+    """The system prompt: Anthropic's top-level field, else the leading run of
+    system messages (later ones are reminders interleaved into the history)."""
+    if body.get("system") is not None:
+        return body.get("system")
+    leading = []
+    for message in body.get("messages") or ():
+        if not isinstance(message, dict) or message.get("role") != "system":
+            break
+        leading.append(message.get("content"))
+    return leading
+
+
+def _first_user_message(body: dict[str, Any]) -> Any:
+    for message in body.get("messages") or ():
+        if isinstance(message, dict) and message.get("role") == "user":
+            return message.get("content")
+    return None
+
+
+def _derived_compress_session_id(request: Any, body: dict[str, Any], model: str) -> str | None:
+    """A ``/v1/compress`` session id for a gateway turn that sent none.
+
+    Claude Code stamps ``x-claude-code-session-id`` on every request of a
+    session, so a gateway that forwards client headers gets session mode (the
+    frozen, byte-replayed prefix) the way the proxy door does. The header is
+    shared by a session's subagents and is client-chosen, so it is never the
+    key on its own: the id hashes the caller scope (:func:`_compress_caller_scope`),
+    model, system prompt, the tools that count toward the prompt-cache key,
+    the header and the conversation's first user message. Cache-control
+    placement is ignored, so the id is stable across a conversation's turns.
+
+    Two conversations that still collide (same scope, prompt, tools, header
+    and opening message) cannot blend: a turn whose transcript does not
+    extend the session's stored one resets the session first (see
+    ``handle_compress``). Returns ``None`` (stay stateless) without a usable
+    header or caller scope.
+    """
+    from headroom.cache.prefix_tracker import cache_key_tools, segment_fingerprint
+
+    header = request.headers.get("x-claude-code-session-id")
+    if not isinstance(header, str) or not header.strip() or len(header) > 256:
+        return None
+    scope = _compress_caller_scope(request)
+    if scope is None:
+        return None
+    material = [
+        scope,
+        model,
+        header,
+        segment_fingerprint(_leading_system(body)),
+        segment_fingerprint(cache_key_tools(body.get("tools"))),
+        segment_fingerprint(_first_user_message(body)),
+    ]
+    digest = hashlib.sha256(json.dumps(material, ensure_ascii=False).encode("utf-8", "ignore"))
+    return "derived-" + digest.hexdigest()[:32]
+
+
 def _codex_ws_compression_timeout_seconds() -> float:
     return min(COMPRESSION_TIMEOUT_SECONDS, _CODEX_WS_COMPRESSION_TIMEOUT_SECONDS)
 
@@ -11844,6 +11922,13 @@ class OpenAIHandlerMixin:
         # Initialized before the try so the TimeoutError handler can branch on
         # it even if the failure happened before session parsing.
         session_id = None
+        derived_session = False
+        # A timed-out session turn must not record state the caller never
+        # received: the worker checks ``abandoned`` under ``commit_lock``
+        # before it records, and the timeout handler sets it under the same
+        # lock, so a turn either recorded before its 503 or never records.
+        abandoned = threading.Event()
+        commit_lock = threading.Lock()
 
         try:
             # Use OpenAI pipeline (messages are in OpenAI format from TS SDK)
@@ -11930,6 +12015,13 @@ class OpenAIHandlerMixin:
                 "HEADROOM_COMPRESS_SESSION_FROM_HEADER", ""
             ).lower() in ("1", "true"):
                 session_id = request.headers.get("x-headroom-session-id")
+            # A gateway turn (a claimed contract: it forwards the returned body
+            # verbatim and retries a 503) from Claude Code runs in session
+            # mode, as on the proxy door. Legacy callers and user-message
+            # rewrites (refused in session mode below) stay stateless.
+            if session_id is None and _turn is not None and not compress_user_messages:
+                session_id = _derived_compress_session_id(request, body, model_name)
+                derived_session = session_id is not None
             if session_id is not None and (
                 not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 256
             ):
@@ -12174,9 +12266,32 @@ class OpenAIHandlerMixin:
                             self.session_tracker_store.install(_session_key, newer)
                             session_tracker = newer
                     session_tracker.observe_cache_ttl(_session_cache_ttl)
-                    seed_restored_compression_cache(session_tracker, comp_cache)
                     prev_original = session_tracker.get_last_original_messages()
                     prev_returned = session_tracker.get_last_forwarded_messages()
+                    reset = False
+                    if derived_session and prev_original:
+                        from headroom.cache.prefix_tracker import (
+                            RELATION_DIVERGED,
+                            classify_history_relation,
+                        )
+
+                        if (
+                            classify_history_relation(messages, prev_original).kind
+                            == RELATION_DIVERGED
+                        ):
+                            # A derived id can collide (identical opening turn,
+                            # another conversation): start over rather than
+                            # replay anything learned from the other one.
+                            logger.info(
+                                "[compress:%s] transcript does not extend the "
+                                "session's; resetting its replay state",
+                                session_id,
+                            )
+                            comp_cache.clear()
+                            prev_original = prev_returned = None
+                            reset = True
+                    if not reset:
+                        seed_restored_compression_cache(session_tracker, comp_cache)
                     prep = prepare_turn(
                         comp_cache,
                         messages,
@@ -12247,14 +12362,22 @@ class OpenAIHandlerMixin:
                         )
                         raw_tokens_before = result.tokens_before
                         final_tokens_after = result.tokens_after
-                    comp_cache.update_from_result(messages, final)
-                    # Record this turn's result as the new "last returned" —
-                    # the sidecar equivalent of "last forwarded", captured at
-                    # return time because whatever we hand back IS what the
-                    # caller sends upstream.
-                    session_tracker.record_returned(messages, final)
-                    if shared is not None:
-                        shared.publish(self.session_tracker_store, _session_key, session_tracker)
+                    with commit_lock:
+                        if abandoned.is_set():
+                            raise TimeoutError(
+                                f"session turn for {session_id!r} finished after its deadline; "
+                                "nothing recorded"
+                            )
+                        comp_cache.update_from_result(messages, final)
+                        # Record this turn's result as the new "last returned"
+                        # — the sidecar equivalent of "last forwarded",
+                        # captured at return time because whatever we hand
+                        # back IS what the caller sends upstream.
+                        session_tracker.record_returned(messages, final)
+                        if shared is not None:
+                            shared.publish(
+                                self.session_tracker_store, _session_key, session_tracker
+                            )
                     info = {
                         "id": session_id,
                         "frozen_message_count": native_count(body, session_frozen),
@@ -12414,13 +12537,19 @@ class OpenAIHandlerMixin:
         except TimeoutError:
             self.metrics.record_compression_failed("timeout")
             if session_id:
+
+                def _abandon() -> None:
+                    with commit_lock:
+                        abandoned.set()
+
+                # Off the loop: the worker may hold the lock while it records.
+                await asyncio.to_thread(_abandon)
                 # Fail-open-with-originals is WRONG for a session call: the
-                # timed-out worker cannot be cancelled and may still finish
-                # and record its compressed result as "last returned" — while
-                # the caller, handed the originals, forwards those instead.
-                # The desynced snapshot then busts the next turn. A 503 tells
-                # the gateway to retry; the retry lands on whatever state the
-                # straggler recorded and replays it consistently.
+                # caller would forward bytes the replay state does not know
+                # about. A 503 tells the gateway to retry; the timed-out
+                # worker cannot be cancelled, but once ``abandoned`` is set
+                # it records nothing, so the retry starts from the state the
+                # previous completed turn left.
                 logger.warning(
                     "Compression timed out after %.0fs for session %r; "
                     "returning 503 (session mode cannot fail open without "
