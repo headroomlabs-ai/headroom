@@ -1558,11 +1558,28 @@ async def apply_session_usage(
     from headroom.proxy.handlers.openai import _SESSION_TURN_LOCK_TIMEOUT_SECONDS
     from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
 
+    store = proxy.session_tracker_store
+    shared = proxy.shared_compress_sessions
+
     def _apply() -> int | None:
+        nonlocal tracker
         lock = comp_cache.session_turn_lock if comp_cache is not None else None
         if lock is not None and not lock.acquire(timeout=_SESSION_TURN_LOCK_TIMEOUT_SECONDS):
             raise TimeoutError(f"session turn lock busy for {turn.session_id!r}")
+        shared_lock = ""
         try:
+            if shared is not None:
+                # As /v1/usage does: confirm the session's current state, shared
+                # by every replica, and publish the confirmation back to it.
+                shared_lock = shared.lock(
+                    turn.session_key,
+                    _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                    COMPRESSION_TIMEOUT_SECONDS + _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                )
+                newer = shared.fetch(store, turn.session_key, tracker)
+                if newer is not None:
+                    store.install(turn.session_key, newer)
+                    tracker = newer
             last_returned = tracker.get_last_forwarded_messages()
             if not last_returned:
                 return None
@@ -1572,10 +1589,16 @@ async def apply_session_usage(
                 messages=last_returned,
                 original_messages=tracker.get_last_original_messages(),
             )
+            if shared is not None:
+                shared.publish(store, turn.session_key, tracker)
             return int(tracker.get_frozen_message_count())
         finally:
-            if lock is not None:
-                lock.release()
+            try:
+                if shared is not None:
+                    shared.unlock(turn.session_key, shared_lock)
+            finally:
+                if lock is not None:
+                    lock.release()
 
     try:
         frozen = await proxy._run_compression_in_executor(

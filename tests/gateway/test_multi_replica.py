@@ -304,7 +304,6 @@ def test_gw105_same_session_turns_on_two_replicas_are_serialized(replicas, monke
         assert b_resp.status_code == 200
 
 
-@pytest.mark.xfail(strict=True, reason="GW-109: apply_session_usage updates A's tracker only")
 def test_gw109_cache_confirmation_on_a_is_published_for_other_replicas(replicas, shared_redis):
     # What /v1/usage already does (tests/test_compress_session_shared.py): the
     # confirmed tracker is written back to Redis, so the next replica reads it.
