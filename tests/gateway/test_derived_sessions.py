@@ -340,3 +340,36 @@ def test_derived_session_turns_book_savings_once_per_conversation(headroom_clien
     keys = {o.conversation_key for o in outcomes}
     assert len(outcomes) == 2 and len(keys) == 1 and None not in keys
     assert [o.conversation_tokens_saved for o in outcomes] == [o.tokens_saved for o in outcomes]
+
+
+class _ShortenOnce:
+    """A PRE_SEND extension that rewrites the opening message on its first turn only."""
+
+    def __init__(self) -> None:
+        self.request_ids: list[str] = []
+
+    def on_pipeline_event(self, event: Any) -> Any:
+        from headroom.pipeline import PipelineStage
+
+        if event.stage is not PipelineStage.PRE_SEND:
+            return None
+        self.request_ids.append(event.request_id)
+        if len(self.request_ids) > 1:
+            return None
+        event.messages = [{**event.messages[0], "content": "Get"}, *event.messages[1:]]
+        return event
+
+
+def test_a_session_records_what_extensions_returned(make_headroom_client) -> None:
+    extension = _ShortenOnce()
+    client = make_headroom_client(
+        pipeline_extensions=[extension], discover_pipeline_extensions=False
+    )
+    first = _ok(_send(client, _turn_one()))
+    assert first["body"]["messages"][0]["content"] == "Get"
+    # Next turn's replay source is what the caller received, extension included.
+    store = client.app.state.proxy.session_tracker_store
+    tracker = store._trackers[f"compress\x00{first['session']['id']}"]
+    assert tracker.get_last_forwarded_messages() == first["messages"]
+    _ok(_send(client, _turn_two()))
+    assert all(extension.request_ids) and len(set(extension.request_ids)) == 2

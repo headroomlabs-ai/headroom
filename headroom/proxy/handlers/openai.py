@@ -11980,6 +11980,9 @@ class OpenAIHandlerMixin:
         # lock, so a turn either recorded before its 503 or never records.
         abandoned = threading.Event()
         commit_lock = threading.Lock()
+        # Allocated before the executor so the extension stages it emits and
+        # the turn's outcome share one id.
+        compress_request_id: str | None = None
 
         try:
             # Use OpenAI pipeline (messages are in OpenAI format from TS SDK)
@@ -12277,6 +12280,47 @@ class OpenAIHandlerMixin:
                         )
                 _turn.prepare(model_name=model_name, tags=tags, config=self.config)
 
+            compress_request_id = (
+                await self._next_request_id()
+                if hasattr(self, "_next_request_id")
+                else f"compress_{int(time.time())}"
+            )
+
+            def _emit_send_stages(final, result):
+                # The proxy door's INPUT_COMPRESSED and PRE_SEND stages, so
+                # stage-based extensions (codecs, recorders) see gateway turns
+                # too, after compression and before turn hooks as on the
+                # proxy. Unlike the proxy they run on the compression executor
+                # thread, not the event loop: a session turn must record the
+                # bytes they return under its lock, which the loop could only
+                # do by holding a thread lock across an await. Tools and
+                # headers are not offered: the gateway turn owns those.
+                for stage, metadata in (
+                    (
+                        PipelineStage.INPUT_COMPRESSED,
+                        {
+                            "tokens_before": result.tokens_before,
+                            "tokens_after": result.tokens_after,
+                            "transforms_applied": result.transforms_applied,
+                            # Read-only reference for recording extensions.
+                            "original_messages": messages,
+                        },
+                    ),
+                    (PipelineStage.PRE_SEND, {"path": "/v1/compress", "stream": False}),
+                ):
+                    event = self.pipeline_extensions.emit(
+                        stage,
+                        operation="proxy.compress",
+                        request_id=compress_request_id or "",
+                        provider=provider_for_body(body, model_name),
+                        model=model_name,
+                        messages=final,
+                        metadata=metadata,
+                    )
+                    if event.messages is not None:
+                        final = event.messages
+                return final
+
             # Whether the returned ``tokens_after`` was counted over the FINAL,
             # post-hook messages (so it already includes any text a hook added).
             # Set by whichever closure runs; read after the executor.
@@ -12284,8 +12328,12 @@ class OpenAIHandlerMixin:
 
             def _run_stateless():
                 result = pipeline.apply(messages=messages, model=model, **pipeline_kwargs)
-                final = result.messages
+                final = _emit_send_stages(result.messages, result)
                 tokens_after = result.tokens_after
+                if final is not result.messages:
+                    from headroom.tokenizers import get_tokenizer
+
+                    tokens_after = get_tokenizer(model_name).count_messages(final)
                 if _turn is not None:
                     final = _turn.transform(final)
                     if _turn.folded_messages:
@@ -12424,6 +12472,7 @@ class OpenAIHandlerMixin:
                         client_messages=messages,
                         place_unmarked=False,
                     )
+                    final = _emit_send_stages(final, result)
                     if _turn is not None:
                         # AFTER the replay overlay, BEFORE update_from_result /
                         # record_returned: the turn's output is what the caller
@@ -12581,11 +12630,7 @@ class OpenAIHandlerMixin:
             else:
                 _conversation_key = savings_conversation_key(body)
             _outcome = RequestOutcome(
-                request_id=(
-                    await self._next_request_id()
-                    if hasattr(self, "_next_request_id")
-                    else f"compress_{int(time.time())}"
-                ),
+                request_id=compress_request_id,
                 provider="compress",
                 model=model if isinstance(model, str) else str(model),
                 original_tokens=tokens_before,
@@ -12682,7 +12727,8 @@ class OpenAIHandlerMixin:
                 _timeout_latency_ms = (time.time() - start_time) * 1000
                 await self._record_request_outcome(
                     RequestOutcome(
-                        request_id=(
+                        request_id=compress_request_id
+                        or (
                             await self._next_request_id()
                             if hasattr(self, "_next_request_id")
                             else f"compress_{int(time.time())}"
@@ -12721,7 +12767,8 @@ class OpenAIHandlerMixin:
             latency_ms = (time.time() - start_time) * 1000
             await self._record_request_outcome(
                 RequestOutcome(
-                    request_id=(
+                    request_id=compress_request_id
+                    or (
                         await self._next_request_id()
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"

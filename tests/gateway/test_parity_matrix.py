@@ -338,9 +338,6 @@ def test_gw204_pipeline_gets_idle_and_cache_ttl(app_client, monkeypatch) -> None
     assert "idle_seconds" in seen[-1] and "cache_ttl_seconds" in seen[-1], sorted(seen[-1])
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-205: pipeline-extension stages not emitted"
-)
 def test_gw205_compress_emits_input_compressed_and_pre_send() -> None:
     from headroom.pipeline import PipelineStage
 
