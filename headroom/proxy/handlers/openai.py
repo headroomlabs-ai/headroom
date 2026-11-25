@@ -2130,6 +2130,8 @@ COMPRESS_MODES = ("ccr", "lossy_inline", "lossless_then_lossy", "lossless")
 # quarantine. Failing the acquire raises TimeoutError, which maps to the
 # session-mode 503 retry path.
 _SESSION_TURN_LOCK_TIMEOUT_SECONDS = 10.0
+# Retry-After on a session-mode 503 (timeout, or the session busy elsewhere).
+_SESSION_RETRY_AFTER_SECONDS = "2"
 
 
 def _extract_codex_handshake_headers(upstream: Any) -> list[tuple[str, str]]:
@@ -12147,13 +12149,21 @@ class OpenAIHandlerMixin:
                         f"session turn lock busy for {session_id!r} "
                         "(a previous turn for this session is still running)"
                     )
+                shared = self.shared_compress_sessions
+                shared_lock = ""
                 try:
                     nonlocal session_tracker
                     from headroom.cache.compression_store import ccr_ttl_at_least
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
 
-                    shared = self.shared_compress_sessions
                     if shared is not None:
+                        # The in-process lock covers this replica only; with a
+                        # shared store another replica may run this session too.
+                        shared_lock = shared.lock(
+                            _session_key,
+                            _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                            COMPRESSION_TIMEOUT_SECONDS + _SESSION_TURN_LOCK_TIMEOUT_SECONDS,
+                        )
                         # Another replica may have served this session's last
                         # turn: take its tracker when it is newer than ours.
                         newer = shared.fetch(
@@ -12252,7 +12262,11 @@ class OpenAIHandlerMixin:
                     }
                     return result, final, raw_tokens_before, final_tokens_after, info
                 finally:
-                    comp_cache.session_turn_lock.release()
+                    try:
+                        if shared is not None:
+                            shared.unlock(_session_key, shared_lock)
+                    finally:
+                        comp_cache.session_turn_lock.release()
 
             # Offload the CPU-bound work to the bounded compression executor
             # (mirrors the request handlers above). Running it inline blocked
@@ -12442,6 +12456,7 @@ class OpenAIHandlerMixin:
                 )
                 return JSONResponse(
                     status_code=503,
+                    headers={"Retry-After": _SESSION_RETRY_AFTER_SECONDS},
                     content={
                         "error": {
                             "type": "compression_timeout",

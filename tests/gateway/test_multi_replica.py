@@ -268,9 +268,6 @@ def test_gw104_session_and_ccr_lifetimes_follow_the_cache_ttl(replicas, shared_r
     assert ccr and max(shared_redis.pttl(k) for k in ccr) >= session_ms - 5_000
 
 
-@pytest.mark.xfail(
-    strict=True, reason="GW-105: session locks are per process; B runs while A holds the turn"
-)
 def test_gw105_same_session_turns_on_two_replicas_are_serialized(replicas, monkeypatch):
     a, b, _ = replicas
     compress(a, _chat(big_tool_history(), "conv-105"))
