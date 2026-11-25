@@ -444,15 +444,14 @@ def test_gw209_passthrough_header_forwards_untouched(app_client) -> None:
     assert data["transforms_applied"] == [] and data["body"]["messages"] == sent["messages"]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-210: no OSS native tool deferral on /v1/compress"
-)
 def test_gw210_many_anthropic_tools_get_deferred(app_client) -> None:
     tools = [
         {"name": f"mcp__svc__tool_{i:02d}", "description": f"Tool {i}.", "input_schema": {}}
         for i in range(20)
     ]
-    body = compress(app_client, {**_anthropic_body(), "tools": tools}).json()["body"]
+    # Core defers only when the gateway names a first-party Anthropic upstream.
+    gateway = {"can_relay_response": True, "upstream": {"provider": "anthropic"}}
+    body = compress(app_client, _anthropic_body(tools=tools, gateway=gateway)).json()["body"]
     assert any(t.get("defer_loading") for t in body["tools"])
     names = {t.get("name") for t in body["tools"]}
     assert {t["name"] for t in tools} <= names  # deferred, never dropped

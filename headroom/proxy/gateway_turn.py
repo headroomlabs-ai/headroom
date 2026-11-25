@@ -144,6 +144,20 @@ class GatewayRequestError(ValueError):
 
 
 @dataclass(frozen=True)
+class GatewayUpstream:
+    """``gateway.upstream``: where the gateway will send this turn (optional).
+
+    ``provider`` is lowercased (``"anthropic"``, ``"bedrock"``, ``"openai"`` …);
+    ``base_url`` is the provider endpoint the gateway calls. Either may be
+    absent. Today only tool-search deferral reads it: the first-party
+    ``tool_search_tool_*`` shape is valid only on Anthropic's own API.
+    """
+
+    provider: str | None = None
+    base_url: str | None = None
+
+
+@dataclass(frozen=True)
 class GatewayCapabilities:
     """What the gateway declared it can do for this turn.
 
@@ -168,6 +182,8 @@ class GatewayCapabilities:
     # no message. Off by default, because a cache write bills 1.25x input and a
     # client that chose not to cache must not pay it (#4678).
     place_breakpoint: bool = False
+    # ``None`` when the gateway did not say; core then never defers tools.
+    upstream: GatewayUpstream | None = None
 
     @property
     def redrive_allowed(self) -> bool:
@@ -226,7 +242,27 @@ def parse_gateway_block(body: dict[str, Any]) -> GatewayCapabilities | None:
             f"gateway.turn_ttl_seconds must be a positive finite number, got {ttl!r}."
         )
     values["turn_ttl_seconds"] = min(float(ttl), MAX_TURN_TTL_SECONDS) if ttl else None
+    values["upstream"] = _parse_upstream(raw.get("upstream"))
     return GatewayCapabilities(**values)
+
+
+def _parse_upstream(raw: Any) -> GatewayUpstream | None:
+    """``gateway.upstream``: an object with optional string ``provider`` and
+    ``base_url``; unknown keys are ignored, a wrong type is a 400."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise GatewayRequestError(f"gateway.upstream must be an object, got {type(raw).__name__}.")
+    values: dict[str, str | None] = {}
+    for name in ("provider", "base_url"):
+        value = raw.get(name)
+        if value is not None and not isinstance(value, str):
+            raise GatewayRequestError(f"gateway.upstream.{name} must be a string, got {value!r}.")
+        values[name] = (value.strip() or None) if isinstance(value, str) else None
+    provider = values["provider"]
+    return GatewayUpstream(
+        provider=provider.lower() if provider else None, base_url=values["base_url"]
+    )
 
 
 def _parse_request_headers(raw: Any) -> dict[str, str]:
@@ -1058,11 +1094,74 @@ def compact_gateway_tools(tools: Any) -> tuple[Any, list[str]]:
     return tools, transforms
 
 
-# Emitted when a turn hook (the tool-search extension's native tier) deferred
-# tool schemas: it writes core's ``tool_search_deferred_*`` tags and the label
-# is derived from them here, so /stats, the outcome and the response half see
-# exactly what the chat path's built-in deferral produces.
+# Emitted when tool schemas were deferred, by core (:func:`defer_gateway_tools`)
+# or by a turn hook (the tool-search extension's native tier). Both write core's
+# ``tool_search_deferred_*`` tags and the label is derived from them, so /stats,
+# the outcome and the response half see what the chat path's deferral produces.
 NATIVE_DEFERRAL_LABEL = "tool_search:native_deferral"
+# Sent beside a deferred tools array. The first-party API does not need it
+# (tool search is GA there) and accepts it; the tool-search extension has
+# always sent it on this path, so gateways see the same headers either way.
+TOOL_SEARCH_BETA = "advanced-tool-use-2025-11-20"
+
+
+# Tag the request hooks read: True/False when ``gateway.upstream`` says whether
+# the upstream takes the first-party tool-search shape, absent when unknown.
+TOOL_SEARCH_UPSTREAM_TAG = "tool_search_upstream_ok"
+
+
+def gateway_upstream_accepts_tool_search(upstream: GatewayUpstream | None) -> bool | None:
+    """Whether this turn's upstream takes Anthropic's first-party tool search
+    shape (``tool_search_tool_*`` + ``defer_loading``); ``None`` when the
+    gateway did not say.
+
+    Only the gateway knows where the turn goes: ``provider == "anthropic"``,
+    and when a ``base_url`` is given it must be one the proxy would defer for
+    itself. Without ``gateway.upstream`` core does not guess from its own
+    configuration (a gateway may route a plain ``claude-*`` name to Bedrock or
+    Vertex, which reject the shape), so core never defers then.
+    """
+    if upstream is None:
+        return None
+    if upstream.provider != "anthropic":
+        return False
+    from headroom.proxy.helpers import anthropic_first_party_tool_search_supported
+
+    return upstream.base_url is None or anthropic_first_party_tool_search_supported(
+        upstream.base_url
+    )
+
+
+def defer_gateway_tools(
+    tools: Any, *, tags: dict[str, Any], count_text: Callable[[str], int] | None
+) -> tuple[Any, list[str], dict[str, str]]:
+    """Core's native Anthropic tool deferral on the gateway contract (D1).
+
+    The chat path's deferral (:func:`~headroom.proxy.helpers.apply_tool_search_deferral`,
+    same resident set, threshold, tags and estimated ``tool_search`` booking).
+    The caller has checked the provider, the upstream and the shape. Returns
+    ``(tools, transforms, provider_headers)``; ``tools`` by identity when
+    nothing was deferred. A pure function of ``tools``, so the tools prefix
+    stays byte-stable across turns. Skipped when a hook declares
+    ``owns_tool_deferral``; a hook that does not and runs later sees the
+    search tool and stands down, so nothing is booked twice.
+    """
+    from headroom.proxy.helpers import apply_tool_search_deferral, tools_are_anthropic_shaped
+
+    if not tools_are_anthropic_shaped(tools):
+        return tools, [], {}
+    deferred_tools, count, tokens = apply_tool_search_deferral(
+        tools, tags, count_text or (lambda _text: 0)
+    )
+    if not count:
+        return tools, [], {}
+    return (
+        deferred_tools,
+        [f"{NATIVE_DEFERRAL_LABEL}:{count}tools:{tokens}tok"],
+        {ANTHROPIC_BETA_HEADER: TOOL_SEARCH_BETA},
+    )
+
+
 TOOL_SEARCH_REPAIR_LABEL = "router:tool_search_repair"
 TOOL_SEARCH_REF_REPAIR_LABEL = "router:tool_search_ref_repair"
 CCR_RETRIEVE_REPAIR_LABEL = "router:ccr_retrieve_repair"
@@ -1156,6 +1255,7 @@ class RequestTransformer:
         caps: GatewayCapabilities,
         system: Any = None,
         conversation: str | None = None,
+        tool_search_upstream_ok: bool | None = None,
     ) -> None:
         self.provider = provider
         self.system = system
@@ -1166,6 +1266,8 @@ class RequestTransformer:
         self.caps = caps
         # ``TurnContext.conversation``: the gateway session, when one is named.
         self.conversation = conversation
+        # :func:`gateway_upstream_accepts_tool_search` for this turn.
+        self.tool_search_upstream_ok = tool_search_upstream_ok
         self.result: RequestTransformResult | None = None
         # Tool-definition tokens the request hooks ADDED (e.g. a search tool).
         # The compress handler adds it to ``tokens_after``: it is sent too.
@@ -1229,10 +1331,12 @@ class RequestTransformer:
         hooks = registered_turn_hooks()
         count_messages: Callable[[list[dict[str, Any]]], int] | None = None
         count_tools: Callable[[Any], int] | None = None
+        count_text: Callable[[str], int] | None = None
         try:
             tokenizer = self._get_tokenizer()
             count_messages = tokenizer.count_messages
             count_tools = _count_tools_with(tokenizer)
+            count_text = tokenizer.count_text
         except Exception:
             logger.debug("gateway turn: tokenizer unavailable; hook savings uncounted")
         if tool_transforms:
@@ -1245,6 +1349,27 @@ class RequestTransformer:
             if compacted_before is not None and compacted_after is not None:
                 self.compaction_tokens_before = compacted_before
                 self.compaction_tokens_after = compacted_after
+
+        # Core deferral after compaction and before the hooks: the chat
+        # handler's order. Booked on the tags, not on the compaction counts.
+        # Hooks read the upstream decision from the tags; a hook that owns
+        # deferral (the tool-search extension, with its own resident set and
+        # threshold) replaces core's.
+        from headroom.proxy.helpers import tool_search_deferral_enabled
+
+        if self.tool_search_upstream_ok is not None:
+            self.tags[TOOL_SEARCH_UPSTREAM_TAG] = self.tool_search_upstream_ok
+        deferral_headers: dict[str, str] = {}
+        if (
+            self.tool_search_upstream_ok
+            and self.provider == "anthropic"
+            and not any(getattr(h, "owns_tool_deferral", False) for h in hooks)
+            and tool_search_deferral_enabled()
+        ):
+            tools, deferral_transforms, deferral_headers = defer_gateway_tools(
+                tools, tags=self.tags, count_text=count_text
+            )
+            transforms.extend(deferral_transforms)
 
         # Built even with no hook registered: the response half drives CCR
         # retrieval through the same context (messages + live tools).
@@ -1260,6 +1385,7 @@ class RequestTransformer:
             system=self.system,
             conversation=self.conversation,
         )
+        ctx.provider_headers.update(deferral_headers)
         if hooks:
             msg_before = _safe_count(count_messages, messages)
             system_before = count_system_tokens(count_messages, self.system)
@@ -1287,9 +1413,6 @@ class RequestTransformer:
                 self.system_tokens_before = system_before
                 self.system_tokens_after = system_after
                 transforms.append("turn_hook:system")
-            # Provider headers the hooks asked for become the contract's
-            # ``headers`` object; the gateway sets them on the provider call.
-            headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
             deferred_after = self.tags.get("tool_search_deferred_tools")
             if deferred_after and deferred_after != deferred_before:
                 transforms.append(
@@ -1328,6 +1451,10 @@ class RequestTransformer:
             redrive_armed = self.caps.redrive_allowed and any(
                 _hook_needs_redrive(h, ctx) for h in hooks
             )
+
+        # Provider headers core and the hooks asked for become the contract's
+        # ``headers`` object; the gateway sets them on the provider call.
+        headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
 
         # History repair last: nothing past this point may change the tools
         # the references are validated against (CCR injection only adds).

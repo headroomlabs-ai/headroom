@@ -42,6 +42,7 @@ from headroom.proxy.gateway_turn import (
     arm_ccr_redrive,
     compute_obligations,
     gateway_response_fields,
+    gateway_upstream_accepts_tool_search,
     handle_compress_response,
     new_turn_id,
     on_turn_expired,
@@ -153,6 +154,9 @@ class GatewayTurn:
                 else None
             ),
             conversation=self.conversation,
+            tool_search_upstream_ok=None
+            if self.native_shape
+            else gateway_upstream_accepts_tool_search(self.caps.upstream),
         )
 
     # -- executor side -----------------------------------------------------

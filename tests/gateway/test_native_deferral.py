@@ -1,13 +1,21 @@
-"""Tool-search deferral on the gateway contract is a turn hook's job.
+"""Tool-search deferral on the gateway contract: core's own, and a hook's.
 
-OSS core does not defer tool schemas on ``POST /v1/compress``; the licensed
-tool-search extension's native tier does, through the turn-hook contract. These
-tests use the reference hook in ``tests/gateway/deferral_hook.py`` (the same
-primitives, tags and header seam the extension uses) and protect what CORE
-promises to such a hook:
+OSS core defers tool schemas on ``POST /v1/compress`` the way ``/v1/messages``
+does (decision D1), but only when the gateway says the upstream takes the
+first-party shape (``gateway.upstream.provider == "anthropic"``). Without
+``gateway.upstream`` it never does, and a hook that declares
+``owns_tool_deferral`` (the licensed tool-search extension's native tier)
+replaces it. Most tests here use the reference hook in
+``tests/gateway/deferral_hook.py`` (the same primitives, tags and header seam
+the extension uses) and protect what CORE promises to such a hook:
 
-* I-PLAIN    - with no hook registered, 12+ Anthropic tools pass through
-               compacted, ``headers`` is ``{}`` and no deferral is named.
+* I-CORE     - with an Anthropic upstream core defers, names it once, books it
+               once and asks for the beta header; it stands down for any other
+               or no upstream and for a hook that owns deferral; hooks see the
+               upstream decision in the ``tool_search_upstream_ok`` tag.
+* I-PLAIN    - with no upstream and no hook registered, 12+ Anthropic tools
+               pass through compacted, ``headers`` is ``{}`` and no deferral is
+               named.
 * I-CARRY    - a hook's deferral reaches ``body.tools``; the hook's
                ``provider_headers`` become the response's ``headers`` with the
                client's ``anthropic-beta`` tokens first and Headroom's
@@ -61,6 +69,7 @@ CLIENT_BETA = "context-1m-2025-08-07"
 DEFERRAL_LABEL = re.compile(r"^tool_search:native_deferral:(\d+)tools:(\d+)tok$")
 OLD_CORE_LABEL = "router:tool_search_deferral"
 CORE_NAMES = ("Bash", "Read")
+ANTHROPIC_UPSTREAM = {"provider": "anthropic"}
 
 
 @pytest.fixture
@@ -171,7 +180,80 @@ def _assert_deferred(data: dict[str, Any], sent_tools: list[dict[str, Any]]) -> 
 
 
 # --------------------------------------------------------------------------- #
-# I-PLAIN: OSS core alone never defers on this path                            #
+# I-CORE: OSS core defers for a first-party upstream                           #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "upstream",
+    [{"provider": "Anthropic"}, {"provider": "anthropic", "base_url": "https://api.anthropic.com"}],
+)
+def test_core_defers_for_an_anthropic_upstream(headroom_client, outcome_spy, upstream) -> None:
+    outcomes = outcome_spy(headroom_client)
+    sent = _body(
+        tools=_many_anthropic_tools(),
+        gateway={"request_headers": {"anthropic-beta": CLIENT_BETA}, "upstream": upstream},
+    )
+    data = compress(headroom_client, sent).json()
+    n_tok = _assert_deferred(data, sent["tools"])
+    assert data["headers"] == {"anthropic-beta": f"{CLIENT_BETA},{BETA_TOKEN}"}
+    tags = outcomes[0].tags
+    assert tags["tool_search_deferred_tokens"] == n_tok
+    assert tags["tool_search_upstream_ok"] is True
+    ledger = [item for item in from_tags(tags) if item["source"] == "tool_search"]
+    assert [item["tokens"] for item in ledger] == [n_tok]
+
+
+def test_hook_after_core_deferral_stands_down(headroom_client, outcome_spy, deferral_hook) -> None:
+    """A hook that does not own deferral runs after core: it sees the search
+    tool, defers nothing more and books nothing, so the saving is counted once."""
+    outcomes = outcome_spy(headroom_client)
+    sent = _body(tools=_many_anthropic_tools(), gateway={"upstream": ANTHROPIC_UPSTREAM})
+    data = compress(headroom_client, sent).json()
+    n_tok = _assert_deferred(data, sent["tools"])
+    assert deferral_hook.request_calls == 1 and deferral_hook.applied == 0
+    ledger = [item for item in from_tags(outcomes[0].tags) if item["source"] == "tool_search"]
+    assert [item["tokens"] for item in ledger] == [n_tok]
+    assert "turn_hook_tools_saved_tokens" not in outcomes[0].tags
+
+
+def test_hook_that_owns_deferral_replaces_core(headroom_client, outcome_spy) -> None:
+    """The extension keeps its own resident set and threshold: core skips."""
+    hook = register(owns_tool_deferral=True)
+    outcomes = outcome_spy(headroom_client)
+    sent = _body(tools=_many_anthropic_tools(), gateway={"upstream": ANTHROPIC_UPSTREAM})
+    n_tok = _assert_deferred(compress(headroom_client, sent).json(), sent["tools"])
+    assert hook.applied == 1
+    ledger = [item for item in from_tags(outcomes[0].tags) if item["source"] == "tool_search"]
+    assert [item["tokens"] for item in ledger] == [n_tok]
+
+
+@pytest.mark.parametrize(
+    ("upstream", "tag"),
+    [
+        (None, None),
+        ({"provider": "bedrock"}, False),
+        ({"base_url": "https://api.anthropic.com"}, False),
+        ({"provider": "anthropic", "base_url": "https://llm-gateway.example.com"}, False),
+    ],
+)
+def test_core_stands_down_for_other_or_no_upstream(
+    headroom_client, outcome_spy, upstream, tag
+) -> None:
+    outcomes = outcome_spy(headroom_client)
+    sent = _body(tools=_many_anthropic_tools(), gateway={"upstream": upstream})
+    _assert_untouched(compress(headroom_client, sent).json(), sent["tools"])
+    assert outcomes[0].tags.get("tool_search_upstream_ok") is tag
+
+
+@pytest.mark.parametrize("upstream", [[], "anthropic", {"provider": 1}, {"base_url": False}])
+def test_invalid_upstream_is_400(headroom_client, upstream: Any) -> None:
+    sent = _body(tools=anthropic_tools(), gateway={"upstream": upstream})
+    assert compress(headroom_client, sent).status_code == 400
+
+
+# --------------------------------------------------------------------------- #
+# I-PLAIN: with no upstream and no hook, nothing defers                        #
 # --------------------------------------------------------------------------- #
 
 
