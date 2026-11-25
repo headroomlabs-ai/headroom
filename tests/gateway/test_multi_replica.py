@@ -230,9 +230,6 @@ async def _yield_loop() -> None:
     await asyncio.sleep(0.01)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="GW-104: session TTL is 600 s; a 1h-cached session is gone at 15 min"
-)
 def test_gw104_a_1h_cached_session_survives_15_minutes_idle(replicas, shared_redis, monkeypatch):
     a, b, _ = replicas
     clock = FakeClock(monkeypatch, replicas)
@@ -244,6 +241,31 @@ def test_gw104_a_1h_cached_session_survives_15_minutes_idle(replicas, shared_red
     turn2 = compress(b, {**_anthropic_body(history2), "config": {"session_id": "conv-104"}}).json()
     assert turn2["messages"][: len(turn1["messages"])] == turn1["messages"]
     assert turn2["session"]["frozen_message_count"] >= len(turn1["messages"])
+
+
+def test_gw104_session_and_ccr_lifetimes_follow_the_cache_ttl(replicas, shared_redis):
+    a = replicas[0]
+
+    def meta_ttl_ms(session_id: str) -> int:
+        body = {**_anthropic_body(history), "config": {"session_id": session_id, "mode": "ccr"}}
+        before = set(shared_redis.keys("headroom:session:*:meta"))
+        assert compress(a, body).status_code == 200
+        (key,) = set(shared_redis.keys("headroom:session:*:meta")) - before
+        return shared_redis.pttl(key)
+
+    def items(n: int) -> list[dict[str, Any]]:  # rows varied enough to get a CCR marker
+        history = anthropic_tool_history()
+        result = {**history[2]["content"][0], "content": big_tool_history(n)[2]["content"]}
+        ask = {"role": "user", "content": [{"type": "text", "text": "summarize"}]}
+        return [*history[:2], {"role": "user", "content": [result]}, ask]
+
+    history = items(200)
+    assert meta_ttl_ms("conv-104-5m") <= 600_000  # 5 min cache: today's 600 s
+    history = _with_1h_marker(items(210))
+    session_ms = meta_ttl_ms("conv-104-1h")
+    assert session_ms > 3_600_000
+    ccr = [k for k in shared_redis.keys("headroom:ccr:*") if shared_redis.pttl(k) > 0]
+    assert ccr and max(shared_redis.pttl(k) for k in ccr) >= session_ms - 5_000
 
 
 @pytest.mark.xfail(

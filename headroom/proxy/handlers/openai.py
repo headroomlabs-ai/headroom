@@ -12056,6 +12056,7 @@ class OpenAIHandlerMixin:
             # provider cache than local state does.
             comp_cache = None
             session_tracker = None
+            _session_cache_ttl: int | None = None
             if session_id:
                 # Namespaced with a NUL separator so sidecar sessions can
                 # never collide with proxy-path session ids: NUL cannot
@@ -12067,8 +12068,17 @@ class OpenAIHandlerMixin:
                 _session_key = f"compress\x00{session_id}"
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
+                # Keep the session as long as the provider keeps its cache: a
+                # 1h-cached Claude Code session idle past the 600 s default
+                # would be recompressed and bust a live cache.
+                if _tracker_provider == "anthropic":
+                    from headroom.transforms.cold_prefix import anthropic_cache_ttl_seconds
+
+                    _session_cache_ttl = anthropic_cache_ttl_seconds(
+                        model_name, messages, body.get("system")
+                    )
                 session_tracker = self.session_tracker_store.get_or_create(
-                    _session_key, _tracker_provider
+                    _session_key, _tracker_provider, _session_cache_ttl
                 )
 
             # A claimed turn prepares its executor-side work here (tokenizer,
@@ -12139,6 +12149,7 @@ class OpenAIHandlerMixin:
                     )
                 try:
                     nonlocal session_tracker
+                    from headroom.cache.compression_store import ccr_ttl_at_least
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
 
                     shared = self.shared_compress_sessions
@@ -12152,6 +12163,7 @@ class OpenAIHandlerMixin:
                             # The key is present (get_or_create above).
                             self.session_tracker_store.install(_session_key, newer)
                             session_tracker = newer
+                    session_tracker.observe_cache_ttl(_session_cache_ttl)
                     seed_restored_compression_cache(session_tracker, comp_cache)
                     prev_original = session_tracker.get_last_original_messages()
                     prev_returned = session_tracker.get_last_forwarded_messages()
@@ -12167,9 +12179,10 @@ class OpenAIHandlerMixin:
                     # which is what lets the router compress the final
                     # message's cache_control tool_result (contract 1).
                     pipeline_kwargs["prefix_replay_guaranteed"] = True
-                    result = pipeline.apply(
-                        messages=prep.pipeline_input, model=model, **pipeline_kwargs
-                    )
+                    with ccr_ttl_at_least(session_tracker.retention_seconds()):
+                        result = pipeline.apply(
+                            messages=prep.pipeline_input, model=model, **pipeline_kwargs
+                        )
                     # Replay last turn's exact returned prefix over any drift
                     # the pipeline introduced — byte-identical is the contract
                     # the caller forwards on.

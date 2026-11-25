@@ -429,7 +429,7 @@ class CompressionStore:
             tool_call_id=tool_call_id,
             query_context=query_context,
             created_at=time.time(),
-            ttl=ttl if ttl is not None else self._default_ttl,
+            ttl=max(ttl if ttl is not None else self._default_ttl, _ttl_floor.get()),
             tool_signature_hash=tool_signature_hash,
             compression_strategy=compression_strategy,
         )
@@ -1261,6 +1261,23 @@ class CompressionStore:
 _request_ccr_store: ContextVar[CompressionStore | None] = ContextVar(
     "headroom_request_ccr_store", default=None
 )
+
+# Lifetime floor for entries stored in this context (see ccr_ttl_at_least).
+_ttl_floor: ContextVar[int] = ContextVar("headroom_ccr_ttl_floor", default=0)
+
+
+@contextmanager
+def ccr_ttl_at_least(seconds: float) -> Iterator[None]:
+    """Entries stored inside this block live at least ``seconds``.
+
+    A compress session's transcript carries CCR markers for as long as the
+    session is kept, so the originals behind them must not expire first."""
+    token = _ttl_floor.set(int(seconds))
+    try:
+        yield
+    finally:
+        _ttl_floor.reset(token)
+
 
 # Global store instance (lazy initialization)
 _compression_store: CompressionStore | None = None
