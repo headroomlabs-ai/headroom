@@ -1,0 +1,292 @@
+"""/v1/compress behind a load balancer: three replicas, one Redis, no affinity.
+
+Each gateway call goes to the next replica (:class:`RoundRobin`), so a turn's
+request half and response half land on different replicas. What already works
+is a plain test; each gap in the parity plan (GW-1xx) is a strict xfail that
+fails today for the reason it names and passes once the gap is closed.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fakeredis")
+pytest.importorskip("lupa")
+
+from tests.gateway import redrive_hook_ext  # noqa: E402
+from tests.gateway.conftest import compress  # noqa: E402
+from tests.gateway.fake_gateway import FakeGateway  # noqa: E402
+from tests.gateway.fake_provider import (  # noqa: E402
+    anthropic_usage,
+    openai_text_response,
+    openai_tool_call_response,
+    openai_usage,
+)
+from tests.gateway.replicas import (  # noqa: E402
+    FakeClock,
+    RoundRobin,
+    forget_local_ccr,
+    share_one_redis,
+)
+from tests.gateway.samples import (  # noqa: E402
+    SYSTEM_PROMPT,
+    anthropic_tool_history,
+    big_tool_history,
+    openai_tools,
+)
+
+CC_1H = {"type": "ephemeral", "ttl": "1h"}
+
+
+@pytest.fixture
+def redis(monkeypatch):
+    return share_one_redis(monkeypatch)
+
+
+@pytest.fixture
+def replicas(redis, make_headroom_client):
+    return [make_headroom_client() for _ in range(3)]
+
+
+@pytest.fixture
+def gateway(replicas, provider_client):
+    def _make(**kwargs: Any) -> FakeGateway:
+        kwargs.setdefault("can_redrive", False)
+        kwargs.setdefault("can_relay_response", True)
+        return FakeGateway(RoundRobin(replicas), provider_client, **kwargs)
+
+    return _make
+
+
+def _anthropic_body(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "system": SYSTEM_PROMPT,
+        "messages": messages,
+    }
+
+
+def _with_1h_marker(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    last = messages[-1]
+    block = {**last["content"][0], "cache_control": CC_1H}
+    return [*messages[:-1], {**last, "content": [block, *last["content"][1:]]}]
+
+
+def _chat(messages: list[dict[str, Any]], session_id: str) -> dict[str, Any]:
+    return {
+        "model": "gpt-4o",
+        "messages": messages,
+        "config": {"session_id": session_id},
+        "gateway": {"can_relay_response": True},
+    }
+
+
+def _relay(client: Any, turn_id: str) -> Any:
+    usage = {
+        "prompt_tokens": 900,
+        "completion_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 800},
+    }
+    return client.post(
+        "/v1/compress/response", json={"turn_id": turn_id, "status": 200, "usage": usage}
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Works today                                                                  #
+# --------------------------------------------------------------------------- #
+
+
+def test_session_prefix_is_byte_stable_over_ten_turns_across_replicas(gateway, replicas):
+    gw = gateway(can_relay_response=False)
+    history = anthropic_tool_history()
+    forwarded: list[list[dict[str, Any]]] = []
+    for n in range(10):
+        result = gw.turn(_anthropic_body(history), "conv-10")
+        assert result.path == "proxy", result.fail_open_reason
+        sent = result.provider_calls[0]["messages"]
+        if forwarded:
+            assert sent[: len(forwarded[-1])] == forwarded[-1], f"turn {n} rewrote the prefix"
+        forwarded.append(sent)
+        history = [
+            *history,
+            {"role": "assistant", "content": [{"type": "text", "text": f"a{n}"}]},
+            {"role": "user", "content": [{"type": "text", "text": f"q{n}"}]},
+        ]
+    assert forwarded[0][2] != history[2]  # the tool result was compressed
+    assert {i for i, _ in gw.headroom.hits} == {0, 1, 2}
+
+
+def test_a_ccr_marker_made_on_one_replica_is_retrieved_on_another(replicas, redis):
+    a, b, _ = replicas
+    body = {"model": "gpt-4o", "messages": big_tool_history(), "config": {"mode": "ccr"}}
+    hashes = compress(a, body).json()["ccr_hashes"]
+    assert hashes and redis.keys("headroom:ccr:*"), "replica A stored no CCR original in Redis"
+    forget_local_ccr()
+    got = [b.post("/v1/retrieve", json={"hash": h}) for h in hashes]
+    assert all(r.status_code == 200 for r in got), [r.text for r in got]
+    assert any("payload-0000-" in r.json()["original_content"] for r in got)
+
+
+def test_redis_flushed_mid_conversation_fails_open(gateway, redis):
+    gw = gateway(can_relay_response=False)
+    history = anthropic_tool_history()
+    gw.turn(_anthropic_body(history), "conv-flush")
+    redis.flushall()
+    history = [*history, {"role": "user", "content": [{"type": "text", "text": "more"}]}]
+    result = gw.turn(_anthropic_body(history), "conv-flush")
+    assert result.compress_status == 200 and result.final_status == 200
+
+
+# --------------------------------------------------------------------------- #
+# Gaps (parity plan section 6b)                                                #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.xfail(
+    strict=True, reason="GW-101: pending turns are per process; relay on B is 404 unknown_turn"
+)
+def test_gw101_usage_relay_on_another_replica_is_booked(replicas, outcome_spy):
+    a, b, _ = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn = compress(a, _chat(big_tool_history(), "conv-101")).json()
+    resp = _relay(b, turn["turn_id"])
+    assert resp.status_code == 200, resp.text
+    outcomes = [o for spy in spies for o in spy]
+    assert [o.output_tokens for o in outcomes] == [7]  # booked once, with the relayed usage
+
+
+@pytest.mark.xfail(strict=True, reason="GW-102: the parked hook lives on A; round 0 on B is 404")
+def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(gateway, fake_provider):
+    redrive_hook_ext.register()
+    fake_provider.script(
+        [
+            openai_tool_call_response(
+                redrive_hook_ext.SEARCH_TOOL_NAME,
+                {"query": "create issue"},
+                openai_usage(300, 8),
+                call_id="call_s1",
+            ),
+            openai_text_response("Issue created.", openai_usage(420, 6, 300), response_id="final"),
+        ]
+    )
+    body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
+    result = gateway(can_redrive=True).turn(body, "conv-102")
+    assert result.path == "loop"
+    assert result.response_half_calls[0].status == 200, result.response_half_calls[0].response
+    assert result.final_response is not None and result.final_response["id"] == "final"
+
+
+@pytest.mark.xfail(strict=True, reason="GW-103: turn TTL is 120 s; a relay at 121 s is 404")
+def test_gw103_a_late_relay_is_still_booked(replicas, outcome_spy, monkeypatch):
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spy = outcome_spy(a)
+    turn = compress(a, _chat(big_tool_history(), "conv-103")).json()
+    clock.advance(121)
+    resp = _relay(a, turn["turn_id"])
+    assert resp.status_code == 200, resp.text
+    assert [o.output_tokens for o in spy] == [7]
+
+
+@pytest.mark.xfail(strict=True, reason="GW-103: no timer sweep; expiry runs only inside a request")
+def test_gw103_pending_turns_expire_without_a_later_request(replicas, outcome_spy, monkeypatch):
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spy = outcome_spy(a)
+    compress(a, _chat(big_tool_history(), "conv-103b"))
+    registry = a.app.state.proxy.gateway_turns
+    assert len(registry) == 1
+    clock.advance(registry.ttl_seconds + 1)
+    # Give a background sweeper a few loop iterations (0.2 s at most).
+    for _ in range(20):
+        a.portal.call(_yield_loop)
+    assert len(registry) == 0 and len(spy) == 1
+
+
+async def _yield_loop() -> None:
+    import asyncio
+
+    await asyncio.sleep(0.01)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="GW-104: session TTL is 600 s; a 1h-cached session is gone at 15 min"
+)
+def test_gw104_a_1h_cached_session_survives_15_minutes_idle(replicas, redis, monkeypatch):
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    history = _with_1h_marker(anthropic_tool_history())
+    turn1 = compress(a, {**_anthropic_body(history), "config": {"session_id": "conv-104"}}).json()
+    clock.advance(15 * 60)
+    assert redis.keys("headroom:session:*:meta"), "session expired from Redis"
+    history2 = [*history, {"role": "user", "content": [{"type": "text", "text": "next"}]}]
+    turn2 = compress(b, {**_anthropic_body(history2), "config": {"session_id": "conv-104"}}).json()
+    assert turn2["messages"][: len(turn1["messages"])] == turn1["messages"]
+    assert turn2["session"]["frozen_message_count"] >= len(turn1["messages"])
+
+
+@pytest.mark.xfail(
+    strict=True, reason="GW-105: session locks are per process; B runs while A holds the turn"
+)
+def test_gw105_same_session_turns_on_two_replicas_are_serialized(replicas, monkeypatch):
+    a, b, _ = replicas
+    compress(a, _chat(big_tool_history(), "conv-105"))
+    shared = a.app.state.proxy.shared_compress_sessions
+    entered, release = threading.Event(), threading.Event()
+    real_publish = shared.publish
+
+    def held_publish(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        release.wait(5)
+        real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(shared, "publish", held_publish)
+    history = [*big_tool_history(), {"role": "user", "content": "go"}]
+    answers: dict[str, Any] = {}
+    run_a = threading.Thread(
+        target=lambda: answers.__setitem__("a", compress(a, _chat(history, "conv-105")))
+    )
+    run_a.start()
+    assert entered.wait(5)
+    run_b = threading.Thread(
+        target=lambda: answers.__setitem__("b", compress(b, _chat(history, "conv-105")))
+    )
+    run_b.start()
+    run_b.join(1)
+    b_finished_while_a_held = not run_b.is_alive()
+    release.set()
+    run_a.join(5)
+    run_b.join(5)
+    b_resp = answers["b"]
+    assert (
+        b_resp.status_code == 503 and "retry-after" in b_resp.headers
+    ) or not b_finished_while_a_held
+
+
+@pytest.mark.xfail(strict=True, reason="GW-109: apply_session_usage updates A's tracker only")
+def test_gw109_cache_confirmation_on_a_is_published_for_other_replicas(replicas, redis):
+    # What /v1/usage already does (tests/test_compress_session_shared.py): the
+    # confirmed tracker is written back to Redis, so the next replica reads it.
+    a = replicas[0]
+    history = anthropic_tool_history()
+    turn = compress(
+        a,
+        {
+            **_anthropic_body(history),
+            "config": {"session_id": "conv-109"},
+            "gateway": {"can_relay_response": True},
+        },
+    ).json()
+    (meta_key,) = redis.keys("headroom:session:*:meta")
+    token = redis.hget(meta_key, "t")
+    usage = anthropic_usage(100, 5, cache_read=0, cache_write=40_000)
+    done = a.post(
+        "/v1/compress/response", json={"turn_id": turn["turn_id"], "status": 200, "usage": usage}
+    ).json()
+    assert done["usage_applied"] is True
+    assert redis.hget(meta_key, "t") != token, "A did not publish the confirmed state"
