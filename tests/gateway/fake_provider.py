@@ -287,6 +287,11 @@ class PrefixCacheEmulator:
     up to and including the LAST segment carrying ``cache_control`` (nothing
     without a marker) and bills the stored-but-not-read part as a write; OpenAI
     (chat and Responses) caches automatically, so the whole request is stored.
+
+    Simplifications: a read needs no breakpoint covering it (Anthropic reads at
+    a breakpoint, looking back ~20 blocks), there is no 1024-token minimum and
+    no 128-token granularity (OpenAI), no TTL or eviction, and tokens are
+    estimated as 4 bytes of canonical JSON each.
     """
 
     def __init__(self) -> None:
@@ -549,6 +554,8 @@ class FakeProvider:
             scripted = ScriptedResponse(cached, scripted.status, scripted.headers)
         response_headers = {k.lower(): v for k, v in scripted.headers.items()}
         if call.stream and scripted.status == 200:
+            if path.endswith(OPENAI_RESPONSES_PATH):
+                raise NotImplementedError("FakeProvider does not stream /v1/responses")
             if path.endswith(ANTHROPIC_MESSAGES_PATH):
                 content = render_anthropic_sse(scripted.body)
             else:

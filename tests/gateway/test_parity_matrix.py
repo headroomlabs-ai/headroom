@@ -10,6 +10,11 @@ Passing cells are ordinary tests. Every known gap (ids from the gateway parity
 plan, section 6b) is one ``xfail(strict=True)`` test asserting the DESIRED
 behaviour of ``/v1/compress``: fixing the gap turns it into an unexpected pass,
 which strict mode reports, so the marker must be removed with the fix.
+
+The chat/session cell overlaps ``test_parity_proxy_vs_gateway.py`` on purpose:
+that test pins the outcome numbers (provider usage, cache reads, tokens_saved)
+against scripted usage; this matrix measures cache-read share and prefix
+stability from the emulator, which scripted usage cannot show.
 """
 
 from __future__ import annotations
@@ -72,11 +77,18 @@ def _user(text: str) -> dict[str, Any]:
     return {"role": "user", "content": [{"type": "text", "text": text, "cache_control": CC}]}
 
 
+def _anthropic_history() -> list[dict[str, Any]]:
+    """``anthropic_tool_history`` carrying the same tool output as the other shapes."""
+    history = anthropic_tool_history()
+    history[-1]["content"][-1]["content"] = big_tool_history()[2]["content"]
+    return history
+
+
 def anthropic_turns() -> list[dict[str, Any]]:
     """Claude Code's pattern: the breakpoint rides the newest user block."""
-    history = anthropic_tool_history()
+    history = _anthropic_history()
     history[-1]["content"][-1]["cache_control"] = CC
-    t2 = [*anthropic_tool_history(), {"role": "assistant", "content": "Listed."}, _user("Sort.")]
+    t2 = [*_anthropic_history(), {"role": "assistant", "content": "Listed."}, _user("Sort.")]
     t3 = [*t2[:-1], {**t2[-1], "content": [{"type": "text", "text": "Sort."}]}]
     t3 += [{"role": "assistant", "content": "Sorted."}, _user("Top 3?")]
     base = {"model": CLAUDE, "system": SYSTEM_PROMPT, "tools": anthropic_tools(), "max_tokens": 64}
@@ -146,21 +158,12 @@ def app_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         yield client
 
 
-def _outcomes(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    outcomes: list[Any] = []
-
-    async def _spy(outcome: Any, *a: Any, **k: Any) -> None:
-        outcomes.append(outcome)
-
-    monkeypatch.setattr(client.app.state.proxy, "_record_request_outcome", _spy)
-    return outcomes
-
-
 def run_proxy_door(
-    client: TestClient, path: str, session: str | None, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, path: str, session: str | None, outcomes: list[Any]
 ) -> DoorRun:
+    """``outcomes``: the ``outcome_spy`` list attached to ``client``."""
     provider = FakeProvider(prefix_cache=True)
-    outcomes = _outcomes(client, monkeypatch)
+    del outcomes[:]
 
     def _bridge(request: httpx.Request) -> httpx.Response:
         reply = provider.handle(path, json.loads(request.content), dict(request.headers))
@@ -203,6 +206,15 @@ def _items(path: str, body: dict[str, Any]) -> list[Any]:
     return list(body.get("input" if path == OPENAI_RESPONSES_PATH else "messages") or [])
 
 
+def tail_chars(path: str, body: dict[str, Any]) -> int:
+    """Size of the big tool output (item 2 in every workload) as forwarded."""
+    item = _items(path, body)[2]
+    if path == OPENAI_RESPONSES_PATH:
+        return len(item["output"])
+    content = item["content"]
+    return len(content if isinstance(content, str) else content[-1]["content"])
+
+
 def prefix_stable(path: str, run: DoorRun) -> bool:
     """Every turn forwards the previous turn's items unchanged (markers ignored)."""
     for prev, nxt in zip(run.bodies, run.bodies[1:]):
@@ -223,7 +235,7 @@ MODES = {"stateless": None, "session": "matrix", "session+hook": "matrix-hook"}
 
 GW202 = "GW-202: stateless /v1/compress skips the cache_control-marked tail tool_result"
 CELLS = [
-    pytest.param(p, m, marks=pytest.mark.xfail(strict=True, reason=GW202))
+    pytest.param(p, m, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=GW202))
     if (p, m) == (ANTHROPIC_MESSAGES_PATH, "stateless")
     else (p, m)
     for p in WORKLOADS
@@ -246,16 +258,18 @@ def _sorted_tools(body: dict[str, Any]) -> str:
 
 
 @pytest.mark.parametrize(("path", "mode"), CELLS)
-def test_doors_forward_the_same_cache_stable_turns(app_client, monkeypatch, path, mode) -> None:
+def test_doors_forward_the_same_cache_stable_turns(app_client, outcome_spy, path, mode) -> None:
     if mode == "session+hook":
         fold_only_hook.register()
-    proxy = run_proxy_door(app_client, path, MODES[mode], monkeypatch)
+    proxy = run_proxy_door(app_client, path, MODES[mode], outcome_spy(app_client))
     gateway = run_gateway_door(app_client, path, MODES[mode])
+    raw_tail = tail_chars(path, WORKLOADS[path]()[0])
 
     for run in (proxy, gateway):
         assert prefix_stable(path, run)
         assert all(share >= 0.9 for share in run.read_share[1:]), run.read_share
-        assert _labelled(run.transforms[0], "smart_crusher"), run.transforms[0]
+        # Compression really happened on turn 1, not just a label.
+        assert tail_chars(path, run.bodies[0]) < raw_tail // 2, run.transforms[0]
         assert all(_labelled(t, "tool_schema_compaction") for t in run.transforms)
         if mode == "session+hook":
             assert _labelled(run.transforms[0], "turn_hook"), run.transforms[0]
@@ -298,22 +312,31 @@ def _spy_pipeline(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return seen
 
 
-@pytest.mark.xfail(strict=True, reason="GW-201: no automatic session id on /v1/compress")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-201: no automatic session id on /v1/compress"
+)
 def test_gw201_claude_code_session_header_starts_a_session(app_client) -> None:
     resp = compress(app_client, _anthropic_body(), headers={"x-claude-code-session-id": "cc-1"})
     assert resp.status_code == 200, resp.text
     assert "session" in resp.json()
 
 
-@pytest.mark.xfail(strict=True, reason=GW202)
-def test_gw202_stateless_affinity_turn_compresses_the_marked_tail(app_client) -> None:
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=GW202)
+def test_gw202_stateless_affinity_turn_compresses_the_marked_tail(app_client, outcome_spy) -> None:
+    path = ANTHROPIC_MESSAGES_PATH
+    proxy_tail = tail_chars(
+        path, run_proxy_door(app_client, path, None, outcome_spy(app_client)).bodies[0]
+    )
     sent = _anthropic_body(gateway={"session_affinity": True, "can_relay_response": True})
-    data = compress(app_client, sent).json()
-    raw = sent["messages"][-1]["content"][-1]["content"]
-    assert len(data["body"]["messages"][-1]["content"][-1]["content"]) < len(raw) // 2
+    assert proxy_tail < tail_chars(path, sent) // 2  # the proxy door compresses it
+    assert tail_chars(path, compress(app_client, sent).json()["body"]) == proxy_tail
 
 
-@pytest.mark.xfail(strict=True, reason="GW-203: no user-query context passed to the pipeline")
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="GW-203: no user-query context passed to the pipeline",
+)
 def test_gw203_pipeline_gets_the_user_query(app_client, monkeypatch) -> None:
     seen = _spy_pipeline(monkeypatch)
     body = {**chat_turns()[1], "gateway": {}}
@@ -321,7 +344,9 @@ def test_gw203_pipeline_gets_the_user_query(app_client, monkeypatch) -> None:
     assert seen and seen[-1].get("context") == "Sort."
 
 
-@pytest.mark.xfail(strict=True, reason="GW-204: no idle_seconds / cache_ttl inputs")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-204: no idle_seconds / cache_ttl inputs"
+)
 def test_gw204_pipeline_gets_idle_and_cache_ttl(app_client, monkeypatch) -> None:
     seen = _spy_pipeline(monkeypatch)
     for body in anthropic_turns()[:2]:
@@ -330,7 +355,9 @@ def test_gw204_pipeline_gets_idle_and_cache_ttl(app_client, monkeypatch) -> None
     assert "idle_seconds" in seen[-1] and "cache_ttl_seconds" in seen[-1], sorted(seen[-1])
 
 
-@pytest.mark.xfail(strict=True, reason="GW-205: pipeline-extension stages not emitted")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-205: pipeline-extension stages not emitted"
+)
 def test_gw205_compress_emits_input_compressed_and_pre_send() -> None:
     from headroom.pipeline import PipelineStage
 
@@ -346,7 +373,11 @@ def test_gw205_compress_emits_input_compressed_and_pre_send() -> None:
     assert PipelineStage.INPUT_COMPRESSED in stages and PipelineStage.PRE_SEND in stages, stages
 
 
-@pytest.mark.xfail(strict=True, reason="GW-206: no cache breakpoint on unmarked Anthropic bodies")
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="GW-206: no cache breakpoint on unmarked Anthropic bodies",
+)
 def test_gw206_unmarked_anthropic_body_gets_a_breakpoint(app_client) -> None:
     sent = {**_anthropic_body(), "messages": anthropic_tool_history()}
     sent["config"] = {"session_id": "gw206"}
@@ -364,21 +395,29 @@ def _ccr_history() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.xfail(strict=True, reason="GW-207: no ccr_retrieve history repair")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-207: no ccr_retrieve history repair"
+)
 def test_gw207_ccr_retrieve_history_is_neutralized(app_client) -> None:
     body = compress(app_client, {**_anthropic_body(), "messages": _ccr_history()}).json()["body"]
     assert "headroom_retrieve" not in json.dumps(body["messages"])
 
 
-@pytest.mark.xfail(strict=True, reason="GW-207: no tool_search reference repair")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-207: no tool_search reference repair"
+)
 def test_gw207_reference_to_a_typed_search_tool_is_dropped(app_client) -> None:
     search = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
     poison = {"type": "tool_reference", "name": "tool_search_tool_regex"}
     sent = {**_anthropic_body(), "tools": [search, poison, *anthropic_tools()]}
-    assert poison not in compress(app_client, sent).json()["body"]["tools"]
+    tools = compress(app_client, sent).json()["body"]["tools"]
+    assert poison not in tools
+    assert search in tools and len(tools) == len(sent["tools"]) - 1
 
 
-@pytest.mark.xfail(strict=True, reason="GW-208: no output steering on Responses bodies")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-208: no output steering on Responses bodies"
+)
 def test_gw208_responses_body_is_steered(make_headroom_client, monkeypatch) -> None:
     from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL
 
@@ -388,21 +427,27 @@ def test_gw208_responses_body_is_steered(make_headroom_client, monkeypatch) -> N
     assert STEERING_SENTINEL in json.dumps(body.get("instructions"))
 
 
-@pytest.mark.xfail(strict=True, reason="GW-209: config.optimize=false ignored")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-209: config.optimize=false ignored"
+)
 def test_gw209_optimize_false_forwards_untouched(app_client) -> None:
     sent = {**chat_turns()[0], "config": {"optimize": False}, "gateway": {}}
     data = compress(app_client, sent).json()
     assert data["transforms_applied"] == [] and data["body"]["messages"] == sent["messages"]
 
 
-@pytest.mark.xfail(strict=True, reason="GW-209: x-headroom-mode: passthrough ignored")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-209: x-headroom-mode: passthrough ignored"
+)
 def test_gw209_passthrough_header_forwards_untouched(app_client) -> None:
     sent = {**chat_turns()[0], "gateway": {}}
     data = compress(app_client, sent, headers={"x-headroom-mode": "passthrough"}).json()
     assert data["transforms_applied"] == [] and data["body"]["messages"] == sent["messages"]
 
 
-@pytest.mark.xfail(strict=True, reason="GW-210: no OSS native tool deferral on /v1/compress")
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-210: no OSS native tool deferral on /v1/compress"
+)
 def test_gw210_many_anthropic_tools_get_deferred(app_client) -> None:
     tools = [
         {"name": f"mcp__svc__tool_{i:02d}", "description": f"Tool {i}.", "input_schema": {}}
@@ -410,6 +455,8 @@ def test_gw210_many_anthropic_tools_get_deferred(app_client) -> None:
     ]
     body = compress(app_client, {**_anthropic_body(), "tools": tools}).json()["body"]
     assert any(t.get("defer_loading") for t in body["tools"])
+    names = {t.get("name") for t in body["tools"]}
+    assert {t["name"] for t in tools} <= names  # deferred, never dropped
 
 
 class _IdleRedriveHook:
@@ -425,7 +472,11 @@ class _IdleRedriveHook:
         return None
 
 
-@pytest.mark.xfail(strict=True, reason="GW-107: re-drive armed by hook installation, not per turn")
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="GW-107: re-drive armed by hook installation, not per turn",
+)
 def test_gw107_turn_no_hook_will_redrive_carries_no_redrive(app_client) -> None:
     from headroom.proxy.turn_hooks import register_turn_hook
 
@@ -435,9 +486,11 @@ def test_gw107_turn_no_hook_will_redrive_carries_no_redrive(app_client) -> None:
     assert "redrive" not in compress(app_client, sent).json()["obligations"]
 
 
-@pytest.mark.xfail(strict=True, reason="GW-108: no conversation_key on compress outcomes")
-def test_gw108_session_outcomes_carry_a_conversation_key(app_client, monkeypatch) -> None:
-    outcomes = _outcomes(app_client, monkeypatch)
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="GW-108: no conversation_key on compress outcomes"
+)
+def test_gw108_session_outcomes_carry_a_conversation_key(app_client, outcome_spy) -> None:
+    outcomes = outcome_spy(app_client)
     run_gateway_door(app_client, OPENAI_RESPONSES_PATH, "gw108")
     assert len(outcomes) == 3
     assert outcomes[-1].conversation_key is not None
