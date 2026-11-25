@@ -1824,6 +1824,19 @@ def seed_restored_compression_cache(tracker: Any, comp_cache: Any) -> None:
         )
 
 
+def _max_trackers() -> int:
+    """``HEADROOM_SESSION_TRACKER_MAX`` (default 2000): live trackers per process.
+
+    Each holds two copies of its conversation's last transcript, so this
+    bounds the memory session state can take when every gateway conversation
+    is a session."""
+    try:
+        return max(1, int(os.environ.get("HEADROOM_SESSION_TRACKER_MAX", "2000")))
+    except ValueError:
+        logger.warning("HEADROOM_SESSION_TRACKER_MAX is not an integer; using 2000")
+        return 2000
+
+
 class SessionTrackerStore:
     """Manages PrefixCacheTracker instances across sessions.
 
@@ -1896,6 +1909,11 @@ class SessionTrackerStore:
             tracker._last_activity = time.time()
             return tracker
 
+        if len(self._trackers) >= _max_trackers():
+            # Bounded like the compression caches: the least recently active
+            # tracker goes, costing that conversation one cold turn.
+            idlest = min(self._trackers, key=lambda key: self._trackers[key]._last_activity)
+            self._discard_tracker(idlest)
         tracker = PrefixCacheTracker(provider, self._default_config)
         tracker.observe_cache_ttl(cache_ttl_seconds)
         tracker._idle_seconds_at_fetch = 0.0

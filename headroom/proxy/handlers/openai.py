@@ -376,12 +376,17 @@ def _first_user_message(body: dict[str, Any]) -> Any:
     return None
 
 
-def _derived_compress_session_id(request: Any, body: dict[str, Any], model: str) -> str | None:
+def _derived_compress_session_id(
+    request: Any, body: dict[str, Any], model: str, *, affinity: bool
+) -> str | None:
     """A ``/v1/compress`` session id for a gateway turn that sent none.
 
     Claude Code stamps ``x-claude-code-session-id`` on every request of a
     session, so a gateway that forwards client headers gets session mode (the
-    frozen, byte-replayed prefix) the way the proxy door does. The header is
+    frozen, byte-replayed prefix) the way the proxy door does. A gateway that
+    declares ``session_affinity: true`` gets it without the header: it pins
+    the conversation to this replica (or shares the session store), which is
+    what replaying earlier turns needs. The header is
     shared by a session's subagents and is client-chosen, so it is never the
     key on its own: the id hashes the caller scope (:func:`_compress_caller_scope`),
     model, system prompt, the tools that count toward the prompt-cache key,
@@ -392,12 +397,14 @@ def _derived_compress_session_id(request: Any, body: dict[str, Any], model: str)
     and opening message) cannot blend: a turn whose transcript does not
     extend the session's stored one resets the session first (see
     ``handle_compress``). Returns ``None`` (stay stateless) without a usable
-    header or caller scope.
+    header or declared affinity, or without a caller scope.
     """
     from headroom.cache.prefix_tracker import cache_key_tools, segment_fingerprint
 
     header = request.headers.get("x-claude-code-session-id")
     if not isinstance(header, str) or not header.strip() or len(header) > 256:
+        header = None
+    if header is None and not affinity:
         return None
     scope = _compress_caller_scope(request)
     if scope is None:
@@ -412,6 +419,50 @@ def _derived_compress_session_id(request: Any, body: dict[str, Any], model: str)
     ]
     digest = hashlib.sha256(json.dumps(material, ensure_ascii=False).encode("utf-8", "ignore"))
     return "derived-" + digest.hexdigest()[:32]
+
+
+# How many forks of one derived id a conversation follows before it settles
+# for the last one (whose turn then resets on divergence).
+_DERIVED_FORK_DEPTH = 4
+
+
+def _derived_session_fork(
+    session_id: str, messages: list[dict[str, Any]], stored_history: Any
+) -> str:
+    """The derived session this transcript belongs to: ``session_id`` itself,
+    or a fork of it when another conversation already holds that id.
+
+    ``stored_history(session_id)`` returns the original messages the session
+    last recorded (empty when it has none). A transcript that does not extend
+    them is a different conversation behind the same derived id (an identical
+    opening turn); it moves to a fork keyed by its own messages up to the
+    first one that differs. That prefix never changes for either
+    conversation, so every turn, on any replica, finds the same fork, and the
+    two keep their frozen prefixes instead of resetting each other. This runs
+    before the session's locks, so it is advisory: the turn re-checks under
+    the locks and resets on a divergence it still finds.
+    """
+    from headroom.cache.prefix_tracker import (
+        RELATION_DIVERGED,
+        classify_history_relation,
+        segment_fingerprint,
+    )
+
+    for _ in range(_DERIVED_FORK_DEPTH):
+        stored = stored_history(session_id)
+        if not stored or classify_history_relation(messages, stored).kind != RELATION_DIVERGED:
+            return session_id
+        differs = next(
+            (
+                i
+                for i, (ours, theirs) in enumerate(zip(messages, stored))
+                if segment_fingerprint(ours) != segment_fingerprint(theirs)
+            ),
+            min(len(messages), len(stored)) - 1,
+        )
+        material = f"{session_id}\x00{segment_fingerprint(messages[: differs + 1])}"
+        session_id = "derived-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    return session_id
 
 
 def _codex_ws_compression_timeout_seconds() -> float:
@@ -12016,11 +12067,21 @@ class OpenAIHandlerMixin:
             ).lower() in ("1", "true"):
                 session_id = request.headers.get("x-headroom-session-id")
             # A gateway turn (a claimed contract: it forwards the returned body
-            # verbatim and retries a 503) from Claude Code runs in session
-            # mode, as on the proxy door. Legacy callers and user-message
-            # rewrites (refused in session mode below) stay stateless.
+            # verbatim and retries a 503) from Claude Code, or from a gateway
+            # that declares session affinity, runs in session mode, as on the
+            # proxy door. The affinity default does not count: only an
+            # explicit ``true`` says the gateway pins the conversation. Legacy
+            # callers and user-message rewrites (refused in session mode
+            # below) stay stateless.
             if session_id is None and _turn is not None and not compress_user_messages:
-                session_id = _derived_compress_session_id(request, body, model_name)
+                _gateway_block = body.get("gateway")
+                session_id = _derived_compress_session_id(
+                    request,
+                    body,
+                    model_name,
+                    affinity=isinstance(_gateway_block, dict)
+                    and _gateway_block.get("session_affinity") is True,
+                )
                 derived_session = session_id is not None
             if session_id is not None and (
                 not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 256
@@ -12151,6 +12212,17 @@ class OpenAIHandlerMixin:
             comp_cache = None
             session_tracker = None
             _session_cache_ttl: int | None = None
+            if derived_session:
+
+                def _stored_history(candidate: str) -> Any:
+                    key = f"compress\x00{candidate}"
+                    tracker = self.session_tracker_store.peek(key)
+                    shared = self.shared_compress_sessions
+                    if shared is not None:
+                        tracker = shared.fetch(self.session_tracker_store, key, tracker) or tracker
+                    return tracker.get_last_original_messages() if tracker is not None else None
+
+                session_id = _derived_session_fork(session_id, messages, _stored_history)
             if session_id:
                 # Namespaced with a NUL separator so sidecar sessions can
                 # never collide with proxy-path session ids: NUL cannot
@@ -12268,32 +12340,42 @@ class OpenAIHandlerMixin:
                     session_tracker.observe_cache_ttl(_session_cache_ttl)
                     prev_original = session_tracker.get_last_original_messages()
                     prev_returned = session_tracker.get_last_forwarded_messages()
+                    # Under both session locks: a derived session whose stored
+                    # history this transcript does not extend (a fork race, or
+                    # a tracker that expired before its compression cache)
+                    # starts over, so nothing learned for another conversation
+                    # is replayed. The turn runs on an empty cache and the
+                    # session's own is cleared only when the turn records, so
+                    # a timed-out turn leaves it as it was.
                     reset = False
-                    if derived_session and prev_original:
+                    if derived_session:
                         from headroom.cache.prefix_tracker import (
                             RELATION_DIVERGED,
                             classify_history_relation,
                         )
 
-                        if (
-                            classify_history_relation(messages, prev_original).kind
-                            == RELATION_DIVERGED
-                        ):
-                            # A derived id can collide (identical opening turn,
-                            # another conversation): start over rather than
-                            # replay anything learned from the other one.
-                            logger.info(
-                                "[compress:%s] transcript does not extend the "
-                                "session's; resetting its replay state",
-                                session_id,
+                        if prev_original:
+                            reset = (
+                                classify_history_relation(messages, prev_original).kind
+                                == RELATION_DIVERGED
                             )
-                            comp_cache.clear()
-                            prev_original = prev_returned = None
-                            reset = True
-                    if not reset:
+                        else:
+                            reset = comp_cache.get_stats()["entries"] > 0
+                    turn_cache = comp_cache
+                    if reset:
+                        from headroom.cache.compression_cache import CompressionCache
+
+                        logger.info(
+                            "[compress:%s] transcript does not extend the session's; "
+                            "resetting its replay state",
+                            session_id,
+                        )
+                        turn_cache = CompressionCache()
+                        prev_original = prev_returned = None
+                    else:
                         seed_restored_compression_cache(session_tracker, comp_cache)
                     prep = prepare_turn(
-                        comp_cache,
+                        turn_cache,
                         messages,
                         policy=FREEZE_POLICY_REPLAYABLE,
                         explicit_frozen=frozen_message_count,
@@ -12368,6 +12450,8 @@ class OpenAIHandlerMixin:
                                 f"session turn for {session_id!r} finished after its deadline; "
                                 "nothing recorded"
                             )
+                        if reset:
+                            comp_cache.clear()
                         comp_cache.update_from_result(messages, final)
                         # Record this turn's result as the new "last returned"
                         # — the sidecar equivalent of "last forwarded",

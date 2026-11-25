@@ -233,14 +233,7 @@ MODES = {"stateless": None, "session": "matrix", "session+hook": "matrix-hook"}
 # The matrix                                                                   #
 # --------------------------------------------------------------------------- #
 
-GW202 = "GW-202: stateless /v1/compress skips the cache_control-marked tail tool_result"
-CELLS = [
-    pytest.param(p, m, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=GW202))
-    if (p, m) == (ANTHROPIC_MESSAGES_PATH, "stateless")
-    else (p, m)
-    for p in WORKLOADS
-    for m in MODES
-]
+CELLS = [(p, m) for p in WORKLOADS for m in MODES]
 # Same bytes, different counting: chat runs ~71 tokens apart in every mode
 # (tokenizer scale and tool accounting differ per door; see the 1:1 parity test).
 TOKENS_TOLERANCE_ABS = 96
@@ -318,7 +311,6 @@ def test_gw201_claude_code_session_header_starts_a_session(app_client) -> None:
     assert "session" in resp.json()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=GW202)
 def test_gw202_stateless_affinity_turn_compresses_the_marked_tail(app_client, outcome_spy) -> None:
     path = ANTHROPIC_MESSAGES_PATH
     proxy_tail = tail_chars(
