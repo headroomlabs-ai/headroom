@@ -1123,8 +1123,7 @@ class RequestTransformer:
             # Only hooks that ran can re-drive, and with redrive allowed every
             # hook ran; a fold-only (stream_safe) hook never comes back.
             redrive_armed = self.caps.redrive_allowed and any(
-                getattr(h, "on_response", None) is not None and not getattr(h, "stream_safe", False)
-                for h in hooks
+                _hook_needs_redrive(h, ctx) for h in hooks
             )
 
         # History repair last: nothing past this point may change the tools
@@ -1149,6 +1148,19 @@ class RequestTransformer:
             system=ctx.system,
         )
         return messages
+
+
+def _hook_needs_redrive(hook: Any, ctx: TurnContext) -> bool:
+    """Whether ``hook`` needs this turn's response half to re-drive the model.
+
+    A hook that declares re-drive per turn (``declares_redrive``) needs it only
+    when its ``on_request`` called ``ctx.request_redrive``; any other buffered
+    hook with an ``on_response`` is assumed to need it on every turn."""
+    if getattr(hook, "on_response", None) is None or getattr(hook, "stream_safe", False):
+        return False
+    if not getattr(hook, "declares_redrive", False):
+        return True
+    return getattr(hook, "name", type(hook).__name__) in ctx.redrive_requests
 
 
 def _safe_count(counter: Callable[[Any], int] | None, value: Any) -> int | None:

@@ -439,6 +439,26 @@ def test_redrive_hook_tools_delta_is_reported(headroom_client) -> None:
     assert re.match(r"^turn_hook:tools:\d+tok$", tags[0])
 
 
+@pytest.mark.parametrize(
+    ("declares", "shrinks", "armed"),
+    [
+        (True, False, False),  # declared, did nothing this turn: no re-drive
+        (True, True, True),  # declared and shrank: re-drive
+        (False, False, True),  # legacy hook: armed on every turn, as before
+    ],
+)
+def test_redrive_armed_per_turn(
+    headroom_client, declares: bool, shrinks: bool, armed: bool
+) -> None:
+    """I-OBLIG: a hook that declares re-drive per turn arms it only on turns it
+    asked for; a hook that does not declare keeps arming every buffered turn."""
+    redrive_hook_ext.register(declares_redrive=declares)
+    tools = openai_tools(deferred_prefix="deferred_" if shrinks else "kept_")
+    sent = _body(gateway={"can_redrive": True, "session_affinity": True}, tools=tools)
+    data = compress(headroom_client, sent).json()
+    assert ("redrive" in data["obligations"]) is armed, data["obligations"]
+
+
 def test_session_mode_replays_hook_output(headroom_client) -> None:
     """I-BODY in session mode: the hook-rewritten messages are what the gateway
     forwards, so they must be what turn 2 replays byte-for-byte."""
