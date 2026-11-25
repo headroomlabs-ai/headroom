@@ -490,6 +490,8 @@ async def _book_usage_correction(handler: Any, outcome: RequestOutcome) -> None:
     request itself was booked when its turn expired, so no request, failure,
     beacon, request-log or savings counter moves; a failed late call adds
     nothing (the provider billed nothing)."""
+    from headroom.proxy.project_context import get_current_project
+
     if outcome.status_code >= 400:
         return
     billed = outcome.provider_input_tokens
@@ -497,6 +499,9 @@ async def _book_usage_correction(handler: Any, outcome: RequestOutcome) -> None:
     if record is not None:
         await record(
             outcome.provider,
+            model=outcome.model,
+            project=outcome.project or get_current_project(),
+            client=outcome.client,
             input_tokens=billed,
             output_tokens=outcome.output_tokens,
             cache_read_tokens=outcome.cache_read_tokens,

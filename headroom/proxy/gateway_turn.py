@@ -886,6 +886,7 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
         "provider": draft.provider,
         "model": draft.model,
         "client": draft.client,
+        "project": draft.project,
     }
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None and shared.bury(turn.turn_id, tombstone):
@@ -930,6 +931,7 @@ async def book_late_relay(
             tokens_saved=0,
             attempted_input_tokens=0,
             client=tombstone.get("client"),
+            project=tombstone.get("project"),
             usage_correction=True,
         )
         await proxy._record_request_outcome(

@@ -402,6 +402,7 @@ class PersistentMetricsState:
         output_tokens: int,
         attempted_input_tokens: int,
         tokens_saved: int,
+        requests: int = 1,
     ) -> None:
         name = self._model_name(model)
         models = self._state["models"]
@@ -410,7 +411,7 @@ class PersistentMetricsState:
             if name == "other"
             else models["tracked"].setdefault(name, _model_entry())
         )
-        entry["requests"] += 1
+        entry["requests"] += requests
         entry["input_tokens"] += input_tokens
         entry["output_tokens"] += output_tokens
         entry["attempted_input_tokens"] += attempted_input_tokens
@@ -441,8 +442,13 @@ class PersistentMetricsState:
         savings_basis: Any = None,
         cache_savings_usd: Any = 0.0,
         waste_signals: dict[str, Any] | None = None,
+        count_request: bool = True,
     ) -> None:
-        """Accumulate one completed top-level request after coercing all deltas."""
+        """Accumulate one completed top-level request after coercing all deltas.
+
+        ``count_request=False`` adds tokens and cost that belong to a request
+        already counted (a late gateway usage relay): no request counters move."""
+        n = int(count_request)
 
         timestamp = self._record_activity()
         input_delta = _coerce_int(input_tokens)
@@ -453,10 +459,11 @@ class PersistentMetricsState:
         stack_label = _label(stack)
 
         requests = self._state["requests"]
-        requests["total"] += 1
-        requests["cached"] += int(bool(cached))
-        self._increment_count(requests["by_provider"], provider_label, MAX_PROVIDER_VALUES)
-        if record_stack:
+        requests["total"] += n
+        requests["cached"] += n * int(bool(cached))
+        if count_request:
+            self._increment_count(requests["by_provider"], provider_label, MAX_PROVIDER_VALUES)
+        if record_stack and count_request:
             self._increment_count(requests["by_stack"], stack_label, MAX_STACK_VALUES)
 
         tokens = self._state["tokens"]
@@ -466,14 +473,15 @@ class PersistentMetricsState:
         tokens["saved"] += saved_delta
 
         cache = self._state["prefix_cache"]
-        cache["requests"] += 1
-        cache["hit_requests"] += int(bool(cached))
+        cache["requests"] += n
+        cache["hit_requests"] += n * int(bool(cached))
         cache["cache_read_tokens"] += _coerce_int(cache_read_tokens)
         cache["cache_write_tokens"] += _coerce_int(cache_write_tokens)
         cache["cache_write_5m_tokens"] += _coerce_int(cache_write_5m_tokens)
         cache["cache_write_1h_tokens"] += _coerce_int(cache_write_1h_tokens)
         cache["uncached_input_tokens"] += _coerce_int(uncached_input_tokens)
-        self._increment_count(cache["by_provider"], provider_label, MAX_PROVIDER_VALUES)
+        if count_request:
+            self._increment_count(cache["by_provider"], provider_label, MAX_PROVIDER_VALUES)
 
         cost = self._state["cost"]
         cost["input_usd"] = round(cost["input_usd"] + _coerce_float(input_usd), 6)
@@ -513,6 +521,7 @@ class PersistentMetricsState:
             output_tokens=output_delta,
             attempted_input_tokens=attempted_delta,
             tokens_saved=saved_delta,
+            requests=n,
         )
 
     def record_stack(self, stack: str | None) -> None:

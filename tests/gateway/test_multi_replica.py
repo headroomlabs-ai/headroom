@@ -299,7 +299,7 @@ def test_gw101_a_rejected_relay_does_not_lose_the_shared_turn(replicas, outcome_
     spies = [outcome_spy(r) for r in replicas]
     turn = compress(a, _chat(big_tool_history(), "conv-101c")).json()
     bad = b.post("/v1/compress/response", json={"turn_id": turn["turn_id"], "round": 3})
-    assert bad.status_code in (400, 404)
+    assert bad.status_code == 404  # no local turn, no owner to forward to
     assert _relay(b, turn["turn_id"]).status_code == 200
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
@@ -322,24 +322,48 @@ def test_gw101_redis_down_at_expiry_books_locally_and_drops_the_record(
     assert not shared_redis.exists(f"headroom:turn:{turn['turn_id']}")
 
 
-def test_gw103_a_late_correction_is_not_another_request(replicas, monkeypatch):
-    a = replicas[0]
-    clock = FakeClock(monkeypatch, replicas)
-    metrics = a.app.state.proxy.metrics
-    turn = compress(a, _chat(big_tool_history(), "conv-103d")).json()
-    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
-    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
-    a.portal.call(_yield_loop)
-    requests, failed, output = (
-        metrics.requests_total,
-        metrics.requests_failed,
-        (metrics.tokens_output_total),
-    )
-    saved = metrics.tokens_saved_total
-    assert _relay(a, turn["turn_id"]).json()["status"] == "late"
-    assert (metrics.requests_total, metrics.requests_failed) == (requests, failed)
+def test_gw103_a_late_correction_is_not_another_request(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    a = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [a])
+    proxy = a.app.state.proxy
+    metrics = proxy.metrics
+
+    def counts() -> tuple[Any, ...]:
+        lifetime = metrics.savings_tracker.snapshot()["lifetime"]
+        per_model = proxy.cost_tracker.stats()["per_model"]
+        return (
+            metrics.requests_total,
+            metrics.requests_failed,
+            lifetime["requests"],
+            sum(m["requests"] for m in per_model.values()),
+        )
+
+    def expire(session: str) -> str:
+        turn_id = compress(a, _chat(big_tool_history(), session)).json()["turn_id"]
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        a.portal.call(proxy.gateway_turns.sweep)
+        a.portal.call(_yield_loop)
+        return turn_id
+
+    turn_id = expire("conv-103d")
+    before, output, saved = counts(), metrics.tokens_output_total, metrics.tokens_saved_total
+    lifetime_output = metrics.savings_tracker.snapshot()["lifetime"]["output_tokens"]
+    assert _relay(a, turn_id).json()["status"] == "late"
+    assert counts() == before
     assert metrics.tokens_output_total == output + 7
+    assert metrics.savings_tracker.snapshot()["lifetime"]["output_tokens"] == lifetime_output + 7
     assert metrics.tokens_saved_total == saved
+
+    failed_turn = expire("conv-103e")
+    before, output = counts(), metrics.tokens_output_total
+    late = a.post(
+        "/v1/compress/response",
+        json={"turn_id": failed_turn, "status": 503, "usage": {"completion_tokens": 9}},
+    )
+    assert late.json()["status"] == "late"
+    assert (counts(), metrics.tokens_output_total) == (before, output)  # a late 5xx adds nothing
 
 
 async def _yield_loop() -> None:

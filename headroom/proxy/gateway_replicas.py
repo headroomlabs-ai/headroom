@@ -67,7 +67,7 @@ def _parse_allow(raw: str) -> tuple[frozenset[str], tuple[Any, ...]]:
         try:
             nets.append(ipaddress.ip_network(entry, strict=False))
         except ValueError:
-            hosts.add(entry.lower())
+            hosts.add(entry.lower().rstrip("."))
     return frozenset(hosts), tuple(nets)
 
 
@@ -127,10 +127,11 @@ class ReplicaDirectory:
         return raw.decode() if isinstance(raw, bytes) else raw
 
     def allows(self, url: str) -> bool:
-        """``url`` is http(s) and its host is on the allowlist."""
+        """``url`` is http(s) without userinfo, and its host is on the
+        allowlist (a trailing dot is the same DNS name)."""
         parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
-        if parts.scheme not in ("http", "https") or not host:
+        host = (parts.hostname or "").lower().rstrip(".")
+        if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc:
             return False
         if host in self._allow_hosts:
             return True
@@ -146,8 +147,10 @@ class ReplicaDirectory:
         import httpx
         from fastapi.responses import JSONResponse
 
+        # Log the host only: the URL comes from Redis and may carry userinfo.
+        host = urlsplit(url).hostname
         if not self.allows(url):
-            logger.warning("gateway turn: owner URL %s is not in %s", url, REPLICA_URL_ALLOW_ENV)
+            logger.warning("gateway turn: owner host %s is not in %s", host, REPLICA_URL_ALLOW_ENV)
             return None
         headers = {FORWARDED_HEADER: self.replica_id}
         if self._proxy_token:
@@ -160,13 +163,13 @@ class ReplicaDirectory:
             if resp.status_code in (401, 403) or resp.status_code >= 500:
                 logger.warning(
                     "gateway turn: owner %s answered %d; treating it as unreachable",
-                    url,
+                    host,
                     resp.status_code,
                 )
                 return None
             content = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("gateway turn: forwarding to %s failed (%s)", url, type(exc).__name__)
+            logger.warning("gateway turn: forwarding to %s failed (%s)", host, type(exc).__name__)
             return None
         return JSONResponse(content, status_code=resp.status_code)
 
