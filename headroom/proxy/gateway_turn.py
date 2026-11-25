@@ -1654,7 +1654,8 @@ def shape_gateway_body(
     ``steering_allowed_for(config)`` (off in ``mode="cache"``), the
     conversation-stable ``HEADROOM_OUTPUT_HOLDOUT`` arm, and the level from
     ``resolve_verbosity_level``. Anthropic bodies get the block appended to
-    ``system``; OpenAI chat bodies to the last system/developer message.
+    ``system``; OpenAI chat bodies to the last system/developer message;
+    Responses bodies to ``instructions``.
 
     The (arm, stratum) label always goes on ``transforms`` when the shaper is
     enabled — treatment or control — because that label is what the outcome
@@ -1671,16 +1672,20 @@ def shape_gateway_body(
         from headroom.proxy.output_savings import (
             assign_arm,
             conversation_key_from_body,
+            conversation_key_from_responses_body,
+            conversation_label,
             stratum_key,
             stratum_label,
         )
         from headroom.proxy.output_shaper import (
             OutputShaperSettings,
+            classify_responses_turn,
             classify_turn,
             output_holdout_fraction,
             resolve_verbosity_level,
             shape_openai_chat_request,
             shape_request,
+            shape_responses_request,
             shaper_enabled_for,
             steering_allowed_for,
         )
@@ -1692,21 +1697,40 @@ def shape_gateway_body(
         )
         if not settings.enabled:
             return False
-        arm = assign_arm(conversation_key_from_body(provider_body), output_holdout_fraction())
+        responses = is_responses_body(provider_body)
+        conversation = (
+            conversation_key_from_responses_body(provider_body)
+            if responses
+            else conversation_key_from_body(provider_body)
+        )
+        arm = assign_arm(conversation, output_holdout_fraction())
         messages = provider_body.get("messages")
-        turn_kind = classify_turn(messages if isinstance(messages, list) else []).value
+        turn_kind = (
+            classify_responses_turn(provider_body.get("input"))
+            if responses
+            else classify_turn(messages if isinstance(messages, list) else [])
+        ).value
         stratum = stratum_key(
             turn_kind=turn_kind,
             input_tokens=int(input_tokens or 0),
             model=model_name,
             has_tools=bool(provider_body.get("tools")),
         )
+        # The conversation rides with the stratum, as on the proxy: it is the
+        # unit the arm was assigned to, so the ledger counts conversations.
         transforms.append(stratum_label(arm, stratum))
+        transforms.append(conversation_label(conversation))
         if arm != "treatment":
             return False
         level, _src = resolve_verbosity_level(settings)
 
-        if provider == "anthropic":
+        if responses:
+            # Steering goes on the ``instructions`` tail (the Responses cache
+            # hot zone); a copy keeps the client's own value untouched.
+            if provider_body.get("instructions") is not None:
+                provider_body["instructions"] = copy.deepcopy(provider_body["instructions"])
+            result = shape_responses_request(provider_body, settings, level_override=level)
+        elif provider == "anthropic":
             if provider_body.get("system") is not None:
                 provider_body["system"] = copy.deepcopy(provider_body["system"])
             result = shape_request(provider_body, settings, level_override=level)

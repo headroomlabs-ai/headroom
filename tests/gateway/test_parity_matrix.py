@@ -417,9 +417,6 @@ def test_gw207_reference_to_a_typed_search_tool_is_dropped(app_client) -> None:
     assert search in tools and len(tools) == len(sent["tools"]) - 1
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-208: no output steering on Responses bodies"
-)
 def test_gw208_responses_body_is_steered(make_headroom_client, monkeypatch) -> None:
     from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL
 
