@@ -3907,7 +3907,11 @@ class AnthropicHandlerMixin:
                 and tool_search_deferral_enabled()
             ):
                 _ts_after, _ts_deferred_count, _ts_saved_tokens = apply_tool_search_deferral(
-                    body.get("tools"), tags, tokenizer.count_text
+                    # Resolve count_text lazily, inside the helper's try: a
+                    # tokenizer without it must book 0, not fail the request.
+                    body.get("tools"),
+                    tags,
+                    lambda text: tokenizer.count_text(text),
                 )
                 if _ts_deferred_count:
                     body["tools"] = _ts_after
