@@ -331,3 +331,12 @@ def test_the_tracker_store_evicts_the_idlest_tracker_at_its_cap(monkeypatch) -> 
     store.get_or_create("c", "anthropic")
     assert store.peek("a") is not None and store.peek("c") is not None
     assert store.peek("b") is None
+
+
+def test_derived_session_turns_book_savings_once_per_conversation(headroom_client, outcome_spy):
+    outcomes = outcome_spy(headroom_client)
+    for messages in (_turn_one(), _turn_two()):
+        _ok(_send(headroom_client, messages, gateway={"can_relay_response": False}))
+    keys = {o.conversation_key for o in outcomes}
+    assert len(outcomes) == 2 and len(keys) == 1 and None not in keys
+    assert [o.conversation_tokens_saved for o in outcomes] == [o.tokens_saved for o in outcomes]

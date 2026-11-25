@@ -470,9 +470,6 @@ def test_gw107_turn_no_hook_will_redrive_carries_no_redrive(app_client) -> None:
     assert "redrive" not in compress(app_client, sent).json()["obligations"]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-108: no conversation_key on compress outcomes"
-)
 def test_gw108_session_outcomes_carry_a_conversation_key(app_client, outcome_spy) -> None:
     outcomes = outcome_spy(app_client)
     run_gateway_door(app_client, OPENAI_RESPONSES_PATH, "gw108")

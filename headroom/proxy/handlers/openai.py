@@ -12548,6 +12548,22 @@ class OpenAIHandlerMixin:
                 _hook_tool_saved,
                 proxy_cost=_proxy_cost,
             )
+            # A session turn counts its saving against the raw payload, and a
+            # stateless Responses body recompresses the whole transcript, so
+            # both report the conversation's running total: keyed by
+            # conversation, the funnel books only what is new this turn (see
+            # conversation_savings). A Responses body that continues a
+            # provider-held conversation sends only its increment, which is
+            # already per-turn, and stays unkeyed.
+            if session_id:
+                _session_scope = f"compress\x00{session_id}"
+                _conversation_key = (
+                    savings_conversation_key(body, session_id=_session_scope)
+                    if "input" in body
+                    else turn_conversation_key(body, session_id=_session_scope)
+                )
+            else:
+                _conversation_key = savings_conversation_key(body)
             _outcome = RequestOutcome(
                 request_id=(
                     await self._next_request_id()
@@ -12560,6 +12576,8 @@ class OpenAIHandlerMixin:
                 optimized_tokens=tokens_after,
                 output_tokens=0,
                 tokens_saved=tokens_saved,
+                conversation_key=_conversation_key,
+                conversation_tokens_saved=tokens_saved if _conversation_key else None,
                 attempted_input_tokens=tokens_before,
                 total_latency_ms=latency_ms,
                 overhead_ms=latency_ms,
