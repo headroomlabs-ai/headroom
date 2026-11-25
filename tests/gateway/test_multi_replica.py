@@ -32,6 +32,7 @@ from tests.gateway.fake_provider import (  # noqa: E402
 from tests.gateway.replicas import (  # noqa: E402
     FakeClock,
     RoundRobin,
+    address_replicas,
     share_one_redis,
 )
 from tests.gateway.samples import (  # noqa: E402
@@ -180,8 +181,10 @@ def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
-@pytest.mark.xfail(strict=True, reason="GW-102: the parked hook lives on A; round 0 on B is 404")
-def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(gateway, fake_provider):
+def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(
+    replicas, gateway, fake_provider
+):
+    address_replicas(replicas)
     redrive_hook_ext.register()
     fake_provider.script(
         [
@@ -195,10 +198,21 @@ def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(gateway, fak
         ]
     )
     body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
-    result = gateway(can_redrive=True).turn(body, "conv-102")
+    gw = gateway(can_redrive=True)
+    result = gw.turn(body, "conv-102")
     assert result.path == "loop"
     assert result.response_half_calls[0].status == 200, result.response_half_calls[0].response
     assert result.final_response is not None and result.final_response["id"] == "final"
+    # Both response halves landed on replicas that do not own the turn.
+    assert [i for i, path in gw.headroom.hits if path.endswith("/response")] == [1, 2]
+
+
+def test_gw102_compress_names_the_owning_replica(replicas):
+    a = replicas[0]
+    resp = compress(a, _chat(big_tool_history(), "conv-102b"))
+    owner = a.app.state.proxy.gateway_replica.replica_id
+    assert resp.headers["x-headroom-replica"] == owner
+    assert resp.json()["turn_id"].startswith(owner + ".")
 
 
 def test_gw103_a_late_relay_is_still_booked(replicas, outcome_spy, monkeypatch):

@@ -52,6 +52,7 @@ from typing import Any
 
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
+from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
 from headroom.proxy.gateway_responses import carries_view, is_responses_body
 from headroom.proxy.gateway_shared_turns import (
@@ -842,15 +843,32 @@ async def sweep_turns_periodically(registry: PendingTurnRegistry, interval: floa
         registry.sweep()
 
 
-def start_turn_sweeper(registry: PendingTurnRegistry | None) -> asyncio.Task[Any] | None:
-    """The sweep task on the running loop (``HEADROOM_GATEWAY_TURN_SWEEP_SECONDS``,
-    ``0`` turns it off); ``None`` without a registry."""
+def start_gateway_tasks(proxy: Any) -> list[asyncio.Task[Any]]:
+    """Background tasks on the running loop: the turn sweep
+    (``HEADROOM_GATEWAY_TURN_SWEEP_SECONDS``, ``0`` turns it off) and, when
+    this replica advertises a URL, its heartbeat."""
+    loop = asyncio.get_running_loop()
+    tasks: list[asyncio.Task[Any]] = []
+    registry = getattr(proxy, "gateway_turns", None)
     interval = _env_float(TURN_SWEEP_ENV, DEFAULT_TURN_SWEEP_SECONDS)
-    if registry is None or interval <= 0:
+    if registry is not None and interval > 0:
+        sweep = sweep_turns_periodically(registry, interval)
+        tasks.append(loop.create_task(sweep, name="headroom-gateway-turn-sweeper"))
+    directory = getattr(proxy, "gateway_replica", None)
+    if directory is not None and directory.url is not None:
+        tasks.append(loop.create_task(directory.heartbeat(), name="headroom-replica-heartbeat"))
+    return tasks
+
+
+async def forward_to_owner(proxy: Any, request: Any, turn_id: str, body: dict[str, Any]) -> Any:
+    """The owner's answer to a response half that landed on another replica;
+    ``None`` when the owner is this replica, unknown, or unreachable."""
+    directory = getattr(proxy, "gateway_replica", None)
+    owner = owner_of(turn_id)
+    if directory is None or owner is None or request.headers.get(FORWARDED_HEADER):
         return None
-    return asyncio.get_running_loop().create_task(
-        sweep_turns_periodically(registry, interval), name="headroom-gateway-turn-sweeper"
-    )
+    url = directory.url_of(owner)
+    return await directory.forward(url, body) if url else None
 
 
 def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
@@ -1982,6 +2000,10 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         # A usage-only turn registered on another replica (no affinity).
         turn = turn_from_shared_store(proxy, turn_id)
     if turn is None:
+        # A re-drive turn parked on its owner (turn_id names it).
+        forwarded = await forward_to_owner(proxy, request, turn_id, body)
+        if forwarded is not None:
+            return forwarded
         tombstone = dig_up_turn(proxy, turn_id)
         if tombstone is not None:
             return await book_late_relay(

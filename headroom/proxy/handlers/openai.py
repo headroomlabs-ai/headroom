@@ -12410,7 +12410,7 @@ class OpenAIHandlerMixin:
                 _payload["tool_tokens_deferred"] = max(0, _deferred)
             if _finished is not None and _finished.fields:
                 _payload.update(_finished.fields)
-            return JSONResponse(_payload)
+            return JSONResponse(_payload, headers=_finished.headers if _finished else None)
         except TimeoutError:
             self.metrics.record_compression_failed("timeout")
             if session_id:

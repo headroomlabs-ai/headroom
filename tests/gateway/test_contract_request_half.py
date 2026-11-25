@@ -49,7 +49,8 @@ LEGACY_STATELESS_KEYS = {
 GATEWAY_EXTRA_KEYS = {"body", "turn_id", "route", "obligations", "gateway"}
 ROUTE_KEYS = {"model", "provider", "service_tier", "reason"}
 GATEWAY_ECHO_KEYS = {"can_redrive", "can_relay_response", "session_affinity"}
-HEX32 = re.compile(r"^[0-9a-f]{32}$")
+# {replica_id}.{hex}: the replica that holds the turn, then a random part.
+TURN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}\.[0-9a-f]{32}$")
 
 
 class _RecordingHook:
@@ -126,7 +127,7 @@ def test_legacy_mode_registers_no_pending_turn(headroom_client) -> None:
 
 def _assert_contract_shape(data: dict[str, Any], sent: dict[str, Any]) -> None:
     assert GATEWAY_EXTRA_KEYS <= set(data), sorted(data)
-    assert HEX32.match(data["turn_id"]), data["turn_id"]
+    assert TURN_ID.match(data["turn_id"]), data["turn_id"]
     assert set(data["route"]) == ROUTE_KEYS
     assert isinstance(data["obligations"], list)
     assert set(data["gateway"]) == GATEWAY_ECHO_KEYS
@@ -327,7 +328,7 @@ def test_bypass_header_in_gateway_mode_still_returns_contract_keys(headroom_clie
     assert data["tokens_before"] == 0 and data["tokens_saved"] == 0
     assert GATEWAY_EXTRA_KEYS <= set(data)
     assert data["obligations"] == []
-    assert HEX32.match(data["turn_id"])
+    assert TURN_ID.match(data["turn_id"])
     body = data["body"]
     assert body["messages"] == sent["messages"]
     assert canonical(body["tools"]) == canonical(sent["tools"])

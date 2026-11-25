@@ -1446,7 +1446,7 @@ class HeadroomProxy(
         # attached by headroom.proxy.gateway_extension.install, which
         # create_app runs by default (HEADROOM_GATEWAY_CONTRACT=0 leaves it out).
         self.gateway_turns = None
-        self._gateway_turn_sweeper: asyncio.Task[Any] | None = None
+        self._gateway_tasks: list[asyncio.Task[Any]] = []
 
         self.logger = (
             RequestLogger(
@@ -2347,9 +2347,9 @@ class HeadroomProxy(
             self._undo_exit_signal_save = _save_prefix_state_on_exit_signal(
                 self.session_tracker_store, self._prefix_state_file
             )
-        from headroom.proxy.gateway_turn import start_turn_sweeper
+        from headroom.proxy.gateway_turn import start_gateway_tasks
 
-        self._gateway_turn_sweeper = start_turn_sweeper(self.gateway_turns)
+        self._gateway_tasks = start_gateway_tasks(self)
         self.pipeline_extensions.emit(
             PipelineStage.PRE_START,
             operation="proxy.startup",
@@ -2762,11 +2762,11 @@ class HeadroomProxy(
         if self.memory_handler and hasattr(self.memory_handler, "close"):
             await self.memory_handler.close()
 
-        sweeper = getattr(self, "_gateway_turn_sweeper", None)
-        if sweeper is not None:
-            sweeper.cancel()
-            await asyncio.gather(sweeper, return_exceptions=True)
-            self._gateway_turn_sweeper = None
+        gateway_tasks = getattr(self, "_gateway_tasks", [])
+        for task in gateway_tasks:
+            task.cancel()
+        await asyncio.gather(*gateway_tasks, return_exceptions=True)
+        self._gateway_tasks = []
 
         if self.shared_compress_sessions is not None:
             with contextlib.suppress(Exception):

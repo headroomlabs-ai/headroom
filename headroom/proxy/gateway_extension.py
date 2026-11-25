@@ -30,6 +30,7 @@ from headroom.proxy.compress_turn import (
     registered_compress_turn_extensions,
 )
 from headroom.proxy.gateway_native import view_shape
+from headroom.proxy.gateway_replicas import REPLICA_HEADER, open_replica_directory
 from headroom.proxy.gateway_responses import carries_view
 from headroom.proxy.gateway_shared_turns import open_shared_turns
 from headroom.proxy.gateway_turn import (
@@ -104,6 +105,10 @@ class GatewayTurn:
         # hooks see it as ``TurnContext.conversation``.
         self.conversation: str | None = None
 
+    def _new_turn_id(self) -> str:
+        directory = getattr(self.proxy, "gateway_replica", None)
+        return directory.new_turn_id() if directory is not None else new_turn_id()
+
     # -- fail-open ---------------------------------------------------------
     def fail_open_fields(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         # Originals, no obligations: the gateway forwards the body as sent.
@@ -114,7 +119,7 @@ class GatewayTurn:
             messages=messages,
             tools=self.body.get("tools"),
             obligations=[],
-            turn_id=new_turn_id(),
+            turn_id=self._new_turn_id(),
         )
         if self.native_shape and "messages" in fields["body"]:
             # I-BODY, as in `finish`: a Converse answer's `messages` is its own list.
@@ -226,7 +231,7 @@ class GatewayTurn:
             self.caps,
             redrive_armed=not self.native_shape and (result.redrive_armed or self._ccr_armed),
         )
-        self._turn_id = new_turn_id()
+        self._turn_id = self._new_turn_id()
         self._fields = gateway_response_fields(
             request=self.request,
             body=self.body,
@@ -290,11 +295,14 @@ class GatewayTurn:
         # at all (its transcript went back into `input`), so the top-level
         # field falls back to the list this turn actually transformed: the two
         # still describe the same content, which is what the invariant is for.
+        directory = getattr(self.proxy, "gateway_replica", None)
         return FinishedTurn(
             fields=self._fields,
             transforms=transforms,
             messages=self._fields["body"].get("messages", messages),
             proxy_cost_tokens=steering_tokens,
+            # A balancer that hashes on this header sends the response half home.
+            headers={REPLICA_HEADER: directory.replica_id} if directory is not None else {},
         )
 
     def _steering_tokens(self, system_before: Any) -> int:
@@ -338,7 +346,7 @@ class GatewayTurn:
         defer = OBLIGATION_RELAY_USAGE in self._obligations
         register_pending_turn(
             self.proxy,
-            turn_id=self._turn_id or new_turn_id(),
+            turn_id=self._turn_id or self._new_turn_id(),
             session_key=session_key,
             session_id=session_id,
             provider=self.provider,
@@ -393,6 +401,9 @@ def install(app: Any, config: Any, *, route_dependencies: list[Any] | None = Non
         # Usage-only turns also go to the shared session store, so any replica
         # can book their relay (None without HEADROOM_COMPRESS_SESSION_STORE).
         proxy.gateway_shared_turns = open_shared_turns(proxy)
+        # Re-drive turns cannot move: their turn_id names this replica, and a
+        # response half that lands elsewhere is forwarded here when possible.
+        proxy.gateway_replica = open_replica_directory(proxy)
     if not any(
         getattr(ext, "name", None) == EXTENSION_NAME
         for ext in registered_compress_turn_extensions(proxy)

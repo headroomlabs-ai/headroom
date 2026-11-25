@@ -70,6 +70,8 @@ class FinishedTurn:
     #: ``tokens_saved`` (a gateway's output steering). The handler nets them
     #: from the saving, as it does a retrieve tool the proxy declared.
     proxy_cost_tokens: int = 0
+    #: HTTP headers for the answer (``x-headroom-replica`` …).
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable

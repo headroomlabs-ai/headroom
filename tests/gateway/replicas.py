@@ -4,6 +4,8 @@
   ``fakeredis`` server (session store and, by default, the CCR store).
 * :class:`RoundRobin` - a load balancer without affinity: each ``post`` goes
   to the next replica. Hand it to :class:`FakeGateway` as the headroom client.
+* :func:`address_replicas` - give each replica an internal URL that only
+  the other in-process replicas can reach, so they forward to each other.
 * :class:`FakeClock` - shifts ``time.time`` (Headroom, the pending-turn
   registries and fakeredis expiry all read it) without sleeping.
 """
@@ -40,6 +42,24 @@ def share_one_redis(monkeypatch: pytest.MonkeyPatch, *, ccr_backend: str | None 
     )
     reset_compression_store()
     return fakeredis.FakeRedis(server=server)
+
+
+def address_replicas(replicas: list[Any]) -> None:
+    """Replica ``i`` advertises ``http://replica-{i}``; every replica forwards
+    through a transport that hands the request to that replica's client."""
+    import httpx
+
+    def route(request: httpx.Request) -> httpx.Response:
+        target = replicas[int(request.url.host.removeprefix("replica-"))]
+        headers = {k: v for k, v in request.headers.items() if k != "host"}
+        resp = target.post(request.url.path, content=request.content, headers=headers)
+        return httpx.Response(resp.status_code, content=resp.content, headers=resp.headers)
+
+    for index, replica in enumerate(replicas):
+        directory = replica.app.state.proxy.gateway_replica
+        directory.url = f"http://replica-{index}"
+        directory.transport = httpx.MockTransport(route)
+        directory.advertise()
 
 
 class RoundRobin:
