@@ -373,16 +373,22 @@ def test_gw205_compress_emits_input_compressed_and_pre_send() -> None:
     assert PipelineStage.INPUT_COMPRESSED in stages and PipelineStage.PRE_SEND in stages, stages
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GW-206: no cache breakpoint on unmarked Anthropic bodies",
-)
-def test_gw206_unmarked_anthropic_body_gets_a_breakpoint(app_client) -> None:
+def _unmarked_anthropic_body(**gateway: Any) -> dict[str, Any]:
     sent = {**_anthropic_body(), "messages": anthropic_tool_history()}
+    sent["gateway"] = {**sent["gateway"], **gateway}
     sent["config"] = {"session_id": "gw206"}
-    body = compress(app_client, sent).json()["body"]
+    return sent
+
+
+def test_gw206_unmarked_anthropic_body_gets_a_breakpoint(app_client) -> None:
+    body = compress(app_client, _unmarked_anthropic_body(place_breakpoint=True)).json()["body"]
     assert has_cache_control([body.get("system"), body.get("tools"), body["messages"]])
+
+
+def test_gw206_without_opt_in_no_breakpoint_is_added(app_client) -> None:
+    """A client that sent no marker chose not to pay for cache writes (#4678)."""
+    body = compress(app_client, _unmarked_anthropic_body()).json()["body"]
+    assert not has_cache_control([body.get("system"), body.get("tools"), body["messages"]])
 
 
 def _ccr_history() -> list[dict[str, Any]]:

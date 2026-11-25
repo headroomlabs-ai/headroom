@@ -46,6 +46,7 @@ from headroom.proxy.gateway_turn import (
     new_turn_id,
     on_turn_expired,
     parse_gateway_block,
+    place_unmarked_breakpoint,
     provider_for_body,
     provider_for_model,
     register_pending_turn,
@@ -264,6 +265,12 @@ class GatewayTurn:
                 transforms=transforms,
             )
             steering_tokens = self._steering_tokens(system_before_shaping)
+        if (
+            self.caps.place_breakpoint
+            and not (self.responses_shape or self.native_shape)
+            and self.provider == "anthropic"
+        ):
+            place_unmarked_breakpoint(self._fields["body"], self.body.get("messages"))
         if not (self.responses_shape or self.native_shape) and "anthropic" in (
             self.provider,
             provider_for_model(self.model_name),

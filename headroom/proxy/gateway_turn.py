@@ -164,6 +164,10 @@ class GatewayCapabilities:
     # only the ones Headroom merges into the ``headers`` it hands back
     # (``anthropic-beta`` today). Never forwarded anywhere by Headroom.
     request_headers: dict[str, str] = field(default_factory=dict)
+    # Opt-in: place a cache breakpoint on an Anthropic body whose client marked
+    # no message. Off by default, because a cache write bills 1.25x input and a
+    # client that chose not to cache must not pay it (#4678).
+    place_breakpoint: bool = False
 
     @property
     def redrive_allowed(self) -> bool:
@@ -186,6 +190,7 @@ _BOOL_FIELDS: tuple[tuple[str, bool], ...] = (
     ("can_redrive", False),
     ("can_relay_response", False),
     ("session_affinity", True),
+    ("place_breakpoint", False),
 )
 
 
@@ -1549,6 +1554,55 @@ def wire_shape(body: dict[str, Any]) -> str:
     if carries_view(body):
         return "openai_responses"
     return view_shape(body) or "messages"
+
+
+# --------------------------------------------------------------------------- #
+# Cache breakpoint placement                                                   #
+# --------------------------------------------------------------------------- #
+
+
+def _marks_a_message(messages: list[Any]) -> bool:
+    return any(
+        isinstance(block, dict) and "cache_control" in block
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for block in message["content"]
+    )
+
+
+def place_unmarked_breakpoint(provider_body: dict[str, Any], client_messages: Any) -> bool:
+    """Give an Anthropic body whose client marked no message one breakpoint.
+
+    Only on ``gateway.place_breakpoint: true``: a cache write bills 1.25x the
+    input rate, so a gateway whose client chose not to cache keeps that
+    choice by default (#4678, ``place_unmarked=False`` in session mode).
+    Proxy parity when opted in: ``/v1/messages`` runs ``normalize_message_cache_control``
+    with ``place_unmarked`` on, so a client that sends no ``cache_control``
+    (a plain SDK caller behind a gateway) still gets its growing transcript
+    prompt-cached instead of billed in full on every turn. The marker goes on
+    the newest block-style message, deterministically, so turn N+1 reads what
+    turn N wrote. A client that marked any message keeps its own placement,
+    and a body already at Anthropic's breakpoint limit (system and tools
+    markers) gets nothing, so the budget guard never has to undo this.
+    """
+    messages = provider_body.get("messages")
+    if not isinstance(messages, list) or not isinstance(client_messages, list):
+        return False
+    if _marks_a_message(client_messages):
+        return False
+    from headroom.cache.prefix_tracker import normalize_message_cache_control
+    from headroom.proxy.helpers import ANTHROPIC_MAX_CACHE_BREAKPOINTS, count_cache_breakpoints
+
+    counts = count_cache_breakpoints(
+        provider_body.get("system"), messages, provider_body.get("tools")
+    )
+    if counts["total"] >= ANTHROPIC_MAX_CACHE_BREAKPOINTS:
+        return False
+    placed = normalize_message_cache_control(messages, None, client_messages=client_messages)
+    if placed is messages:
+        return False
+    provider_body["messages"] = placed
+    return True
 
 
 # --------------------------------------------------------------------------- #
