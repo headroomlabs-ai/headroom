@@ -460,10 +460,12 @@ def test_gw210_many_anthropic_tools_get_deferred(app_client) -> None:
 
 
 class _IdleRedriveHook:
-    """Non-stream-safe and has ``on_response``, but never re-drives."""
+    """Non-stream-safe and has ``on_response``, declares per-turn re-drive,
+    and never asks for one."""
 
     name = "idle_redrive"
     stream_safe = False
+    declares_redrive = True
 
     def on_request(self, ctx: Any) -> None:
         return None
@@ -472,11 +474,6 @@ class _IdleRedriveHook:
         return None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GW-107: re-drive armed by hook installation, not per turn",
-)
 def test_gw107_turn_no_hook_will_redrive_carries_no_redrive(app_client) -> None:
     from headroom.proxy.turn_hooks import register_turn_hook
 
