@@ -66,6 +66,36 @@ def gateway(replicas, provider_client):
     return _make
 
 
+@pytest.fixture
+def addressed_replicas(shared_redis, make_headroom_client, monkeypatch):
+    """Three replicas that forward to each other, with a proxy token set."""
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "replica-secret")
+    monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW", "replica-0,replica-1,replica-2")
+    replicas = [make_headroom_client() for _ in range(3)]
+    address_replicas(replicas, owner_token="replica-secret")
+    return replicas
+
+
+def _redrive_turn(replicas: list[Any], provider_client: Any, fake_provider: Any) -> Any:
+    redrive_hook_ext.register()
+    fake_provider.script(
+        [
+            openai_tool_call_response(
+                redrive_hook_ext.SEARCH_TOOL_NAME,
+                {"query": "create issue"},
+                openai_usage(300, 8),
+                call_id="call_s1",
+            ),
+            openai_text_response("Issue created.", openai_usage(420, 6, 300), response_id="final"),
+        ]
+    )
+    body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
+    gw = FakeGateway(
+        RoundRobin(replicas), provider_client, can_redrive=True, can_relay_response=True
+    )
+    return gw, gw.turn(body, "conv-102")
+
+
 def _anthropic_body(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "model": "claude-sonnet-4-5",
@@ -182,29 +212,31 @@ def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
 
 
 def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(
-    replicas, gateway, fake_provider
+    addressed_replicas, provider_client, fake_provider
 ):
-    address_replicas(replicas)
-    redrive_hook_ext.register()
-    fake_provider.script(
-        [
-            openai_tool_call_response(
-                redrive_hook_ext.SEARCH_TOOL_NAME,
-                {"query": "create issue"},
-                openai_usage(300, 8),
-                call_id="call_s1",
-            ),
-            openai_text_response("Issue created.", openai_usage(420, 6, 300), response_id="final"),
-        ]
-    )
-    body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
-    gw = gateway(can_redrive=True)
-    result = gw.turn(body, "conv-102")
+    gw, result = _redrive_turn(addressed_replicas, provider_client, fake_provider)
     assert result.path == "loop"
     assert result.response_half_calls[0].status == 200, result.response_half_calls[0].response
     assert result.final_response is not None and result.final_response["id"] == "final"
     # Both response halves landed on replicas that do not own the turn.
     assert [i for i, path in gw.headroom.hits if path.endswith("/response")] == [1, 2]
+
+
+def test_gw102_an_owner_that_refuses_the_forward_is_unreachable(
+    shared_redis, make_headroom_client, provider_client, fake_provider, monkeypatch
+):
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "replica-secret")
+    monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW", "replica-0,replica-1,replica-2")
+    replicas = [make_headroom_client() for _ in range(3)]
+    address_replicas(replicas, owner_token="another-secret")
+    _, result = _redrive_turn(replicas, provider_client, fake_provider)
+    assert result.response_half_calls[0].status == 404  # not the owner's 401
+
+
+def test_gw102_no_forwarding_without_an_allowlist(replicas, provider_client, fake_provider):
+    address_replicas(replicas)
+    _, result = _redrive_turn(replicas, provider_client, fake_provider)
+    assert result.response_half_calls[0].status == 404
 
 
 def test_gw102_compress_names_the_owning_replica(replicas):

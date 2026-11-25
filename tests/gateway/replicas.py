@@ -44,12 +44,18 @@ def share_one_redis(monkeypatch: pytest.MonkeyPatch, *, ccr_backend: str | None 
     return fakeredis.FakeRedis(server=server)
 
 
-def address_replicas(replicas: list[Any]) -> None:
+def address_replicas(replicas: list[Any], *, owner_token: str | None = None) -> None:
     """Replica ``i`` advertises ``http://replica-{i}``; every replica forwards
-    through a transport that hands the request to that replica's client."""
+    through a transport that hands the request to that replica's client.
+
+    In-process clients are loopback, which the proxy token gate exempts, so
+    the transport plays the owner's gate: with ``owner_token`` a forward that
+    does not carry it gets 401, as a remote replica's would."""
     import httpx
 
     def route(request: httpx.Request) -> httpx.Response:
+        if owner_token and request.headers.get("x-headroom-proxy-token") != owner_token:
+            return httpx.Response(401, json={"error": "unauthorized"})
         target = replicas[int(request.url.host.removeprefix("replica-"))]
         headers = {k: v for k, v in request.headers.items() if k != "host"}
         resp = target.post(request.url.path, content=request.content, headers=headers)
