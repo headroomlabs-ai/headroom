@@ -321,16 +321,13 @@ def test_gw202_stateless_affinity_turn_compresses_the_marked_tail(app_client, ou
     assert tail_chars(path, compress(app_client, sent).json()["body"]) == proxy_tail
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="GW-203: no user-query context passed to the pipeline",
-)
 def test_gw203_pipeline_gets_the_user_query(app_client, monkeypatch) -> None:
+    # Session turns only: a stateless turn would recompress older tool output
+    # under each turn's new question and rewrite the cached prefix.
     seen = _spy_pipeline(monkeypatch)
-    body = {**chat_turns()[1], "gateway": {}}
-    assert compress(app_client, body).status_code == 200
-    assert seen and seen[-1].get("context") == "Sort."
+    for gateway in ({"session_affinity": True}, {}):
+        assert compress(app_client, {**chat_turns()[1], "gateway": gateway}).status_code == 200
+    assert [kwargs.get("context") for kwargs in seen] == ["Sort.", None]
 
 
 @pytest.mark.xfail(

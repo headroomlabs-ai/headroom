@@ -12246,6 +12246,15 @@ class OpenAIHandlerMixin:
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider, _session_cache_ttl
                 )
+                # The user's question lets transforms keep the tool-output
+                # rows relevant to it, as on the proxy door. It changes every
+                # turn, so only a session turn gets it: the session replays
+                # what it returned before, where a stateless turn would
+                # recompress earlier tool output under the new question and
+                # rewrite bytes the provider cached.
+                from headroom.utils import extract_user_query
+
+                pipeline_kwargs["context"] = extract_user_query(messages)
 
             # A claimed turn prepares its executor-side work here (tokenizer,
             # hooks, scope binding) — CPU-bound parts run inside the closures
