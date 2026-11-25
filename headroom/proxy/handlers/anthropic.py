@@ -76,12 +76,14 @@ from headroom.proxy.handlers._debug_dump import (
 )
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
+    apply_tool_search_deferral,
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
     refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
+    tool_search_deferral_enabled,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
@@ -3902,64 +3904,16 @@ class AnthropicHandlerMixin:
                     )
                     is None
                 )
-                and os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower()
-                in ("1", "true", "yes", "on", "auto")
+                and tool_search_deferral_enabled()
             ):
-                from headroom.proxy.helpers import inject_tool_search_deferral
-
-                _ts_before = body.get("tools")
-                # Report WHO deferred. A stand-down because the client already
-                # sent the server-side tool_search shape used to look identical
-                # in /stats to the feature being switched off. The deferral is
-                # still happening and still saving tokens — it is just not ours
-                # to book, so name the mode and book nothing against it.
-                from headroom.proxy.helpers import request_already_defers_tools
-
-                _ts_client_defers = request_already_defers_tools(_ts_before)
-                _ts_after = inject_tool_search_deferral(_ts_before)
-                # "headroom" only when we actually deferred something. Injection
-                # also declines on a small tool surface or when nothing is
-                # deferrable, and calling that "headroom" would overstate our
-                # role on exactly the requests where we did nothing.
-                tags["tool_search_mode"] = (
-                    "client"
-                    if _ts_client_defers
-                    else ("headroom" if _ts_after is not _ts_before else "none")
+                _ts_after, _ts_deferred_count, _ts_saved_tokens = apply_tool_search_deferral(
+                    body.get("tools"), tags, tokenizer.count_text
                 )
-                if _ts_after is not _ts_before:
-                    _ts_deferred = [
-                        t for t in _ts_after if isinstance(t, dict) and t.get("defer_loading")
-                    ]
-                    try:
-                        _ts_saved_tokens = tokenizer.count_text(
-                            json.dumps(_ts_deferred, default=str)
-                        )
-                    except Exception:
-                        _ts_saved_tokens = 0
+                if _ts_deferred_count:
                     body["tools"] = _ts_after
                     tools = _ts_after
-                    tags["tool_search_deferred_tools"] = len(_ts_deferred)
-                    tags["tool_search_deferred_tokens"] = _ts_saved_tokens
-                    from headroom.proxy.savings_attribution import record_savings
-
-                    # estimated, NOT realized: this is our own serialization of
-                    # what we asked the provider to defer, not a measurement of
-                    # what it actually excluded. There is no way to verify it —
-                    # ``usage`` carries no deferral field, and ``count_tokens``
-                    # rejects any request containing a tool-search tool. An
-                    # intermediary that rebuilds the tools array (Bedrock
-                    # Converse converters, gateway transforms) drops
-                    # ``defer_loading`` silently and returns 200, so a confident
-                    # number here can be a pure fiction on those routes.
-                    record_savings(
-                        tags,
-                        "tool_search",
-                        tokens=_ts_saved_tokens,
-                        realized=False,
-                        estimated=True,
-                    )
                     transforms_applied.append(
-                        f"router:tool_search_deferral:{len(_ts_deferred)}tools:"
+                        f"router:tool_search_deferral:{_ts_deferred_count}tools:"
                         f"{_ts_saved_tokens}tok"
                     )
 

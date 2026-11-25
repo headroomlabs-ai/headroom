@@ -161,6 +161,7 @@ from headroom.proxy.helpers import (
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
+    tool_search_deferral_enabled,
 )
 from headroom.proxy.kompress_health_detail_policy import (
     KOMPRESS_DETAIL_LOADED,
@@ -2436,7 +2437,7 @@ class HeadroomProxy(
                 _eff.get("min_chars_for_block_compression", "default(500)"),
                 _eff.get("compress_user_messages", False),
                 _dedupe,
-                os.environ.get("HEADROOM_TOOL_SEARCH", "1") in ("1", "true", "yes", "on", "auto"),
+                tool_search_deferral_enabled(),
             )
         except Exception:  # never let a banner line block startup
             logger.debug("effective savings-profile banner skipped", exc_info=True)
