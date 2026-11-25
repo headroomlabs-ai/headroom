@@ -401,17 +401,13 @@ def _ccr_history() -> list[dict[str, Any]]:
     ]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-207: no ccr_retrieve history repair"
-)
 def test_gw207_ccr_retrieve_history_is_neutralized(app_client) -> None:
     body = compress(app_client, {**_anthropic_body(), "messages": _ccr_history()}).json()["body"]
-    assert "headroom_retrieve" not in json.dumps(body["messages"])
+    blocks = [b for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]]
+    # Neutralized into text, as on the chat path (its placeholder names the tool).
+    assert all(b["type"] == "text" for b in blocks), blocks
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="GW-207: no tool_search reference repair"
-)
 def test_gw207_reference_to_a_typed_search_tool_is_dropped(app_client) -> None:
     search = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
     poison = {"type": "tool_reference", "name": "tool_search_tool_regex"}

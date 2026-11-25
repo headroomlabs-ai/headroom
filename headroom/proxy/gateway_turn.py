@@ -1064,30 +1064,56 @@ def compact_gateway_tools(tools: Any) -> tuple[Any, list[str]]:
 # exactly what the chat path's built-in deferral produces.
 NATIVE_DEFERRAL_LABEL = "tool_search:native_deferral"
 TOOL_SEARCH_REPAIR_LABEL = "router:tool_search_repair"
+TOOL_SEARCH_REF_REPAIR_LABEL = "router:tool_search_ref_repair"
+CCR_RETRIEVE_REPAIR_LABEL = "router:ccr_retrieve_repair"
 
 
-def repair_tool_search_history(
+def repair_history(
     messages: list[dict[str, Any]], tools: Any, *, provider: str
-) -> tuple[list[dict[str, Any]], int]:
-    """Tool-search history repair (chat-handler parity, request-only).
+) -> tuple[list[dict[str, Any]], Any, list[str]]:
+    """The proxy's three history repairs, in its order (request-only).
 
-    Once a turn deferred, the client's transcript carries Anthropic's
-    ``server_tool_use`` / ``tool_search_tool_result`` blocks for good, and
-    upstream validates every ``tool_reference`` in them against THIS request's
-    tools. A side request with a different, smaller tools array (Claude Code's
-    Stop-hook evaluator, ``/compact``) would 400 — so, as on the chat path,
-    the blocks the outbound tools cannot support are dropped. Deterministic
-    (same request -> same output), and it must be the LAST stage that can
-    invalidate a reference: after deferral and after the hooks.
+    Returns ``(messages, tools, labels)``; inputs come back by identity when
+    nothing needed repairing. Anthropic validates every reference in the
+    request against THIS request's tools, and a client replays one transcript
+    on side requests with a different, smaller tools array (Claude Code's
+    Stop-hook evaluator, ``/compact``), so each would 400 without its repair:
+
+    1. ``tools``: a ``tool_reference`` naming a typed search tool (the search
+       mechanism is never a reference target) is dropped. First, because it
+       shrinks what the history references below can resolve against.
+    2. ``server_tool_use`` / ``tool_search_tool_result`` blocks the tools
+       cannot support become text in place.
+    3. ``headroom_retrieve`` ``tool_use`` / ``tool_result`` pairs become text
+       when the tools do not declare it. CCR's own injection
+       (:func:`arm_ccr_redrive`) runs later and only adds the tool, so a
+       neutralized pair stays valid.
+
+    Deterministic (same request, same output), and it must be the LAST stage
+    that can invalidate a reference: after deferral and after the hooks.
     """
     if provider != "anthropic":
-        return messages, 0
-    from headroom.proxy.helpers import strip_unsupported_tool_search_blocks
+        return messages, tools, []
+    from headroom.proxy.helpers import (
+        strip_unsupported_ccr_retrieve_blocks,
+        strip_unsupported_tool_search_blocks,
+        strip_unsupported_tool_search_references,
+    )
 
+    labels: list[str] = []
+    repaired_tools, refs = strip_unsupported_tool_search_references(tools)
+    if refs:
+        tools = repaired_tools
+        labels.append(f"{TOOL_SEARCH_REF_REPAIR_LABEL}:{int(refs)}refs")
     repaired, stripped = strip_unsupported_tool_search_blocks(messages, tools)
-    if not stripped:
-        return messages, 0
-    return repaired, int(stripped)
+    if stripped:
+        messages = repaired
+        labels.append(f"{TOOL_SEARCH_REPAIR_LABEL}:{int(stripped)}blocks")
+    repaired, neutralized = strip_unsupported_ccr_retrieve_blocks(messages, tools)
+    if neutralized:
+        messages = repaired
+        labels.append(f"{CCR_RETRIEVE_REPAIR_LABEL}:{int(neutralized)}blocks")
+    return messages, tools, labels
 
 
 @dataclass
@@ -1306,13 +1332,15 @@ class RequestTransformer:
         # History repair last: nothing past this point may change the tools
         # the references are validated against (CCR injection only adds).
         try:
-            messages, stripped = repair_tool_search_history(messages, tools, provider=self.provider)
-            if stripped:
-                transforms.append(f"{TOOL_SEARCH_REPAIR_LABEL}:{stripped}blocks")
+            repaired, tools, repair_labels = repair_history(messages, tools, provider=self.provider)
+            transforms.extend(repair_labels)
+            ctx.tools = tools
+            if repaired is not messages:
+                messages = repaired
                 messages_rewritten = True
                 ctx.messages = messages
         except Exception:
-            logger.exception("gateway turn: tool-search history repair failed; messages unchanged")
+            logger.exception("gateway turn: history repair failed; messages unchanged")
 
         self.result = RequestTransformResult(
             messages=messages,
