@@ -100,6 +100,11 @@ class SharedSessions:
         self._guard = Guard("compress sessions", "compress_session")
         self._prefix = f"{key_prefix()}:session:"
 
+    @property
+    def client(self) -> Any:
+        """The Redis client, for other state kept on the same store."""
+        return self._client
+
     def close(self) -> None:
         """Close the shared session store and unregister its guard."""
         if hasattr(self, "_guard"):

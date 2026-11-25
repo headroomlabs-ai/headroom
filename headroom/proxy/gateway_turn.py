@@ -54,6 +54,7 @@ from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MAR
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
 from headroom.proxy.gateway_responses import carries_view, is_responses_body
+from headroom.proxy.gateway_shared_turns import decode_outcome, encode_outcome
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
@@ -662,6 +663,9 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # A copy is in the shared store (usage-only turn, see gateway_shared_turns):
+    # booking it means taking that copy first.
+    shared: bool = False
 
     @property
     def tool_call_provider(self) -> str:
@@ -819,6 +823,8 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
 
     draft = turn.outcome_draft
     turn.outcome_draft = None
+    if draft is not None and not claim_shared_turn(proxy, turn):
+        draft = None  # another replica took the relay and booked it
     to_record: list[RequestOutcome] = []
     if orphans:
         to_record.extend(orphans)
@@ -1515,7 +1521,60 @@ def register_pending_turn(
         wire_shape=wire_shape,
     )
     registry.register(turn)
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if shared is not None and outcome_draft is not None and obligations == [OBLIGATION_RELAY_USAGE]:
+        record = {
+            "outcome": encode_outcome(outcome_draft),
+            "session_key": session_key,
+            "session_id": session_id,
+            "provider": provider,
+            "model": model,
+            "client": client,
+            "wire_shape": wire_shape,
+        }
+        turn.shared = shared.put(turn_id, record, registry.ttl_seconds)
     return turn
+
+
+def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
+    """Take a shared turn's record before booking it; ``False`` when another
+    replica already took it. Without the store (or with Redis failing) the
+    local copy is the only one that can book, so it may."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    if not turn.shared or shared is None:
+        return True
+    turn.shared = False
+    return shared.take(turn.turn_id) is not None
+
+
+def turn_from_shared_store(proxy: Any, turn_id: str) -> PendingTurn | None:
+    """A usage-only turn another replica registered, taken from the shared
+    store so this replica books it; ``None`` when there is none."""
+    shared = getattr(proxy, "gateway_shared_turns", None)
+    record = shared.take(turn_id) if shared is not None else None
+    if not isinstance(record, dict):
+        return None
+    try:
+        draft = decode_outcome(record["outcome"])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("gateway turn %s: shared record unusable (%s)", turn_id, exc)
+        return None
+    now = time.time()
+    return PendingTurn(
+        turn_id=turn_id,
+        session_key=record.get("session_key"),
+        session_id=record.get("session_id"),
+        provider=str(record.get("provider") or draft.provider),
+        model=str(record.get("model") or draft.model),
+        body={},
+        ctx=None,
+        obligations=[OBLIGATION_RELAY_USAGE],
+        outcome_draft=draft,
+        created_at=now,
+        deadline=now,
+        client=record.get("client"),
+        wire_shape=record.get("wire_shape"),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1788,7 +1847,10 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             return _error(400, "invalid_request", e.message)
 
     registry = getattr(proxy, "gateway_turns", None)
-    turn = registry.get(turn_id) if registry is not None else None
+    turn: PendingTurn | None = registry.get(turn_id) if registry is not None else None
+    if turn is None:
+        # A usage-only turn registered on another replica (no affinity).
+        turn = turn_from_shared_store(proxy, turn_id)
     if turn is None:
         return _error(
             404,
@@ -1834,6 +1896,12 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             f"Round {round_no} of turn {turn_id!r} was already answered.",
         )
 
+    if not claim_shared_turn(proxy, turn):
+        if registry is not None:
+            registry.pop(turn_id)
+        return _error(
+            404, "unknown_turn", f"Turn {turn_id!r} was already finished on another replica."
+        )
     turn.in_flight = True
     try:
         if usage is not None:
@@ -1908,6 +1976,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if (
             turn.rounds > 0
             and billed
+            and turn.billed is not None
             and isinstance(answer, dict)
             and isinstance(answer.get("usage"), dict)
         ):

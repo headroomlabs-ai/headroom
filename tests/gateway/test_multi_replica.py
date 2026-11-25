@@ -156,9 +156,6 @@ def test_redis_flushed_mid_conversation_fails_open(gateway, shared_redis):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xfail(
-    strict=True, reason="GW-101: pending turns are per process; relay on B is 404 unknown_turn"
-)
 def test_gw101_usage_relay_on_another_replica_is_booked(replicas, outcome_spy):
     a, b, _ = replicas
     spies = [outcome_spy(r) for r in replicas]
@@ -167,6 +164,20 @@ def test_gw101_usage_relay_on_another_replica_is_booked(replicas, outcome_spy):
     assert resp.status_code == 200, resp.text
     outcomes = [o for spy in spies for o in spy]
     assert [o.output_tokens for o in outcomes] == [7]  # booked once, with the relayed usage
+
+
+def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
+    replicas, outcome_spy, monkeypatch
+):
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    turn = compress(a, _chat(big_tool_history(), "conv-101b")).json()
+    assert _relay(b, turn["turn_id"]).status_code == 200
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.app.state.proxy.gateway_turns.sweep()
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
 @pytest.mark.xfail(strict=True, reason="GW-102: the parked hook lives on A; round 0 on B is 404")

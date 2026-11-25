@@ -31,6 +31,7 @@ from headroom.proxy.compress_turn import (
 )
 from headroom.proxy.gateway_native import view_shape
 from headroom.proxy.gateway_responses import carries_view
+from headroom.proxy.gateway_shared_turns import open_shared_turns
 from headroom.proxy.gateway_turn import (
     OBLIGATION_RELAY_USAGE,
     GatewayCapabilities,
@@ -388,6 +389,9 @@ def install(app: Any, config: Any, *, route_dependencies: list[Any] | None = Non
         proxy.gateway_turns = PendingTurnRegistry(
             on_expire=lambda turn: on_turn_expired(proxy, turn)
         )
+        # Usage-only turns also go to the shared session store, so any replica
+        # can book their relay (None without HEADROOM_COMPRESS_SESSION_STORE).
+        proxy.gateway_shared_turns = open_shared_turns(proxy)
     if not any(
         getattr(ext, "name", None) == EXTENSION_NAME
         for ext in registered_compress_turn_extensions(proxy)
