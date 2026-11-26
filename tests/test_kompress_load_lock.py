@@ -284,9 +284,7 @@ class _PausedImport:
         self.release.wait(self.stall_seconds)
 
 
-def test_zero_budget_caller_does_not_wait_for_a_cold_transformers_import(
-    monkeypatch, caplog
-):
+def test_zero_budget_caller_does_not_wait_for_a_cold_transformers_import(monkeypatch, caplog):
     """A busy caller must reach its timeout *before* the import, not after it."""
     monkeypatch.setenv(ENV, "0")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")

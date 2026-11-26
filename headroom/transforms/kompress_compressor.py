@@ -872,9 +872,7 @@ def _is_pytorch_available() -> bool:
         return False
 
 
-def _probe_within(
-    model_id: str, deadline: float, key: str, probe: Callable[[], bool]
-) -> bool:
+def _probe_within(model_id: str, deadline: float, key: str, probe: Callable[[], bool]) -> bool:
     """Run a *complete* backend availability probe inside the shared budget.
 
     ``_is_onnx_available``/``_is_pytorch_available`` each import their own native
