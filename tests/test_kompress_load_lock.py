@@ -12,17 +12,30 @@ These tests pin the bound: a caller waits at most
 :class:`KompressModelBusy` -- a :class:`KompressModelNotCached` subclass, so
 every existing passthrough/fallback handler already covers it -- and a wait that
 *does* succeed returns the loader's cached entry instead.
+
+The late 2026-11-24 finding was narrower: with ``transformers`` already loaded,
+the availability probes (``_is_onnx_available``/``_is_pytorch_available``) each
+import their own native dependency *before* ``transformers``, and only the
+``transformers`` import sat under the budget. Pausing ``onnxruntime`` or
+``safetensors``/``torch`` in ``exec_module`` therefore left the first probe
+unbounded -- a 20 ms call blocked past 150 ms and answered only after the pause
+was released. Since commit ``0c6ffc8b`` the *complete* probes run on the import
+worker under the shared deadline, so the same 20 ms budget reports
+:class:`KompressModelBusy` while the initialiser is still paused.
 """
 
 from __future__ import annotations
 
+import builtins
 import contextlib
+import importlib
 import importlib.machinery
 import logging
 import sys
 import threading
 import time
 from types import ModuleType
+from unittest.mock import patch
 
 import pytest
 
@@ -203,17 +216,23 @@ def test_auto_dispatch_spends_one_budget_not_two(monkeypatch, caplog):
     assert elapsed < 0.4, f"waited {elapsed:.2f}s for a 0.25s budget"
 
 
-class _PausedTransformersImport:
-    """Publish ``transformers`` and stall inside ``exec_module``.
+class _PausedImport:
+    """Publish ``module_name`` and stall inside ``exec_module``.
 
     importlib puts the module in ``sys.modules`` *before* running its body, so
     "already imported" and "still initialising" look identical from outside; that
     window is where a caller trusting ``sys.modules`` waits out a minute-scale
     ``dlopen`` (#4967). The spec is ours rather than the real package, so the
     import finishes instantly on release and leaves nothing running behind it.
+
+    ``module_name`` is what makes the finding reproducible per dependency: the
+    availability probes import ``onnxruntime`` and ``safetensors``/``torch``
+    before ``transformers``, so pausing only ``transformers`` hides an unbounded
+    first probe behind an already-satisfied one.
     """
 
-    def __init__(self, stall_seconds: float = 20.0) -> None:
+    def __init__(self, module_name: str = "transformers", stall_seconds: float = 20.0) -> None:
+        self.module_name = module_name
         self.stall_seconds = stall_seconds
         self.entered = threading.Event()
         self.release = threading.Event()
@@ -221,7 +240,7 @@ class _PausedTransformersImport:
         self._fake: ModuleType | None = None
 
     def find_spec(self, fullname, path=None, target=None):  # noqa: D102 - meta_path hook
-        if fullname != "transformers":
+        if fullname != self.module_name:
             return None
         return importlib.machinery.ModuleSpec(fullname, self)
 
@@ -233,15 +252,15 @@ class _PausedTransformersImport:
         self.release.wait(self.stall_seconds)
         module.AutoTokenizer = object
 
-    def __enter__(self) -> _PausedTransformersImport:
+    def __enter__(self) -> _PausedImport:
         _drain_import_threads()
-        # Whatever was in sys.modules["transformers"] belongs to the process, not
-        # to this test; it goes back exactly as it was on exit.
-        self._saved_entry = sys.modules.pop("transformers", None)
+        # Whatever was in sys.modules[module_name] belongs to the process, not to
+        # this test; it goes back exactly as it was on exit.
+        self._saved_entry = sys.modules.pop(self.module_name, None)
         sys.meta_path.insert(0, self)
         self.thread = threading.Thread(target=self._import, daemon=True)
         self.thread.start()
-        assert self.entered.wait(20.0), "transformers never started initialising"
+        assert self.entered.wait(20.0), f"{self.module_name} never started initialising"
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -255,18 +274,19 @@ class _PausedTransformersImport:
         if self in sys.meta_path:
             sys.meta_path.remove(self)
         # Restore the process's own entry; only drop what this test created.
-        entry = sys.modules.pop("transformers", None)
+        entry = sys.modules.pop(self.module_name, None)
         if entry is not self._fake or self._saved_entry is None:
             if self._saved_entry is not None:
-                sys.modules["transformers"] = self._saved_entry
+                sys.modules[self.module_name] = self._saved_entry
 
     def _import(self) -> None:
-        import transformers  # noqa: F401 - stalled inside exec_module
-
+        importlib.import_module(self.module_name)  # stalled inside exec_module
         self.release.wait(self.stall_seconds)
 
 
-def test_zero_budget_caller_does_not_wait_for_a_cold_transformers_import(monkeypatch, caplog):
+def test_zero_budget_caller_does_not_wait_for_a_cold_transformers_import(
+    monkeypatch, caplog
+):
     """A busy caller must reach its timeout *before* the import, not after it."""
     monkeypatch.setenv(ENV, "0")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
@@ -278,7 +298,7 @@ def test_zero_budget_caller_does_not_wait_for_a_cold_transformers_import(monkeyp
     thread = _hold_lock_for(3.0)
 
     with caplog.at_level(logging.WARNING, logger=kc.__name__):
-        with _PausedTransformersImport():
+        with _PausedImport("transformers"):
             started = time.monotonic()
             with pytest.raises(kc.KompressModelBusy):
                 kc._load_kompress("kompress-cold-import")
@@ -303,7 +323,7 @@ def test_deadline_holds_while_transformers_is_still_initialising(monkeypatch, ca
     thread = _hold_lock_for(3.0)
 
     with caplog.at_level(logging.WARNING, logger=kc.__name__):
-        with _PausedTransformersImport():
+        with _PausedImport("transformers"):
             started = time.monotonic()
             with pytest.raises(kc.KompressModelBusy):
                 kc._load_kompress(f"kompress-initialising-{backend}")
@@ -317,10 +337,10 @@ def test_deadline_holds_while_transformers_is_still_initialising(monkeypatch, ca
 def test_paused_import_restores_a_primed_sys_modules_entry(monkeypatch):
     """A pre-existing ``transformers`` entry must survive the paused import.
 
-    ``_PausedTransformersImport`` temporarily owns ``sys.modules["transformers"]``
-    while it stalls the import; when the process already had an entry there (a
-    real import in another test, or a sentinel), that object has to come back
-    untouched -- not deleted, not replaced by the finder's fake.
+    ``_PausedImport`` temporarily owns ``sys.modules[module_name]`` while it
+    stalls the import; when the process already had an entry there (a real import
+    in another test, or a sentinel), that object has to come back untouched -- not
+    deleted, not replaced by the finder's fake.
     """
     original = ModuleType("transformers")
     original.AutoTokenizer = object  # type: ignore[attr-defined]
@@ -332,7 +352,7 @@ def test_paused_import_restores_a_primed_sys_modules_entry(monkeypatch):
     thread = _hold_lock_for(3.0)
 
     with caplog_v2() as records:
-        with _PausedTransformersImport():
+        with _PausedImport("transformers"):
             # While paused, the finder's fake is what a caller sees; the budget
             # must still fire on it rather than trusting the entry.
             assert sys.modules["transformers"] is not original
@@ -364,23 +384,90 @@ def caplog_v2():
 
 
 def test_auto_loader_deadline_covers_unmocked_availability_probes(monkeypatch):
-    """The probes sit inside the same budget as everything else.
+    """The *whole* first probe sits inside the same budget as everything else.
 
-    ``_is_onnx_available``/``_is_pytorch_available`` are cached and do a plain
-    inline ``import transformers``; on a cold process with the module paused in
-    ``exec_module`` that inline import waits out the pause before the loader
-    ever sees the budget. The dispatcher bounds the probes first, so a 20 ms
-    budget returns busy while initialisation is still paused.
+    ``_is_onnx_available``/``_is_pytorch_available`` do a plain inline import of
+    their own native dependency before ``transformers``. On a cold process with
+    the module paused in ``exec_module`` that inline import waits out the pause
+    before the loader ever sees the budget. The dispatcher runs each complete
+    probe on the import worker, so a 20 ms budget returns busy while
+    initialisation is still paused.
     """
     monkeypatch.setenv(ENV, "0.02")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
     # Deliberately NOT mocking the availability probes: they are the finding.
     monkeypatch.delenv("HEADROOM_KOMPRESS_BACKEND", raising=False)
 
-    with _PausedTransformersImport():
+    with _PausedImport("transformers"):
         started = time.monotonic()
         with pytest.raises(kc.KompressModelBusy):
             kc._load_kompress("kompress-probe-budget")
         elapsed = time.monotonic() - started
 
     assert elapsed < 0.15, f"waited {elapsed:.3f}s past a 0.02s budget"
+
+
+@pytest.mark.parametrize(
+    ("paused_module", "blocked_imports"),
+    [
+        ("onnxruntime", ()),
+        ("safetensors", ("onnxruntime",)),
+        ("torch", ("onnxruntime",)),
+    ],
+    ids=["onnxruntime-paused", "safetensors-paused", "torch-paused"],
+)
+def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
+    monkeypatch, paused_module, blocked_imports
+):
+    """Every dependency inside a probe must sit under the shared deadline.
+
+    The 2026-11-24 finding: with ``transformers`` already loaded, a paused
+    ``onnxruntime`` (and then a paused ``safetensors``/``torch``) left the
+    20 ms call blocked past 150 ms -- the probe's *first* import was unbounded
+    because only the ``transformers`` import had been moved onto the worker.
+    With the complete probe on the worker, the default auto loader raises
+    :class:`KompressModelBusy` while the initialiser is still paused.
+
+    The two loaders are stubbed so this measures the probe stage only (no model
+    download, no session build); the probes stay real, which is the finding.
+    """
+    monkeypatch.setenv(ENV, "0.02")
+    monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
+    monkeypatch.delenv("HEADROOM_KOMPRESS_BACKEND", raising=False)
+    # Reaching a loader at all means a probe answered True instead of reporting
+    # contention, so record that as the failure rather than loading anything.
+    monkeypatch.setattr(
+        kc,
+        "_load_kompress_onnx",
+        lambda *a, **k: pytest.fail("a probe answered instead of reporting busy"),
+    )
+    monkeypatch.setattr(
+        kc,
+        "_load_kompress_pytorch",
+        lambda *a, **k: pytest.fail("a probe answered instead of reporting busy"),
+    )
+
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        # Simulates "ONNX not installed" without mocking the probe itself, so the
+        # PyTorch probe is genuinely what the dispatcher reaches next.
+        if name.split(".")[0] in blocked_imports:
+            raise ImportError(f"No module named {name!r}")
+        return real_import(name, *args, **kwargs)
+
+    kc._is_onnx_available.cache_clear()
+    kc._is_pytorch_available.cache_clear()
+    try:
+        with patch.dict(sys.modules, {"transformers": ModuleType("transformers")}):
+            with patch.object(builtins, "__import__", guarded_import):
+                with _PausedImport(paused_module):
+                    started = time.monotonic()
+                    with pytest.raises(kc.KompressModelBusy):
+                        kc._load_kompress(f"kompress-probe-{paused_module}")
+                    elapsed = time.monotonic() - started
+
+        assert elapsed < 0.15, f"{paused_module} waited {elapsed:.3f}s past a 0.02s budget"
+    finally:
+        kc._is_onnx_available.cache_clear()
+        kc._is_pytorch_available.cache_clear()

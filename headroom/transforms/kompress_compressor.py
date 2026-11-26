@@ -415,7 +415,14 @@ _inflight_imports: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
 _inflight_imports_guard = threading.Lock()
 
 
-def _import_bounded(model_id: str, deadline: float, key: str, loader: Callable[[], Any]) -> Any:
+def _import_bounded(
+    model_id: str,
+    deadline: float,
+    key: str,
+    loader: Callable[[], Any],
+    *,
+    cache: bool = True,
+) -> Any:
     """Run (or join) ``loader``, but not for longer than the remaining budget.
 
     ``import transformers`` pulls torch in through ``dlopen``; importlib
@@ -428,10 +435,12 @@ def _import_bounded(model_id: str, deadline: float, key: str, loader: Callable[[
     *before* running ``exec_module``, so ``"transformers" in sys.modules`` is
     already true for the whole window this is meant to cover. Every path goes
     through here instead.
+
+    Use ``cache=False`` for availability probes, which cache their own results.
     """
     with _inflight_imports_guard:
         entry = _inflight_imports.get(key)
-        if entry is not None and "value" in entry[1]:
+        if cache and entry is not None and "value" in entry[1]:
             return entry[1]["value"]
         if entry is None or not entry[0].is_alive():
             box: dict[str, Any] = {}
@@ -459,6 +468,9 @@ def _import_bounded(model_id: str, deadline: float, key: str, loader: Callable[[
         # instead of paying for the import again.
         _report_load_busy(model_id, 0.0, stage="import")
         raise KompressModelBusy(model_id)
+    if not cache:
+        with _inflight_imports_guard:
+            _inflight_imports.pop(key, None)
     error = box.get("error")
     if error is not None:
         raise error
@@ -860,30 +872,30 @@ def _is_pytorch_available() -> bool:
         return False
 
 
-def _load_probe_transformers() -> Any:
-    import transformers  # noqa: F401
+def _probe_within(
+    model_id: str, deadline: float, key: str, probe: Callable[[], bool]
+) -> bool:
+    """Run a *complete* backend availability probe inside the shared budget.
 
-    return transformers
+    ``_is_onnx_available``/``_is_pytorch_available`` each import their own native
+    dependency (``onnxruntime``, ``safetensors``/``torch``) and then
+    ``transformers``, which pulls torch in through ``dlopen``. Bounding only the
+    ``transformers`` import left the first import in each probe unbounded: with
+    ``transformers`` already loaded the probe walked straight past a paused
+    ``onnxruntime.exec_module``/``safetensors.exec_module`` and waited it out, so
+    the caller's 20 ms budget produced a block at 150 ms and a result only after
+    release.
 
+    The whole probe therefore runs on the import worker, and the caller joins it
+    under the same deadline as the loader. A budget-starved probe raises
+    :class:`KompressModelBusy` instead of answering, so contention never
+    masquerades as "no ML stack installed"; the worker keeps running and the
+    ``lru_cache`` on the probe is filled by it, never by the caller's timeout.
 
-def _transformers_importable_within(deadline: float) -> bool:
-    """Bounded first import for the availability probes.
-
-    ``_is_onnx_available``/``_is_pytorch_available`` are ``lru_cache``d and do a
-    plain inline ``import transformers`` -- correct once warm, but on a cold
-    process the probe itself waits out the module import (importlib serialises a
-    first import behind a per-module lock), so an unmocked probe can block past
-    the caller's whole budget before the loader even runs. Bounding it here keeps
-    the cached probes untouched: a budget-starved probe reports "not loadable
-    within budget" without poisoning the process-wide availability answer.
+    ``cache=False``: the probe memoises itself, so this registry must not hold a
+    second, independently-aged copy of the verdict.
     """
-    try:
-        _import_bounded(
-            "probe-transformers", deadline, "probe-transformers", _load_probe_transformers
-        )
-        return True
-    except KompressModelBusy:
-        return False
+    return _import_bounded(model_id, deadline, key, probe, cache=False)
 
 
 def is_kompress_available() -> bool:
@@ -1532,8 +1544,15 @@ def _load_kompress(
     # compression quality/perf characteristics for existing installs while
     # allowing opt-in MPS/CoreML experiments via HEADROOM_KOMPRESS_BACKEND.
     onnx_error: Exception | None = None
-    probes_starved = not _transformers_importable_within(deadline)
-    if not probes_starved and _is_onnx_available():
+    # Each probe imports its own native dependency (onnxruntime; then
+    # safetensors/torch) *before* transformers, so bounding only the transformers
+    # import let the first, unbounded one wait out the caller's whole budget: with
+    # transformers already loaded a 20 ms call blocked for 150 ms+ until the pause
+    # was released. Both complete probes now run on the import worker under this
+    # one deadline. A starved probe raises KompressModelBusy -- contention, not
+    # absence -- so it must not be read as "this backend is missing".
+    onnx_available = _probe_within(model_id, deadline, "probe-onnx", _is_onnx_available)
+    if onnx_available:
         try:
             return _load_kompress_onnx(
                 model_id, use_coreml=False, allow_download=allow_download, deadline=deadline
@@ -1552,17 +1571,15 @@ def _load_kompress(
             onnx_error = e
             logger.warning("ONNX load failed for %s, trying PyTorch: %s", model_id, e)
 
-    if not probes_starved and _is_pytorch_available():
+    if _probe_within(model_id, deadline, "probe-pytorch", _is_pytorch_available):
         return _load_kompress_pytorch(
             model_id, device, allow_download=allow_download, deadline=deadline
         )
 
-    if probes_starved:
-        # Both probes answer "is the ML stack even importable here"; the budget
-        # ran out before either could tell. That is contention, not absence --
-        # report busy rather than "requires onnxruntime or torch".
-        raise KompressModelBusy(model_id)
-
+    # Both probes answer "is the ML stack even importable here"; if the budget
+    # ran out before either could tell, that is contention, not absence -- report
+    # busy rather than "requires onnxruntime or torch". Reaching here without a
+    # starved probe means both answered False: a genuine no-backend install.
     if onnx_error is not None:
         # onnxruntime IS installed and was tried, but loading failed. The
         # "requires onnxruntime or torch" message would be a lie that sends the
