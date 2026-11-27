@@ -71,7 +71,9 @@ def _force_compression(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _send_compressible_turn(hooks: CompressionHooks, mode: str) -> dict:
+def _send_compressible_turn(
+    hooks: CompressionHooks, mode: str, tools: list[dict] | None = None
+) -> dict:
     captured: dict = {}
     config = ProxyConfig(
         optimize=False,
@@ -141,6 +143,7 @@ def _send_compressible_turn(hooks: CompressionHooks, mode: str) -> dict:
                     {"role": "assistant", "content": "Read it."},
                     {"role": "user", "content": USER_QUERY},
                 ],
+                **({"tools": tools} if tools is not None else {}),
             },
         )
         assert response.status_code == 200, response.text
@@ -179,3 +182,31 @@ def test_token_mode_runs_every_hook_with_one_user_query(monkeypatch) -> None:  #
     assert ctx.user_query == USER_QUERY
     assert event.user_query == USER_QUERY
     assert event.tokens_saved > 0
+
+
+@pytest.mark.parametrize("mode", ["cache", "token"])
+def test_a_retained_event_keeps_the_transforms_it_was_counted_with(monkeypatch, mode: str) -> None:  # noqa: ANN001
+    """Passes that run after post_compress must not rewrite a delivered event.
+
+    Tool-schema compaction appends its label after the hook fires; the
+    event's token counts predate that pass, so its transform list must too.
+    """
+    _force_compression(monkeypatch)
+
+    def _compacting(body):  # noqa: ANN001, ANN202
+        return body, True, 200, 100
+
+    monkeypatch.setattr("headroom.proxy.tool_schema_compaction.compact_tools", _compacting)
+    hooks = _RecordingHooks()
+    tool = {
+        "name": "lookup_rows",
+        "description": "Look up import rows by number.",
+        "input_schema": {"type": "object", "properties": {"row": {"type": "integer"}}},
+    }
+
+    captured = _send_compressible_turn(hooks, mode=mode, tools=[tool])
+
+    assert captured.get("applied"), "the pipeline never ran"
+    (event,) = hooks.events
+    assert "fake:shrink" in event.transforms_applied
+    assert "anthropic:tool_schema_compaction" not in event.transforms_applied
