@@ -64,8 +64,17 @@ def test_the_token_goes_only_to_an_allowed_owner(directory: ReplicaDirectory) ->
         return httpx.Response(200, json={"action": "done"})
 
     directory.transport = httpx.MockTransport(owner)
-    assert asyncio.run(directory.forward("http://evil.example", {"turn_id": "x.y"})) is None
+    refused, reason = asyncio.run(directory.forward("http://evil.example", {"turn_id": "x.y"}))
+    assert refused is None and "evil.example is not in HEADROOM_REPLICA_URL_ALLOW" in reason
     assert seen == []
-    answer = asyncio.run(directory.forward("http://replica-0", {"turn_id": "x.y"}))
-    assert answer is not None and answer.status_code == 200
+    answer, reason = asyncio.run(directory.forward("http://replica-0", {"turn_id": "x.y"}))
+    assert answer is not None and answer.status_code == 200 and reason == ""
     assert [r.headers.get("x-headroom-proxy-token") for r in seen] == ["replica-secret"]
+
+
+def test_a_refused_owner_url_reason_names_the_host_only(directory: ReplicaDirectory) -> None:
+    refused, reason = asyncio.run(
+        directory.forward("http://user:hunter2@replica-0", {"turn_id": "x.y"})
+    )
+    assert refused is None and "replica-0" in reason
+    assert "hunter2" not in reason and "user" not in reason

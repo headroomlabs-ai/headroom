@@ -8,7 +8,9 @@ fails today for the reason it names and passes once the gap is closed.
 
 from __future__ import annotations
 
+import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -20,6 +22,7 @@ from headroom.cache.compression_store import (  # noqa: E402
     detach_compression_store,
     reset_compression_store,
 )
+from headroom.proxy.gateway_replicas import ADVERTISEMENT_SECONDS  # noqa: E402
 from tests.gateway import redrive_hook_ext  # noqa: E402
 from tests.gateway.conftest import compress  # noqa: E402
 from tests.gateway.fake_gateway import FakeGateway  # noqa: E402
@@ -76,7 +79,13 @@ def addressed_replicas(shared_redis, make_headroom_client, monkeypatch):
     return replicas
 
 
-def _redrive_turn(replicas: list[Any], provider_client: Any, fake_provider: Any) -> Any:
+def _redrive_turn(
+    replicas: list[Any],
+    provider_client: Any,
+    fake_provider: Any,
+    *,
+    before_provider: Callable[[], None] | None = None,
+) -> Any:
     redrive_hook_ext.register()
     fake_provider.script(
         [
@@ -93,7 +102,36 @@ def _redrive_turn(replicas: list[Any], provider_client: Any, fake_provider: Any)
     gw = FakeGateway(
         RoundRobin(replicas), provider_client, can_redrive=True, can_relay_response=True
     )
+    if before_provider is not None:
+        call_provider = gw._call_provider
+
+        def _between_halves(*args: Any, **kwargs: Any) -> Any:
+            before_provider()
+            return call_provider(*args, **kwargs)
+
+        gw._call_provider = _between_halves  # type: ignore[method-assign]
     return gw, gw.turn(body, "conv-102")
+
+
+class _Warnings(logging.Handler):
+    """WARNINGs from the gateway turn module. caplog sees nothing from
+    ``headroom.*`` once the proxy has started, so attach directly."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def turn_warnings():
+    handler = _Warnings()
+    log = logging.getLogger("headroom.proxy.gateway_turn")
+    log.addHandler(handler)
+    yield handler.messages
+    log.removeHandler(handler)
 
 
 def _anthropic_body(messages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -222,8 +260,24 @@ def test_gw102_redrive_whose_response_half_lands_elsewhere_succeeds(
     assert [i for i, path in gw.headroom.hits if path.endswith("/response")] == [1, 2]
 
 
+def test_gw102_a_lapsed_advertisement_still_forwards_to_the_owner(
+    addressed_replicas, provider_client, fake_provider, monkeypatch
+):
+    # The owner's heartbeat fell behind Redis's clock (a paused process, a
+    # host that slept): its advertisement expired while the provider answered.
+    clock = FakeClock(monkeypatch, addressed_replicas)
+    _, result = _redrive_turn(
+        addressed_replicas,
+        provider_client,
+        fake_provider,
+        before_provider=lambda: clock.advance(ADVERTISEMENT_SECONDS + 1),
+    )
+    assert [c.status for c in result.response_half_calls] == [200, 200]
+    assert result.final_response is not None and result.final_response["id"] == "final"
+
+
 def test_gw102_an_owner_that_refuses_the_forward_is_unreachable(
-    shared_redis, make_headroom_client, provider_client, fake_provider, monkeypatch
+    shared_redis, make_headroom_client, provider_client, fake_provider, monkeypatch, turn_warnings
 ):
     monkeypatch.setenv("HEADROOM_PROXY_TOKEN", "replica-secret")
     monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW", "replica-0,replica-1,replica-2")
@@ -231,12 +285,33 @@ def test_gw102_an_owner_that_refuses_the_forward_is_unreachable(
     address_replicas(replicas, owner_token="another-secret")
     _, result = _redrive_turn(replicas, provider_client, fake_provider)
     assert result.response_half_calls[0].status == 404  # not the owner's 401
+    turn_id = result.compress_response["turn_id"]
+    owner = replicas[0].app.state.proxy.gateway_replica.replica_id
+    assert len(turn_warnings) == 1, turn_warnings
+    assert turn_id in turn_warnings[0] and f"owner replica {owner}:" in turn_warnings[0]
+    assert "answered the forward with 401" in turn_warnings[0]
+    assert "secret" not in turn_warnings[0]
 
 
-def test_gw102_no_forwarding_without_an_allowlist(replicas, provider_client, fake_provider):
+def test_gw102_no_forwarding_without_an_allowlist(
+    replicas, provider_client, fake_provider, turn_warnings
+):
     address_replicas(replicas)
     _, result = _redrive_turn(replicas, provider_client, fake_provider)
     assert result.response_half_calls[0].status == 404
+    assert len(turn_warnings) == 1, turn_warnings
+    assert "replica-0 is not in HEADROOM_REPLICA_URL_ALLOW" in turn_warnings[0]
+
+
+def test_gw102_an_unknown_turn_of_an_unaddressed_owner_is_logged(
+    replicas, provider_client, fake_provider, turn_warnings
+):
+    _, result = _redrive_turn(replicas, provider_client, fake_provider)
+    assert result.response_half_calls[0].status == 404
+    owner = replicas[0].app.state.proxy.gateway_replica.replica_id
+    assert len(turn_warnings) == 1, turn_warnings
+    assert result.compress_response["turn_id"] in turn_warnings[0]
+    assert f"owner replica {owner}: no URL for the owner" in turn_warnings[0]
 
 
 def test_gw102_compress_names_the_owning_replica(replicas):

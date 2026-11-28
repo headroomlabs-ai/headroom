@@ -8,7 +8,13 @@ hash on a header. When the response half still lands elsewhere, the replica
 that got it forwards it to the owner, if the owner advertised an internal URL
 (``HEADROOM_REPLICA_URL``) in the shared session store: the key
 ``<prefix>:replica:{replica_id}`` holds it and expires unless the owner's
-heartbeat renews it, so a stopped replica stops being forwarded to.
+heartbeat renews it, so a stopped replica stops being forwarded to. The
+advertisement alone is not enough: it lapses whenever the owner's heartbeat
+falls behind Redis's clock (a paused or descheduled process, a host that slept
+while Redis kept time), and a response half that arrives in that window would
+be lost. So the request half of a turn that cannot leave its owner also pins
+the owner's URL to the turn, ``<prefix>:replica:turn:{turn_id}``, for the
+turn's whole life; the advertisement is the fallback.
 
 Forwarding is opt-in: the forwarded call carries the provider response and the
 proxy token, so a URL read from Redis is used only when it is http(s) and its
@@ -119,11 +125,20 @@ class ReplicaDirectory:
             self.advertise()
             await asyncio.sleep(HEARTBEAT_SECONDS)
 
-    def url_of(self, replica_id: str) -> str | None:
+    def pin_turn(self, turn_id: str, ttl_seconds: float) -> None:
+        """Record this replica's URL as ``turn_id``'s owner for ``ttl_seconds``."""
+        if self._guard is None or self.url is None:
+            return
+        key, url, ttl_ms = f"{self._prefix}turn:{turn_id}", self.url, int(ttl_seconds * 1000)
+        self._guard.call("write", lambda: self._client.set(key, url, px=ttl_ms), None)
+
+    def url_of(self, replica_id: str, turn_id: str) -> str | None:
+        """The owner's URL: the one pinned to the turn, else its advertisement."""
         if self._guard is None or replica_id == self.replica_id:
             return None
-        key = self._prefix + replica_id
-        raw = self._guard.call("read", lambda: self._client.get(key), None)
+        keys = [f"{self._prefix}turn:{turn_id}", self._prefix + replica_id]
+        found = self._guard.call("read", lambda: self._client.mget(keys), None) or []
+        raw = next((value for value in found if value), None)
         return raw.decode() if isinstance(raw, bytes) else raw
 
     def allows(self, url: str) -> bool:
@@ -141,17 +156,17 @@ class ReplicaDirectory:
             return False
         return any(address in net for net in self._allow_nets)
 
-    async def forward(self, url: str, body: dict[str, Any]) -> Any:
-        """Post a response half to its owner; its answer, or ``None`` when the
-        owner is not allowed, refuses, fails or cannot be reached."""
+    async def forward(self, url: str, body: dict[str, Any]) -> tuple[Any, str]:
+        """Post a response half to its owner: ``(answer, "")``, or
+        ``(None, reason)`` when the owner is not allowed, refuses, fails or
+        cannot be reached. The reason names the host only: the URL comes from
+        Redis and may carry userinfo."""
         import httpx
         from fastapi.responses import JSONResponse
 
-        # Log the host only: the URL comes from Redis and may carry userinfo.
         host = urlsplit(url).hostname
         if not self.allows(url):
-            logger.warning("gateway turn: owner host %s is not in %s", host, REPLICA_URL_ALLOW_ENV)
-            return None
+            return None, f"owner host {host} is not in {REPLICA_URL_ALLOW_ENV}"
         headers = {FORWARDED_HEADER: self.replica_id}
         if self._proxy_token:
             headers[PROXY_TOKEN_HEADER] = self._proxy_token
@@ -161,17 +176,11 @@ class ReplicaDirectory:
             ) as client:
                 resp = await client.post(f"{url}/v1/compress/response", json=body, headers=headers)
             if resp.status_code in (401, 403) or resp.status_code >= 500:
-                logger.warning(
-                    "gateway turn: owner %s answered %d; treating it as unreachable",
-                    host,
-                    resp.status_code,
-                )
-                return None
+                return None, f"owner host {host} answered the forward with {resp.status_code}"
             content = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("gateway turn: forwarding to %s failed (%s)", host, type(exc).__name__)
-            return None
-        return JSONResponse(content, status_code=resp.status_code)
+            return None, f"forwarding to owner host {host} failed ({type(exc).__name__})"
+        return JSONResponse(content, status_code=resp.status_code), ""
 
 
 def open_replica_directory(proxy: Any) -> ReplicaDirectory:

@@ -57,6 +57,7 @@ from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
 from headroom.proxy.gateway_responses import carries_view, is_responses_body
 from headroom.proxy.gateway_shared_turns import (
+    GRACE_SECONDS,
     TOMBSTONE_SECONDS,
     UNAVAILABLE,
     decode_outcome,
@@ -867,15 +868,27 @@ def start_gateway_tasks(proxy: Any) -> list[asyncio.Task[Any]]:
     return tasks
 
 
-async def forward_to_owner(proxy: Any, request: Any, turn_id: str, body: dict[str, Any]) -> Any:
-    """The owner's answer to a response half that landed on another replica;
-    ``None`` when the owner is this replica, unknown, or unreachable."""
+async def forward_to_owner(
+    proxy: Any, request: Any, turn_id: str, body: dict[str, Any]
+) -> tuple[Any, str | None]:
+    """The owner's answer to a response half that landed on another replica:
+    ``(answer, None)``; ``(None, reason)`` when another replica owns the turn
+    but could not answer; ``(None, None)`` when no other replica owns it (this
+    one does, or the turn id names none)."""
     directory = getattr(proxy, "gateway_replica", None)
     owner = owner_of(turn_id)
-    if directory is None or owner is None or request.headers.get(FORWARDED_HEADER):
-        return None
-    url = directory.url_of(owner)
-    return await directory.forward(url, body) if url else None
+    if directory is None or owner is None or owner == directory.replica_id:
+        return None, None
+    forwarded_from = request.headers.get(FORWARDED_HEADER)
+    if forwarded_from:
+        return None, f"replica {forwarded_from} already forwarded it here"
+    url = directory.url_of(owner, turn_id)
+    if url is None:
+        return None, "no URL for the owner in the shared store (no pin, advertisement lapsed)"
+    answer, reason = await directory.forward(url, body)
+    if answer is not None and answer.status_code == 404:
+        return answer, "the owner does not know the turn either"
+    return answer, (reason or None)
 
 
 def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
@@ -1690,6 +1703,12 @@ def register_pending_turn(
             "wire_shape": wire_shape,
         }
         turn.shared = shared.put(turn_id, record, ttl)
+    directory = getattr(proxy, "gateway_replica", None)
+    if directory is not None and not turn.shared:
+        # Only the owner can answer this turn: pin its URL to the turn, so a
+        # response half on another replica still finds it when the owner's
+        # advertisement has lapsed. Written before /v1/compress answers.
+        directory.pin_turn(turn_id, ttl + GRACE_SECONDS)
     return turn
 
 
@@ -2027,14 +2046,23 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         turn = turn_from_shared_store(proxy, turn_id)
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
-        forwarded = await forward_to_owner(proxy, request, turn_id, body)
-        if forwarded is not None:
-            return forwarded
-        tombstone = dig_up_turn(proxy, turn_id)
+        forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
+        tombstone = dig_up_turn(proxy, turn_id) if forwarded is None else None
         if tombstone is not None:
             return await book_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
             )
+        if reason is not None:
+            # Another replica's turn that nobody answers: its usage is lost.
+            logger.warning(
+                "gateway turn %s: answering unknown_turn, no shared record here; owner "
+                "replica %s: %s",
+                turn_id,
+                owner_of(turn_id),
+                reason,
+            )
+        if forwarded is not None:
+            return forwarded
         return _error(
             404,
             "unknown_turn",
