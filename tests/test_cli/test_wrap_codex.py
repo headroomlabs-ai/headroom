@@ -1848,6 +1848,91 @@ def test_codex_session_launch_settings_keep_allowlisted_loopback_gateway_named_h
     assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == "http://127.0.0.1:8000/v1"
 
 
+def test_codex_session_launch_settings_drop_upstream_for_marked_route_under_bare_allowlist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A bare `127.0.0.1` allowlist entry for a separate local gateway covers
+    # every port, including init's own route. The marked table is still ours.
+    _set_test_home(monkeypatch, tmp_path)
+    codex_home = tmp_path / "custom-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(wrap_mod, "_project_name_from_cwd", lambda: None)
+    (codex_home / "config.toml").write_text(
+        "# --- Headroom init provider ---\n"
+        'model_provider = "headroom"\n'
+        'openai_base_url = "http://127.0.0.1:8787/v1"\n\n'
+        "[model_providers.headroom]\n"
+        'name = "OpenAI"\n'
+        'base_url = "http://127.0.0.1:8787/v1"\n'
+        "supports_websockets = true\n"
+        "# --- end Headroom init provider ---\n",
+        encoding="utf-8",
+    )
+
+    args, env, _ = wrap_mod._codex_session_launch_settings(
+        port=8787,
+        codex_args=("resume", "s"),
+        environ={"CODEX_HOME": str(codex_home), "HEADROOM_ALLOWED_BASE_URLS": "127.0.0.1"},
+    )
+
+    assert args == (
+        "--config",
+        'model_providers.headroom.base_url="http://127.0.0.1:8787/v1"',
+        "--config",
+        "model_providers.headroom.supports_websockets=true",
+        "resume",
+        "s",
+    )
+    assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
+
+
+_HEADROOM_TABLE = '[model_providers.headroom]\nbase_url = "http://127.0.0.1:8787/v1"\n'
+
+
+@pytest.mark.parametrize(
+    ("content", "managed"),
+    [
+        (
+            f"# --- Headroom init provider ---\n{_HEADROOM_TABLE}"
+            "# --- end Headroom init provider ---\n",
+            True,
+        ),
+        (
+            f"# --- Headroom persistent provider ---\n{_HEADROOM_TABLE}"
+            "# --- end Headroom persistent provider ---\n",
+            True,
+        ),
+        (
+            f"{wrap_mod._CODEX_TOP_LEVEL_MARKER}\n{_HEADROOM_TABLE}{wrap_mod._CODEX_END_MARKER}\n",
+            True,
+        ),
+        (_HEADROOM_TABLE, False),
+        (
+            f'{wrap_mod._CODEX_TOP_LEVEL_MARKER}\nmodel_provider = "headroom"\n'
+            f"{wrap_mod._CODEX_END_MARKER}\n\n{_HEADROOM_TABLE}",
+            False,
+        ),
+        ("# --- Headroom init provider ---\n[model_providers.other]\n", False),
+    ],
+)
+def test_codex_headroom_table_is_managed(content: str, managed: bool) -> None:
+    assert wrap_mod._codex_headroom_table_is_managed(content) is managed
+
+
+def test_is_generated_codex_proxy_url_managed_ignores_allowlist_but_not_shape() -> None:
+    environ = {"HEADROOM_ALLOWED_BASE_URLS": "127.0.0.1"}
+    assert wrap_mod._is_generated_codex_proxy_url("http://127.0.0.1:8787/v1", environ) is False
+    assert (
+        wrap_mod._is_generated_codex_proxy_url("http://127.0.0.1:8787/v1", environ, managed=True)
+        is True
+    )
+    assert (
+        wrap_mod._is_generated_codex_proxy_url("https://gateway.example/v1", environ, managed=True)
+        is False
+    )
+
+
 def test_codex_dotted_key_emits_bare_segments_when_safe() -> None:
     """#2358: quoted segments are silently ignored by Codex's --config parser."""
     assert (
