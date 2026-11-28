@@ -3150,6 +3150,16 @@ _PERMITTED_CATEGORIES = frozenset(
 )
 
 _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
+    "proxy/gateway_replicas.py": (
+        1,
+        "user-traffic: forwarding a gateway's response half (the provider "
+        "response for a turn this deployment is serving) to the Headroom "
+        "replica that owns the turn. Off unless the operator sets both "
+        "HEADROOM_REPLICA_URL and HEADROOM_REPLICA_URL_ALLOW; the host must be "
+        "on that allowlist, and Headroom ships no default host. Refusing it "
+        "under HEADROOM_OFFLINE would break an air-gapped multi-replica "
+        "deployment without stopping any internet egress.",
+    ),
     "proxy/server.py": (
         1,
         "user-traffic: the proxy forwarding the caller's request to the "
