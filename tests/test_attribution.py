@@ -121,7 +121,7 @@ def test_a_selected_resolver_has_the_last_word_over_open_labels():
     assert resolve_attribution(request, ["client", "tenant", "labels"]) == {"client": "claude-code"}
 
 
-@pytest.mark.parametrize("team_header", ["unknown", "  ", "\x00"])
+@pytest.mark.parametrize("team_header", ["unknown", "", "  ", "\x00"])
 def test_a_selected_header_dimension_with_no_usable_label_stays_unattributed(team_header):
     # ``team`` has no registered resolver; its header fallback gives the
     # dedicated header precedence, so the combined header cannot refill it.

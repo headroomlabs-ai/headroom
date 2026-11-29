@@ -469,7 +469,7 @@ def _header_resolver(dimension: str) -> Resolver:
 
     def resolve(request: AttributionRequest) -> str | None:
         direct = request.header(header)
-        if direct:
+        if direct is not None:
             return sanitize_label(direct)
         return _label_pairs(request.header(LABELS_HEADER)).get(dimension)
 

@@ -57,8 +57,8 @@ enough for 16 full-length ASCII labels with every character percent-encoded; a p
 by that limit is dropped, not shortened. A dimension name may not start with `-` or `.`,
 and `unknown` is not a label: it is what the ledger shows for an event with none.
 A selected dimension's own header outranks `X-Headroom-Labels`, even when it holds no
-usable label: `X-Headroom-Team: unknown` leaves `team` unattributed whatever the
-combined header says.
+usable label: `X-Headroom-Team: unknown`, or an empty `X-Headroom-Team`, leaves `team`
+unattributed whatever the combined header says.
 
 `none` stops labels being resolved and booked. Each ledger event still records the
 harness in its own `client` key, as it did before labels existed.
