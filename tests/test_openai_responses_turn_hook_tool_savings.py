@@ -487,3 +487,17 @@ def test_bypassed_request_with_null_messages_reaches_the_provider() -> None:
             },
         )
     assert resp.status_code == 200, resp.text
+
+
+def test_agent_profiles_with_the_same_opener_keep_their_own_holdout_keys() -> None:
+    """Two agent profiles (different instructions) both opening with the same
+    text, no conversation ids: they are different conversations and must not
+    share one key."""
+    from headroom.proxy.output_arm_key import output_arm_key
+
+    def body(instructions: str) -> dict:
+        return {"model": "gpt-5.5", "instructions": instructions, "input": _user("hello")}
+
+    assert output_arm_key(body("You review code."), {}) != output_arm_key(
+        body("You write release notes."), {}
+    )
