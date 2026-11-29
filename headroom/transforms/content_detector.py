@@ -778,6 +778,11 @@ def _is_md_separator(row: str) -> bool:
     return all(_MD_SEP_CELL.match(c) for c in cells)
 
 
+def _has_markdown_table_shape(lines: list[str]) -> bool:
+    """True when ``lines`` contains a piped header row followed by a separator."""
+    return any("|" in lines[i] and _is_md_separator(lines[i + 1]) for i in range(len(lines) - 1))
+
+
 def _try_detect_markdown_table(lines: list[str]) -> DetectionResult | None:
     """Detect a markdown table: a piped header row followed by a separator."""
     for i in range(len(lines) - 1):
@@ -854,12 +859,12 @@ def _try_detect_tabular(content: str) -> DetectionResult | None:
         return None
 
     md_result = _try_detect_markdown_table(lines)
-    if md_result:
+    if md_result and _is_whole_markdown_table(content):
+        return md_result
+    if md_result or _has_markdown_table_shape(lines):
         # The tabular compressor replaces the whole payload with the table's
-        # rows, so a table with a heading, prose or other output around it is
-        # not tabular content: every line outside the table would be dropped.
-        if _is_whole_markdown_table(content):
-            return md_result
+        # rows, so malformed markdown or a table mixed with prose must never
+        # fall back to treating ``|`` as an ordinary CSV delimiter.
         # It can still be CSV holding markdown in a quoted field. Its pipes
         # belong to that markdown, so they are never the delimiter here.
         delimited = _try_detect_delimited(lines)

@@ -502,6 +502,11 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
     assert detect_content_type(mismatched_sep).metadata.get("format") != "markdown"
     assert parse_tabular(mismatched_sep) is None
 
+    # Escaped/inline-code header collapsing to <2 columns must not fall back to pipe CSV.
+    escaped_single_col_header = "A \\| B\n---|---\nx|y\na|b"
+    assert detect_content_type(escaped_single_col_header).content_type is not ContentType.TABULAR
+    assert parse_tabular(escaped_single_col_header) is None
+
     # Valid uniform table with inline-code and escaped pipes compresses as markdown.
     valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(
         f"| field_{i} | `string | number` | union \\| type |" for i in range(40)
