@@ -668,3 +668,27 @@ def test_get_all_registrars_includes_opencode() -> None:
     registrars = get_all_registrars()
     names = [r.name for r in registrars]
     assert "opencode" in names
+
+
+def test_diff_specs_does_not_leak_extra_or_env_values() -> None:
+    """Mismatch diagnostics name changed options but never render their values."""
+    from headroom.mcp_registry.base import ServerSpec
+
+    a = ServerSpec(
+        name="s",
+        command="x",
+        env={"TOKEN": "env-secret-old"},
+        extra={"headers": {"Authorization": "Bearer extra-secret-old"}, "same": "keep"},
+    )
+    b = ServerSpec(
+        name="s",
+        command="x",
+        env={"TOKEN": "env-secret-new"},
+        extra={"headers": {"Authorization": "Bearer extra-secret-new"}, "same": "keep"},
+    )
+    diff = _diff_specs(a, b)
+    assert "secret" not in diff
+    assert "Bearer" not in diff
+    assert "keep" not in diff
+    assert "headers" in diff
+    assert "TOKEN" in diff
