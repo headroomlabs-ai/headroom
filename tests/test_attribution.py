@@ -496,10 +496,19 @@ def test_emit_request_outcome_books_metrics_under_the_late_labels(monkeypatch):
     try:
         attribution.install_otel_attribution({"HEADROOM_OTEL_ATTRIBUTION": "project"})
         set_current_attribution({"host": "studio"})
-        # The handler found the project after the middleware bound the request.
-        asyncio.run(emit_request_outcome(handler, outcome))
+        after = []
+
+        async def request_task():
+            # The handler found the project after the middleware bound the request.
+            await emit_request_outcome(handler, outcome)
+            # Checked inside the same task: asyncio.run copies the context, so a
+            # binding leaked by emit_request_outcome would not be visible outside.
+            after.append(registered[0]())
+            after.append(dict(get_current_attribution()))
+
+        asyncio.run(request_task())
         assert seen == [{"headroom.attribution.project": "late"}]
-        assert registered[0]() == {}
+        assert after == [{}, {"host": "studio"}]
     finally:
         attribution.install_otel_attribution({})
 
