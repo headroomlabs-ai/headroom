@@ -215,6 +215,7 @@ from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tag
 from headroom.proxy.upstream_pinning import install_upstream_pinning
 from headroom.proxy.upstream_watchdog import (
     DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
+    SHUTDOWN_CLOSE_TIMEOUT_SECONDS,
     UpstreamClientGeneration,
     UpstreamClientRetirer,
     close_upstream_client,
@@ -2711,10 +2712,10 @@ class HeadroomProxy(
             self._undo_exit_signal_save = None
         await self._upstream_retirer.shutdown()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
-            await close_upstream_client(self.http_client_h1)
+            await close_upstream_client(self.http_client_h1, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
         self.http_client_h1 = None
         if self.http_client:
-            await close_upstream_client(self.http_client)
+            await close_upstream_client(self.http_client, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
             self.http_client = None
 
         if self.memory_handler and hasattr(self.memory_handler, "close"):

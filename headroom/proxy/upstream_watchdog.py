@@ -76,6 +76,9 @@ DEFAULT_UPSTREAM_WATCHDOG_SECONDS = 60
 NATIVE_TIMEOUT_MARGIN_SECONDS = 5.0
 RETIRE_GRACE_SECONDS = 900.0
 CLOSE_TIMEOUT_SECONDS = 10.0
+# Per-client close bound at proxy shutdown, which has 5s for everything (the
+# savings flush included); a client that will not close by then is abandoned.
+SHUTDOWN_CLOSE_TIMEOUT_SECONDS = 1.0
 
 PHASE_SEND = "send"
 PHASE_RESPONSE = "response"
@@ -228,10 +231,19 @@ class UpstreamWatchdogTransport(httpx.AsyncBaseTransport):
         deadline = asyncio.timeout(send_budget)
         phase = PHASE_SEND
         chained = request.extensions.get("trace")
+        # Through an HTTPS proxy, httpcore first sends a CONNECT on the same
+        # trace; its headers being written says nothing about the real request.
+        writing_connect = False
 
         async def trace(event: str, info: dict[str, Any]) -> None:
-            nonlocal phase
-            if phase == PHASE_SEND and event.endswith(".send_request_headers.complete"):
+            nonlocal phase, writing_connect
+            if phase == PHASE_SEND and event.endswith(".send_request_headers.started"):
+                writing_connect = getattr(info.get("request"), "method", None) == b"CONNECT"
+            elif (
+                phase == PHASE_SEND
+                and event.endswith(".send_request_headers.complete")
+                and not writing_connect
+            ):
                 phase = PHASE_RESPONSE
                 deadline.reschedule(
                     None if response_budget is None else loop.time() + response_budget
@@ -369,13 +381,21 @@ class UpstreamClientRetirer:
         for client in clients:
             await close_upstream_client(client, timeout=self.close_timeout)
 
-    async def shutdown(self) -> None:
-        """Stop waiting for drains and close every retired client, bounded."""
+    async def shutdown(self, *, close_timeout: float = SHUTDOWN_CLOSE_TIMEOUT_SECONDS) -> None:
+        """Stop waiting for drains and close every retired client concurrently.
+
+        Bounded by ``close_timeout`` in total, not per client, so retired
+        clients cannot eat the shutdown budget the rest of cleanup needs.
+        """
         pending = dict(self._tasks)
         self._tasks.clear()
-        for task, clients in pending.items():
+        for task in pending:
             task.cancel()
+        for task in pending:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-            for client in clients:
-                await close_upstream_client(client, timeout=self.close_timeout)
+        clients = [client for group in pending.values() for client in group]
+        if clients:
+            await asyncio.gather(
+                *(close_upstream_client(client, timeout=close_timeout) for client in clients)
+            )

@@ -1263,12 +1263,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini request", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=gateway_timeout_status(e, 502),
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )
@@ -1736,12 +1737,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini countTokens", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=gateway_timeout_status(e, 502),
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )

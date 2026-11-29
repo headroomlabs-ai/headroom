@@ -13,6 +13,7 @@ import json
 import threading
 import time
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -239,6 +240,25 @@ async def test_hung_aclose_is_abandoned_within_its_timeout():
     assert time.monotonic() - started < 1.0
 
 
+async def test_proxy_connect_headers_do_not_end_the_send_phase():
+    class TunnelStall(httpx.AsyncBaseTransport):
+        """Writes a CONNECT to an HTTPS proxy, then waits forever for its reply."""
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            trace = request.extensions["trace"]
+            connect = MagicMock(method=b"CONNECT")
+            await trace("http11.send_request_headers.started", {"request": connect})
+            await trace("http11.send_request_headers.complete", {"return_value": None})
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    client, generation, fired = _watched(TunnelStall(), 0.2, timeout=None)
+    with pytest.raises(UpstreamWatchdogTimeout) as excinfo:
+        await client.post(URL, json={})
+    assert excinfo.value.phase == PHASE_SEND
+    assert fired == [generation]
+
+
 # --- proxy recycle -------------------------------------------------------------
 
 
@@ -288,6 +308,89 @@ async def test_retry_moves_to_the_fresh_client(monkeypatch):
     assert response.status_code == 200
     assert time.monotonic() - started < 5.0
     assert (hanging.calls, fresh.calls, len(built)) == (1, 1, 2)
+
+
+async def test_timeout_after_the_request_was_sent_is_not_retried(monkeypatch):
+    monkeypatch.setattr(upstream_watchdog, "NATIVE_TIMEOUT_MARGIN_SECONDS", 0.0)
+    hanging, fresh = HangingTransport(after_headers_sent=True), OkTransport()
+    proxy, built = _proxy(
+        monkeypatch,
+        [hanging, fresh],
+        retry_max_attempts=2,
+        retry_base_delay_ms=0,
+        retry_max_delay_ms=0,
+    )
+
+    with pytest.raises(UpstreamWatchdogTimeout) as excinfo:
+        await proxy._retry_request(
+            "POST",
+            URL,
+            {"x-api-key": "k"},
+            {"model": "m"},
+            timeout=httpx.Timeout(10, read=0.1, write=0.1),
+        )
+    assert excinfo.value.phase == PHASE_RESPONSE
+    # Upstream may already be running (and billing) the request: no replay.
+    assert (hanging.calls, fresh.calls, len(built)) == (1, 0, 1)
+
+
+async def test_stream_retry_moves_to_the_fresh_client():
+    proxy = object.__new__(HeadroomProxy)
+    proxy.config = MagicMock(
+        memory_enabled=False,
+        ccr_inject_tool=False,
+        retry_enabled=True,
+        retry_max_attempts=2,
+        retry_base_delay_ms=0,
+        retry_max_delay_ms=0,
+    )
+    proxy.memory_handler = None
+    proxy.metrics = MagicMock()
+    proxy._parse_sse_usage_from_buffer = MagicMock(return_value=None)
+    proxy._finalize_stream_response = AsyncMock(return_value=None)
+
+    good = AsyncMock()
+    good.headers = httpx.Headers({"content-type": "text/event-stream"})
+    good.status_code = 200
+
+    async def aiter_bytes():
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    good.aiter_bytes = aiter_bytes
+    fresh = MagicMock(spec=httpx.AsyncClient)
+    fresh.build_request = MagicMock(return_value=MagicMock())
+    fresh.send = AsyncMock(return_value=good)
+    old = MagicMock(spec=httpx.AsyncClient)
+    old.build_request = MagicMock(return_value=MagicMock())
+
+    async def send_and_recycle(*args: Any, **kwargs: Any) -> httpx.Response:
+        proxy.http_client = fresh  # what the watchdog's recycle does
+        raise UpstreamWatchdogTimeout(
+            "no stream", request=httpx.Request("POST", URL), phase=PHASE_SEND
+        )
+
+    old.send = AsyncMock(side_effect=send_and_recycle)
+    proxy.http_client = old
+
+    result = await proxy._stream_response(
+        url=URL,
+        headers={"x-api-key": "k"},
+        body={"model": "m", "max_tokens": 1, "stream": True, "messages": []},
+        provider="anthropic",
+        model="m",
+        request_id="watchdog-stream",
+        original_tokens=1,
+        optimized_tokens=1,
+        tokens_saved=0,
+        transforms_applied=[],
+        tags={},
+        optimization_latency=0.0,
+        session_key="k",
+    )
+    body = b"".join([chunk async for chunk in result.body_iterator])
+
+    assert (old.send.await_count, fresh.send.await_count) == (1, 1)
+    assert b"message_stop" in body
 
 
 async def test_healthy_stream_on_the_old_client_finishes_after_recycle(monkeypatch):
@@ -342,6 +445,25 @@ async def test_shutdown_closes_retired_clients_without_waiting_for_drain(monkeyp
     assert time.monotonic() - started < 5.0
     assert old.is_closed
     assert proxy._upstream_retirer.pending == 0
+
+
+async def test_shutdown_closes_hung_retired_clients_together_within_one_bound():
+    class HungClose(OkTransport):
+        async def aclose(self) -> None:
+            await asyncio.Event().wait()
+
+    retirer = UpstreamClientRetirer(grace_seconds=900, close_timeout=10)
+    for number in range(3):
+        generation = UpstreamClientGeneration(number)
+        generation.enter()  # never drains
+        retirer.retire([httpx.AsyncClient(transport=HungClose())], generation)
+    await asyncio.sleep(0)
+
+    started = time.monotonic()
+    await retirer.shutdown(close_timeout=0.2)
+    # Concurrent and bounded in total: not 3 x 0.2s, and never 3 x 10s.
+    assert time.monotonic() - started < 0.5
+    assert retirer.pending == 0
 
 
 # --- HTTP surface ---------------------------------------------------------------
