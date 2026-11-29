@@ -1592,6 +1592,36 @@ def test_mixed_git_diff_outside_hunks_stays_mixed(
         assert text in result.compressed
 
 
+def test_mixed_git_diff_with_file_name_hunk_rows_stays_mixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A removed ``-- a/old.md`` or added ``++ b/new.md`` row is valid hunk
+    content, but DiffCompressor matches it as the file's ``---``/``+++`` record
+    before hunk lines, replacing the real file names and dropping the rows from
+    the hunk. Such a diff keeps the MIXED route and both survive compression."""
+    monkeypatch.setenv("HEADROOM_LOSSLESS_COMPACTION", "0")
+    _force_git_diff_detection(monkeypatch)
+    content = MIXED_GIT_DIFF.replace(
+        "-        $builder->add('phone', 'text', [\n", "--- a/old.md\n"
+    ).replace("+        $phoneOptions = [\n", "+++ b/new.md\n")
+    router = ContentRouter(ContentRouterConfig())
+
+    assert is_mixed_content(content) is True
+    detection = DetectionResult(ContentType.GIT_DIFF, 1.0, {})
+    assert router._determine_strategy(content, mixed=True, detection=detection) is (
+        CompressionStrategy.MIXED
+    )
+
+    out_lines = router.compress(content).compressed.split("\n")
+    for line in (
+        "--- a/src/Form/SignupType.php",
+        "+++ b/src/Form/SignupType.php",
+        "--- a/old.md",
+        "+++ b/new.md",
+    ):
+        assert line in out_lines
+
+
 def _git_log_patch_entry(sha_digit: str, subject: str) -> str:
     return (
         f"commit {sha_digit * 40}\n"

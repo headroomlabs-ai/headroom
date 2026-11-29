@@ -1340,6 +1340,10 @@ _DIFF_FILE_HEADER_LINE = re.compile(
     r"|--- (?:a/.+|/dev/null)$"
     r"|\+\+\+ (?:b/.+|/dev/null)$"
 )
+# DiffCompressor matches its ``---``/``+++`` file-name records before hunk
+# lines, so a removed ``-- a/...`` or added ``++ b/...`` row would replace the
+# file's real names and leave the hunk. Such a diff stays on MIXED.
+_DIFF_FILE_NAME_LINE = re.compile(r"--- (?:a/.+|/dev/null)$|\+\+\+ (?:b/.+|/dev/null)$")
 _DIFF_HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
@@ -1356,6 +1360,8 @@ def _is_bare_diff_document(document: str) -> bool:
     old_left = new_left = 0
     for line in document.removesuffix("\n").split("\n"):
         if old_left or new_left:
+            if _DIFF_FILE_NAME_LINE.match(line):
+                return False
             if line.startswith(" ") or not line:
                 if not (old_left and new_left):
                     return False
