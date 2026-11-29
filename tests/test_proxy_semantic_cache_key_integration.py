@@ -226,3 +226,95 @@ def test_different_custom_upstream_not_served_from_cache(monkeypatch) -> None:
         "https://gateway-a.example/v1/messages",
         "https://gateway-b.example/v1/messages",
     ]
+
+
+def _json_schema(field: str) -> dict:
+    return {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {field: {"type": "string"}},
+            "required": [field],
+            "additionalProperties": False,
+        },
+    }
+
+
+# Output-shaping request fields the handler forwards upstream. Each pair is two
+# values that ask for a different reply to the same messages.
+_OUTPUT_SHAPING_CASES = {
+    "output_format": (_json_schema("city"), _json_schema("country")),
+    "mcp_servers": (
+        [{"type": "url", "url": "https://tickets.example/mcp", "name": "tickets"}],
+        [{"type": "url", "url": "https://billing.example/mcp", "name": "billing"}],
+    ),
+    "container": (
+        {"skills": [{"type": "anthropic", "skill_id": "pptx", "version": "latest"}]},
+        {"skills": [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]},
+    ),
+    "context_management": (
+        {
+            "edits": [
+                {"type": "clear_tool_uses_20250919", "keep": {"type": "tool_uses", "value": 1}}
+            ]
+        },
+        {
+            "edits": [
+                {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}}
+            ]
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("field", list(_OUTPUT_SHAPING_CASES))
+def test_different_output_shaping_field_not_served_from_cache(field: str) -> None:
+    """Same system + messages, a different structured-output schema, MCP server
+    set, skill container, or context-editing strategy -> B must reach the
+    upstream with its own value, not be served A's cached reply. A request that
+    omits the field is a third, separate entry, and a repeat of A still hits."""
+    first_value, second_value = _OUTPUT_SHAPING_CASES[field]
+    seen: list[object] = []
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(body.get(field))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"msg_{len(seen)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"resp-{len(seen)}"}],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 3,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+        def body(value: object) -> dict:
+            request = _body("You are helpful.")
+            if value is not None:
+                request[field] = value
+            return request
+
+        a = client.post("/v1/messages", headers=headers, json=body(first_value))
+        b = client.post("/v1/messages", headers=headers, json=body(second_value))
+        plain = client.post("/v1/messages", headers=headers, json=body(None))
+        a2 = client.post("/v1/messages", headers=headers, json=body(first_value))
+        plain2 = client.post("/v1/messages", headers=headers, json=body(None))
+
+    responses = (a, b, plain, a2, plain2)
+    assert [r.status_code for r in responses] == [200] * 5
+    # Before the fix B and the field-less request were served "resp-1" and the
+    # upstream saw only A's value.
+    assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-3", "resp-1", "resp-3"]
+    assert seen == [first_value, second_value, None]
