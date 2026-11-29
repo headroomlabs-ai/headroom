@@ -568,6 +568,10 @@ _LISTING_COMMANDS = [
     "rg --files 'C:\\src\\'",  # single quotes: "\" is a character in both shells
     "grep -rl 'foo\\|bar' .",
     'grep -rl "foo\\|bar" .',
+    "rg --files |\n  sort",  # a line break after "|" continues the pipeline in both shells
+    "rg --files |\n\n  sort | head -20",
+    "bash -c 'rg --files |\n sort'",
+    "Get-ChildItem -Recurse -Name |\n  Sort-Object",
     "grep -rl foo .",
     "grep -rL foo .",
     "grep -r --files-with-matches foo .",
@@ -652,6 +656,9 @@ _OTHER_COMMANDS = [
     "bash -c 'rg --no-filename --regexp \\\n  -legacy rules.txt'",
     "bash -c 'rg --files\ncat rules.txt'",
     'pwsh -Command "rg --files\nGet-Content rules.txt"',
+    "rg --files |\n  xargs cat",  # the pipeline goes on, into a stage that reads files
+    "rg --files |\n  sort\ncat rules.txt",
+    "rg --files | # names\n  sort",
 ]
 
 
@@ -675,6 +682,7 @@ def test_ignores_commands_that_do_not_list_files(command) -> None:
         ".\\rg.exe --files crates",
         "Resolve-Path -Relative .\\crates\\*\\src\\*\\*.rs",
         "rg --files .\\crates\\",
+        "bash -c 'rg --files crates |\n sort'",
     ],
 )
 def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer) -> None:
@@ -711,7 +719,7 @@ def test_router_keeps_regex_rules_whole(command, send, tokenizer) -> None:
     out, transforms = send(command, rules, tokenizer)
     assert "router:bash:lossless_paths" not in transforms
     assert "router:tool_result:lossless_paths" not in transforms
-    assert "foo" + chr(92) not in out.split("\n")
+    assert out == rules
 
 
 def test_windows_listing_that_does_not_fold_takes_the_general_path(tokenizer) -> None:

@@ -1186,6 +1186,14 @@ _VALUE_FLAGS = {
 _ROW_FILTERS = frozenset({"sort", "head", "tail", "uniq", "sort-object", "select-object"})
 # Everything in a masked command but the characters that split it into commands.
 _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
+# The space after a pipe, line breaks included.
+_AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
+
+
+def _mask_pipeline(command: str) -> str:
+    """:func:`_mask_quoted`, with a line break right after a ``|`` as spaces: Bash and
+    PowerShell both read on to the next stage there (``rg --files |<newline>sort``)."""
+    return _AFTER_PIPE_RE.sub(lambda m: " " * len(m[0]), _mask_quoted(command))
 
 
 def _bash_command_lists_files(command: str) -> bool:
@@ -1199,13 +1207,13 @@ def _bash_command_lists_files(command: str) -> bool:
     segments = _command_segments(command)
     if len(segments) != 1:
         return False
-    masked = _mask_quoted(segments[0])
+    masked = _mask_pipeline(segments[0])
     if "\n" in masked:
         return False
     # The shell is not known. Bash reads "\" as an escape (`\"`, `\|`, a line
     # continuation) and PowerShell as a character, so judge the command only where
     # both readings find the same pipes, separators and line breaks.
-    as_character = _mask_quoted(segments[0].replace("\\", "/"))
+    as_character = _mask_pipeline(segments[0].replace("\\", "/"))
     if _NOT_SHELL_SYNTAX_RE.sub("_", masked) != _NOT_SHELL_SYNTAX_RE.sub("_", as_character):
         return False
     # A comment is no argument: `rg foo # -l` is not a listing.
