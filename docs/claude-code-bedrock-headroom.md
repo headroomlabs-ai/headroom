@@ -54,6 +54,12 @@ entirely and the proxy never receives a byte. Use the Anthropic-mode path below.
     "Resource": ["arn:aws:bedrock:<region>:<account>:application-inference-profile/<id>"]
   }
   ```
+  Also grant `bedrock:CountTokens`. Headroom answers Claude Code's
+  `/v1/messages/count_tokens` calls with it, on the base foundation model
+  (`arn:aws:bedrock:<region>::foundation-model/anthropic.*`) because CountTokens
+  does not accept inference-profile IDs. Without it, token counts return 403. Grant
+  `bedrock:ListInferenceProfiles` too (resource `*`): model discovery
+  (`GET /v1/models`) uses it to list the profiles your region offers.
 
 ## Terminal 1 — start the Headroom proxy (Bedrock backend)
 

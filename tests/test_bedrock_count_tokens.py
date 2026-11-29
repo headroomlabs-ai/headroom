@@ -165,6 +165,9 @@ def test_mantle_pinned_model_is_reported_as_unsupported() -> None:
         },
     }
     assert not runtime.count_tokens.called
+    # The same override sends message requests to Mantle, so the two paths agree
+    # on where this model lives.
+    assert backend.map_model_id("claude-opus-5-5") == "bedrock/mantle/anthropic.claude-opus-5-5"
 
 
 def test_caller_named_upstream_keeps_the_passthrough_in_bedrock_mode() -> None:
