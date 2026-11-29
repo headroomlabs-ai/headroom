@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -128,6 +131,28 @@ def upstream(monkeypatch):
     server.server_close()
 
 
+@contextlib.contextmanager
+def _serve_on_localhost(app):
+    """Run ``app``, lifespan included, on a free localhost port."""
+    uvicorn = pytest.importorskip("uvicorn")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="on", log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "proxy did not start"
+            time.sleep(0.01)
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=30)
+        sock.close()
+    assert not thread.is_alive(), "proxy did not shut down"
+
+
 def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(
     upstream, monkeypatch, tmp_path
 ):
@@ -141,7 +166,6 @@ def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(
     openai = pytest.importorskip("openai")
     pytest.importorskip("fastapi")
     importorskip_no_env_leak("litellm")
-    from fastapi.testclient import TestClient
 
     from headroom.proxy.server import ProxyConfig, create_app
 
@@ -156,10 +180,8 @@ def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(
     runner.llm_config = LLMConfig()
     runner._llm_client = anthropic.Anthropic(base_url=upstream.url, api_key="test-key")
 
-    with TestClient(create_app(config)) as proxy:
-        runner._proxy_client = openai.OpenAI(
-            base_url=f"{proxy.base_url}/v1", api_key="test-key", http_client=proxy
-        )
+    with _serve_on_localhost(create_app(config)) as proxy_url:
+        runner._proxy_client = openai.OpenAI(base_url=f"{proxy_url}/v1", api_key="test-key")
         assert runner._call_llm("context", "question") == "42"
         assert runner._call_llm_via_proxy("context", "question") == "42"
 
