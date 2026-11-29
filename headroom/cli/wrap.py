@@ -3362,8 +3362,9 @@ def _is_generated_codex_proxy_url(
     in ``HEADROOM_ALLOWED_BASE_URLS`` is not ours either: a local gateway such
     as vLLM's default ``http://127.0.0.1:8000/v1`` has the same shape, but the
     proxy only admits a loopback upstream when it is allowlisted. A ``managed``
-    table (inside a Headroom marker block) skips that check, since a bare
-    ``127.0.0.1`` entry for a separate gateway would also cover our own port.
+    table (inside a Headroom marker block, not contradicted by a different
+    root ``openai_base_url``) skips that check, since a bare ``127.0.0.1`` entry
+    for a separate gateway would also cover our own port.
     """
     try:
         parts = urllib.parse.urlsplit(url.strip())
@@ -3448,8 +3449,17 @@ def _codex_session_launch_settings(
         # it as X-Headroom-Base-Url makes the proxy reject every request as an
         # unsafe loopback upstream (#5025). A user's gateway that is merely
         # named `headroom`, remote or local, is still a real upstream and keeps it.
+        # Headroom writes the same proxy URL to the root `openai_base_url`, so a
+        # marked table whose base_url no longer matches it was edited by the
+        # operator and gets the regular allowlist check. Blocks written before
+        # that root key existed have no `openai_base_url` and stay managed.
+        root_url = config.get("openai_base_url")
+        edited = isinstance(root_url, str) and (
+            root_url.strip().rstrip("/") != upstream.strip().rstrip("/")
+        )
+        managed = not edited and _codex_headroom_table_is_managed(config_text)
         if provider != "headroom" or not _is_generated_codex_proxy_url(
-            upstream, environ, managed=_codex_headroom_table_is_managed(config_text)
+            upstream, environ, managed=managed
         ):
             env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
             display.append(f"{_UPSTREAM_BASE_URL_ENV_VAR}={upstream.rstrip('/')}")

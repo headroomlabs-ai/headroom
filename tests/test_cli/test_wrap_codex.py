@@ -1848,11 +1848,17 @@ def test_codex_session_launch_settings_keep_allowlisted_loopback_gateway_named_h
     assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == "http://127.0.0.1:8000/v1"
 
 
+@pytest.mark.parametrize(
+    "root_url_line",
+    ['openai_base_url = "http://127.0.0.1:8787/v1"\n', ""],
+    ids=["root-openai-base-url", "pre-root-openai-base-url"],
+)
 def test_codex_session_launch_settings_drop_upstream_for_marked_route_under_bare_allowlist(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_url_line: str
 ) -> None:
     # A bare `127.0.0.1` allowlist entry for a separate local gateway covers
-    # every port, including init's own route. The marked table is still ours.
+    # every port, including init's own route. The marked table is still ours,
+    # also in blocks written before init added the root openai_base_url.
     _set_test_home(monkeypatch, tmp_path)
     codex_home = tmp_path / "custom-codex-home"
     codex_home.mkdir()
@@ -1861,7 +1867,7 @@ def test_codex_session_launch_settings_drop_upstream_for_marked_route_under_bare
     (codex_home / "config.toml").write_text(
         "# --- Headroom init provider ---\n"
         'model_provider = "headroom"\n'
-        'openai_base_url = "http://127.0.0.1:8787/v1"\n\n'
+        f"{root_url_line}\n"
         "[model_providers.headroom]\n"
         'name = "OpenAI"\n'
         'base_url = "http://127.0.0.1:8787/v1"\n'
@@ -1885,6 +1891,42 @@ def test_codex_session_launch_settings_drop_upstream_for_marked_route_under_bare
         "s",
     )
     assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
+
+
+@pytest.mark.parametrize("allowed", ["http://127.0.0.1:8000", "127.0.0.1"])
+def test_codex_session_launch_settings_keep_upstream_for_edited_marked_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, allowed: str
+) -> None:
+    # The operator repointed init's provider at an allowlisted local gateway;
+    # the markers remain, but the root openai_base_url still names the proxy.
+    _set_test_home(monkeypatch, tmp_path)
+    codex_home = tmp_path / "custom-codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(wrap_mod, "_project_name_from_cwd", lambda: None)
+    (codex_home / "config.toml").write_text(
+        "# --- Headroom init provider ---\n"
+        'model_provider = "headroom"\n'
+        'openai_base_url = "http://127.0.0.1:8787/v1"\n\n'
+        "[model_providers.headroom]\n"
+        'name = "OpenAI"\n'
+        'base_url = "http://127.0.0.1:8000/v1"\n'
+        "supports_websockets = true\n"
+        "# --- end Headroom init provider ---\n",
+        encoding="utf-8",
+    )
+
+    args, env, _ = wrap_mod._codex_session_launch_settings(
+        port=8787,
+        codex_args=("resume", "s"),
+        environ={"CODEX_HOME": str(codex_home), "HEADROOM_ALLOWED_BASE_URLS": allowed},
+    )
+
+    assert (
+        'model_providers.headroom.env_http_headers.X-Headroom-Base-Url="HEADROOM_CODEX_UPSTREAM_BASE_URL"'
+        in args
+    )
+    assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == "http://127.0.0.1:8000/v1"
 
 
 _HEADROOM_TABLE = '[model_providers.headroom]\nbase_url = "http://127.0.0.1:8787/v1"\n'
