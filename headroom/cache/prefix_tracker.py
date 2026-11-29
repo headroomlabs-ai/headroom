@@ -74,6 +74,10 @@ _CACHE_TTL_CLEANUP_MARGIN_SECONDS = 60
 # request that resumes an older snapshot keeps it next-newest, so any number
 # of forks off one turn leaves that turn resumable.
 _LINEAGE_HISTORY = 3
+# Parent of a turn that is not its lineage's first, yet continues no turn this
+# process can name (a rewritten-tail match, a resend after a restart). Real
+# turn ids start at 1, so the savings ledger never has a total for it.
+_UNKNOWN_PARENT_TURN = 0
 
 # Opt-in file for SessionTrackerStore state across a graceful restart. It holds
 # conversation content, so nothing is written unless an operator sets it.
@@ -1295,7 +1299,7 @@ class PrefixCacheTracker:
         # restart gets a new key and re-counts its prefix once.
         self.savings_key: str = uuid.uuid4().hex
         # For each recent turn resolved by lineage, the turn whose history it
-        # extends (None when it extends none). See ``savings_identity``.
+        # extends (None for a lineage's first turn). See ``savings_identity``.
         self._turn_parents: dict[int, int | None] = {}
 
     def savings_identity(self) -> tuple[str | None, tuple[int, int | None] | None]:
@@ -1306,7 +1310,8 @@ class PrefixCacheTracker:
         unrelated requests share one. Those get ``(None, None)``. A request
         resolved by lineage names its own turn and the turn it continues, so
         forks of one turn are each measured from that turn, not from each
-        other.
+        other. The parent is None on a lineage's first turn and
+        ``_UNKNOWN_PARENT_TURN`` when a later turn continues none by name.
         """
         resolved = _resolved_turn.get()
         if resolved is None or resolved[0] is not self or resolved[1] not in self._turn_parents:
@@ -2123,11 +2128,13 @@ class SessionTrackerStore:
             resumed = best_turn if best_turn is not None else latest_turn(best_key)
             tracker._resume_turn(resumed)
             turn = next(self._turn_counter)
-            parent = None
-            if matched == RELATION_EXACT and resumed is not None:
+            parent: int | None = _UNKNOWN_PARENT_TURN
+            if resumed is None:
+                parent = None  # the lineage's first turn
+            elif matched == RELATION_EXACT:
                 # A resend (a client retry, or an identical standalone
                 # request) continues only what the turn it repeats continued.
-                parent = tracker._turn_parents.get(resumed)
+                parent = tracker._turn_parents.get(resumed, _UNKNOWN_PARENT_TURN)
             elif matched is not None:
                 parent = resumed
             history = self._lineage_history.setdefault(best_key, deque(maxlen=_LINEAGE_HISTORY))

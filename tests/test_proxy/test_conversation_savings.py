@@ -453,24 +453,35 @@ def _extend(history: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
 
 
 async def _booked(
-    store: SessionTrackerStore, requests: list[tuple[list[dict[str, Any]], int]]
+    store: SessionTrackerStore,
+    requests: list[tuple[list[dict[str, Any]], int]],
+    *,
+    running_totals: list[int] | None = None,
 ) -> list[int]:
     """Resolve each ``(history, tokens_saved)`` request as the handler does, each
-    in its own context like a proxied request, and return what the funnel books."""
+    in its own context like a proxied request, and return what the funnel books.
+    The lineage's running total is ``tokens_saved`` unless given."""
     handler = _Handler()
 
-    async def send(history: list[dict[str, Any]], saved: int) -> None:
+    async def send(history: list[dict[str, Any]], saved: int, total: int) -> None:
         tracker = store.resolve_tracker("session", "anthropic", messages=history)
         key, turn = tracker.savings_identity()
         tracker.update_from_response(
             cache_read_tokens=0, cache_write_tokens=2_000, messages=history
         )
         await emit_request_outcome(
-            handler, _anthropic_outcome(saved, conversation_key=key, conversation_turn=turn)
+            handler,
+            _anthropic_outcome(
+                saved,
+                conversation_key=key,
+                conversation_turn=turn,
+                conversation_tokens_saved=total,
+            ),
         )
 
-    for history, saved in requests:
-        await asyncio.create_task(send(history, saved))
+    totals = running_totals or [saved for _, saved in requests]
+    for (history, saved), total in zip(requests, totals, strict=True):
+        await asyncio.create_task(send(history, saved, total))
     return [call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list]
 
 
@@ -550,6 +561,57 @@ async def test_a_resend_of_a_continuation_does_not_re_book_the_prefix() -> None:
     )
 
     assert booked == [1_000, 300, 300, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_first_tracked_turn_books_the_total_it_leaves_as_the_baseline() -> None:
+    """Turn 1 removes 1,000 and expands 300: the wire saving is 700, but later
+    turns are measured from 1,000, so turn 1 has to book 1,000."""
+    handler = _Handler()
+    for turn, saved in [((1, None), 700), ((2, 1), 1_000)]:
+        await emit_request_outcome(
+            handler,
+            _anthropic_outcome(saved, conversation_tokens_saved=1_000, conversation_turn=turn),
+        )
+
+    booked = [
+        call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
+    ]
+    assert booked == [1_000, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_rewritten_tail_match_keeps_per_request_accounting() -> None:
+    """It reuses a lineage without naming the turn it continues, so it is not a
+    first turn either: it books its own ``tokens_saved``."""
+    shared = [{"type": "text", "text": f"block {i}"} for i in range(10)]
+    one, two = (
+        [{"role": "user", "content": [*shared[:8], {"type": "text", "text": t}, *shared[8:]]}]
+        for t in ("old tail", "new tail")
+    )
+    store = SessionTrackerStore()
+
+    booked = await _booked(store, [(one, 1_000), (two, 700)], running_totals=[1_000, 1_000])
+
+    assert len(store._lineages["session"]) == 1, "setup: the rewrite did not match the lineage"
+    assert booked == [1_000, 700]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_after_a_restart_is_not_a_first_turn(tmp_path: Any) -> None:
+    """The restored turn's parent was not saved: per-request accounting."""
+    request = [_user("first question")]
+    path = str(tmp_path / "state.json")
+    before = SessionTrackerStore()
+    await _booked(before, [(request, 1_000)])
+    assert before.save_state(path) == 1
+    restored = SessionTrackerStore()
+    assert restored.load_state(path) == 1
+    reset_conversation_savings()
+
+    booked = await _booked(restored, [(request, 700)], running_totals=[1_000])
+
+    assert booked == [700]
 
 
 def test_an_unrecorded_parent_turn_is_not_continuity() -> None:
@@ -730,11 +792,12 @@ _EXPANSION_QUERY = "list the auth middleware files"
 
 
 def _expansion_outcome(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, *, optimize: bool
-) -> tuple[Any, int]:
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, *, optimize: bool, follow_up: bool = False
+) -> tuple[list[Any], list[int], int]:
     """Drive one real ``/v1/messages`` turn whose query proactively expands a
-    tracked compression; return the outcome the handler hands the funnel and
-    the expansion size it counted."""
+    tracked compression, then with ``follow_up`` a turn that only extends it.
+    Return the outcomes the handler hands the funnel, the funnel's saved-token
+    total after each, and the first turn's expansion size."""
     pytest.importorskip("fastapi")
     import httpx
     from fastapi.testclient import TestClient
@@ -767,9 +830,13 @@ def _expansion_outcome(
         )
     )
     outcomes: list[Any] = []
+    totals: list[int] = []
+    real_record = type(app.state.proxy)._record_request_outcome
 
-    async def _spy(_self: Any, outcome: Any, *a: Any, **kw: Any) -> None:
+    async def _spy(self: Any, outcome: Any, *a: Any, **kw: Any) -> None:
         outcomes.append(outcome)
+        await real_record(self, outcome, *a, **kw)
+        totals.append(self.metrics.tokens_saved_total)
 
     monkeypatch.setattr(type(app.state.proxy), "_record_request_outcome", _spy, raising=True)
     counted: list[int] = []
@@ -846,21 +913,25 @@ def _expansion_outcome(
                 {"role": "assistant", "content": "done"},
                 {"role": "user", "content": _EXPANSION_QUERY},
             ]
-            response = client.post(
-                "/v1/messages",
-                headers={
-                    "x-api-key": "test-key",
-                    "anthropic-version": "2023-06-01",
-                    "x-headroom-cwd": cwd,
-                },
-                json={"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": messages},
-            )
-            assert response.status_code == 200, response.text
+            turns = [messages]
+            if follow_up:
+                turns.append(_extend(messages, "thanks"))
+            for turn in turns:
+                response = client.post(
+                    "/v1/messages",
+                    headers={
+                        "x-api-key": "test-key",
+                        "anthropic-version": "2023-06-01",
+                        "x-headroom-cwd": cwd,
+                    },
+                    json={"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": turn},
+                )
+                assert response.status_code == 200, response.text
     finally:
         reset_compression_store()
-    (outcome,) = outcomes
-    assert counted and counted[-1] > 0, "setup: the turn did not proactively expand"
-    return outcome, counted[-1]
+    assert len(outcomes) == len(turns)
+    assert counted and counted[0] > 0, "setup: the turn did not proactively expand"
+    return outcomes, totals, counted[0]
 
 
 def test_proactive_expansion_is_added_back_to_the_anthropic_running_total(
@@ -871,10 +942,17 @@ def test_proactive_expansion_is_added_back_to_the_anthropic_running_total(
     wire saving with the expansion added back; otherwise expand-then-not
     re-books the same removal on the next turn (#5069 follow-up). Asserted on
     the outcome the real handler hands the funnel."""
-    outcome, expansion = _expansion_outcome(monkeypatch, tmp_path, optimize=True)
-    assert outcome.tokens_saved > 0, "setup: nothing was compressed"
-    assert outcome.conversation_key and outcome.conversation_key.startswith("anthropic:")
-    assert outcome.conversation_tokens_saved == outcome.tokens_saved + expansion
+    (first, second), totals, expansion = _expansion_outcome(
+        monkeypatch, tmp_path, optimize=True, follow_up=True
+    )
+    assert first.tokens_saved > 0, "setup: nothing was compressed"
+    assert first.conversation_key and first.conversation_key.startswith("anthropic:")
+    assert first.conversation_tokens_saved == first.tokens_saved + expansion
+    # The first turn books the baseline it leaves, so a continuation that
+    # compresses nothing new books nothing and no part of the removal is lost.
+    assert second.conversation_turn[1] == first.conversation_turn[0]
+    assert second.conversation_tokens_saved == first.conversation_tokens_saved
+    assert totals == [first.conversation_tokens_saved] * 2
 
 
 def test_proactive_expansion_alone_books_nothing_on_the_anthropic_ledger(
@@ -883,6 +961,7 @@ def test_proactive_expansion_alone_books_nothing_on_the_anthropic_ledger(
     """A turn that only expands removes nothing. Adding the expansion back to
     the clamped per-request saving would book the expansion's own size as a
     removal; the running total has to come from the signed wire saving."""
-    outcome, _ = _expansion_outcome(monkeypatch, tmp_path, optimize=False)
+    (outcome,), totals, _ = _expansion_outcome(monkeypatch, tmp_path, optimize=False)
     assert outcome.tokens_saved == 0
     assert outcome.conversation_tokens_saved == 0
+    assert totals == [0]

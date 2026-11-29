@@ -10,8 +10,9 @@ counts the client's original bytes. A turn's ``tokens_saved`` therefore
 includes every earlier turn's removal again, and a noop turn of a long session
 repeats the last figure (#5069). The handler names each request's turn and the
 turn whose history it extends (``PrefixCacheTracker.savings_identity``), and the
-ledger books the growth over that parent turn. A request that shares a tracker
-without continuing a recorded turn keeps ordinary per-request accounting.
+ledger books the growth over that parent turn, and a first turn's whole total.
+A request on a shared tracker, or whose parent turn is unknown, keeps ordinary
+per-request accounting.
 
 OpenAI's ``/v1/responses`` carries the whole transcript in every request and
 the router recompresses all of it, so a turn's ``tokens_saved`` is the running
@@ -197,9 +198,10 @@ class ConversationSavings:
 
         Without ``turn`` the conversation is one running series. With
         ``turn=(this_turn, parent_turn)`` the total is remembered for this turn
-        and measured from the parent's; ``None`` is also returned when there is
-        no parent, or its total was never recorded (in flight, failed,
-        forgotten), because continuity is then not established.
+        and measured from the parent's. A first turn (``parent_turn=None``) has
+        nothing before it, so its whole total is novel. ``None`` is also
+        returned when the parent's total was never recorded (unknown parent, in
+        flight, failed, forgotten), because continuity is then not established.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -208,7 +210,7 @@ class ConversationSavings:
         if turn is not None:
             current, parent = turn
             with self._lock:
-                base = None
+                base: int | None = 0
                 if parent is not None:
                     base = self._turns.get((conversation_key, parent))
                     if base is not None:
