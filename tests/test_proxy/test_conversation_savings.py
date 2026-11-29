@@ -784,6 +784,40 @@ def test_an_unknown_parent_credits_a_read_only_what_the_request_books() -> None:
     assert ledger.novel("lineage", 300, (4, 1), matured) == 200
 
 
+def test_a_newly_matured_read_is_booked_while_an_older_offset_persists() -> None:
+    ledger = ConversationSavings()
+    one, two = ("one", 600), ("two", 350)
+
+    booked = [
+        ledger.novel("lineage", 600, (1, None), (one,)),
+        ledger.novel("lineage", 250, (2, 1), (one,)),
+        ledger.novel("lineage", 600, (3, 2), (one, two)),
+        ledger.novel("lineage", 600, (4, 3), (one, two)),
+    ]
+
+    assert booked == [600, 0, 350, 0]
+
+
+@pytest.mark.parametrize(("total", "expected"), [(950, 350), (650, 350), (500, 250)])
+def test_growth_is_a_newly_matured_read_before_an_older_recovery(total: int, expected: int) -> None:
+    ledger = ConversationSavings()
+    one, two = ("one", 600), ("two", 350)
+    ledger.novel("lineage", 600, (1, None), (one,))
+    ledger.novel("lineage", 250, (2, 1), (one,))
+
+    assert ledger.novel("lineage", total, (3, 2), (one, two)) == expected
+
+
+def test_a_new_read_a_sibling_booked_is_not_booked_again_beside_a_recovery() -> None:
+    ledger = ConversationSavings()
+    one, two = ("one", 600), ("two", 350)
+    ledger.novel("lineage", 600, (1, None), (one,))
+    ledger.novel("lineage", 250, (2, 1), (one,))
+    assert ledger.novel("lineage", 950, (3, 1), (one, two)) == 350
+
+    assert ledger.novel("lineage", 950, (4, 2), (one, two)) == 0
+
+
 def test_read_credits_outlive_other_conversations_while_a_baseline_remains() -> None:
     ledger = ConversationSavings(max_turns=3)
     matured = (("one", 300), ("two", 300), ("three", 300))
@@ -794,13 +828,43 @@ def test_read_credits_outlive_other_conversations_while_a_baseline_remains() -> 
     assert ledger.novel("a", 900, (4, 1), matured) == 0
 
 
-def test_read_credits_are_forgotten_with_the_last_turn_of_their_conversation() -> None:
-    ledger = ConversationSavings(max_turns=1)
-    matured = (("read", 300),)
-    assert ledger.novel("a", 300, (1, None), matured) == 300
-    ledger.novel("b", 0, (2, None))
+def test_read_credits_are_forgotten_with_the_last_turn_listing_them() -> None:
+    ledger = ConversationSavings(max_turns=2)
+    one, two = (("one", 300),), (("two", 300),)
+    ledger.novel("a", 0, (1, None))
+    assert ledger.novel("a", 300, (2, 1), one) == 300
+    # Evicts turn 2, the only one listing "one"; the root stays as the parent.
+    assert ledger.novel("a", 300, (3, 1), two) == 300
 
-    assert ledger.novel("a", 300, (3, None), matured) == 300
+    assert ledger.novel("a", 300, (4, 1), one) == 300
+
+
+def test_a_read_credit_stays_while_any_remembered_turn_lists_it() -> None:
+    ledger = ConversationSavings(max_turns=2)
+    matured = (("read", 300),)
+    ledger.novel("a", 0, (1, None))
+
+    booked = [ledger.novel("a", 300, (turn, 1), matured) for turn in range(2, 8)]
+
+    assert booked == [300, 0, 0, 0, 0, 0]
+
+
+def test_read_credits_are_bounded_by_the_remembered_turns() -> None:
+    ledger = ConversationSavings(max_turns=2)
+    ledger.novel("a", 0, (1, None))
+    for turn in range(2, 1_002):
+        assert ledger.novel("a", 300, (turn, 1), ((f"read_{turn}", 300),)) == 300
+
+    assert list(ledger._credits) == [("a", "read_1001")]
+    assert list(ledger._listings) == [("a", "read_1001")]
+
+
+def test_recording_a_turn_again_releases_the_reads_it_no_longer_lists() -> None:
+    ledger = ConversationSavings()
+    ledger.novel("a", 300, (1, None), (("one", 300),))
+    ledger.novel("a", 300, (1, None), (("two", 300),))
+
+    assert list(ledger._credits) == [("a", "two")]
 
 
 def test_turn_totals_are_bounded() -> None:

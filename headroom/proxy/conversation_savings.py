@@ -16,7 +16,9 @@ booking can exceed its ``tokens_saved``. A turn can be measured from a total
 that holds none of a matured Read's removal, or only part of it: a resend or
 sibling of the turn that matured it, or a turn whose parent's added text offset
 the removal. The ledger takes what the conversation has already booked for the
-rest of that Read off the growth, and credits a Read only with what is booked.
+rest of that Read off the growth, after leaving room for the Reads the parent did
+not list, and credits a Read only with what is booked. A credit lasts while a
+remembered turn lists its Read.
 A request on a shared tracker, or whose parent turn is unknown, keeps ordinary
 per-request accounting.
 
@@ -170,7 +172,9 @@ def turn_conversation_key(body: Any, *, session_id: str | None = None) -> str | 
 DEFAULT_MAX_CONVERSATIONS = 512
 # Turn totals kept for paths that name a parent turn, apart from the running
 # series above so they cannot push those out. A forgotten parent falls back to
-# per-request accounting.
+# per-request accounting. A matured Read's credit goes with the last remembered
+# turn listing it, so this bounds the credits too; a later turn that lists the
+# Read again, measured from a parent without it, books it once more.
 DEFAULT_MAX_TURNS = 4096
 
 
@@ -188,10 +192,10 @@ class ConversationSavings:
         # (conversation, turn) -> (total, {matured Read: tokens of its removal
         # that total holds})
         self._turns: OrderedDict[tuple[str, int], tuple[int, dict[str, int]]] = OrderedDict()
-        # conversation -> {matured Read: tokens of its removal booked so far},
-        # kept as long as any of the conversation's turn totals
-        self._credited: dict[str, dict[str, int]] = {}
-        self._turn_counts: Counter[str] = Counter()
+        # (conversation, matured Read) -> tokens of its removal booked so far,
+        # and how many of the turns above list it
+        self._credits: dict[tuple[str, str], int] = {}
+        self._listings: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
 
     def novel(
@@ -222,9 +226,11 @@ class ConversationSavings:
         turn's total. Growth over the parent is taken to be the part of a
         Read's removal the parent's total does not hold, before anything else:
         what is already booked for that part comes off, and what this call
-        books is credited to the Read, up to its ``tokens``. Reads new to this
-        lineage go first. ``tokens_saved`` is what the request books when the
-        answer is ``None``. The total is remembered whole either way.
+        books is credited to the Read, up to its ``tokens``. Reads the parent
+        did not list go first, and their removal no turn has booked is not
+        taken for an older Read's part coming back. ``tokens_saved`` is what
+        the request books when the answer is ``None``. The total is remembered
+        whole either way.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -240,12 +246,20 @@ class ConversationSavings:
                         self._turns.move_to_end((conversation_key, parent))
                 base_total, base_holds = base if base is not None else (0, {})
                 reads = sorted(matured, key=lambda read: read[0] in base_holds)
-                credits = self._credited.setdefault(conversation_key, {})
                 growth = max(0, total - base_total)
+                # Removal nobody has booked, in Reads the parent did not list. It
+                # explains growth before an older Read's booked part coming back.
+                unbooked_new = sum(
+                    max(0, n - self._credits.get((conversation_key, read_id), 0))
+                    for read_id, n in reads
+                    if read_id not in base_holds
+                )
                 covered: dict[str, int] = {}
                 for read_id, n in reads:
-                    owed = min(n, credits.get(read_id, 0)) - base_holds.get(read_id, 0)
-                    covered[read_id] = max(0, min(owed, growth))
+                    booked = self._credits.get((conversation_key, read_id), 0)
+                    owed = min(n, booked) - base_holds.get(read_id, 0)
+                    reserved = unbooked_new if read_id in base_holds else 0
+                    covered[read_id] = max(0, min(owed, growth - reserved))
                     growth -= covered[read_id]
                 novel = None if base is None else growth
                 # A net booking can fall short of the removals in it (text added
@@ -255,22 +269,21 @@ class ConversationSavings:
                 room = total
                 holds: dict[str, int] = {}
                 for read_id, n in reads:
-                    booked = credits.get(read_id, 0)
+                    booked = self._credits.get((conversation_key, read_id), 0)
                     share = max(0, min(n - booked, unallocated))
-                    credits[read_id] = booked + share
+                    self._credits[(conversation_key, read_id)] = booked + share
                     unallocated -= share
                     held = base_holds.get(read_id, 0) + covered[read_id] + share
                     holds[read_id] = min(n, held, room)
                     room -= holds[read_id]
-                if (conversation_key, current) not in self._turns:
-                    self._turn_counts[conversation_key] += 1
+                self._listings.update((conversation_key, read_id) for read_id in holds)
+                replaced = self._turns.get((conversation_key, current))
                 self._turns[(conversation_key, current)] = (total, holds)
+                if replaced is not None:
+                    self._release(conversation_key, replaced[1])
                 while len(self._turns) > self._max_turns:
-                    (evicted, _), _ = self._turns.popitem(last=False)
-                    self._turn_counts[evicted] -= 1
-                    if not self._turn_counts[evicted]:
-                        del self._turn_counts[evicted]
-                        self._credited.pop(evicted, None)
+                    (evicted, _), (_, evicted_holds) = self._turns.popitem(last=False)
+                    self._release(evicted, evicted_holds)
             return novel
 
         with self._lock:
@@ -285,6 +298,15 @@ class ConversationSavings:
         # for the first time, and the next turn counts from the lower base
         # rather than waiting for the old high-water mark to be re-reached.
         return max(0, total - previous)
+
+    def _release(self, conversation_key: str, holds: dict[str, int]) -> None:
+        """Drop a forgotten turn's listings, and any credit left unlisted."""
+        for read_id in holds:
+            key = (conversation_key, read_id)
+            self._listings[key] -= 1
+            if not self._listings[key]:
+                del self._listings[key]
+                self._credits.pop(key, None)
 
 
 _default = ConversationSavings()
