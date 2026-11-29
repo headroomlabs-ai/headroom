@@ -624,6 +624,39 @@ async def test_a_first_tracked_turn_books_the_total_it_leaves_as_the_baseline() 
             ],
             [0, 250, 350, 0, 0],
         ),
+        # A descendant of the maturing turn recovers the offset: neither its
+        # resend nor a sibling of the maturing turn books the Read again.
+        (
+            [
+                ((1, None), 0, False),
+                ((2, 1), 0, True),
+                ((3, 2), 600, True),
+                ((4, 2), 600, True),
+                ((5, 1), 600, True),
+            ],
+            [0, 0, 600, 0, 0],
+        ),
+        (
+            [
+                ((1, None), 0, False),
+                ((2, 1), 250, True),
+                ((3, 2), 600, True),
+                ((4, 2), 600, True),
+                ((5, 1), 600, True),
+            ],
+            [0, 250, 350, 0, 0],
+        ),
+        # A sibling books the Read first: the recovery under the maturing turn
+        # then books nothing.
+        (
+            [((1, None), 0, False), ((2, 1), 0, True), ((3, 1), 600, True), ((4, 2), 600, True)],
+            [0, 0, 600, 0],
+        ),
+        # Text added after the Read was booked offsets it, then goes away.
+        (
+            [((1, None), 0, False), ((2, 1), 600, True), ((3, 2), 0, True), ((4, 3), 600, True)],
+            [0, 600, 0, 0],
+        ),
     ],
 )
 async def test_a_credited_matured_read_is_not_booked_again(
@@ -726,6 +759,20 @@ def test_a_sibling_books_what_the_first_did_not_credit_to_a_matured_read(
     ]
 
     assert booked == expected
+
+
+def test_a_recovery_books_a_read_before_the_other_growth_beside_it() -> None:
+    ledger = ConversationSavings()
+    matured = (("read", 300),)
+
+    booked = [
+        ledger.novel("lineage", 0, (1, None)),
+        ledger.novel("lineage", 0, (2, 1), matured),
+        ledger.novel("lineage", 500, (3, 2), matured),
+        ledger.novel("lineage", 300, (4, 1), matured),
+    ]
+
+    assert booked == [0, 0, 500, 0]
 
 
 def test_an_unknown_parent_credits_a_read_only_what_the_request_books() -> None:
