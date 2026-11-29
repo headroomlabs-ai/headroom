@@ -11,6 +11,20 @@ subprocess (never ``multiprocessing`` spawn, which re-imports the caller's
 script), transfers plain encoding data (never an ``Encoding``, which pickles as
 its registry name and re-downloads in the parent), and backs off per encoding
 after a timeout.
+
+Real warm/cold-cache integration cases
+--------------------------------------
+Two recovery cases (cold miss -> vocab lands on disk -> warm load) exercise the
+real cl100k_base vocabulary, which tiktoken fetches from the CDN into an empty
+``TIKTOKEN_CACHE_DIR``. They are marked ``network`` and excluded from the default
+run (``pyproject.toml``: ``-m 'not live and not network'``). To run them:
+
+    # Setup: allow egress to https://openaipublic.blob.core.windows.net/encodings/
+    # (the ~1.7 MB cl100k_base.tiktoken), or pre-populate TIKTOKEN_CACHE_DIR with
+    # a warm cl100k_base cache.
+    pytest tests/test_tokenizers/test_tiktoken_load_timeout.py -m network
+
+The rest of this module is stubbed on the worker and needs no network.
 """
 
 from __future__ import annotations
@@ -524,6 +538,7 @@ def test_offline_warm_cache_payload_tokens_works(monkeypatch: pytest.MonkeyPatch
         assert not mock_get.called
 
 
+@pytest.mark.network
 def test_payload_tokens_recovers_with_real_cache(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -532,6 +547,11 @@ def test_payload_tokens_recovers_with_real_cache(
     Distinct units: "hello world" is 11 characters but 2 cl100k tokens, so the
     two counts cannot be confused. The vocabulary is a real .tiktoken file on
     disk, not a stub encoder.
+
+    Requires network: the real cl100k_base vocab is fetched from the CDN into an
+    empty ``TIKTOKEN_CACHE_DIR`` (or a pre-populated cache dir). Marked
+    ``network`` and excluded from the default run; see the module's integration
+    setup section.
     """
     import hashlib
 
@@ -610,6 +630,7 @@ def test_payload_tokens_pair_resolves_one_unit_so_fallback_cannot_show_saving(
     assert kc.payload_tokens_pair(original, candidate) == (100, 106)
 
 
+@pytest.mark.network
 def test_download_failure_does_not_block_disk_probe(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -619,6 +640,11 @@ def test_download_failure_does_not_block_disk_probe(
     ``_download_failed``, but a vocabulary that reaches disk must still be found
     once the miss cooldown expires. The old early check raised before probing the
     cache, so a network failure blocked local recovery until process restart.
+
+    Requires network: the real cl100k_base vocab is fetched from the CDN into an
+    empty ``TIKTOKEN_CACHE_DIR`` (or a pre-populated cache dir). Marked
+    ``network`` and excluded from the default run; see the module's integration
+    setup section.
     """
     import hashlib
 
@@ -677,6 +703,10 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
     stubbed on ``_run_worker``: no CDN download.
     """
     import tiktoken
+
+    # Select online mode explicitly: the invalid_cache repair must attempt the
+    # (stubbed) download regardless of any ambient HEADROOM_OFFLINE=1 test run.
+    monkeypatch.setattr(tc, "is_offline", lambda: False)
 
     modes: list[str] = []
 
