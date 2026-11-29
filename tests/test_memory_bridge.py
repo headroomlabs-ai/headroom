@@ -340,6 +340,45 @@ class TestGenericParser:
         assert [s.heading for s in parsed_overpadded.sections] == ["Notes"]
         assert parsed_overpadded.sections[0].facts == ["Keep this"]
 
+    def test_dedented_bare_fence_closes_list_and_opens_new_fence_in_both_modes(self):
+        content = (
+            "## Notes\n"
+            "- Example\n"
+            "  ```\n"
+            "  code\n"
+            "```\n"
+            "## Inside code\n"
+            "- not a fact\n"
+            "```\n"
+            "## Next\n"
+            "- Done\n"
+        )
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes", "Next"]
+        assert claude_parsed.sections[0].facts == ["Example"]
+        assert claude_parsed.sections[1].facts == ["Done"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes", "Next"]
+        assert generic_parsed.sections[0].facts == [
+            "Example",
+            "  ```\n  code",
+            "```\n## Inside code\n- not a fact\n```",
+        ]
+        assert generic_parsed.sections[1].facts == ["Done"]
+
+    def test_list_marker_opening_fence_keeps_inner_bullets_out_of_facts_in_both_modes(self):
+        content = "## Notes\n- ```\n  - not a fact\n  ```\n## Next\n- Done\n"
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes", "Next"]
+        assert claude_parsed.sections[0].facts == []
+        assert claude_parsed.sections[1].facts == ["Done"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes", "Next"]
+        assert generic_parsed.sections[0].facts == ["- ```\n  - not a fact\n  ```"]
+        assert generic_parsed.sections[1].facts == ["Done"]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):

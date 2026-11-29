@@ -307,20 +307,19 @@ def _advance_block_state(
     leading, _ = _split_leading_whitespace(line)
 
     if state.fence is not None:
-        next_fence, _ = _next_fence_state(
-            _reindent_for_matching(line, state.fence_indent),
-            state.fence,
-        )
-        if next_fence is None:
-            state.fence = None
-            state.fence_indent = 0
-            return True, None
         if stripped and leading < state.fence_indent:
             # Dedented non-blank line closes the enclosing list item and its fence.
             state.fence = None
             state.fence_indent = 0
             state.list_indent = None
         else:
+            next_fence, _ = _next_fence_state(
+                _reindent_for_matching(line, state.fence_indent),
+                state.fence,
+            )
+            if next_fence is None:
+                state.fence = None
+                state.fence_indent = 0
             return True, None
 
     if state.in_pre:
@@ -338,20 +337,33 @@ def _advance_block_state(
     if state.list_indent is not None and stripped and leading < state.list_indent:
         state.list_indent = None
 
+    marker_inner_line: str | None = None
     if state.list_indent is None and not _THEMATIC_BREAK_RE.match(line):
         list_match = _LIST_ITEM_RE.match(line)
         if list_match:
-            state.list_indent = _list_content_indent(
+            lead, marker, sep, rest = (
                 list_match.group(1),
                 list_match.group(2),
                 list_match.group(3),
                 list_match.group(4),
             )
+            state.list_indent = _list_content_indent(lead, marker, sep, rest)
+            if sep and rest:
+                sep_end = len(lead) + len(marker)
+                for ch in sep:
+                    sep_end += 4 - (sep_end % 4) if ch == "\t" else 1
+                marker_inner_line = (" " * max(0, sep_end - state.list_indent)) + rest
 
-    container_indent = (
-        state.list_indent if (state.list_indent is not None and leading >= state.list_indent) else 0
-    )
-    inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
+    if marker_inner_line is not None:
+        container_indent = state.list_indent or 0
+        inner_line = marker_inner_line
+    else:
+        container_indent = (
+            state.list_indent
+            if (state.list_indent is not None and leading >= state.list_indent)
+            else 0
+        )
+        inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
 
     if _PRE_OPEN_RE.match(inner_line):
         state.block_id += 1
