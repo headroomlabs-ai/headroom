@@ -4132,15 +4132,21 @@ class AnthropicHandlerMixin:
                 # Signed, then clamped: adding the expansion back to the
                 # already-clamped ``tokens_saved`` would book it as a removal
                 # on a turn that compressed nothing.
-                conversation_tokens_saved = max(
-                    0,
+                _wire_saved = (
                     original_tokens
                     - optimized_tokens
-                    + self._proactive_expansion_tokens(optimized_messages, tokenizer.count_text),
+                    + self._proactive_expansion_tokens(optimized_messages, tokenizer.count_text)
                 )
+                conversation_tokens_saved = max(0, _wire_saved)
+                # A turn with no parent has no total to difference, so the
+                # replay debt does come off what it books (a resend of a first
+                # turn replaying a matured Read). The total above stays whole as
+                # the baseline for the turns that extend this one.
+                conversation_first_turn_saved = max(0, _wire_saved - _replay_debt)
             except Exception:
                 logger.debug("consistency token re-count skipped", exc_info=True)
                 conversation_tokens_saved = tokens_saved
+                conversation_first_turn_saved = tokens_saved
 
             # Output shaping (opt-in via HEADROOM_OUTPUT_SHAPER): verbosity
             # steering appended to the system-prompt tail. Runs after every other
@@ -4354,6 +4360,7 @@ class AnthropicHandlerMixin:
                             backend=request_backend,
                             conversation_key=savings_conversation_key,
                             conversation_tokens_saved=conversation_tokens_saved,
+                            conversation_first_turn_saved=conversation_first_turn_saved,
                             conversation_turn=savings_conversation_turn,
                         )
                     else:
@@ -4521,6 +4528,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=savings_conversation_key,
                                 conversation_tokens_saved=conversation_tokens_saved,
+                                conversation_first_turn_saved=conversation_first_turn_saved,
                                 conversation_turn=savings_conversation_turn,
                                 attempted_input_tokens=attempted_input_tokens,
                                 provider_input_tokens=(
@@ -4776,6 +4784,7 @@ class AnthropicHandlerMixin:
                     optimized_tokens = original_tokens
                     tokens_saved = 0
                     conversation_tokens_saved = 0
+                    conversation_first_turn_saved = 0
                     transforms_applied = []
 
                 log_cache_breakpoints(
@@ -4847,6 +4856,7 @@ class AnthropicHandlerMixin:
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
                         conversation_key=savings_conversation_key,
                         conversation_tokens_saved=conversation_tokens_saved,
+                        conversation_first_turn_saved=conversation_first_turn_saved,
                         conversation_turn=savings_conversation_turn,
                     )
                 else:
@@ -5759,6 +5769,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=savings_conversation_key,
                                 conversation_tokens_saved=conversation_tokens_saved,
+                                conversation_first_turn_saved=conversation_first_turn_saved,
                                 conversation_turn=savings_conversation_turn,
                                 attempted_input_tokens=optimized_tokens + tokens_saved,
                                 cache_read_tokens=cr_tokens,

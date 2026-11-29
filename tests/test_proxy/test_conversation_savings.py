@@ -240,9 +240,11 @@ def test_the_streaming_constructor_carries_the_pair() -> None:
         client="codex",
         conversation_key="conv-a",
         conversation_tokens_saved=76_020,
+        conversation_first_turn_saved=1_200,
     )
     assert outcome.conversation_key == "conv-a"
     assert outcome.conversation_tokens_saved == 76_020
+    assert outcome.conversation_first_turn_saved == 1_200
 
 
 def test_the_streaming_constructor_defaults_the_pair_off() -> None:
@@ -578,6 +580,29 @@ async def test_a_first_tracked_turn_books_the_total_it_leaves_as_the_baseline() 
         call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
     ]
     assert booked == [1_000, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_resent_first_turn_books_without_the_removals_already_booked() -> None:
+    """A resend of a first turn has no parent either. It books its zero-parent
+    amount, here with 600 of the 1,000 already booked, and still leaves the
+    whole total as the baseline for the turn that extends it."""
+    handler = _Handler()
+    for turn, first_turn_saved in [((1, None), 1_000), ((2, None), 400), ((3, 2), 1_000)]:
+        await emit_request_outcome(
+            handler,
+            _anthropic_outcome(
+                400,
+                conversation_tokens_saved=1_000,
+                conversation_first_turn_saved=first_turn_saved,
+                conversation_turn=turn,
+            ),
+        )
+
+    booked = [
+        call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
+    ]
+    assert booked == [1_000, 400, 0]
 
 
 @pytest.mark.asyncio
@@ -927,6 +952,8 @@ def _expansion_outcome(
                     json={"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": turn},
                 )
                 assert response.status_code == 200, response.text
+                header = int(response.headers["x-headroom-tokens-saved"])
+                assert header == outcomes[-1].tokens_saved
     finally:
         reset_compression_store()
     assert len(outcomes) == len(turns)
@@ -953,6 +980,18 @@ def test_proactive_expansion_is_added_back_to_the_anthropic_running_total(
     assert second.conversation_turn[1] == first.conversation_turn[0]
     assert second.conversation_tokens_saved == first.conversation_tokens_saved
     assert totals == [first.conversation_tokens_saved] * 2
+
+
+def test_a_first_tracked_turn_total_exceeds_the_header_by_its_expansion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """The header is the request's own saving, net of the expansion text it
+    sends. The first turn's running total is the baseline later turns are
+    measured from, taken without that text, so it is higher by exactly it."""
+    (outcome,), totals, expansion = _expansion_outcome(monkeypatch, tmp_path, optimize=True)
+    assert outcome.conversation_turn[1] is None
+    assert outcome.tokens_saved > 0, "setup: nothing was compressed"
+    assert totals == [outcome.tokens_saved + expansion]
 
 
 def test_proactive_expansion_alone_books_nothing_on_the_anthropic_ledger(

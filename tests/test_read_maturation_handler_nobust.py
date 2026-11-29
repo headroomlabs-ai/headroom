@@ -732,3 +732,50 @@ def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
     )
     # Each removal still books once: replay turns after both add ~nothing.
     assert max(booked[second + 1 :], default=0) < booked[first] * 0.2, booked
+
+
+@pytest.mark.parametrize("cache_hits", [True, False])
+def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch, cache_hits):
+    """A Read that matures on a conversation's first request books once.
+
+    A client can arrive with a transcript whose Read is already quiet, so it
+    matures right away. An exact resend has no parent turn either, so it is
+    measured from zero again, but the marker it replays was already booked and
+    must not raise the running total. The turn that extends the transcript is
+    still measured from the full total.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=3,
+        session_id=f"first-turn-resend-{cache_hits}",
+        saved_out=saved,
+        convo=lambda n: _convo(3 if n < 2 else 4),
+        cache_hits=cache_hits,
+        totals_out=totals,
+    )
+
+    assert _matured_turn(forwarded, READ_ID) == 0, "setup: the Read must mature at once"
+    assert _matured_turn(forwarded[1:], READ_ID) == 0, "setup: the resend must replay it"
+    assert saved[0] > 0 and totals[0] == saved[0], (saved, totals)
+    assert saved[1] < saved[0] * 0.2, f"setup: the resend removes nothing new: {saved}"
+    assert totals[1] - totals[0] == saved[1], f"resend re-booked the Read: {totals}"
+    assert totals[2] == totals[1], f"the continuation re-booked the prefix: {totals}"

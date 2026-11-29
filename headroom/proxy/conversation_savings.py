@@ -10,7 +10,10 @@ counts the client's original bytes. A turn's ``tokens_saved`` therefore
 includes every earlier turn's removal again, and a noop turn of a long session
 repeats the last figure (#5069). The handler names each request's turn and the
 turn whose history it extends (``PrefixCacheTracker.savings_identity``), and the
-ledger books the growth over that parent turn, and a first turn's whole total.
+ledger books the growth over that parent turn. A first turn books its whole
+total, taken without the proactive expansion text it sends, so it can exceed
+the request's own ``tokens_saved``; matured-Read removals an earlier request
+already booked are left out (a resend of a first turn).
 A request on a shared tracker, or whose parent turn is unknown, keeps ordinary
 per-request accounting.
 
@@ -187,6 +190,7 @@ class ConversationSavings:
         conversation_key: str | None,
         cumulative: int | None,
         turn: tuple[int, int | None] | None = None,
+        first_turn_saved: int | None = None,
     ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
@@ -198,10 +202,14 @@ class ConversationSavings:
 
         Without ``turn`` the conversation is one running series. With
         ``turn=(this_turn, parent_turn)`` the total is remembered for this turn
-        and measured from the parent's. A first turn (``parent_turn=None``) has
-        nothing before it, so its whole total is novel. ``None`` is also
-        returned when the parent's total was never recorded (unknown parent, in
-        flight, failed, forgotten), because continuity is then not established.
+        and measured from the parent's. A turn with no parent
+        (``parent_turn=None``: a first turn, or a resend of one) has nothing to
+        measure from. It books ``first_turn_saved`` when given, which leaves out
+        removals an earlier request already booked, and its whole total
+        otherwise. Either way the whole total is what later turns are measured
+        from. ``None`` is also returned when the parent's total was never
+        recorded (unknown parent, in flight, failed, forgotten), because
+        continuity is then not established.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -218,6 +226,8 @@ class ConversationSavings:
                 self._turns[(conversation_key, current)] = total
                 while len(self._turns) > self._max_turns:
                     self._turns.popitem(last=False)
+            if parent is None and first_turn_saved is not None:
+                return max(0, int(first_turn_saved))
             return None if base is None else max(0, total - base)
 
         with self._lock:
