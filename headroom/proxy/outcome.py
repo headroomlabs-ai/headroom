@@ -209,7 +209,8 @@ class RequestOutcome:
     #     transcript. Not the same quantity as ``tokens_saved`` on the WS
     #     path, where the outcome carries a per-turn delta.
     # conversation_matured: ``(tool_use_id, tokens)`` for the matured Reads in
-    #     that total on Anthropic, so each is booked once per conversation.
+    #     that total on Anthropic, so what the conversation has already booked
+    #     for one is not booked again.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
     conversation_matured: tuple[tuple[str, int], ...] = ()
@@ -642,6 +643,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         outcome.conversation_tokens_saved,
         outcome.conversation_turn,
         matured=outcome.conversation_matured,
+        tokens_saved=outcome.tokens_saved,
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved
