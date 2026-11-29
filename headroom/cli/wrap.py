@@ -3351,6 +3351,29 @@ def _codex_headroom_table_is_managed(content: str) -> bool:
     return False
 
 
+def _codex_url_port(url: str) -> int | None:
+    """Effective port of ``url`` (scheme default when implicit), else None."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    return {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def _codex_headroom_proxy_ports(port: int, environ: Mapping[str, str]) -> set[int]:
+    """Ports Headroom serves its Codex route on.
+
+    This wrap's port, ``HEADROOM_PORT``, the default port and the ports
+    recorded by ``headroom init`` and persistent installs.
+    """
+    from headroom.cli.port_discovery import DEFAULT_PROXY_PORT, _manifest_ports, default_port
+
+    return {port, default_port(environ), DEFAULT_PROXY_PORT, *_manifest_ports(None)}
+
+
 def _is_generated_codex_proxy_url(
     url: str, environ: Mapping[str, str], *, managed: bool = False
 ) -> bool:
@@ -3362,9 +3385,9 @@ def _is_generated_codex_proxy_url(
     in ``HEADROOM_ALLOWED_BASE_URLS`` is not ours either: a local gateway such
     as vLLM's default ``http://127.0.0.1:8000/v1`` has the same shape, but the
     proxy only admits a loopback upstream when it is allowlisted. A ``managed``
-    table (inside a Headroom marker block, not contradicted by a different
-    root ``openai_base_url``) skips that check, since a bare ``127.0.0.1`` entry
-    for a separate gateway would also cover our own port.
+    table (inside a Headroom marker block and still on the root URL Headroom
+    wrote or a Headroom proxy port) skips that check, since a bare
+    ``127.0.0.1`` entry for a separate gateway would also cover our own port.
     """
     try:
         parts = urllib.parse.urlsplit(url.strip())
@@ -3449,15 +3472,23 @@ def _codex_session_launch_settings(
         # it as X-Headroom-Base-Url makes the proxy reject every request as an
         # unsafe loopback upstream (#5025). A user's gateway that is merely
         # named `headroom`, remote or local, is still a real upstream and keeps it.
-        # Headroom writes the same proxy URL to the root `openai_base_url`, so a
-        # marked table whose base_url no longer matches it was edited by the
-        # operator and gets the regular allowlist check. Blocks written before
-        # that root key existed have no `openai_base_url` and stay managed.
+        # A marked table is ours while it still names the URL Headroom wrote to
+        # the root `openai_base_url` alongside it, or a Headroom proxy port. The
+        # root key belongs to the built-in provider and can be edited on its
+        # own, so a mismatch alone does not make the table the operator's; one
+        # repointed at another port gets the regular allowlist check.
         root_url = config.get("openai_base_url")
-        edited = isinstance(root_url, str) and (
-            root_url.strip().rstrip("/") != upstream.strip().rstrip("/")
+        managed = (
+            provider == "headroom"
+            and _codex_headroom_table_is_managed(config_text)
+            and (
+                (
+                    isinstance(root_url, str)
+                    and root_url.strip().rstrip("/") == upstream.strip().rstrip("/")
+                )
+                or _codex_url_port(upstream) in _codex_headroom_proxy_ports(port, environ)
+            )
         )
-        managed = not edited and _codex_headroom_table_is_managed(config_text)
         if provider != "headroom" or not _is_generated_codex_proxy_url(
             upstream, environ, managed=managed
         ):
