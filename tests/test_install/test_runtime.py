@@ -1233,8 +1233,15 @@ def test_start_detached_agent_skips_scope_when_no_manager_is_reachable(
 
 
 def test_user_bus_reachable_reads_runtime_dir_bus(monkeypatch, tmp_path: Path) -> None:
-    """The user manager is only assumed present when its bus socket is."""
+    """Only a bus address that can be contacted counts as a user bus."""
     from headroom.install.runtime import _user_bus_reachable
+
+    checked: list[str] = []
+
+    def fake_connect(address: str) -> None:
+        checked.append(address)
+
+    monkeypatch.setattr("headroom.install.runtime._connect_bus", fake_connect)
 
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
@@ -1246,6 +1253,13 @@ def test_user_bus_reachable_reads_runtime_dir_bus(monkeypatch, tmp_path: Path) -
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
     assert _user_bus_reachable() is True
+
+    def refuse(_address: str) -> None:
+        raise OSError("not listening")
+
+    monkeypatch.setattr("headroom.install.runtime._connect_bus", refuse)
+    assert _user_bus_reachable() is False
+    assert checked == ["unix:path=/run/user/1000/bus"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell shim")
@@ -1294,9 +1308,9 @@ def test_start_detached_agent_really_runs_runner_through_scope_launcher(
         proc.wait(timeout=30)
 
     argv = capture.read_text(encoding="utf-8").splitlines()
-    assert argv[:5] == ["--user", "--scope", "--collect", "--quiet"]
-    assert argv[5] == "--"
-    assert argv[6] == sys.executable
+    assert argv[:4] == ["--user", "--scope", "--collect", "--quiet"]
+    assert argv[4] == "--"
+    assert argv[5] == sys.executable
     assert out.read_text(encoding="utf-8") == "ran install agent run --profile demo"
 
 

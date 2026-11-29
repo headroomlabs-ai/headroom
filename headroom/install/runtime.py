@@ -512,12 +512,30 @@ def run_foreground(manifest: DeploymentManifest) -> int:
             _clear_pid(manifest.profile, expected_pid=proc.pid)
 
 
+def _connect_bus(address: str) -> None:
+    """Connect to an AF_UNIX socket, raising OSError when it is not listening."""
+    import socket
+
+    af_unix = getattr(socket, "AF_UNIX", None)
+    if af_unix is None or not address.startswith("unix:path="):
+        return
+    with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
+        sock.connect(address.removeprefix("unix:path="))
+
+
 def _user_bus_reachable() -> bool:
     """A user systemd manager can be asked to create a scope."""
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
     if runtime_dir and (Path(runtime_dir) / "bus").exists():
         return True
-    return bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+    address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    if not address:
+        return False
+    try:
+        _connect_bus(address)
+    except OSError:
+        return False
+    return True
 
 
 def _system_bus_reachable() -> bool:
