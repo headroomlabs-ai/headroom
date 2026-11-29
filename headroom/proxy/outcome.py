@@ -208,12 +208,11 @@ class RequestOutcome:
     #     compressor reports every turn because it recompresses the whole
     #     transcript. Not the same quantity as ``tokens_saved`` on the WS
     #     path, where the outcome carries a per-turn delta.
-    # conversation_first_turn_saved: what a turn with no parent books, where
-    #     that differs from the total it leaves as the baseline: Anthropic's
-    #     total minus matured-Read removals an earlier request already booked.
+    # conversation_matured: ``(tool_use_id, tokens)`` for the matured Reads in
+    #     that total on Anthropic, so each is booked once per conversation.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
-    conversation_first_turn_saved: int | None = None
+    conversation_matured: tuple[tuple[str, int], ...] = ()
     conversation_turn: tuple[int, int | None] | None = None
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
@@ -354,7 +353,7 @@ class RequestOutcome:
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_first_turn_saved: int | None = None,
+        conversation_matured: tuple[tuple[str, int], ...] = (),
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
         conversation_turn: tuple[int, int | None] | None = None,
@@ -433,7 +432,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
-            conversation_first_turn_saved=conversation_first_turn_saved,
+            conversation_matured=conversation_matured,
             conversation_turn=conversation_turn,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
@@ -642,7 +641,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         outcome.conversation_key,
         outcome.conversation_tokens_saved,
         outcome.conversation_turn,
-        first_turn_saved=outcome.conversation_first_turn_saved,
+        matured=outcome.conversation_matured,
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved

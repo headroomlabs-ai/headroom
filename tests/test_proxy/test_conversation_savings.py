@@ -240,11 +240,11 @@ def test_the_streaming_constructor_carries_the_pair() -> None:
         client="codex",
         conversation_key="conv-a",
         conversation_tokens_saved=76_020,
-        conversation_first_turn_saved=1_200,
+        conversation_matured=(("toolu_read", 1_200),),
     )
     assert outcome.conversation_key == "conv-a"
     assert outcome.conversation_tokens_saved == 76_020
-    assert outcome.conversation_first_turn_saved == 1_200
+    assert outcome.conversation_matured == (("toolu_read", 1_200),)
 
 
 def test_the_streaming_constructor_defaults_the_pair_off() -> None:
@@ -583,18 +583,42 @@ async def test_a_first_tracked_turn_books_the_total_it_leaves_as_the_baseline() 
 
 
 @pytest.mark.asyncio
-async def test_a_resent_first_turn_books_without_the_removals_already_booked() -> None:
-    """A resend of a first turn has no parent either. It books its zero-parent
-    amount, here with 600 of the 1,000 already booked, and still leaves the
-    whole total as the baseline for the turn that extends it."""
+@pytest.mark.parametrize(
+    ("turns", "expected"),
+    [
+        # A resend of a first turn that matured a Read (600 of the 1,000).
+        (
+            [((1, None), 1_000, True), ((2, None), 1_000, True), ((3, 2), 1_000, True)],
+            [1_000, 400, 0],
+        ),
+        # A resend of a later turn: its parent holds 700 of other compression,
+        # more than the Read, and not the marker.
+        (
+            [
+                ((1, None), 700, False),
+                ((2, 1), 1_300, True),
+                ((3, 1), 1_300, True),
+                ((4, 3), 1_300, True),
+            ],
+            [700, 600, 0, 0],
+        ),
+        # A sibling of the maturing turn books only what else is new to it.
+        (
+            [((1, None), 700, False), ((2, 1), 1_300, True), ((3, 1), 1_500, True)],
+            [700, 600, 200],
+        ),
+    ],
+)
+async def test_a_credited_matured_read_is_not_booked_again(
+    turns: list[tuple[tuple[int, int | None], int, bool]], expected: list[int]
+) -> None:
     handler = _Handler()
-    for turn, first_turn_saved in [((1, None), 1_000), ((2, None), 400), ((3, 2), 1_000)]:
+    for turn, total, holds_read in turns:
         await emit_request_outcome(
             handler,
             _anthropic_outcome(
-                400,
-                conversation_tokens_saved=1_000,
-                conversation_first_turn_saved=first_turn_saved,
+                total,
+                conversation_matured=(("toolu_read", 600),) if holds_read else (),
                 conversation_turn=turn,
             ),
         )
@@ -602,7 +626,30 @@ async def test_a_resent_first_turn_books_without_the_removals_already_booked() -
     booked = [
         call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
     ]
-    assert booked == [1_000, 400, 0]
+    assert booked == expected
+
+
+@pytest.mark.asyncio
+async def test_a_failed_maturing_turn_leaves_the_read_to_be_booked_by_the_retry() -> None:
+    handler = _Handler()
+    handler.metrics.record_failed = AsyncMock()
+    matured = (("toolu_read", 600),)
+    for turn, total, status, on_wire in [
+        ((1, None), 700, 200, ()),
+        ((2, 1), 1_300, 529, matured),
+        ((3, 1), 1_300, 200, matured),
+    ]:
+        await emit_request_outcome(
+            handler,
+            _anthropic_outcome(
+                total, status_code=status, conversation_matured=on_wire, conversation_turn=turn
+            ),
+        )
+
+    booked = [
+        call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
+    ]
+    assert booked == [700, 600]
 
 
 @pytest.mark.asyncio

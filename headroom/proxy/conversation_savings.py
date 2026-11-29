@@ -10,10 +10,11 @@ counts the client's original bytes. A turn's ``tokens_saved`` therefore
 includes every earlier turn's removal again, and a noop turn of a long session
 repeats the last figure (#5069). The handler names each request's turn and the
 turn whose history it extends (``PrefixCacheTracker.savings_identity``), and the
-ledger books the growth over that parent turn. A first turn books its whole
-total, taken without the proactive expansion text it sends, so it can exceed
-the request's own ``tokens_saved``; matured-Read removals an earlier request
-already booked are left out (a resend of a first turn).
+ledger books the growth over that parent turn, and a first turn's whole total.
+The total does not subtract the proactive expansion text a request sends, so a
+booking can exceed its ``tokens_saved``. A matured Read is booked once per
+conversation: a resend or sibling of the turn that matured it is measured from a
+total without the marker, so the ledger takes the credited removal back off.
 A request on a shared tracker, or whose parent turn is unknown, keeps ordinary
 per-request accounting.
 
@@ -182,7 +183,10 @@ class ConversationSavings:
         self._max = max(1, int(max_conversations))
         self._seen: OrderedDict[str, int] = OrderedDict()
         self._max_turns = max(1, int(max_turns))
-        self._turns: OrderedDict[tuple[str, int], int] = OrderedDict()
+        # (conversation, turn) -> (total, matured Reads that total holds)
+        self._turns: OrderedDict[tuple[str, int], tuple[int, frozenset[str]]] = OrderedDict()
+        # (conversation, matured Read) pairs whose removal has been booked
+        self._credited: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._lock = threading.Lock()
 
     def novel(
@@ -190,7 +194,7 @@ class ConversationSavings:
         conversation_key: str | None,
         cumulative: int | None,
         turn: tuple[int, int | None] | None = None,
-        first_turn_saved: int | None = None,
+        matured: tuple[tuple[str, int], ...] = (),
     ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
@@ -203,13 +207,15 @@ class ConversationSavings:
         Without ``turn`` the conversation is one running series. With
         ``turn=(this_turn, parent_turn)`` the total is remembered for this turn
         and measured from the parent's. A turn with no parent
-        (``parent_turn=None``: a first turn, or a resend of one) has nothing to
-        measure from. It books ``first_turn_saved`` when given, which leaves out
-        removals an earlier request already booked, and its whole total
-        otherwise. Either way the whole total is what later turns are measured
-        from. ``None`` is also returned when the parent's total was never
+        (``parent_turn=None``: a first turn, or a resend of one) is measured
+        from zero. ``None`` is also returned when the parent's total was never
         recorded (unknown parent, in flight, failed, forgotten), because
         continuity is then not established.
+
+        ``matured`` lists ``(read_id, tokens)`` for the matured Reads in this
+        turn's total. One that an earlier call already credited to the
+        conversation, and that the parent's total does not hold, is taken off
+        the growth. The total is remembered whole either way.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -218,17 +224,26 @@ class ConversationSavings:
         if turn is not None:
             current, parent = turn
             with self._lock:
-                base: int | None = 0
+                base: tuple[int, frozenset[str]] | None = (0, frozenset())
                 if parent is not None:
                     base = self._turns.get((conversation_key, parent))
                     if base is not None:
                         self._turns.move_to_end((conversation_key, parent))
-                self._turns[(conversation_key, current)] = total
-                while len(self._turns) > self._max_turns:
-                    self._turns.popitem(last=False)
-            if parent is None and first_turn_saved is not None:
-                return max(0, int(first_turn_saved))
-            return None if base is None else max(0, total - base)
+                rebooked = 0
+                for read_id, tokens in matured:
+                    credit = (conversation_key, read_id)
+                    if base is not None and credit in self._credited and read_id not in base[1]:
+                        rebooked += tokens
+                    # Credited even without a base: the request then books its
+                    # own ``tokens_saved``, which counts a Read's first removal.
+                    self._credited[credit] = None
+                    self._credited.move_to_end(credit)
+                held = frozenset(read_id for read_id, _ in matured)
+                self._turns[(conversation_key, current)] = (total, held)
+                for bounded in (self._turns, self._credited):
+                    while len(bounded) > self._max_turns:
+                        bounded.popitem(last=False)
+            return None if base is None else max(0, total - base[0] - rebooked)
 
         with self._lock:
             previous = self._seen.get(conversation_key, 0)

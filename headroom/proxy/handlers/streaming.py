@@ -894,7 +894,7 @@ class StreamingMixin:
         # See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_first_turn_saved: int | None = None,
+        conversation_matured: tuple[tuple[str, int], ...] = (),
         conversation_turn: tuple[int, int | None] | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> None:
@@ -1125,7 +1125,7 @@ class StreamingMixin:
             waste_signals=waste_signals,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
-            conversation_first_turn_saved=conversation_first_turn_saved,
+            conversation_matured=conversation_matured,
             conversation_turn=conversation_turn,
             savings_measure=savings_measure,
         )
@@ -1159,7 +1159,7 @@ class StreamingMixin:
         session_key: str | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_first_turn_saved: int | None = None,
+        conversation_matured: tuple[tuple[str, int], ...] = (),
         conversation_turn: tuple[int, int | None] | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
@@ -1210,7 +1210,7 @@ class StreamingMixin:
                 session_key=session_key,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
-                conversation_first_turn_saved=conversation_first_turn_saved,
+                conversation_matured=conversation_matured,
                 conversation_turn=conversation_turn,
                 savings_measure=savings_measure,
                 server_memory_tool_names=server_memory_tool_names,
@@ -1248,7 +1248,7 @@ class StreamingMixin:
         session_key: str,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_first_turn_saved: int | None = None,
+        conversation_matured: tuple[tuple[str, int], ...] = (),
         conversation_turn: tuple[int, int | None] | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
@@ -1695,7 +1695,7 @@ class StreamingMixin:
                 status_code=upstream_response.status_code,
                 conversation_key=conversation_key,
                 conversation_tokens_saved=conversation_tokens_saved,
-                conversation_first_turn_saved=conversation_first_turn_saved,
+                conversation_matured=conversation_matured,
                 conversation_turn=conversation_turn,
                 savings_measure=savings_measure,
             )
@@ -2143,7 +2143,7 @@ class StreamingMixin:
                     ),
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
-                    conversation_first_turn_saved=conversation_first_turn_saved,
+                    conversation_matured=conversation_matured,
                     conversation_turn=conversation_turn,
                     savings_measure=savings_measure,
                 )
@@ -2198,7 +2198,7 @@ class StreamingMixin:
         backend: Any | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_first_turn_saved: int | None = None,
+        conversation_matured: tuple[tuple[str, int], ...] = (),
         conversation_turn: tuple[int, int | None] | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
@@ -2463,7 +2463,7 @@ class StreamingMixin:
                     original_messages=original_messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
-                    conversation_first_turn_saved=conversation_first_turn_saved,
+                    conversation_matured=conversation_matured,
                     conversation_turn=conversation_turn,
                 )
                 await self._record_request_outcome(outcome)

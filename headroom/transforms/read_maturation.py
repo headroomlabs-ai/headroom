@@ -250,27 +250,59 @@ class ReadMaturationManager:
         the subtraction lands on the booked scale. Deltas are tokenized
         once per tool call and cached for the session.
         """
-        if not self._matured:
-            return 0
-        forwarded = dict(_iter_tool_results(outbound_messages))
         debt = 0
+        for tc_id, content, marker in self._removed_on_wire(original_messages, outbound_messages):
+            if tc_id not in self._booked:
+                self._booked.add(tc_id)  # first appearance: books in full
+                continue
+            debt += self._token_delta(tc_id, content, marker, count_text)
+        return debt
+
+    def wire_removals(
+        self,
+        original_messages: list[dict[str, Any]],
+        outbound_messages: list[dict[str, Any]],
+        count_text: Callable[[str], int],
+    ) -> tuple[tuple[str, int], ...]:
+        """``(tool_call_id, tokens)`` for every matured Read this request
+        removes on the wire, first appearance or replay. Records nothing as
+        booked; arguments are those of :meth:`replayed_token_debt`.
+        """
+        return tuple(
+            (tc_id, self._token_delta(tc_id, content, marker, count_text))
+            for tc_id, content, marker in self._removed_on_wire(
+                original_messages, outbound_messages
+            )
+        )
+
+    # ─── Internals ──────────────────────────────────────────────────────
+
+    def _removed_on_wire(
+        self,
+        original_messages: list[dict[str, Any]],
+        outbound_messages: list[dict[str, Any]],
+    ) -> Iterator[tuple[str, str, str]]:
+        """``(tool_call_id, original content, marker)`` for each matured Read
+        the client sent verbatim and the request forwards as its marker."""
+        if not self._matured:
+            return
+        forwarded = dict(_iter_tool_results(outbound_messages))
         for tc_id, content in _iter_tool_results(original_messages):
             matured = self._matured.get(tc_id)
             if matured is None or forwarded.get(tc_id) != matured.marker:
                 continue  # not replaced on the wire this request
             if content == matured.marker:
                 continue  # the client already held the marker: nothing removed
-            if tc_id not in self._booked:
-                self._booked.add(tc_id)  # first appearance: books in full
-                continue
-            delta = self._replay_token_deltas.get(tc_id)
-            if delta is None:
-                delta = max(0, count_text(content) - count_text(matured.marker))
-                self._replay_token_deltas[tc_id] = delta
-            debt += delta
-        return debt
+            yield tc_id, content, matured.marker
 
-    # ─── Internals ──────────────────────────────────────────────────────
+    def _token_delta(
+        self, tc_id: str, content: str, marker: str, count_text: Callable[[str], int]
+    ) -> int:
+        delta = self._replay_token_deltas.get(tc_id)
+        if delta is None:
+            delta = max(0, count_text(content) - count_text(marker))
+            self._replay_token_deltas[tc_id] = delta
+        return delta
 
     def _scan_activity(self, messages: list[dict[str, Any]]) -> _Activity:
         """One pass over assistant messages: read calls, per-file last

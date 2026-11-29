@@ -779,3 +779,83 @@ def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch
     assert saved[1] < saved[0] * 0.2, f"setup: the resend removes nothing new: {saved}"
     assert totals[1] - totals[0] == saved[1], f"resend re-booked the Read: {totals}"
     assert totals[2] == totals[1], f"the continuation re-booked the prefix: {totals}"
+
+
+def _bulk_then_read_convo(nquiet: int) -> list[dict]:
+    """``_convo`` behind a large JSON Bash output, so every turn's total
+    already holds more router compression than the Read is worth."""
+    rows = [{"id": i, "status": "ok", "service": "api", "region": "eu"} for i in range(900)]
+    bash = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_bulk", "name": "Bash", "input": {"command": "ls"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_bulk", "content": json.dumps(rows)}
+            ],
+        },
+    ]
+    msgs = _convo(nquiet)
+    return [msgs[0], *bash, *msgs[1:]]
+
+
+@pytest.mark.parametrize(
+    ("convo", "requests"),
+    [
+        # nothing else compressed: the Read matures on the third request
+        (_convo, [0, 1, 2, 2, 3]),
+        # the parent turn already holds more compression than the Read
+        (_bulk_then_read_convo, [0, 1, 2, 2, 3]),
+        # the parent turn already holds another matured Read
+        (_two_reads_convo, [0, 1, 2, 3, 3, 4]),
+    ],
+)
+def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, convo, requests):
+    """A resend of the turn that matured a Read books nothing.
+
+    The resend is measured from the turn before the maturation, whose total
+    does not hold the marker, although the removal was already booked. Nor
+    may the turn that then extends the transcript book it again.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=len(requests),
+        session_id=f"later-resend-{convo.__name__}",
+        saved_out=saved,
+        convo=lambda n: convo(requests[n]),
+        cache_hits=False,
+        totals_out=totals,
+    )
+
+    resend = next(i for i in range(1, len(requests)) if requests[i] == requests[i - 1])
+    matured = resend - 1
+    newest = READ2_ID if convo is _two_reads_convo else READ_ID
+    assert _matured_turn(forwarded, newest) == matured, ("setup", saved, totals)
+    booked = [b - a for a, b in zip([0, *totals], totals, strict=False)]
+    assert booked[matured] > 0, f"the maturation booked nothing: {booked}"
+    if convo is _bulk_then_read_convo:
+        assert totals[matured - 1] > booked[matured], f"setup: parent holds too little: {totals}"
+    assert booked[resend:] == [0] * (len(requests) - resend), f"re-booked the Read: {totals}"
