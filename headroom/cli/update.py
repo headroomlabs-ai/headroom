@@ -233,18 +233,23 @@ def _installed_version_after_upgrade() -> str | None:
     keeps the old release), so the exit code alone does not prove the upgrade
     landed (#4253). A new process sees the distribution metadata as it is on
     disk now, not as this process cached it at import. ``-P`` keeps the
-    working directory off ``sys.path``, so distribution metadata lying in it
-    cannot stand in for the installed one.
+    working directory off ``sys.path``, and dropping ``PYTHONPATH`` from the
+    child's environment keeps entries such as ``PYTHONPATH=.`` off it too, so
+    distribution metadata lying there cannot stand in for the installed one.
+    Only ``PYTHONPATH`` is removed (not ``-E``/``-I``), so user-site installs
+    and ``PYTHONUSERBASE`` still resolve as they do for the upgrade itself.
 
     Returns None when the version cannot be read.
     """
     probe = f"from importlib.metadata import version; print(version({PACKAGE_NAME!r}))"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     try:
         result = _subprocess_run(
             [sys.executable, "-P", "-c", probe],
             capture_output=True,
             text=True,
             timeout=30,
+            env=env,
         )
     except Exception:
         return None

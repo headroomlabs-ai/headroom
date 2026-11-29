@@ -329,8 +329,15 @@ def test_update_does_not_claim_a_version_it_could_not_confirm(monkeypatch):
     assert "headroom --version" in res.output
 
 
-def test_version_probe_ignores_metadata_in_the_working_directory(monkeypatch, tmp_path):
-    """Unpacked metadata in the cwd must not pass for the installed release."""
+@pytest.mark.parametrize("pythonpath", [None, "."], ids=["implicit-cwd", "PYTHONPATH=."])
+def test_version_probe_ignores_metadata_in_the_working_directory(
+    monkeypatch, tmp_path, pythonpath
+):
+    """Unpacked metadata in the cwd must not pass for the installed release.
+
+    Covers both Python's implicit working-directory entry and an explicit
+    ``PYTHONPATH=.`` inherited from the caller's shell.
+    """
     from importlib.metadata import version
 
     installed = version(up.PACKAGE_NAME)
@@ -342,9 +349,36 @@ def test_version_probe_ignores_metadata_in_the_working_directory(monkeypatch, tm
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
+    if pythonpath is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", pythonpath)
 
     # Real subprocess: the probe runs a fresh interpreter in this directory.
     assert up._installed_version_after_upgrade() == installed
+
+
+def test_version_probe_keeps_user_site_resolution(monkeypatch):
+    """Only PYTHONPATH is dropped; user-site settings still reach the probe."""
+    seen = {}
+
+    class _Result:
+        returncode = 0
+        stdout = "0.27.0\n"
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["env"] = kwargs.get("env")
+        return _Result()
+
+    monkeypatch.setenv("PYTHONPATH", ".")
+    monkeypatch.setenv("PYTHONUSERBASE", "/home/u/.local")
+    monkeypatch.setattr(up, "_subprocess_run", fake_run)
+
+    assert up._installed_version_after_upgrade() == "0.27.0"
+    assert not {"-s", "-E", "-I"} & set(seen["argv"])
+    assert "PYTHONPATH" not in seen["env"]
+    assert seen["env"]["PYTHONUSERBASE"] == "/home/u/.local"
 
 
 # --------------------------------------------------------------------------- #
