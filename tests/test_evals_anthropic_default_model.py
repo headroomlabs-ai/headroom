@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -132,39 +131,40 @@ def upstream(monkeypatch):
 def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(upstream):
     """Both arms reach Anthropic with the same top-level ``thinking`` field.
 
-    Real SDK clients on both sides; the proxy arm goes through the LiteLLM
-    Anthropic backend, as it does behind ``/v1/chat/completions``.
+    Real SDK clients on both sides. The proxy arm goes through the proxy app:
+    ``create_app`` builds the LiteLLM Anthropic backend and the request enters
+    at ``/v1/chat/completions``.
     """
     anthropic = pytest.importorskip("anthropic")
-    httpx = pytest.importorskip("httpx")
     openai = pytest.importorskip("openai")
+    pytest.importorskip("fastapi")
     importorskip_no_env_leak("litellm")
-    from headroom.backends.litellm import LiteLLMBackend
+    from fastapi.testclient import TestClient
 
-    backend = LiteLLMBackend(provider="anthropic")
+    from headroom.proxy.server import ProxyConfig, create_app
 
-    def proxy(request):
-        result = asyncio.run(
-            backend.send_openai_message(json.loads(request.content), dict(request.headers))
-        )
-        return httpx.Response(result.status_code, json=result.body)
-
+    config = ProxyConfig(
+        backend="litellm-anthropic",
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+    )
     runner = BeforeAfterRunner.__new__(BeforeAfterRunner)
     runner.llm_config = LLMConfig()
     runner._llm_client = anthropic.Anthropic(base_url=upstream.url, api_key="test-key")
-    runner._proxy_client = openai.OpenAI(
-        base_url="http://proxy.invalid/v1",
-        api_key="test-key",
-        http_client=httpx.Client(transport=httpx.MockTransport(proxy)),
-    )
 
-    assert runner._call_llm("context", "question") == "42"
-    assert runner._call_llm_via_proxy("context", "question") == "42"
+    with TestClient(create_app(config)) as proxy:
+        runner._proxy_client = openai.OpenAI(
+            base_url=f"{proxy.base_url}/v1", api_key="test-key", http_client=proxy
+        )
+        assert runner._call_llm("context", "question") == "42"
+        assert runner._call_llm_via_proxy("context", "question") == "42"
 
     (direct_path, direct_body), (proxy_path, proxy_body) = upstream.requests
     assert direct_path == proxy_path == "/v1/messages"
     assert direct_body["thinking"] == {"type": "between_tools"}
     assert proxy_body["thinking"] == direct_body["thinking"]
+    assert proxy_body["model"] == direct_body["model"]
     assert "extra_body" not in proxy_body
     assert "temperature" not in proxy_body
 
