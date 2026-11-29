@@ -109,6 +109,8 @@ caller holding `HEADROOM_PROXY_TOKEN`; see the
 network callers. That covers every copy: `savings.by_dimension` and
 `persistent_savings.by_dimension` in `/stats`, and `by_dimension` in `/stats-lifetime`.
 `/stats-history` carries `by_dimension` too, behind its own operator-only access.
+Downgrading to a release without attribution resets these lifetime label totals; the
+per-event labels stay in the savings ledger for its retention window.
 
 ## OpenTelemetry
 
