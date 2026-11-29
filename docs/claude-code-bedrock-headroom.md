@@ -57,7 +57,11 @@ entirely and the proxy never receives a byte. Use the Anthropic-mode path below.
   Also grant `bedrock:CountTokens`. Headroom answers Claude Code's
   `/v1/messages/count_tokens` calls with it, on the base foundation model
   (`arn:aws:bedrock:<region>::foundation-model/anthropic.*`) because CountTokens
-  does not accept inference-profile IDs. Without it, token counts return 403. Grant
+  does not accept system inference-profile IDs (`us.`, `global.`). A model you map
+  to an application inference profile ARN (`HEADROOM_BEDROCK_MODEL_MAP`) is the
+  exception: Headroom passes that ARN to CountTokens unchanged, so grant
+  `bedrock:CountTokens` on the profile ARN as well, as in the example above.
+  Without the permission, token counts return 403. Grant
   `bedrock:ListInferenceProfiles` too (resource `*`): model discovery
   (`GET /v1/models`) uses it to list the profiles your region offers.
 
