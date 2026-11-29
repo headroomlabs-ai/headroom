@@ -168,7 +168,8 @@ by default). For Claude Code, Serena is registered for the wrapped project only
 to make it available in every project. `headroom unwrap` removes either registration.
 
 `headroom wrap ...` is session-scoped: a proxy that wrap started stops itself
-once no wrapped agent has used it for a grace period, 15 minutes by default
+once no wrapped agent is still running and it has seen no HTTP or WebSocket
+traffic (from any client) for a grace period, 15 minutes by default
 (`HEADROOM_WRAP_ORPHAN_GRACE_SECONDS`, minimum 60), so expect it to keep
 listening for a while after the agent quits.
 For a proxy that survives reboots, use the turnkey `headroom deploy` command.
