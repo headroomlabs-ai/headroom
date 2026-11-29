@@ -330,9 +330,7 @@ def test_update_does_not_claim_a_version_it_could_not_confirm(monkeypatch):
 
 
 @pytest.mark.parametrize("pythonpath", [None, "."], ids=["implicit-cwd", "PYTHONPATH=."])
-def test_version_probe_ignores_metadata_in_the_working_directory(
-    monkeypatch, tmp_path, pythonpath
-):
+def test_version_probe_ignores_metadata_in_the_working_directory(monkeypatch, tmp_path, pythonpath):
     """Unpacked metadata in the cwd must not pass for the installed release.
 
     Covers both Python's implicit working-directory entry and an explicit
