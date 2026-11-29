@@ -1182,8 +1182,17 @@ _VALUE_FLAGS = {
         },
     ),
 }
-# Pipeline stages that pass rows through as they are.
-_ROW_FILTERS = frozenset({"sort", "head", "tail", "uniq", "sort-object", "select-object"})
+# Pipeline stages that pass rows through as they are, with the options that take a
+# number. Any other bare argument is a file the stage reads instead of the listing
+# (`head -n 120 123` prints the file `123`).
+_ROW_FILTERS = {
+    "sort": frozenset({"-k"}),
+    "head": frozenset({"-n", "-c"}),
+    "tail": frozenset({"-n", "-c"}),
+    "uniq": frozenset({"-f", "-s", "-w"}),
+    "sort-object": frozenset({"-top", "-bottom"}),
+    "select-object": frozenset({"-first", "-last", "-skip", "-skiplast", "-index"}),
+}
 # Everything in a masked command but the characters that split it into commands.
 _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
 # The space after a pipe, line breaks included.
@@ -1228,7 +1237,7 @@ def _bash_command_lists_files(command: str) -> bool:
         prog = prog.lower()
         if prog == "resolve-path":
             relative = any(arg.lower() == "-relative" for arg in args)
-        elif prog not in _ROW_FILTERS or not all(a.startswith("-") or a.isdigit() for a in args):
+        elif prog not in _ROW_FILTERS or not _only_options(args, _ROW_FILTERS[prog]):
             return False
     prog, rest = _bash_program(stages[0])
     prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
@@ -1259,6 +1268,17 @@ def _bash_command_lists_files(command: str) -> bool:
             args, "rg", "l", {"--files", "--files-with-matches", "--files-without-match"}
         )
     return False
+
+
+def _only_options(args: list[str], numeric: frozenset[str]) -> bool:
+    """True when ``args`` are options, with a bare number only as the value of one of
+    the ``numeric`` options (``head -n 20``), never as a file (``head -n 20 7``)."""
+    after = ""
+    for arg in map(str.lower, args):
+        if not (arg.startswith("-") or (arg.isdigit() and after in numeric)):
+            return False
+        after = arg
+    return True
 
 
 def _has_flag(args: list[str], tool: str, letters: str, names: set[str]) -> bool:

@@ -584,6 +584,9 @@ _LISTING_COMMANDS = [
     "rg --files | sort",
     "rg -l 'a|b' src | sort | uniq | head -n 40",
     "rg --files | tail -20",
+    "rg --files | sort -k 2 -n | tail -n 5",  # a number as the value of a count option
+    "rg --files | uniq -f 1",
+    "Get-ChildItem -Recurse -Name | Sort-Object -Top 10",
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
     "pwsh -Command 'rg --files'",
@@ -622,6 +625,11 @@ _OTHER_COMMANDS = [
     "fd --exec-batch cat",
     "fd -HX cat",
     "rg --files | xargs cat",
+    "rg --files | head -n 120 123",  # head prints the file named 123
+    "rg --files | head 7",
+    "rg --files | sort -n 5",  # sort's -n takes no value: 5 is a file
+    "rg --files | uniq -c 3",
+    "Get-ChildItem -Name | Select-Object -First 5 6",
     "rg --files | xargs -n1 head -5",
     "rg --files | head rules.txt",
     "rg --files | sed 's/a/b/'",
@@ -705,6 +713,8 @@ def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer)
         "cat rules.txt",
         "rg --no-filename foo rules",
         "rg --files | xargs cat",
+        "rg --files |\n  xargs cat",
+        "rg --files | head -n 120 123",
         "rg --no-filename --regexp -legacy rules",
         "rg --no-filename foo rules # -l",
         "rg --no-filename --regexp \\\n  -legacy rules",
