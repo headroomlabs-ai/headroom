@@ -96,13 +96,11 @@ _TIMESTAMP_ROW_RE = re.compile(
 # (``c75ebdee6 (Dev One  2026-07-02 19:04:14 -0700  3) ...``), Java's default log
 # (``Nov 24, 2026 10:46:15 AM ...``), ``worker[14:10:10] ...``, ``ts=14:10:10 ...``.
 # Cut at its first colon, the heading ends in the hour and the rows start at the
-# minute. ``clocks=True`` cuts before the hour, which follows an ISO date, a year
-# or an opener (``\x22`` is the quote).
-_CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |[\[=\x22])$")
+# minute. ``clocks=True`` cuts before the hour where it follows an ISO date, a year
+# or an opener (``[``, ``=``, a quote, or Docker Compose's ``| ``; ``\x22`` is the
+# quote), and keeps any other clock whole.
+_CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[=\x22])$")
 _CLOCK_ROW_RE = re.compile(r"\d{1,2}:[0-5]\d:[0-5]\d(?!\d)")
-_CLOCK_LINE_RE = re.compile(
-    r"^(?P<heading>[^\n:]*(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |[\[=\x22]))(?P<row>\d{1,2}:[0-5]\d:[0-5]\d(?!\d).*)$"
-)
 
 
 def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | None]:
@@ -110,22 +108,32 @@ def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | No
     splits: list[tuple[str, str] | None] = []
     for line in lines:
         m = None if _TIMESTAMP_ROW_RE.match(line) else _GREP_ROW_RE.match(line)
-        splits.append((m["path"], line[m.start("line") :]) if m else None)
+        if m is None:
+            splits.append(None)
+            continue
+        path = m["path"]
+        # ``ts=`` over ``10:30:10 x`` is the clock fold of ``ts=10:30:10 x``, so a path
+        # that ends like an opener keeps its ":" in the heading (``ts=:``): no path
+        # holds a ":", so such a heading is never a clock's.
+        if path[-1] in ' T=["' and _CLOCK_HEADING_RE.search(path):  # the openers' ends
+            path += ":"
+        splits.append((path, line[m.start("line") :]))
     if not clocks:
         return splits
-    found: dict[int, re.Match[str]] = {}
+    # Lines whose first colon is inside a clock: the path ends in its hour.
+    cut: dict[int, tuple[str, int | None]] = {}
     for i, split in enumerate(splits):
-        if split and split[0][-1].isdigit():  # most paths end in a letter
-            clock = _CLOCK_LINE_RE.match(lines[i])
-            if clock:
-                found[i] = clock
-    if found:
-        # A path that also has a row that is no clock is a file (``notes=14``).
-        files = {split[0] for i, split in enumerate(splits) if split and i not in found}
-        for i, clock in found.items():
-            split = splits[i]
-            if split and split[0] not in files:
-                splits[i] = clock["heading"], clock["row"]
+        if split and split[0][-1] in "0123456789":  # most paths end in a letter
+            hour = len(split[0].rstrip("0123456789"))
+            if _CLOCK_ROW_RE.match(lines[i], hour):
+                opened = _CLOCK_HEADING_RE.search(lines[i], 0, hour) is not None
+                cut[i] = split[0], hour if opened else None
+    # A path that also has a row that is no clock is a file (``notes=14``) and folds
+    # by path. Any other clock is cut before its hour after an opener, or kept whole.
+    files = {split[0] for i, split in enumerate(splits) if split and i not in cut}
+    for i, (path, at) in cut.items():
+        if path not in files:
+            splits[i] = None if at is None else (lines[i][:at], lines[i][at:])
     return splits
 
 
@@ -346,7 +354,7 @@ def search_heading(text: str, *, clocks: bool = False) -> str:
     :func:`search_unheading`.
 
     With ``clocks=True`` a clock behind a prefix stays whole on its row (see
-    ``_CLOCK_LINE_RE``), under a heading only if the next line shares it. Pass
+    ``_CLOCK_HEADING_RE``), under a heading only if the next line shares it. Pass
     the same flag to :func:`search_unheading`.
     """
     lines, had_trailing = _split_keep_trailing(text)
@@ -365,8 +373,10 @@ def search_heading(text: str, *, clocks: bool = False) -> str:
         heading, row = split
         if heading != current:
             after = splits[i + 1] if i + 1 < len(lines) else None
-            is_clock = len(heading) + len(row) == len(line)
-            if is_clock and (after is None or after[0] != heading):
+            # A clock, or a heading that keeps its ":", drops nothing from the row,
+            # so on its own it would only add a line.
+            whole = len(heading) + len(row) == len(line)
+            if whole and (after is None or after[0] != heading):
                 out.append(line)
                 current = None
                 continue
@@ -382,8 +392,9 @@ def search_unheading(text: str, *, clocks: bool = False) -> str:
     A *header* line is any line that is not itself a ``line:content`` data row
     and is immediately followed by at least one ``line:content`` data row; it
     is consumed (not re-emitted) and its text becomes the ``path`` prefix for
-    the data rows that follow, until a non-data line appears. With ``clocks=True``
-    a clock heading joins its clock rows without a ``:``.
+    the data rows that follow, until a non-data line appears. A heading that ends
+    in ``:`` already holds it, and with ``clocks=True`` a clock heading joins its
+    clock rows without a ``:``.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
@@ -397,7 +408,8 @@ def search_unheading(text: str, *, clocks: bool = False) -> str:
         line = lines[i]
         data = _HEADING_ROW_RE.match(line)
         if current_path is not None and data:
-            joint = "" if clock and _CLOCK_ROW_RE.match(line) else ":"
+            joined = current_path.endswith(":") or (clock and _CLOCK_ROW_RE.match(line))
+            joint = "" if joined else ":"
             out.append(f"{current_path}{joint}{line}")
             i += 1
             continue
@@ -633,8 +645,22 @@ def compact_lossless(content: str, kind: str) -> str:
             # search_heading factors a repeated FILE (many matches in one file);
             # search_dir_heading factors a repeated DIRECTORY (one match each
             # across many files in a dir — the grep -rn case the file fold misses).
+            whole = search_heading(content, clocks=True)
+            if search_unheading(whole, clocks=True) == content and _smaller(whole, content):
+                best = whole
+            else:
+                best = content
+                if _CLOCK_ROW_RE.search(content):
+                    # No clock stays whole, so the cut at the first colon competes as
+                    # on main: a split clock beats no fold, as the rows would go on to
+                    # the lossy search and log compressors, which drop records.
+                    candidate = search_heading(content)
+                    # One decoder reads every search fold, so the output needs no mode.
+                    if search_unheading(candidate, clocks=True) == content and _smaller(
+                        candidate, best
+                    ):
+                        best = candidate
             folds: list[tuple[str, Callable[[str], str]]] = [
-                (search_heading(content, clocks=True), partial(search_unheading, clocks=True)),
                 (search_dir_heading(content), search_dir_unheading),
             ]
             if "\\" in content:
@@ -647,15 +673,8 @@ def compact_lossless(content: str, kind: str) -> str:
                         partial(search_dir_unheading, backslash=True),
                     )
                 )
-            best = content
             for candidate, inverse in folds:
                 if inverse(candidate) == content and _smaller(candidate, best):
-                    best = candidate
-            if best == content and _CLOCK_ROW_RE.search(content):
-                # A split clock is better than no fold: these rows would go on to
-                # the lossy search and log compressors, which drop records.
-                candidate = search_heading(content)
-                if search_unheading(candidate) == content and _smaller(candidate, best):
                     best = candidate
             return best
 

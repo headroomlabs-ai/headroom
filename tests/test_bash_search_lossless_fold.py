@@ -195,6 +195,7 @@ _PREFIXED_CLOCKS = {
     "bracket": "worker[{}] heartbeat ",
     "logfmt-clock": "ts={} level=info msg=handled ",
     "logfmt-iso": 'time="2026-09-02T{}Z" level=info msg=handled ',
+    "docker-compose": "web-1  | {} GET /health 200 ",
 }
 
 
@@ -223,6 +224,18 @@ def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(pat
     out, transforms = _route("grep -n record .", text, ccr, tokenizer)
     assert "router:bash:lossless_search" in transforms
     assert search_unheading(out) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["ts=", "worker[", "web-1  | "])
+def test_matches_of_a_file_named_like_a_clock_prefix_survive_the_lossy_router(path, ccr, tokenizer):
+    # Every match reads like a clock (`ts=:10:30:10`); folded under `ts=:` they still
+    # stay out of the lossy search compressor, as on main.
+    text = "".join(f"{path}:{n}:{n % 60:02d}:10 record_{n:03}\n" for n in range(1, 100))
+    out, transforms = _route("grep -rn record .", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert out.split("\n")[0] == path + ":"
+    assert search_unheading(out, clocks=True) == text
 
 
 # ---- path-listing fold (find/ls -1/rg -l): fold repeated parent dirs ----
