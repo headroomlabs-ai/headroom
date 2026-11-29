@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import unquote
 
 from headroom._subprocess import pid_alive, run
 
@@ -512,22 +514,64 @@ def run_foreground(manifest: DeploymentManifest) -> int:
             _clear_pid(manifest.profile, expected_pid=proc.pid)
 
 
-def _connect_bus(address: str) -> None:
-    """Connect to an AF_UNIX socket, raising OSError when it is not listening."""
-    import socket
-
+def _connect_unix(path: str) -> None:
+    """Connect to a Unix socket path, raising OSError if it is unreachable."""
     af_unix = getattr(socket, "AF_UNIX", None)
-    if af_unix is None or not address.startswith("unix:path="):
-        return
+    if af_unix is None:
+        # Without AF_UNIX we cannot verify any socket, so treat it as
+        # unreachable rather than silently claiming success.
+        raise OSError("AF_UNIX is unavailable; socket reachability cannot be probed")
     with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
-        sock.connect(address.removeprefix("unix:path="))
+        sock.connect(path)
+
+
+def _unix_bus_paths(address: str) -> list[str]:
+    """Extract bounded Unix paths from a D-Bus address.
+
+    D-Bus addresses are comma-separated key=value fields; ``unix:path`` may be
+    percent-encoded and may carry options such as ``guid``. Multiple addresses
+    are separated by semicolons and tried in order.
+    """
+    paths: list[str] = []
+    for candidate in address.split(";"):
+        fields = candidate.split(",")
+        if not fields[0].startswith("unix:path="):
+            continue
+        path = unquote(fields[0].removeprefix("unix:path="))
+        if path:
+            paths.append(path)
+    return paths[:4]
+
+
+def _connect_bus(address: str) -> None:
+    """Probe the D-Bus address with bounded AF_UNIX connects."""
+    paths = _unix_bus_paths(address)
+    if not paths:
+        raise OSError("no verifiable Unix socket path in the D-Bus address")
+    errors: list[OSError] = []
+    for path in paths:
+        try:
+            _connect_unix(path)
+        except OSError as exc:
+            errors.append(exc)
+        else:
+            return
+    raise errors[0]
 
 
 def _user_bus_reachable() -> bool:
     """A user systemd manager can be asked to create a scope."""
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir and (Path(runtime_dir) / "bus").exists():
-        return True
+    if runtime_dir:
+        for path in (
+            Path(runtime_dir) / "bus",
+            Path(runtime_dir) / "systemd" / "private",
+        ):
+            try:
+                _connect_unix(str(path))
+            except OSError:
+                continue
+            return True
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     if not address:
         return False

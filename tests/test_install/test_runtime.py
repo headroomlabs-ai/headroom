@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -1148,7 +1149,7 @@ def test_start_detached_agent_escapes_caller_systemd_cgroup(monkeypatch, tmp_pat
     monkeypatch.setattr(
         "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
     )
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
     start_detached_agent("demo")
     assert commands[0] == [
         "/usr/bin/systemd-run",
@@ -1232,34 +1233,92 @@ def test_start_detached_agent_skips_scope_when_no_manager_is_reachable(
     ]
 
 
-def test_user_bus_reachable_reads_runtime_dir_bus(monkeypatch, tmp_path: Path) -> None:
-    """Only a bus address that can be contacted counts as a user bus."""
+def test_unix_bus_paths_parses_dbus_address_options() -> None:
+    """A D-Bus address is not a filename: parse its bounded path values."""
+    from headroom.install.runtime import _unix_bus_paths
+
+    assert _unix_bus_paths("unix:path=/run/user/1000/bus") == ["/run/user/1000/bus"]
+    assert _unix_bus_paths("unix:path=/run/user/1000/bus,guid=abc123") == [
+        "/run/user/1000/bus"
+    ]
+    assert _unix_bus_paths("unix:path=/run/user/1000/%62us,guid=abc") == [
+        "/run/user/1000/bus"
+    ]
+    assert _unix_bus_paths("unix:path=/first;unix:path=/second") == ["/first", "/second"]
+    assert _unix_bus_paths("tcp:host=localhost,port=1") == []
+    assert _unix_bus_paths("") == []
+
+
+def test_user_bus_reachable_ignores_non_unix_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A non-unix D-Bus address is not a verifiable user bus."""
     from headroom.install.runtime import _user_bus_reachable
 
-    checked: list[str] = []
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1")
+    assert _user_bus_reachable() is False
 
-    def fake_connect(address: str) -> None:
-        checked.append(address)
 
-    monkeypatch.setattr("headroom.install.runtime._connect_bus", fake_connect)
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, tmp_path: Path) -> None:
+    """Only a socket we can contact counts as a reachable user manager."""
+    from headroom.install.runtime import _user_bus_reachable
 
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    # An ordinary file named ``bus`` is not a listening socket.
+    (tmp_path / "bus").write_text("", encoding="utf-8")
     assert _user_bus_reachable() is False
 
-    (tmp_path / "bus").write_text("", encoding="utf-8")
-    assert _user_bus_reachable() is True
+    def listen(name: str) -> socket.socket:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(path))
+        server.listen(1)
+        return server
+
+    # The session bus socket counts.
+    with listen("bus"):
+        assert _user_bus_reachable() is True
+
+    # The private systemd manager socket counts on its own.
+    (tmp_path / "bus").unlink()
+    with listen("systemd/private"):
+        assert _user_bus_reachable() is True
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_user_bus_reachable_accepts_dbus_address_options(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A reachable address still selects ``--user`` with options or escapes."""
+    from headroom.install.runtime import _user_bus_reachable
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    path = tmp_path / "bus"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+    try:
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={path},guid=abc123")
+        assert _user_bus_reachable() is True
+
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={path},guid=abc123;")
+        assert _user_bus_reachable() is True
+    finally:
+        server.close()
+
+
+def test_user_bus_reachable_rejects_unreachable_address(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An address we cannot contact is not a reachable user manager."""
+    from headroom.install.runtime import _user_bus_reachable
 
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
-    assert _user_bus_reachable() is True
-
-    def refuse(_address: str) -> None:
-        raise OSError("not listening")
-
-    monkeypatch.setattr("headroom.install.runtime._connect_bus", refuse)
     assert _user_bus_reachable() is False
-    assert checked == ["unix:path=/run/user/1000/bus"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell shim")
@@ -1276,7 +1335,6 @@ def test_start_detached_agent_really_runs_runner_through_scope_launcher(
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
     monkeypatch.setenv("INVOCATION_ID", "abc123")
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
 
     capture = tmp_path / "argv.txt"
     out = tmp_path / "ran.txt"
@@ -1294,6 +1352,7 @@ def test_start_detached_agent_really_runs_runner_through_scope_launcher(
 
     monkeypatch.setenv("HR_OUT", str(out))
     monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: str(shim))
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
     monkeypatch.setattr(
         "headroom.install.runtime.resolve_headroom_command",
         lambda: [sys.executable, "-c", RUNNER_SCRIPT],
