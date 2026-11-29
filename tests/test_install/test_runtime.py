@@ -1238,12 +1238,8 @@ def test_unix_bus_paths_parses_dbus_address_options() -> None:
     from headroom.install.runtime import _unix_bus_paths
 
     assert _unix_bus_paths("unix:path=/run/user/1000/bus") == ["/run/user/1000/bus"]
-    assert _unix_bus_paths("unix:path=/run/user/1000/bus,guid=abc123") == [
-        "/run/user/1000/bus"
-    ]
-    assert _unix_bus_paths("unix:path=/run/user/1000/%62us,guid=abc") == [
-        "/run/user/1000/bus"
-    ]
+    assert _unix_bus_paths("unix:path=/run/user/1000/bus,guid=abc123") == ["/run/user/1000/bus"]
+    assert _unix_bus_paths("unix:path=/run/user/1000/%62us,guid=abc") == ["/run/user/1000/bus"]
     assert _unix_bus_paths("unix:path=/first;unix:path=/second") == ["/first", "/second"]
     assert _unix_bus_paths("tcp:host=localhost,port=1") == []
     assert _unix_bus_paths("") == []
@@ -1289,9 +1285,7 @@ def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, tmp_path: Path
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
-def test_user_bus_reachable_accepts_dbus_address_options(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_user_bus_reachable_accepts_dbus_address_options(monkeypatch, tmp_path: Path) -> None:
     """A reachable address still selects ``--user`` with options or escapes."""
     from headroom.install.runtime import _user_bus_reachable
 
