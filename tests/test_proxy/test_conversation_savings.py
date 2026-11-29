@@ -709,17 +709,23 @@ def test_an_unrecorded_parent_turn_is_not_continuity() -> None:
     assert ledger.novel("lineage", 1_000, (3, 2)) == 100
 
 
-def test_a_sibling_books_a_matured_read_its_zero_saving_sibling_did_not() -> None:
+@pytest.mark.parametrize(
+    ("first_total", "expected"),
+    [(0, [0, 0, 300]), (100, [0, 100, 200]), (300, [0, 300, 0])],
+)
+def test_a_sibling_books_what_the_first_did_not_credit_to_a_matured_read(
+    first_total: int, expected: list[int]
+) -> None:
     ledger = ConversationSavings()
     matured = (("read", 300),)
 
     booked = [
         ledger.novel("lineage", 0, (1, None)),
-        ledger.novel("lineage", 0, (2, 1), matured),
+        ledger.novel("lineage", first_total, (2, 1), matured),
         ledger.novel("lineage", 300, (3, 1), matured),
     ]
 
-    assert booked == [0, 0, 300]
+    assert booked == expected
 
 
 def test_an_unknown_parent_credits_a_read_only_what_the_request_books() -> None:
