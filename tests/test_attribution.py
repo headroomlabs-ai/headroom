@@ -460,6 +460,50 @@ def test_otel_provider_reads_the_labels_an_outcome_books(monkeypatch):
         attribution.install_otel_attribution({})
 
 
+def test_emit_request_outcome_books_metrics_under_the_late_labels(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import headroom.observability.metrics as metrics
+    from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
+
+    registered = []
+    monkeypatch.setattr(
+        metrics, "register_otel_metric_attribute_provider", lambda p: registered.append(p) or p
+    )
+    monkeypatch.setattr(
+        metrics, "unregister_otel_metric_attribute_provider", lambda p: registered.remove(p)
+    )
+    seen = []
+
+    async def record_request(**kwargs):
+        seen.append(registered[0]())
+
+    handler = SimpleNamespace(
+        metrics=SimpleNamespace(record_request=record_request), cost_tracker=None, logger=None
+    )
+    outcome = RequestOutcome(
+        request_id="req-late",
+        provider="openai",
+        model="gpt-4o",
+        original_tokens=100,
+        optimized_tokens=60,
+        output_tokens=5,
+        tokens_saved=40,
+        attempted_input_tokens=100,
+        project="late",
+    )
+    try:
+        attribution.install_otel_attribution({"HEADROOM_OTEL_ATTRIBUTION": "project"})
+        set_current_attribution({"host": "studio"})
+        # The handler found the project after the middleware bound the request.
+        asyncio.run(emit_request_outcome(handler, outcome))
+        assert seen == [{"headroom.attribution.project": "late"}]
+        assert registered[0]() == {}
+    finally:
+        attribution.install_otel_attribution({})
+
+
 def test_a_header_label_is_percent_decoded_exactly_once(monkeypatch):
     monkeypatch.setenv(attribution.ATTRIBUTION_DIMENSIONS_ENV_VAR, "team,squad")
     request = _req({"X-Headroom-Team": "a%252541", "X-Headroom-Labels": "squad=b%252542"})
