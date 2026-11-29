@@ -128,7 +128,9 @@ def upstream(monkeypatch):
     server.server_close()
 
 
-def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(upstream):
+def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(
+    upstream, monkeypatch, tmp_path
+):
     """Both arms reach Anthropic with the same top-level ``thinking`` field.
 
     Real SDK clients on both sides. The proxy arm goes through the proxy app:
@@ -143,6 +145,7 @@ def test_proxy_arm_upstream_request_has_the_direct_arm_thinking_field(upstream):
 
     from headroom.proxy.server import ProxyConfig, create_app
 
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
     config = ProxyConfig(
         backend="litellm-anthropic",
         optimize=False,
