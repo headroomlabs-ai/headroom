@@ -284,8 +284,9 @@ def _get_encoding(encoding_name: str):
     if encoding_name in _download_failed:
         # A past download error only suppresses another network attempt; the disk
         # probe above already ran, so a vocabulary copied into the cache recovers.
-        raise TiktokenLoadError(
-            f"tiktoken encoding {encoding_name!r} previously failed to download"
+        # Back off too, so a still-corrupt cache is not re-probed on every call.
+        raise _cooldown_error(
+            encoding_name, f"tiktoken encoding {encoding_name!r} previously failed to download"
         )
 
     result = _run_worker("download", encoding_name, deadline)
@@ -296,8 +297,9 @@ def _get_encoding(encoding_name: str):
         raise OfflineEgressBlocked("tiktoken encoding download", encoding_name)
 
     _download_failed.add(encoding_name)
-    raise TiktokenLoadError(
-        f"tiktoken encoding {encoding_name!r} download failed: {result.get('error')}"
+    raise _cooldown_error(
+        encoding_name,
+        f"tiktoken encoding {encoding_name!r} download failed: {result.get('error')}",
     )
 
 

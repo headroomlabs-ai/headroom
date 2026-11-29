@@ -666,6 +666,68 @@ def test_download_failure_does_not_block_disk_probe(
     assert "cl100k_base" not in tc._download_failed  # a disk load cleared it
 
 
+def test_corrupt_cache_repair_failure_backs_off_then_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed corrupt-cache repair backs off, and a later valid cache recovers.
+
+    cache -> invalid_cache, download -> ordinary error. The first call takes both
+    paths and arms the cooldown; further calls within the cooldown fail fast (no
+    child spawned), and once a valid cache is available the encoding loads. Fully
+    stubbed on ``_run_worker``: no CDN download.
+    """
+    import tiktoken
+
+    modes: list[str] = []
+
+    def fake_run(mode: str, name: str, deadline: float) -> dict:
+        modes.append(mode)
+        return {"status": "invalid_cache"} if mode == "cache" else {
+            "status": "error",
+            "error": "connection reset",
+        }
+
+    monkeypatch.setattr(tc, "_run_worker", fake_run)
+
+    # First call: the cache probe finds the corrupt entry, the online repair errors.
+    with pytest.raises(tc.TiktokenLoadError, match="download failed"):
+        tc.load_encoding("corrupt-enc")
+    assert modes == ["cache", "download"]
+    assert "corrupt-enc" in tc._download_failed
+    assert tc._cooldown_until["corrupt-enc"] > time.monotonic()
+
+    # Within the cooldown: immediate fallback, no further subprocess.
+    for _ in range(2):
+        with pytest.raises(tc.TiktokenLoadError, match="retrying after cooldown"):
+            tc.load_encoding("corrupt-enc")
+    assert modes == ["cache", "download"], "cooldown did not stop extra probes"
+
+    # After the cooldown expires, a still-corrupt cache is probed once and the
+    # backoff re-arms: never one subprocess per call.
+    tc._cooldown_until.clear()
+    with pytest.raises(tc.TiktokenLoadError, match="previously failed to download"):
+        tc.load_encoding("corrupt-enc")
+    assert modes == ["cache", "download", "cache"]
+    assert tc._cooldown_until["corrupt-enc"] > time.monotonic()
+
+    # A valid cache arrives; once the cooldown clears it is picked up and the
+    # permanent download block is dropped.
+    tc._cooldown_until.clear()
+    tc._get_encoding.cache_clear()
+    payload = _synthetic_payload("corrupt-enc")
+
+    def fake_run_ok(mode: str, name: str, deadline: float) -> dict:
+        modes.append(mode)
+        return payload
+
+    monkeypatch.setattr(tc, "_run_worker", fake_run_ok)
+
+    enc = tc.load_encoding("corrupt-enc")
+    assert isinstance(enc, tiktoken.Encoding)
+    assert modes == ["cache", "download", "cache", "cache"]
+    assert "corrupt-enc" not in tc._download_failed
+    assert "corrupt-enc" not in tc._cooldown_until
+
 
 def test_offline_warm_cache_evaluate_token_counting_accuracy_works(
     monkeypatch: pytest.MonkeyPatch,
