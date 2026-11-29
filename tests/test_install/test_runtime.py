@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import types
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -1254,64 +1257,99 @@ def test_user_bus_reachable_ignores_non_unix_address(monkeypatch: pytest.MonkeyP
     assert _user_bus_reachable() is False
 
 
+@pytest.fixture
+def short_socket_dir() -> Iterator[Path]:
+    """A socket directory short enough for ``AF_UNIX`` on macOS.
+
+    ``sockaddr_un.sun_path`` is 104 bytes on macOS and ``tmp_path`` under
+    pytest is routinely longer than that, so the listener tests bind here.
+    """
+    base = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    directory = Path(tempfile.mkdtemp(dir=base, prefix="hr"))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _listen(path: Path) -> socket.socket:
+    """Bind a listening ``AF_UNIX`` socket at ``path``, replacing any file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(path))
+        server.listen(1)
+    except OSError:
+        server.close()
+        raise
+    return server
+
+
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
-def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, tmp_path: Path) -> None:
+def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, short_socket_dir: Path) -> None:
     """Only a socket we can contact counts as a reachable user manager."""
     from headroom.install.runtime import _user_bus_reachable
 
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_socket_dir))
 
-    # An ordinary file named ``bus`` is not a listening socket.
-    (tmp_path / "bus").write_text("", encoding="utf-8")
+    bus = short_socket_dir / "bus"
+
+    # An ordinary file named ``bus`` is not a listening socket, and the
+    # private manager socket does not exist either.
+    bus.write_text("", encoding="utf-8")
     assert _user_bus_reachable() is False
 
-    def listen(name: str) -> socket.socket:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(path))
-        server.listen(1)
-        return server
-
     # The session bus socket counts.
-    with listen("bus"):
+    server = _listen(bus)
+    try:
         assert _user_bus_reachable() is True
+    finally:
+        server.close()
+        bus.unlink()
 
     # The private systemd manager socket counts on its own.
-    (tmp_path / "bus").unlink()
-    with listen("systemd/private"):
+    private = short_socket_dir / "systemd" / "private"
+    server = _listen(private)
+    try:
         assert _user_bus_reachable() is True
+    finally:
+        server.close()
+        private.unlink()
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
-def test_user_bus_reachable_accepts_dbus_address_options(monkeypatch, tmp_path: Path) -> None:
+def test_user_bus_reachable_accepts_dbus_address_options(
+    monkeypatch, short_socket_dir: Path
+) -> None:
     """A reachable address still selects ``--user`` with options or escapes."""
     from headroom.install.runtime import _user_bus_reachable
 
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    path = tmp_path / "bus"
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    server.listen(1)
+    bus = short_socket_dir / "bus"
+    server = _listen(bus)
     try:
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={path},guid=abc123")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus},guid=abc123")
         assert _user_bus_reachable() is True
 
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={path},guid=abc123;")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus},guid=abc123;")
         assert _user_bus_reachable() is True
     finally:
         server.close()
+        bus.unlink()
 
 
 def test_user_bus_reachable_rejects_unreachable_address(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, short_socket_dir: Path
 ) -> None:
     """An address we cannot contact is not a reachable user manager."""
     from headroom.install.runtime import _user_bus_reachable
 
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    missing = short_socket_dir / "absent"
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={missing}")
     assert _user_bus_reachable() is False
 
 

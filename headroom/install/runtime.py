@@ -27,6 +27,11 @@ from .state import load_manifest
 _STOP_POLL_ATTEMPTS = 30
 _STOP_POLL_DELAY = 0.1
 
+# Seconds each D-Bus socket connect may block. Kept small: the probe runs
+# inline before the readiness timeout, so a hung connect must fail fast and
+# let the caller fall back to a plain detached spawn.
+_BUS_PROBE_TIMEOUT_SECONDS = 1.0
+
 # Inside the container the proxy must listen on every interface so the
 # host-side published port (127.0.0.1:<port>) can reach it. The proxy refuses
 # a non-loopback bind with no HEADROOM_PROXY_TOKEN unless it is acknowledged;
@@ -515,13 +520,19 @@ def run_foreground(manifest: DeploymentManifest) -> int:
 
 
 def _connect_unix(path: str) -> None:
-    """Connect to a Unix socket path, raising OSError if it is unreachable."""
+    """Connect to a Unix socket path, raising OSError if it is unreachable.
+
+    The connect is bounded so a socket whose accept queue is full (the
+    connect would block indefinitely) cannot stall the probe before the
+    readiness timeout starts.
+    """
     af_unix = getattr(socket, "AF_UNIX", None)
     if af_unix is None:
         # Without AF_UNIX we cannot verify any socket, so treat it as
         # unreachable rather than silently claiming success.
         raise OSError("AF_UNIX is unavailable; socket reachability cannot be probed")
     with socket.socket(af_unix, socket.SOCK_STREAM) as sock:
+        sock.settimeout(_BUS_PROBE_TIMEOUT_SECONDS)
         sock.connect(path)
 
 
