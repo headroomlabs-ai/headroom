@@ -10,12 +10,14 @@ frozen prefix in the compressed form forwarded last turn, so its
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from headroom.cache.prefix_tracker import PrefixFreezeConfig, SessionTrackerStore
 from headroom.proxy.conversation_savings import (
     ConversationSavings,
     get_conversation_savings,
@@ -295,9 +297,11 @@ async def test_anthropic_noop_turns_do_not_re_book_the_frozen_prefix(
     PERF line must say so with ``tok_novel``."""
     handler = _Handler()
     with caplog.at_level("INFO", logger="headroom.proxy"):
-        for _ in range(4):
-            await emit_request_outcome(handler, _anthropic_outcome(856))
-        await emit_request_outcome(handler, _anthropic_outcome(2_342))
+        for turn, saved in enumerate([856, 856, 856, 856, 2_342], start=1):
+            parent = turn - 1 if turn > 1 else None
+            await emit_request_outcome(
+                handler, _anthropic_outcome(saved, conversation_turn=(turn, parent))
+            )
 
     booked = [
         call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list
@@ -379,10 +383,186 @@ def test_anthropic_handler_keys_savings_by_conversation_lineage(
 
     first, second, unrelated = outcomes
     assert first.conversation_key and first.conversation_key.startswith("anthropic:")
+    assert first.conversation_turn is not None and first.conversation_turn[1] is None
     assert second.conversation_key == first.conversation_key
+    assert second.conversation_turn is not None
+    assert second.conversation_turn[1] == first.conversation_turn[0]
     assert unrelated.conversation_key != first.conversation_key
+    assert unrelated.conversation_turn is not None and unrelated.conversation_turn[1] is None
     for outcome in outcomes:
         assert outcome.conversation_tokens_saved == outcome.tokens_saved
+
+
+def test_anthropic_handler_names_no_conversation_over_the_lineage_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Over-cap conversations share the overflow tracker, so the handler must
+    not key their savings by it."""
+    httpx = pytest.importorskip("httpx")
+    respx = pytest.importorskip("respx")
+    from fastapi.testclient import TestClient
+
+    outcomes: list[Any] = []
+    app = _anthropic_app(monkeypatch, outcomes)
+    reply = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 100, "output_tokens": 1},
+    }
+    headers = {"x-api-key": "sk-ant-test", "anthropic-version": "2023-06-01"}
+
+    with respx.mock:
+        respx.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(200, json=reply)
+        )
+        with TestClient(app) as client:
+            store = client.app.state.proxy.session_tracker_store
+            store._default_config.max_lineages_per_session = 1
+            for text in ("conversation A", "conversation B", "conversation C"):
+                result = client.post(
+                    "/v1/messages",
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 16,
+                        "messages": [{"role": "user", "content": text}],
+                    },
+                    headers=headers,
+                )
+                assert result.status_code == 200
+
+    first, *over_cap = outcomes
+    assert first.conversation_key
+    for outcome in over_cap:
+        assert outcome.conversation_key is None
+        assert outcome.conversation_turn is None
+
+
+# --- Anthropic: conversation identity versus tracker reuse -------------------
+
+
+def _user(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": text}
+
+
+def _extend(history: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    return [*history, {"role": "assistant", "content": "ok"}, _user(text)]
+
+
+async def _booked(
+    store: SessionTrackerStore, requests: list[tuple[list[dict[str, Any]], int]]
+) -> list[int]:
+    """Resolve each ``(history, tokens_saved)`` request as the handler does, each
+    in its own context like a proxied request, and return what the funnel books."""
+    handler = _Handler()
+
+    async def send(history: list[dict[str, Any]], saved: int) -> None:
+        tracker = store.resolve_tracker("session", "anthropic", messages=history)
+        key, turn = tracker.savings_identity()
+        tracker.update_from_response(
+            cache_read_tokens=0, cache_write_tokens=2_000, messages=history
+        )
+        await emit_request_outcome(
+            handler, _anthropic_outcome(saved, conversation_key=key, conversation_turn=turn)
+        )
+
+    for history, saved in requests:
+        await asyncio.create_task(send(history, saved))
+    return [call.kwargs["tokens_saved"] for call in handler.metrics.record_request.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_a_tracker_shared_with_freezing_disabled_books_every_request() -> None:
+    store = SessionTrackerStore(PrefixFreezeConfig(enabled=False))
+    first, second = [_user("prompt A")], [_user("prompt B")]
+
+    booked = await _booked(
+        store, [(first, 1_000), (second, 1_000), (_extend(first, "more"), 1_200)]
+    )
+
+    assert booked == [1_000, 1_000, 1_200]
+
+
+@pytest.mark.asyncio
+async def test_over_cap_conversations_book_every_request() -> None:
+    store = SessionTrackerStore(PrefixFreezeConfig(max_lineages_per_session=1))
+    kept = [_user("keeps the only lineage")]
+    over_b, over_c = [_user("over cap B")], [_user("over cap C")]
+
+    booked = await _booked(
+        store,
+        [
+            (kept, 500),
+            (over_b, 1_000),
+            (over_c, 1_000),
+            (_extend(over_b, "more"), 1_000),
+            (_extend(kept, "more"), 700),
+        ],
+    )
+
+    # The established lineage still counts only what grew.
+    assert booked == [500, 1_000, 1_000, 1_000, 200]
+
+
+@pytest.mark.asyncio
+async def test_identical_standalone_requests_book_every_request() -> None:
+    request = [_user("judge this answer")]
+
+    booked = await _booked(SessionTrackerStore(), [(request, 1_000)] * 3)
+
+    assert booked == [1_000, 1_000, 1_000]
+
+
+@pytest.mark.asyncio
+async def test_a_continued_conversation_books_only_the_growth() -> None:
+    one = [_user("first question")]
+    two = _extend(one, "second")
+    three = _extend(two, "third")
+
+    booked = await _booked(SessionTrackerStore(), [(one, 856), (two, 856), (three, 2_342)])
+
+    assert booked == [856, 0, 1_486]
+
+
+@pytest.mark.asyncio
+async def test_forks_of_one_turn_are_each_measured_from_that_turn() -> None:
+    """Two lines off a shared first turn, as with templated fan-outs or a side
+    query: neither is differenced against the other's total."""
+    one = [_user("shared opening")]
+    line_a, line_b = _extend(one, "line A"), _extend(one, "line B")
+
+    booked = await _booked(SessionTrackerStore(), [(one, 1_000), (line_a, 5_000), (line_b, 3_000)])
+
+    assert booked == [1_000, 4_000, 2_000]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_of_a_continuation_does_not_re_book_the_prefix() -> None:
+    one = [_user("first question")]
+    two = _extend(one, "second")
+
+    booked = await _booked(
+        SessionTrackerStore(),
+        [(one, 1_000), (two, 1_300), (two, 1_300), (_extend(two, "third"), 1_300)],
+    )
+
+    assert booked == [1_000, 300, 300, 0]
+
+
+def test_an_unrecorded_parent_turn_is_not_continuity() -> None:
+    ledger = ConversationSavings()
+    assert ledger.novel("lineage", 900, (2, 1)) is None
+    assert ledger.novel("lineage", 1_000, (3, 2)) == 100
+
+
+def test_turn_totals_are_bounded() -> None:
+    ledger = ConversationSavings(max_turns=1)
+    ledger.novel("a", 100, (1, None))
+    ledger.novel("b", 100, (2, None))
+    assert ledger.novel("a", 150, (3, 1)) is None
 
 
 # --- identity: real Responses bodies, not an injected key -------------------

@@ -8,8 +8,10 @@ provider's prefix cache keeps hitting -- but it is frozen in its COMPRESSED
 form: every turn replays the bytes forwarded last turn, while ``tok_before``
 counts the client's original bytes. A turn's ``tokens_saved`` therefore
 includes every earlier turn's removal again, and a noop turn of a long session
-repeats the last figure (#5069). The handler keys it by prefix-tracker lineage
-so it is differenced the same way as the ``/v1/responses`` series below.
+repeats the last figure (#5069). The handler names each request's turn and the
+turn whose history it extends (``PrefixCacheTracker.savings_identity``), and the
+ledger books the growth over that parent turn. A request that shares a tracker
+without continuing a recorded turn keeps ordinary per-request accounting.
 
 OpenAI's ``/v1/responses`` carries the whole transcript in every request and
 the router recompresses all of it, so a turn's ``tokens_saved`` is the running
@@ -159,29 +161,63 @@ def turn_conversation_key(body: Any, *, session_id: str | None = None) -> str | 
 # transcript once, so the cap trades a bounded, one-off overcount for bounded
 # memory. 512 is far above the number of conversations one client keeps warm.
 DEFAULT_MAX_CONVERSATIONS = 512
+# Turn totals kept for paths that name a parent turn, apart from the running
+# series above so they cannot push those out. A forgotten parent falls back to
+# per-request accounting.
+DEFAULT_MAX_TURNS = 4096
 
 
 class ConversationSavings:
     """Cumulative-per-turn savings to novel-this-turn savings, bounded."""
 
-    def __init__(self, max_conversations: int = DEFAULT_MAX_CONVERSATIONS) -> None:
+    def __init__(
+        self,
+        max_conversations: int = DEFAULT_MAX_CONVERSATIONS,
+        max_turns: int = DEFAULT_MAX_TURNS,
+    ) -> None:
         self._max = max(1, int(max_conversations))
         self._seen: OrderedDict[str, int] = OrderedDict()
+        self._max_turns = max(1, int(max_turns))
+        self._turns: OrderedDict[tuple[str, int], int] = OrderedDict()
         self._lock = threading.Lock()
 
-    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
+    def novel(
+        self,
+        conversation_key: str | None,
+        cumulative: int | None,
+        turn: tuple[int, int | None] | None = None,
+    ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
         ``cumulative`` is the conversation's running removed-token total as of
         this request. Returns ``None`` when the caller cannot supply both a
         conversation key and a total, which means "this path does not
-        distinguish" -- the funnel then falls back to ``tokens_saved``, which
-        is already novel-only on providers that freeze their cached prefix.
+        distinguish" -- the funnel then falls back to ``tokens_saved``, the
+        ordinary per-request figure.
+
+        Without ``turn`` the conversation is one running series. With
+        ``turn=(this_turn, parent_turn)`` the total is remembered for this turn
+        and measured from the parent's; ``None`` is also returned when there is
+        no parent, or its total was never recorded (in flight, failed,
+        forgotten), because continuity is then not established.
         """
         if not conversation_key or cumulative is None:
             return None
 
         total = max(0, int(cumulative))
+        if turn is not None:
+            current, parent = turn
+            with self._lock:
+                base = None
+                if parent is not None:
+                    base = self._turns.get((conversation_key, parent))
+                    if base is not None:
+                        self._turns.move_to_end((conversation_key, parent))
+                self._turns[(conversation_key, current)] = total
+                while len(self._turns) > self._max_turns:
+                    self._turns.popitem(last=False)
+            return None if base is None else max(0, total - base)
+
         with self._lock:
             previous = self._seen.get(conversation_key, 0)
             self._seen[conversation_key] = total

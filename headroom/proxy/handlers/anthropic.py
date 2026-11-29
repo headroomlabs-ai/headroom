@@ -2179,7 +2179,11 @@ class AnthropicHandlerMixin:
             # them eagerly (the tool-search downgrade below uses this same
             # predicate) and so does a translating backend; there a load does
             # change the provider's key, and the key here counts them.
-            from headroom.cache.prefix_tracker import cache_key_tools, segment_fingerprint
+            from headroom.cache.prefix_tracker import (
+                PrefixCacheTracker,
+                cache_key_tools,
+                segment_fingerprint,
+            )
             from headroom.proxy.helpers import anthropic_first_party_tool_search_supported
 
             _anthropic_target_base_url = upstream_base_url or self.ANTHROPIC_API_URL
@@ -2227,11 +2231,13 @@ class AnthropicHandlerMixin:
             )
             # The replayed frozen prefix keeps every earlier turn's compression,
             # so this request's ``tokens_saved`` is the lineage's running total.
-            # Keyed by tracker, the funnel books only what grew since the last
-            # turn (PERF ``tok_novel``) instead of the whole prefix again (#5069).
-            _savings_key = getattr(prefix_tracker, "savings_key", None)
-            savings_conversation_key = (
-                f"anthropic:{_savings_key}" if isinstance(_savings_key, str) else None
+            # For a request that continues a recorded turn, the funnel books
+            # only what grew since that turn (PERF ``tok_novel``) instead of the
+            # whole prefix again (#5069). A shared tracker names no conversation.
+            savings_conversation_key, savings_conversation_turn = (
+                prefix_tracker.savings_identity()
+                if isinstance(prefix_tracker, PrefixCacheTracker)  # not test stubs
+                else (None, None)
             )
             # Snapshot lineage state once.  Reusing the same pair for delta
             # extraction, byte-stable replay, and breakpoint placement keeps
@@ -4348,6 +4354,7 @@ class AnthropicHandlerMixin:
                             backend=request_backend,
                             conversation_key=savings_conversation_key,
                             conversation_tokens_saved=conversation_tokens_saved,
+                            conversation_turn=savings_conversation_turn,
                         )
                     else:
                         async with stage_timer.measure("upstream_connect"):
@@ -4514,6 +4521,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=savings_conversation_key,
                                 conversation_tokens_saved=conversation_tokens_saved,
+                                conversation_turn=savings_conversation_turn,
                                 attempted_input_tokens=attempted_input_tokens,
                                 provider_input_tokens=(
                                     uncached_input_tokens + cr_tokens + cw_tokens
@@ -4839,6 +4847,7 @@ class AnthropicHandlerMixin:
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
                         conversation_key=savings_conversation_key,
                         conversation_tokens_saved=conversation_tokens_saved,
+                        conversation_turn=savings_conversation_turn,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5750,6 +5759,7 @@ class AnthropicHandlerMixin:
                                 tokens_saved=tokens_saved,
                                 conversation_key=savings_conversation_key,
                                 conversation_tokens_saved=conversation_tokens_saved,
+                                conversation_turn=savings_conversation_turn,
                                 attempted_input_tokens=optimized_tokens + tokens_saved,
                                 cache_read_tokens=cr_tokens,
                                 cache_write_tokens=cw_tokens,

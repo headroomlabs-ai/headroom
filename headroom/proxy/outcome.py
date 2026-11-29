@@ -197,8 +197,12 @@ class RequestOutcome:
     #     removal from a re-run of one already counted. Set on OpenAI's
     #     ``/v1/responses`` and on Anthropic ``/v1/messages`` (keyed by the
     #     prefix tracker, whose replayed prefix keeps earlier compression);
-    #     ``None`` on paths whose ``tokens_saved`` is already novel-only. See
-    #     ``conversation_savings``.
+    #     ``None`` on paths whose ``tokens_saved`` is already novel-only, and
+    #     on Anthropic requests that share a tracker without naming a
+    #     conversation. See ``conversation_savings``.
+    # conversation_turn: ``(turn, parent_turn)`` on Anthropic, so the total is
+    #     measured from the turn this request extends. ``None`` where the
+    #     conversation is one running series (``/v1/responses``).
     # conversation_tokens_saved: the conversation's RUNNING removed-token
     #     total as of this request, which on ``/v1/responses`` is what the
     #     compressor reports every turn because it recompresses the whole
@@ -206,6 +210,7 @@ class RequestOutcome:
     #     path, where the outcome carries a per-turn delta.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
+    conversation_turn: tuple[int, int | None] | None = None
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
@@ -347,6 +352,7 @@ class RequestOutcome:
         conversation_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
+        conversation_turn: tuple[int, int | None] | None = None,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -422,6 +428,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
+            conversation_turn=conversation_turn,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             status_code=status_code,
@@ -626,7 +633,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # back to ``tokens_saved`` on paths that do not distinguish, which is
     # already the novel figure there. See ``conversation_savings``.
     novel_tokens_saved = get_conversation_savings().novel(
-        outcome.conversation_key, outcome.conversation_tokens_saved
+        outcome.conversation_key,
+        outcome.conversation_tokens_saved,
+        outcome.conversation_turn,
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved
