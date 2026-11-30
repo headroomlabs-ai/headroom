@@ -595,15 +595,15 @@ _LISTING_COMMANDS = [
     "rg --files | sort -t ' ' -k 2",  # a quoted separator is one argument
     "rg --files | sort -t '|' -k 1 | uniq",  # and a quoted "|" is no pipe
     "Get-ChildItem -Recurse -Name | Sort-Object -Top 10",
-    "Get-ChildItem -Recurse -Name | sort -Descending",  # in PowerShell, sort is Sort-Object
+    "Get-ChildItem -Recurse -Name | sort -u",  # Sort-Object -Unique and GNU sort -u alike
     "Get-ChildItem -Recurse -Name | select -First 10",  # and select is Select-Object
-    "pwsh -c 'rg --files | sort -Descending'",
-    "rg --files | sort -Descending | Select-Object -First 5",
-    "fd -e py | select -First 5 | sort -Desc",
+    "pwsh -c 'rg --files | Sort-Object -Descending'",
+    "rg --files | sort | Select-Object -First 5",
+    "fd -e py | select -First 5 | Sort-Object -Desc",
     "Get-ChildItem -Recurse -Name | Select-Object -First:50",  # a value after a colon
     "Get-ChildItem -Recurse -Name | Select-Object -First: 50 -Skip:2",
     "Get-ChildItem -Recurse -Name | Sort-Object -Descending:$false",
-    "Get-ChildItem -Recurse -Name | sort -Desc | select -F 5",  # a unique prefix
+    "Get-ChildItem -Recurse -Name | Sort-Object -Desc | select -F 5",  # a unique prefix
     "Get-ChildItem -Recurse -Name | Select-Object -Skip 2",  # an exact name, not a prefix
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
@@ -664,6 +664,9 @@ _OTHER_COMMANDS = [
     "Get-ChildItem -Name | Select-Object -S 1",  # -Skip, -SkipLast or -SkipIndex
     "rg --files | sort -Top 5",  # GNU sort outside PowerShell: -T op, and 5 is a file
     "bash -c 'rg --files | sort -Top 5'",
+    # PowerShell aliases sort to Sort-Object only on Windows; elsewhere it runs GNU sort.
+    "pwsh -c 'rg --files | sort -Top rules.txt'",  # GNU: -T op, and rules.txt is a file
+    "Get-ChildItem -Recurse -Name | sort -Descending",
     "rg --files | head -n '5",  # a quote left open
     "rg --files | sort -t \\' rules.txt -t\\'",  # Bash: \' is a quote mark, rules.txt a file
     "rg foo\\ -l rules.txt",  # Bash: the pattern is "foo -l"
@@ -737,7 +740,7 @@ def test_ignores_commands_that_do_not_list_files(command) -> None:
         "bash -c 'rg --files crates |\n sort'",
         "rg --files crates | head --lines 120",
         "rg --files crates | sort -t ' ' -k 2",
-        "Get-ChildItem -Recurse -Name crates | sort -Descending",
+        "Get-ChildItem -Recurse -Name crates | Sort-Object -Descending",
         "Get-ChildItem -Recurse -Name crates | Select-Object -First:120",
     ],
 )
@@ -765,6 +768,7 @@ def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer)
         "rg --files | head -n 120 123",
         "rg --files | sort --files0-from=manifest",
         "rg --files | sort -Top 5",
+        "pwsh -c 'rg --files | sort -Top rules'",
         "rg --files | sort -t \\' rules -t\\'",
         "rg foo\\ -l rules",
         "rg --no-filename --regexp -legacy rules",

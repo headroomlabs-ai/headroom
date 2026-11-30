@@ -1238,9 +1238,9 @@ _PS_ROW_FILTERS = {
         {"first", "last", "skip", "skiplast", "index", "skipindex"},
     ),
 }
-# Commands only PowerShell runs. In a pipeline with one, `sort` is Sort-Object, as
-# PowerShell on Windows aliases it. `select` is Select-Object in any PowerShell, and in
-# Bash a syntax error.
+# Commands only PowerShell runs. In a pipeline with one, `sort` is Sort-Object where
+# PowerShell aliases it (Windows) and GNU sort where it does not (Linux, macOS).
+# `select` is Select-Object in any PowerShell, and in Bash a syntax error.
 _POWERSHELL_COMMANDS = {
     "get-childitem",
     "gci",
@@ -1349,10 +1349,12 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
 def _passes_rows(prog: str, args: list[str], powershell: bool = False) -> bool:
     """True when the stage ``prog args`` reads its rows from stdin and prints them: a
     row filter with only the options in ``_ROW_FILTERS`` or ``_PS_ROW_FILTERS``, and
-    no operand. Where ``powershell`` runs it, ``sort`` may be Sort-Object."""
+    no operand. Where ``powershell`` runs it, ``sort`` may be Sort-Object or GNU sort,
+    and the platform is not known: it passes only as both (`sort -Top rules.txt` is
+    Sort-Object's top rows, and GNU sort's -T op reading the file rules.txt)."""
     prog = "select-object" if prog == "select" else prog
-    if prog == "sort" and powershell and _passes_rows("sort-object", args):
-        return True
+    if prog == "sort" and powershell:
+        return _passes_rows("sort-object", args) and _passes_rows("sort", args)
     if prog in _PS_ROW_FILTERS:
         # As PowerShell binds them: any case, a unique prefix (`-Desc`), and a value
         # after a space or a colon (`-First 5`, `-First:5`, `-First: 5`).
