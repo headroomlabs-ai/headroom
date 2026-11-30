@@ -796,3 +796,50 @@ async def test_sdk_trust_through_a_real_mem0_save_update_search(tmp_path) -> Non
     assert asserted_at is not None
     later = asserted_at + timedelta(days=7)
     assert memory_trust_score(metadata=metadata, now=later) == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("confidence", "scored"),
+    [(None, False), (False, False), ("invalid", False), (0.9, True)],
+)
+async def test_sdk_plain_edit_of_nested_confidence_through_real_mem0(
+    tmp_path, confidence: object, scored: bool
+) -> None:
+    """Save -> plain edit -> ``min_trust`` search with trust only in ``custom_metadata``.
+
+    A null or malformed confidence is unscored to search, so the edit must keep
+    it unscored (no ``trust`` key, kept by ``min_trust``); a usable one is reset
+    to 0 and filtered.
+    """
+    import functools
+
+    from headroom.memory.backends.mem0_system_adapter import Mem0SystemAdapter
+    from headroom.memory.system import MemorySystem
+
+    mem0_memory, _qdrant = _inmemory_mem0(tmp_path)
+    mem0_memory.add = functools.partial(mem0_memory.add, infer=False)
+    with pytest.warns(DeprecationWarning):
+        adapter = Mem0SystemAdapter(
+            Mem0Config(enable_graph=False, collection_name="headroom_memories")
+        )
+    adapter._backend._client = mem0_memory
+    system = MemorySystem(adapter, user_id="bob")
+
+    saved = await system.handle_memory_save(
+        content="deploy target is staging",
+        importance=0.5,
+        metadata={"custom_metadata": {"confidence": confidence}},
+    )
+    edited = await system.handle_memory_update(
+        memory_id=saved["memory_id"], new_content="deploy target is production", reason="moved"
+    )
+    assert edited["success"] is True
+    assert ("Trust reset" in edited["message"]) is scored
+
+    found = await system.handle_memory_search("deploy target is production", min_trust=0.5)
+    if scored:
+        assert found["memories"] == []
+    else:
+        (hit,) = found["memories"]
+        assert "trust" not in hit
