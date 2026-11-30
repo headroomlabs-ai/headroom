@@ -163,7 +163,6 @@ def _validate_deployment_environment(manifest: DeploymentManifest) -> None:
 
 
 def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool = False) -> None:
-    _validate_deployment_environment(manifest)
     if not assume_start_lock:
         with acquire_runtime_start_lock(manifest.profile) as acquired:
             if not acquired:
@@ -180,6 +179,7 @@ def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool =
     status = runtime_status(manifest)
     if status == "running" and probe_ready(manifest.health_url):
         return
+    _validate_deployment_environment(manifest)
     if status == "unknown":
         raise click.ClickException(
             f"Cannot start deployment '{manifest.profile}': runtime identity is unavailable."
@@ -1332,8 +1332,8 @@ def install_start(profile: str) -> None:
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "start")
-    _validate_deployment_environment(manifest)
     if not probe_ready(manifest.health_url):
+        _validate_deployment_environment(manifest)
         _deactivate_deployment_mutations(manifest)
     _start_deployment(manifest)
     # ``not manifest.mutations`` alone skipped activation for every healthy,

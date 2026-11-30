@@ -2107,7 +2107,9 @@ def test_install_agent_ensure_propagates_start_deployment_failure(monkeypatch) -
     assert "simulated start failure" in result.output
 
 
-def test_install_start_reconciles_a_healthy_deployment(monkeypatch) -> None:
+@pytest.mark.parametrize("runtime", ["python", "docker"])
+@pytest.mark.parametrize("override", [None, "0"])
+def test_install_start_reconciles_a_healthy_deployment(monkeypatch, runtime, override) -> None:
     """The regression this whole change exists for.
 
     ``install start`` activated mutations only when the deployment had NONE
@@ -2125,17 +2127,27 @@ def test_install_start_reconciles_a_healthy_deployment(monkeypatch) -> None:
         # Pre-#746: base URL written, tool search never enabled.
         tool_envs = {"claude": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}
         profile = "default"
-        preset = "persistent-service"
-        runtime_kind = "python"
-        supervisor_kind = "service"
+        preset = "persistent-docker" if runtime == "docker" else "persistent-service"
+        runtime_kind = runtime
+        supervisor_kind = "none" if runtime == "docker" else "service"
         scope = "user"
         health_url = "http://127.0.0.1:8787/readyz"
         mutations = [object()]  # healthy AND already mutated: the skipped case
         artifacts = []
 
     manifest = Manifest()
+    if override is not None:
+        monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", override)
+    else:
+        monkeypatch.delenv("HEADROOM_MIN_EVIDENCE", raising=False)
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: manifest)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
+    monkeypatch.setattr(inst, "runtime_status", lambda m: "running")
+    monkeypatch.setattr(inst.shutil, "which", lambda name: "/fake/docker")
+    monkeypatch.setattr(inst, "stop_runtime", lambda m: pytest.fail("Healthy proxy was stopped"))
+    monkeypatch.setattr(
+        inst, "start_persistent_docker", lambda m: pytest.fail("Healthy proxy was replaced")
+    )
     monkeypatch.setattr(
         "headroom.cli.install.apply_mutations", lambda m: applied.append("apply") or []
     )
