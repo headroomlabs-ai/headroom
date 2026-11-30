@@ -592,7 +592,19 @@ _LISTING_COMMANDS = [
     "rg --files | sort -t , -k 2 -rV | uniq -i",  # an option value need not be a number
     "rg --files | tail -n +2 | head -n -5",
     "rg --files | head --lin 20",  # a unique prefix of a long option, as GNU allows
+    "rg --files | sort -t ' ' -k 2",  # a quoted separator is one argument
+    "rg --files | sort -t '|' -k 1 | uniq",  # and a quoted "|" is no pipe
     "Get-ChildItem -Recurse -Name | Sort-Object -Top 10",
+    "Get-ChildItem -Recurse -Name | sort -Descending",  # in PowerShell, sort is Sort-Object
+    "Get-ChildItem -Recurse -Name | select -First 10",  # and select is Select-Object
+    "pwsh -c 'rg --files | sort -Descending'",
+    "rg --files | sort -Descending | Select-Object -First 5",
+    "fd -e py | select -First 5 | sort -Desc",
+    "Get-ChildItem -Recurse -Name | Select-Object -First:50",  # a value after a colon
+    "Get-ChildItem -Recurse -Name | Select-Object -First: 50 -Skip:2",
+    "Get-ChildItem -Recurse -Name | Sort-Object -Descending:$false",
+    "Get-ChildItem -Recurse -Name | sort -Desc | select -F 5",  # a unique prefix
+    "Get-ChildItem -Recurse -Name | Select-Object -Skip 2",  # an exact name, not a prefix
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
     "pwsh -Command 'rg --files'",
@@ -645,6 +657,19 @@ _OTHER_COMMANDS = [
     "rg --files | uniq -c",
     "Get-ChildItem -Name | Select-Object -ExpandProperty Length",
     "Get-ChildItem -Name | Select-Object -First",  # no count given
+    "Get-ChildItem -Name | select Length",  # -Property: a table
+    "Get-ChildItem -Name | select Unique",  # of the property Unique: not -Unique
+    "Get-ChildItem -Name | Select-Object -Property:Length",
+    "Get-ChildItem -Name | Select-Object -Exp Length",  # -ExpandProperty, by a prefix
+    "Get-ChildItem -Name | Select-Object -S 1",  # -Skip, -SkipLast or -SkipIndex
+    "rg --files | sort -Top 5",  # GNU sort outside PowerShell: -T op, and 5 is a file
+    "bash -c 'rg --files | sort -Top 5'",
+    "rg --files | head -n '5",  # a quote left open
+    "rg --files | sort -t \\' rules.txt -t\\'",  # Bash: \' is a quote mark, rules.txt a file
+    "rg foo\\ -l rules.txt",  # Bash: the pattern is "foo -l"
+    "rg foo\\ -l .\\",  # and so it is when the command ends in "\"
+    "rg \\-l foo rules.txt",  # PowerShell: the pattern is \-l
+    "rg --files | head \\-n 5",  # PowerShell: \-n and 5 are files
     "rg --files | head 7",
     "rg --files | sort -n 5",  # sort's -n takes no value: 5 is a file
     "rg --files | uniq -c 3",
@@ -711,6 +736,9 @@ def test_ignores_commands_that_do_not_list_files(command) -> None:
         "rg --files .\\crates\\",
         "bash -c 'rg --files crates |\n sort'",
         "rg --files crates | head --lines 120",
+        "rg --files crates | sort -t ' ' -k 2",
+        "Get-ChildItem -Recurse -Name crates | sort -Descending",
+        "Get-ChildItem -Recurse -Name crates | Select-Object -First:120",
     ],
 )
 def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer) -> None:
@@ -736,6 +764,9 @@ def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer)
         "rg --files |\n  xargs cat",
         "rg --files | head -n 120 123",
         "rg --files | sort --files0-from=manifest",
+        "rg --files | sort -Top 5",
+        "rg --files | sort -t \\' rules -t\\'",
+        "rg foo\\ -l rules",
         "rg --no-filename --regexp -legacy rules",
         "rg --no-filename foo rules # -l",
         "rg --no-filename --regexp \\\n  -legacy rules",

@@ -1225,10 +1225,29 @@ _ROW_FILTERS = {
         ],
     ),
 }
-# PowerShell's row filters: switches, and parameters that take a value.
+# PowerShell's row filters, with the parameters that pick or order rows by count or
+# text: switches, then parameters that take a value. Not -InputObject, nor the property
+# parameters: Select-Object prints the properties, and a Sort-Object key may be code.
 _PS_ROW_FILTERS = {
-    "sort-object": ({"-descending", "-unique", "-casesensitive", "-stable"}, {"-top", "-bottom"}),
-    "select-object": ({"-unique"}, {"-first", "-last", "-skip", "-skiplast", "-index"}),
+    "sort-object": (
+        {"descending", "unique", "casesensitive", "stable"},
+        {"top", "bottom", "culture"},
+    ),
+    "select-object": (
+        {"unique", "caseinsensitive", "wait"},
+        {"first", "last", "skip", "skiplast", "index", "skipindex"},
+    ),
+}
+# Commands only PowerShell runs. In a pipeline with one, `sort` is Sort-Object, as
+# PowerShell on Windows aliases it. `select` is Select-Object in any PowerShell, and in
+# Bash a syntax error.
+_POWERSHELL_COMMANDS = {
+    "get-childitem",
+    "gci",
+    "resolve-path",
+    "sort-object",
+    "select-object",
+    "select",
 }
 # Everything in a masked command but the characters that split it into commands.
 _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
@@ -1242,12 +1261,29 @@ def _mask_pipeline(command: str) -> str:
     return _AFTER_PIPE_RE.sub(lambda m: " " * len(m[0]), _mask_quoted(command))
 
 
-def _bash_command_lists_files(command: str) -> bool:
+def _shell_words(text: str) -> list[list[str]]:
+    """``text`` split into words as Bash splits it, with "\\" an escape, and as
+    PowerShell does, with "\\" a character. A reading that leaves a quote open is left
+    out: that shell runs nothing."""
+    # Bash keeps a backslash that ends the script as it is; shlex wants it escaped.
+    bash = text + "\\" * ((len(text) - len(text.rstrip("\\"))) % 2)
+    readings = []
+    for source, escape in ((bash, "\\"), (text, "")):
+        lexer = shlex.shlex(source, posix=True)
+        lexer.whitespace_split, lexer.escape, lexer.commenters = True, escape, ""
+        try:
+            readings.append(list(lexer))
+        except ValueError:
+            pass
+    return readings
+
+
+def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
     """True when ``command`` prints file paths, one per row: ``rg --files``,
     ``rg -l``/``grep -l``, ``fd``, PowerShell's ``Get-ChildItem -Name`` or
     ``Resolve-Path -Relative`` (on its own or after a pipe). One command, piped at
     most through stages that only pick or order rows, so what it prints is the
-    listing.
+    listing. ``powershell`` when PowerShell runs it (``pwsh -c``).
     """
     command = _strip_cd_prefix(command)
     segments = _command_segments(command)
@@ -1267,22 +1303,33 @@ def _bash_command_lists_files(command: str) -> bool:
     ends = [i for i, char in enumerate(masked) if char == "|"] + [len(masked)]
     starts = [0] + [i + 1 for i in ends[:-1]]
     stages = [segment[start:end] for start, end in zip(starts, ends)]
-    relative = False
-    for stage in stages[1:]:
-        # Judged by its own first word: `| xargs head` runs head on the files.
-        prog, *args = stage.split() or [""]
-        prog = prog.lower()
-        if prog == "resolve-path":
-            relative = any(arg.lower() == "-relative" for arg in args)
-        elif not _passes_rows(prog, args):
-            return False
     prog, rest = _bash_program(stages[0])
     prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
+    # Each later stage in the words of each shell (`sort -t ' ' -k 2`), judged by its
+    # own first word: `| xargs head` runs head on the files.
+    filters = []
+    for stage in stages[1:]:
+        readings = _shell_words(stage)
+        if not readings:
+            return False
+        filters += [words or [""] for words in readings]
+    powershell = powershell or any(
+        words[0].lower() in _POWERSHELL_COMMANDS for words in [[prog], *filters]
+    )
+    relative = False
+    for name, *args in filters:
+        name = name.lower()
+        if name == "resolve-path":
+            relative = any(arg.lower() == "-relative" for arg in args)
+        elif not _passes_rows(name, args, powershell):
+            return False
     if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"}:
         # The script is the text after -c as written: rejoining its words would drop
         # its line breaks (`bash -c 'rg --files<newline>cat rules.txt'`).
         script = re.search(r"(?<!\S)-(?:c|lc|lic|ic|command)\s+(.+)", stages[0], re.I | re.S)
-        return script is not None and _bash_command_lists_files(script[1].strip().strip("'\""))
+        return script is not None and _bash_command_lists_files(
+            script[1].strip().strip("'\""), prog in {"pwsh", "powershell"}
+        )
     if prog in {"get-childitem", "gci"}:
         return relative or any(arg.lower() == "-name" for arg in rest)
     if prog == "resolve-path":
@@ -1290,38 +1337,37 @@ def _bash_command_lists_files(command: str) -> bool:
     if prog in {"fd", "fdfind"}:
         return not any(re.match(r"--exec|-[A-Za-z]*[xX]", arg) for arg in rest)
     if prog in {"rg", "ripgrep", "grep"}:
-        # _bash_program keeps shell quotes: `rg 'a -l b'` is one pattern. "\" is no
-        # escape here (both readings agree, checked above), so a Windows path may
-        # end in one: `rg --files .\`.
-        lexer = shlex.shlex(" ".join(rest), posix=True)
-        lexer.whitespace_split, lexer.escape, lexer.commenters = True, "", ""
-        try:
-            args = list(lexer)
-        except ValueError:
-            return False
-        if prog == "grep":
-            return _has_flag(args, "grep", "lL", {"--files-with-matches", "--files-without-match"})
-        return _has_flag(
-            args, "rg", "l", {"--files", "--files-with-matches", "--files-without-match"}
-        )
+        # _bash_program keeps shell quotes: `rg 'a -l b'` is one pattern, and so is
+        # Bash's `rg foo\ -l`. A Windows path may end in "\": `rg --files .\`.
+        names = {"--files-with-matches", "--files-without-match"}
+        flags = ("grep", "lL", names) if prog == "grep" else ("rg", "l", names | {"--files"})
+        readings = _shell_words(" ".join(rest))
+        return bool(readings) and all(_has_flag(args, *flags) for args in readings)
     return False
 
 
-def _passes_rows(prog: str, args: list[str]) -> bool:
+def _passes_rows(prog: str, args: list[str], powershell: bool = False) -> bool:
     """True when the stage ``prog args`` reads its rows from stdin and prints them: a
-    row filter with only the options in ``_ROW_FILTERS`` and no operand."""
-    if prog in _PS_ROW_FILTERS:
-        switches, valued = _PS_ROW_FILTERS[prog]
-        words = [arg.lower() for arg in args]
-        i = 0
-        while i < len(words):
-            if words[i] in valued and i + 1 < len(words):
-                i += 2
-            elif words[i] in switches:
-                i += 1
-            else:
-                return False
+    row filter with only the options in ``_ROW_FILTERS`` or ``_PS_ROW_FILTERS``, and
+    no operand. Where ``powershell`` runs it, ``sort`` may be Sort-Object."""
+    prog = "select-object" if prog == "select" else prog
+    if prog == "sort" and powershell and _passes_rows("sort-object", args):
         return True
+    if prog in _PS_ROW_FILTERS:
+        # As PowerShell binds them: any case, a unique prefix (`-Desc`), and a value
+        # after a space or a colon (`-First 5`, `-First:5`, `-First: 5`).
+        switches, valued = _PS_ROW_FILTERS[prog]
+        names = switches | valued
+        i = 0
+        while i < len(args):
+            name, colon, value = args[i].lower().partition(":")
+            name = name[1:] if name.startswith("-") else ""
+            found = {name} & names or {n for n in names if name and n.startswith(name)}
+            if len(found) != 1:
+                return False
+            # A switch takes a value only after a colon: `-Descending: $false`.
+            i += 2 if (colon and not value) or (not colon and found <= valued) else 1
+        return i == len(args)
     if prog not in _ROW_FILTERS:
         return False
     if prog in ("head", "tail"):  # the old count form: `tail -20`
