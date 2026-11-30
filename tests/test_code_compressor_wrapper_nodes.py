@@ -762,3 +762,26 @@ def test_function_template_trailing_comment_appears_once(code, line, comment):
     assert line in out.split("\n"), out
     assert out.count(comment) == 1, out
     assert _valid(out, "cpp"), out
+
+
+def test_long_function_template_with_comment_after_brace_compresses_once():
+    # The template's own body is truncated here (no other function supplies
+    # the marker). The comment after its `}` stays once, and the namespace
+    # keeps its closing brace.
+    body = "".join(f"    step({i});\n" for i in range(40))
+    code = (
+        "namespace n {\ntemplate <class T> int big(T v) {\n"
+        + body
+        + "    return 1;\n} // done\n}\n"
+    )
+
+    result = _compress(code, "cpp")
+    out = result.compressed
+
+    assert result.compression_ratio < 0.5, out
+    assert "// [" in out, out
+    assert "step(30);" not in out, out
+    assert "} // done" in out.split("\n"), out
+    assert out.count("// done") == 1, out
+    assert out.rstrip().endswith("}"), out
+    assert _valid(out, "cpp"), out
