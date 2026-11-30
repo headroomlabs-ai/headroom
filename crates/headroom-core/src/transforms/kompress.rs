@@ -61,7 +61,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -188,6 +190,22 @@ impl KompressResult {
     }
 }
 
+/// Per-call options for [`Kompress::compress_with`], mirroring the keyword
+/// arguments of Python's `KompressCompressor.compress()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompressOptions {
+    /// Keep the top `target_ratio` fraction of words by score instead of
+    /// the threshold rule. The proxy never sets this.
+    pub target_ratio: Option<f64>,
+    /// When the request began, so every block of one request shares one
+    /// `HEADROOM_COMPRESSION_DEADLINE_MS` deadline (#3693). `None` starts
+    /// the clock at this call.
+    pub deadline_started_at: Option<Instant>,
+    /// Lowers this call's time budget to what the caller's request-scoped
+    /// ML budget has left (#3721).
+    pub time_budget_cap: Option<Duration>,
+}
+
 #[derive(Debug, Error)]
 pub enum KompressError {
     #[error("failed to load tokenizer for `{repo}`: {source}")]
@@ -237,6 +255,9 @@ pub struct Kompress {
     /// providers that cannot compile dynamic shapes (OpenVINO NPU); masked
     /// padding leaves the real-token scores unchanged, so output is identical.
     static_seq: Option<usize>,
+    /// Per-instance safety state: the execution slot and the cached
+    /// request deadline.
+    guards: Guards,
 }
 
 impl std::fmt::Debug for Kompress {
@@ -267,6 +288,7 @@ impl Kompress {
             tokenizer,
             session: Mutex::new(session),
             static_seq,
+            guards: Guards::default(),
         }
     }
 
@@ -534,14 +556,27 @@ impl Kompress {
     /// Model-decides compression (the proxy path): keep words scoring
     /// above `config.score_threshold`.
     pub fn compress(&self, content: &str) -> KompressResult {
-        compress_words(self, &self.config, content, None)
+        self.compress_with(content, CompressOptions::default())
     }
 
     /// Forced-ratio compression: keep the top `target_ratio` fraction of
     /// words by score (at least one). `None` defers to the threshold path.
     /// The proxy never sets this — only the user-facing API does.
     pub fn compress_with_ratio(&self, content: &str, target_ratio: Option<f64>) -> KompressResult {
-        compress_words(self, &self.config, content, target_ratio)
+        self.compress_with(
+            content,
+            CompressOptions {
+                target_ratio,
+                ..CompressOptions::default()
+            },
+        )
+    }
+
+    /// [`Self::compress`] with the per-call options Python's `compress()`
+    /// takes: a forced ratio, the request-scoped deadline origin, and a cap
+    /// on this call's time budget.
+    pub fn compress_with(&self, content: &str, options: CompressOptions) -> KompressResult {
+        compress_words(self, &self.guards, &self.config, content, options)
     }
 
     /// Expose the active config (read-only).
@@ -824,6 +859,178 @@ fn column_count(line: &str) -> usize {
     columns
 }
 
+// ─── Safety bounds ──────────────────────────────────────────────────────
+//
+// Ports of the Python reference's wall-clock and overload guards. Defaults
+// sit well under the proxy's 30 s compression-stage timeout, so a slow model
+// gives up (passes through) before the request is abandoned. Environment
+// variables are read with Python's semantics, so one setting governs both.
+
+/// Wall-clock budget for one call, seconds (`<= 0` disables).
+const TIME_BUDGET_ENV: &str = "HEADROOM_KOMPRESS_TIME_BUDGET_SECONDS";
+const DEFAULT_TIME_BUDGET_SECONDS: f64 = 20.0;
+/// Max wait for the execution slot, seconds (`<= 0` disables this bound).
+const ACQUIRE_TIMEOUT_ENV: &str = "HEADROOM_KOMPRESS_ACQUIRE_TIMEOUT_SECONDS";
+const DEFAULT_ACQUIRE_TIMEOUT_SECONDS: f64 = 5.0;
+/// Second bound on the slot wait, milliseconds (negative means don't wait).
+const EXECUTION_WAIT_MS_ENV: &str = "HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS";
+const DEFAULT_EXECUTION_WAIT_MS: i64 = 3000;
+/// Request-scoped deadline, milliseconds (`0` disables). Shared with the
+/// rest of the compression pipeline.
+const REQUEST_DEADLINE_ENV: &str = "HEADROOM_COMPRESSION_DEADLINE_MS";
+const DEFAULT_REQUEST_DEADLINE_SECONDS: f64 = 20.0;
+
+/// Python's `_env_float`: `None` when unset or blank, or (with a warning)
+/// when not a number.
+fn env_float(name: &str) -> Option<f64> {
+    let raw = std::env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) => Some(v),
+        Err(_) => {
+            tracing::warn!(env = name, value = %raw, "must be a number; ignoring");
+            None
+        }
+    }
+}
+
+/// `default` when `name` is unset, the value when positive, else `None`.
+fn positive_env_or(name: &str, default: f64) -> Option<f64> {
+    match env_float(name) {
+        None => Some(default),
+        Some(v) if v > 0.0 => Some(v),
+        Some(_) => None,
+    }
+}
+
+fn acquire_timeout_seconds() -> Option<f64> {
+    positive_env_or(ACQUIRE_TIMEOUT_ENV, DEFAULT_ACQUIRE_TIMEOUT_SECONDS)
+}
+
+/// The per-call budget, lowered to `cap` when the caller has less to give.
+fn capped_time_budget(cap: Option<f64>) -> Option<f64> {
+    let budget = positive_env_or(TIME_BUDGET_ENV, DEFAULT_TIME_BUDGET_SECONDS);
+    match (budget, cap.map(|c| c.max(0.0))) {
+        (budget, None) => budget,
+        (None, cap) => cap,
+        (Some(b), Some(c)) => Some(b.min(c)),
+    }
+}
+
+fn execution_wait_budget_seconds() -> f64 {
+    let Ok(raw) = std::env::var(EXECUTION_WAIT_MS_ENV) else {
+        return DEFAULT_EXECUTION_WAIT_MS as f64 / 1000.0;
+    };
+    match raw.trim().parse::<i64>() {
+        Ok(ms) if ms < 0 => 0.0,
+        Ok(ms) => ms as f64 / 1000.0,
+        Err(_) => {
+            tracing::warn!(env = EXECUTION_WAIT_MS_ENV, value = %raw, "invalid; using the default");
+            DEFAULT_EXECUTION_WAIT_MS as f64 / 1000.0
+        }
+    }
+}
+
+fn request_deadline_seconds() -> f64 {
+    match std::env::var(REQUEST_DEADLINE_ENV) {
+        Err(_) => DEFAULT_REQUEST_DEADLINE_SECONDS,
+        Ok(raw) => raw
+            .trim()
+            .parse::<f64>()
+            .map_or(DEFAULT_REQUEST_DEADLINE_SECONDS, |ms| {
+                (ms / 1000.0).max(0.0)
+            }),
+    }
+}
+
+/// First give-up is a warning with the knobs to turn; repeats are debug, so
+/// a persistently slow machine doesn't log once per message.
+fn log_giveup(reason: &str, n_words: usize) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(event = "kompress_giveup", reason, n_words);
+    } else {
+        tracing::warn!(
+            event = "kompress_giveup",
+            reason,
+            n_words,
+            "Kompress giving up; content passes through uncompressed. If this \
+             persists, inference is too slow for inline compression: tune {TIME_BUDGET_ENV} / \
+             {ACQUIRE_TIMEOUT_ENV} or disable Kompress"
+        );
+    }
+}
+
+/// One model execution at a time, with a bounded wait: Python's execution
+/// semaphore (`HEADROOM_KOMPRESS_MAX_CONCURRENT` defaults to 1, and the one
+/// ONNX session here can only run one call anyway). Without the bound, one
+/// pathologically slow inference would queue every later request behind it.
+#[derive(Default)]
+struct ExecGate {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
+
+/// Holds the [`ExecGate`] until dropped.
+struct ExecSlot<'a>(&'a ExecGate);
+
+impl ExecGate {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Take the slot, waiting at most `timeout` (`None` waits for as long as
+    /// it takes; zero only takes a free slot). `None` when it stayed busy.
+    fn acquire(&self, timeout: Option<Duration>) -> Option<ExecSlot<'_>> {
+        let mut busy = self.lock();
+        match timeout {
+            None => {
+                while *busy {
+                    busy = self
+                        .freed
+                        .wait(busy)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            Some(timeout) => {
+                if *busy && !timeout.is_zero() {
+                    busy = self
+                        .freed
+                        .wait_timeout_while(busy, timeout, |busy| *busy)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                }
+                if *busy {
+                    return None;
+                }
+            }
+        }
+        *busy = true;
+        Some(ExecSlot(self))
+    }
+}
+
+impl Drop for ExecSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = false;
+        self.0.freed.notify_one();
+    }
+}
+
+/// Safety state one [`Kompress`] instance carries across calls.
+#[derive(Default)]
+struct Guards {
+    gate: ExecGate,
+    /// `HEADROOM_COMPRESSION_DEADLINE_MS` in seconds, read on first use:
+    /// operator config, not re-read per call (as in Python).
+    deadline_s: OnceLock<f64>,
+}
+
 // ─── Chunk scoring ──────────────────────────────────────────────────────
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -903,13 +1110,16 @@ impl ChunkScorer for Kompress {
 }
 
 /// The compression path shared by every [`Kompress`] entry point, generic
-/// over the scorer so tests can drive it without the model.
+/// over the scorer so tests can drive it without the model. A port of
+/// Python's `KompressCompressor.compress` (ONNX path, `enable_ccr=False`).
 fn compress_words(
     scorer: &impl ChunkScorer,
+    guards: &Guards,
     config: &KompressConfig,
     content: &str,
-    target_ratio: Option<f64>,
+    options: CompressOptions,
 ) -> KompressResult {
+    let started_at = options.deadline_started_at.unwrap_or_else(Instant::now);
     let (words, line_ids) = words_by_line(content);
     let n_words = words.len();
     if n_words < config.min_words.max(MIN_WORDS) {
@@ -917,7 +1127,22 @@ fn compress_words(
     }
     let protected_lines = tabular_protected_line_ids(content);
 
+    // Cooperative wall-clock bounds. Inference is non-preemptible, so each
+    // is checked at a chunk boundary (#1171):
+    // - the request deadline keeps the unprocessed tail verbatim and returns
+    //   the partial result;
+    // - the per-call time budget gives up and passes the input through;
+    // - the execution slot is waited for at most the smallest bound left.
+    let deadline_s = *guards.deadline_s.get_or_init(request_deadline_seconds);
+    let acquire_timeout = acquire_timeout_seconds();
+    let budget = capped_time_budget(options.time_budget_cap.map(|d| d.as_secs_f64()));
+    let budget_deadline = budget
+        .and_then(|b| Duration::try_from_secs_f64(b).ok())
+        .and_then(|b| Instant::now().checked_add(b));
+    let request_left = || deadline_s - started_at.elapsed().as_secs_f64();
+
     let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
+    let mut chunk_count = 0usize;
     // The model reads at most MAX_SEQ_LEN tokens per chunk. A chunk of URLs,
     // code or citation markers tokenizes past that, and a word beyond the
     // cut would get no keep decision at all. Advance by the words the
@@ -925,6 +1150,26 @@ fn compress_words(
     // is scored or kept (#4175, #4328, #4669).
     let mut chunk_start = 0usize;
     while chunk_start < n_words {
+        let budget_left = budget_deadline.map(|d| signed_secs_until(d, Instant::now()));
+        if budget_left.is_some_and(|left| left <= 0.0) {
+            log_giveup("time budget exhausted", n_words);
+            return passthrough(config, content, n_words);
+        }
+        if deadline_s > 0.0 && request_left() < 0.0 {
+            // A partial compression that returns now beats a full one that
+            // holds a non-preemptible worker for minutes.
+            kept_ids.extend(chunk_start..n_words);
+            tracing::warn!(
+                event = "kompress_deadline",
+                deadline_s,
+                words_done = chunk_start,
+                n_words,
+                chunks_done = chunk_count,
+                "Kompress hit its request deadline; kept the remainder verbatim"
+            );
+            break;
+        }
+        chunk_count += 1;
         let end = (chunk_start + config.chunk_words).min(n_words);
         let chunk_words = &words[chunk_start..end];
         let encoded = match scorer.encode(chunk_words) {
@@ -940,11 +1185,41 @@ fn compress_words(
             chunk_start += 1;
             continue;
         }
+
+        let request_remaining = (deadline_s > 0.0).then(request_left);
+        if request_remaining.is_some_and(|left| left <= 0.0) {
+            kept_ids.extend(chunk_start..n_words);
+            tracing::warn!(
+                event = "kompress_deadline",
+                deadline_s,
+                words_done = chunk_start,
+                n_words,
+                chunks_done = chunk_count,
+                "Kompress hit its request deadline before acquiring the model; \
+                 kept the remainder verbatim"
+            );
+            break;
+        }
+        let wait = [acquire_timeout, budget_left, request_remaining]
+            .into_iter()
+            .flatten()
+            .fold(execution_wait_budget_seconds(), f64::min)
+            .max(0.0);
+        let Some(slot) = guards.gate.acquire(Duration::try_from_secs_f64(wait).ok()) else {
+            tracing::warn!(
+                event = "kompress_execution_saturated",
+                wait_s = wait,
+                chunk_start,
+                "Kompress execution slot busy; passing the input through"
+            );
+            return passthrough(config, content, n_words);
+        };
         // A chunk that fails inference passes the whole input through, as
         // the Python reference does.
-        let scores = match scorer.score(encoded) {
-            Ok(scores) => scores,
-            Err(_) => return passthrough(config, content, n_words),
+        let scores = scorer.score(encoded);
+        drop(slot);
+        let Ok(scores) = scores else {
+            return passthrough(config, content, n_words);
         };
         // A word past `scored` is a prefix the cut left behind: it is
         // rescored with the next chunk and must not take a slot here.
@@ -953,7 +1228,7 @@ fn compress_words(
             config,
             &word_scores,
             chunk_start,
-            target_ratio,
+            options.target_ratio,
             &mut kept_ids,
         );
         add_must_keep_words(&mut kept_ids, &chunk_words[..scored], chunk_start);
@@ -976,6 +1251,14 @@ fn compress_words(
         compressed_tokens,
         compression_ratio: compressed_tokens as f64 / n_words as f64,
         model_used: config.model_id.clone(),
+    }
+}
+
+/// `deadline - now` in seconds, negative once `deadline` has passed.
+fn signed_secs_until(deadline: Instant, now: Instant) -> f64 {
+    match deadline.checked_duration_since(now) {
+        Some(left) => left.as_secs_f64(),
+        None => -(now - deadline).as_secs_f64(),
     }
 }
 
@@ -1706,6 +1989,17 @@ mod tests {
     /// so `score` needs no state.
     struct FakeScorer {
         keep: fn(&str) -> bool,
+        /// How long each `score` call takes.
+        delay: Duration,
+    }
+
+    impl FakeScorer {
+        fn new(keep: fn(&str) -> bool) -> Self {
+            Self {
+                keep,
+                delay: Duration::ZERO,
+            }
+        }
     }
 
     impl ChunkScorer for FakeScorer {
@@ -1738,6 +2032,7 @@ mod tests {
         }
 
         fn score(&self, chunk: EncodedChunk) -> Result<Vec<f32>, BoxError> {
+            std::thread::sleep(self.delay);
             Ok(chunk
                 .ids
                 .iter()
@@ -1754,7 +2049,13 @@ mod tests {
     }
 
     fn compress_with_fake(keep: fn(&str) -> bool, content: &str) -> KompressResult {
-        compress_words(&FakeScorer { keep }, &test_config(), content, None)
+        compress_words(
+            &FakeScorer::new(keep),
+            &Guards::default(),
+            &test_config(),
+            content,
+            CompressOptions::default(),
+        )
     }
 
     #[test]
@@ -1905,22 +2206,190 @@ mod tests {
     #[test]
     fn short_inputs_pass_through_below_64_words() {
         let _guard = crate::test_support::env_lock();
-        let scorer = FakeScorer {
-            keep: |w| w != "drop",
-        };
+        let scorer = FakeScorer::new(|w| w != "drop");
         let run = |n: usize, min_words: usize| {
             let content = "keep drop ".repeat(n / 2);
             let config = KompressConfig {
                 min_words,
                 ..KompressConfig::default()
             };
-            compress_words(&scorer, &config, content.trim_end(), None)
+            compress_words(
+                &scorer,
+                &Guards::default(),
+                &config,
+                content.trim_end(),
+                CompressOptions::default(),
+            )
         };
         assert!(run(62, DEFAULT_MIN_INPUT_WORDS).is_passthrough());
         assert_eq!(run(64, DEFAULT_MIN_INPUT_WORDS).compressed_tokens, 32);
         // A config below the floor is raised to it.
         assert!(run(8, 1).is_passthrough());
         assert_eq!(run(10, 1).compressed_tokens, 5);
+    }
+
+    /// Unset every safety knob so a test sees the defaults, then set `extra`.
+    fn safety_env(extra: &[(&str, &str)]) {
+        for name in [
+            TIME_BUDGET_ENV,
+            ACQUIRE_TIMEOUT_ENV,
+            EXECUTION_WAIT_MS_ENV,
+            REQUEST_DEADLINE_ENV,
+            "HEADROOM_KOMPRESS_MUST_KEEP",
+        ] {
+            std::env::remove_var(name);
+        }
+        for (name, value) in extra {
+            std::env::set_var(name, value);
+        }
+    }
+
+    /// Five lines of 40 words, compressed 40 words per chunk; the fake model
+    /// keeps every `keep`, so a fully compressed result has 100 words.
+    fn five_chunks() -> (String, KompressConfig) {
+        let line = "keep drop ".repeat(20);
+        let content = [line.trim_end(); 5].join("\n");
+        let config = KompressConfig {
+            chunk_words: 40,
+            ..test_config()
+        };
+        (content, config)
+    }
+
+    fn run_five(scorer: &FakeScorer, guards: &Guards, options: CompressOptions) -> KompressResult {
+        let (content, config) = five_chunks();
+        compress_words(scorer, guards, &config, &content, options)
+    }
+
+    fn keeper() -> FakeScorer {
+        FakeScorer::new(|w| w == "keep")
+    }
+
+    fn slow_keeper() -> FakeScorer {
+        FakeScorer {
+            delay: Duration::from_millis(200),
+            ..keeper()
+        }
+    }
+
+    #[test]
+    fn request_deadline_keeps_the_rest_verbatim() {
+        let _guard = crate::test_support::env_lock();
+        let (content, _) = five_chunks();
+        let raw_line = content.lines().next().unwrap();
+        let kept_line = "keep ".repeat(20);
+
+        safety_env(&[(REQUEST_DEADLINE_ENV, "300")]);
+        let r = run_five(
+            &slow_keeper(),
+            &Guards::default(),
+            CompressOptions::default(),
+        );
+        // Two chunks start inside 300 ms; the deadline keeps the other three whole.
+        let lines: Vec<&str> = r.compressed.lines().collect();
+        assert_eq!(lines[..2], [kept_line.trim_end(); 2]);
+        assert_eq!(lines[2..], [raw_line; 3]);
+
+        // A request that started long ago compresses nothing: the deadline
+        // belongs to the request, shared across its blocks (#3693).
+        safety_env(&[]);
+        let options = CompressOptions {
+            deadline_started_at: Instant::now().checked_sub(Duration::from_secs(30)),
+            ..CompressOptions::default()
+        };
+        assert_eq!(
+            run_five(&keeper(), &Guards::default(), options).compressed,
+            content
+        );
+        // Zero disables it.
+        safety_env(&[(REQUEST_DEADLINE_ENV, "0")]);
+        let r = run_five(&keeper(), &Guards::default(), options);
+        safety_env(&[]);
+        assert_eq!(r.compressed_tokens, 100);
+    }
+
+    #[test]
+    fn exhausted_time_budget_passes_the_input_through() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[(TIME_BUDGET_ENV, "0.3")]);
+        // Unlike the deadline, the budget discards the partial work.
+        let r = run_five(
+            &slow_keeper(),
+            &Guards::default(),
+            CompressOptions::default(),
+        );
+        assert!(r.is_passthrough());
+        assert_eq!(r.compressed, five_chunks().0);
+
+        // The caller's cap lowers the budget, even to nothing.
+        safety_env(&[]);
+        let capped = CompressOptions {
+            time_budget_cap: Some(Duration::ZERO),
+            ..CompressOptions::default()
+        };
+        assert!(run_five(&keeper(), &Guards::default(), capped).is_passthrough());
+        let r = run_five(&keeper(), &Guards::default(), CompressOptions::default());
+        assert_eq!(r.compressed_tokens, 100);
+    }
+
+    #[test]
+    fn a_busy_model_passes_the_input_through_after_a_bounded_wait() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[(EXECUTION_WAIT_MS_ENV, "50")]);
+        let guards = Guards::default();
+        let held = guards.gate.acquire(None).expect("a free gate");
+        let started = Instant::now();
+        let r = run_five(&keeper(), &guards, CompressOptions::default());
+        let waited = started.elapsed();
+        assert!(r.is_passthrough());
+        assert!(
+            waited >= Duration::from_millis(50) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+
+        // Released by another thread inside the wait: the call goes ahead.
+        safety_env(&[(EXECUTION_WAIT_MS_ENV, "2000")]);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(held);
+            });
+            let r = run_five(&keeper(), &guards, CompressOptions::default());
+            assert_eq!(r.compressed_tokens, 100);
+        });
+        safety_env(&[]);
+    }
+
+    #[test]
+    fn safety_env_vars_parse_like_python() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[]);
+        assert_eq!(acquire_timeout_seconds(), Some(5.0));
+        assert_eq!(capped_time_budget(None), Some(20.0));
+        assert_eq!(capped_time_budget(Some(3.0)), Some(3.0));
+        assert_eq!(capped_time_budget(Some(-1.0)), Some(0.0));
+        assert_eq!(execution_wait_budget_seconds(), 3.0);
+        assert_eq!(request_deadline_seconds(), 20.0);
+        safety_env(&[
+            (TIME_BUDGET_ENV, "0"),
+            (ACQUIRE_TIMEOUT_ENV, " 2.5 "),
+            (EXECUTION_WAIT_MS_ENV, "-1"),
+            (REQUEST_DEADLINE_ENV, "-5"),
+        ]);
+        assert_eq!(capped_time_budget(None), None);
+        assert_eq!(capped_time_budget(Some(4.0)), Some(4.0));
+        assert_eq!(acquire_timeout_seconds(), Some(2.5));
+        assert_eq!(execution_wait_budget_seconds(), 0.0);
+        assert_eq!(request_deadline_seconds(), 0.0);
+        safety_env(&[
+            (ACQUIRE_TIMEOUT_ENV, "soon"),
+            (EXECUTION_WAIT_MS_ENV, "1.5"),
+            (REQUEST_DEADLINE_ENV, "later"),
+        ]);
+        assert_eq!(acquire_timeout_seconds(), Some(5.0));
+        assert_eq!(execution_wait_budget_seconds(), 3.0);
+        assert_eq!(request_deadline_seconds(), 20.0);
+        safety_env(&[]);
     }
 
     #[test]
