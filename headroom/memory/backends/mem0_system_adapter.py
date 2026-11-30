@@ -42,13 +42,22 @@ _ADAPTER_METADATA_KEYS = frozenset(
 )
 
 
+def _flat_caller_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Caller metadata written beside the record fields, as before the mirror.
+
+    Explicit ``custom_metadata`` entries stay out: they belong to the caller's
+    metadata only and must not overwrite record fields such as ``importance``.
+    """
+    return {key: value for key, value in metadata.items() if key != "custom_metadata"}
+
+
 def _as_custom_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """Caller metadata in the ``custom_metadata`` shape Mem0Backend's search decodes.
 
     Explicit ``custom_metadata`` entries are unwrapped so they decode as given
     rather than inside a second ``custom_metadata`` wrapper.
     """
-    flat = {key: value for key, value in metadata.items() if key != "custom_metadata"}
+    flat = _flat_caller_metadata(metadata)
     nested = metadata.get("custom_metadata")
     return {**nested, **flat} if isinstance(nested, dict) else flat
 
@@ -156,7 +165,7 @@ class Mem0SystemAdapter:
             mem0_metadata["relationships"] = relationships
         if metadata:
             custom = _as_custom_metadata(metadata)
-            mem0_metadata.update(custom)
+            mem0_metadata.update(_flat_caller_metadata(metadata))
             # Mem0Backend's search reads caller metadata from ``custom_metadata``
             # only, so mirror it there or search never sees it (e.g. trust).
             mem0_metadata["custom_metadata"] = custom
@@ -343,7 +352,10 @@ class Mem0SystemAdapter:
                 # (what search reads) ourselves, as on save.
                 stored = _stored_custom_metadata(existing_data.get("metadata") or {})
                 custom = _as_custom_metadata(metadata)
-                update_kwargs["metadata"] = {**custom, "custom_metadata": {**stored, **custom}}
+                update_kwargs["metadata"] = {
+                    **_flat_caller_metadata(metadata),
+                    "custom_metadata": {**stored, **custom},
+                }
             await asyncio.to_thread(client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e

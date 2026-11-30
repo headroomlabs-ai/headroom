@@ -165,14 +165,19 @@ def _mocked_adapter(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN202
     return adapter, client
 
 
-def _decode(metadata: dict) -> dict:  # type: ignore[type-arg]
-    """Decode a stored payload's metadata the way Mem0Backend's search does."""
+def _decode_memory(metadata: dict):  # type: ignore[type-arg]  # noqa: ANN202
+    """Decode a stored payload the way Mem0Backend's search does."""
     from headroom.memory.backends.mem0 import Mem0Backend
 
     return Mem0Backend._mem0_result_to_memory(
         object.__new__(Mem0Backend),
         {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": metadata},
-    ).metadata
+    )
+
+
+def _decode(metadata: dict) -> dict:  # type: ignore[type-arg]
+    """Decode a stored payload's caller metadata the way Mem0Backend's search does."""
+    return _decode_memory(metadata).metadata
 
 
 async def test_explicit_custom_metadata_decodes_to_its_own_entries(
@@ -224,3 +229,29 @@ async def test_reconfirming_a_legacy_flat_record_keeps_its_half_life(
     assert "importance" not in decoded
     later = asserted_at + timedelta(days=7)
     assert memory_trust_score(metadata=decoded, now=later) == pytest.approx(0.4)
+
+
+async def test_explicit_custom_metadata_never_overwrites_record_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nested ``importance`` is caller metadata, not the record's importance."""
+    adapter, client = _mocked_adapter(monkeypatch)
+
+    await adapter.save_memory(
+        content="fact",
+        user_id="bob",
+        importance=0.5,
+        metadata={"custom_metadata": {"importance": 0.2}},
+    )
+    saved = client.add.call_args.kwargs["metadata"]
+    decoded = _decode_memory(saved)
+    assert decoded.importance == 0.5
+    assert decoded.metadata == {"importance": 0.2}
+
+    client.get.return_value = {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": saved}
+    await adapter.update_memory(
+        "m1", "edited fact", user_id="bob", metadata={"custom_metadata": {"importance": 0.3}}
+    )
+    decoded = _decode_memory({**saved, **client.update.call_args.kwargs["metadata"]})
+    assert decoded.importance == 0.5
+    assert decoded.metadata == {"importance": 0.3}
