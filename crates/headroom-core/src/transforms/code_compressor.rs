@@ -3713,6 +3713,18 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             ),
             (
                 "typescript",
+                format!("export class Base {{}}\nabstract class Child extends Base {{\n{ts}}}\n"),
+                vec!["export class Base {}", "abstract class Child extends Base {"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "function helper(): number {{ return 1; }}\nabstract class Base {{\n{ts}}}\n"
+                ),
+                vec!["function helper(): number", "abstract class Base {"],
+            ),
+            (
+                "typescript",
                 format!("export const Mixin = make();\nexport class C extends Mixin {{\n{ts}}}\n"),
                 vec!["export const Mixin = make();", "export class C extends Mixin {"],
             ),

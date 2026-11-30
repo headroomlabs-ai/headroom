@@ -56,6 +56,20 @@ ORDERED = [
         ["export abstract class Base {", "export const baseName = Base.name;"],
     ),
     (
+        # Reviewed on #5088: a plain `abstract class` goes through the class
+        # path, and grouped assembly put it above an exported class it extends.
+        "ts-abstract-child-after-base",
+        "typescript",
+        "export class Base {}\nabstract class Child extends Base {\n" + _TS_METHOD + "}\n",
+        ["export class Base {}", "abstract class Child extends Base {"],
+    ),
+    (
+        "ts-abstract-class-after-function",
+        "typescript",
+        "function helper(): number { return 1; }\nabstract class Base {\n" + _TS_METHOD + "}\n",
+        ["function helper(): number", "abstract class Base {"],
+    ),
+    (
         "ts-base-value-before-class",
         "typescript",
         "export const Mixin = make();\nexport class C extends Mixin {\n" + _TS_METHOD + "}\n",
