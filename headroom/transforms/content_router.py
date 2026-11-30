@@ -890,10 +890,10 @@ def _strip_cd_prefix(command: str) -> str:
     return c
 
 
-def _is_read_command(command: str) -> bool:
+def _is_read_command(command: str, *, git_tree_operand: str | None = None) -> bool:
     """True when a shell command's output is essentially raw FILE CONTENT the agent
     will read/edit from — ``cat``/``head``/``tail``/``nl``/``less``/``more`` of a file,
-    or ``sed -n`` range-printing.
+    ``sed -n`` range-printing, or ``git show REV:PATH`` of a versioned file.
 
     Such reads must NOT be lossy-compressed: the agent needs the exact bytes to produce
     a precise patch. Lossy-compressing them was observed (SWE-bench, mini-swe-agent) to
@@ -930,36 +930,41 @@ def _is_read_command(command: str) -> bool:
     # unprotect the read next to it.
     if re.search(r"(^|\s)<<", c):
         return False
-    return any(_segment_is_read(seg) for seg in _command_segments(c))
+    segments = _command_segments(c)
+    if git_tree_operand is not None and len(segments) != 1:
+        return False
+    return any(_segment_is_read(seg, git_tree_operand=git_tree_operand) for seg in segments)
 
 
 # Separators that start a NEW command. A pipeline (`|`) deliberately does NOT:
 # downstream stages consume the previous stage's output, not a file, so
 # `grep -n x a.py | head -40` is derived search output (compressible), while
 # `cat a.py | head -40` is a file read (caught via the first stage).
-_CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;")
+_CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;|\n")
 
 
 def _command_segments(command: str) -> list[str]:
     """Split a shell string into the independently-executed commands in it.
 
-    Splits on ``;``, ``&&`` and ``||`` — never on a single ``|``. Pipelines are kept
+    Splits on command-ending newlines, ``;``, ``&&`` and ``||``. Pipelines are kept
     whole so the segment's own writes (``cat a.py | tee b.py``) stay visible; the
     reduction to the first stage happens in :func:`_segment_is_read`. Separators inside
     quotes (``sed -n '/a;b/p' foo.py``) are part of an argument, not a new command.
     """
     masked = _mask_quoted(command)
-    segments: list[str] = []
+    segments: list[tuple[int, int]] = []
     start = 0
     for m in _CMD_SEPARATOR_RE.finditer(masked):
-        segments.append(command[start : m.start()])
+        if m.group() == "\n" and masked[start : m.start()].rstrip().endswith(("|", "|&")):
+            continue
+        segments.append((start, m.start()))
         start = m.end()
-    segments.append(command[start:])
-    return [seg.strip() for seg in segments if seg.strip()]
+    segments.append((start, len(command)))
+    return [command[begin:end].strip() for begin, end in segments if masked[begin:end].strip()]
 
 
 def _mask_quoted(command: str) -> str:
-    """Return ``command`` with quoted, escaped and commented characters replaced by ``_``.
+    """Mask quoted and escaped characters with underscores and comments with spaces.
 
     The result has the same length, so match positions map back onto ``command``.
     Shell operators inside quotes (``sed -n '/x >/p' foo.py``), after a backslash, or
@@ -1003,7 +1008,7 @@ def _mask_quoted(command: str) -> str:
         elif char == "#" and word_start:
             # Comment to end of line; the newline itself stays visible.
             while i < n and command[i] != "\n":
-                out[i] = "_"
+                out[i] = " "
                 i += 1
             word_start = True
             continue
@@ -1013,7 +1018,7 @@ def _mask_quoted(command: str) -> str:
     return "".join(out)
 
 
-def _segment_is_read(c: str) -> bool:
+def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
     """:func:`_is_read_command` for ONE command (no ``;``/``&&``/``||`` chaining)."""
     # A redirect or `tee` in THIS segment means the segment writes a file rather than
     # reading one (`cat a.py > copy.py`, `cat a.py | tee copy.py`). Checked on the whole
@@ -1025,8 +1030,10 @@ def _segment_is_read(c: str) -> bool:
         return False
     pipe = masked.find("|")
     if pipe != -1:
+        if git_tree_operand is not None:
+            return False
         c = c[:pipe]
-    c = c.strip()
+    c = _join_shell_line_continuations(c).strip()
     if not c:
         return False
     # Parse the real program with the SAME structural parser the search-fold uses
@@ -1037,10 +1044,18 @@ def _segment_is_read(c: str) -> bool:
     if not prog:
         return False
     if prog in {"sh", "bash", "zsh", "dash"} and rest:
-        # `bash -lc "cat …"` (Codex): the real command is the -c argument.
-        for j, tok in enumerate(rest):
-            if tok in {"-c", "-lc", "-lic", "-ic"} and j + 1 < len(rest):
-                return _is_read_command(" ".join(rest[j + 1 :]).strip("'\""))
+        # Parse the actual -c argument so newlines inside the script stay intact.
+        _, shell_args = _bash_program(c, preserve_quoted_args=True)
+        for j, tok in enumerate(shell_args[:-1]):
+            if tok in {"-c", "-lc", "-lic", "-ic"}:
+                script = shell_args[j + 1]
+                if _shell_reads_positional_lockfile(c, script, shell_args[j + 2 :]):
+                    return False
+                return _is_read_command(script, git_tree_operand=git_tree_operand)
+        return False
+    if prog == "git":
+        return _git_show_reads_file(rest, git_tree_operand=git_tree_operand)
+    if git_tree_operand is not None:
         return False
     is_read = prog in _READ_VERBS or (
         # Quiet mode prints selected file contents; bare sed is a stream editor.
@@ -1050,6 +1065,61 @@ def _segment_is_read(c: str) -> bool:
         return False
     # Lockfiles are tool-regenerated, not byte-patched — never protect (keep compressible).
     return not _LOCKFILE_RE.search(c)
+
+
+def _shell_reads_positional_lockfile(command: str, script: str, positional_args: list[str]) -> bool:
+    """Recognize a quoted file read with statically ordered ``sh -c`` arguments."""
+    if len(positional_args) < 2:
+        return False
+    # shlex removes quotes without interpreting outer-shell expansions. Use the
+    # original command to require a literal script and individually static args.
+    shell_call = re.fullmatch(
+        r"(?P<wrappers>(?:[\w./=+-]+\s+)*)(?:[\w./-]*/)?(?:sh|bash|zsh|dash)"
+        r"(?:\s+--[\w-]+)*\s+-(?:c|lc|lic|ic)\s+'(?P<script>[^']*)'"
+        r"""(?:\s+(?:[\w./-]+|'[^']*'|"[^"$`\\]*"))+\s*""",
+        _strip_shell_comment(command),
+    )
+    if shell_call is None or shell_call["script"] != script:
+        return False
+    wrappers = shell_call["wrappers"]
+    if _bash_program(wrappers)[0]:
+        return False
+    if any(word.rsplit("/", 1)[-1].lower() == "xargs" for word in wrappers.split()):
+        # xargs may substitute its input for an otherwise literal argument.
+        return False
+    # Match a standalone expansion only. A literal '$1' or a script that reads
+    # another file as well must retain the byte-exact default.
+    match = re.fullmatch(r'\s*([a-z]+)\s+(?:--\s+)?"\$(?:([1-9])|\{([1-9])\})"\s*', script)
+    if match is None or match[1] not in _READ_VERBS:
+        return False
+    position = int(match[2] or match[3])
+    if position >= len(positional_args):
+        return False
+    return _LOCKFILE_RE.fullmatch(positional_args[position].rsplit("/", 1)[-1]) is not None
+
+
+def _git_show_reads_file(rest: list[str], *, git_tree_operand: str | None = None) -> bool:
+    """Recognize a blob read without qualifying commit or path-filtered diffs."""
+    try:
+        args = shlex.split(_strip_shell_comment(" ".join(rest)))
+    except ValueError:
+        return False
+    if args and args[0] == "--no-pager":
+        args = args[1:]
+    if not args or args[0] != "show":
+        return False
+    show_args = args[1:]
+    if show_args and show_args[-1] == "--":
+        show_args.pop()
+    blob_args = [arg for arg in show_args if arg not in {"--no-color", "--color=never"}]
+    if len(blob_args) != 1 or blob_args[0].startswith("-"):
+        return False
+    if git_tree_operand is not None and blob_args[0] != git_tree_operand:
+        return False
+    # Index entries can have an explicit stage and reflog selectors can contain
+    # a timestamp. Neither is part of the path.
+    blob = re.fullmatch(r"(?:[^:]*@\{[^}]+\}:|:[0-3]:|[^:]*:)(.+)", blob_args[0])
+    return bool(blob and not _LOCKFILE_RE.search(blob[1]))
 
 
 def _strip_shell_comment(command: str) -> str:
@@ -1075,6 +1145,24 @@ def _strip_shell_comment(command: str) -> str:
         else:
             word_start = char.isspace()
     return command
+
+
+def _join_shell_line_continuations(command: str) -> str:
+    """Remove the backslash-newline pairs a shell joins before tokenizing."""
+    if "\\\n" not in command:
+        return command
+    masked = _mask_quoted(command)
+    parts: list[str] = []
+    start = 0
+    for continuation in re.finditer(r"\\\n", command):
+        begin, end = continuation.span()
+        # The lexer replaces continuations with two spaces. Escaped
+        # backslashes and literal pairs inside single quotes are left alone here.
+        if masked[begin:end] == "  ":
+            parts.append(command[start:begin])
+            start = end
+    parts.append(command[start:])
+    return "".join(parts)
 
 
 def _sed_is_quiet_read(rest: list[str]) -> bool:
@@ -1140,15 +1228,21 @@ _SHELL_WRAPPERS = frozenset(
 )
 
 
-def _bash_program(command: str) -> tuple[str, list[str]]:
+def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[str, list[str]]:
     """Return ``(program_basename_lower, trailing_tokens)`` for a shell command.
 
     Peels leading wrappers (``rtk grep`` -> ``grep``, ``timeout 30 rg`` -> ``rg``)
     and env assignments (``FOO=1 grep`` -> ``grep``). Empty program when it can't
-    be determined. Whitespace-split is deliberately simple — the reversibility
-    guard downstream makes a parse miss harmless.
+    be determined. Use the simple whitespace split unless the caller needs the
+    contents of a quoted argument.
     """
-    toks = command.strip().split()
+    if preserve_quoted_args:
+        try:
+            toks = shlex.split(_strip_shell_comment(_join_shell_line_continuations(command)))
+        except ValueError:
+            return "", []
+    else:
+        toks = command.strip().split()
     i = 0
     while i < len(toks):
         tok = toks[i]
@@ -1631,7 +1725,7 @@ def _codex_exec_envelope_outputs(text: str) -> list[str] | None:
     return outputs if outputs and len(outputs) == len(envelopes) else None
 
 
-def _read_output_should_be_protected(text: Any) -> bool:
+def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """Finalize read-protection by CONTENT — protect by default, release only DATA.
 
     ``_is_read_command`` says "this came from a cat/sed/head file read (and isn't a
@@ -1646,9 +1740,18 @@ def _read_output_should_be_protected(text: Any) -> bool:
     """
     if not isinstance(text, str) or not text:
         return False
+    tree = re.match(
+        r"(?:Chunk ID: [^\r\n]+\r?\nWall time: [^\r\n]+\r?\n"
+        r"Process exited with code 0\r?\nOriginal token count: \d+\r?\nOutput:\r?\n)?"
+        r"tree ([^\r\n]*:[^\r\n]*)\r?\n\r?\n",
+        text,
+    )
+    if tree and _is_read_command(command, git_tree_operand=tree[1]):
+        # A git tree listing echoes the exact operand in its header.
+        return False
     outputs = _codex_exec_envelope_outputs(text)
     if outputs is not None:
-        return any(_read_output_should_be_protected(output) for output in outputs)
+        return any(_read_output_should_be_protected(output, command=command) for output in outputs)
     try:
         detection = _detect_content(text)
     except Exception:
@@ -2833,7 +2936,7 @@ class _PerRequestRuntimeState:
     # blast radius is a genuine file read losing its protection rather than
     # a compression-policy misapplication.
     protect_read_tool_ids: set[str] = field(default_factory=set)
-    protect_read_msg_indices: set[int] = field(default_factory=set)
+    protect_read_msg_indices: dict[int, str] = field(default_factory=dict)
     # ``time.perf_counter()`` origin shared by every kompress call this
     # request makes. ``HEADROOM_COMPRESSION_DEADLINE_MS`` is a deadline on
     # kompress inference, but each ``compress()`` call started its own clock,
@@ -3259,11 +3362,11 @@ class ContentRouter(Transform):
         self._get_local_runtime_state().protect_read_tool_ids = value
 
     @property
-    def _protect_read_msg_indices(self) -> set[int]:
+    def _protect_read_msg_indices(self) -> dict[int, str]:
         return self._runtime_state_var.get().protect_read_msg_indices
 
     @_protect_read_msg_indices.setter
-    def _protect_read_msg_indices(self, value: set[int]) -> None:
+    def _protect_read_msg_indices(self, value: dict[int, str]) -> None:
         self._get_local_runtime_state().protect_read_msg_indices = value
 
     def _record_freeze_pin(self, content: str, cached_ratio: float) -> None:
@@ -6714,7 +6817,7 @@ class ContentRouter(Transform):
         # mark the observation's message index so it is passed verbatim — so
         # cat/sed/head code reads are protected on ANY model/harness, not just
         # those that emit tool-call/tool_result blocks.
-        self._protect_read_msg_indices: set[int] = set()
+        self._protect_read_msg_indices = {}
         if read_protection_enabled():
             for _idx, _m in enumerate(messages):
                 if _m.get("role") != "user":
@@ -6728,7 +6831,7 @@ class ContentRouter(Transform):
                     if _rj == "user":
                         break
                 if _cmd and _is_read_command(_cmd):
-                    self._protect_read_msg_indices.add(_idx)
+                    self._protect_read_msg_indices[_idx] = _cmd
 
         # --- Adaptive parameters based on context pressure ---
         num_messages = len(messages)
@@ -7171,16 +7274,15 @@ class ContentRouter(Transform):
             # `role:user` string), so we key off the OUTCOME — "a read command
             # produced code output" — not the role. Link via the observation's
             # tool_call_id/tool_use_id (tool-based) OR the preceding fenced
-            # command's message index (text-based); a given harness populates
-            # exactly one, so ORing them is shape-agnostic and collision-free.
+            # command's message index (text-based).
             # (Anthropic tool_result BLOCKS carry list content and are protected
             # in the block path; this covers STRING-content observations.)
             if role in ("user", "tool", "function"):
                 _tcid = message.get("tool_call_id") or message.get("tool_use_id") or ""
-                _is_read_obs = _tcid in getattr(self, "_protect_read_tool_ids", ()) or i in getattr(
-                    self, "_protect_read_msg_indices", ()
-                )
-                if _is_read_obs and _read_output_should_be_protected(content):
+                _read_cmd = getattr(self, "_protect_read_msg_indices", {}).get(i, "")
+                if _tcid in getattr(self, "_protect_read_tool_ids", ()):
+                    _read_cmd = getattr(self, "_tool_call_commands", {}).get(_tcid, "")
+                if _read_cmd and _read_output_should_be_protected(content, command=_read_cmd):
                     _exp = self._experimental_compress_read(content, context)
                     if _exp is not None:
                         result_slots[i] = {**message, "content": _exp}
@@ -8325,7 +8427,9 @@ class ContentRouter(Transform):
                 # re-reads of the same file are losslessly de-duplicated either way.
                 if tool_use_id in getattr(
                     self, "_protect_read_tool_ids", ()
-                ) and _read_output_should_be_protected(_tr_text):
+                ) and _read_output_should_be_protected(
+                    _tr_text, command=getattr(self, "_tool_call_commands", {}).get(tool_use_id, "")
+                ):
                     _exp = self._experimental_compress_read(_tr_text, context or "")
                     if _exp is not None:
                         new_blocks.append({**block, "content": _exp})
