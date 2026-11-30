@@ -37,7 +37,9 @@ pub struct SearchHeading;
 
 impl SearchHeading {
     /// The smallest fold that decodes back to `text`, or `None` when no
-    /// fold is both exact and shorter.
+    /// fold is both exact and shorter. The text does not say which fold
+    /// made it, so a fold is kept only when every inverse reads it the
+    /// same way: back to `text`, or as text it does not apply to.
     pub fn fold(&self, text: &str) -> Option<String> {
         let mut candidates = vec![
             (search_heading(text), search_unheading as fn(&str) -> String),
@@ -53,9 +55,22 @@ impl SearchHeading {
                 search_dir_unheading(t, true)
             }));
         }
+        let inverses: Vec<fn(&str) -> String> = vec![
+            search_unheading,
+            |t: &str| search_dir_unheading(t, false),
+            |t: &str| search_dir_unheading(t, true),
+        ];
+        let unambiguous = |folded: &str| {
+            inverses.iter().all(|inverse| {
+                let read = inverse(folded);
+                read == text || read == folded
+            })
+        };
         candidates
             .into_iter()
-            .filter(|(folded, inverse)| folded.len() < text.len() && inverse(folded) == text)
+            .filter(|(folded, inverse)| {
+                folded.len() < text.len() && inverse(folded) == text && unambiguous(folded)
+            })
             .map(|(folded, _)| folded)
             .min_by_key(String::len)
     }
@@ -455,6 +470,21 @@ mod tests {
         // No opener: `report14` may be a file and `30` its line.
         let text = "report14:30:10 x\nreport14:31:10 y\n";
         assert!(SearchHeading.fold(text).is_some());
+    }
+
+    #[test]
+    fn a_fold_two_inverses_read_differently_is_declined() {
+        // Numeric file names: the directory fold `d/` over `1:2:x` rows
+        // also reads as a file heading `d/` over `line:content` rows.
+        let text = "d/1:2:x\nd/3:4:y\nd/5:6:z\n";
+        let dir = search_dir_heading(text, false);
+        assert_eq!(search_dir_unheading(&dir, false), text);
+        assert_ne!(search_unheading(&dir), text);
+        assert_ne!(SearchHeading.fold(text).as_deref(), Some(dir.as_str()));
+        if let Some(folded) = SearchHeading.fold(text) {
+            assert_eq!(search_unheading(&folded), text);
+            assert_eq!(search_dir_unheading(&folded, false), text);
+        }
     }
 
     #[test]
