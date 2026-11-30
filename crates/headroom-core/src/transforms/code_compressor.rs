@@ -163,7 +163,9 @@ struct LangConfig {
     prefix_wrapper_node_types: &'static [&'static str],
     /// Emit the output in source order instead of grouped by kind. C and C++
     /// declare before use: grouping moved a namespace above the `#define` or
-    /// `constexpr` it uses. Mirrors `LangConfig.source_ordered`.
+    /// `constexpr` it uses. JavaScript and TypeScript evaluate top-level code
+    /// in order: grouping put `export const name = Base.name;` above
+    /// `export class Base`. Mirrors `LangConfig.source_ordered`.
     source_ordered: bool,
 }
 
@@ -234,7 +236,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
@@ -249,7 +251,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Go => LangConfig {
             import_nodes: &["import_declaration"],
@@ -3531,6 +3533,93 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         let out = compress_as(&code, "typescript").compressed;
         assert!(out.contains("// ["), "{out}");
         assert!(out.contains("  x = 1\n  ;\n  [\"y\"] = 2;"), "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors tests/test_code_compressor_js_source_order.py: JavaScript and
+    /// TypeScript output keeps the source's top-level order, so a value that
+    /// reads a class stays below it.
+    #[test]
+    fn js_ts_top_level_order_is_kept() {
+        let ts = ts_method().replace("  a(x: number)", "  work(x: number)");
+        let js = js_method().replace("  a(x)", "  work(x)");
+        let cases: Vec<(&str, String, Vec<&str>)> = vec![
+            (
+                "typescript",
+                format!("export class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"),
+                vec!["export class Base {", "export const baseName = Base.name;"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "export abstract class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"
+                ),
+                vec![
+                    "export abstract class Base {",
+                    "export const baseName = Base.name;",
+                ],
+            ),
+            (
+                "typescript",
+                format!("export const Mixin = make();\nexport class C extends Mixin {{\n{ts}}}\n"),
+                vec!["export const Mixin = make();", "export class C extends Mixin {"],
+            ),
+            (
+                "javascript",
+                format!(
+                    "class Widget {{\n{js}}}\nconst widget = new Widget();\nexport default widget;\n"
+                ),
+                vec![
+                    "class Widget {",
+                    "const widget = new Widget();",
+                    "export default widget;",
+                ],
+            ),
+            (
+                "javascript",
+                format!(
+                    "const LIMIT = 10;\nexport function run() {{\n  let t = 0;\n{}\n  return t;\n}}\nexport const result = run();\n",
+                    export_steps()
+                ),
+                vec![
+                    "const LIMIT = 10;",
+                    "export function run() {",
+                    "export const result = run();",
+                ],
+            ),
+        ];
+        for (lang, code, fragments) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            let positions: Vec<usize> = fragments
+                .iter()
+                .map(|f| out.find(f).unwrap_or_else(|| panic!("{f} missing:\n{out}")))
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "order:\n{out}");
+            for f in &fragments {
+                assert_eq!(out.matches(f).count(), 1, "{out}");
+            }
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    #[test]
+    fn js_ts_doc_comment_and_blank_lines_stay_with_their_declarations() {
+        let code = format!(
+            "import {{ step }} from './step';\n\n/** The base. */\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(
+            out.starts_with(
+                "import { step } from './step';\n\n/** The base. */\nexport class Base {\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("}\n\nexport const baseName = Base.name;"),
+            "{out}"
+        );
         assert!(parses(&out, "typescript"));
     }
 
