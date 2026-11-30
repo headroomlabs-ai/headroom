@@ -2556,6 +2556,11 @@ class CodeAwareCompressor(Transform):
             if body_end_line != start_row:
                 closing_line = code_lines[body_end_line]
                 closing_text = closing_line[: _char_col(closing_line, body_node.end_point[1])]
+                if node.end_byte > body_node.end_byte and node.end_point[0] == body_end_line:
+                    # The TS/JS grammars put a same-row comment after the body
+                    # inside the class node (`class C {...} // note`). It is
+                    # the class's own text, so nothing else emits it.
+                    closing_text = closing_line[: _char_col(closing_line, node.end_point[1])]
                 if semicolon is not None:
                     if _is_top_level(node):
                         # A comment before the `;` is emitted on its own.

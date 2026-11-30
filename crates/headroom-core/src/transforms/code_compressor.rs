@@ -2514,6 +2514,17 @@ impl<'a> Ctx<'a> {
                     .chars()
                     .take(char_col(closing_line, body_node.end_position().column))
                     .collect();
+                if node.end_byte() > body_node.end_byte()
+                    && node.end_position().row == body_end_line
+                {
+                    // The TS/JS grammars put a same-row comment after the body
+                    // inside the class node (`class C {...} // note`). It is
+                    // the class's own text, so nothing else emits it.
+                    closing_text = closing_line
+                        .chars()
+                        .take(char_col(closing_line, node.end_position().column))
+                        .collect();
+                }
                 if let Some(semicolon) = semicolon {
                     if is_top_level(node) {
                         // A comment before the `;` is emitted on its own.
@@ -4001,6 +4012,51 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(out.contains(&format!("}} {comment}{tail}")), "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_class_closing_comment_inside_the_class_node_is_kept`:
+    /// the TS/JS grammars put `} // note` inside the class node, and the
+    /// class keeps it once.
+    #[test]
+    fn class_closing_comment_inside_the_class_node_is_kept() {
+        let ts = ts_method();
+        let js = js_method();
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "typescript",
+                format!("export class C {{\n{ts}}} // exported\nexport const x = 1;\n"),
+                "} // exported",
+            ),
+            (
+                "typescript",
+                format!("export default class Named {{\n{ts}}} // named\n"),
+                "} // named",
+            ),
+            (
+                "typescript",
+                format!("@sealed\nexport class D {{\n{ts}}} // decorated\n"),
+                "} // decorated",
+            ),
+            (
+                "typescript",
+                format!("class P {{\n{ts}}} // plain\nconst y = 2;\n"),
+                "} // plain",
+            ),
+            (
+                "javascript",
+                format!("class P {{\n{js}}} // plain js\n"),
+                "} // plain js",
+            ),
+        ];
+        for (lang, code, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            let comment = closing_line.split_once('}').unwrap().1.trim();
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
         }
     }
 
