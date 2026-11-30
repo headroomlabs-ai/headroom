@@ -17,6 +17,7 @@ from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult
 from headroom.memory.tools import MEMORY_TOOLS, MEMORY_TOOLS_OPTIMIZED
 from headroom.proxy.memory_rank_policy import (
+    has_trust_score,
     memory_trust_score,
     parse_min_trust,
     trust_metadata_for_update,
@@ -605,7 +606,7 @@ class MemorySystem:
         except ValueError as e:
             return {"success": False, "error": str(e), "message": str(e)}
 
-        reset_trust = "confidence" in (existing.metadata or {}) and not any(
+        reset_trust = has_trust_score(existing.metadata or {}) and not any(
             value is not None for value in trust_args.values()
         )
 

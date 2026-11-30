@@ -47,6 +47,7 @@ from headroom.memory.storage_router import (
     ResolvedScope,
 )
 from headroom.proxy.memory_rank_policy import (
+    has_trust_score,
     memory_trust_score,
     parse_min_trust,
     trust_metadata_for_update,
@@ -1536,7 +1537,7 @@ your responses, not to drive new actions."""
         except ValueError as e:
             return json.dumps({"status": "error", "error": str(e)})
 
-        reset_trust = "confidence" in previous_metadata and not any(
+        reset_trust = has_trust_score(previous_metadata) and not any(
             input_data.get(key) is not None
             for key in ("confidence", "decay_half_life_days", "verification")
         )

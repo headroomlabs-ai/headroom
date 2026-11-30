@@ -306,3 +306,10 @@ def test_memory_trust_score_decays_from_the_trust_assertion() -> None:
     # An unparseable assertion timestamp falls back to the creation date.
     metadata["trust_asserted_at_utc"] = "not-a-date"
     assert memory_trust_score(metadata=metadata, now=now) == pytest.approx(0.5**40)
+
+
+@pytest.mark.parametrize("confidence", [None, "high", True, float("nan")])
+def test_update_of_a_memory_with_unusable_confidence_stays_unscored(confidence: object) -> None:
+    # Search treats these as unscored, so an edit must not reset them to 0.
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    assert trust_metadata_for_update(previous={"confidence": confidence}, args={}, now=now) == {}

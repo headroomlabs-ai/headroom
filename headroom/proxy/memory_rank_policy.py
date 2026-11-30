@@ -56,6 +56,23 @@ def memory_recency_factor(
     return math.exp(-age_days / decay_days)
 
 
+def _stored_confidence(metadata: Mapping[str, Any]) -> float | None:
+    """The finite numeric confidence a memory was scored with, if any."""
+    raw_confidence = metadata.get("confidence")
+    if raw_confidence is None or isinstance(raw_confidence, bool):
+        return None
+    try:
+        confidence = float(raw_confidence)
+    except (TypeError, ValueError):
+        return None
+    return confidence if math.isfinite(confidence) else None
+
+
+def has_trust_score(metadata: Mapping[str, Any]) -> bool:
+    """Whether :func:`memory_trust_score` scores this memory (a usable confidence)."""
+    return _stored_confidence(metadata) is not None
+
+
 def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float | None:
     """Compute the opt-in trust score for one memory, or None without confidence.
 
@@ -64,14 +81,8 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
     trust once per elapsed half-life. Missing, malformed, or future timestamps
     are neutral, mirroring :func:`memory_recency_factor`.
     """
-    raw_confidence = metadata.get("confidence")
-    if raw_confidence is None or isinstance(raw_confidence, bool):
-        return None
-    try:
-        confidence = float(raw_confidence)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(confidence):
+    confidence = _stored_confidence(metadata)
+    if confidence is None:
         return None
     score = min(1.0, max(0.0, confidence))
 
@@ -166,7 +177,7 @@ def trust_metadata_for_update(
     Raises ``ValueError`` with a caller-facing message on invalid ``args``.
     """
     given = trust_metadata_from_args(args)
-    if "confidence" not in previous and "confidence" not in given:
+    if not has_trust_score(previous) and "confidence" not in given:
         return given
     trust: dict[str, Any] = {
         "confidence": given.get("confidence", 0.0),
