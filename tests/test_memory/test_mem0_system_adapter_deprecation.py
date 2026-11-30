@@ -255,3 +255,34 @@ async def test_explicit_custom_metadata_never_overwrites_record_fields(
     decoded = _decode_memory({**saved, **client.update.call_args.kwargs["metadata"]})
     assert decoded.importance == 0.5
     assert decoded.metadata == {"importance": 0.3}
+
+
+async def test_sdk_edit_resets_trust_given_only_in_custom_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search scores the nested copy, so the update's reset check must see it too."""
+    from datetime import datetime, timezone
+
+    from headroom.memory.system import MemorySystem
+    from headroom.proxy.memory_rank_policy import memory_trust_score
+
+    adapter, client = _mocked_adapter(monkeypatch)
+    await adapter.save_memory(
+        content="fact",
+        user_id="bob",
+        importance=0.5,
+        metadata={"custom_metadata": {"confidence": 0.9, "verification": ["test_pass"]}},
+    )
+    saved = client.add.call_args.kwargs["metadata"]
+    now = datetime.now(timezone.utc)
+    assert memory_trust_score(metadata=_decode(saved), now=now) == pytest.approx(0.95)
+
+    client.get.return_value = {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": saved}
+    result = await MemorySystem(adapter, user_id="bob").handle_memory_update(
+        memory_id="m1", new_content="edited fact", reason="edit"
+    )
+    assert result["success"] is True
+    assert "Trust reset" in result["message"]
+
+    updated = {**saved, **client.update.call_args.kwargs["metadata"]}
+    assert memory_trust_score(metadata=_decode(updated), now=now) == 0.0

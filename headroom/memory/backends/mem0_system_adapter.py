@@ -42,6 +42,15 @@ _ADAPTER_METADATA_KEYS = frozenset(
 )
 
 
+# Trust fields as Mem0Backend's search scores them (from ``custom_metadata``).
+_TRUST_METADATA_KEYS = (
+    "confidence",
+    "verification",
+    "decay_half_life_days",
+    "trust_asserted_at_utc",
+)
+
+
 def _flat_caller_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """Caller metadata written beside the record fields, as before the mirror.
 
@@ -60,6 +69,17 @@ def _as_custom_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     flat = _flat_caller_metadata(metadata)
     nested = metadata.get("custom_metadata")
     return {**nested, **flat} if isinstance(nested, dict) else flat
+
+
+def _with_searched_trust(stored: dict[str, Any]) -> dict[str, Any]:
+    """Stored metadata with the trust fields that search scores.
+
+    Trust given only inside an explicit ``custom_metadata`` never reaches the
+    top level, so without this an update could not tell the memory was scored
+    and would keep its old trust for the new content.
+    """
+    custom = _stored_custom_metadata(stored)
+    return {**stored, **{key: custom[key] for key in _TRUST_METADATA_KEYS if key in custom}}
 
 
 def _stored_custom_metadata(stored: dict[str, Any]) -> dict[str, Any]:
@@ -450,7 +470,7 @@ class Mem0SystemAdapter:
                 importance=0.5,  # Mem0 doesn't track importance
                 created_at=_utcnow(),
                 valid_from=_utcnow(),
-                metadata=result.get("metadata") or {},
+                metadata=_with_searched_trust(result.get("metadata") or {}),
             )
         except Exception:
             return None
