@@ -222,7 +222,12 @@ def _price_event(
     line. Never raises — a ledger append must not fail because pricing did.
     """
     try:
-        from headroom.pricing.counterfactual import CacheMix, Region, price_savings
+        from headroom.pricing.counterfactual import (
+            CacheMix,
+            Region,
+            long_context_threshold,
+            price_savings,
+        )
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("savings ledger: pricing module failed to import: %s", describe_exception(exc))
         return None
@@ -253,12 +258,20 @@ def _price_event(
         total = 0.0
         total_list = 0.0
         bases: list[str] = []
+        # Removed tokens are valued at the tier the UNCOMPRESSED prompt would
+        # have been billed in: compression that kept a request under the
+        # model's long-context threshold saved them at the long rates.
+        threshold = long_context_threshold(model)
+        billed_long = mix.is_long_context(threshold=threshold)
+        would_be_long = billed_long or (
+            mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
+        )
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
-        for tokens, region, earns in (
-            (compression, Region.LIVE_ZONE, True),
-            (tool_schema, Region.PREFIX, True),
-            (replayed, Region.HISTORY, mix.has_signal()),
+        for tokens, region, earns, long_tier in (
+            (compression, Region.LIVE_ZONE, True, would_be_long),
+            (tool_schema, Region.PREFIX, True, billed_long),
+            (replayed, Region.HISTORY, mix.has_signal(), would_be_long),
         ):
             if tokens <= 0:
                 continue
@@ -267,6 +280,7 @@ def _price_event(
                 model=model,
                 mix=mix,
                 region=region,
+                long_context=long_tier,
                 provider=provider,
                 fallback_rate_per_token=fallback_rate,
             )

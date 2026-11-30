@@ -1310,6 +1310,7 @@ class CostTracker:
             self._book_folded_usd(
                 model,
                 long_context=long_context,
+                savings_long_context=long_context or crossed,
                 tokens_saved=fresh_saved,
                 replayed_saved=replayed_saved,
                 tokens_sent=tokens_sent,
@@ -1580,8 +1581,14 @@ class CostTracker:
         output: int,
         tool_schema_saved: int,
         replayed_saved: int = 0,
+        savings_long_context: bool = False,
     ) -> None:
-        """Price one request whose label was folded, with the read-time formulas."""
+        """Price one request whose label was folded, with the read-time formulas.
+
+        ``long_context`` is the tier the request was billed in.
+        ``savings_long_context`` is the tier its uncompressed prompt would have
+        been billed in, which is the one the removed tokens are valued at.
+        """
         prices = self._get_cache_prices(model)
         if prices:
             cr_price, w5_price, w1h_price, uncached_price = prices
@@ -1611,7 +1618,7 @@ class CostTracker:
                 uncached_tokens=uncached,
                 region="live_zone",
             )
-            ca = self._get_cache_prices(model, long_context=long_context, for_billing=False)
+            ca = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
             if ca:
                 self._folded_cache_aware_savings_usd += c5 * ca[1] + c1 * ca[2] + cl * ca[3]
         if replayed_saved > 0 and cache_read + write + uncached > 0:
@@ -1624,7 +1631,7 @@ class CostTracker:
                 uncached_tokens=uncached,
                 region="history",
             )
-            rp = self._get_cache_prices(model, long_context=long_context, for_billing=False)
+            rp = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
             if rp:
                 self._folded_cache_aware_savings_usd += (
                     rd * rp[0] + r5 * rp[1] + r1 * rp[2] + rl * rp[3]
