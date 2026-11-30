@@ -201,6 +201,44 @@ for invalid_override in 0 -1 invalid; do
   check_learning_settings "restart-rejected-${invalid_override}" 11 enabled
 done
 
+# Simulate an existing Claude install from before tool search was managed.
+python3 - "${profile_dir}/manifest.json" "${TMP_HOME}/.bashrc" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest_path, shell_rc = map(Path, sys.argv[1:])
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+base_url = f"http://127.0.0.1:{manifest['port']}"
+manifest["targets"] = ["claude"]
+manifest["tool_envs"] = {"claude": {"ANTHROPIC_BASE_URL": base_url}}
+manifest["mutations"] = [
+    {"target": "env", "kind": "shell-block", "path": "/tmp/headroom-home/.bashrc"}
+]
+manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8", newline="\n")
+with shell_rc.open("a", encoding="utf-8", newline="\n") as file:
+    file.write(
+        f"\n# >>> headroom persistent env >>>\nexport ANTHROPIC_BASE_URL={base_url}\n"
+        "# <<< headroom persistent env <<<\n"
+    )
+PY
+
+# Use the built image's Python CLI with the CI runner's Docker and loopback.
+docker_socket=/var/run/docker.sock
+docker run --rm --network host \
+  --user "$(id -u):$(id -g)" --group-add "$(stat -c '%g' "${docker_socket}")" \
+  --volume "$(command -v docker):/usr/local/bin/docker:ro" \
+  --volume "${docker_socket}:${docker_socket}:ro" \
+  --volume "${TMP_HOME}:/tmp/headroom-home" \
+  --env HOME=/tmp/headroom-home --env "HEADROOM_WORKSPACE_DIR=${expected_workspace_dir}" \
+  --env "HEADROOM_CONFIG_DIR=${expected_config_dir}" --env HEADROOM_OFFLINE=1 \
+  --env HEADROOM_MIN_EVIDENCE=0 \
+  --entrypoint python3 "${IMAGE}" -m headroom.cli install start --profile "${PROFILE}"
+grep -Fx 'export ENABLE_TOOL_SEARCH=true' "${TMP_HOME}/.bashrc"
+[[ "$(docker inspect --format "${container_state_format}" "${CONTAINER_NAME}")" == "${running_container}" ]]
+cmp "${TMP_HOME}/docker-native.env" "${profile_dir}/docker-native.env"
+check_learning_settings python-start-healthy 11 enabled
+
 HEADROOM_MIN_EVIDENCE= restart_learning_settings
 check_learning_settings restart-with-empty-override "" enabled
 restart_learning_settings
