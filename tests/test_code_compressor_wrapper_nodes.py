@@ -728,3 +728,37 @@ def test_cpp_class_terminator_and_its_comments_appear_once(code, closing_line):
     for comment in ("// why", "///< Stores the cache index"):
         assert out.count(comment) == code.count(comment), out
     assert _valid(out, "cpp"), out
+
+
+# A held function keeps its own trailing comments, so the template wrapper
+# must not append them again (only a held class leaves them to the wrapper).
+FUNCTION_TEMPLATE_COMMENTS = [
+    (
+        "block-comment-in-namespace",
+        "namespace n {\ntemplate <class T> int size() { return sizeof(T); } /* Size in bytes. */\n}\n",
+        "template <class T> int size() { return sizeof(T); } /* Size in bytes. */",
+        "/* Size in bytes. */",
+    ),
+    (
+        "line-comment-in-namespace",
+        "namespace n {\ntemplate <class T> T id(T v) { return v; } // identity\n}\n",
+        "template <class T> T id(T v) { return v; } // identity",
+        "// identity",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("code", "line", "comment"),
+    [
+        pytest.param(code, line, comment, id=name)
+        for name, code, line, comment in FUNCTION_TEMPLATE_COMMENTS
+    ],
+)
+def test_function_template_trailing_comment_appears_once(code, line, comment):
+    out = _compress(code + "\n" + _CPP_WORK, "cpp").compressed
+
+    assert "// [" in out, "a function body should compress"
+    assert line in out.split("\n"), out
+    assert out.count(comment) == 1, out
+    assert _valid(out, "cpp"), out
