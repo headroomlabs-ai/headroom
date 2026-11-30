@@ -182,6 +182,9 @@ def test_line_continuations_before_read_options(command: str) -> None:
     ("command", "protected"),
     [
         ("""bash -lc 'cat "$1"' _ uv.lock""", False),
+        ("""bash -lc 'cat "$1"' _ uv.lock # dependency lock""", False),
+        ("""env FOO=1 bash -lc 'cat "$1"' _ uv.lock""", False),
+        ("""timeout 2 env FOO=1 bash -lc 'cat "$1"' _ uv.lock""", False),
         ('''bash -lc 'cat -- "${2}"' _ notes.txt "deps/poetry.lock"''', False),
         ("""bash -lc 'cat "$1"' _ README.md uv.lock""", True),
         ("""bash -lc 'cat "$1" README.md' _ uv.lock""", True),
@@ -189,6 +192,8 @@ def test_line_continuations_before_read_options(command: str) -> None:
         ("""bash -lc 'cat "$2"' _ $MAYBE_PATH uv.lock README.md""", True),
         ("""bash -lc 'cat "$2"' _ *.py uv.lock""", True),
         ('bash -lc "cat \\"$1\\"" _ uv.lock', True),
+        ("""bash helper.sh bash -lc 'cat "$1"' _ uv.lock""", True),
+        ("""xargs -Iuv.lock -afiles.txt bash -lc 'cat "$1"' _ uv.lock""", True),
     ],
 )
 def test_shell_positional_file_read(command: str, protected: bool) -> None:

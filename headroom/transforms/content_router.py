@@ -1031,11 +1031,18 @@ def _shell_reads_positional_lockfile(command: str, script: str, positional_args:
     # shlex removes quotes without interpreting outer-shell expansions. Use the
     # original command to require a literal script and individually static args.
     shell_call = re.fullmatch(
-        r"(?:[\w./-]*/)?(?:sh|bash|zsh|dash)(?:\s+--[\w-]+)*\s+-(?:c|lc|lic|ic)\s+'([^']*)'"
+        r"(?P<wrappers>(?:[\w./=+-]+\s+)*)(?:[\w./-]*/)?(?:sh|bash|zsh|dash)"
+        r"(?:\s+--[\w-]+)*\s+-(?:c|lc|lic|ic)\s+'(?P<script>[^']*)'"
         r"""(?:\s+(?:[\w./-]+|'[^']*'|"[^"$`\\]*"))+\s*""",
-        command,
+        _strip_shell_comment(command),
     )
-    if shell_call is None or shell_call[1] != script:
+    if shell_call is None or shell_call["script"] != script:
+        return False
+    wrappers = shell_call["wrappers"]
+    if _bash_program(wrappers)[0]:
+        return False
+    if any(word.rsplit("/", 1)[-1].lower() == "xargs" for word in wrappers.split()):
+        # xargs may substitute its input for an otherwise literal argument.
         return False
     # Match a standalone expansion only. A literal '$1' or a script that reads
     # another file as well must retain the byte-exact default.
