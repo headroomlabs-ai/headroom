@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,6 +19,7 @@ import pytest
 
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+from headroom.pricing.counterfactual import long_context_threshold, resolve_rates  # noqa: E402
 from headroom.proxy.conversation_savings import reset_conversation_savings  # noqa: E402
 from headroom.proxy.cost import CostTracker  # noqa: E402
 from headroom.proxy.outcome import RequestOutcome, emit_request_outcome  # noqa: E402
@@ -196,3 +198,62 @@ async def test_a_turn_carrying_deferred_savings_books_the_standing_removal_once(
 
     second = handler.metrics.record_request.await_args_list[1].kwargs
     assert (second["tokens_saved"], second["replayed_tokens_saved"]) == (2_800, 2_800)
+
+
+# A request that compression kept under the long-context threshold: 195k read
+# from cache, 3k removed for the first time, 4k removed on earlier turns. The
+# uncompressed prompt is 202k, so on a model whose rates double above 200k the
+# removed tokens are worth 3k x $6/M + 4k x $0.60/M. The catalog is live
+# third-party data, so the model is synthetic.
+TIER_MODEL = "tier-test-model"
+TIER_SAVINGS_USD = 3_000 * 6e-6 + 4_000 * 0.6e-6
+
+
+@pytest.fixture
+def tier_model(monkeypatch: pytest.MonkeyPatch) -> Any:
+    row = {
+        "input_cost_per_token": 3e-6,
+        "input_cost_per_token_above_200k_tokens": 6e-6,
+        "cache_read_input_token_cost": 0.3e-6,
+        "cache_read_input_token_cost_above_200k_tokens": 0.6e-6,
+        "litellm_provider": "anthropic",
+    }
+    monkeypatch.setattr(
+        "headroom.pricing.counterfactual._litellm",
+        lambda: SimpleNamespace(model_cost={TIER_MODEL: row}),
+    )
+    monkeypatch.setattr(
+        "headroom.pricing.litellm_pricing.resolve_litellm_model", lambda model: model
+    )
+    resolve_rates.cache_clear()
+    long_context_threshold.cache_clear()
+    yield TIER_MODEL
+    resolve_rates.cache_clear()
+    long_context_threshold.cache_clear()
+
+
+def test_the_ledger_values_removed_tokens_at_the_tier_they_avoided(tier_model: str) -> None:
+    event = {
+        "saved": 7_000,
+        "saved_replayed": 4_000,
+        "after": 195_000,
+        "model": tier_model,
+        "provider": "anthropic",
+        "cache": {"cr": 195_000},
+    }
+    priced = _price_event(event)
+    assert priced is not None
+    assert priced[0] == pytest.approx(TIER_SAVINGS_USD)
+
+
+def test_a_folded_model_values_removed_tokens_at_the_tier_they_avoided(
+    tier_model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Models past the tracked-model cap are priced when recorded, not when
+    read. Their spend stays at the tier the request was billed in."""
+    monkeypatch.setattr("headroom.proxy.persistent_metrics.MAX_TRACKED_MODELS", 0)
+    tracker = CostTracker()
+    tracker.record_tokens(tier_model, 7_000, 195_000, 195_000, replayed_saved=4_000)
+
+    assert tracker._folded_cache_aware_savings_usd == pytest.approx(TIER_SAVINGS_USD)
+    assert tracker._folded_input_usd == pytest.approx(195_000 * 0.3e-6)
