@@ -145,6 +145,8 @@ def test_non_reads_are_not_detected(command: str) -> None:
     [
         "git show HEAD:src/foo.py\nwc -l src/foo.py",
         "wc -l src/foo.py\ngit show HEAD:src/foo.py",
+        'bash -lc "git show HEAD:src/foo.py\nprintf done"',
+        'bash -lc "printf start\ngit show HEAD:src/foo.py"',
         "git show HEAD:src/foo.py |\ncat -n",
         "git show HEAD:src/foo.py | # line numbers\ncat -n",
     ],

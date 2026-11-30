@@ -1001,12 +1001,11 @@ def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
     if not prog:
         return False
     if prog in {"sh", "bash", "zsh", "dash"} and rest:
-        # `bash -lc "cat …"` (Codex): the real command is the -c argument.
-        for j, tok in enumerate(rest):
-            if tok in {"-c", "-lc", "-lic", "-ic"} and j + 1 < len(rest):
-                return _is_read_command(
-                    " ".join(rest[j + 1 :]).strip("'\""), git_tree_operand=git_tree_operand
-                )
+        # Parse the actual -c argument so newlines inside the script stay intact.
+        _, shell_args = _bash_program(c, preserve_quoted_args=True)
+        for j, tok in enumerate(shell_args[:-1]):
+            if tok in {"-c", "-lc", "-lic", "-ic"}:
+                return _is_read_command(shell_args[j + 1], git_tree_operand=git_tree_operand)
         return False
     if prog == "git":
         return _git_show_reads_file(rest, git_tree_operand=git_tree_operand)
@@ -1134,15 +1133,21 @@ _SHELL_WRAPPERS = frozenset(
 )
 
 
-def _bash_program(command: str) -> tuple[str, list[str]]:
+def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[str, list[str]]:
     """Return ``(program_basename_lower, trailing_tokens)`` for a shell command.
 
     Peels leading wrappers (``rtk grep`` -> ``grep``, ``timeout 30 rg`` -> ``rg``)
     and env assignments (``FOO=1 grep`` -> ``grep``). Empty program when it can't
-    be determined. Whitespace-split is deliberately simple — the reversibility
-    guard downstream makes a parse miss harmless.
+    be determined. Use the simple whitespace split unless the caller needs the
+    contents of a quoted argument.
     """
-    toks = command.strip().split()
+    if preserve_quoted_args:
+        try:
+            toks = shlex.split(_strip_shell_comment(command))
+        except ValueError:
+            return "", []
+    else:
+        toks = command.strip().split()
     i = 0
     while i < len(toks):
         tok = toks[i]
