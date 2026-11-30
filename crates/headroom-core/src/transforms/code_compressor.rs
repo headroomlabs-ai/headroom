@@ -3682,8 +3682,11 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
         let lf = compress_as(&code, "typescript").compressed;
         let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
+        // The input already has two blank lines, so also check that the
+        // method body was compressed: returning the input must fail.
+        assert!(lf.len() < code.len() / 2, "{lf}");
         assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
-        assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
+        assert_eq!(crlf.replace('\r', ""), lf, "{crlf}");
     }
 
     #[test]
