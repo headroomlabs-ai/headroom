@@ -856,3 +856,30 @@ def test_nested_closing_comment_without_semicolon_is_kept_once(language, code, c
     assert closing_line in out.split("\n"), out
     assert out.count(comment) == 1, out
     assert _valid(out, language), out
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("", id="comment-alone"),
+        pytest.param(" int after = 2;", id="declaration-after-comment"),
+    ],
+)
+def test_nested_closing_comment_spanning_rows_is_kept_once(tail):
+    # A comment that starts after a nested `}` and ends on a later row keeps
+    # its `*/`, and a declaration after it stays outside the comment.
+    comment = "/* the inner namespace,\n   continued */"
+    code = (
+        "namespace outer {\nnamespace inner {\n  int value = 1;\n} "
+        + comment
+        + tail
+        + "\n}\n\n"
+        + _CPP_WORK
+    )
+
+    out = _compress(code, "cpp").compressed
+
+    assert "// [" in out, "a function body should compress"
+    assert out.count(comment) == 1, out
+    assert ("} " + comment + tail) in out, out
+    assert _valid(out, "cpp"), out
