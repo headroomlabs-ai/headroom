@@ -28,7 +28,8 @@
 //!
 //! # Compression path (mirrors the Python ONNX/proxy path exactly)
 //!
-//! 1. `words = content.split_whitespace()`. If `< 10` words → passthrough.
+//! 1. Split words like Python's `str.split()`, remembering each word's
+//!    line. Fewer than `min_words` (64) words → passthrough.
 //! 2. For each `chunk_words`-sized (default 350) window of words:
 //!    tokenize with the word list as **pre-tokenized** input
 //!    (`is_split_into_words=True` in `transformers`), truncating to 512
@@ -93,9 +94,14 @@ pub const DEFAULT_CHUNK_WORDS: usize = 350;
 /// Keep a word when its max per-token score exceeds this. Matches the
 /// ONNX `get_keep_mask` hard-coded `> 0.5`.
 pub const DEFAULT_SCORE_THRESHOLD: f32 = 0.5;
-/// Inputs shorter than this many words pass through untouched — too
-/// little signal for the model and the per-call cost dominates.
+/// Floor under [`KompressConfig::min_words`]: inputs shorter than this many
+/// words always pass through, whatever the config says.
 pub const MIN_WORDS: usize = 10;
+/// Default [`KompressConfig::min_words`], Python's `min_input_words`.
+/// Word-dropping below this size is a net loss: a retrieval marker alone is
+/// ~20 words, and short blocks are disproportionately instruction-like
+/// (banners, section headers) where dropped words read as garbling.
+pub const DEFAULT_MIN_INPUT_WORDS: usize = 64;
 /// Max ModernBERT sequence length per chunk (truncation bound).
 pub const MAX_SEQ_LEN: usize = 512;
 
@@ -128,6 +134,8 @@ pub struct KompressConfig {
     pub tokenizer_repo: String,
     pub chunk_words: usize,
     pub score_threshold: f32,
+    /// Inputs with fewer words pass through untouched. Values below
+    /// [`MIN_WORDS`] are raised to it.
     pub min_words: usize,
     /// Commit SHA to fetch `model_id` at. `None` uses the pinned revision from
     /// [`crate::hf_pins`] (or the default branch for an unpinned/custom repo).
@@ -144,7 +152,7 @@ impl Default for KompressConfig {
             tokenizer_repo: DEFAULT_TOKENIZER_REPO.to_string(),
             chunk_words: DEFAULT_CHUNK_WORDS,
             score_threshold: DEFAULT_SCORE_THRESHOLD,
-            min_words: MIN_WORDS,
+            min_words: DEFAULT_MIN_INPUT_WORDS,
             model_revision: None,
             tokenizer_revision: None,
         }
@@ -904,7 +912,7 @@ fn compress_words(
 ) -> KompressResult {
     let (words, line_ids) = words_by_line(content);
     let n_words = words.len();
-    if n_words < config.min_words {
+    if n_words < config.min_words.max(MIN_WORDS) {
         return passthrough(config, content, n_words);
     }
     let protected_lines = tabular_protected_line_ids(content);
@@ -1688,7 +1696,7 @@ mod tests {
         assert_eq!(c.tokenizer_repo, "answerdotai/ModernBERT-base");
         assert_eq!(c.chunk_words, 350);
         assert_eq!(c.score_threshold, 0.5);
-        assert_eq!(c.min_words, 10);
+        assert_eq!(c.min_words, 64);
     }
 
     /// Stand-in for the model: one token per word (200 for a word starting
@@ -1892,6 +1900,27 @@ mod tests {
         let content = format!("{}hugeword {}", "drop ".repeat(10), "drop ".repeat(10));
         let r = compress_with_fake(|_| false, &content);
         assert_eq!(r.compressed, "hugeword");
+    }
+
+    #[test]
+    fn short_inputs_pass_through_below_64_words() {
+        let _guard = crate::test_support::env_lock();
+        let scorer = FakeScorer {
+            keep: |w| w != "drop",
+        };
+        let run = |n: usize, min_words: usize| {
+            let content = "keep drop ".repeat(n / 2);
+            let config = KompressConfig {
+                min_words,
+                ..KompressConfig::default()
+            };
+            compress_words(&scorer, &config, content.trim_end(), None)
+        };
+        assert!(run(62, DEFAULT_MIN_INPUT_WORDS).is_passthrough());
+        assert_eq!(run(64, DEFAULT_MIN_INPUT_WORDS).compressed_tokens, 32);
+        // A config below the floor is raised to it.
+        assert!(run(8, 1).is_passthrough());
+        assert_eq!(run(10, 1).compressed_tokens, 5);
     }
 
     #[test]
