@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(norm("README.md\0Cargo.toml\0Cargo.lock\0"), None);
         assert_eq!(norm("\x1b[31ma\x1b[0m\0b\n"), None);
         assert_eq!(norm("ding\x07\n"), None);
+        assert_eq!(norm("\x1b[1ma\x1b[0m\x7fb\n"), None);
     }
 
     #[test]
