@@ -13,16 +13,18 @@
 //! effect is not fully modelled here makes the whole input pass through
 //! unchanged instead of being guessed at:
 //!
-//! - Removed (invisible): SGR `ESC[…m`, OSC strings other than
-//!   hyperlinks (`ESC]0;title BEL`), cursor show/hide and bracketed-paste
-//!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`, NUL, BEL, DEL.
+//! - Removed (invisible): SGR `ESC[…m`, OSC strings whose payload is
+//!   never printed (`ESC]0;title BEL`, see `INVISIBLE_OSC`), cursor show/hide and bracketed-paste
+//!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`.
 //! - Emulated on a one-line screen: `\r` (cursor to column 0), backspace,
 //!   and erase-in-line `ESC[K` / `ESC[1K` / `ESC[2K`. The visible line is
 //!   what remains after every overwrite: `10%\r50%\r100%` → `100%`, and
 //!   `abc\rX` → `Xbc`.
 //! - Declined (input returned unchanged): cursor movement, erase-display,
-//!   alternate screen, other private modes, OSC 8 hyperlinks (the link
-//!   target is information, not decoration), other charsets, vertical
+//!   alternate screen, other private modes, every other OSC (OSC 8
+//!   hyperlinks carry a target that is information, Kitty's OSC 66 prints
+//!   its text), other charsets, NUL, a bare BEL, DEL (data separators in
+//!   `-z` / `-print0` output), vertical
 //!   tab / form feed, and any unterminated escape. A line that needs
 //!   overwrite emulation is also declined if it holds a tab or a non-ASCII
 //!   character, whose column widths this module does not model — except
@@ -230,9 +232,12 @@ fn parse(line: &str) -> Option<Vec<Piece>> {
             ESC => escape(&mut chars)?,
             '\r' => Piece::CarriageReturn,
             '\x08' => Piece::Backspace,
-            '\0' | BEL | '\x7f' => Piece::Invisible,
             '\t' => Piece::Text(c),
-            c if (c as u32) < 0x20 => return None,
+            // NUL, a bare BEL and DEL print nothing, but they can be data:
+            // `git ls-files -z` / `find -print0` separate names with NUL.
+            // Dropping them would merge the names, so the line declines,
+            // as for every other control character.
+            c if (c as u32) < 0x20 || c == '\x7f' => return None,
             c => Piece::Text(c),
         };
         pieces.push(piece);
@@ -285,7 +290,8 @@ fn csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
     }
 }
 
-/// OSC: up to BEL or ST (`ESC \`). Hyperlinks (`OSC 8`) are declined.
+/// OSC: up to BEL or ST (`ESC \`). Only the codes in [`INVISIBLE_OSC`]
+/// are removed; any other declines.
 fn osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
     let mut body = String::new();
     loop {
@@ -296,8 +302,18 @@ fn osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
             c => body.push(c),
         }
     }
-    (!body.starts_with("8;")).then_some(Piece::Invisible)
+    let code = body.split(';').next().unwrap_or("");
+    INVISIBLE_OSC.contains(&code).then_some(Piece::Invisible)
 }
+
+/// OSC codes whose payload a terminal never prints: titles (0-2), colour
+/// set and query (4, 10-12, 104, 110-112), working directory (7),
+/// notifications (9), clipboard (52) and shell-integration marks (133,
+/// 633). Any other code may print text (a hyperlink's label after OSC 8,
+/// Kitty's OSC 66 text sizing, iTerm2's inline images), so it declines.
+const INVISIBLE_OSC: [&str; 16] = [
+    "0", "1", "2", "4", "7", "9", "10", "11", "12", "52", "104", "110", "111", "112", "133", "633",
+];
 
 #[cfg(test)]
 mod tests {
@@ -317,6 +333,20 @@ mod tests {
     fn crlf_line_endings_are_kept_byte_for_byte() {
         assert_eq!(norm("HTTP/1.1 200 OK\r\nServer: x\r\n\r\n"), None);
         assert_eq!(norm("trailing\r"), None);
+    }
+
+    #[test]
+    fn an_osc_that_may_print_text_declines() {
+        assert_eq!(norm("\x1b]0;title\x07ok\n").as_deref(), Some("ok\n"));
+        assert_eq!(norm("\x1b]66;s=2;Big\x07 ok\n"), None);
+        assert_eq!(norm("\x1b]8;;https://x\x07x\x1b]8;;\x07\n"), None);
+    }
+
+    #[test]
+    fn nul_separated_names_are_left_alone() {
+        assert_eq!(norm("README.md\0Cargo.toml\0Cargo.lock\0"), None);
+        assert_eq!(norm("\x1b[31ma\x1b[0m\0b\n"), None);
+        assert_eq!(norm("ding\x07\n"), None);
     }
 
     #[test]

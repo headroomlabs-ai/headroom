@@ -25,6 +25,17 @@ use serde_json::{Map, Value};
 
 const CCR_PREFIX: &str = "<<ccr:";
 
+/// Most `.`-separated segments a column name may have. A dotted key
+/// decodes to one nested object per segment; a key with thousands would
+/// build (and recursively drop) a value deep enough to exhaust the stack,
+/// so such a render is treated as not lossless.
+const MAX_PATH_DEPTH: usize = 64;
+
+fn column_path(name: &str) -> Option<Vec<String>> {
+    let path: Vec<String> = name.split('.').map(str::to_string).collect();
+    (path.len() <= MAX_PATH_DEPTH).then_some(path)
+}
+
 /// True when `rendered` decodes back to exactly `items`.
 pub fn decodes_to(rendered: &str, items: &[Value]) -> bool {
     decode(rendered, items).is_some_and(|decoded| decoded == items)
@@ -83,7 +94,7 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize)> {
         .map(|decl| {
             let (name, kind) = decl.rsplit_once(':')?;
             Some(Column {
-                path: name.split('.').map(str::to_string).collect(),
+                path: column_path(name)?,
                 kind: kind.trim_end_matches('?').to_string(),
             })
         })
@@ -164,15 +175,7 @@ fn nested(v: Value) -> Value {
         let schema = o.get("_schema")?.as_array()?;
         let names: Vec<Vec<String>> = schema
             .iter()
-            .map(|f| {
-                Some(
-                    f.get("name")?
-                        .as_str()?
-                        .split('.')
-                        .map(str::to_string)
-                        .collect(),
-                )
-            })
+            .map(|f| column_path(f.get("name")?.as_str()?))
             .collect::<Option<_>>()?;
         let rows = o.get("_rows")?.as_array()?;
         let records = rows
@@ -302,6 +305,13 @@ mod tests {
     fn a_dotted_key_is_not_read_back_as_a_path() {
         let items = rows(5, |i| json!({"id": i, "a.b": i}));
         assert!(!decodes_to(&render(&items), &items));
+    }
+
+    #[test]
+    fn a_very_deep_dotted_key_fails_without_building_it() {
+        let key = format!("{}b", "a.".repeat(100_000));
+        let items = vec![json!({ key.clone(): 1 })];
+        assert!(!decodes_to(&format!("[1]{{{key}:int}}\n1\n"), &items));
     }
 
     #[test]
