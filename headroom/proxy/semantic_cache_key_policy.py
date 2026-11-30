@@ -147,6 +147,29 @@ def strip_cache_control(obj: Any) -> Any:
     return obj
 
 
+def _keep_property_order(obj: Any) -> Any:
+    """Make the order of JSON Schema ``properties`` part of the key.
+
+    The key is serialized with ``sort_keys``, which is right for request
+    structure but not for a schema's ``properties``: structured outputs emit an
+    object's keys in the order its schema lists them (within the required and
+    optional groups), so two schemas that differ only in that order ask for
+    different replies. Each ``properties`` mapping becomes a list of
+    ``[name, schema]`` pairs, which ``sort_keys`` leaves in order; every other
+    mapping stays order-insensitive.
+    """
+    if isinstance(obj, dict):
+        return {
+            k: [[name, _keep_property_order(schema)] for name, schema in v.items()]
+            if k == "properties" and isinstance(v, dict)
+            else _keep_property_order(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_keep_property_order(item) for item in obj]
+    return obj
+
+
 def compute_semantic_cache_key(
     messages: list[dict],
     model: str,
@@ -169,6 +192,11 @@ def compute_semantic_cache_key(
     application data the model sees, so requests differing there must not share
     a key (see :func:`strip_cache_control`).
 
+    In the shaping fields, a JSON Schema's ``properties`` keep their order
+    (see :func:`_keep_property_order`): a structured-output schema or a tool
+    input schema whose properties are reordered asks for a differently ordered
+    reply, so it must not be served the cached one.
+
     ``partition`` (see :func:`compute_cache_partition`) is mandatory: a shared
     proxy must never answer one caller from another caller's cached response.
     """
@@ -179,7 +207,7 @@ def compute_semantic_cache_key(
             "partition": partition,
             "model": model,
             "messages": strip_cache_control(messages),
-            **{k: strip_cache_control(v) for k, v in key_fields.items()},
+            **{k: _keep_property_order(strip_cache_control(v)) for k, v in key_fields.items()},
         },
         sort_keys=True,
     )

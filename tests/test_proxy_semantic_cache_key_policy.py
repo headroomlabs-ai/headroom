@@ -22,6 +22,33 @@ def test_semantic_cache_key_distinguishes_response_shaping_fields() -> None:
     )
 
 
+def test_semantic_cache_key_keeps_schema_property_order() -> None:
+    def schema(*names: str) -> dict:
+        return {"type": "object", "properties": {name: {"type": "string"} for name in names}}
+
+    def response_format(*names: str) -> dict:
+        return {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema(*names)}}
+
+    def tools(*names: str) -> list[dict]:
+        return [{"name": "lookup", "input_schema": schema(*names)}]
+
+    def key(**fields: object) -> str:
+        return compute_semantic_cache_key(MESSAGES, MODEL, partition="p_test", **fields)
+
+    # Reordered properties are a different request, in any schema-bearing field.
+    assert key(response_format=response_format("a", "b")) != key(
+        response_format=response_format("b", "a")
+    )
+    assert key(tools=tools("a", "b")) != key(tools=tools("b", "a"))
+    assert key(tools=tools("a", "b")) == key(tools=tools("a", "b"))
+    # Every other mapping stays order-insensitive.
+    reordered_keywords = {
+        "json_schema": {"schema": schema("a", "b"), "name": "reply"},
+        "type": "json_schema",
+    }
+    assert key(response_format=reordered_keywords) == key(response_format=response_format("a", "b"))
+
+
 def test_semantic_cache_key_ignores_moved_cache_control() -> None:
     with_cache_control = [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]
     without_cache_control = [{"type": "text", "text": "sys"}]
