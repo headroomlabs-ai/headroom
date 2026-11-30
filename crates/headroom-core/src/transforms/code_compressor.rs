@@ -912,6 +912,106 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     (best.0, confidence)
 }
 
+// ─── Syntax breaker ─────────────────────────────────────────────────────
+
+/// Per-language invalid-syntax circuit breaker. Mirrors the Python
+/// reference's process-wide breaker: when 10 of a language's last 20
+/// compressions produced output that failed validation (and was discarded),
+/// pause AST compression for that language for 30 minutes instead of paying
+/// the parse/compress latency for work that is thrown away.
+/// `HEADROOM_CODE_SYNTAX_BREAKER=0|false|off` disables it.
+mod syntax_breaker {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use super::CodeLanguage;
+
+    const WINDOW: usize = 20;
+    const MIN_FAILURES: usize = 10;
+    pub(super) const COOLDOWN: Duration = Duration::from_secs(1800);
+
+    #[derive(Default)]
+    pub(super) struct Breaker {
+        outcomes: HashMap<CodeLanguage, VecDeque<bool>>,
+        open_until: HashMap<CodeLanguage, Instant>,
+    }
+
+    impl Breaker {
+        pub(super) fn is_open(&self, language: CodeLanguage, now: Instant) -> bool {
+            self.open_until.get(&language).is_some_and(|t| *t > now)
+        }
+
+        /// Record one validation outcome; returns the failure count when
+        /// this outcome tripped the breaker.
+        pub(super) fn record(
+            &mut self,
+            language: CodeLanguage,
+            valid: bool,
+            now: Instant,
+        ) -> Option<usize> {
+            let window = self.outcomes.entry(language).or_default();
+            if window.len() == WINDOW {
+                window.pop_front();
+            }
+            window.push_back(valid);
+            let failures = window.iter().filter(|ok| !**ok).count();
+            if failures < MIN_FAILURES {
+                return None;
+            }
+            self.open_until.insert(language, now + COOLDOWN);
+            // A fresh window after the cooldown must re-earn the trip.
+            window.clear();
+            Some(failures)
+        }
+    }
+
+    fn enabled() -> bool {
+        let v = std::env::var("HEADROOM_CODE_SYNTAX_BREAKER").unwrap_or_default();
+        !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
+    }
+
+    fn global() -> &'static Mutex<Breaker> {
+        static BREAKER: OnceLock<Mutex<Breaker>> = OnceLock::new();
+        BREAKER.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn is_open(language: CodeLanguage) -> bool {
+        if !enabled() {
+            return false;
+        }
+        let breaker = global().lock().unwrap_or_else(|e| e.into_inner());
+        let open = breaker.is_open(language, Instant::now());
+        if open {
+            tracing::debug!(
+                language = language.value(),
+                "code compression skipped: syntax breaker open"
+            );
+        }
+        open
+    }
+
+    pub(super) fn record(language: CodeLanguage, valid: bool) {
+        if !enabled() {
+            return;
+        }
+        let tripped = global().lock().unwrap_or_else(|e| e.into_inner()).record(
+            language,
+            valid,
+            Instant::now(),
+        );
+        if let Some(failures) = tripped {
+            tracing::warn!(
+                language = language.value(),
+                failures,
+                window = WINDOW,
+                "code compression paused for 30 min: repeated invalid-syntax output was \
+                 discarded (HEADROOM_CODE_SYNTAX_BREAKER=0 disables this breaker)"
+            );
+        }
+    }
+}
+
 // ─── Compressor ─────────────────────────────────────────────────────────
 
 /// AST-preserving code compressor. Construct with a config and call
@@ -995,11 +1095,16 @@ impl CodeAwareCompressor {
             _ => {}
         }
 
-        // Parse + compress (tree-sitter always available here).
+        // A language that keeps failing its own output validation is paused.
+        if syntax_breaker::is_open(detected_lang) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
+        }
+
+        // Parse + compress. `None` mirrors the reference's
+        // `except Exception` path (no grammar, parse failure).
         let Some((compressed, structure, symbol_scores)) =
             self.compress_with_ast(code, detected_lang, context)
         else {
-            // AST exception path → fallback/passthrough.
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         };
 
@@ -1007,6 +1112,17 @@ impl CodeAwareCompressor {
 
         // Verify syntax validity (ERROR + MISSING).
         let syntax_valid = self.verify_syntax(&compressed, detected_lang);
+        // Blame the compressor only for input that parsed: fragments (an
+        // offset Read, a file cut mid-function) were invalid before
+        // compression; they go back unchanged and must not trip the breaker.
+        if !syntax_valid && !self.verify_syntax(code, detected_lang) {
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
+        }
+        syntax_breaker::record(detected_lang, syntax_valid);
+        // Never serve broken code.
         if !syntax_valid {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
@@ -2255,5 +2371,37 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             (r.language, r.compressed.as_str()),
             (CodeLanguage::Perl, pl)
         );
+    }
+
+    #[test]
+    fn invalid_input_is_returned_unchanged_and_flagged_invalid() {
+        // #4975: a fragment (file cut mid-function) was invalid before
+        // compression; it goes back unchanged and reports invalid syntax.
+        let code = format!("{}def cut(y):\n    return (y +\n", long_python_fn("whole"));
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
+    fn syntax_breaker_trips_after_ten_failures_and_reopens_after_cooldown() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Typescript;
+        for _ in 0..10 {
+            assert_eq!(b.record(lang, true, t0), None);
+        }
+        for i in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None, "failure {i}");
+        }
+        assert!(!b.is_open(lang, t0));
+        assert_eq!(b.record(lang, false, t0), Some(10));
+        assert!(b.is_open(lang, t0));
+        assert!(!b.is_open(CodeLanguage::Python, t0));
+        let later = t0 + syntax_breaker::COOLDOWN;
+        assert!(!b.is_open(lang, later));
+        // The window was cleared: one more failure does not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
     }
 }
