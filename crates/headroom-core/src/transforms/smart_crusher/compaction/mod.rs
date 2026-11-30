@@ -27,6 +27,7 @@ pub mod classifier;
 pub mod compactor;
 pub mod formatter;
 pub mod ir;
+pub mod unique_keys;
 pub(crate) mod verify;
 pub mod walker;
 
@@ -34,6 +35,7 @@ pub use classifier::{classify_cell, CellClass, ClassifyConfig};
 pub use compactor::{compact, compact_with_store, CompactConfig};
 pub use formatter::{CsvSchemaFormatter, Formatter, JsonFormatter, MarkdownKvFormatter};
 pub use ir::{Bucket, CellValue, Compaction, FieldSpec, OpaqueKind, Row, Schema};
+pub use unique_keys::keys_are_unique;
 use verify::decodes_to;
 pub use walker::{
     compact_document, emit_opaque_ccr_marker, try_parse_json_container, DocumentCompactor,

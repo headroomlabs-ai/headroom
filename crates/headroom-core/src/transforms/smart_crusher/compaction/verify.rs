@@ -315,6 +315,15 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_table_with_a_very_deep_column_fails() {
+        let key = format!("{}b", "a.".repeat(100_000));
+        let table = json!({"_compaction": "table", "_schema": [{"name": key}], "_rows": [[1]]});
+        let cell = serde_json::to_string(&table).unwrap().replace('"', "\"\"");
+        let items = vec![json!({ "j": [{ key.clone(): 1 }] })];
+        assert!(!decodes_to(&format!("[1]{{j:json}}\n\"{cell}\"\n"), &items));
+    }
+
+    #[test]
     fn a_different_array_fails() {
         let items = rows(5, |i| json!({"id": i}));
         let mut other = items.clone();
