@@ -2561,9 +2561,12 @@ impl<'a> Ctx<'a> {
             prefix = prefix.trim_end_matches([' ', '\t']).to_string();
         }
         let mut suffix = self.code[inner.end_byte()..node.end_byte()].to_string();
-        if !is_top_level(node) {
+        if wraps_class && !is_top_level(node) {
             // In a body the comments after the wrapper stay with it, as they
-            // do for any member (`} /* note */; // why`).
+            // do for any member (`} /* note */; // why`). Only a held class
+            // leaves them to the wrapper: a held function keeps its own
+            // trailing comments (`exact_node_lines`), so appending them here
+            // would repeat them.
             let last_line = self.code_lines[node.end_position().row];
             let end_col = char_col(last_line, node.end_position().column);
             let comments_end = trailing_comment_end(node, last_line, end_col);
@@ -3799,6 +3802,33 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
         assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
         assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
+    }
+
+    /// Mirrors `test_function_template_trailing_comment_appears_once`: a
+    /// held function keeps its own trailing comments, so the template wrapper
+    /// does not append them again.
+    #[test]
+    fn function_template_trailing_comment_appears_once() {
+        for (template, comment) in [
+            (
+                "template <class T> int size() { return sizeof(T); } /* Size in bytes. */",
+                "/* Size in bytes. */",
+            ),
+            (
+                "template <class T> T id(T v) { return v; } // identity",
+                "// identity",
+            ),
+        ] {
+            let code = format!("namespace n {{\n{template}\n}}\n\n{}", cpp_work());
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert!(out.lines().any(|l| l == template), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
     }
 
     #[test]
