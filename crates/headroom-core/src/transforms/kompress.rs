@@ -60,7 +60,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+
+use regex::Regex;
 
 use ort::session::Session;
 use ort::value::Tensor;
@@ -591,6 +593,186 @@ fn must_keep_enabled() -> bool {
     std::env::var("HEADROOM_KOMPRESS_MUST_KEEP").map_or(true, |v| v != "0")
 }
 
+/// Python `re` `\w` for a `str` pattern: `str.isalnum()` (letters and
+/// numerics) or `_`. Not Rust's `\w`, which also takes combining marks.
+fn py_is_word(c: char) -> bool {
+    static NON_ASCII: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}\p{N}]$").expect("valid regex"));
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    let mut buf = [0u8; 4];
+    NON_ASCII.is_match(c.encode_utf8(&mut buf))
+}
+
+/// Directive words and boolean connectives the must-keep pattern pins,
+/// matched case-insensitively as whole words. Dropping one inverts or
+/// rewrites the surrounding instruction ("do not guess"), it does not
+/// shorten it (#3545).
+const MUST_KEEP_WORDS: &[&str] = &[
+    "not",
+    "never",
+    "none",
+    "cannot",
+    "can't",
+    "don't",
+    "doesn't",
+    "didn't",
+    "won't",
+    "shouldn't",
+    "mustn't",
+    "isn't",
+    "aren't",
+    "avoid",
+    "refuse",
+    "prohibited",
+    "forbidden",
+    "disallow",
+    "unless",
+    "except",
+    "without",
+    "must",
+    "should",
+    "shall",
+    "required",
+    "always",
+    "only",
+    "mandatory",
+    "and",
+    "or",
+    "nor",
+    "xor",
+];
+
+/// Whether `word` matches Python's `_KOMPRESS_MUST_KEEP_RE` anywhere (a
+/// `re.search`): hex ids, standalone numbers, ALLCAPS, dotted paths, unix
+/// paths, file extensions, CLI flags, CamelCase, and [`MUST_KEEP_WORDS`].
+/// These carry meaning an agent cannot reconstruct, so the model never drops
+/// them. Hand-written because two alternatives need look-around, which the
+/// `regex` crate lacks; each branch is the search-equivalent of its
+/// alternative, with Python's Unicode `\w`, `\d` and `\b`.
+fn is_must_keep(word: &str) -> bool {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)?").expect("valid regex"));
+    let c: Vec<char> = word.chars().collect();
+    let n = c.len();
+    let at = |i: usize| c.get(i).copied();
+    let word_at = |i: usize| at(i).is_some_and(py_is_word);
+    let lower_az = |x: char| x.is_ascii_lowercase();
+    let lower_az09_ = |x: char| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '_';
+    // Index of the first char at or after `i` that fails `pred`.
+    let run_end =
+        |i: usize, pred: &dyn Fn(char) -> bool| (i..n).find(|&j| !pred(c[j])).unwrap_or(n);
+
+    for i in 0..n {
+        let starts_word = i == 0 || !py_is_word(c[i - 1]);
+        // \b0x[0-9A-Fa-f]+\b
+        if starts_word && c[i] == '0' && at(i + 1) == Some('x') {
+            let end = run_end(i + 2, &|x| x.is_ascii_hexdigit());
+            if end > i + 2 && !word_at(end) {
+                return true;
+            }
+        }
+        // [A-Z_]{2,}
+        let caps = |x: char| x.is_ascii_uppercase() || x == '_';
+        if caps(c[i]) && at(i + 1).is_some_and(caps) {
+            return true;
+        }
+        if c[i] == '.' && i + 1 < n {
+            // [a-z_][a-z0-9_]*\.[a-z0-9_]+
+            if lower_az09_(c[i + 1])
+                && c[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&x| lower_az09_(x))
+                    .any(|&x| lower_az(x) || x == '_')
+            {
+                return true;
+            }
+            // \.[a-z]{2,4}\b
+            let end = run_end(i + 1, &lower_az);
+            if (2..=4).contains(&(end - i - 1)) && !word_at(end) {
+                return true;
+            }
+        }
+        // /[a-z0-9/._-]{2,}
+        let path = |x: char| lower_az09_(x) || matches!(x, '/' | '.' | '-');
+        if c[i] == '/' && at(i + 1).is_some_and(path) && at(i + 2).is_some_and(path) {
+            return true;
+        }
+        // --?[a-z][\w-]*
+        if c[i] == '-' && at(i + 1).is_some_and(lower_az) {
+            return true;
+        }
+        // \b[A-Z][a-z]+[A-Z]\w*
+        if starts_word
+            && c[i].is_ascii_uppercase()
+            && at(i + 1).is_some_and(lower_az)
+            && at(run_end(i + 1, &lower_az)).is_some_and(|x| x.is_ascii_uppercase())
+        {
+            return true;
+        }
+        // (?i:\b(?:not|never|...|xor)\b)
+        if starts_word
+            && MUST_KEEP_WORDS.iter().any(|w| {
+                let len = w.chars().count();
+                i + len <= n
+                    && w.chars()
+                        .zip(&c[i..i + len])
+                        .all(|(p, &t)| py_ignorecase_eq(p, t))
+                    && !word_at(i + len)
+            })
+        {
+            return true;
+        }
+    }
+
+    // (?<![\w.])\d+(?:\.\d+)?(?![\w.]): the leftmost-longest number at
+    // each run start is the only candidate Python's backtracking can accept.
+    let boundary = |x: Option<char>| !x.is_some_and(|x| x == '.' || py_is_word(x));
+    NUMBER.find_iter(word).any(|m| {
+        boundary(word[..m.start()].chars().next_back()) && boundary(word[m.end()..].chars().next())
+    })
+}
+
+/// Python `re.IGNORECASE` equality of an ASCII pattern char `p` with a text
+/// char `t`: simple lowercase mapping, plus the two extra folds `sre` applies
+/// to ASCII letters (`ı` matches `i`, `ſ` matches `s`).
+fn py_ignorecase_eq(p: char, t: char) -> bool {
+    if p == t {
+        return true;
+    }
+    if !p.is_ascii_alphabetic() {
+        return false;
+    }
+    let lower = match t {
+        '\u{130}' => 'i', // İ: simple lowercase is `i` (the full mapping adds U+0307)
+        '\u{131}' => 'i',
+        '\u{17f}' => 's',
+        _ => {
+            let mut l = t.to_lowercase();
+            match (l.next(), l.next()) {
+                (Some(x), None) => x,
+                _ => return false,
+            }
+        }
+    };
+    lower == p.to_ascii_lowercase()
+}
+
+/// Add the must-keep words of a chunk (global indices) to `kept_ids`, unless
+/// [`must_keep_enabled`] is off.
+fn add_must_keep_words(kept_ids: &mut BTreeSet<usize>, chunk_words: &[&str], chunk_start: usize) {
+    if !must_keep_enabled() {
+        return;
+    }
+    for (i, w) in chunk_words.iter().enumerate() {
+        if is_must_keep(w) {
+            kept_ids.insert(chunk_start + i);
+        }
+    }
+}
+
 /// Lines in a run of at least 3 consecutive lines that share a column count
 /// of at least 3, where columns are separated by 2+ whitespace characters
 /// (`ls -l`, `ps`, fixed-width tables). Such rows are kept whole (#3099).
@@ -745,6 +927,7 @@ fn compress_words(
                     target_ratio,
                     &mut kept_ids,
                 );
+                add_must_keep_words(&mut kept_ids, &words[chunk_start..end], chunk_start);
             }
             // A chunk that fails inference is treated as "nothing salient
             // here" — matches the Python reference's per-call
@@ -1570,6 +1753,60 @@ mod tests {
         assert!(tabular_protected_line_ids("a  b  c\nd  e  f\nplain").is_empty());
         std::env::set_var("HEADROOM_KOMPRESS_MUST_KEEP", "0");
         assert!(tabular_protected_line_ids(table).is_empty());
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+    }
+
+    #[test]
+    fn must_keep_words_survive_the_model() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        for w in [
+            "0x7fff2038",
+            "(42)",
+            "3.14,",
+            "SIGILL",
+            "__init__",
+            "libsystem_kernel.dylib",
+            "/usr/lib",
+            "main.py",
+            "--verbose",
+            "-n",
+            "IndexError",
+            "NOT",
+            "can't",
+            "Or",
+            "\u{17f}hould",
+            "\u{131}sn't",
+            "Only",
+            "v1.0",
+        ] {
+            assert!(is_must_keep(w), "{w:?} should be must-keep");
+        }
+        for w in [
+            "a1",
+            "1.2.3",
+            "0xg",
+            "x42",
+            "Dog",
+            "orbit",
+            "nothing",
+            "noted",
+            "file.",
+            "\u{e9}t\u{e9}",
+            "Abc",
+            "/a",
+            "a-",
+        ] {
+            assert!(!is_must_keep(w), "{w:?} should not be must-keep");
+        }
+
+        let content = "the server at 10.0.0.1 never answered so the retry \
+                       loop in client.py gave up after 30 seconds with ETIMEDOUT";
+        let r = compress_with_fake(|_| false, content);
+        assert_eq!(r.compressed, "never client.py 30 ETIMEDOUT");
+        std::env::set_var("HEADROOM_KOMPRESS_MUST_KEEP", "0");
+        let r = compress_with_fake(|_| false, content);
+        assert_eq!(r.compressed, content, "nothing kept: passthrough");
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
     }
 
