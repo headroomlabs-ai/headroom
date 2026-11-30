@@ -463,6 +463,12 @@ impl SmartCrusher {
         if crushed == parsed {
             return (content.to_string(), false, info);
         }
+        // `parsed` kept only the last value of a repeated key; a rewrite
+        // from it would drop the others without a trace (and a lossless
+        // check against `parsed` cannot see that). Leave such JSON alone.
+        if !super::compaction::keys_are_unique(content) {
+            return (content.to_string(), false, String::new());
+        }
 
         // Re-serialize with Python `safe_json_dumps` formatting:
         // compact `(",", ":")` separators + `ensure_ascii=False`,
@@ -2315,6 +2321,19 @@ mod tests {
             result.strategy_info
         );
         assert!(result.compacted.is_none());
+    }
+
+    #[test]
+    fn json_with_a_repeated_key_is_left_alone() {
+        // `Value` keeps only the last "note"; a table of it would drop the
+        // first one with no marker.
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"note":"old {i}","status":"ok","note":"new {i}"}}"#))
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
     }
 
     #[test]
