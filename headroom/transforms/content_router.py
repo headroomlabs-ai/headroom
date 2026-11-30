@@ -1284,6 +1284,264 @@ def _bash_command_is_search(command: str, search_commands: frozenset[str]) -> bo
     return prog in search_commands
 
 
+# Options that take a value, so what follows them is not a flag: every short one,
+# and the long ones whose value may start with "-" (a pattern, glob, file name,
+# separator or command; a number, enum or type name cannot).
+_VALUE_FLAGS = {
+    "rg": (
+        "ABCEMdefgjmrtT",
+        {
+            "--regexp",
+            "--file",
+            "--replace",
+            "--glob",
+            "--iglob",
+            "--ignore-file",
+            "--pre",
+            "--pre-glob",
+            "--context-separator",
+            "--field-context-separator",
+            "--field-match-separator",
+            "--path-separator",
+        },
+    ),
+    "grep": (
+        "ABCDdefm",
+        {
+            "--regexp",
+            "--file",
+            "--label",
+            "--group-separator",
+            "--include",
+            "--exclude",
+            "--exclude-dir",
+            "--exclude-from",
+        },
+    ),
+}
+# Pipeline stages that pass the listing's rows through, with the only options that keep
+# them reading stdin and printing rows, as getopt specs. Any other option (`sort
+# --files0-from=list`, `uniq -c`) or an operand (`head -n 120 123` prints the file 123)
+# and the stage prints something else.
+_HEAD_TAIL = ("n:c:qvz", ["lines=", "bytes=", "quiet", "silent", "verbose", "zero-terminated"])
+_ROW_FILTERS = {
+    "head": _HEAD_TAIL,
+    "tail": _HEAD_TAIL,
+    "sort": (
+        "bdfghiMnRrsuVk:t:S:",
+        [
+            "ignore-leading-blanks",
+            "dictionary-order",
+            "ignore-case",
+            "general-numeric-sort",
+            "human-numeric-sort",
+            "ignore-nonprinting",
+            "month-sort",
+            "numeric-sort",
+            "random-sort",
+            "reverse",
+            "version-sort",
+            "stable",
+            "unique",
+            "key=",
+            "field-separator=",
+            "buffer-size=",
+            "parallel=",
+        ],
+    ),
+    "uniq": (
+        "dDuif:s:w:",
+        [
+            "repeated",
+            "all-repeated",
+            "unique",
+            "ignore-case",
+            "skip-fields=",
+            "skip-chars=",
+            "check-chars=",
+        ],
+    ),
+}
+# PowerShell's row filters, with the parameters that pick or order rows by count or
+# text: switches, then parameters that take a value. Not -InputObject, nor the property
+# parameters: Select-Object prints the properties, and a Sort-Object key may be code.
+_PS_ROW_FILTERS = {
+    "sort-object": (
+        {"descending", "unique", "casesensitive", "stable"},
+        {"top", "bottom", "culture"},
+    ),
+    "select-object": (
+        {"unique", "caseinsensitive", "wait"},
+        {"first", "last", "skip", "skiplast", "index", "skipindex"},
+    ),
+}
+# Commands only PowerShell runs. In a pipeline with one, `sort` is Sort-Object where
+# PowerShell aliases it (Windows) and GNU sort where it does not (Linux, macOS).
+# `select` is Select-Object in any PowerShell, and in Bash a syntax error.
+_POWERSHELL_COMMANDS = {
+    "get-childitem",
+    "gci",
+    "resolve-path",
+    "sort-object",
+    "select-object",
+    "select",
+}
+# Everything in a masked command but the characters that split it into commands.
+_NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
+# The space after a pipe, line breaks included.
+_AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
+
+
+def _mask_pipeline(command: str) -> str:
+    """:func:`_mask_quoted`, with a line break right after a ``|`` as spaces: Bash and
+    PowerShell both read on to the next stage there (``rg --files |<newline>sort``)."""
+    return _AFTER_PIPE_RE.sub(lambda m: " " * len(m[0]), _mask_quoted(command))
+
+
+def _shell_words(text: str) -> list[list[str]]:
+    """``text`` split into words as Bash splits it, with "\\" an escape, and as
+    PowerShell does, with "\\" a character. A reading that leaves a quote open is left
+    out: that shell runs nothing."""
+    # Bash keeps a backslash that ends the script as it is; shlex wants it escaped.
+    bash = text + "\\" * ((len(text) - len(text.rstrip("\\"))) % 2)
+    readings = []
+    for source, escape in ((bash, "\\"), (text, "")):
+        lexer = shlex.shlex(source, posix=True)
+        lexer.whitespace_split, lexer.escape, lexer.commenters = True, escape, ""
+        try:
+            readings.append(list(lexer))
+        except ValueError:
+            pass
+    return readings
+
+
+def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
+    """True when ``command`` prints file paths, one per row: ``rg --files``,
+    ``rg -l``/``grep -l``, ``fd``, PowerShell's ``Get-ChildItem -Name`` or
+    ``Resolve-Path -Relative`` (on its own or after a pipe). One command, piped at
+    most through stages that only pick or order rows, so what it prints is the
+    listing. ``powershell`` when PowerShell runs it (``pwsh -c``).
+    """
+    command = _strip_cd_prefix(command)
+    segments = _command_segments(command)
+    if len(segments) != 1:
+        return False
+    masked = _mask_pipeline(segments[0])
+    if "\n" in masked:
+        return False
+    # The shell is not known. Bash reads "\" as an escape (`\"`, `\|`, a line
+    # continuation) and PowerShell as a character, so judge the command only where
+    # both readings find the same pipes, separators and line breaks.
+    as_character = _mask_pipeline(segments[0].replace("\\", "/"))
+    if _NOT_SHELL_SYNTAX_RE.sub("_", masked) != _NOT_SHELL_SYNTAX_RE.sub("_", as_character):
+        return False
+    # A comment is no argument: `rg foo # -l` is not a listing.
+    segment = _strip_shell_comment(segments[0])
+    ends = [i for i, char in enumerate(masked) if char == "|"] + [len(masked)]
+    starts = [0] + [i + 1 for i in ends[:-1]]
+    stages = [segment[start:end] for start, end in zip(starts, ends)]
+    prog, rest = _bash_program(stages[0])
+    prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
+    # Each later stage in the words of each shell (`sort -t ' ' -k 2`), judged by its
+    # own first word: `| xargs head` runs head on the files.
+    filters = []
+    for stage in stages[1:]:
+        readings = _shell_words(stage)
+        if not readings:
+            return False
+        filters += [words or [""] for words in readings]
+    powershell = powershell or any(
+        words[0].lower() in _POWERSHELL_COMMANDS for words in [[prog], *filters]
+    )
+    relative = False
+    for name, *args in filters:
+        name = name.lower()
+        if name == "resolve-path":
+            relative = any(arg.lower() == "-relative" for arg in args)
+        elif not _passes_rows(name, args, powershell):
+            return False
+    if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"}:
+        # The script is the text after -c as written: rejoining its words would drop
+        # its line breaks (`bash -c 'rg --files<newline>cat rules.txt'`).
+        script = re.search(r"(?<!\S)-(?:c|lc|lic|ic|command)\s+(.+)", stages[0], re.I | re.S)
+        return script is not None and _bash_command_lists_files(
+            script[1].strip().strip("'\""), prog in {"pwsh", "powershell"}
+        )
+    if prog in {"get-childitem", "gci"}:
+        return relative or any(arg.lower() == "-name" for arg in rest)
+    if prog == "resolve-path":
+        return any(arg.lower() == "-relative" for arg in rest)
+    if prog in {"fd", "fdfind"}:
+        return not any(re.match(r"--exec|-[A-Za-z]*[xX]", arg) for arg in rest)
+    if prog in {"rg", "ripgrep", "grep"}:
+        # _bash_program keeps shell quotes: `rg 'a -l b'` is one pattern, and so is
+        # Bash's `rg foo\ -l`. A Windows path may end in "\": `rg --files .\`.
+        names = {"--files-with-matches", "--files-without-match"}
+        flags = ("grep", "lL", names) if prog == "grep" else ("rg", "l", names | {"--files"})
+        readings = _shell_words(" ".join(rest))
+        return bool(readings) and all(_has_flag(args, *flags) for args in readings)
+    return False
+
+
+def _passes_rows(prog: str, args: list[str], powershell: bool = False) -> bool:
+    """True when the stage ``prog args`` reads its rows from stdin and prints them: a
+    row filter with only the options in ``_ROW_FILTERS`` or ``_PS_ROW_FILTERS``, and
+    no operand. Where ``powershell`` runs it, ``sort`` may be Sort-Object or GNU sort,
+    and the platform is not known: it passes only as both (`sort -Top rules.txt` is
+    Sort-Object's top rows, and GNU sort's -T op reading the file rules.txt)."""
+    prog = "select-object" if prog == "select" else prog
+    if prog == "sort" and powershell:
+        return _passes_rows("sort-object", args) and _passes_rows("sort", args)
+    if prog in _PS_ROW_FILTERS:
+        # As PowerShell binds them: any case, a unique prefix (`-Desc`), and a value
+        # after a space or a colon (`-First 5`, `-First:5`, `-First: 5`).
+        switches, valued = _PS_ROW_FILTERS[prog]
+        names = switches | valued
+        i = 0
+        while i < len(args):
+            name, colon, value = args[i].lower().partition(":")
+            name = name[1:] if name.startswith("-") else ""
+            found = {name} & names or {n for n in names if name and n.startswith(name)}
+            if len(found) != 1:
+                return False
+            # A switch takes a value only after a colon: `-Descending: $false`.
+            i += 2 if (colon and not value) or (not colon and found <= valued) else 1
+        return i == len(args)
+    if prog not in _ROW_FILTERS:
+        return False
+    if prog in ("head", "tail"):  # the old count form: `tail -20`
+        args = [f"-n{arg[1:]}" if re.fullmatch(r"-\d+", arg) else arg for arg in args]
+    try:
+        _, operands = getopt.gnu_getopt(args, *_ROW_FILTERS[prog])
+    except getopt.GetoptError:
+        return False
+    return not operands
+
+
+def _has_flag(args: list[str], tool: str, letters: str, names: set[str]) -> bool:
+    """True when ``args`` hold one of the short ``letters`` or long ``names``."""
+    short_values, long_values = _VALUE_FLAGS[tool]
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg == "--":
+            return False
+        if arg in names:
+            return True
+        if arg in long_values:
+            skip = True
+        elif arg.startswith("-") and not arg.startswith("--"):
+            for pos, char in enumerate(arg[1:], 1):
+                if char in letters:
+                    return True
+                if char in short_values:
+                    skip = pos == len(arg) - 1
+                    break
+    return False
+
+
 def _router_debug_enabled() -> bool:
     """Router debug events carry the tool output being routed, so DEBUG alone is
     not enough: they also need the explicit content opt-in."""
@@ -7227,13 +7485,14 @@ class ContentRouter(Transform):
                 # output. Fold it instead of the lossy strategy path.
                 bash_folded = self._bash_search_fold(tool_name, tool_call_id, content)
                 if bash_folded is not None:
-                    result_slots[i] = {**message, "content": bash_folded}
-                    transforms_applied.append("router:bash:lossless_search")
-                    route_counts["bash_lossless_search"] = (
-                        route_counts.get("bash_lossless_search", 0) + 1
+                    folded, kind = bash_folded
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:bash:lossless_{kind}")
+                    route_counts[f"bash_lossless_{kind}"] = (
+                        route_counts.get(f"bash_lossless_{kind}", 0) + 1
                     )
                     if collect_diagnostics:
-                        _diag[i] = "compressed:bash_lossless_search"
+                        _diag[i] = f"compressed:bash_lossless_{kind}"
                     continue
 
                 # Small shell results stay verbatim (#3590). A short `ls`,
@@ -7973,7 +8232,9 @@ class ContentRouter(Transform):
         minified = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
         return minified if len(minified) < len(content) else None
 
-    def _bash_search_fold(self, tool_name: str, tool_id: str, content: Any) -> str | None:
+    def _bash_search_fold(
+        self, tool_name: str, tool_id: str, content: Any
+    ) -> tuple[str, str] | None:
         """Byte-lossless fold for a read-only search run through a shell tool.
 
         ``bash`` is not excluded, so its output normally takes the lossy strategy
@@ -7985,22 +8246,33 @@ class ContentRouter(Transform):
         gated command (``grep -l`` path-lists, ``grep -c`` counts) simply falls
         through to the normal path with no accuracy risk.
 
-        Returns the folded text (smaller, recoverable) or ``None`` to fall through.
+        A file listing with Windows paths is folded here too, because only the
+        command tells it from other text with backslashes (a list of regexes).
+
+        Returns the folded text (smaller, recoverable) and the kind of fold, or
+        ``None`` to fall through.
         """
         if not isinstance(content, str) or len(content) < 200:
             return None
         if tool_name.lower() not in self.config.bash_tool_names:
             return None
         command = self._tool_call_commands.get(tool_id, "")
-        if not command or not _bash_command_is_search(command, self.config.bash_search_commands):
+        if not command:
             return None
         try:
             from .lossless_compaction import compact_lossless
 
-            folded = compact_lossless(content, "search")
+            if _bash_command_is_search(command, self.config.bash_search_commands):
+                folded = compact_lossless(content, "search")
+                if len(folded) < len(content):
+                    return folded, "search"
+            if "\\" in content and _bash_command_lists_files(command):
+                folded = compact_lossless(content, "paths", listing=True)
+                if len(folded) < len(content):
+                    return folded, "paths"
         except Exception:  # noqa: BLE001
             return None
-        return folded if len(folded) < len(content) else None
+        return None
 
     def _content_cache_key(
         self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
@@ -8540,20 +8812,19 @@ class ContentRouter(Transform):
                 # instead of taking the lossy strategy path.
                 bash_folded = self._bash_search_fold(tool_name, tool_use_id, tool_text)
                 if bash_folded is not None:
+                    folded, kind = bash_folded
                     new_blocks.append(
                         {
                             **block,
                             "content": (
-                                [{"type": "text", "text": bash_folded}]
-                                if _tr_list_form
-                                else bash_folded
+                                [{"type": "text", "text": folded}] if _tr_list_form else folded
                             ),
                         }
                     )
-                    transforms_applied.append("router:bash:lossless_search")
+                    transforms_applied.append(f"router:bash:lossless_{kind}")
                     if route_counts is not None:
-                        route_counts["bash_lossless_search"] = (
-                            route_counts.get("bash_lossless_search", 0) + 1
+                        route_counts[f"bash_lossless_{kind}"] = (
+                            route_counts.get(f"bash_lossless_{kind}", 0) + 1
                         )
                     any_compressed = True
                     continue
