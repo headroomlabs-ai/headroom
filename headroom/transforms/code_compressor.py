@@ -2561,6 +2561,20 @@ class CodeAwareCompressor(Transform):
                                 _char_col(closing_line, semicolon.end_point[1]),
                             )
                         ]
+                elif (
+                    owns_terminator
+                    and not _is_top_level(node)
+                    and node.end_point[0] == body_end_line
+                ):
+                    # No `;`: in a body the comments after the `}` still stay
+                    # with the member (`} // inner namespace`); nothing else
+                    # emits them. A wrapper that holds this class owns them
+                    # instead (`owns_terminator=False`).
+                    closing_text = closing_line[
+                        : _trailing_comment_end(
+                            node, closing_line, _char_col(closing_line, node.end_point[1])
+                        )
+                    ]
                 if closing_text.strip():
                     result_parts.append(closing_text)
         elif after_lines:
