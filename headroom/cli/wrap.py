@@ -3363,15 +3363,18 @@ def _codex_url_port(url: str) -> int | None:
     return {"http": 80, "https": 443}.get(parts.scheme)
 
 
-def _codex_headroom_proxy_ports(port: int, environ: Mapping[str, str]) -> set[int]:
+def _codex_headroom_proxy_ports(port: int) -> set[int]:
     """Ports Headroom serves its Codex route on.
 
-    This wrap's port, ``HEADROOM_PORT``, the default port and the ports
-    recorded by ``headroom init`` and persistent installs.
+    This wrap's port, the operator's ``HEADROOM_PORT``, the default port and
+    the ports recorded by ``headroom init`` and persistent installs.
+    The child environment already has ``HEADROOM_PORT`` set to this wrap's
+    port by ``_launch_tool``, so the operator's value is read from this
+    process's own environment.
     """
     from headroom.cli.port_discovery import DEFAULT_PROXY_PORT, _manifest_ports, default_port
 
-    return {port, default_port(environ), DEFAULT_PROXY_PORT, *_manifest_ports(None)}
+    return {port, default_port(), DEFAULT_PROXY_PORT, *_manifest_ports(None)}
 
 
 def _codex_marked_route_is_ours(
@@ -3381,30 +3384,33 @@ def _codex_marked_route_is_ours(
 
     Headroom writes the same proxy URL to the table and to the root
     ``openai_base_url``. The table is ours when it names this wrap's own
-    port or still equals that root URL. Otherwise an exact
-    ``HEADROOM_ALLOWED_BASE_URLS`` origin for its port marks the operator's
-    gateway. The root key belongs to the built-in provider and is edited on
-    its own, so a root that differs proves nothing either way: the table is
-    then ours on a port Headroom recorded, or while a Headroom proxy answers
-    on it (``wrap codex --prepare-only --port N`` records no port).
+    port or still equals that root URL. The root key belongs to the built-in
+    provider and is edited on its own, so a root that differs proves nothing
+    either way. The table is then ours while a Headroom proxy answers
+    ``/livez`` on its port (``wrap codex --prepare-only --port N`` records no
+    port). Without that live answer, an exact ``HEADROOM_ALLOWED_BASE_URLS``
+    origin for its port marks the operator's gateway, and otherwise a port
+    Headroom recorded keeps the table ours. The live answer outranks the
+    allowlist because it is the only signal that tells a running Headroom
+    proxy from a gateway when the allowlist and the recorded ports disagree.
     """
     from headroom.cli.port_discovery import discovery_enabled, probe_headroom_proxy
 
     try:
-        host = urllib.parse.urlsplit(url.strip()).hostname
+        parts = urllib.parse.urlsplit(url.strip())
     except ValueError:
         return False
     url_port = _codex_url_port(url)
-    if host != "127.0.0.1" or url_port is None:
+    # Headroom's route is plain HTTP; never probe an HTTPS gateway over HTTP.
+    if parts.scheme != "http" or parts.hostname != "127.0.0.1" or url_port is None:
         return False
     if url_port == port:
         return True
     if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
         return True
     allow = allowlisted_destinations(environ=environ)
-    if allow is not None and ("http", "127.0.0.1", url_port) in allow[1]:
-        return False
-    if url_port in _codex_headroom_proxy_ports(port, environ):
+    exact = allow is not None and ("http", "127.0.0.1", url_port) in allow[1]
+    if not exact and url_port in _codex_headroom_proxy_ports(port):
         return True
     return discovery_enabled(environ) and probe_headroom_proxy(url_port)
 
