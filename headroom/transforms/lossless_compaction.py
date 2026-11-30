@@ -243,7 +243,8 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     the input can ask for any amount of output. With ``max_chars`` set, an
     expansion that would take the output past it raises before allocating.
     Runs in Rust, whose bound is in bytes: for non-ASCII text the bound is
-    widened to ``4 * max_chars`` (a character is at most four UTF-8 bytes).
+    widened to ``4 * max_chars`` (a character is at most four UTF-8 bytes),
+    which caps the allocation, and the character count is checked after.
     Only ASCII-digit counts that fit a machine word are markers; any other
     ``... (repeated N times)`` line is ordinary text and kept as is.
     """
@@ -254,7 +255,7 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     else:
         limit = max_chars if text.isascii() else 4 * max_chars
     expanded = lossless_expand_runs(text, limit)
-    if expanded is None:
+    if expanded is None or (max_chars is not None and len(expanded) > max_chars):
         raise _ExpansionLimitExceeded(
             "Lossless inverse would exceed its size limit",
             details={"max_chars": max_chars},

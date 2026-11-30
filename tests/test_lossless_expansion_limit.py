@@ -113,6 +113,15 @@ def test_inverses_hold_max_chars_exactly(trailing: str) -> None:
             inverse(text, max_chars=len(text) - 1)
 
 
+def test_non_ascii_run_expansion_holds_max_chars() -> None:
+    # Ten characters but fifteen bytes: within the widened byte bound, over the
+    # character limit.
+    text = "é\n... (repeated 5 times)\n"
+    assert expand_runs(text, max_chars=10) == "é\n" * 5
+    with pytest.raises(CompressionError):
+        expand_runs(text, max_chars=6)
+
+
 def test_config_fold_kept_when_run_collapse_lengthens_short_lines() -> None:
     value = "x" * 40
     stanza = f"name: {value}\nvalue: {value}\nother: {value}\n"
