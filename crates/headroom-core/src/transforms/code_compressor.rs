@@ -2491,6 +2491,8 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             .collect();
         let r = eager().compress_with(&code, Some("python"), "");
         assert_eq!(r.compressed, code);
+        // Declined as invalid input, not merely by the size guard.
+        assert!(!r.syntax_valid);
     }
 
     #[test]
