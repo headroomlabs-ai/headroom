@@ -461,6 +461,18 @@ const COMMENT_NODE_TYPES: &[&str] = &["comment", "line_comment", "block_comment"
 /// attributes: `#[derive(...)]`, `#[cfg(...)]`).
 const ATTACHED_NODE_TYPES: &[&str] = &["attribute_item"];
 
+/// Whether a body's last token, ignoring trailing comments, is `}`.
+/// Mirrors `_ends_with_closing_brace`.
+fn ends_with_closing_brace(body_node: Node) -> bool {
+    let mut cursor = body_node.walk();
+    let children: Vec<Node> = body_node.children(&mut cursor).collect();
+    children
+        .iter()
+        .rev()
+        .find(|c| !COMMENT_NODE_TYPES.contains(&c.kind()))
+        .is_some_and(|c| c.kind() == "}")
+}
+
 fn is_comment(node: Node) -> bool {
     COMMENT_NODE_TYPES.contains(&node.kind())
 }
@@ -2032,9 +2044,13 @@ impl<'a> Ctx<'a> {
                 opening_brace_line = Some(body_lines[0]);
                 body_lines = body_lines[1..].to_vec();
             }
+            // The parsed `}` also finds the closer when a comment follows it
+            // on its row (`} // end work`, `return t; } // done`); the grammar
+            // puts such a comment inside the body, after the `}`.
             if body_lines
                 .last()
                 .is_some_and(|l| l.trim_end().ends_with('}'))
+                || (!body_lines.is_empty() && ends_with_closing_brace(body_node))
             {
                 closing_brace_line = Some(body_lines[body_lines.len() - 1]);
                 body_lines = body_lines[..body_lines.len() - 1].to_vec();
@@ -2131,6 +2147,31 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             body_stmts.push((child.start_position().row, child.end_position().row));
+        }
+
+        // A statement on the signature row (`work() { this.start();`) is
+        // already in the signature line, and one on the closing-brace row
+        // (`return t; }`) in the closing line: keep only their other rows.
+        // Mirrors the Python clipping.
+        if brace_in_signature || closing_brace_line.is_some() {
+            let first_free = if brace_in_signature {
+                body_start_line + 1
+            } else {
+                0
+            };
+            let last_free = if closing_brace_line.is_some() {
+                body_end_line.checked_sub(1)
+            } else {
+                Some(body_end_line)
+            };
+            body_stmts = body_stmts
+                .into_iter()
+                .filter_map(|(s_row, e_row)| {
+                    let s_row = s_row.max(first_free);
+                    let e_row = e_row.min(last_free?);
+                    (s_row <= e_row).then_some((s_row, e_row))
+                })
+                .collect();
         }
 
         // Statements can share a physical line (`a = 1; b = 2`): merge
@@ -2282,7 +2323,15 @@ impl<'a> Ctx<'a> {
         let mut groups: Vec<(Vec<Node>, usize, usize)> = Vec::new();
         let mut bcursor = body_node.walk();
         for child in body_node.children(&mut bcursor) {
-            if !child.is_named() {
+            // A `;` on a row of its own separates members (`x = 1` / `;` /
+            // `["y"] = 2;`): dropping its row joins the next member onto the
+            // previous initializer. A `;` on a member's row is emitted with it.
+            if !child.is_named()
+                && (child.kind() != ";"
+                    || groups
+                        .last()
+                        .is_some_and(|g| child.start_position().row <= g.2))
+            {
                 continue;
             }
             let (first, last) = rows(child);
@@ -3408,6 +3457,80 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         let function = out.find("export function f").unwrap();
         let class = out.find("export class C").unwrap();
         assert!(import < function && function < class, "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `METHOD_EDGE_ROWS` in
+    /// tests/test_code_compressor_export_class.py: rows a method shares with
+    /// its braces are emitted once and the closer is found behind a comment.
+    #[test]
+    fn method_rows_shared_with_braces_compress() {
+        let other = format!(
+            "\nexport function other(): number {{\n  let t = 0;\n{}\n  return t;\n}}\n",
+            export_steps()
+        );
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n{} // end work\n}}\n{other}",
+                    ts_method().trim_end()
+                ),
+                "  } // end work",
+            ),
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n  a(): number {{ this.start();\n    let t = 0;\n{}\n    return t;\n  }}\n}}\n{other}",
+                    export_steps()
+                ),
+                "  a(): number { this.start();",
+            ),
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n  a(): number {{\n    let t = 0;\n{}\n    return t; }}\n}}\n",
+                    export_steps()
+                ),
+                "    return t; }",
+            ),
+            (
+                "java",
+                format!(
+                    "public class A {{\n  int f() {{ int t = 0;\n{}\n    return t; }} // done\n}}\n",
+                    export_steps()
+                ),
+                "    return t; } // done",
+            ),
+        ];
+        for (lang, code, line) in cases {
+            let r = compress_as(&code, lang);
+            let out = &r.compressed;
+            assert!(out.contains("// ["), "[{line}] {out}");
+            assert_eq!(
+                out.lines().filter(|l| *l == line).count(),
+                1,
+                "[{line}] {out}"
+            );
+            assert!(
+                r.compression_ratio < 0.5,
+                "[{line}] {}",
+                r.compression_ratio
+            );
+            assert!(parses(out, lang), "[{line}] output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_standalone_semicolon_between_fields_is_kept`.
+    #[test]
+    fn standalone_semicolon_between_fields_is_kept() {
+        let code = format!(
+            "export class C {{\n  x = 1\n  ;\n  [\"y\"] = 2;\n{}}}\n",
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert!(out.contains("  x = 1\n  ;\n  [\"y\"] = 2;"), "{out}");
         assert!(parses(&out, "typescript"));
     }
 
