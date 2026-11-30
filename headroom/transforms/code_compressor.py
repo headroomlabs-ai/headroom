@@ -2647,9 +2647,12 @@ class CodeAwareCompressor(Transform):
             # indentation included; keep that indentation once.
             prefix = prefix.rstrip(" \t")
         suffix = _slice_code_bytes(code, inner.end_byte, node.end_byte)
-        if not _is_top_level(node):
+        if wraps_class and not _is_top_level(node):
             # In a body the comments after the wrapper stay with it, as they
-            # do for any member (`} /* note */; // why`).
+            # do for any member (`} /* note */; // why`). Only a held class
+            # leaves them to the wrapper: a held function keeps its own
+            # trailing comments (`_get_exact_node_lines`), so appending them
+            # here would repeat them.
             last_line = code.split("\n")[node.end_point[0]]
             end_col = _char_col(last_line, node.end_point[1])
             suffix += last_line[end_col : _trailing_comment_end(node, last_line, end_col)]
