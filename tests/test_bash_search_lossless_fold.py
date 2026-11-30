@@ -586,6 +586,12 @@ _LISTING_COMMANDS = [
     "rg --files | tail -20",
     "rg --files | sort -k 2 -n | tail -n 5",  # a number as the value of a count option
     "rg --files | uniq -f 1",
+    "rg --files | head --lines 120",  # its long form
+    "rg --files | head -qn 120",  # a short group ending in it
+    "rg --files | tail --bytes 4096 | sort --key 2 | uniq --skip-fields 1",
+    "rg --files | sort -t , -k 2 -rV | uniq -i",  # an option value need not be a number
+    "rg --files | tail -n +2 | head -n -5",
+    "rg --files | head --lin 20",  # a unique prefix of a long option, as GNU allows
     "Get-ChildItem -Recurse -Name | Sort-Object -Top 10",
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
@@ -626,6 +632,19 @@ _OTHER_COMMANDS = [
     "fd -HX cat",
     "rg --files | xargs cat",
     "rg --files | head -n 120 123",  # head prints the file named 123
+    "rg --files | head --lines 120 123",
+    "rg --files | head -qn 120 123",
+    "rg --files | head -nq 120",  # -n takes "q": 120 is a file
+    "rg --files | head -- 5",
+    "rg --files | sort --check 5",  # a long option is no group: --check takes no value
+    # Options that make a row filter read a file, or print something else.
+    "rg --files | sort --files0-from=manifest",
+    "rg --files | sort --files0-from manifest",
+    "rg --files | sort -o out.txt",
+    "rg --files | sort --debug",
+    "rg --files | uniq -c",
+    "Get-ChildItem -Name | Select-Object -ExpandProperty Length",
+    "Get-ChildItem -Name | Select-Object -First",  # no count given
     "rg --files | head 7",
     "rg --files | sort -n 5",  # sort's -n takes no value: 5 is a file
     "rg --files | uniq -c 3",
@@ -691,6 +710,7 @@ def test_ignores_commands_that_do_not_list_files(command) -> None:
         "Resolve-Path -Relative .\\crates\\*\\src\\*\\*.rs",
         "rg --files .\\crates\\",
         "bash -c 'rg --files crates |\n sort'",
+        "rg --files crates | head --lines 120",
     ],
 )
 def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer) -> None:
@@ -715,6 +735,7 @@ def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer)
         "rg --files | xargs cat",
         "rg --files |\n  xargs cat",
         "rg --files | head -n 120 123",
+        "rg --files | sort --files0-from=manifest",
         "rg --no-filename --regexp -legacy rules",
         "rg --no-filename foo rules # -l",
         "rg --no-filename --regexp \\\n  -legacy rules",

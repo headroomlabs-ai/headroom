@@ -1182,16 +1182,53 @@ _VALUE_FLAGS = {
         },
     ),
 }
-# Pipeline stages that pass rows through as they are, with the options that take a
-# number. Any other bare argument is a file the stage reads instead of the listing
-# (`head -n 120 123` prints the file `123`).
+# Pipeline stages that pass the listing's rows through, with the only options that keep
+# them reading stdin and printing rows, as getopt specs. Any other option (`sort
+# --files0-from=list`, `uniq -c`) or an operand (`head -n 120 123` prints the file 123)
+# and the stage prints something else.
+_HEAD_TAIL = ("n:c:qvz", ["lines=", "bytes=", "quiet", "silent", "verbose", "zero-terminated"])
 _ROW_FILTERS = {
-    "sort": frozenset({"-k"}),
-    "head": frozenset({"-n", "-c"}),
-    "tail": frozenset({"-n", "-c"}),
-    "uniq": frozenset({"-f", "-s", "-w"}),
-    "sort-object": frozenset({"-top", "-bottom"}),
-    "select-object": frozenset({"-first", "-last", "-skip", "-skiplast", "-index"}),
+    "head": _HEAD_TAIL,
+    "tail": _HEAD_TAIL,
+    "sort": (
+        "bdfghiMnRrsuVk:t:S:",
+        [
+            "ignore-leading-blanks",
+            "dictionary-order",
+            "ignore-case",
+            "general-numeric-sort",
+            "human-numeric-sort",
+            "ignore-nonprinting",
+            "month-sort",
+            "numeric-sort",
+            "random-sort",
+            "reverse",
+            "version-sort",
+            "stable",
+            "unique",
+            "key=",
+            "field-separator=",
+            "buffer-size=",
+            "parallel=",
+        ],
+    ),
+    "uniq": (
+        "dDuif:s:w:",
+        [
+            "repeated",
+            "all-repeated",
+            "unique",
+            "ignore-case",
+            "skip-fields=",
+            "skip-chars=",
+            "check-chars=",
+        ],
+    ),
+}
+# PowerShell's row filters: switches, and parameters that take a value.
+_PS_ROW_FILTERS = {
+    "sort-object": ({"-descending", "-unique", "-casesensitive", "-stable"}, {"-top", "-bottom"}),
+    "select-object": ({"-unique"}, {"-first", "-last", "-skip", "-skiplast", "-index"}),
 }
 # Everything in a masked command but the characters that split it into commands.
 _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
@@ -1237,7 +1274,7 @@ def _bash_command_lists_files(command: str) -> bool:
         prog = prog.lower()
         if prog == "resolve-path":
             relative = any(arg.lower() == "-relative" for arg in args)
-        elif prog not in _ROW_FILTERS or not _only_options(args, _ROW_FILTERS[prog]):
+        elif not _passes_rows(prog, args):
             return False
     prog, rest = _bash_program(stages[0])
     prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
@@ -1270,15 +1307,30 @@ def _bash_command_lists_files(command: str) -> bool:
     return False
 
 
-def _only_options(args: list[str], numeric: frozenset[str]) -> bool:
-    """True when ``args`` are options, with a bare number only as the value of one of
-    the ``numeric`` options (``head -n 20``), never as a file (``head -n 20 7``)."""
-    after = ""
-    for arg in map(str.lower, args):
-        if not (arg.startswith("-") or (arg.isdigit() and after in numeric)):
-            return False
-        after = arg
-    return True
+def _passes_rows(prog: str, args: list[str]) -> bool:
+    """True when the stage ``prog args`` reads its rows from stdin and prints them: a
+    row filter with only the options in ``_ROW_FILTERS`` and no operand."""
+    if prog in _PS_ROW_FILTERS:
+        switches, valued = _PS_ROW_FILTERS[prog]
+        words = [arg.lower() for arg in args]
+        i = 0
+        while i < len(words):
+            if words[i] in valued and i + 1 < len(words):
+                i += 2
+            elif words[i] in switches:
+                i += 1
+            else:
+                return False
+        return True
+    if prog not in _ROW_FILTERS:
+        return False
+    if prog in ("head", "tail"):  # the old count form: `tail -20`
+        args = [f"-n{arg[1:]}" if re.fullmatch(r"-\d+", arg) else arg for arg in args]
+    try:
+        _, operands = getopt.gnu_getopt(args, *_ROW_FILTERS[prog])
+    except getopt.GetoptError:
+        return False
+    return not operands
 
 
 def _has_flag(args: list[str], tool: str, letters: str, names: set[str]) -> bool:
