@@ -3831,6 +3831,26 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
     }
 
+    /// Mirrors `test_long_function_template_with_comment_after_brace_compresses_once`:
+    /// the template's own body is truncated, the comment after its `}` stays
+    /// once and the namespace keeps its closing brace.
+    #[test]
+    fn long_function_template_with_comment_after_brace_compresses_once() {
+        let code = format!(
+            "namespace n {{\ntemplate <class T> int big(T v) {{\n{}\n    return 1;\n}} // done\n}}\n",
+            body("    step({i});", 40)
+        );
+        let r = compress_as(&code, "cpp");
+        let out = &r.compressed;
+        assert!(r.compression_ratio < 0.5, "{out}");
+        assert!(out.contains("// ["), "{out}");
+        assert!(!out.contains("step(30);"), "{out}");
+        assert!(out.lines().any(|l| l == "} // done"), "{out}");
+        assert_eq!(out.matches("// done").count(), 1, "{out}");
+        assert!(out.trim_end().ends_with('}'), "{out}");
+        assert!(parses(out, "cpp"), "output does not parse:\n{out}");
+    }
+
     #[test]
     fn rust_attribute_stays_on_its_one_line_module() {
         let code = format!(
