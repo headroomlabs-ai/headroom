@@ -46,6 +46,11 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 /// Supported programming languages. `value()` matches the Python
 /// `CodeLanguage` enum `.value` strings (used in the serialized result).
+///
+/// `Perl`, `Csharp`, `Php` and `Bash` are recognized (detection, hints) but
+/// have no grammar in this port: Perl and Bash are returned unchanged exactly
+/// as the Python reference does, and C#/PHP fall back to passthrough because
+/// their tree-sitter grammars are not linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeLanguage {
     Python,
@@ -56,6 +61,10 @@ pub enum CodeLanguage {
     Java,
     C,
     Cpp,
+    Perl,
+    Csharp,
+    Php,
+    Bash,
     Unknown,
 }
 
@@ -70,13 +79,17 @@ impl CodeLanguage {
             CodeLanguage::Java => "java",
             CodeLanguage::C => "c",
             CodeLanguage::Cpp => "cpp",
+            CodeLanguage::Perl => "perl",
+            CodeLanguage::Csharp => "csharp",
+            CodeLanguage::Php => "php",
+            CodeLanguage::Bash => "bash",
             CodeLanguage::Unknown => "unknown",
         }
     }
 
-    /// Parse from a lowercase language name. `None` for unrecognized
-    /// (Python raises `ValueError`; callers that need that semantics check
-    /// for `None`).
+    /// Parse from a canonical lowercase language name (the `value()`
+    /// strings). `None` for anything else; see [`coerce_language`] for
+    /// aliases and fence tags.
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s {
             "python" => CodeLanguage::Python,
@@ -87,12 +100,17 @@ impl CodeLanguage {
             "java" => CodeLanguage::Java,
             "c" => CodeLanguage::C,
             "cpp" => CodeLanguage::Cpp,
+            "perl" => CodeLanguage::Perl,
+            "csharp" => CodeLanguage::Csharp,
+            "php" => CodeLanguage::Php,
+            "bash" => CodeLanguage::Bash,
             "unknown" => CodeLanguage::Unknown,
             _ => return None,
         })
     }
 
-    /// The tree-sitter grammar for this language, or `None` for `Unknown`.
+    /// The tree-sitter grammar for this language, or `None` when this port
+    /// links no grammar for it.
     fn grammar(self) -> Option<Language> {
         Some(match self {
             CodeLanguage::Python => tree_sitter_python::LANGUAGE.into(),
@@ -103,8 +121,35 @@ impl CodeLanguage {
             CodeLanguage::Java => tree_sitter_java::LANGUAGE.into(),
             CodeLanguage::C => tree_sitter_c::LANGUAGE.into(),
             CodeLanguage::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            CodeLanguage::Unknown => return None,
+            CodeLanguage::Perl
+            | CodeLanguage::Csharp
+            | CodeLanguage::Php
+            | CodeLanguage::Bash
+            | CodeLanguage::Unknown => return None,
         })
+    }
+}
+
+/// Map a language hint or markdown fence tag to a [`CodeLanguage`].
+/// Mirrors Python `coerce_language`: canonical names and common aliases
+/// (`js`/`ts`/`py`/`sh`...) map to their language; anything else is
+/// `Unknown`, so the caller falls back to content detection.
+pub fn coerce_language(value: &str) -> CodeLanguage {
+    let key = value.trim().to_lowercase();
+    if let Some(lang) = CodeLanguage::from_name(&key) {
+        return lang;
+    }
+    match key.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "node" => CodeLanguage::Javascript,
+        "ts" | "tsx" => CodeLanguage::Typescript,
+        "py" | "python3" => CodeLanguage::Python,
+        "golang" => CodeLanguage::Go,
+        "rs" => CodeLanguage::Rust,
+        "c++" | "cxx" | "cc" | "hpp" => CodeLanguage::Cpp,
+        "pl" => CodeLanguage::Perl,
+        "phtml" | "php5" | "php7" | "php8" => CodeLanguage::Php,
+        "shell" | "sh" | "zsh" | "shellscript" => CodeLanguage::Bash,
+        _ => CodeLanguage::Unknown,
     }
 }
 
@@ -265,7 +310,11 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: None,
         },
-        CodeLanguage::Unknown => return None,
+        CodeLanguage::Perl
+        | CodeLanguage::Csharp
+        | CodeLanguage::Php
+        | CodeLanguage::Bash
+        | CodeLanguage::Unknown => return None,
     })
 }
 
@@ -620,7 +669,9 @@ mod prefilter {
     use super::CodeLanguage;
 
     /// (language, patterns) in the Python `_LANGUAGE_PREFILTER` insertion
-    /// order — that order is the stable tie-break for detection.
+    /// order — that order is the stable tie-break for detection. Leading
+    /// indentation is `[^\S\n]*` (whitespace except newline), as in the
+    /// reference, so a line-anchored match never spans blank lines.
     pub fn patterns() -> &'static [(CodeLanguage, Vec<Regex>)] {
         static P: OnceLock<Vec<(CodeLanguage, Vec<Regex>)>> = OnceLock::new();
         P.get_or_init(|| {
@@ -629,64 +680,106 @@ mod prefilter {
                 (
                     CodeLanguage::Python,
                     vec![
-                        c(r"(?m)^\s*(def|class|import|from|async def)\s+\w+"),
-                        c(r"(?m)^\s*@\w+"),
-                        c(r#"(?m)^\s*""""#),
-                        c(r"(?m)^\s*if __name__\s*=="),
+                        c(r"(?m)^[^\S\n]*(def|class|import|from|async def)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*@\w+"),
+                        c(r#"(?m)^[^\S\n]*""""#),
+                        c(r"(?m)^[^\S\n]*if __name__\s*=="),
                     ],
                 ),
                 (
                     CodeLanguage::Javascript,
                     vec![
-                        c(r"(?m)^\s*(function|const|let|var|class|export)\s+\w+"),
-                        c(r"(?m)^\s*async\s+(function|=>)"),
-                        c(r"(?m)^\s*module\.exports"),
-                        c(r#"(?m)^\s*(import|export)\s+.*\s+from\s+['"]"#),
+                        c(r"(?m)^[^\S\n]*(function|const|let|var|class|export)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*async\s+(function|=>)"),
+                        c(r"(?m)^[^\S\n]*module\.exports"),
+                        c(r#"(?m)^[^\S\n]*(import|export)\s+.*\s+from\s+['"]"#),
                     ],
                 ),
                 (
                     CodeLanguage::Typescript,
                     vec![
-                        c(r"(?m)^\s*(interface|type|enum|namespace)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(interface|type|enum|namespace)\s+\w+"),
                         c(r"(?m):\s*(string|number|boolean|any|void|Promise)\b"),
                     ],
                 ),
                 (
                     CodeLanguage::Go,
                     vec![
-                        c(r"(?m)^\s*(func|type|package|import)\s+"),
-                        c(r"(?m)^\s*func\s+\([^)]+\)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(func|type|package|import)\s+"),
+                        c(r"(?m)^[^\S\n]*func\s+\([^)]+\)\s+\w+"),
                         c(r"(?m)\bstruct\s*\{"),
                     ],
                 ),
                 (
                     CodeLanguage::Rust,
                     vec![
-                        c(r"(?m)^\s*(fn|struct|enum|impl|mod|use|pub)\s+"),
-                        c(r"(?m)^\s*#\["),
+                        c(r"(?m)^[^\S\n]*(fn|struct|enum|impl|mod|use|pub)\s+"),
+                        c(r"(?m)^[^\S\n]*#\["),
                     ],
                 ),
                 (
                     CodeLanguage::Java,
                     vec![
-                        c(r"(?m)^\s*(public|private|protected)\s+(class|interface|enum)"),
-                        c(r"(?m)^\s*package\s+[\w.]+;"),
+                        c(r"(?m)^[^\S\n]*(public|private|protected)\s+(class|interface|enum)"),
+                        c(r"(?m)^[^\S\n]*package\s+[\w.]+;"),
                     ],
                 ),
                 (
                     CodeLanguage::C,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
-                        c(r"(?m)^\s*(int|void|char|float|double)\s+\w+\s*\("),
-                        c(r"(?m)^\s*typedef\s+"),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
+                        c(r"(?m)^[^\S\n]*(int|void|char|float|double)\s+\w+\s*\("),
+                        c(r"(?m)^[^\S\n]*typedef\s+"),
                     ],
                 ),
                 (
                     CodeLanguage::Cpp,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
                         c(r"(?m)\bnamespace\s+\w+"),
                         c(r"(?m)::\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Perl,
+                    vec![
+                        c(r"(?m)^[^\S\n]*(sub|package|use|require)\s+[\w:]+"),
+                        c(r"(?m)^[^\S\n]*(my|our|local)\s+[\$@%]"),
+                        c(r"(?m)[\$@%]\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Csharp,
+                    vec![
+                        c(r"(?m)^[^\S\n]*using\s+[\w.]+\s*;"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w.]+"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(public|private|protected|internal|sealed|static|abstract|partial)\s+",
+                            r"(class|struct|record|interface|enum)\b"
+                        )),
+                        c(r"(?m)\bget;\s*set;"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Php,
+                    vec![
+                        c(r"<\?php\b"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w\\]+\s*;"),
+                        c(r"(?m)^[^\S\n]*use\s+[\w\\]+(\s+as\s+\w+)?\s*;"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(?:(public|private|protected|static|abstract|final)[^\S\n]*)?",
+                            r"function\s+\w+\s*\("
+                        )),
+                        c(r"(?m)\$this->|->\w+\s*\("),
+                    ],
+                ),
+                (
+                    CodeLanguage::Bash,
+                    vec![
+                        c(r"(?m)^[^\S\n]*#!.*\b(?:bash|sh|zsh)\b"),
+                        c(r"(?m)^[^\S\n]*(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|select)\b"),
+                        c(r"(?m)^[^\S\n]*(?:export|source|shopt|declare|local|alias|set|readonly|typeset)\b"),
+                        c(r"(?m)\[\[.*\]\]|\$\{[^}]+\}|\$\([^)]+\)"),
                     ],
                 ),
             ]
@@ -747,8 +840,30 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         }
     }
 
+    // Disambiguation: PHP's sigil variables overlap Perl's prefilter; an
+    // explicit `<?php` open tag is unambiguous.
+    if get(&candidates, CodeLanguage::Php).is_some() && sample.contains("<?php") {
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
+    // Perl dominance guard: Perl is not compressed, so a Perl-looking input
+    // is Unknown rather than mis-detected as something that would be.
+    if let Some(perl_score) = get(&candidates, CodeLanguage::Perl) {
+        let best_non_perl = candidates
+            .iter()
+            .filter(|(l, _)| *l != CodeLanguage::Perl)
+            .map(|(_, s)| *s)
+            .max()
+            .unwrap_or(0);
+        if perl_score > best_non_perl {
+            return (CodeLanguage::Unknown, 0.0);
+        }
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
     // Phase 2: tree-sitter, fewest errors then most top-level children.
-    // (tree-sitter is always available in the Rust port.)
+    // Candidates without a linked grammar (C#, PHP, Bash) are skipped, as the
+    // reference skips a grammar its parser cannot load.
     let code_bytes_src = char_prefix(code, 10000);
     let mut best_lang = CodeLanguage::Unknown;
     let mut min_errors = i64::MAX;
@@ -848,33 +963,36 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0);
         }
 
-        // Detect or use specified language.
-        let (detected_lang, confidence) = if let Some(lang) = language {
-            match CodeLanguage::from_name(&lang.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else if let Some(hint) = &self.config.language_hint {
-            match CodeLanguage::from_name(&hint.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else {
-            detect_language(code)
+        // Detect or use the specified language. A hint may be an alias or
+        // unrecognized; unknown hints fall back to content detection.
+        let hint = language.filter(|l| !l.is_empty()).or(self
+            .config
+            .language_hint
+            .as_deref()
+            .filter(|l| !l.is_empty()));
+        let (detected_lang, confidence) = match hint.map(coerce_language) {
+            Some(lang) if lang != CodeLanguage::Unknown => (lang, 1.0),
+            _ => detect_language(code),
         };
 
-        // Unknown language → fallback (Kompress) or passthrough.
-        if detected_lang == CodeLanguage::Unknown {
-            // The Rust engine does not own the Kompress model, so this is
-            // always the passthrough branch (fixtures are recorded with
-            // fallback_to_kompress=False). The live-zone dispatcher leaves
-            // the declined block unchanged too: code is never handed to the
+        match detected_lang {
+            // Unknown → fallback (Kompress) or passthrough. The Rust engine
+            // does not own the Kompress model, and the live-zone dispatcher
+            // leaves a declined block unchanged: code is never handed to the
             // prose model, which drops keywords (#4214).
-            return CodeCompressionResult {
-                language: CodeLanguage::Unknown,
-                language_confidence: 0.0,
-                ..passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
-            };
+            CodeLanguage::Unknown => {
+                return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
+            }
+            // Perl's parser is quarantined; Perl is never rewritten.
+            // Bash control flow uses anonymous delimiters (`then`/`fi`,
+            // `do`/`done`) a generic reassembler cannot preserve, so shell is
+            // returned byte-for-byte. The reference validates it first; with
+            // no Bash grammar linked there is nothing to validate against,
+            // which it reports as valid too.
+            CodeLanguage::Perl | CodeLanguage::Bash => {
+                return passthrough_result(code, original_tokens, detected_lang, confidence)
+            }
+            _ => {}
         }
 
         // Parse + compress (tree-sitter always available here).
@@ -2092,5 +2210,50 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert_eq!(r.compressed, "def f(): pass"); // < min_tokens → passthrough
         assert_eq!(r.compression_ratio, 1.0);
         assert_eq!(r.language, CodeLanguage::Unknown);
+    }
+
+    // ─── Language hints and detection ported from the Python reference ──
+
+    fn eager() -> CodeAwareCompressor {
+        CodeAwareCompressor::new(CodeCompressorConfig {
+            min_tokens_for_compression: 1,
+            enable_ccr: false,
+            fallback_to_kompress: false,
+            ..CodeCompressorConfig::default()
+        })
+    }
+
+    /// A function long enough to be truncated at the default 5-line budget.
+    fn long_python_fn(name: &str) -> String {
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        format!("def {name}(x):\n{body}    return x\n")
+    }
+
+    #[test]
+    fn language_aliases_and_unknown_hints() {
+        let code = long_python_fn("f");
+        let r = eager().compress_with(&code, Some("py"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+        // An unrecognized hint falls back to detection instead of Unknown.
+        let r = eager().compress_with(&code, Some("text"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+    }
+
+    #[test]
+    fn shell_and_perl_are_returned_unchanged() {
+        let sh = "#!/bin/bash\nset -euo pipefail\nfor f in *.txt; do\n  if [ -s \"$f\" ]; then\n    echo \"$f\"\n  fi\ndone\n";
+        let r = eager().compress_with(sh, Some("sh"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh)
+        );
+        let pl = "use strict;\nmy $x = 1;\nsub add {\n  my ($a, $b) = @_;\n  return $a + $b;\n}\n";
+        let r = eager().compress_with(pl, Some("perl"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Perl, pl)
+        );
     }
 }
