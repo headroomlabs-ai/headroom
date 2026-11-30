@@ -45,6 +45,12 @@ pub trait TransformComparator {
         input: &serde_json::Value,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value>;
+
+    /// The output the Rust port must produce for a recorded Python output.
+    /// Identity unless the port deliberately departs from the reference.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        recorded.clone()
+    }
 }
 
 /// Compare a single fixture against a comparator and return an outcome.
@@ -72,11 +78,12 @@ pub fn compare_fixture(
     let actual_normalized: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&actual)?)
             .context("re-parsing comparator output through serde_json (f64 normalization)")?;
-    if actual_normalized == fixture.output {
+    let expected = comparator.expected_output(&fixture.output);
+    if actual_normalized == expected {
         Ok(ComparisonOutcome::Match)
     } else {
         Ok(ComparisonOutcome::Diff {
-            expected: serde_json::to_string_pretty(&fixture.output)?,
+            expected: serde_json::to_string_pretty(&expected)?,
             actual: serde_json::to_string_pretty(&actual_normalized)?,
         })
     }
@@ -710,6 +717,12 @@ pub struct CodeCompressorComparator;
 impl TransformComparator for CodeCompressorComparator {
     fn name(&self) -> &str {
         "code_aware_compressor"
+    }
+
+    /// The port never ships a rewrite that is not strictly shorter than
+    /// its input, unlike the reference.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        headroom_core::transforms::code_compressor::expected_parity_output(recorded)
     }
 
     fn run(
