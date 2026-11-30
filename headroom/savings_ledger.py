@@ -242,7 +242,10 @@ def _price_event(
     # every v1 and MCP-tool event means. `saved_compression` is still read when
     # present so an externally-written or older v2 line round-trips.
     tool_schema = min(_nonneg_int(event.get("saved_tool_schema", 0)), saved)
-    compression = _nonneg_int(event.get("saved_compression", saved - tool_schema))
+    replayed = min(_nonneg_int(event.get("saved_replayed", 0)), saved - tool_schema)
+    compression = max(
+        0, _nonneg_int(event.get("saved_compression", saved - tool_schema)) - replayed
+    )
     model = str(event.get("model") or UNKNOWN)
     provider = event.get("provider")
 
@@ -250,21 +253,25 @@ def _price_event(
         total = 0.0
         total_list = 0.0
         bases: list[str] = []
-        for tokens, region in (
-            (compression, Region.LIVE_ZONE),
-            (tool_schema, Region.PREFIX),
+        # A replayed token with no observed mix earns nothing: a cache read
+        # cannot be told from a re-write. It stays in the list figure.
+        for tokens, region, earns, priced_mix in (
+            (compression, Region.LIVE_ZONE, True, mix),
+            (tool_schema, Region.PREFIX, True, mix),
+            (replayed, Region.PREFIX, mix.has_signal(), mix.with_prefix_tokens(replayed)),
         ):
             if tokens <= 0:
                 continue
             priced = price_savings(
                 tokens,
                 model=model,
-                mix=mix,
+                mix=priced_mix,
                 region=region,
                 provider=provider,
                 fallback_rate_per_token=fallback_rate,
             )
-            total += priced.usd
+            if earns:
+                total += priced.usd
             total_list += priced.usd_list
             bases.append(priced.basis)
     except Exception as exc:  # pragma: no cover - defensive
@@ -298,6 +305,7 @@ def record_savings_event(
     # exactly the events it always did, priced at list and labelled as such.
     saved_compression: Any = None,
     saved_tool_schema: Any = None,
+    saved_replayed: Any = 0,
     cache_read_tokens: Any = 0,
     cache_write_tokens: Any = 0,
     cache_write_5m_tokens: Any = 0,
@@ -388,6 +396,11 @@ def record_savings_event(
     split = _coerce_split(saved, saved_compression, saved_tool_schema)
     if split is not None:
         event["saved_tool_schema"] = split[1]
+    # The share of ``saved`` an earlier turn of the conversation already
+    # removed: priced as cached prefix, and not compression of new input.
+    replayed = min(_nonneg_int(saved_replayed), saved)
+    if replayed:
+        event["saved_replayed"] = replayed
 
     # Short keys, and zero-valued ones omitted entirely. This file gets one line
     # per request and is capped at 1 MB before compaction, so field names and
@@ -692,7 +705,10 @@ def aggregate_savings(
         if event.get("new_input") is not None:
             try:
                 new_input = max(int(event.get("new_input") or 0), 0)
-                deferred = max(int(event.get("deferred", 0) or 0), 0)
+                # Replayed tokens are not compression of new input either.
+                deferred = max(int(event.get("deferred", 0) or 0), 0) + _nonneg_int(
+                    event.get("saved_replayed", 0)
+                )
             except (TypeError, ValueError):
                 new_input = None
 

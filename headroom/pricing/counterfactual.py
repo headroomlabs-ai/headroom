@@ -57,7 +57,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from typing import Any
@@ -173,6 +173,20 @@ class CacheMix:
     #: True when ``write_*`` was derived by Headroom rather than billed by the
     #: provider. Such writes are dropped entirely — see the class docstring.
     inferred_write: bool = False
+
+    def with_prefix_tokens(self, tokens: int) -> CacheMix:
+        """The mix this request would have reported with ``tokens`` more
+        cached-prefix content in it.
+
+        For content an earlier turn removed: had it stayed, a warm request
+        would have read it from cache on top of what it did read, so the
+        observed reads are not a cap on it. A request that read nothing is
+        cold, and the mix is returned unchanged: the content would have been
+        re-written, which the write and uncached buckets already price.
+        """
+        if self.read <= 0 or tokens <= 0:
+            return self
+        return replace(self, read=self.read + int(tokens))
 
     @classmethod
     def from_usage(

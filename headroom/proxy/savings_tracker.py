@@ -541,6 +541,7 @@ def estimate_request_savings_usd(
     model: str,
     *,
     compression_tokens_saved: int = 0,
+    replayed_tokens_saved: int = 0,
     tool_schema_tokens_saved: int = 0,
     output_tokens_saved: int = 0,
     output_tokens: int = 0,
@@ -564,6 +565,11 @@ def estimate_request_savings_usd(
     :mod:`headroom.pricing.counterfactual`):
 
     * ``compression`` — live-zone content, which was never a cache read.
+      ``replayed_tokens_saved`` is the share of ``compression_tokens_saved``
+      that an earlier turn of the same conversation already removed. It would
+      have sat in the cached prefix, so it is priced there against this
+      request's own cache mix. With no mix it earns nothing, because a read
+      cannot be told from a re-write.
     * ``tool_schema`` — prefix content, which on a warm turn was *entirely* a
       cache read.
 
@@ -613,11 +619,13 @@ def estimate_request_savings_usd(
         not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
-    def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
+    def _price(
+        tokens: Any, region: Region, *, long_tier: bool, priced_mix: CacheMix = mix
+    ) -> PricedSavings:
         return price_savings(
             max(_coerce_int(tokens), 0),
             model=model,
-            mix=mix,
+            mix=priced_mix,
             region=region,
             long_context=long_tier,
             provider=provider,
@@ -626,11 +634,19 @@ def estimate_request_savings_usd(
             fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
         )
 
+    compression_tokens = max(_coerce_int(compression_tokens_saved), 0)
+    replayed_tokens = min(max(_coerce_int(replayed_tokens_saved), 0), compression_tokens)
     compression = _price(
-        compression_tokens_saved, Region.LIVE_ZONE, long_tier=long_context or crossed
+        compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
     tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
-    compression_usd = compression.usd
+    replayed = _price(
+        replayed_tokens,
+        Region.PREFIX,
+        long_tier=long_context,
+        priced_mix=mix.with_prefix_tokens(replayed_tokens),
+    )
+    compression_usd = compression.usd + (replayed.usd if mix.has_signal() else 0.0)
     if crossed:
         compression_usd += long_context_premium_avoided_usd(
             model,
@@ -642,7 +658,7 @@ def estimate_request_savings_usd(
 
     return {
         "compression": compression_usd,
-        "compression_list": compression.usd_list,
+        "compression_list": compression.usd_list + replayed.usd_list,
         "tool_schema": tool_schema.usd,
         "tool_schema_list": tool_schema.usd_list,
         "output_shaping": _estimate_output_savings_usd(
@@ -656,6 +672,7 @@ def estimate_request_savings_usd(
         # had no mix to work with reports the weaker of the two.
         "basis": weakest_basis(
             compression.basis if compression.tokens else None,
+            replayed.basis if replayed.tokens else None,
             tool_schema.basis if tool_schema.tokens else None,
         ),
     }
