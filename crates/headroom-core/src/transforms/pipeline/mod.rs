@@ -59,7 +59,7 @@
 //! - [`reformats::TerminalText`] — drops what a terminal never shows
 //!   (colour, titles, `\r` progress redraws); contract: the
 //!   terminal-visible text is identical.
-//! - [`reformats::LineRuns`] — exact,
+//! - [`reformats::LineRuns`], [`reformats::SearchHeading`] — exact,
 //!   self-verified lossless folds.
 //!
 //! Offloads:
@@ -100,7 +100,7 @@ pub use config::{
 // docs for rationale.
 pub use offloads::{DiffNoise, DiffOffload, JsonOffload, LogOffload, ProseFieldOffload};
 pub use orchestrator::{CompressionPipeline, CompressionPipelineBuilder, PipelineResult};
-pub use reformats::{JsonMinifier, LineRuns, LogTemplate, TerminalText};
+pub use reformats::{JsonMinifier, LineRuns, LogTemplate, SearchHeading, TerminalText};
 pub use traits::{
     CompressionContext, OffloadOutput, OffloadTransform, ReformatOutput, ReformatTransform,
     TransformError,

@@ -6,7 +6,7 @@
 //! CCR involvement; no marker emission.
 //!
 //! Exactly reversible (each verifies its own inverse before returning):
-//! [`LineRuns`].
+//! [`LineRuns`], [`SearchHeading`].
 //!
 //! A normalisation whose contract is "the terminal-visible text is
 //! identical": [`TerminalText`].
@@ -14,10 +14,12 @@
 pub mod json_minifier;
 pub mod line_runs;
 pub mod log_template;
+pub mod search_heading;
 pub mod terminal_text;
 mod text_lines;
 
 pub use json_minifier::JsonMinifier;
 pub use line_runs::LineRuns;
 pub use log_template::LogTemplate;
+pub use search_heading::SearchHeading;
 pub use terminal_text::TerminalText;
