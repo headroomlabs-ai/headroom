@@ -4648,6 +4648,20 @@ class ContentRouter(Transform):
             or content.startswith("--- ")
         )
 
+    def _small_result_fold(self, content: Any) -> tuple[str, str] | None:
+        """The lossless fold of a small shell result kept off the lossy path.
+
+        The small-result floor (#3590) guards against lossy compression;
+        a lossless fold has no size floor, so it still applies, but only
+        when it is strictly smaller in tokens. ``None`` leaves it verbatim.
+        """
+        if not isinstance(content, str) or not content:
+            return None
+        folded, label = self._lossless_first(content, CompressionStrategy.PASSTHROUGH)
+        if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
+            return None
+        return folded, label
+
     def _has_lossless_fold(self, content: str) -> bool:
         """True if a byte/data-lossless fold shrinks ``content`` (any format).
 
@@ -7564,6 +7578,11 @@ class ContentRouter(Transform):
                 # structured, so the model treats it as data instead of
                 # retrying. Large build/test logs still take the lossy path.
                 if _is_small_shell_result(tool_name, content, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(content)
+                    if small_fold is not None:
+                        result_slots[i] = {**message, "content": small_fold[0]}
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
                     route_counts["shell_small_result"] = (
@@ -7579,6 +7598,11 @@ class ContentRouter(Transform):
             if role == "function":
                 function_name = message.get("name", "")
                 if _is_small_shell_result(function_name, content, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(content)
+                    if small_fold is not None:
+                        result_slots[i] = {**message, "content": small_fold[0]}
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
                     route_counts["shell_small_result"] = (
@@ -8896,6 +8920,21 @@ class ContentRouter(Transform):
                 # the string-form path above. Build/test logs above the floor
                 # still go through lossy compression.
                 if _is_small_shell_result(tool_name, tool_text, self.config.bash_tool_names):
+                    small_fold = self._small_result_fold(tool_text)
+                    if small_fold is not None:
+                        new_blocks.append(
+                            {
+                                **block,
+                                "content": (
+                                    [{"type": "text", "text": small_fold[0]}]
+                                    if _tr_list_form
+                                    else small_fold[0]
+                                ),
+                            }
+                        )
+                        transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        any_compressed = True
+                        continue
                     new_blocks.append(block)
                     transforms_applied.append("router:shell_small_result_verbatim")
                     if route_counts is not None:
