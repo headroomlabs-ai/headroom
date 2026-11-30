@@ -108,7 +108,58 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     );
     assert_eq!(small_store.len(), 0);
 
-    // 4. The kill switch turns every lossless reformat off.
+    // 4. NUL-separated names (`git ls-files -z`) are data, not terminal
+    //    decoration: they reach the provider unchanged.
+    let nul_list = "README.md\0Cargo.toml\0Cargo.lock\0AGENTS.md\0";
+    assert_eq!(run(nul_list, &InMemoryCcrStore::new()).0, None);
+
+    // 5. Grep: when the search compressor's rewrite grows the text (an
+    //    omission summary over few rows), the exact heading fold ships
+    //    instead of the full output.
+    let path = format!("src/{}/handler.rs", "deeply_nested_module_name/".repeat(3));
+    let grep: String = (1..=6).map(|n| format!("{path}:{n}:x\n")).collect();
+    assert_eq!(
+        detect_content_type(&grep).content_type,
+        ContentType::SearchResults
+    );
+    let (grep_out, action) = run(&grep, &InMemoryCcrStore::new());
+    assert!(
+        matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "search_heading",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    let heading: String = std::iter::once(format!("{path}\n"))
+        .chain((1..=6).map(|n| format!("{n}:x\n")))
+        .collect();
+    assert_eq!(grep_out.as_deref(), Some(heading.as_str()));
+
+    // 6. A short JSON array above the byte threshold, below SmartCrusher's
+    //    row minimum, still gets the verified csv-schema table.
+    let key = "p".repeat(60);
+    let rows: Vec<String> = (0..3)
+        .map(|i| format!("{{\"{key}\":\"{}\"}}", format!("value {i} ").repeat(13)))
+        .collect();
+    let array = format!("[{}]", rows.join(","));
+    assert!(array.len() > 512);
+    let (table, action) = run(&array, &InMemoryCcrStore::new());
+    assert!(
+        matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "csv_schema",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    assert_eq!(table.unwrap().matches(key.as_str()).count(), 1);
+
+    // 7. The kill switch turns every lossless reformat off.
     std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
     let (off_content, action) = run(&text, &InMemoryCcrStore::new());
     std::env::remove_var("HEADROOM_LOSSLESS_COMPACTION");

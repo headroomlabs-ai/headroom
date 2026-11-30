@@ -1723,7 +1723,7 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
         Default::default()
     };
     let Some((folded, strategy)) = pass.best else {
-        return dispatch_lossy(text, content_type);
+        return dispatch_lossy_or_table(text, content_type);
     };
     // Grep keeps its lossy SearchCompressor routing for now: lossless is
     // only its fallback when that compressor declines. Setting this to
@@ -1742,9 +1742,12 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
     match dispatch_lossy(base, content_type) {
         DispatchResult::NoOp { .. } => lossless(folded),
         // A lossy rewrite no smaller than the lossless one buys nothing
-        // for its retrieval marker.
+        // for its retrieval marker. Grep's compressor keeps first choice
+        // unless its rewrite grew the text (an omission summary on few
+        // rows), which the token gate would reject, losing the fold too.
         DispatchResult::Compressed { compressed, .. }
-            if !lossy_first && compressed.len() >= folded.len() =>
+            if compressed.len() >= folded.len()
+                && (!lossy_first || compressed.len() >= base.len()) =>
         {
             lossless(folded)
         }
@@ -1766,6 +1769,31 @@ fn lossless_below_threshold(
         return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
     }
     lossless_pass(text, content_type).best
+}
+
+/// [`dispatch_lossy`], with the verified csv-schema table for a JSON
+/// array the lossy arm left unchanged or only minified: SmartCrusher
+/// tries the table itself only from `min_items_to_analyze` rows.
+fn dispatch_lossy_or_table(text: &str, content_type: ContentType) -> DispatchResult {
+    let result = dispatch_lossy(text, content_type);
+    if content_type != ContentType::JsonArray || !lossless_compaction_enabled() {
+        return result;
+    }
+    let lossy_len = match &result {
+        DispatchResult::NoOp { .. } => text.len(),
+        DispatchResult::Compressed {
+            strategy: "json_minifier",
+            compressed,
+        } => compressed.len(),
+        _ => return result,
+    };
+    match csv_schema_table(text) {
+        Some(table) if table.len() < lossy_len => DispatchResult::Compressed {
+            strategy: STRATEGY_CSV_SCHEMA,
+            compressed: table,
+        },
+        _ => result,
+    }
 }
 
 /// The per-content-type compressor table behind [`dispatch_compressor`].
