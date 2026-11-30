@@ -2590,3 +2590,16 @@ def test_call_key_matches_the_suffix_scan_it_replaces():
     assert cc._make_omitted_comment("go", 3, "  ", "#", fresh) == (
         "  # [3 lines omitted; calls: load]"
     )
+
+
+def test_source_cache_is_dropped_after_compression():
+    # `_code_bytes` / `_code_lines` cache the file being compressed; an idle
+    # worker thread must not keep its last file alive.
+    code = "def f(x):\n" + "".join(f"    x = x + {i}\n" for i in range(40)) + "    return x\n"
+    compressor = cc.CodeAwareCompressor(
+        cc.CodeCompressorConfig(min_tokens_for_compression=1, enable_ccr=False)
+    )
+    result = compressor.compress(code, language="python")
+
+    assert result.compressed != code
+    assert not vars(cc._source_cache)

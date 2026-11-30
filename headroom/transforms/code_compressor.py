@@ -1636,6 +1636,26 @@ class CodeAwareCompressor(Transform):
         tokenizer: Tokenizer | None = None,
         recover_invalid_python_nodes: bool = False,
     ) -> tuple[str, CodeStructure, dict[str, float]]:
+        """`_compress_with_ast_body`, then drop the per-thread source cache.
+
+        `_code_bytes` / `_code_lines` cache the file being compressed; clearing
+        them here keeps an idle worker thread from holding its last file.
+        """
+        try:
+            return self._compress_with_ast_body(
+                code, language, context, tokenizer, recover_invalid_python_nodes
+            )
+        finally:
+            _clear_source_cache()
+
+    def _compress_with_ast_body(
+        self,
+        code: str,
+        language: CodeLanguage,
+        context: str,
+        tokenizer: Tokenizer | None = None,
+        recover_invalid_python_nodes: bool = False,
+    ) -> tuple[str, CodeStructure, dict[str, float]]:
         """Compress code using AST parsing with symbol importance analysis.
 
         Thread-safe: all mutable state is passed through parameters, not
@@ -2653,10 +2673,10 @@ class CodeAwareCompressor(Transform):
             # leaves them to the wrapper: a held function keeps its own
             # trailing comments (`_get_exact_node_lines`), so appending them
             # here would repeat them.
-            last_line = code.split("\n")[node.end_point[0]]
+            last_line = _code_lines(code)[node.end_point[0]]
             end_col = _char_col(last_line, node.end_point[1])
             suffix += last_line[end_col : _trailing_comment_end(node, last_line, end_col)]
-        first_line = code.split("\n")[node.start_point[0]]
+        first_line = _code_lines(code)[node.start_point[0]]
         indent = first_line[: _char_col(first_line, node.start_point[1])]
         if indent.strip():
             indent = ""
@@ -2963,6 +2983,11 @@ def _code_bytes(code: str) -> bytes:
     encoded = code.encode("utf-8")
     _source_cache.entry = (code, encoded)
     return encoded
+
+
+def _clear_source_cache() -> None:
+    """Drop this thread's cached source bytes and lines."""
+    _source_cache.__dict__.clear()
 
 
 def _code_lines(code: str) -> list[str]:
