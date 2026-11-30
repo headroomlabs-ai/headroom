@@ -1816,8 +1816,16 @@ class CodeAwareCompressor(Transform):
                                 owns_terminator=False,
                             )
                         else:
+                            # The export owns what follows the definition here
+                            # too (`export default class {} // note`).
                             compressed = self._compress_function_ast(
-                                child, code, language, lang_config, body_limits, analysis
+                                child,
+                                code,
+                                language,
+                                lang_config,
+                                body_limits,
+                                analysis,
+                                trailing_comments=False,
                             )
                         # Reconstruct export with compressed inner definition
                         export_prefix = _slice_code_bytes(code, node.start_byte, child.start_byte)
@@ -2091,11 +2099,17 @@ class CodeAwareCompressor(Transform):
         lang_config: LangConfig,
         body_limits: dict[str, int],
         analysis: _SymbolAnalysis,
+        *,
+        trailing_comments: bool = True,
     ) -> str:
         """Compress a function/class/impl block using AST body detection.
 
         Uses the AST to find the body node directly instead of string-scanning
         for '{' or ':'. Works for all languages via lang_config.body_node_types.
+
+        `trailing_comments=False` stops the output at the node's own end, for
+        a caller that copies what follows it (`export default class {} // c`
+        holds the comment as a child of the export, not of the class).
 
         Key insight: tree-sitter byte offsets may not include leading whitespace
         on the first line. We use LINE-based slicing from the original code to
@@ -2106,7 +2120,7 @@ class CodeAwareCompressor(Transform):
         # (methods inside classes).
         code_lines = _code_lines(code)
         start_row = node.start_point[0]
-        node_lines = _get_exact_node_lines(node, code_lines)
+        node_lines = _get_exact_node_lines(node, code_lines, trailing_comments=trailing_comments)
         node_text = "\n".join(node_lines)
 
         func_name = _get_definition_name(node)
@@ -2651,7 +2665,13 @@ class CodeAwareCompressor(Transform):
                             node, closing_line, _char_col(closing_line, node.end_point[1])
                         )
                     ]
-                if closing_text.strip():
+                header_row = body_end_line - node_start_line
+                if header_row < len(header_lines):
+                    # The body closes on a header row (`@sealed` / `class C {}
+                    # // note`): the header already holds that row whole, so
+                    # it gets the closing text in place and is emitted once.
+                    result_parts[header_row] = closing_text
+                elif closing_text.strip():
                     result_parts.append(closing_text)
                 result_parts.extend(tail_rows)
         elif after_lines:

@@ -1753,14 +1753,11 @@ impl<'a> Ctx<'a> {
     /// every sibling is emitted on its own, comments included, so the line is
     /// cut at the node's end; inside a class or module body a trailing
     /// comment stays, up to its own end. Mirrors `_get_exact_node_lines`.
-    fn exact_node_lines(&self, node: Node) -> Vec<String> {
-        self.exact_node_lines_with(node, None, true)
-    }
-
-    /// `exact_node_lines` with `end_node` (a sibling on the node's last row,
-    /// such as the `;` after a C++ class) moving the cut past that sibling,
-    /// and `trailing_comments: false` cutting at the end exactly, for a
-    /// caller that emits what follows itself.
+    ///
+    /// `end_node` (a sibling on the node's last row, such as the `;` after a
+    /// C++ class) moves the cut past that sibling, and `trailing_comments:
+    /// false` cuts at the end exactly, for a caller that emits what follows
+    /// itself.
     fn exact_node_lines_with(
         &self,
         node: Node,
@@ -1982,7 +1979,9 @@ impl<'a> Ctx<'a> {
                         // `compress_prefix_wrapper` does.
                         self.compress_class_ast_with(child, false)
                     } else {
-                        self.compress_function_ast(child)
+                        // The export owns what follows the definition here
+                        // too (`export default class {} // note`).
+                        self.compress_function_ast_with(child, false)
                     };
                     let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                     let export_suffix = &self.code[child.end_byte()..node.end_byte()];
@@ -2106,8 +2105,16 @@ impl<'a> Ctx<'a> {
 
     /// Compress a function/method body. Mirrors `_compress_function_ast`.
     fn compress_function_ast(&self, node: Node) -> String {
+        self.compress_function_ast_with(node, true)
+    }
+
+    /// `compress_function_ast` with `trailing_comments: false` stopping the
+    /// output at the node's own end, for a caller that copies what follows it
+    /// (`export default class {} // c` holds the comment as a child of the
+    /// export, not of the class). Mirrors the Python keyword.
+    fn compress_function_ast_with(&self, node: Node, trailing_comments: bool) -> String {
         let start_row = node.start_position().row;
-        let node_lines_owned = self.exact_node_lines(node);
+        let node_lines_owned = self.exact_node_lines_with(node, None, trailing_comments);
         let node_lines: Vec<&str> = node_lines_owned.iter().map(|s| s.as_str()).collect();
         let node_text = node_lines.join("\n");
 
@@ -2636,7 +2643,13 @@ impl<'a> Ctx<'a> {
                     );
                     closing_text = closing_line.chars().take(end_col).collect();
                 }
-                if !closing_text.trim().is_empty() {
+                let header_row = body_end_line - node_start_line;
+                if header_row < header_lines.len() {
+                    // The body closes on a header row (`@sealed` / `class C {}
+                    // // note`): the header already holds that row whole, so
+                    // it gets the closing text in place and is emitted once.
+                    result_parts[header_row] = closing_text;
+                } else if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
                 }
                 result_parts.extend(tail_rows);
@@ -2676,8 +2689,8 @@ impl<'a> Ctx<'a> {
             // In a body the comments after the wrapper stay with it, as they
             // do for any member (`} /* note */; // why`). Only a held class
             // leaves them to the wrapper: a held function keeps its own
-            // trailing comments (`exact_node_lines`), so appending them here
-            // would repeat them.
+            // trailing comments (`exact_node_lines_with`), so appending them
+            // here would repeat them.
             let last_line = self.code_lines[node.end_position().row];
             let end_col = char_col(last_line, node.end_position().column);
             let comments_end = trailing_comment_end(node, last_line, end_col);
@@ -4194,6 +4207,89 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(out.contains(&format!("}} {comment}")), "{out}");
             assert!(parses(&out, "typescript"), "output does not parse:\n{out}");
+        }
+    }
+
+    fn ts_js_work(lang: &str) -> String {
+        let ret = if lang == "typescript" { ": void" } else { "" };
+        format!(
+            "export function run(){ret} {{\n{}\n}}\n",
+            body("    t += step({i});", 40)
+        )
+    }
+
+    /// Mirrors `test_decorated_class_closing_on_its_header_row_is_kept_once`:
+    /// a decorated class whose body opens and closes on one row; the header
+    /// already holds that row, so it is emitted once.
+    #[test]
+    fn decorated_class_closing_on_its_header_row_is_kept_once() {
+        let cases = [
+            (
+                "typescript",
+                "@sealed\nclass C {} /* deployment notes:\nno side effects */\n",
+                "class C {} /* deployment notes:\nno side effects */",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C {} // note\n",
+                "class C {} // note",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C { x = 1; }\n",
+                "class C { x = 1; }",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C { x = 1; } /* a\n   b */\n",
+                "class C { x = 1; } /* a\n   b */",
+            ),
+            (
+                "javascript",
+                "@sealed\nclass C {} // note\n",
+                "class C {} // note",
+            ),
+        ];
+        for (lang, code, kept) in cases {
+            let code = format!("{code}{}", ts_js_work(lang));
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(kept).count(), 1, "{out}");
+            assert_eq!(out.matches("class C").count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_one_line_anonymous_default_export_comment_is_kept_once`:
+    /// the comment after `export default class {}` is a child of the export,
+    /// so the export suffix is its only owner.
+    #[test]
+    fn one_line_anonymous_default_export_comment_is_kept_once() {
+        let cases = [
+            ("typescript", "export default class {} // note"),
+            ("typescript", "export default class {} /* a */ /* b */"),
+            ("typescript", "export default class {} /* a\n   b */"),
+            ("typescript", "export default class { x = 1; } // note"),
+            ("javascript", "export default class {} // note"),
+        ];
+        for (lang, kept) in cases {
+            let code = format!("{kept}\n{}", ts_js_work(lang));
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(kept).count(), 1, "{out}");
+            assert_eq!(
+                out.matches("/*").count(),
+                kept.matches("/*").count(),
+                "{out}"
+            );
+            assert_eq!(
+                out.matches("note").count(),
+                kept.matches("note").count(),
+                "{out}"
+            );
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
         }
     }
 
