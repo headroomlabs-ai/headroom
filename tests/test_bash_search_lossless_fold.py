@@ -24,7 +24,7 @@ from headroom.transforms.content_router import (
     _bash_command_lists_files,
     _bash_program,
 )
-from headroom.transforms.lossless_compaction import search_unheading
+from headroom.transforms.lossless_compaction import search_heading, search_unheading
 
 SEARCH = frozenset({"grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack"})
 GREP = "".join(
@@ -169,6 +169,111 @@ def test_go_log_keeps_its_timestamps(command, tokenizer):
     assert "router:bash:lossless_search" not in transforms
     assert "router:tool_result:lossless_search" not in transforms
     assert "2026/09/02 14" not in out.split("\n")
+
+
+def _route(command, text, ccr, tokenizer):
+    """The default lossy router with no relevance context."""
+    config = ContentRouterConfig()
+    config.ccr_enabled = config.ccr_inject_marker = ccr
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": command}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}],
+        },
+    ]
+    result = ContentRouter(config).apply(messages, tokenizer, compress_user_messages=True)
+    return result.messages[1]["content"][0]["content"], result.transforms_applied
+
+
+_PREFIXED_CLOCKS = {
+    "git-blame": "c75ebdee6 (Dev One  2026-07-02 {} -0700) value = ",
+    "java-util-logging": "Nov 24, 2026 {} AM com.example.Order.",
+    "bracket": "worker[{}] heartbeat ",
+    "logfmt-clock": "ts={} level=info msg=handled ",
+    "logfmt-iso": 'time="2026-09-02T{}Z" level=info msg=handled ',
+    "docker-compose": "web-1  | {} GET /health 200 ",
+}
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("command", ["grep record app.log", "cat app.log"])
+@pytest.mark.parametrize("row", _PREFIXED_CLOCKS.values(), ids=_PREFIXED_CLOCKS)
+def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, tokenizer):
+    # Only the fold keeps these rows out of the search and log compressors, so a
+    # fold that refused them would drop records.
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route(command, text, ccr, tokenizer)
+    assert any(t.endswith(":lossless_search") for t in transforms)
+    assert search_unheading(out, clocks=True) == text
+    assert [c for c in clocks if c not in out] == []
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["results,14", "my notes 14", "ts=14", "x[14"])
+def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(path, ccr, tokenizer):
+    # Every other match looks like the rest of a clock (`ts=14:30:10 items`).
+    text = "".join(
+        f"{path}:{10 + i % 50}:{'normal text' if i % 2 else '10 items'} record_{i:03}\n"
+        for i in range(240)
+    )
+    out, transforms = _route("grep -n record .", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert search_unheading(out) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["ts=", "worker[", "web-1  | "])
+def test_matches_of_a_file_named_like_a_clock_prefix_survive_the_lossy_router(path, ccr, tokenizer):
+    # Every match reads like a clock (`ts=:10:30:10`); folded under `ts=` with each row
+    # keeping its ":", they still stay out of the lossy search compressor, as on main.
+    text = "".join(f"{path}:{n}:{n % 60:02d}:10 record_{n:03}\n" for n in range(1, 100))
+    out, transforms = _route("grep -rn record .", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert out.split("\n")[0] == path
+    assert out.split("\n")[1].startswith(":1:")
+    assert search_unheading(out, clocks=True) == text
+
+
+def _grep_after_one(path, lines, word):
+    """GNU ``grep -nH -A1 word path``."""
+    out, printed = [], 0
+    for n, line in enumerate(lines, 1):
+        match = word in line
+        if not match and not (n > 1 and word in lines[n - 2]):
+            continue
+        if printed and n > printed + 1:
+            out.append("--")
+        sep = ":" if match else "-"
+        out.append(f"{path}{sep}{n}{sep}{line}")
+        printed = n
+    return "".join(f"{row}\n" for row in out)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["[", "=", '"'])
+def test_paired_clock_shaped_matches_survive_the_lossy_router(path, ccr, tokenizer):
+    # `grep -nH -A1 match '['`: two matches per group, each reading like a clock
+    # (`[:14:30:10 match`). Kept whole, a pair under a one-character heading saves
+    # nothing, so main's fold is taken and no match reaches the lossy compressor.
+    lines = [
+        f"30:10 match {i} " + "payload " * 12
+        if i >= 10 and i % 4 in (2, 3)
+        else f"context {i} " + "context " * 12
+        for i in range(1, 100)
+    ]
+    text = _grep_after_one(path, lines, "match")
+    assert compact_lossless(text, "search") == search_heading(text)
+    out, transforms = _route(f"grep -nH -A1 match '{path}'", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert search_unheading(out) == text
+    assert [n for n in range(10, 100) if n % 4 in (2, 3) and f"match {n} " not in out] == []
 
 
 # ---- path-listing fold (find/ls -1/rg -l): fold repeated parent dirs ----
