@@ -167,6 +167,34 @@ def test_shell_wrapper_line_continuation_joins_option_characters() -> None:
     assert _is_read_command(command) is True
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git show \\\n  --no-color HEAD:README.md",
+        'bash\\\n  -c "git show HEAD:README.md"',
+    ],
+)
+def test_line_continuations_before_read_options(command: str) -> None:
+    assert _is_read_command(command) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "protected"),
+    [
+        ("""bash -lc 'cat "$1"' _ uv.lock""", False),
+        ('''bash -lc 'cat -- "${2}"' _ notes.txt "deps/poetry.lock"''', False),
+        ("""bash -lc 'cat "$1"' _ README.md uv.lock""", True),
+        ("""bash -lc 'cat "$1" README.md' _ uv.lock""", True),
+        ("""bash -lc "cat '\\$1'" _ uv.lock""", True),
+        ("""bash -lc 'cat "$2"' _ $MAYBE_PATH uv.lock README.md""", True),
+        ("""bash -lc 'cat "$2"' _ *.py uv.lock""", True),
+        ('bash -lc "cat \\"$1\\"" _ uv.lock', True),
+    ],
+)
+def test_shell_positional_file_read(command: str, protected: bool) -> None:
+    assert _is_read_command(command) is protected
+
+
 def test_double_quoted_shell_script_line_continuation_joins_path() -> None:
     command = 'bash -lc "git show HEAD:READ\\\nME.md"'
     assert _is_read_command(command, git_tree_operand="HEAD:README.md") is True
@@ -182,6 +210,15 @@ def test_git_tree_listing_is_not_protected(command: str) -> None:
     assert not _read_output_should_be_protected(
         "tree HEAD:src\n\napp.py\nmodels/\n", command=command
     )
+
+
+def test_git_tree_listing_inside_codex_command_output_is_not_protected() -> None:
+    output = (
+        "Chunk ID: af81b2\nWall time: 0.20 seconds\nProcess exited with code 0\n"
+        "Original token count: 19\nOutput:\ntree HEAD:src\n\nmain.py\nutils/\n"
+    )
+    assert not _read_output_should_be_protected(output, command="git show HEAD:src")
+    assert _read_output_should_be_protected(output, command="git show HEAD:notes.txt")
 
 
 @pytest.mark.parametrize(

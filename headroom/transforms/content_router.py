@@ -990,7 +990,7 @@ def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
         if git_tree_operand is not None:
             return False
         c = c[:pipe]
-    c = c.strip()
+    c = _join_shell_line_continuations(c).strip()
     if not c:
         return False
     # Parse the real program with the SAME structural parser the search-fold uses
@@ -1005,7 +1005,10 @@ def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
         _, shell_args = _bash_program(c, preserve_quoted_args=True)
         for j, tok in enumerate(shell_args[:-1]):
             if tok in {"-c", "-lc", "-lic", "-ic"}:
-                return _is_read_command(shell_args[j + 1], git_tree_operand=git_tree_operand)
+                script = shell_args[j + 1]
+                if _shell_reads_positional_lockfile(c, script, shell_args[j + 2 :]):
+                    return False
+                return _is_read_command(script, git_tree_operand=git_tree_operand)
         return False
     if prog == "git":
         return _git_show_reads_file(rest, git_tree_operand=git_tree_operand)
@@ -1019,6 +1022,30 @@ def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
         return False
     # Lockfiles are tool-regenerated, not byte-patched — never protect (keep compressible).
     return not _LOCKFILE_RE.search(c)
+
+
+def _shell_reads_positional_lockfile(command: str, script: str, positional_args: list[str]) -> bool:
+    """Recognize a quoted file read with statically ordered ``sh -c`` arguments."""
+    if len(positional_args) < 2:
+        return False
+    # shlex removes quotes without interpreting outer-shell expansions. Use the
+    # original command to require a literal script and individually static args.
+    shell_call = re.fullmatch(
+        r"(?:[\w./-]*/)?(?:sh|bash|zsh|dash)(?:\s+--[\w-]+)*\s+-(?:c|lc|lic|ic)\s+'([^']*)'"
+        r"""(?:\s+(?:[\w./-]+|'[^']*'|"[^"$`\\]*"))+\s*""",
+        command,
+    )
+    if shell_call is None or shell_call[1] != script:
+        return False
+    # Match a standalone expansion only. A literal '$1' or a script that reads
+    # another file as well must retain the byte-exact default.
+    match = re.fullmatch(r'\s*([a-z]+)\s+(?:--\s+)?"\$(?:([1-9])|\{([1-9])\})"\s*', script)
+    if match is None or match[1] not in _READ_VERBS:
+        return False
+    position = int(match[2] or match[3])
+    if position >= len(positional_args):
+        return False
+    return _LOCKFILE_RE.fullmatch(positional_args[position].rsplit("/", 1)[-1]) is not None
 
 
 def _git_show_reads_file(rest: list[str], *, git_tree_operand: str | None = None) -> bool:
@@ -1663,7 +1690,12 @@ def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """
     if not isinstance(text, str) or not text:
         return False
-    tree = re.match(r"tree ([^\r\n]*:[^\r\n]*)\r?\n\r?\n", text)
+    tree = re.match(
+        r"(?:Chunk ID: [^\r\n]+\r?\nWall time: [^\r\n]+\r?\n"
+        r"Process exited with code 0\r?\nOriginal token count: \d+\r?\nOutput:\r?\n)?"
+        r"tree ([^\r\n]*:[^\r\n]*)\r?\n\r?\n",
+        text,
+    )
     if tree and _is_read_command(command, git_tree_operand=tree[1]):
         # A git tree listing echoes the exact operand in its header.
         return False
