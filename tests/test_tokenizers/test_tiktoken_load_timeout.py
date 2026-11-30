@@ -12,24 +12,43 @@ script), transfers plain encoding data (never an ``Encoding``, which pickles as
 its registry name and re-downloads in the parent), and backs off per encoding
 after a timeout.
 
-Real warm/cold-cache integration cases
---------------------------------------
-Two recovery cases (cold miss -> vocab lands on disk -> warm load) exercise the
-real cl100k_base vocabulary, which tiktoken fetches from the CDN into an empty
-``TIKTOKEN_CACHE_DIR``. They are marked ``network`` and excluded from the default
-run (``pyproject.toml``: ``-m 'not live and not network'``). To run them:
+Real-vocabulary (network) cases
+-------------------------------
+Every case that touches the real cl100k_base vocabulary is marked ``network``
+and excluded from the default run (``pyproject.toml``:
+``-m 'not live and not network'``), so a plain ``pytest`` never reaches the CDN:
+the warm-memory, warm-disk, payload and accuracy warm-cache cases, the two
+recovery cases, ``test_online_corrupt_cache_repairs`` and
+``test_disk_load_miss_retryable_offline``. Cases that need the real vocabulary
+copy it out of a pre-populated cache first (``_warm_cl100k_cache``) and mutate
+only that scratch copy, so the seeded cache is never modified. The rest of this
+module stubs the worker and needs no network.
 
-    # Setup: allow egress to https://openaipublic.blob.core.windows.net/encodings/
-    # (the ~1.7 MB cl100k_base.tiktoken), or pre-populate TIKTOKEN_CACHE_DIR with
-    # a warm cl100k_base cache.
-    pytest tests/test_tokenizers/test_tiktoken_load_timeout.py -m network
+Seed the cache once on a machine with egress, then run the network cases with
+the CDN unreachable:
 
-The rest of this module is stubbed on the worker and needs no network.
+    # Seed once:
+    TIKTOKEN_CACHE_DIR=$HOME/.cache/tiktoken python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
+
+    # Network cases against that cache:
+    TIKTOKEN_CACHE_DIR=$HOME/.cache/tiktoken pytest tests/test_tokenizers/test_tiktoken_load_timeout.py -m network
+
+Observed on Python 3.13.5 / tiktoken 0.12.0, CDN reachable:
+    8 passed                    # -m network
+    21 passed, 8 deselected     # default marker set
+Observed with the cache seeded and the CDN unreachable (``Session.request``
+raising ``requests.ConnectionError`` in the parent and in every worker child):
+    7 passed, 1 failed          # -m network: test_online_corrupt_cache_repairs
+    21 passed, 8 deselected     # default set; no CDN touched
+Exclusion: ``test_online_corrupt_cache_repairs`` cannot be satisfied from a
+pre-populated cache, because repairing a corrupt entry means downloading a fresh
+copy. It is the one network case that needs real egress.
 """
 
 from __future__ import annotations
 
 import os
+import pathlib
 import pickle
 import sys
 import tempfile
@@ -103,6 +122,47 @@ def _stub_worker_exiting(monkeypatch: pytest.MonkeyPatch, code: int = 3) -> None
     monkeypatch.setattr(
         tc, "_worker_cmd", lambda mode, name, out: [sys.executable, "-c", f"sys.exit({code})"]
     )
+
+
+def _warm_cl100k_cache(cache_dir, monkeypatch: pytest.MonkeyPatch):
+    """Seed ``cache_dir`` with a real cl100k_base vocab for a recovery test.
+
+    Prefers a pre-populated cache (ambient ``TIKTOKEN_CACHE_DIR`` /
+    ``DATA_GYM_CACHE_DIR`` / the default ``data-gym-cache``) so the documented
+    "pre-populate TIKTOKEN_CACHE_DIR" setup runs with no CDN; only a cold cache
+    reaches the CDN, and it lands the vocab in ``cache_dir`` so the test mutates
+    its own copy, never the real cache. Returns ``(cache_path, saved_bytes)``.
+    """
+    import hashlib
+    import shutil
+
+    import tiktoken
+
+    url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+    key = hashlib.sha1(url.encode()).hexdigest()
+    cache_dir = pathlib.Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / key
+
+    roots = [
+        pathlib.Path(os.environ[v])
+        for v in ("TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR")
+        if os.environ.get(v)
+    ]
+    roots.append(pathlib.Path(tempfile.gettempdir()) / "data-gym-cache")
+
+    for root in roots:
+        src = root / key
+        if src.is_file():
+            shutil.copyfile(src, cache_path)
+            break
+    else:
+        # No pre-populated copy: download the real vocab into the scratch dir.
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
+        tiktoken.get_encoding("cl100k_base")
+
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
+    return cache_path, cache_path.read_bytes()
 
 
 def test_load_encoding_is_bounded_on_stall(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,6 +513,7 @@ def test_parent_propagates_the_worker_refusal(monkeypatch: pytest.MonkeyPatch) -
         tc.load_encoding("cl100k_base")
 
 
+@pytest.mark.network
 def test_offline_warm_cache_works_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Warm cache: encoding already in memory should work offline."""
     import tiktoken
@@ -466,21 +527,21 @@ def test_offline_warm_cache_works_without_network(monkeypatch: pytest.MonkeyPatc
     assert counter.encoding is not None
 
 
-def test_offline_warm_disk_cache_works_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.network
+def test_offline_warm_disk_cache_works_without_network(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Warm cache on disk: the real worker loads it offline with no network."""
     import tiktoken
 
-    with tempfile.TemporaryDirectory() as cache_dir:
-        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", cache_dir)
-        tiktoken.get_encoding("cl100k_base")
+    _warm_cl100k_cache(tmp_path / "cache", monkeypatch)
+    tc._get_encoding.cache_clear()
+    tiktoken.registry.ENCODINGS.clear()
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
 
-        tc._get_encoding.cache_clear()
-        tiktoken.registry.ENCODINGS.clear()
-        monkeypatch.setenv("HEADROOM_OFFLINE", "1")
-
-        counter = TokenizerRegistry()._create_tiktoken("gpt-4")
-        assert not isinstance(counter, EstimatingTokenCounter)
-        assert counter.encoding.encode("hello world") == [15339, 1917]
+    counter = TokenizerRegistry()._create_tiktoken("gpt-4")
+    assert not isinstance(counter, EstimatingTokenCounter)
+    assert counter.encoding.encode("hello world") == [15339, 1917]
 
 
 def test_offline_cold_cache_refuses_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -521,6 +582,7 @@ def test_offline_invalid_cache_entry_no_network_call(monkeypatch: pytest.MonkeyP
             assert not mock_get.called, "requests.get should not be called for invalid cache"
 
 
+@pytest.mark.network
 def test_offline_warm_cache_payload_tokens_works(monkeypatch: pytest.MonkeyPatch) -> None:
     """Warm cache + offline: payload_tokens works without network."""
     import tiktoken
@@ -548,26 +610,17 @@ def test_payload_tokens_recovers_with_real_cache(
     two counts cannot be confused. The vocabulary is a real .tiktoken file on
     disk, not a stub encoder.
 
-    Requires network: the real cl100k_base vocab is fetched from the CDN into an
-    empty ``TIKTOKEN_CACHE_DIR`` (or a pre-populated cache dir). Marked
-    ``network`` and excluded from the default run; see the module's integration
-    setup section.
+    Requires network: the vocab is copied from a pre-populated cache, or the
+    real cl100k_base is fetched from the CDN into a scratch ``TIKTOKEN_CACHE_DIR``
+    on a cold cache. Marked ``network`` and excluded from the default run; see the
+    module's integration setup section.
     """
-    import hashlib
-
     import tiktoken
 
     from headroom.transforms import kompress_compressor as kc
 
-    cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
-
-    # Warm a real vocab into this cache dir, then drop it from memory and disk.
-    tiktoken.get_encoding("cl100k_base")
-    url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-    cache_path = cache_dir / hashlib.sha1(url.encode()).hexdigest()
-    saved = cache_path.read_bytes()
+    # Warm a real vocab into a scratch cache dir, then drop it from memory/disk.
+    cache_path, saved = _warm_cl100k_cache(tmp_path / "cache", monkeypatch)
     cache_path.unlink()
     tiktoken.registry.ENCODINGS.clear()
     tc._get_encoding.cache_clear()
@@ -641,25 +694,17 @@ def test_download_failure_does_not_block_disk_probe(
     once the miss cooldown expires. The old early check raised before probing the
     cache, so a network failure blocked local recovery until process restart.
 
-    Requires network: the real cl100k_base vocab is fetched from the CDN into an
-    empty ``TIKTOKEN_CACHE_DIR`` (or a pre-populated cache dir). Marked
-    ``network`` and excluded from the default run; see the module's integration
-    setup section.
+    Requires network: the vocab is copied from a pre-populated cache, or the
+    real cl100k_base is fetched from the CDN into a scratch ``TIKTOKEN_CACHE_DIR``
+    on a cold cache. Marked ``network`` and excluded from the default run; see the
+    module's integration setup section.
     """
-    import hashlib
-
     import tiktoken
 
-    cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
     monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
 
     # A real vocab for the recovery half; keep its bytes, then clear disk + memory.
-    tiktoken.get_encoding("cl100k_base")
-    url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-    cache_path = cache_dir / hashlib.sha1(url.encode()).hexdigest()
-    saved = cache_path.read_bytes()
+    cache_path, saved = _warm_cl100k_cache(tmp_path / "cache", monkeypatch)
     cache_path.unlink()
     tiktoken.registry.ENCODINGS.clear()
     tc._get_encoding.cache_clear()
@@ -759,6 +804,7 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
     assert "corrupt-enc" not in tc._cooldown_until
 
 
+@pytest.mark.network
 def test_offline_warm_cache_evaluate_token_counting_accuracy_works(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -781,8 +827,13 @@ def test_offline_warm_cache_evaluate_token_counting_accuracy_works(
         assert not mock_get.called
 
 
+@pytest.mark.network
 def test_online_corrupt_cache_repairs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Online mode: corrupt cache entry is repaired by downloading a fresh copy."""
+    """Online mode: corrupt cache entry is repaired by downloading a fresh copy.
+
+    Requires CDN egress: a corrupt entry is repaired by re-downloading it, so a
+    pre-populated cache cannot satisfy this case. Marked ``network``.
+    """
     import hashlib
 
     import tiktoken
@@ -806,18 +857,21 @@ def test_online_corrupt_cache_repairs(monkeypatch: pytest.MonkeyPatch) -> None:
         assert os.path.getsize(cache_path) > 100000  # valid .tiktoken file
 
 
+@pytest.mark.network
 def test_disk_load_miss_retryable_offline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Offline: a cache miss is retryable once the vocabulary is on disk."""
-    import hashlib
+    """Offline: a cache miss is retryable once the vocabulary is on disk.
 
+    Requires network: the vocab is copied from a pre-populated cache, or the real
+    cl100k_base is fetched from the CDN on a cold cache. Marked ``network`` and
+    excluded from the default run; see the module's network setup section.
+    """
     import tiktoken
 
     tc._get_encoding.cache_clear()
     tiktoken.registry.ENCODINGS.clear()
 
     with tempfile.TemporaryDirectory() as cache_dir:
-        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", cache_dir)
-        tiktoken.get_encoding("cl100k_base")  # populate cache online
+        cache_path, saved = _warm_cl100k_cache(cache_dir, monkeypatch)
         tiktoken.registry.ENCODINGS.clear()
         tc._get_encoding.cache_clear()
 
@@ -831,8 +885,6 @@ def test_disk_load_miss_retryable_offline(monkeypatch: pytest.MonkeyPatch) -> No
         tc._get_encoding.cache_clear()
         tiktoken.registry.ENCODINGS.clear()
 
-        url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-        cache_path = os.path.join(cache_dir, hashlib.sha1(url.encode()).hexdigest())
         os.remove(cache_path)
 
         with pytest.raises(tc.TiktokenLoadError) as exc_info:
@@ -841,9 +893,7 @@ def test_disk_load_miss_retryable_offline(monkeypatch: pytest.MonkeyPatch) -> No
         assert "cl100k_base" not in tc._download_failed
         assert tc._cooldown_until["cl100k_base"] > time.monotonic()
 
-        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
-        tiktoken.get_encoding("cl100k_base")
-        monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+        cache_path.write_bytes(saved)  # the vocabulary lands on disk again
         tiktoken.registry.ENCODINGS.clear()
         tc._get_encoding.cache_clear()
         del tc._cooldown_until["cl100k_base"]  # the miss cooldown expires in real use
