@@ -1,0 +1,45 @@
+{
+  "config": {
+    "ccr_ttl": 300,
+    "compress_comments": true,
+    "docstring_mode": "first_line",
+    "enable_ccr": false,
+    "fallback_to_kompress": false,
+    "language_hint": null,
+    "max_body_lines": 5,
+    "min_tokens_for_compression": 100,
+    "preserve_decorators": true,
+    "preserve_imports": true,
+    "preserve_signatures": true,
+    "preserve_type_annotations": true,
+    "semantic_analysis": true,
+    "target_compression_rate": 0.2
+  },
+  "input": "import { Store } from './store';\n\nexport interface Item {\n    id: number;\n    label: string;\n}\n\nexport abstract class BaseRepository<T extends Item> {\n    protected items: T[] = [];\n\n    abstract key(item: T): string;\n\n    add(item: T): void {\n        this.items.push(item);\n        if (this.items.length > 1000) {\n            this.items.shift();\n        }\n        this.items.sort((a, b) => a.id - b.id);\n        this.items = this.items.filter((x) => x.label !== '');\n    }\n}\n\n@sealed\nexport class ItemRepository extends BaseRepository<Item> {\n    key(item: Item): string {\n        return `${item.id}:${item.label}`;\n    }\n\n    find(id: number): Item | undefined {\n        for (const item of this.items) {\n            if (item.id === id) {\n                return item;\n            }\n        }\n        return undefined;\n    }\n}\n\nexport default class Cache {\n    private hits = 0;\n\n    get(store: Store, id: number): number {\n        const value = store.read(id);\n        if (value === undefined) {\n            return -1;\n        }\n        this.hits += 1;\n        return value;\n    }\n}\n",
+  "input_sha256": "290ece975de4785405fc47ff3558e9845668b2010b98ea7b3bf68f569a201de0",
+  "output": {
+    "cache_key": null,
+    "compressed": "import { Store } from './store';\nexport interface Item {\n    id: number;\n    label: string;\n}\n\nexport abstract class BaseRepository<T extends Item> {\n    protected items: T[] = [];\n    abstract key(item: T): string;\n    add(item: T): void {\n        this.items.push(item);\n        // [5 lines omitted]\n    }\n}\n@sealed\nexport class ItemRepository extends BaseRepository<Item> {\n    key(item: Item): string {\n        return `${item.id}:${item.label}`;\n    }\n    find(id: number): Item | undefined {\n        for (const item of this.items) {\n            if (item.id === id) {\n                return item;\n            }\n        }\n        // [1 lines omitted]\n    }\n}\nexport default class Cache {\n    private hits = 0;\n    get(store: Store, id: number): number {\n        const value = store.read(id);\n        // [5 lines omitted]\n    }\n}",
+    "compressed_bodies": 0,
+    "compressed_tokens": 207,
+    "compression_ratio": 0.7638376383763837,
+    "language": "typescript",
+    "language_confidence": 1.0,
+    "original": "import { Store } from './store';\n\nexport interface Item {\n    id: number;\n    label: string;\n}\n\nexport abstract class BaseRepository<T extends Item> {\n    protected items: T[] = [];\n\n    abstract key(item: T): string;\n\n    add(item: T): void {\n        this.items.push(item);\n        if (this.items.length > 1000) {\n            this.items.shift();\n        }\n        this.items.sort((a, b) => a.id - b.id);\n        this.items = this.items.filter((x) => x.label !== '');\n    }\n}\n\n@sealed\nexport class ItemRepository extends BaseRepository<Item> {\n    key(item: Item): string {\n        return `${item.id}:${item.label}`;\n    }\n\n    find(id: number): Item | undefined {\n        for (const item of this.items) {\n            if (item.id === id) {\n                return item;\n            }\n        }\n        return undefined;\n    }\n}\n\nexport default class Cache {\n    private hits = 0;\n\n    get(store: Store, id: number): number {\n        const value = store.read(id);\n        if (value === undefined) {\n            return -1;\n        }\n        this.hits += 1;\n        return value;\n    }\n}\n",
+    "original_tokens": 271,
+    "preserved_imports": 2,
+    "preserved_signatures": 3,
+    "symbol_scores": {
+      "BaseRepository": 1.0,
+      "Cache": 0.25,
+      "ItemRepository": 0.75,
+      "add": 0.0,
+      "find": 0.0,
+      "get": 0.0,
+      "key": 0.5
+    },
+    "syntax_valid": true
+  },
+  "recorded_at": "2026-11-30T10:27:01.216038+00:00",
+  "transform": "code_aware_compressor"
+}
