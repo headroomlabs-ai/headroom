@@ -55,9 +55,10 @@ use crate::transforms::adaptive_sizer::compute_optimal_k;
 use crate::transforms::anchor_selector::AnchorSelector;
 
 /// CCR writes held back until [`Self::commit`]: a lossless candidate's
-/// opaque blobs are stored only if the candidate ships.
+/// opaque blobs are stored only if the candidate ships. Keyed by hash, so
+/// a blob repeated across rows is held once.
 #[derive(Default)]
-struct StagedCcrWrites(std::sync::Mutex<Vec<(String, String)>>);
+struct StagedCcrWrites(std::sync::Mutex<std::collections::HashMap<String, String>>);
 
 impl StagedCcrWrites {
     fn commit(&self, store: &dyn CcrStore) {
@@ -71,16 +72,12 @@ impl StagedCcrWrites {
 impl CcrStore for StagedCcrWrites {
     fn put(&self, hash: &str, payload: &str) {
         let mut writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        writes.push((hash.to_string(), payload.to_string()));
+        writes.insert(hash.to_string(), payload.to_string());
     }
 
     fn get(&self, hash: &str) -> Option<String> {
         let writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        writes
-            .iter()
-            .rev()
-            .find(|(h, _)| h == hash)
-            .map(|(_, p)| p.clone())
+        writes.get(hash).cloned()
     }
 
     fn len(&self) -> usize {
@@ -2440,6 +2437,15 @@ mod tests {
         assert!(rejected.compacted.is_none());
         let store = crusher.ccr_store().unwrap();
         assert!(hashes.iter().all(|h| store.get(h).is_none()));
+    }
+
+    #[test]
+    fn a_staged_blob_repeated_across_rows_is_held_once() {
+        let staged = StagedCcrWrites::default();
+        for _ in 0..3 {
+            staged.put("h", "payload");
+        }
+        assert_eq!(staged.len(), 1);
     }
 
     #[test]
