@@ -1,0 +1,116 @@
+"""Exported JS/TS classes compress through the class path (#5087).
+
+The `export_statement` branch sent a wrapped class to the function path,
+which looks for a function body, finds a class body and keeps the class
+whole. In ES-module code nearly every class is exported, so their methods
+reached the model uncompressed while the same class without `export`
+compressed normally.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from headroom.transforms import code_compressor as cc
+
+pytestmark = pytest.mark.skipif(
+    not cc._check_tree_sitter_available(), reason="tree-sitter not installed"
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_breaker():
+    cc._syntax_breaker_outcomes.clear()
+    cc._syntax_breaker_open_until.clear()
+    yield
+    cc._syntax_breaker_outcomes.clear()
+    cc._syntax_breaker_open_until.clear()
+
+
+def _compress(code: str, language: str) -> cc.CodeCompressionResult:
+    compressor = cc.CodeAwareCompressor(
+        cc.CodeCompressorConfig(min_tokens_for_compression=1, enable_ccr=False)
+    )
+    return compressor.compress(code, language=language)
+
+
+def _valid(code: str, language: str) -> bool:
+    return cc.CodeAwareCompressor()._verify_syntax(code, cc.CodeLanguage(language))
+
+
+_STEPS = "\n".join(f"    t += step({i});" for i in range(40))
+_TS_METHOD = "  a(x: number): number {\n    let t = 0;\n" + _STEPS + "\n    return t;\n  }\n"
+_JS_METHOD = "  a(x) {\n    let t = 0;\n" + _STEPS + "\n    return t;\n  }\n"
+
+# (name, language, header line of the class, kept verbatim and exactly once)
+EXPORTED_CLASSES = [
+    ("ts-export", "typescript", "export class C {"),
+    ("ts-export-default", "typescript", "export default class C {"),
+    ("ts-export-default-anonymous", "typescript", "export default class {"),
+    ("ts-export-abstract", "typescript", "export abstract class C {"),
+    ("ts-abstract", "typescript", "abstract class C {"),
+    ("ts-export-generic", "typescript", "export class C<T> extends B<T> implements I {"),
+    ("ts-decorator-after-export", "typescript", "export @sealed class C {"),
+    ("js-export", "javascript", "export class C {"),
+    ("js-export-default", "javascript", "export default class C {"),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "header"),
+    [pytest.param(lang, header, id=name) for name, lang, header in EXPORTED_CLASSES],
+)
+def test_exported_class_methods_compress(language, header):
+    method = _TS_METHOD if language == "typescript" else _JS_METHOD
+    code = header + "\n" + method + "}\n"
+
+    result = _compress(code, language)
+    out = result.compressed
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert out.count(header) == 1, out
+    assert result.compression_ratio < 0.5, result.compression_ratio
+    assert _valid(out, language)
+
+
+def test_decorator_before_export_stays_on_the_class():
+    code = "@sealed\nexport class C {\n" + _TS_METHOD + "}\n"
+
+    out = _compress(code, "typescript").compressed
+
+    assert "// [" in out, out
+    assert out.startswith("@sealed\nexport class C {\n"), out
+    assert _valid(out, "typescript")
+
+
+def test_one_line_exported_class_is_kept_once():
+    # The class path's line-based rebuild repeats a one-line body after its
+    # header; such a class has nothing to compress and stays as written.
+    one_line = "export class A { run(): void { go(); } }"
+    code = one_line + "\n\nexport function work(): number {\n  let t = 0;\n" + _STEPS + "\n}\n"
+
+    result = _compress(code, "typescript")
+    out = result.compressed
+
+    assert "// [" in out, "the function should compress"
+    assert out.count(one_line) == 1, out
+    assert _valid(out, "typescript")
+
+
+def test_exported_class_next_to_exported_function_and_imports():
+    code = (
+        "import { step } from './step';\n"
+        "export function f(): number {\n  let t = 0;\n" + _STEPS + "\n  return t;\n}\n"
+        "export class C {\n" + _TS_METHOD + "}\n"
+    )
+
+    out = _compress(code, "typescript").compressed
+
+    assert out.count("// [") == 2, out
+    assert out.count("export class C {") == 1, out
+    assert out.count("export function f(): number {") == 1, out
+    assert (
+        out.index("import { step }") < out.index("export function f") < out.index("export class C")
+    ), out
+    assert _valid(out, "typescript")

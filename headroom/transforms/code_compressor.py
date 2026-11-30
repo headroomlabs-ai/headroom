@@ -467,7 +467,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
     CodeLanguage.TYPESCRIPT: LangConfig(
         import_nodes=frozenset({"import_statement", "import_declaration"}),
         function_nodes=frozenset({"function_declaration", "method_definition"}),
-        class_nodes=frozenset({"class_declaration"}),
+        class_nodes=frozenset({"class_declaration", "abstract_class_declaration"}),
         type_nodes=frozenset({"interface_declaration", "type_alias_declaration"}),
         body_node_types=frozenset({"statement_block"}),
         decorator_node=None,
@@ -1714,12 +1714,22 @@ class CodeAwareCompressor(Transform):
                 # Check if this export wraps a function or class
                 has_func_or_class = False
                 for child in node.children:
-                    if (
-                        child.type in lang_config.function_nodes
-                        or child.type in lang_config.class_nodes
-                    ):
+                    # A class goes through the class path so its methods
+                    # compress: the function path looks for a function body,
+                    # finds a class body and keeps the class whole.
+                    # `export default class {}` is an anonymous `class` node.
+                    is_class = child.type in lang_config.class_nodes or child.type == "class"
+                    if child.type in lang_config.function_nodes or is_class:
                         has_func_or_class = True
-                        compressed = self._compress_function_ast(
+                        # A one-line class has nothing to compress, and the
+                        # class path's line-based rebuild repeats its body.
+                        multi_line = child.start_point[0] != child.end_point[0]
+                        compress = (
+                            self._compress_class_ast
+                            if is_class and multi_line
+                            else self._compress_function_ast
+                        )
+                        compressed = compress(
                             child, code, language, lang_config, body_limits, analysis
                         )
                         # Reconstruct export with compressed inner definition
