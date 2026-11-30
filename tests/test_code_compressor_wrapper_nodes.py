@@ -252,6 +252,21 @@ SAME_LINE_DECLARATIONS = [
         'extern "C" int f(); extern "C" int g();\n\n' + _CPP_WORK,
         'extern "C" int g();',
     ),
+    # A block comment between two declarations on one line ends where its
+    # `*/` does; the declaration after it is still a sibling.
+    ("rust-mod-decls-comment", "rust", "mod a; /* comment */ mod b;\n\n" + _RUST_WORK, "mod b;"),
+    (
+        "cpp-extern-c-decls-comment",
+        "cpp",
+        'extern "C" int f(); /* comment */ extern "C" int g();\n\n' + _CPP_WORK,
+        'extern "C" int g();',
+    ),
+    (
+        "cpp-extern-c-comment-namespace",
+        "cpp",
+        'extern "C" int f(); /* note */ namespace ns { int value = 1; }\n\n' + _CPP_WORK,
+        "int value = 1;",
+    ),
     (
         "rust-one-line-mod",
         "rust",
@@ -271,6 +286,49 @@ def test_mixed_file_declarations_appear_once(language, code, declaration):
     assert "// [" in result.compressed, "the function should compress"
     assert result.compressed.count(declaration) == 1, result.compressed
     assert _valid(result.compressed, language)
+
+
+# (name, language, code, trailing comment that must appear exactly once):
+# at the top level the comment after a declaration is emitted on its own.
+TOP_LEVEL_TRAILING_COMMENTS = [
+    ("rust-mod-line-comment", "rust", "mod a; // note\n\n" + _RUST_WORK, "// note"),
+    ("rust-mod-block-comment", "rust", "mod a; /* note */ mod b;\n\n" + _RUST_WORK, "/* note */"),
+    (
+        "cpp-extern-c-block-comment",
+        "cpp",
+        'extern "C" int f(); /* note */ namespace ns { int value = 1; }\n\n' + _CPP_WORK,
+        "/* note */",
+    ),
+    (
+        "cpp-function-block-comment",
+        "cpp",
+        "int a() { return 1; } /* note */\n\n" + _CPP_WORK,
+        "/* note */",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "comment"),
+    [pytest.param(lang, code, c, id=name) for name, lang, code, c in TOP_LEVEL_TRAILING_COMMENTS],
+)
+def test_top_level_trailing_comment_appears_once(language, code, comment):
+    result = _compress(code, language)
+
+    assert "// [" in result.compressed, "the function should compress"
+    assert result.compressed.count(comment) == 1, result.compressed
+    assert _valid(result.compressed, language)
+
+
+def test_rust_attribute_after_a_declaration_on_its_line_is_kept_once():
+    code = "mod a; #[cfg(test)] mod b;\n\n" + _RUST_WORK
+
+    out = _compress(code, "rust").compressed
+
+    assert "// [" in out, "the function should compress"
+    assert out.count("#[cfg(test)]") == 1, out
+    assert out.count("mod b;") == 1, out
+    assert _valid(out, "rust")
 
 
 def test_rust_attribute_stays_on_its_one_line_module():

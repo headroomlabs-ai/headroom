@@ -2955,7 +2955,12 @@ def _get_exact_node_lines(node: Any, code_lines: list[str]) -> list[str]:
     A declaration kept as written must not carry a sibling that shares its
     last line (`mod a; mod b;`, `extern "C" int f(); extern "C" int g();`):
     the sibling is emitted on its own as well, so the output would hold it
-    twice. A trailing comment stays, as before.
+    twice. The same goes for a sibling behind a block comment
+    (`mod a; /* note */ mod b;`).
+
+    At the top level every sibling is emitted on its own, comments included,
+    so the line is cut at the node's end. Inside a class or module body a
+    trailing comment stays with its member, up to the comment's own end.
     """
     node_lines = _get_node_lines(node, code_lines)
     if not node_lines:
@@ -2963,12 +2968,50 @@ def _get_exact_node_lines(node: Any, code_lines: list[str]) -> list[str]:
     end_row, end_byte_col = node.end_point
     last_line = code_lines[end_row]
     end_col = _char_col(last_line, end_byte_col)
-    tail = last_line[end_col:].strip()
-    if tail and not tail.startswith(("//", "/*", "#")):
+    rest = last_line[end_col:]
+    cut = 0 if _is_top_level(node) else _trailing_comment_end(rest)
+    if rest[cut:].strip():
         # The first line may already be trimmed at the node's start column.
-        keep = len(node_lines[-1]) - (len(last_line) - end_col)
-        node_lines[-1] = node_lines[-1][:keep]
+        keep = len(node_lines[-1]) - (len(rest) - cut)
+        node_lines[-1] = node_lines[-1][:keep].rstrip()
     return node_lines
+
+
+def _is_top_level(node: Any) -> bool:
+    """Whether a node is, or ends together with, a child of the root.
+
+    `export function f() {}` ends where its `export_statement` does, so the
+    function counts as top level too.
+    """
+    current = node
+    parent = getattr(current, "parent", None)
+    while parent is not None and getattr(parent, "parent", None) is not None:
+        if parent.end_byte != node.end_byte:
+            return False
+        current, parent = parent, parent.parent
+    return parent is not None
+
+
+def _trailing_comment_end(rest: str) -> int:
+    """Index in `rest` just past the comments that open it.
+
+    `rest` is the text after a node on its last line. A line comment runs to
+    the end of the line; a block comment ends at its `*/` (or runs on past the
+    line), and whatever follows it is code that belongs to a sibling.
+    """
+    end = 0
+    i = 0
+    while True:
+        while i < len(rest) and rest[i] in " \t":
+            i += 1
+        if i == len(rest) or rest.startswith(("//", "#"), i):
+            return len(rest)
+        if not rest.startswith("/*", i):
+            return end
+        close = rest.find("*/", i + 2)
+        if close < 0:
+            return len(rest)
+        end = i = close + 2
 
 
 def _get_same_line_trailing_semicolon(node: Any) -> Any | None:
