@@ -109,3 +109,18 @@ def test_doc_comment_and_blank_lines_stay_with_their_declarations():
     ), out
     assert out.endswith("}\n\nexport const baseName = Base.name;"), out
     assert _valid(out, "typescript")
+
+
+def test_crlf_blank_lines_between_declarations_are_kept():
+    # A CRLF file's blank line is `\r\n\r\n`; the gap check missed the `\r`.
+    code = (
+        "import { step } from './step';\n\n"
+        "export class Base {\n" + _TS_METHOD + "}\n\n"
+        "export const baseName = Base.name;\n"
+    )
+
+    lf = _compress(code, "typescript").compressed
+    crlf = _compress(code.replace("\n", "\r\n"), "typescript").compressed
+
+    assert lf.count("\n\n") == 2, lf
+    assert crlf.replace("\r", "").count("\n\n") == 2, crlf
