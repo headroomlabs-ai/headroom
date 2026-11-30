@@ -26,7 +26,9 @@ def tokenizer():
     return Tokenizer(provider.get_token_counter("gpt-4o"), "gpt-4o")
 
 
-def _apply(content: str, tokenizer, command: str = "pytest") -> tuple[str, list[str]]:
+def _apply(
+    content: str, tokenizer, command: str = "pytest", **result: object
+) -> tuple[str, list[str]]:
     messages = [
         {
             "role": "assistant",
@@ -36,7 +38,9 @@ def _apply(content: str, tokenizer, command: str = "pytest") -> tuple[str, list[
         },
         {
             "role": "user",
-            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}],
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": content, **result}
+            ],
         },
     ]
     result = ContentRouter(ContentRouterConfig()).apply(
@@ -99,3 +103,45 @@ def test_short_search_hit_keeps_a_literal_carriage_return(tokenizer) -> None:
     hit = "build.log:1:build failed\rretrying fetch from registry and waiting\n"
     out, _ = _apply(hit, tokenizer, command="grep -Hn --label=build.log 'build failed'")
     assert out == hit
+
+
+# Short failing output that a fold would shrink (colour, strong error text).
+FAILURE = (
+    "\x1b[31mERROR\x1b[0m: build failed\n"
+    "Traceback (most recent call last):\n"
+    '  File "x.py", line 1, in <module>\n'
+    "RuntimeError: boom\n"
+)
+
+
+def _apply_openai(content: str, tokenizer) -> str:
+    messages = [
+        {"role": "user", "content": "run it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": content},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    return result.messages[2]["content"]
+
+
+def test_short_error_output_stays_verbatim_in_both_tool_result_shapes(tokenizer) -> None:
+    assert _apply(FAILURE, tokenizer)[0] == FAILURE
+    assert _apply_openai(FAILURE, tokenizer) == FAILURE
+
+
+def test_is_error_flag_keeps_a_short_result_verbatim(tokenizer) -> None:
+    failed = "\x1b[1m\x1b[31mcommand not found: tokenizer_lite\x1b[0m\n"
+    assert _apply(failed, tokenizer)[0] != failed  # foldable without the flag
+    assert _apply(failed, tokenizer, is_error=True)[0] == failed

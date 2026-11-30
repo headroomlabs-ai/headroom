@@ -4667,8 +4667,27 @@ class ContentRouter(Transform):
         """The shell command that produced this observation, or ``""``."""
         return self._tool_call_commands.get(tool_id, "") if tool_id else ""
 
+    def _is_protected_error(self, text: str, *, is_error: bool = False) -> bool:
+        """Whether a failed tool call's output stays verbatim (issue #847).
+
+        ``is_error`` is the result's explicit failure flag and suffices alone;
+        otherwise the text needs >=2 distinct error indicators, so benign
+        output that mentions errors is not held back. Above the size cap the
+        log compressor keeps the error lines of a big log.
+        """
+        return (
+            self.config.protect_error_outputs
+            and len(text) <= self.config.error_protection_max_chars
+            and (is_error or content_has_strong_error_indicators(text))
+        )
+
     def _small_result_fold(
-        self, content: str, *, tool_id: str | None, msg_index: int | None
+        self,
+        content: str,
+        *,
+        tool_id: str | None,
+        msg_index: int | None,
+        is_error: bool = False,
     ) -> tuple[str, str] | None:
         """The lossless fold of a small shell result kept off the lossy path.
 
@@ -4678,9 +4697,12 @@ class ContentRouter(Transform):
         (exact bytes to patch). Terminal normalisation (which drops text a
         ``\\r`` redraw overwrote) only runs on output of a known command that
         does not quote file bytes: a search hit, a read or a diff can hold a
-        literal ``\\r`` from the file. ``None`` leaves the result as it is.
+        literal ``\\r`` from the file. Error output stays verbatim (see
+        :meth:`_is_protected_error`). ``None`` leaves the result as it is.
         """
-        if self._is_read_observation(tool_id, msg_index):
+        if self._is_read_observation(tool_id, msg_index) or self._is_protected_error(
+            content, is_error=is_error
+        ):
             return None
         command = self._observation_command(tool_id)
         terminal = (
@@ -7749,16 +7771,7 @@ class ContentRouter(Transform):
 
             # Protection: failed tool calls / error outputs stay verbatim
             # (issue #847). The model needs exact tracebacks to recover.
-            # Strong (>=2 distinct indicators) match only — a single
-            # keyword false-positives on benign outputs that mention
-            # errors. Above the size cap, fall through — LogCompressor
-            # preserves error lines in big logs.
-            if (
-                self.config.protect_error_outputs
-                and role == "tool"
-                and len(content) <= self.config.error_protection_max_chars
-                and content_has_strong_error_indicators(content)
-            ):
+            if role == "tool" and self._is_protected_error(content):
                 result_slots[i] = message
                 transforms_applied.append("router:protected:error_output")
                 route_counts.setdefault("error_protected", 0)
@@ -8992,7 +9005,10 @@ class ContentRouter(Transform):
                 # still go through lossy compression.
                 if _is_small_shell_result(tool_name, tool_text, self.config.bash_tool_names):
                     small_fold = self._small_result_fold(
-                        tool_text, tool_id=tool_use_id, msg_index=None
+                        tool_text,
+                        tool_id=tool_use_id,
+                        msg_index=None,
+                        is_error=block.get("is_error") is True,
                     )
                     if small_fold is not None:
                         new_blocks.append(
@@ -9021,20 +9037,9 @@ class ContentRouter(Transform):
                     continue
 
                 # Protection: failed tool calls / error outputs stay verbatim
-                # (issue #847). `is_error` is Anthropic's explicit failure
-                # flag and suffices alone; the indicator scan catches error
-                # text without the flag but requires >=2 distinct keywords
-                # so benign outputs mentioning errors don't skip compression.
-                # Above the size cap, fall through — LogCompressor preserves
-                # error lines in big logs.
-                if (
-                    self.config.protect_error_outputs
-                    and isinstance(tool_text, str)
-                    and len(tool_text) <= self.config.error_protection_max_chars
-                    and (
-                        block.get("is_error") is True
-                        or content_has_strong_error_indicators(tool_text)
-                    )
+                # (issue #847); `is_error` is Anthropic's explicit failure flag.
+                if isinstance(tool_text, str) and self._is_protected_error(
+                    tool_text, is_error=block.get("is_error") is True
                 ):
                     new_blocks.append(block)
                     transforms_applied.append("router:protected:error_output")
