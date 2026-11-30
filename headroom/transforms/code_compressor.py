@@ -1755,14 +1755,23 @@ class CodeAwareCompressor(Transform):
                         # A one-line class has nothing to compress, and the
                         # class path's line-based rebuild repeats its body.
                         multi_line = child.start_point[0] != child.end_point[0]
-                        compress = (
-                            self._compress_class_ast
-                            if is_class and multi_line
-                            else self._compress_function_ast
-                        )
-                        compressed = compress(
-                            child, code, language, lang_config, body_limits, analysis
-                        )
+                        if is_class and multi_line:
+                            # The export owns what follows the class (a
+                            # comment, a `;`): `export_suffix` below copies it
+                            # once, as `_compress_prefix_wrapper` does.
+                            compressed = self._compress_class_ast(
+                                child,
+                                code,
+                                language,
+                                lang_config,
+                                body_limits,
+                                analysis,
+                                owns_terminator=False,
+                            )
+                        else:
+                            compressed = self._compress_function_ast(
+                                child, code, language, lang_config, body_limits, analysis
+                            )
                         # Reconstruct export with compressed inner definition
                         export_prefix = _slice_code_bytes(code, node.start_byte, child.start_byte)
                         export_suffix = _slice_code_bytes(code, child.end_byte, node.end_byte)

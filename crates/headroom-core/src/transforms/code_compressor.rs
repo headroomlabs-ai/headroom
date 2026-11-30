@@ -1918,7 +1918,10 @@ impl<'a> Ctx<'a> {
                     has_func_or_class = true;
                     let multi_line = child.start_position().row != child.end_position().row;
                     let compressed = if is_class && multi_line {
-                        self.compress_class_ast(child)
+                        // The export owns what follows the class (a comment,
+                        // a `;`): `export_suffix` below copies it once, as
+                        // `compress_prefix_wrapper` does.
+                        self.compress_class_ast_with(child, false)
                     } else {
                         self.compress_function_ast(child)
                     };
@@ -3933,6 +3936,71 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(out.lines().any(|l| l == closing_line), "{out}");
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_default_export_closing_comment_appears_once`: the
+    /// export owns what follows an exported class, so a comment or `;` after
+    /// the class's `}` is emitted once.
+    #[test]
+    fn default_export_closing_comment_appears_once() {
+        let ts = ts_method();
+        let js = js_method();
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}} // Default handler\nexport const enabled = true;\n"),
+                "// Default handler",
+                "} // Default handler",
+            ),
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}} /* marker */\n"),
+                "/* marker */",
+                "} /* marker */",
+            ),
+            (
+                "javascript",
+                format!("export default class {{\n{js}}} // marker\n"),
+                "// marker",
+                "} // marker",
+            ),
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}}; // after the semicolon\n"),
+                "// after the semicolon",
+                "};",
+            ),
+        ];
+        for (lang, code, comment, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_nested_closing_comment_spanning_rows_is_kept_once`: a
+    /// comment that starts after a nested `}` and ends on a later row keeps
+    /// its `*/`, and a declaration after it stays outside the comment.
+    #[test]
+    fn nested_closing_comment_spanning_rows_is_kept_once() {
+        let comment = "/* the inner namespace,\n   continued */";
+        for tail in ["", " int after = 2;"] {
+            let code = format!(
+                "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} {comment}{tail}\n}}\n\n{}",
+                cpp_work()
+            );
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains(&format!("}} {comment}{tail}")), "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }
 

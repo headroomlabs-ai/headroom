@@ -191,3 +191,56 @@ def test_standalone_semicolon_between_fields_is_kept():
     assert "// [" in out, out
     assert _field_names(out) == _field_names(code) == ['["y"]', "x"], out
     assert _valid(out, "typescript")
+
+
+# The export owns what follows an exported class (a comment, a `;`), so it is
+# emitted once: the class renderer stops at its own `}`.
+DEFAULT_EXPORT_CLOSING_COMMENTS = [
+    (
+        "ts-line-comment-then-export",
+        "typescript",
+        "export default class {\n"
+        + _TS_METHOD
+        + "} // Default handler\nexport const enabled = true;\n",
+        "// Default handler",
+        "} // Default handler",
+    ),
+    (
+        "ts-block-comment",
+        "typescript",
+        "export default class {\n" + _TS_METHOD + "} /* marker */\n",
+        "/* marker */",
+        "} /* marker */",
+    ),
+    (
+        "js-line-comment",
+        "javascript",
+        "export default class {\n" + _JS_METHOD + "} // marker\n",
+        "// marker",
+        "} // marker",
+    ),
+    (
+        "ts-comment-after-semicolon",
+        "typescript",
+        "export default class {\n" + _TS_METHOD + "}; // after the semicolon\n",
+        "// after the semicolon",
+        "};",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "comment", "closing_line"),
+    [
+        pytest.param(language, code, comment, line, id=name)
+        for name, language, code, comment, line in DEFAULT_EXPORT_CLOSING_COMMENTS
+    ],
+)
+def test_default_export_closing_comment_appears_once(language, code, comment, closing_line):
+    out = _compress(code, language).compressed
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert out.count(comment) == 1, out
+    assert closing_line in out.split("\n"), out
+    assert _valid(out, language), out
