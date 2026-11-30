@@ -114,3 +114,80 @@ def test_exported_class_next_to_exported_function_and_imports():
         out.index("import { step }") < out.index("export function f") < out.index("export class C")
     ), out
     assert _valid(out, "typescript")
+
+
+# Review follow-up: method and member shapes the class path mishandled. A
+# rejected candidate returned the whole file uncompressed and counted toward
+# the syntax breaker; before routing exported classes here, such a class was
+# kept whole and the rest of the file still compressed.
+_OTHER_FUNCTION = (
+    "\nexport function other(): number {\n  let t = 0;\n" + _STEPS + "\n  return t;\n}\n"
+)
+
+# (name, language, code, line that must appear exactly once)
+METHOD_EDGE_ROWS = [
+    (
+        "brace-then-comment",
+        "typescript",
+        "export class C {\n" + _TS_METHOD.rstrip("\n") + " // end work\n}\n" + _OTHER_FUNCTION,
+        "  } // end work",
+    ),
+    (
+        "statement-on-signature-row",
+        "typescript",
+        "export class C {\n  a(): number { this.start();\n    let t = 0;\n"
+        + _STEPS
+        + "\n    return t;\n  }\n}\n"
+        + _OTHER_FUNCTION,
+        "  a(): number { this.start();",
+    ),
+    (
+        "statement-on-closing-row",
+        "typescript",
+        "export class C {\n  a(): number {\n    let t = 0;\n" + _STEPS + "\n    return t; }\n}\n",
+        "    return t; }",
+    ),
+    (
+        "java-closing-row-and-comment",
+        "java",
+        "public class A {\n  int f() { int t = 0;\n" + _STEPS + "\n    return t; } // done\n}\n",
+        "    return t; } // done",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "line"),
+    [pytest.param(lang, code, line, id=name) for name, lang, code, line in METHOD_EDGE_ROWS],
+)
+def test_method_rows_shared_with_braces_compress(language, code, line):
+    result = _compress(code, language)
+    out = result.compressed
+
+    assert "// [" in out, out
+    assert out.splitlines().count(line) == 1, out
+    assert result.compression_ratio < 0.5, result.compression_ratio
+    assert _valid(out, language)
+
+
+def _field_names(code: str) -> list[str]:
+    tree = cc._get_parser("typescript").parse(code.encode("utf-8"))
+    names: list[str] = []
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "public_field_definition":
+            names.append(node.children[0].text.decode("utf-8"))
+        stack.extend(node.children)
+    return sorted(names)
+
+
+def test_standalone_semicolon_between_fields_is_kept():
+    # Without its `;` row, `["y"] = 2` parses as part of `x`'s initializer.
+    code = 'export class C {\n  x = 1\n  ;\n  ["y"] = 2;\n' + _TS_METHOD + "}\n"
+
+    out = _compress(code, "typescript").compressed
+
+    assert "// [" in out, out
+    assert _field_names(out) == _field_names(code) == ['["y"]', "x"], out
+    assert _valid(out, "typescript")

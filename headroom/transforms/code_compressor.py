@@ -2101,7 +2101,12 @@ class CodeAwareCompressor(Transform):
                 # than starting one of its own.
                 opening_brace_line = body_lines[0]
                 body_lines = body_lines[1:]
-            if body_lines and body_lines[-1].strip().endswith("}"):
+            # The parsed `}` also finds the closer when a comment follows it on
+            # its row (`} // end work`, `return t; } // done`). The grammar
+            # puts such a comment inside the body, after the `}`.
+            if body_lines and (
+                body_lines[-1].strip().endswith("}") or _ends_with_closing_brace(body_node)
+            ):
                 closing_brace_line = body_lines[-1]
                 body_lines = body_lines[:-1]
 
@@ -2224,6 +2229,19 @@ class CodeAwareCompressor(Transform):
                     body_stmts.append((inner.start_point[0], inner.end_point[0]))
                 continue
             body_stmts.append((child.start_point[0], child.end_point[0]))
+
+        # A statement on the signature row (`work() { this.start();`) is already
+        # in the signature line, and one on the closing-brace row
+        # (`return t; }`) in the closing line: keep only their other rows, or
+        # the shared row is emitted twice.
+        if _brace_in_signature or closing_brace_line is not None:
+            first_free = body_start_line + 1 if _brace_in_signature else -1
+            last_free = body_end_line - 1 if closing_brace_line is not None else body_end_line
+            body_stmts = [
+                (max(start_row, first_free), min(end_row, last_free))
+                for start_row, end_row in body_stmts
+                if max(start_row, first_free) <= min(end_row, last_free)
+            ]
 
         # Statements can share a physical line (`a = 1; b = 2`). Lines are kept
         # whole, so merge overlapping ranges into one entry: keeping both would
@@ -2391,9 +2409,14 @@ class CodeAwareCompressor(Transform):
         # group: compressing one of them on its own would cut its siblings out
         # of the shared row, so the group's rows are kept verbatim instead. A
         # trailing comment on a member's last row stays with that member.
-        named_children = [child for child in body_node.children if child.is_named]
+        # A `;` on a row of its own separates members (`x = 1` / `;` /
+        # `["y"] = 2;`): dropping its row joins the next member onto the
+        # previous initializer. A `;` on a member's row is emitted with it.
         groups: list[tuple[list[Any], int, int]] = []
-        for child in named_children:
+        for child in body_node.children:
+            if not child.is_named:
+                if child.type != ";" or (groups and child.start_point[0] <= groups[-1][2]):
+                    continue
             first, last = _rows(child)
             if groups and first <= groups[-1][2]:
                 members, group_first, group_last = groups[-1]
@@ -3049,6 +3072,14 @@ def _trailing_comment_end(node: Any, last_line: str, end_col: int) -> int:
         end_col = _char_col(last_line, sibling.end_point[1])
         sibling = sibling.next_sibling
     return end_col
+
+
+def _ends_with_closing_brace(body_node: Any) -> bool:
+    """Whether a body's last token, ignoring trailing comments, is `}`."""
+    for child in reversed(body_node.children):
+        if child.type not in _COMMENT_NODE_TYPES:
+            return bool(child.type == "}")
+    return False
 
 
 def _get_same_line_trailing_semicolon(node: Any) -> Any | None:
