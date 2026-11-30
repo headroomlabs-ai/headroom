@@ -1070,6 +1070,24 @@ def _strip_shell_comment(command: str) -> str:
     return command
 
 
+def _join_shell_line_continuations(command: str) -> str:
+    """Remove the backslash-newline pairs a shell joins before tokenizing."""
+    if "\\\n" not in command:
+        return command
+    masked = _mask_quoted(command)
+    parts: list[str] = []
+    start = 0
+    for continuation in re.finditer(r"\\\n", command):
+        begin, end = continuation.span()
+        # The lexer replaces continuations with two spaces. Escaped
+        # backslashes and literal pairs inside single quotes are left alone here.
+        if masked[begin:end] == "  ":
+            parts.append(command[start:begin])
+            start = end
+    parts.append(command[start:])
+    return "".join(parts)
+
+
 def _sed_is_quiet_read(rest: list[str]) -> bool:
     """Recognize quiet sed options without treating script arguments as flags."""
     try:
@@ -1143,7 +1161,7 @@ def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[
     """
     if preserve_quoted_args:
         try:
-            toks = shlex.split(_strip_shell_comment(command))
+            toks = shlex.split(_strip_shell_comment(_join_shell_line_continuations(command)))
         except ValueError:
             return "", []
     else:

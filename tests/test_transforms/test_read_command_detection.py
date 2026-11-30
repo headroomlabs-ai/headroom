@@ -16,6 +16,7 @@ from headroom.transforms.content_router import (
     ContentRouter,
     ContentRouterConfig,
     _is_read_command,
+    _join_shell_line_continuations,
     _read_output_should_be_protected,
 )
 
@@ -153,6 +154,27 @@ def test_non_reads_are_not_detected(command: str) -> None:
 )
 def test_git_reads_in_multiline_commands_are_detected(command: str) -> None:
     assert _is_read_command(command) is True
+
+
+@pytest.mark.parametrize("script", ["cat README.md", "git show HEAD:README.md"])
+def test_shell_wrapper_reads_after_line_continuation(script: str) -> None:
+    command = f'bash \\\n-lc "{script}"'
+    assert _is_read_command(command) is True
+
+
+def test_shell_wrapper_line_continuation_joins_option_characters() -> None:
+    command = 'bash -l\\\nc "git show HEAD:README.md"'
+    assert _is_read_command(command) is True
+
+
+def test_double_quoted_shell_script_line_continuation_joins_path() -> None:
+    command = 'bash -lc "git show HEAD:READ\\\nME.md"'
+    assert _is_read_command(command, git_tree_operand="HEAD:README.md") is True
+
+
+@pytest.mark.parametrize("command", ["'literal \\\n newline'", "escaped \\\\\n newline"])
+def test_shell_line_continuation_preserves_literal_pairs(command: str) -> None:
+    assert _join_shell_line_continuations(command) == command
 
 
 @pytest.mark.parametrize("command", ["git show HEAD:src", "git show HEAD:src\n# List paths"])
