@@ -1172,6 +1172,55 @@ fn char_col(line: &str, byte_col: usize) -> usize {
     line[..end].chars().count()
 }
 
+/// Whether a node is, or ends together with, a child of the root
+/// (`export function f() {}` ends where its `export_statement` does).
+/// Mirrors `_is_top_level`.
+fn is_top_level(node: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(p) = parent {
+        let Some(grandparent) = p.parent() else {
+            return true;
+        };
+        if p.end_byte() != node.end_byte() {
+            return false;
+        }
+        parent = Some(grandparent);
+    }
+    false
+}
+
+/// Index in `rest` (the text after a node on its last line) just past the
+/// comments that open it. A line comment runs to the end of the line; a block
+/// comment ends at its `*/` (or runs on past the line), and whatever follows
+/// it belongs to a sibling. Mirrors `_trailing_comment_end`.
+fn trailing_comment_end(rest: &[char]) -> usize {
+    let starts = |i: usize, p: &str| {
+        p.chars()
+            .enumerate()
+            .all(|(k, c)| rest.get(i + k) == Some(&c))
+    };
+    let mut end = 0;
+    let mut i = 0;
+    loop {
+        while i < rest.len() && (rest[i] == ' ' || rest[i] == '\t') {
+            i += 1;
+        }
+        if i == rest.len() || starts(i, "//") || starts(i, "#") {
+            return rest.len();
+        }
+        if !starts(i, "/*") {
+            return end;
+        }
+        match (i + 2..rest.len().saturating_sub(1)).find(|&k| starts(k, "*/")) {
+            Some(close) => {
+                end = close + 2;
+                i = end;
+            }
+            None => return rest.len(),
+        }
+    }
+}
+
 /// Assemble compressed code from structure. Mirrors `_assemble_compressed`.
 fn assemble_compressed(structure: &CodeStructure) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1560,21 +1609,27 @@ impl<'a> Ctx<'a> {
 
     /// Like `node_lines`, but also drops code after the node's end, so a
     /// declaration kept as written does not carry a sibling sharing its last
-    /// line (`mod a; mod b;`). A trailing comment stays. Mirrors
-    /// `_get_exact_node_lines`.
+    /// line (`mod a; mod b;`, `mod a; /* note */ mod b;`). At the top level
+    /// every sibling is emitted on its own, comments included, so the line is
+    /// cut at the node's end; inside a class or module body a trailing
+    /// comment stays, up to its own end. Mirrors `_get_exact_node_lines`.
     fn exact_node_lines(&self, node: Node) -> Vec<String> {
         let mut lines = self.node_lines(node);
         let end = node.end_position();
         let last_line = self.code_lines[end.row];
         let end_col = char_col(last_line, end.column);
-        let last_len = last_line.chars().count();
-        let tail: String = last_line.chars().skip(end_col).collect();
-        let tail = tail.trim();
-        if !tail.is_empty() && !["//", "/*", "#"].iter().any(|p| tail.starts_with(p)) {
+        let rest: Vec<char> = last_line.chars().skip(end_col).collect();
+        let cut = if is_top_level(node) {
+            0
+        } else {
+            trailing_comment_end(&rest)
+        };
+        if rest[cut..].iter().any(|c| !c.is_whitespace()) {
             if let Some(last) = lines.last_mut() {
                 // The first line may already be trimmed at the node's start.
-                let keep = last.chars().count() - (last_len - end_col);
-                *last = last.chars().take(keep).collect();
+                let keep = last.chars().count() - (rest.len() - cut);
+                let kept: String = last.chars().take(keep).collect();
+                *last = kept.trim_end().to_string();
             }
         }
         lines
@@ -2872,6 +2927,29 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                 ),
                 "mod ffi { pub struct Handle; }",
             ),
+            // A block comment between two declarations on one line ends where
+            // its `*/` does; the declaration after it is still a sibling.
+            (
+                "rust",
+                format!("mod a; /* comment */ mod b;\n\n{}", rust_work()),
+                "mod b;",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* comment */ extern \"C\" int g();\n\n{}",
+                    cpp_work()
+                ),
+                "extern \"C\" int g();",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* note */ namespace ns {{ int value = 1; }}\n\n{}",
+                    cpp_work()
+                ),
+                "int value = 1;",
+            ),
         ] {
             let r = compress_as(&code, lang);
             assert!(r.compressed.contains("// ["), "{}", r.compressed);
@@ -2883,6 +2961,73 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             );
             assert!(parses(&r.compressed, lang));
         }
+    }
+
+    /// At the top level the comment after a declaration is emitted on its
+    /// own, so it must appear once (mirrors `TOP_LEVEL_TRAILING_COMMENTS`).
+    #[test]
+    fn top_level_trailing_comment_appears_once() {
+        for (lang, code, comment) in [
+            (
+                "rust",
+                format!("mod a; // note\n\n{}", rust_work()),
+                "// note",
+            ),
+            (
+                "rust",
+                format!("mod a; /* note */ mod b;\n\n{}", rust_work()),
+                "/* note */",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* note */ namespace ns {{ int value = 1; }}\n\n{}",
+                    cpp_work()
+                ),
+                "/* note */",
+            ),
+            (
+                "cpp",
+                format!("int a() {{ return 1; }} /* note */\n\n{}", cpp_work()),
+                "/* note */",
+            ),
+        ] {
+            let r = compress_as(&code, lang);
+            assert!(r.compressed.contains("// ["), "{}", r.compressed);
+            assert_eq!(r.compressed.matches(comment).count(), 1, "{}", r.compressed);
+            assert!(parses(&r.compressed, lang));
+        }
+    }
+
+    #[test]
+    fn rust_attribute_after_a_declaration_on_its_line_is_kept_once() {
+        let code = format!("mod a; #[cfg(test)] mod b;\n\n{}", rust_work());
+        let r = compress_as(&code, "rust");
+        assert!(r.compressed.contains("// ["), "{}", r.compressed);
+        assert_eq!(
+            r.compressed.matches("#[cfg(test)]").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+        assert_eq!(
+            r.compressed.matches("mod b;").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+        assert!(parses(&r.compressed, "rust"));
+    }
+
+    #[test]
+    fn trailing_comment_end_stops_after_block_comments() {
+        let end = |s: &str| trailing_comment_end(&s.chars().collect::<Vec<_>>());
+        assert_eq!(end(" /* a */ mod b;"), 8);
+        assert_eq!(end(" /* a */ /* b */ x"), 16);
+        assert_eq!(end(" // rest"), 8);
+        assert_eq!(end(" /* open"), 8);
+        assert_eq!(end("   "), 3);
+        assert_eq!(end(" x /* a */"), 0);
     }
 
     fn java_work() -> String {
