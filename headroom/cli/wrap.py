@@ -3374,6 +3374,41 @@ def _codex_headroom_proxy_ports(port: int, environ: Mapping[str, str]) -> set[in
     return {port, default_port(environ), DEFAULT_PROXY_PORT, *_manifest_ports(None)}
 
 
+def _codex_marked_route_is_ours(
+    url: str, root_url: object, port: int, environ: Mapping[str, str]
+) -> bool:
+    """Whether a marked ``[model_providers.headroom]`` URL is still Headroom's route.
+
+    Headroom writes the same proxy URL to the table and to the root
+    ``openai_base_url``. The table is ours when it names this wrap's own
+    port or still equals that root URL. Otherwise an exact
+    ``HEADROOM_ALLOWED_BASE_URLS`` origin for its port marks the operator's
+    gateway. The root key belongs to the built-in provider and is edited on
+    its own, so a root that differs proves nothing either way: the table is
+    then ours on a port Headroom recorded, or while a Headroom proxy answers
+    on it (``wrap codex --prepare-only --port N`` records no port).
+    """
+    from headroom.cli.port_discovery import discovery_enabled, probe_headroom_proxy
+
+    try:
+        host = urllib.parse.urlsplit(url.strip()).hostname
+    except ValueError:
+        return False
+    url_port = _codex_url_port(url)
+    if host != "127.0.0.1" or url_port is None:
+        return False
+    if url_port == port:
+        return True
+    if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
+        return True
+    allow = allowlisted_destinations(environ=environ)
+    if allow is not None and ("http", "127.0.0.1", url_port) in allow[1]:
+        return False
+    if url_port in _codex_headroom_proxy_ports(port, environ):
+        return True
+    return discovery_enabled(environ) and probe_headroom_proxy(url_port)
+
+
 def _is_generated_codex_proxy_url(
     url: str, environ: Mapping[str, str], *, managed: bool = False
 ) -> bool:
@@ -3385,8 +3420,8 @@ def _is_generated_codex_proxy_url(
     in ``HEADROOM_ALLOWED_BASE_URLS`` is not ours either: a local gateway such
     as vLLM's default ``http://127.0.0.1:8000/v1`` has the same shape, but the
     proxy only admits a loopback upstream when it is allowlisted. A ``managed``
-    table (inside a Headroom marker block and still on the root URL Headroom
-    wrote or a Headroom proxy port) skips that check, since a bare
+    table (inside a Headroom marker block and still Headroom's route, see
+    ``_codex_marked_route_is_ours``) skips that check, since a bare
     ``127.0.0.1`` entry for a separate gateway would also cover our own port.
     """
     try:
@@ -3472,22 +3507,12 @@ def _codex_session_launch_settings(
         # it as X-Headroom-Base-Url makes the proxy reject every request as an
         # unsafe loopback upstream (#5025). A user's gateway that is merely
         # named `headroom`, remote or local, is still a real upstream and keeps it.
-        # A marked table is ours while it still names the URL Headroom wrote to
-        # the root `openai_base_url` alongside it, or a Headroom proxy port. The
-        # root key belongs to the built-in provider and can be edited on its
-        # own, so a mismatch alone does not make the table the operator's; one
-        # repointed at another port gets the regular allowlist check.
-        root_url = config.get("openai_base_url")
+        # A marked table is ours unless the operator repointed it at a gateway;
+        # see _codex_marked_route_is_ours for how the two are told apart.
         managed = (
             provider == "headroom"
             and _codex_headroom_table_is_managed(config_text)
-            and (
-                (
-                    isinstance(root_url, str)
-                    and root_url.strip().rstrip("/") == upstream.strip().rstrip("/")
-                )
-                or _codex_url_port(upstream) in _codex_headroom_proxy_ports(port, environ)
-            )
+            and _codex_marked_route_is_ours(upstream, config.get("openai_base_url"), port, environ)
         )
         if provider != "headroom" or not _is_generated_codex_proxy_url(
             upstream, environ, managed=managed
