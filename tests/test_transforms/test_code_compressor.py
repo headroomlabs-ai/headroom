@@ -2592,12 +2592,16 @@ def test_call_key_matches_the_suffix_scan_it_replaces():
     )
 
 
+@pytest.mark.skipif(not TREE_SITTER_INSTALLED, reason="tree-sitter not installed")
 def test_source_cache_is_dropped_after_compression():
     # `_code_bytes` / `_code_lines` cache the file being compressed; an idle
-    # worker thread must not keep its last file alive.
+    # worker thread must not keep its last file alive. The AST path fills the
+    # cache, so the test needs the parser and must not fall back to Kompress.
     code = "def f(x):\n" + "".join(f"    x = x + {i}\n" for i in range(40)) + "    return x\n"
     compressor = cc.CodeAwareCompressor(
-        cc.CodeCompressorConfig(min_tokens_for_compression=1, enable_ccr=False)
+        cc.CodeCompressorConfig(
+            min_tokens_for_compression=1, enable_ccr=False, fallback_to_kompress=False
+        )
     )
     result = compressor.compress(code, language="python")
 
