@@ -137,12 +137,35 @@ def _mount_source(home: str, subdir: str) -> str:
     return f"{home}/{subdir}"
 
 
+def resolve_docker_evidence_override(manifest: DeploymentManifest) -> str | None:
+    """Validate the effective override before replacing a Docker deployment."""
+    if getattr(manifest, "runtime_kind", None) != RuntimeKind.DOCKER.value:
+        return None
+    base_env = getattr(manifest, "base_env", {})
+    value = base_env.get("HEADROOM_MIN_EVIDENCE", os.environ.get("HEADROOM_MIN_EVIDENCE"))
+    if (
+        "HEADROOM_MIN_EVIDENCE" not in base_env
+        and value == settings_store.seeded_environment().get("HEADROOM_MIN_EVIDENCE")
+        and "--min-evidence" in getattr(manifest, "proxy_args", [])
+    ):
+        return None
+    if value:
+        try:
+            valid = int(value) >= 1
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("HEADROOM_MIN_EVIDENCE must be a positive integer.")
+    return value
+
+
 def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
     """Build the raw foreground command that runs the proxy."""
 
     if manifest.runtime_kind == RuntimeKind.PYTHON.value:
         return [sys.executable, "-P", "-m", "headroom.cli", "proxy", *manifest.proxy_args]
 
+    threshold_override = resolve_docker_evidence_override(manifest)
     _ensure_host_dirs()
     home = str(Path.home())
     container_home = "/tmp/headroom-home"
@@ -226,14 +249,6 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
         if name.startswith(PASSTHROUGH_ENV_PREFIXES) and name not in runtime_env:
             command.extend(["--env", name])
     proxy_args = manifest.proxy_args[_PROXY_ARGS_HOST_PAIR_LEN:]
-    threshold_override = runtime_env.get(
-        "HEADROOM_MIN_EVIDENCE", os.environ.get("HEADROOM_MIN_EVIDENCE")
-    )
-    if (
-        "HEADROOM_MIN_EVIDENCE" not in runtime_env
-        and threshold_override == settings_store.seeded_environment().get("HEADROOM_MIN_EVIDENCE")
-    ):
-        threshold_override = None
     if threshold_override:
         # Resolve forwarded overrides at launch without changing the saved fallback.
         if "--min-evidence" in proxy_args:

@@ -533,10 +533,18 @@ start_persistent_docker_install() {
   local project_root="${13}"
 
   local container_name
+  local evidence_override="${HEADROOM_MIN_EVIDENCE:-}"
+  local evidence_digits="${evidence_override//[!0-9]/}"
   local proxy_args=()
   local args=()
 
   validate_profile_name "${profile}"
+  # The proxy uses Python's default decimal integer conversion limit.
+  if [[ -n "${evidence_override}" ]] &&
+     ! [[ "${evidence_override}" =~ ^[[:space:]]*[+]?[0-9](_?[0-9])*[[:space:]]*$ &&
+          "${evidence_digits}" =~ [1-9] && "${#evidence_digits}" -le 4300 ]]; then
+    die "HEADROOM_MIN_EVIDENCE must be a positive integer"
+  fi
   container_name="$(persistent_container_name "${profile}")"
   build_manifest_proxy_args proxy_args "${port}" "${proxy_mode}" "${backend}" "${anyllm}" "${region}" "${memory_enabled}" "${telemetry_enabled}"
   case "${learn_enabled}" in
@@ -566,7 +574,7 @@ start_persistent_docker_install() {
   args+=("${image}" --host 0.0.0.0 "${proxy_args[@]:2}")
   if [[ -n "${min_evidence}" ]]; then
     proxy_args+=(--min-evidence "${min_evidence}")
-    if [[ -z "${HEADROOM_MIN_EVIDENCE:-}" ]]; then
+    if [[ -z "${evidence_override}" ]]; then
       args+=(--min-evidence "${min_evidence}")
     fi
   fi

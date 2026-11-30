@@ -1354,6 +1354,32 @@ def test_ensure_profile_running_covers_runtime_modes(monkeypatch) -> None:
     assert ("docker-profile", 45) in wait_calls
 
 
+def test_ensure_profile_running_rejects_invalid_docker_evidence_before_stop(monkeypatch, caplog):
+    init_cli, _ = _load_init_module(monkeypatch)
+    manifest = SimpleNamespace(profile="docker-profile", runtime_kind="docker", base_env={})
+    lifecycle_calls: list[str] = []
+
+    @contextmanager
+    def fake_start_lock(profile: str):
+        yield True
+
+    monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", "0")
+    monkeypatch.setattr(init_cli, "load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(init_cli, "acquire_runtime_start_lock", fake_start_lock)
+    monkeypatch.setattr(init_cli, "wait_ready", lambda *args, **kwargs: False)
+    monkeypatch.setattr(init_cli, "runtime_status", lambda _: "running")
+    monkeypatch.setattr(init_cli, "stop_runtime", lambda _: lifecycle_calls.append("stop"))
+    monkeypatch.setattr(
+        init_cli, "start_persistent_docker", lambda _: lifecycle_calls.append("start")
+    )
+
+    with caplog.at_level("WARNING", logger="headroom.cli.init"):
+        init_cli._ensure_profile_running("docker-profile")
+
+    assert lifecycle_calls == []
+    assert "HEADROOM_MIN_EVIDENCE must be a positive integer" in caplog.text
+
+
 def test_ensure_profile_running_suppresses_hook_recovery_output(monkeypatch, capfd) -> None:
     init_cli, _ = _load_init_module(monkeypatch)
     manifest = SimpleNamespace(

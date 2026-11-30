@@ -832,7 +832,8 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
             assert error in result.stderr
         assert not profile_path.exists()
 
-        for override in (None, "", "11"):
+        max_evidence = " +9_" + "9" * 4299 + " "
+        for override in (None, "", "11", " +0_11 ", max_evidence):
             if override is not None:
                 env[evidence_env] = override
             apply(
@@ -855,11 +856,36 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
 
         if shell != "bash":
             lowercase_env = evidence_env.lower()
-            env[lowercase_env] = "11"
+            env[lowercase_env] = "0"
             _run(restart_command, cwd=other_cwd, env=env)
             assert_learning_launch(None)
-            assert _persistent_container_env(env, "learning")[lowercase_env] == "11"
+            assert _persistent_container_env(env, "learning")[lowercase_env] == "0"
             del env[lowercase_env]
+
+        docker_calls = _read_fake_docker_log(env)
+        manifest_bytes = manifest_path.read_bytes()
+        container_state_path = Path(env["FAKE_DOCKER_STATE"])
+        container_state = container_state_path.read_bytes()
+        start_command = [*wrapper_command, "install", "start", "--profile", "learning"]
+        apply_command = [
+            *wrapper_command,
+            "install",
+            "apply",
+            "--profile",
+            "learning",
+            "--port",
+            str(port),
+        ]
+        for invalid in ("0", "-1", "not-an-integer", "9" * 4301):
+            env[evidence_env] = invalid
+            for command_to_run in (apply_command, start_command, restart_command):
+                result = _run(command_to_run, cwd=other_cwd, env=env, check=False)
+                assert _read_fake_docker_log(env) == docker_calls
+                assert result.returncode != 0
+                assert evidence_env in result.stderr
+                assert manifest_path.read_bytes() == manifest_bytes
+                assert state_path.read_bytes() == state
+                assert container_state_path.read_bytes() == container_state
 
         env[evidence_env] = "11"
         apply("--memory", "--no-learn")

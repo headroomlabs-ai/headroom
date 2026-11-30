@@ -181,6 +181,26 @@ restart_learning_settings() (
 
 HEADROOM_MIN_EVIDENCE=11 restart_learning_settings
 check_learning_settings restart-with-override 11 enabled
+
+profile_dir="${TMP_HOME}/.headroom/deploy/${PROFILE}"
+cp "${profile_dir}/docker-native.env" "${profile_dir}/manifest.json" "${TMP_HOME}/"
+container_state_format='{{.Id}} {{.State.StartedAt}} {{.State.Running}}'
+running_container="$(docker inspect --format "${container_state_format}" "${CONTAINER_NAME}")"
+for invalid_override in 0 -1 invalid; do
+  if restart_error="$(HEADROOM_MIN_EVIDENCE="${invalid_override}" restart_learning_settings 2>&1)"; then
+    printf 'Expected restart to reject HEADROOM_MIN_EVIDENCE=%s\n' "${invalid_override}" >&2
+    exit 1
+  fi
+  if [[ "$(docker inspect --format "${container_state_format}" "${CONTAINER_NAME}")" != "${running_container}" ]]; then
+    printf 'Rejected threshold %s disrupted the running container\n' "${invalid_override}" >&2
+    exit 1
+  fi
+  cmp "${TMP_HOME}/docker-native.env" "${profile_dir}/docker-native.env"
+  cmp "${TMP_HOME}/manifest.json" "${profile_dir}/manifest.json"
+  grep -F "HEADROOM_MIN_EVIDENCE must be a positive integer" <<<"${restart_error}"
+  check_learning_settings "restart-rejected-${invalid_override}" 11 enabled
+done
+
 HEADROOM_MIN_EVIDENCE= restart_learning_settings
 check_learning_settings restart-with-empty-override "" enabled
 restart_learning_settings

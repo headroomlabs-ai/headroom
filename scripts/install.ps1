@@ -578,6 +578,18 @@ function Start-PersistentDockerInstall {
     )
 
     Assert-ValidProfileName -Profile $Profile
+    $passthroughEnvArgs = Get-PassthroughEnvArgs
+    $evidenceOverride = $env:HEADROOM_MIN_EVIDENCE
+    # Windows env lookups ignore case, but Linux containers use the forwarded name as-is.
+    $hasEvidenceOverride = $evidenceOverride -and $passthroughEnvArgs -ccontains 'HEADROOM_MIN_EVIDENCE'
+    # The proxy uses Python's default decimal integer conversion limit.
+    if ($hasEvidenceOverride -and (
+        $evidenceOverride -notmatch '^\s*[+]?[0-9](_?[0-9])*\s*$' -or
+        $evidenceOverride -notmatch '[1-9]' -or
+        ($evidenceOverride -replace '[^0-9]').Length -gt 4300
+    )) {
+        Fail 'HEADROOM_MIN_EVIDENCE must be a positive integer'
+    }
     $containerName = Get-PersistentContainerName -Profile $Profile
     $proxyArgs = Get-ManifestProxyArgs -Port $Port -Backend $Backend -AnyllmProvider $AnyllmProvider -Region $Region -Mode $Mode -Memory $Memory -TelemetryEnabled $TelemetryEnabled
     if ($null -ne $LearnEnabled) {
@@ -596,7 +608,6 @@ function Start-PersistentDockerInstall {
     $dockerArgs.AddRange([string[]]@('run','-d','--restart','unless-stopped','--name',$containerName))
     $dockerArgs.AddRange((Get-LoopbackPublishArgs -Port $Port))
     $dockerArgs.AddRange((Get-PersistentDockerArgs))
-    $passthroughEnvArgs = Get-PassthroughEnvArgs
     $dockerArgs.AddRange($passthroughEnvArgs)
     Add-DashboardGatewayEnv -ArgsList $dockerArgs
     $dockerArgs.AddRange([string[]]@(
@@ -615,8 +626,6 @@ function Start-PersistentDockerInstall {
     if ($null -ne $MinEvidence) {
         $thresholdArgs = [string[]]@('--min-evidence', "$MinEvidence")
         $proxyArgs += $thresholdArgs
-        # Windows env lookups ignore case, but Linux containers use the forwarded name as-is.
-        $hasEvidenceOverride = $env:HEADROOM_MIN_EVIDENCE -and $passthroughEnvArgs -ccontains 'HEADROOM_MIN_EVIDENCE'
         if (!$hasEvidenceOverride) {
             $dockerArgs.AddRange($thresholdArgs)
         }

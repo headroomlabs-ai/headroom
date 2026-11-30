@@ -691,6 +691,66 @@ def test_install_status_reports_effective_memory_options(
     assert "Project root: /tmp/scratch-project" in result.output
 
 
+@pytest.mark.parametrize("command", ["apply", "start", "restart", "ensure"])
+@pytest.mark.parametrize("source", ["host", "manifest"])
+@pytest.mark.parametrize("value", ["0", "-1", "invalid", " "])
+def test_invalid_docker_evidence_override_preserves_existing_deployment(
+    monkeypatch, tmp_path, command, source, value
+) -> None:
+    from headroom import settings_store
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(settings_store, "_SEEDED_ENV", {})
+    monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", value if source == "host" else "11")
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        traffic_learning_min_evidence=7,
+        proxy_args=["--host", "127.0.0.1", "--min-evidence", "7"],
+        base_env={"HEADROOM_MIN_EVIDENCE": value} if source == "manifest" else {},
+    )
+    save_manifest_strict(manifest)
+    saved = load_state_manifest("default")
+    calls = []
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(inst.shutil, "which", lambda name: "/fake/docker")
+    monkeypatch.setattr(inst, "probe_ready", lambda url: False)
+    monkeypatch.setattr(inst, "runtime_status", lambda current: "running")
+    monkeypatch.setattr(inst, "wait_ready", lambda *args, **kwargs: False)
+    monkeypatch.setattr(inst, "wait_stopped", lambda current: True)
+    for name in (
+        "_deactivate_deployment_mutations",
+        "_activate_deployment_mutations",
+        "_remove_deployment",
+        "_save_recovery_snapshot",
+        "_save_apply_manifest",
+        "stop_runtime",
+        "start_persistent_docker",
+    ):
+        monkeypatch.setattr(inst, name, lambda *args, _name=name, **kwargs: calls.append(_name))
+    monkeypatch.setattr(inst, "install_supervisor", lambda *args, **kwargs: [])
+
+    if command == "apply":
+        with pytest.raises(click.ClickException, match="HEADROOM_MIN_EVIDENCE"):
+            inst._apply_manifest(manifest)
+    else:
+        args = ["install", "agent", "ensure"] if command == "ensure" else ["install", command]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code != 0
+        assert "HEADROOM_MIN_EVIDENCE" in result.output
+
+    assert calls == []
+    assert load_state_manifest("default") == saved
+
+
 def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
     runner = CliRunner()
     calls: list[str] = []

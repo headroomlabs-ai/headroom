@@ -8,7 +8,7 @@ from click.testing import CliRunner
 
 from headroom.cli.main import main
 from headroom.install.planner import build_manifest
-from headroom.install.runtime import build_runtime_command
+from headroom.install.runtime import build_runtime_command, start_persistent_docker
 from headroom.install.state import load_manifest, save_manifest
 
 
@@ -262,7 +262,8 @@ def test_docker_threshold_override_is_resolved_on_each_launch(
     save_manifest(manifest)
     saved_args = manifest.proxy_args.copy()
 
-    for host_threshold in [None, "", "11", None]:
+    invalid_thresholds = ["0", "-1", "invalid", " ", "1.5"]
+    for host_threshold in [None, "", "11", " +0_11 ", "9" * 40, None, *invalid_thresholds]:
         monkeypatch.delenv("HEADROOM_MIN_EVIDENCE", raising=False)
         if host_threshold is not None:
             monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", host_threshold)
@@ -271,9 +272,24 @@ def test_docker_threshold_override_is_resolved_on_each_launch(
             settings_store.apply_to_environ({"min_evidence": settings_threshold})
         loaded = load_manifest(manifest.profile)
         assert loaded is not None
+        override = host_threshold if manifest_threshold is None else manifest_threshold
+        if override in invalid_thresholds:
+            with monkeypatch.context() as no_docker:
+                no_docker.setattr(
+                    "headroom.install.runtime.run",
+                    lambda *args, **kwargs: pytest.fail("Docker ran"),
+                )
+                no_docker.setattr(
+                    "headroom.install.runtime.subprocess.run",
+                    lambda *args, **kwargs: pytest.fail("Docker ran"),
+                )
+                with pytest.raises(ValueError, match="HEADROOM_MIN_EVIDENCE"):
+                    start_persistent_docker(loaded)
+            assert load_manifest(manifest.profile) == loaded
+            assert loaded.proxy_args == saved_args
+            continue
         command = build_runtime_command(loaded)
         args = command[command.index(manifest.image) + 1 :]
-        override = host_threshold if manifest_threshold is None else manifest_threshold
         forwarded = [command[i + 1] for i, value in enumerate(command) if value == "--env"]
         actual_env = None
         for value in forwarded:

@@ -30,6 +30,7 @@ from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
     acquire_runtime_start_lock,
+    resolve_docker_evidence_override,
     run_foreground,
     runtime_ownership,
     runtime_status,
@@ -154,7 +155,15 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
+def _validate_deployment_environment(manifest: DeploymentManifest) -> None:
+    try:
+        resolve_docker_evidence_override(manifest)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+
+
 def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool = False) -> None:
+    _validate_deployment_environment(manifest)
     if not assume_start_lock:
         with acquire_runtime_start_lock(manifest.profile) as acquired:
             if not acquired:
@@ -665,6 +674,7 @@ def _capture_passthrough_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 def _apply_manifest(manifest: DeploymentManifest) -> None:
+    _validate_deployment_environment(manifest)
     profile = manifest.profile
     recovery_saved = False
     active_persistence_failed = False
@@ -1322,6 +1332,7 @@ def install_start(profile: str) -> None:
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "start")
+    _validate_deployment_environment(manifest)
     if not probe_ready(manifest.health_url):
         _deactivate_deployment_mutations(manifest)
     _start_deployment(manifest)
@@ -1352,6 +1363,7 @@ def install_restart(profile: str) -> None:
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "restart")
+    _validate_deployment_environment(manifest)
     _deactivate_deployment_mutations(manifest)
     _stop_deployment(manifest)
     _start_deployment(manifest)
@@ -1410,6 +1422,7 @@ def install_agent_ensure(profile: str) -> None:
         if runtime_status(manifest) == "running" and probe_ready(manifest.health_url):
             click.echo(f"Deployment '{profile}' is already healthy.")
             return
+        _validate_deployment_environment(manifest)
         if runtime_status(manifest) == "running":
             # Runtime exists but isn't ready yet — give it a grace period
             # before deciding it's wedged and restarting.
