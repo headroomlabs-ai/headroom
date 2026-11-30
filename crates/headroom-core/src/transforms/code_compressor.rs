@@ -1695,12 +1695,26 @@ impl<'a> Ctx<'a> {
     /// cut at the node's end; inside a class or module body a trailing
     /// comment stays, up to its own end. Mirrors `_get_exact_node_lines`.
     fn exact_node_lines(&self, node: Node) -> Vec<String> {
+        self.exact_node_lines_with(node, None, true)
+    }
+
+    /// `exact_node_lines` with `end_node` (a sibling on the node's last row,
+    /// such as the `;` after a C++ class) moving the cut past that sibling,
+    /// and `trailing_comments: false` cutting at the end exactly, for a
+    /// caller that emits what follows itself.
+    fn exact_node_lines_with(
+        &self,
+        node: Node,
+        end_node: Option<Node>,
+        trailing_comments: bool,
+    ) -> Vec<String> {
         let mut lines = self.node_lines(node);
-        let end = node.end_position();
+        let end_node = end_node.unwrap_or(node);
+        let end = end_node.end_position();
         let last_line = self.code_lines[end.row];
         let mut end_col = char_col(last_line, end.column);
-        if !is_top_level(node) {
-            end_col = trailing_comment_end(node, last_line, end_col);
+        if trailing_comments && !is_top_level(end_node) {
+            end_col = trailing_comment_end(end_node, last_line, end_col);
         }
         let rest: Vec<char> = last_line.chars().skip(end_col).collect();
         if rest.iter().any(|c| !c.is_whitespace()) {
@@ -2299,6 +2313,13 @@ impl<'a> Ctx<'a> {
     /// Compress a class by compressing each method individually. Mirrors
     /// `_compress_class_ast`.
     fn compress_class_ast(&self, node: Node) -> String {
+        self.compress_class_ast_with(node, true)
+    }
+
+    /// `owns_terminator: false` stops the output at the class's own end: a
+    /// prefix wrapper (`template <class T> class A {...} /* note */;`) holds
+    /// the comment and `;` as its children and emits them itself.
+    fn compress_class_ast_with(&self, node: Node, owns_terminator: bool) -> String {
         let start_row = node.start_position().row;
         let node_lines_owned = self.node_lines(node);
         let node_lines: Vec<&str> = node_lines_owned.iter().map(|s| s.as_str()).collect();
@@ -2316,12 +2337,26 @@ impl<'a> Ctx<'a> {
         // ones (`mod ffi { pub struct Handle; }`) keep exactly their own text:
         // the line-based rebuild below would repeat a one-line body after its
         // header, and take in any sibling on the same line.
+        // C++ `class S {};`: the `;` is a sibling of the class node, and the
+        // extractor marks it captured with the class, so it must be emitted
+        // here or the output loses it and fails validation.
+        let semicolon = if owns_terminator {
+            same_line_trailing_semicolon(node)
+        } else {
+            None
+        };
         let Some(body_node) = body_node.filter(|_| start_row != node.end_position().row) else {
-            let mut text = self.exact_node_lines(node).join("\n");
-            // C++ `class S {};`: the `;` is a sibling of the class node, and the
-            // extractor marks it captured with the class, so it must be emitted
-            // here or the output loses it and fails validation.
-            if same_line_trailing_semicolon(node).is_some() {
+            if let Some(semicolon) = semicolon.filter(|_| !is_top_level(node)) {
+                // In a body the comments stay with the class, on both sides
+                // of the `;`: `class S {} /* note */; ///< docs`.
+                return self
+                    .exact_node_lines_with(node, Some(semicolon), true)
+                    .join("\n");
+            }
+            let mut text = self
+                .exact_node_lines_with(node, None, owns_terminator)
+                .join("\n");
+            if semicolon.is_some() {
                 text.push(';');
             }
             return text;
@@ -2476,17 +2511,19 @@ impl<'a> Ctx<'a> {
                     .chars()
                     .take(char_col(closing_line, body_node.end_position().column))
                     .collect();
-                if let Some(semicolon) = same_line_trailing_semicolon(node) {
+                if let Some(semicolon) = semicolon {
                     if is_top_level(node) {
                         // A comment before the `;` is emitted on its own.
                         closing_text.push(';');
                     } else {
-                        // In a body the comment stays with the class:
-                        // `} /* note */;`.
-                        closing_text = closing_line
-                            .chars()
-                            .take(char_col(closing_line, semicolon.end_position().column))
-                            .collect();
+                        // In a body the comments stay with the class, on
+                        // both sides of the `;`: `} /* note */; // why`.
+                        let end_col = trailing_comment_end(
+                            semicolon,
+                            closing_line,
+                            char_col(closing_line, semicolon.end_position().column),
+                        );
+                        closing_text = closing_line.chars().take(end_col).collect();
                     }
                 }
                 if !closing_text.trim().is_empty() {
@@ -2511,7 +2548,9 @@ impl<'a> Ctx<'a> {
         })?;
         let wraps_class = !self.lang.is_function(inner.kind());
         let compressed = if wraps_class {
-            self.compress_class_ast(inner)
+            // The wrapper owns what follows the class (`/* note */;`): it is
+            // copied once, as the suffix below.
+            self.compress_class_ast_with(inner, false)
         } else {
             self.compress_function_ast(inner)
         };
@@ -2522,9 +2561,13 @@ impl<'a> Ctx<'a> {
             prefix = prefix.trim_end_matches([' ', '\t']).to_string();
         }
         let mut suffix = self.code[inner.end_byte()..node.end_byte()].to_string();
-        if suffix.trim() == ";" && compressed.trim_end().ends_with(';') {
-            // Class compression already re-adds the same-line `;`.
-            suffix.clear();
+        if !is_top_level(node) {
+            // In a body the comments after the wrapper stay with it, as they
+            // do for any member (`} /* note */; // why`).
+            let last_line = self.code_lines[node.end_position().row];
+            let end_col = char_col(last_line, node.end_position().column);
+            let comments_end = trailing_comment_end(node, last_line, end_col);
+            suffix.extend(last_line.chars().skip(end_col).take(comments_end - end_col));
         }
         let first_line = self.code_lines[node.start_position().row];
         let mut indent: String = first_line
@@ -3585,6 +3628,66 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(parses(&out, "typescript"));
     }
 
+    /// Mirrors `test_cpp_class_terminator_and_its_comments_appear_once`: what
+    /// follows a C++ class on its closing row has one owner (the template
+    /// wrapper when it holds the class, else the class) and appears once.
+    #[test]
+    fn cpp_class_terminator_and_its_comments_appear_once() {
+        let template = "template <class T> class A {\n    int x;\n} /* note */;\n";
+        let work = cpp_work();
+        for (code, closing_line) in [
+            (format!("{template}\n{work}"), "} /* note */;"),
+            (
+                format!("namespace n {{\n{template}}}\n\n{work}"),
+                "} /* note */;",
+            ),
+            (
+                format!(
+                    "namespace n {{\ntemplate <class T> class A {{}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "template <class T> class A {} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\ntemplate <class T> class A {{\n    int x;\n}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{\n    int x;\n}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{}} /* note */; ///< Stores the cache index\n}}\n\n{work}"
+                ),
+                "class S {} /* note */; ///< Stores the cache index",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{\n    int x;\n}} /* note */; ///< Stores the cache index\n}}\n\n{work}"
+                ),
+                "} /* note */; ///< Stores the cache index",
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains("// ["), "a function body should compress:\n{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches("/* note */").count(), 1, "{out}");
+            assert_eq!(out.matches("/* note */;").count(), 1, "{out}");
+            for comment in ["// why", "///< Stores the cache index"] {
+                assert_eq!(
+                    out.matches(comment).count(),
+                    code.matches(comment).count(),
+                    "{out}"
+                );
+            }
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
     /// Mirrors tests/test_code_compressor_js_source_order.py: JavaScript and
     /// TypeScript output keeps the source's top-level order, so a value that
     /// reads a class stays below it.
@@ -3607,6 +3710,18 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                     "export abstract class Base {",
                     "export const baseName = Base.name;",
                 ],
+            ),
+            (
+                "typescript",
+                format!("export class Base {{}}\nabstract class Child extends Base {{\n{ts}}}\n"),
+                vec!["export class Base {}", "abstract class Child extends Base {"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "function helper(): number {{ return 1; }}\nabstract class Base {{\n{ts}}}\n"
+                ),
+                vec!["function helper(): number", "abstract class Base {"],
             ),
             (
                 "typescript",

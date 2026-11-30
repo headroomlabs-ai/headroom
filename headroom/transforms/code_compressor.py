@@ -2338,12 +2338,18 @@ class CodeAwareCompressor(Transform):
         lang_config: LangConfig,
         body_limits: dict[str, int],
         analysis: _SymbolAnalysis,
+        *,
+        owns_terminator: bool = True,
     ) -> str:
         """Compress a class by individually compressing each method.
 
         Preserves class-level attributes, type annotations, and decorators
         while compressing method bodies individually. This ensures correct
         indentation for each method's omitted-body comment.
+
+        `owns_terminator=False` stops the output at the class's own end: a
+        prefix wrapper (`template <class T> class A {...} /* note */;`) holds
+        the comment and `;` as its children and emits them itself.
         """
         # Use line-based extraction to preserve indentation
         code_lines = _code_lines(code)
@@ -2364,12 +2370,19 @@ class CodeAwareCompressor(Transform):
         # keep exactly their own text. The line-based rebuild below would
         # repeat a one-line body after its header, and take in any sibling on
         # the same line.
+        # C++ `class S {};`: the `;` is a sibling of the class node, and the
+        # extractor marks it captured with the class, so it must be emitted
+        # here or the output loses it and fails validation.
+        semicolon = _get_same_line_trailing_semicolon(node) if owns_terminator else None
         if body_node is None or node.start_point[0] == node.end_point[0]:
-            text = "\n".join(_get_exact_node_lines(node, code_lines))
-            # C++ `class S {};`: the `;` is a sibling of the class node, and the
-            # extractor marks it captured with the class, so it must be emitted
-            # here or the output loses it and fails validation.
-            if _get_same_line_trailing_semicolon(node) is not None:
+            if semicolon is not None and not _is_top_level(node):
+                # In a body the comments stay with the class, on both sides
+                # of the `;`: `class S {} /* note */; ///< docs`.
+                return "\n".join(_get_exact_node_lines(node, code_lines, end_node=semicolon))
+            text = "\n".join(
+                _get_exact_node_lines(node, code_lines, trailing_comments=owns_terminator)
+            )
+            if semicolon is not None:
                 text += ";"
             return text
 
@@ -2535,16 +2548,19 @@ class CodeAwareCompressor(Transform):
             if body_end_line != start_row:
                 closing_line = code_lines[body_end_line]
                 closing_text = closing_line[: _char_col(closing_line, body_node.end_point[1])]
-                semicolon = _get_same_line_trailing_semicolon(node)
                 if semicolon is not None:
                     if _is_top_level(node):
                         # A comment before the `;` is emitted on its own.
                         closing_text += ";"
                     else:
-                        # In a body the comment stays with the class:
-                        # `} /* note */;`.
+                        # In a body the comments stay with the class, on
+                        # both sides of the `;`: `} /* note */; // why`.
                         closing_text = closing_line[
-                            : _char_col(closing_line, semicolon.end_point[1])
+                            : _trailing_comment_end(
+                                semicolon,
+                                closing_line,
+                                _char_col(closing_line, semicolon.end_point[1]),
+                            )
                         ]
                 if closing_text.strip():
                     result_parts.append(closing_text)
@@ -2583,8 +2599,16 @@ class CodeAwareCompressor(Transform):
             return None
         wraps_class = inner.type not in lang_config.function_nodes
         if wraps_class:
+            # The wrapper owns what follows the class (`/* note */;`): it is
+            # copied once, as the suffix below.
             compressed = self._compress_class_ast(
-                inner, code, language, lang_config, body_limits, analysis
+                inner,
+                code,
+                language,
+                lang_config,
+                body_limits,
+                analysis,
+                owns_terminator=False,
             )
         else:
             compressed = self._compress_function_ast(
@@ -2596,9 +2620,12 @@ class CodeAwareCompressor(Transform):
             # indentation included; keep that indentation once.
             prefix = prefix.rstrip(" \t")
         suffix = _slice_code_bytes(code, inner.end_byte, node.end_byte)
-        if suffix.strip() == ";" and compressed.rstrip().endswith(";"):
-            # Class compression already re-adds the same-line `;`.
-            suffix = ""
+        if not _is_top_level(node):
+            # In a body the comments after the wrapper stay with it, as they
+            # do for any member (`} /* note */; // why`).
+            last_line = code.split("\n")[node.end_point[0]]
+            end_col = _char_col(last_line, node.end_point[1])
+            suffix += last_line[end_col : _trailing_comment_end(node, last_line, end_col)]
         first_line = code.split("\n")[node.start_point[0]]
         indent = first_line[: _char_col(first_line, node.start_point[1])]
         if indent.strip():
@@ -3040,7 +3067,13 @@ def _char_col(line: str, byte_col: int) -> int:
     return len(line.encode("utf-8")[:byte_col].decode("utf-8", errors="ignore"))
 
 
-def _get_exact_node_lines(node: Any, code_lines: list[str]) -> list[str]:
+def _get_exact_node_lines(
+    node: Any,
+    code_lines: list[str],
+    *,
+    end_node: Any | None = None,
+    trailing_comments: bool = True,
+) -> list[str]:
     """Like `_get_node_lines`, but also drop code after the node's end.
 
     A declaration kept as written must not carry a sibling that shares its
@@ -3052,15 +3085,20 @@ def _get_exact_node_lines(node: Any, code_lines: list[str]) -> list[str]:
     At the top level every sibling is emitted on its own, comments included,
     so the line is cut at the node's end. Inside a class or module body a
     trailing comment stays with its member, up to the comment's own end.
+
+    `end_node` (a sibling on the node's last row, such as the `;` after a C++
+    class) moves the cut past that sibling. `trailing_comments=False` cuts at
+    the end exactly, for a caller that emits what follows itself.
     """
     node_lines = _get_node_lines(node, code_lines)
     if not node_lines:
         return node_lines
-    end_row, end_byte_col = node.end_point
+    end_node = node if end_node is None else end_node
+    end_row, end_byte_col = end_node.end_point
     last_line = code_lines[end_row]
     end_col = _char_col(last_line, end_byte_col)
-    if not _is_top_level(node):
-        end_col = _trailing_comment_end(node, last_line, end_col)
+    if trailing_comments and not _is_top_level(end_node):
+        end_col = _trailing_comment_end(end_node, last_line, end_col)
     rest = last_line[end_col:]
     if rest.strip():
         # The first line may already be trimmed at the node's start column.
