@@ -443,6 +443,9 @@ class LangConfig:
     # Emit the output in source order instead of grouped by kind. C and C++
     # declare before use: grouping moved a namespace above the `#define` or
     # `constexpr` it uses, leaving output that parses but no longer compiles.
+    # JavaScript and TypeScript evaluate top-level code in order: grouping put
+    # `export const name = Base.name;` above `export class Base`, which reads
+    # the class before it exists.
     source_ordered: bool = False
 
 
@@ -471,6 +474,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("function ", "const ", "let ", "var ", "export ", "require("),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.TYPESCRIPT: LangConfig(
         import_nodes=frozenset({"import_statement", "import_declaration"}),
@@ -483,6 +487,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("interface ", "type ", ": string", ": number", ": boolean"),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.GO: LangConfig(
         import_nodes=frozenset({"import_declaration"}),
