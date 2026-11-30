@@ -2489,8 +2489,17 @@ class CodeAwareCompressor(Transform):
             if body_end_line != start_row:
                 closing_line = code_lines[body_end_line]
                 closing_text = closing_line[: _char_col(closing_line, body_node.end_point[1])]
-                if _get_same_line_trailing_semicolon(node) is not None:
-                    closing_text += ";"
+                semicolon = _get_same_line_trailing_semicolon(node)
+                if semicolon is not None:
+                    if _is_top_level(node):
+                        # A comment before the `;` is emitted on its own.
+                        closing_text += ";"
+                    else:
+                        # In a body the comment stays with the class:
+                        # `} /* note */;`.
+                        closing_text = closing_line[
+                            : _char_col(closing_line, semicolon.end_point[1])
+                        ]
                 if closing_text.strip():
                     result_parts.append(closing_text)
         elif after_lines:
@@ -2968,11 +2977,12 @@ def _get_exact_node_lines(node: Any, code_lines: list[str]) -> list[str]:
     end_row, end_byte_col = node.end_point
     last_line = code_lines[end_row]
     end_col = _char_col(last_line, end_byte_col)
+    if not _is_top_level(node):
+        end_col = _trailing_comment_end(node, last_line, end_col)
     rest = last_line[end_col:]
-    cut = 0 if _is_top_level(node) else _trailing_comment_end(rest)
-    if rest[cut:].strip():
+    if rest.strip():
         # The first line may already be trimmed at the node's start column.
-        keep = len(node_lines[-1]) - (len(rest) - cut)
+        keep = len(node_lines[-1]) - len(rest)
         node_lines[-1] = node_lines[-1][:keep].rstrip()
     return node_lines
 
@@ -2992,37 +3002,62 @@ def _is_top_level(node: Any) -> bool:
     return parent is not None
 
 
-def _trailing_comment_end(rest: str) -> int:
-    """Index in `rest` just past the comments that open it.
+def _next_sibling_after(node: Any) -> Any | None:
+    """The sibling after `node`, or after the wrapper that ends with it.
 
-    `rest` is the text after a node on its last line. A line comment runs to
-    the end of the line; a block comment ends at its `*/` (or runs on past the
-    line), and whatever follows it is code that belongs to a sibling.
+    `template <class T> void f();` ends where its `template_declaration`
+    does, so a comment after it is that wrapper's sibling.
     """
-    end = 0
-    i = 0
+    current = node
     while True:
-        while i < len(rest) and rest[i] in " \t":
-            i += 1
-        if i == len(rest) or rest.startswith(("//", "#"), i):
-            return len(rest)
-        if not rest.startswith("/*", i):
-            return end
-        close = rest.find("*/", i + 2)
-        if close < 0:
-            return len(rest)
-        end = i = close + 2
+        sibling = getattr(current, "next_sibling", None)
+        if sibling is not None:
+            return sibling
+        parent = getattr(current, "parent", None)
+        if parent is None or parent.end_byte != current.end_byte:
+            return None
+        current = parent
+
+
+def _is_comment(node: Any) -> bool:
+    return node.type in _COMMENT_NODE_TYPES
+
+
+def _trailing_comment_end(node: Any, last_line: str, end_col: int) -> int:
+    """Column in `last_line` just past the comments that follow `node` on it.
+
+    Uses the parsed comment nodes, not a scan for `*/`: Rust block comments
+    nest (`/* outer /* nested */ tail */`), so the first `*/` is not always
+    the end. A comment that runs past the line (a line comment, or a block
+    comment closed on a later row) keeps the rest of the line.
+    """
+    row = node.end_point[0]
+    sibling = _next_sibling_after(node)
+    while sibling is not None and _is_comment(sibling) and sibling.start_point[0] == row:
+        if sibling.end_point[0] != row:
+            return len(last_line)
+        end_col = _char_col(last_line, sibling.end_point[1])
+        sibling = sibling.next_sibling
+    return end_col
 
 
 def _get_same_line_trailing_semicolon(node: Any) -> Any | None:
-    """Return a trailing semicolon sibling that belongs to this declaration."""
-    next_sibling = getattr(node, "next_sibling", None)
-    if (
-        next_sibling is not None
-        and next_sibling.type == ";"
-        and next_sibling.start_point[0] == node.end_point[0]
+    """Return a trailing semicolon sibling that belongs to this declaration.
+
+    Same-row block comments in between are stepped over: in
+    `class S {} /* note */;` the `;` still ends the class declaration.
+    """
+    row = node.end_point[0]
+    sibling = getattr(node, "next_sibling", None)
+    while (
+        sibling is not None
+        and _is_comment(sibling)
+        and sibling.start_point[0] == row
+        and sibling.end_point[0] == row
     ):
-        return next_sibling
+        sibling = sibling.next_sibling
+    if sibling is not None and sibling.type == ";" and sibling.start_point[0] == row:
+        return sibling
     return None
 
 

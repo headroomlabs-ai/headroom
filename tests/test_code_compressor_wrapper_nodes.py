@@ -599,3 +599,74 @@ def test_comment_after_a_member_keeps_its_terminator(language, code, name):
     assert out.count("request size. */") == 1, out
     assert name in _identifiers(out, language), out
     assert _valid(out, language)
+
+
+# Rust block comments nest. Ending the comment at its first `*/` cut it in
+# half, so the candidate failed validation, the whole input came back
+# uncompressed and the failure counted toward the syntax breaker.
+# (name, code, comment that must stay whole)
+NESTED_RUST_COMMENTS = [
+    (
+        "in-mod",
+        "mod m {\n    fn f() {} /* outer /* nested */ tail */\n    pub const X: i32 = 2;\n}\n\n"
+        + _RUST_WORK,
+        "/* outer /* nested */ tail */",
+    ),
+    (
+        "in-mod-deep-then-second",
+        "mod m {\n    fn f() {} /* a /* b /* c */ */ d */ /* e */\n    pub const X: i32 = 2;\n}\n\n"
+        + _RUST_WORK,
+        "/* a /* b /* c */ */ d */ /* e */",
+    ),
+    (
+        "top-level",
+        "fn f() {} /* outer /* nested */ tail */\npub const X: i32 = 2;\n\n" + _RUST_WORK,
+        "/* outer /* nested */ tail */",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("code", "comment"),
+    [pytest.param(code, comment, id=name) for name, code, comment in NESTED_RUST_COMMENTS],
+)
+def test_nested_rust_block_comment_stays_whole(code, comment):
+    result = _compress(code, "rust")
+    out = result.compressed
+
+    assert "// [" in out, "the separate long function should compress"
+    assert out.count(comment) == 1, out
+    assert "X" in _identifiers(out, "rust"), out
+    assert _valid(out, "rust")
+
+
+_CPP_CLASS_WITH_METHOD = (
+    "class S {\n public:\n  int a() {\n    int t = 0;\n"
+    + _body("    t += step({i});", 40)
+    + "\n    return t;\n  }\n} /* note */;\n"
+)
+
+# C++ needs the `;` after a class. With a block comment before it, the `;`
+# lookup saw the comment, the `;` was dropped and the candidate was invalid.
+# (name, code)
+SEMICOLON_AFTER_COMMENT = [
+    ("one-line-top-level", "class S {} /* note */;\n\n" + _CPP_WORK),
+    (
+        "one-line-in-namespace",
+        "namespace n {\nclass S {} /* note */;\nint v = 1;\n}\n\n" + _CPP_WORK,
+    ),
+    ("multi-line-top-level", _CPP_CLASS_WITH_METHOD),
+    ("multi-line-in-namespace", "namespace n {\n" + _CPP_CLASS_WITH_METHOD + "int v = 1;\n}\n"),
+]
+
+
+@pytest.mark.parametrize(
+    "code", [pytest.param(code, id=name) for name, code in SEMICOLON_AFTER_COMMENT]
+)
+def test_cpp_class_keeps_its_semicolon_after_a_comment(code):
+    result = _compress(code, "cpp")
+    out = result.compressed
+
+    assert "// [" in out, "a function body should compress"
+    assert out.count("/* note */") == 1, out
+    assert _valid(out, "cpp"), out
