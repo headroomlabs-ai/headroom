@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote
 
 import pytest
 from click.testing import CliRunner
@@ -748,6 +749,64 @@ def test_literal_percent_project_names_stay_apart_from_request_to_ledger(tmp_pat
     assert new_input[0] == new_input[1] > 0
 
 
+def test_literal_percent_prefix_projects_stay_apart_from_request_to_ledger(tmp_path, monkeypatch):
+    """A ``/p/<name>`` base-URL prefix is decoded once, by the ASGI server.
+
+    ``headroom wrap`` puts ``release%41`` on the wire as ``/p/release%2541``;
+    the server hands the router ``/p/release%41``, which must not be decoded
+    again into ``releaseA``.
+    """
+    pytest.importorskip("fastapi")
+    httpx = pytest.importorskip("httpx")
+    respx = pytest.importorskip("respx")
+    from fastapi.testclient import TestClient
+
+    from headroom.cli.wrap import _project_name_from_cwd
+    from headroom.proxy.project_policy import with_project_prefix
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_SAVINGS_PATH", str(tmp_path / "savings.json"))
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    names = ["release%41", "releaseA"]
+    usage = {"input_tokens": 10, "output_tokens": 1}
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json={"id": "r", "output": [], "usage": usage})
+        )
+        app = create_app(config)
+
+        async def post(url: str, name: str) -> httpx.Response:
+            # TestClient decodes the path twice; ASGITransport, like uvicorn,
+            # decodes it once.
+            transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 1))
+            async with httpx.AsyncClient(transport=transport) as asgi_client:
+                return await asgi_client.post(
+                    url,
+                    json={"model": "gpt-4o", "input": f"hello from {name}"},
+                    headers={"authorization": "Bearer sk-test"},
+                )
+
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1)) as client:
+            for name in names:
+                (tmp_path / name).mkdir()
+                monkeypatch.chdir(tmp_path / name)
+                base_url = with_project_prefix("http://127.0.0.1/v1", _project_name_from_cwd())
+                response = client.portal.call(post, base_url + "/responses", name)
+                assert response.status_code == 200
+            by_dim = client.get("/stats").json()["savings"]["by_dimension"]
+            assert set(by_dim["project"]) == set(names)
+
+    events = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [event["dims"]["project"] for event in events] == names
+
+
 def test_prefix_only_websocket_sessions_keep_the_resolved_project():
     """The WS handshake must not rebind a prefix-only project from the legacy value.
 
@@ -792,10 +851,12 @@ def test_prefix_only_websocket_sessions_keep_the_resolved_project():
         )
 
     middleware = WebSocketProjectPrefixMiddleware(ws_app)
-    for path in ("/p/release%252541/v1/responses", "/p/releaseA/v1/responses"):
+    # On the wire ``/p/release%2541``; the ASGI server decodes the path once.
+    for raw_path in ("/p/release%2541/v1/responses", "/p/releaseA/v1/responses"):
         scope = {
             "type": "websocket",
-            "path": path,
+            "path": unquote(raw_path),
+            "raw_path": raw_path.encode("ascii"),
             "headers": [(b"host", b"127.0.0.1:8787")],
             "client": ("127.0.0.1", 1),
         }
