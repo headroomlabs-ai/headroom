@@ -716,15 +716,29 @@ def _powershell_executable() -> str | None:
     return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
 
 
-@pytest.mark.parametrize("shell", ["bash", "powershell"])
+@pytest.mark.parametrize(
+    "shell",
+    [
+        "bash",
+        "pwsh",
+        pytest.param(
+            "powershell.exe",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows PowerShell 5.1 is Windows-only"
+            ),
+        ),
+    ],
+)
 def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / ".local").mkdir(parents=True)
     env = _build_env(home, tmp_path)
     image = "headroom:test-image"
     env["HEADROOM_DOCKER_IMAGE"] = image
-    env["HEADROOM_MIN_EVIDENCE"] = "11"
-    project = tmp_path / "project root=demo="
+    evidence_env = "HEADROOM_MIN_EVIDENCE"
+    env.pop(evidence_env, None)
+    env.pop(evidence_env.lower(), None)
+    project = tmp_path / "café project root=demo="
     project.mkdir()
     cdpath = tmp_path / "cdpath"
     (cdpath / project.name).mkdir(parents=True)
@@ -740,9 +754,9 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
         wrapper_command = [str(wrapper)]
         state_path = profile_path / "docker-native.env"
     else:
-        powershell = _powershell_executable()
+        powershell = shutil.which(shell)
         if powershell is None:
-            pytest.skip("PowerShell is unavailable")
+            pytest.skip(f"{shell} is unavailable")
         command = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
         installer = "install.ps1"
         wrapper = home / ".local" / "bin" / "headroom.ps1"
@@ -775,7 +789,38 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
         return call[call.index(image) + 1 :]
 
     manifest_path = profile_path / "manifest.json"
+    other_cwd = tmp_path / "another directory"
+    other_cwd.mkdir()
+    restart_command = [*wrapper_command, "install", "restart", "--profile", "learning"]
     port = _free_port()
+
+    def assert_learning_launch(override: str | None) -> dict:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["memory_enabled"] is True
+        assert manifest["learn_enabled"] is True
+        assert manifest["memory_storage_mode"] == "user"
+        assert manifest["traffic_learning_min_evidence"] == 7
+        assert Path(manifest["memory_project_root"]) == project.resolve()
+        assert b"\r" not in manifest_path.read_bytes()
+        assert b"\r" not in state_path.read_bytes()
+        launch = launched_args()
+        expected_launch = ["--host", "0.0.0.0", *manifest["proxy_args"][2:]]
+        assert "--min-evidence" in expected_launch, "manifest must keep the saved threshold"
+        threshold_index = expected_launch.index("--min-evidence")
+        assert expected_launch[threshold_index + 1] == "7"
+        if override:
+            del expected_launch[threshold_index : threshold_index + 2]
+        assert launch == expected_launch, f"{evidence_env}={override!r}"
+        assert "--learn" in launch
+        assert launch[launch.index("--memory-storage") + 1] == "user"
+        assert launch[launch.index("--memory-project-root") + 1] == manifest["memory_project_root"]
+        forwarded = _persistent_container_env(env, "learning")
+        if override == "":
+            assert not forwarded.get(evidence_env)
+        else:
+            assert forwarded.get(evidence_env) == override
+        return manifest
+
     try:
         _run([*command, str(REPO_ROOT / "scripts" / installer)], env=env)
         for option, value, error in (
@@ -787,43 +832,36 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
             assert error in result.stderr
         assert not profile_path.exists()
 
-        apply(
-            "--learn",
-            "--memory-storage=USER",
-            "--min-evidence",
-            "007",
-            f"--memory-project-root={project.name}",
-        )
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["memory_enabled"] is True
-        assert manifest["learn_enabled"] is True
-        assert manifest["memory_storage_mode"] == "user"
-        assert manifest["traffic_learning_min_evidence"] == 7
-        assert Path(manifest["memory_project_root"]) == project.resolve()
-        assert b"\r" not in manifest_path.read_bytes()
-        assert b"\r" not in state_path.read_bytes()
-        launch = launched_args()
-        assert launch == ["--host", "0.0.0.0", *manifest["proxy_args"][2:]]
-        assert launch[-7:] == [
-            "--learn",
-            "--memory-storage",
-            "user",
-            "--min-evidence",
-            "7",
-            "--memory-project-root",
-            manifest["memory_project_root"],
-        ]
+        for override in (None, "", "11"):
+            if override is not None:
+                env[evidence_env] = override
+            apply(
+                "--learn",
+                "--memory-storage=USER",
+                "--min-evidence",
+                "007",
+                f"--memory-project-root={project.name}",
+            )
+            manifest = assert_learning_launch(override)
+            state = state_path.read_bytes()
+            _run(restart_command, cwd=other_cwd, env=env)
+            assert assert_learning_launch(override) == manifest
+            assert state_path.read_bytes() == state
 
-        other_cwd = tmp_path / "another directory"
-        other_cwd.mkdir()
-        _run(
-            [*wrapper_command, "install", "restart", "--profile", "learning"],
-            cwd=other_cwd,
-            env=env,
-        )
-        assert launched_args() == launch
-        assert json.loads(manifest_path.read_text(encoding="utf-8")) == manifest
+        env.pop(evidence_env)
+        _run(restart_command, cwd=other_cwd, env=env)
+        assert assert_learning_launch(None) == manifest
+        assert state_path.read_bytes() == state
 
+        if shell != "bash":
+            lowercase_env = evidence_env.lower()
+            env[lowercase_env] = "11"
+            _run(restart_command, cwd=other_cwd, env=env)
+            assert_learning_launch(None)
+            assert _persistent_container_env(env, "learning")[lowercase_env] == "11"
+            del env[lowercase_env]
+
+        env[evidence_env] = "11"
         apply("--memory", "--no-learn")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert manifest["learn_enabled"] is False
@@ -831,13 +869,9 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
         assert "--no-learn" in launched_args()
         assert "--learn" not in launched_args()
         assert "--min-evidence" not in launched_args()
-        assert _persistent_container_env(env, "learning")["HEADROOM_MIN_EVIDENCE"] == "11"
+        assert _persistent_container_env(env, "learning")[evidence_env] == "11"
         launch = launched_args()
-        _run(
-            [*wrapper_command, "install", "restart", "--profile", "learning"],
-            cwd=other_cwd,
-            env=env,
-        )
+        _run(restart_command, cwd=other_cwd, env=env)
         assert launched_args() == launch
         assert json.loads(manifest_path.read_text(encoding="utf-8")) == manifest
     finally:

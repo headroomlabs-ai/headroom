@@ -386,10 +386,6 @@ function Get-PersistentDockerArgs {
     $args.Add('--volume')
     $args.Add((Join-Path $HostHome '.gemini') + ":$ContainerHome/.gemini")
 
-    foreach ($entry in (Get-PassthroughEnvArgs)) {
-        $args.Add($entry)
-    }
-
     return ,$args.ToArray()
 }
 
@@ -558,10 +554,10 @@ function Read-PersistentState {
 
     Assert-ValidProfileName -Profile $Profile
     $statePath = Get-PersistentStatePath -Profile $Profile
-    if (-not (Test-Path $statePath)) {
+    if (-not (Test-Path -LiteralPath $statePath)) {
         Fail "No docker-native persistent deployment profile named '$Profile'"
     }
-    return Get-Content -Raw -Path $statePath | ConvertFrom-Json
+    return Get-Content -Raw -LiteralPath $statePath -Encoding UTF8 | ConvertFrom-Json
 }
 
 function Start-PersistentDockerInstall {
@@ -590,9 +586,6 @@ function Start-PersistentDockerInstall {
     if ($MemoryStorage) {
         $proxyArgs += @('--memory-storage', $MemoryStorage)
     }
-    if ($null -ne $MinEvidence) {
-        $proxyArgs += @('--min-evidence', "$MinEvidence")
-    }
     if ($MemoryProjectRoot) {
         $proxyArgs += @('--memory-project-root', $MemoryProjectRoot)
     }
@@ -603,6 +596,8 @@ function Start-PersistentDockerInstall {
     $dockerArgs.AddRange([string[]]@('run','-d','--restart','unless-stopped','--name',$containerName))
     $dockerArgs.AddRange((Get-LoopbackPublishArgs -Port $Port))
     $dockerArgs.AddRange((Get-PersistentDockerArgs))
+    $passthroughEnvArgs = Get-PassthroughEnvArgs
+    $dockerArgs.AddRange($passthroughEnvArgs)
     Add-DashboardGatewayEnv -ArgsList $dockerArgs
     $dockerArgs.AddRange([string[]]@(
         '--env',"HEADROOM_DEPLOYMENT_PROFILE=$Profile",
@@ -616,6 +611,15 @@ function Start-PersistentDockerInstall {
     $dockerArgs.Add('0.0.0.0')
     for ($i = 2; $i -lt $proxyArgs.Count; $i++) {
         $dockerArgs.Add($proxyArgs[$i])
+    }
+    if ($null -ne $MinEvidence) {
+        $thresholdArgs = [string[]]@('--min-evidence', "$MinEvidence")
+        $proxyArgs += $thresholdArgs
+        # Windows env lookups ignore case, but Linux containers use the forwarded name as-is.
+        $hasEvidenceOverride = $env:HEADROOM_MIN_EVIDENCE -and $passthroughEnvArgs -ccontains 'HEADROOM_MIN_EVIDENCE'
+        if (!$hasEvidenceOverride) {
+            $dockerArgs.AddRange($thresholdArgs)
+        }
     }
 
     & docker @dockerArgs | Out-Null

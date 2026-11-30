@@ -651,15 +651,16 @@ def test_install_status_probes_live_health_response(
 
 @pytest.mark.parametrize("env_threshold", [None, "", "11"])
 @pytest.mark.parametrize("saved_threshold", [None, 7])
+@pytest.mark.parametrize("runtime", ["python", "docker"])
 def test_install_status_reports_effective_memory_options(
-    monkeypatch, env_threshold, saved_threshold
+    monkeypatch, env_threshold, saved_threshold, runtime
 ) -> None:
     runner = CliRunner()
 
     class Manifest:
         profile = "default"
         preset = "persistent-service"
-        runtime_kind = "python"
+        runtime_kind = runtime
         supervisor_kind = "service"
         scope = "user"
         port = 8787
@@ -685,7 +686,8 @@ def test_install_status_reports_effective_memory_options(
     assert "Memory:     enabled" in result.output
     assert "Learning:   disabled" in result.output
     assert "Storage:    global" in result.output
-    assert f"Min evidence: {env_threshold or saved_threshold or 'runtime default'}" in result.output
+    label = "Min evidence (configured)" if runtime == "docker" else "Min evidence"
+    assert f"{label}: {env_threshold or saved_threshold or 'runtime default'}" in result.output
     assert "Project root: /tmp/scratch-project" in result.output
 
 

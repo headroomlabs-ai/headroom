@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${HEADROOM_DOCKER_IMAGE:?set HEADROOM_DOCKER_IMAGE to a built test image}"
-PROFILE="ci-smoke"
+PROFILE="ci-smoke-$$"
 TMP_HOME="$(mktemp -d)"
 PORT="$(python3 - <<'PY'
 import socket
@@ -21,10 +21,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "${TMP_HOME}/.local"
+mkdir -p "${TMP_HOME}/.local" "${TMP_HOME}/project root"
+PROJECT_ROOT="$(cd "${TMP_HOME}/project root" && pwd -P)"
 export HOME="${TMP_HOME}"
 export PATH="${HOME}/.local/bin:${PATH}"
 export HEADROOM_DOCKER_IMAGE="${IMAGE}"
+export HEADROOM_OFFLINE=1 HEADROOM_SKIP_UPSTREAM_CHECK=1
+unset HEADROOM_MIN_EVIDENCE
 
 bash "${ROOT_DIR}/scripts/install.sh"
 
@@ -33,11 +36,69 @@ WRAPPER="${HOME}/.local/bin/headroom"
 
 "${WRAPPER}" install -? | grep -Fq "persistent-docker preset only"
 
-"${WRAPPER}" install apply \
-  --profile "${PROFILE}" \
-  --port "${PORT}" \
-  --image "${IMAGE}" \
-  --no-telemetry
+apply_learning_settings() (
+  cd "${TMP_HOME}"
+  "${WRAPPER}" install apply \
+    --profile "${PROFILE}" \
+    --port "${PORT}" \
+    --image "${IMAGE}" \
+    --no-telemetry \
+    --memory --memory-storage project --min-evidence 7 \
+    --memory-project-root "./project root" "$@"
+)
+
+check_learning_settings() {
+  local phase="$1" expected_override="$2" expected_learning="$3" container_args
+  container_args="$(docker inspect --format '{{json .Config.Cmd}}' "headroom-${PROFILE}")"
+  # Loopback inside the container exposes the running proxy's resolved configuration.
+  docker exec -i "headroom-${PROFILE}" python3 - \
+    "${phase}" "${PORT}" "${PROFILE}" "${PROJECT_ROOT}" \
+    "${expected_override}" "${expected_learning}" "${container_args}" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.request import urlopen
+
+phase, port, profile, project_root, override, learning, command = sys.argv[1:]
+override = None if override == "unset" else override
+learning = learning == "enabled"
+threshold = int(override or 7)
+args = json.loads(command)
+assert os.environ.get("HEADROOM_MIN_EVIDENCE") == override, phase
+assert ("--learn" if learning else "--no-learn") in args, (phase, args)
+assert args[args.index("--memory-storage") + 1] == "project", (phase, args)
+assert args[args.index("--memory-project-root") + 1] == project_root, (phase, args)
+if override:
+    assert "--min-evidence" not in args, (phase, args)
+else:
+    assert args[args.index("--min-evidence") + 1] == "7", (phase, args)
+
+workspace = Path(os.environ["HEADROOM_WORKSPACE_DIR"])
+manifest_path = workspace / "deploy" / profile / "manifest.json"
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+assert manifest["learn_enabled"] is learning, phase
+assert manifest["memory_storage_mode"] == "project", phase
+assert manifest["traffic_learning_min_evidence"] == 7, phase
+assert manifest["memory_project_root"] == project_root, phase
+
+def fetch(path):
+    with urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
+        return json.load(response)
+
+assert fetch("/readyz")["ready"] is True, phase
+health = fetch("/health")["config"]
+assert health["memory"] is True, phase
+assert health["learn"] is learning, (phase, health["learn"])
+settings = fetch("/settings/schema")["values"]
+assert settings["min_evidence"] == threshold, (phase, settings["min_evidence"])
+assert settings["memory_project_root"] == project_root, phase
+print(f"{phase}: override={override!r} saved=7 effective={threshold} learn={learning} root=preserved")
+PY
+}
+
+apply_learning_settings --learn
+check_learning_settings apply unset enabled
 
 status_output="$("${WRAPPER}" install status --profile "${PROFILE}")"
 printf '%s\n' "${status_output}"
@@ -113,8 +174,20 @@ printf '%s\n' "${started_output}"
 grep -Fq "Status:     running" <<<"${started_output}"
 curl --fail --silent "http://127.0.0.1:${PORT}/readyz" >/dev/null
 
-"${WRAPPER}" install restart --profile "${PROFILE}"
-curl --fail --silent "http://127.0.0.1:${PORT}/readyz" >/dev/null
+restart_learning_settings() (
+  cd "${ROOT_DIR}"
+  "${WRAPPER}" install restart --profile "${PROFILE}"
+)
+
+HEADROOM_MIN_EVIDENCE=11 restart_learning_settings
+check_learning_settings restart-with-override 11 enabled
+HEADROOM_MIN_EVIDENCE= restart_learning_settings
+check_learning_settings restart-with-empty-override "" enabled
+restart_learning_settings
+check_learning_settings restart-without-override unset enabled
+
+HEADROOM_MIN_EVIDENCE=11 apply_learning_settings --no-learn
+check_learning_settings apply-with-no-learn 11 disabled
 
 "${WRAPPER}" install remove --profile "${PROFILE}"
 [[ ! -e "${HOME}/.headroom/deploy/${PROFILE}" ]]

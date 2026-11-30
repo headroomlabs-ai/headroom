@@ -546,9 +546,6 @@ start_persistent_docker_install() {
   if [[ -n "${memory_storage}" ]]; then
     proxy_args+=(--memory-storage "${memory_storage}")
   fi
-  if [[ -n "${min_evidence}" ]]; then
-    proxy_args+=(--min-evidence "${min_evidence}")
-  fi
   if [[ -n "${project_root}" ]]; then
     proxy_args+=(--memory-project-root "${project_root}")
   fi
@@ -567,6 +564,12 @@ start_persistent_docker_install() {
     --env "HEADROOM_DEPLOYMENT_SCOPE=user"
   )
   args+=("${image}" --host 0.0.0.0 "${proxy_args[@]:2}")
+  if [[ -n "${min_evidence}" ]]; then
+    proxy_args+=(--min-evidence "${min_evidence}")
+    if [[ -z "${HEADROOM_MIN_EVIDENCE:-}" ]]; then
+      args+=(--min-evidence "${min_evidence}")
+    fi
+  fi
   "${args[@]}" >/dev/null
 
   if ! wait_for_proxy "${container_name}" "${port}"; then

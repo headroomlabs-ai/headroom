@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -221,6 +222,82 @@ def test_docker_learning_options_omit_host_memory_path(tmp_path: Path) -> None:
         "--memory-project-root",
         str(tmp_path / "scratch-project"),
     ]
+
+
+@pytest.mark.parametrize("manifest_threshold", [None, "", "13"])
+@pytest.mark.parametrize("settings_threshold", [None, 11])
+@pytest.mark.parametrize("saved_threshold", [None, 7])
+def test_docker_threshold_override_is_resolved_on_each_launch(
+    monkeypatch,
+    tmp_path: Path,
+    manifest_threshold: str | None,
+    settings_threshold: int | None,
+    saved_threshold: int | None,
+) -> None:
+    from headroom import settings_store
+    from headroom.cli.proxy import proxy
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = build_manifest(
+        profile="docker-threshold",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        backend="anthropic",
+        anyllm_provider=None,
+        region=None,
+        proxy_mode=None,
+        memory_enabled=True,
+        learn_enabled=True,
+        traffic_learning_min_evidence=saved_threshold,
+        telemetry_enabled=False,
+        image="headroom:test-image",
+        extra_env=(
+            {} if manifest_threshold is None else {"HEADROOM_MIN_EVIDENCE": manifest_threshold}
+        ),
+    )
+    save_manifest(manifest)
+    saved_args = manifest.proxy_args.copy()
+
+    for host_threshold in [None, "", "11", None]:
+        monkeypatch.delenv("HEADROOM_MIN_EVIDENCE", raising=False)
+        if host_threshold is not None:
+            monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", host_threshold)
+        monkeypatch.setattr(settings_store, "_SEEDED_ENV", {})
+        if settings_threshold is not None:
+            settings_store.apply_to_environ({"min_evidence": settings_threshold})
+        loaded = load_manifest(manifest.profile)
+        assert loaded is not None
+        command = build_runtime_command(loaded)
+        args = command[command.index(manifest.image) + 1 :]
+        override = host_threshold if manifest_threshold is None else manifest_threshold
+        forwarded = [command[i + 1] for i, value in enumerate(command) if value == "--env"]
+        actual_env = None
+        for value in forwarded:
+            if value == "HEADROOM_MIN_EVIDENCE":
+                actual_env = os.environ[value]
+            elif value.startswith("HEADROOM_MIN_EVIDENCE="):
+                actual_env = value.split("=", 1)[1]
+        expected_env = str(settings_threshold) if settings_threshold is not None else None
+        if host_threshold is not None:
+            expected_env = host_threshold
+        if manifest_threshold is not None:
+            expected_env = manifest_threshold
+        assert actual_env == expected_env
+        with monkeypatch.context() as container_env:
+            container_env.delenv("HEADROOM_MIN_EVIDENCE", raising=False)
+            if actual_env is not None:
+                container_env.setenv("HEADROOM_MIN_EVIDENCE", actual_env)
+            with proxy.make_context("proxy", args.copy()) as context:
+                expected = int(override) if override else saved_threshold
+                parsed_default = int(actual_env) if actual_env else None
+                assert context.params["min_evidence"] == (expected or parsed_default)
+        assert ("--min-evidence" in args) is (saved_threshold is not None and not bool(override))
+        assert loaded.traffic_learning_min_evidence == saved_threshold
+        assert loaded.proxy_args == saved_args
 
 
 @pytest.mark.parametrize("runtime_kind", ["python", "docker"])

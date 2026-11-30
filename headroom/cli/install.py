@@ -1278,7 +1278,12 @@ def install_status(profile: str) -> None:
     min_evidence = getattr(manifest, "base_env", {}).get("HEADROOM_MIN_EVIDENCE") or getattr(
         manifest, "traffic_learning_min_evidence", None
     )
-    click.echo(f"Min evidence: {min_evidence if min_evidence is not None else 'runtime default'}")
+    evidence_label = (
+        "Min evidence (configured)" if manifest.runtime_kind == "docker" else "Min evidence"
+    )
+    click.echo(
+        f"{evidence_label}: {min_evidence if min_evidence is not None else 'runtime default'}"
+    )
     click.echo(f"Project root: {getattr(manifest, 'memory_project_root', '') or 'runtime default'}")
     click.echo(f"Port:       {manifest.port}")
     click.echo(f"Status:     {status}")

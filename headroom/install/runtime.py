@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
+from headroom import settings_store
 from headroom._subprocess import pid_alive, run
 
 from ..proxy.bind_policy import OPEN_BIND_ACK_ENV
@@ -224,6 +225,20 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
         # deployment config.
         if name.startswith(PASSTHROUGH_ENV_PREFIXES) and name not in runtime_env:
             command.extend(["--env", name])
+    proxy_args = manifest.proxy_args[_PROXY_ARGS_HOST_PAIR_LEN:]
+    threshold_override = runtime_env.get(
+        "HEADROOM_MIN_EVIDENCE", os.environ.get("HEADROOM_MIN_EVIDENCE")
+    )
+    if (
+        "HEADROOM_MIN_EVIDENCE" not in runtime_env
+        and threshold_override == settings_store.seeded_environment().get("HEADROOM_MIN_EVIDENCE")
+    ):
+        threshold_override = None
+    if threshold_override:
+        # Resolve forwarded overrides at launch without changing the saved fallback.
+        if "--min-evidence" in proxy_args:
+            threshold_index = proxy_args.index("--min-evidence")
+            del proxy_args[threshold_index : threshold_index + 2]
     # The image ENTRYPOINT already runs `headroom proxy` (see Dockerfile), so
     # the args appended after the image name are only the proxy flags — never
     # `headroom proxy` again, or Docker would run `headroom proxy headroom
@@ -233,7 +248,7 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
             manifest.image,
             "--host",
             CONTAINER_BIND_HOST,
-            *manifest.proxy_args[_PROXY_ARGS_HOST_PAIR_LEN:],
+            *proxy_args,
         ]
     )
     return command
