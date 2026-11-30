@@ -292,7 +292,7 @@ def _bad_ref(path: Path) -> None:
 
 def _bad_maturation(path: Path) -> None:
     data = json.loads(path.read_text())
-    data["trackers"][-1]["meta"]["maturation"] = {"matured": [1], "booked": [], "deltas": {}}
+    data["trackers"][-1]["meta"]["maturation"] = {"matured": [1]}
     path.write_text(json.dumps(data))
 
 
@@ -535,16 +535,14 @@ def test_openai_token_mode_replays_its_prefix_after_a_restart(
 
 
 def test_read_maturation_state_survives_a_restart(tmp_path: Path) -> None:
-    """Matured Reads stay booked once: without this a restart books their
-    removal again on every later request of the conversation."""
+    """Matured Reads keep their marker: without this a restart forwards the
+    verbatim Read again and re-writes the provider's cached prefix."""
     from headroom.config import ReadMaturationConfig
     from headroom.transforms.read_maturation import MaturedRead, ReadMaturationManager
 
     store = _two_conversations()
     manager = ReadMaturationManager(ReadMaturationConfig(enabled=True))
     manager._matured["toolu_r00"] = MaturedRead(marker="[Read of /f0.py ...]", ccr_hash="abc")
-    manager._booked.add("toolu_r00")
-    manager._replay_token_deltas["toolu_r00"] = 640
     newest = max(store._trackers.values(), key=lambda t: t._last_activity)
     newest.read_maturation_manager = manager
     path = str(tmp_path / "state.json")
@@ -559,8 +557,16 @@ def test_read_maturation_state_survives_a_restart(tmp_path: Path) -> None:
     adopted.restore_state(state)
 
     assert adopted._matured == manager._matured
-    assert adopted._booked == manager._booked
-    assert adopted._replay_token_deltas == manager._replay_token_deltas
+
+
+def test_read_maturation_state_from_an_older_process_still_loads() -> None:
+    """Older processes wrote ``booked`` and ``deltas`` beside ``matured``."""
+    from headroom.transforms.read_maturation import ReadMaturationManager
+
+    legacy = {"matured": {"toolu_r00": ["[marker]", "abc"]}, "booked": ["toolu_r00"], "deltas": {}}
+    assert ReadMaturationManager.validate_state(legacy) == {
+        "matured": {"toolu_r00": ["[marker]", "abc"]}
+    }
 
 
 def test_compress_sidecar_session_replays_its_prefix_after_a_restart(
