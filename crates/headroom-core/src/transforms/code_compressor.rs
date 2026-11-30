@@ -2404,4 +2404,47 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // The window was cleared: one more failure does not re-trip it.
         assert_eq!(b.record(lang, false, later), None);
     }
+
+    fn perl_script() -> String {
+        let subs: String = (0..6)
+            .map(|i| {
+                format!(
+                    "sub handler_{i} {{\n    my ($path, $opts) = @_;\n    my $count = 0;\n    \
+                     for my $line (split /\\n/, $path) {{\n        $count++ if $line =~ /x{i}/;\n    }}\n    \
+                     return $count;\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/usr/bin/perl\nuse strict;\nuse warnings;\n\nmy %seen;\n\n{subs}")
+    }
+
+    fn bash_script() -> String {
+        let fns: String = (0..6)
+            .map(|i| {
+                format!(
+                    "deploy_{i}() {{\n  local target=\"${{1:-prod}}\"\n  if [[ -z \"$target\" ]]; then\n    \
+                     return 1\n  fi\n  for f in ./build/{i}/*; do\n    cp \"$f\" \"/srv/$target/\"\n  \
+                     done\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/bin/bash\nset -euo pipefail\n\n{fns}")
+    }
+
+    #[test]
+    fn undetected_perl_and_detected_bash_are_returned_unchanged() {
+        // No hint: the live-zone dispatcher calls `compress` without one.
+        let perl = perl_script();
+        let r = eager().compress(&perl);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Unknown, perl.as_str())
+        );
+        let sh = bash_script();
+        let r = eager().compress(&sh);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh.as_str())
+        );
+    }
 }
