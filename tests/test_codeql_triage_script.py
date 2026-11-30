@@ -63,7 +63,7 @@ elif args[:2] == ["issue", "create"]:
         "title": opt("--title"),
         "body": open(opt("--body-file")).read(),
         "state": "open",
-        "labels": [opt("--label")],
+        "labels": opt("--label").split(","),
         "user": BOT,
         "created_at": now,
         "comments": [],
@@ -235,6 +235,17 @@ def test_iso_year_boundary_shares_one_week(harness):
     (issue,) = state()["issues"]
     assert "<!-- codeql-triage:2026-W53 -->" in issue["body"]
     assert issue["title"].startswith("CodeQL triage: week of 2026-12-28")
+
+
+def test_issue_carries_a_priority_label_for_vanta(harness):
+    set_alerts, state, _, run = harness
+    run("2026-10-05")  # nothing open: an all-clear review
+    set_alerts(_alert(1))
+    run("2026-10-12")  # an open high alert
+
+    all_clear, open_alert = state()["issues"]
+    assert all_clear["labels"] == ["security", "P3"]
+    assert open_alert["labels"] == ["security", "P1"]
 
 
 def test_no_alerts_still_records_the_review(harness):
