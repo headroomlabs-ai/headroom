@@ -239,7 +239,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
             function_nodes: &["function_declaration", "method_definition"],
-            class_nodes: &["class_declaration"],
+            class_nodes: &["class_declaration", "abstract_class_declaration"],
             type_nodes: &["interface_declaration", "type_alias_declaration"],
             body_node_types: &["statement_block"],
             decorator_node: None,
@@ -1832,9 +1832,19 @@ impl<'a> Ctx<'a> {
             let mut has_func_or_class = false;
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                if self.lang.is_function(child.kind()) || self.lang.is_class(child.kind()) {
+                // A class goes through the class path so its methods
+                // compress; `export default class {}` is an anonymous
+                // `class` node. A one-line class has nothing to compress and
+                // stays on the function path. Mirrors the Python branch.
+                let is_class = self.lang.is_class(child.kind()) || child.kind() == "class";
+                if self.lang.is_function(child.kind()) || is_class {
                     has_func_or_class = true;
-                    let compressed = self.compress_function_ast(child);
+                    let multi_line = child.start_position().row != child.end_position().row;
+                    let compressed = if is_class && multi_line {
+                        self.compress_class_ast(child)
+                    } else {
+                        self.compress_function_ast(child)
+                    };
                     let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                     let export_suffix = &self.code[child.end_byte()..node.end_byte()];
                     st.structure.function_signatures.push(format!(
@@ -3300,6 +3310,105 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert_eq!(out.matches("/* note */").count(), 1, "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
+    }
+
+    // ─── Exported JS/TS classes (mirrors
+    // tests/test_code_compressor_export_class.py, #5087) ──
+
+    fn export_steps() -> String {
+        body("    t += step({i});", 40)
+    }
+
+    fn ts_method() -> String {
+        format!(
+            "  a(x: number): number {{\n    let t = 0;\n{}\n    return t;\n  }}\n",
+            export_steps()
+        )
+    }
+
+    fn js_method() -> String {
+        format!(
+            "  a(x) {{\n    let t = 0;\n{}\n    return t;\n  }}\n",
+            export_steps()
+        )
+    }
+
+    #[test]
+    fn exported_class_methods_compress() {
+        for (lang, header) in [
+            ("typescript", "export class C {"),
+            ("typescript", "export default class C {"),
+            ("typescript", "export default class {"),
+            ("typescript", "export abstract class C {"),
+            ("typescript", "abstract class C {"),
+            (
+                "typescript",
+                "export class C<T> extends B<T> implements I {",
+            ),
+            ("typescript", "export @sealed class C {"),
+            ("javascript", "export class C {"),
+            ("javascript", "export default class C {"),
+        ] {
+            let method = if lang == "typescript" {
+                ts_method()
+            } else {
+                js_method()
+            };
+            let code = format!("{header}\n{method}}}\n");
+            let r = compress_as(&code, lang);
+            let out = &r.compressed;
+            assert!(out.contains("// ["), "[{header}] {out}");
+            assert!(!out.contains("step(30)"), "[{header}] {out}");
+            assert_eq!(out.matches(header).count(), 1, "[{header}] {out}");
+            assert!(
+                r.compression_ratio < 0.5,
+                "[{header}] {}",
+                r.compression_ratio
+            );
+            assert!(
+                parses(out, lang),
+                "[{header}] output does not parse:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn decorator_before_export_stays_on_the_class() {
+        let code = format!("@sealed\nexport class C {{\n{}}}\n", ts_method());
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert!(out.starts_with("@sealed\nexport class C {\n"), "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    #[test]
+    fn one_line_exported_class_is_kept_once() {
+        let one_line = "export class A { run(): void { go(); } }";
+        let code = format!(
+            "{one_line}\n\nexport function work(): number {{\n  let t = 0;\n{}\n}}\n",
+            export_steps()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert_eq!(out.matches(one_line).count(), 1, "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    #[test]
+    fn exported_class_next_to_exported_function_and_imports() {
+        let code = format!(
+            "import {{ step }} from './step';\nexport function f(): number {{\n  let t = 0;\n{}\n  return t;\n}}\nexport class C {{\n{}}}\n",
+            export_steps(),
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert_eq!(out.matches("// [").count(), 2, "{out}");
+        assert_eq!(out.matches("export class C {").count(), 1, "{out}");
+        let import = out.find("import { step }").unwrap();
+        let function = out.find("export function f").unwrap();
+        let class = out.find("export class C").unwrap();
+        assert!(import < function && function < class, "{out}");
+        assert!(parses(&out, "typescript"));
     }
 
     #[test]
