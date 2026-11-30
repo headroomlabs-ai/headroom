@@ -14,8 +14,9 @@
 //! bare `null` = JSON null, quoted = the string itself, `json` columns
 //! parsed as JSON, dotted names un-flattened). Two extensions:
 //!
-//! - A `json` cell holding a nested `{"_compaction":"table",...}` render
-//!   decodes to the array it stands for.
+//! - A `json` cell holding a nested `{"_compaction":"table",...}` or
+//!   `{"_compaction":"buckets",...}` render decodes to the array it stands
+//!   for (bucket rows in the order written, so a regrouped array fails).
 //! - A bare `<<ccr:HASH,kind,size>>` cell is an opaque blob whose bytes
 //!   live in the CCR store, not in the text. It cannot be checked from
 //!   the text, so it is accepted when the input has a string at that
@@ -164,35 +165,48 @@ fn bare(raw: &str, kind: &str) -> Value {
     typed.unwrap_or_else(|| Value::String(raw.to_string()))
 }
 
-/// A nested `{"_compaction":"table",...}` render back to its array; any
-/// other value as it is.
+/// A nested `{"_compaction":"table",...}` render back to its array, and a
+/// `{"_compaction":"buckets",...}` one to its buckets' rows in the order
+/// written; any other value as it is.
 fn nested(v: Value) -> Value {
     let Value::Object(o) = &v else { return v };
-    if o.get("_compaction").and_then(Value::as_str) != Some("table") {
-        return v;
-    }
-    let decoded = (|| {
-        let schema = o.get("_schema")?.as_array()?;
-        let names: Vec<Vec<String>> = schema
-            .iter()
-            .map(|f| column_path(f.get("name")?.as_str()?))
-            .collect::<Option<_>>()?;
-        let rows = o.get("_rows")?.as_array()?;
-        let records = rows
-            .iter()
-            .map(|row| {
-                let cells = row.as_array()?;
-                (cells.len() == names.len()).then_some(())?;
-                let mut rec = Map::new();
-                for (path, cell) in names.iter().zip(cells) {
-                    assign(&mut rec, path, nested(cell.clone()));
-                }
-                Some(Value::Object(rec))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Value::Array(records))
-    })();
-    decoded.unwrap_or(v)
+    let decoded = match o.get("_compaction").and_then(Value::as_str) {
+        Some("table") => table_rows(o),
+        Some("buckets") => o
+            .get("_buckets")
+            .and_then(Value::as_array)
+            .and_then(|buckets| {
+                buckets.iter().try_fold(Vec::new(), |mut all, b| {
+                    all.extend(table_rows(b.as_object()?)?);
+                    Some(all)
+                })
+            }),
+        _ => None,
+    };
+    decoded.map_or(v, Value::Array)
+}
+
+/// The records of one nested `_schema` + `_rows` table.
+fn table_rows(o: &Map<String, Value>) -> Option<Vec<Value>> {
+    let names: Vec<Vec<String>> = o
+        .get("_schema")?
+        .as_array()?
+        .iter()
+        .map(|f| column_path(f.get("name")?.as_str()?))
+        .collect::<Option<_>>()?;
+    o.get("_rows")?
+        .as_array()?
+        .iter()
+        .map(|row| {
+            let cells = row.as_array()?;
+            (cells.len() == names.len()).then_some(())?;
+            let mut rec = Map::new();
+            for (path, cell) in names.iter().zip(cells) {
+                assign(&mut rec, path, nested(cell.clone()));
+            }
+            Some(Value::Object(rec))
+        })
+        .collect()
 }
 
 /// The record a row decodes to, with opaque cells taken from `original`.
@@ -321,6 +335,34 @@ mod tests {
         let cell = serde_json::to_string(&table).unwrap().replace('"', "\"\"");
         let items = vec![json!({ "j": [{ key.clone(): 1 }] })];
         assert!(!decodes_to(&format!("[1]{{j:json}}\n\"{cell}\"\n"), &items));
+    }
+
+    #[test]
+    fn nested_buckets_decode_in_the_order_written() {
+        let kinds = |grouped: bool| -> Vec<Value> {
+            (0..12)
+                .map(|i| {
+                    let a = if grouped { i < 6 } else { i % 2 == 0 };
+                    if a {
+                        json!({"kind": "a", "id": i, "alpha": i})
+                    } else {
+                        json!({"kind": "b", "id": i, "beta": format!("b{i}"), "gamma": i})
+                    }
+                })
+                .collect()
+        };
+        for (grouped, lossless) in [(true, true), (false, false)] {
+            let items: Vec<Value> = (0..6)
+                .map(|n| json!({"n": n, "rec": kinds(grouped)}))
+                .collect();
+            let text = render(&items);
+            assert!(text.contains("buckets"), "{text}");
+            assert_eq!(
+                decodes_to(&text, &items),
+                lossless,
+                "grouped={grouped}: {text}"
+            );
+        }
     }
 
     #[test]

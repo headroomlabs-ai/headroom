@@ -54,6 +54,40 @@ use crate::relevance::RelevanceScorer;
 use crate::transforms::adaptive_sizer::compute_optimal_k;
 use crate::transforms::anchor_selector::AnchorSelector;
 
+/// CCR writes held back until [`Self::commit`]: a lossless candidate's
+/// opaque blobs are stored only if the candidate ships.
+#[derive(Default)]
+struct StagedCcrWrites(std::sync::Mutex<Vec<(String, String)>>);
+
+impl StagedCcrWrites {
+    fn commit(&self, store: &dyn CcrStore) {
+        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for (hash, payload) in writes {
+            store.put(&hash, &payload);
+        }
+    }
+}
+
+impl CcrStore for StagedCcrWrites {
+    fn put(&self, hash: &str, payload: &str) {
+        let mut writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        writes.push((hash.to_string(), payload.to_string()));
+    }
+
+    fn get(&self, hash: &str) -> Option<String> {
+        let writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        writes
+            .iter()
+            .rev()
+            .find(|(h, _)| h == hash)
+            .map(|(_, p)| p.clone())
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 type ProseHook<'a> = dyn Fn(&str, &str) -> Option<(String, String)> + 'a;
 
 /// Return type for `crush_array`.
@@ -897,7 +931,15 @@ impl SmartCrusher {
             // emitted by lossless:table compaction are actually retrievable
             // (issue #1083); the row-drop lossy path below stores its own
             // payload separately.
-            let (c, rendered) = stage.run_with_store(items, self.ccr_store.as_ref());
+            // The blobs go to a staging store first and reach the real
+            // one only when the candidate ships, so a rejected render
+            // leaves nothing unreachable behind.
+            let staged = self
+                .ccr_store
+                .as_ref()
+                .map(|_| Arc::new(StagedCcrWrites::default()));
+            let staged_dyn = staged.clone().map(|s| s as Arc<dyn CcrStore>);
+            let (c, rendered) = stage.run_with_store(items, staged_dyn.as_ref());
             if c.was_compacted() {
                 let input_bytes = estimate_array_bytes(&item_strings);
                 let savings_ratio = if input_bytes > 0 {
@@ -909,6 +951,9 @@ impl SmartCrusher {
                 if savings_ratio >= self.config.lossless_min_savings_ratio
                     && stage.round_trips(&rendered, items)
                 {
+                    if let (Some(staged), Some(store)) = (&staged, &self.ccr_store) {
+                        staged.commit(store.as_ref());
+                    }
                     let kind = compaction_kind_str(&c);
                     return CrushArrayResult {
                         items: items.to_vec(), // nothing dropped
@@ -2351,6 +2396,50 @@ mod tests {
             "{}",
             result.compressed
         );
+    }
+
+    /// Rows whose `blob` cell is opaque, plus the crusher (with a store)
+    /// that crushed them; `extra` adds a field to every row.
+    fn crush_blobs(extra: Option<(&str, Value)>) -> (SmartCrusher, CrushArrayResult) {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| {
+                let mut row = json!({"line": i, "blob": format!("{i}{}", "x".repeat(300))});
+                if let Some((k, v)) = &extra {
+                    row[*k] = v.clone();
+                }
+                row
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        (crusher, result)
+    }
+
+    fn marker_hashes(text: &str) -> Vec<String> {
+        text.split("<<ccr:")
+            .skip(1)
+            .filter_map(|m| m.split(',').next().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn opaque_blobs_are_stored_only_when_the_table_ships() {
+        let (crusher, shipped) = crush_blobs(None);
+        let table = shipped.compacted.expect("table ships at ratio 0.0");
+        let hashes = marker_hashes(&table);
+        assert_eq!(hashes.len(), 10, "{table}");
+        let store = crusher.ccr_store().unwrap();
+        assert!(hashes.iter().all(|h| store.get(h).is_some()));
+
+        // A dotted key fails the decode check: the table is rejected and
+        // none of its blobs may stay behind in the store.
+        let (crusher, rejected) = crush_blobs(Some(("a.b", json!(1))));
+        assert!(rejected.compacted.is_none());
+        let store = crusher.ccr_store().unwrap();
+        assert!(hashes.iter().all(|h| store.get(h).is_none()));
     }
 
     #[test]
