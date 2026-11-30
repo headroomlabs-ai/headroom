@@ -49,6 +49,7 @@ from headroom.memory.storage_router import (
 from headroom.proxy.memory_rank_policy import (
     memory_trust_score,
     parse_min_trust,
+    trust_metadata_for_update,
     trust_metadata_from_args,
 )
 from headroom.proxy.public_errors import tool_result_error
@@ -97,6 +98,23 @@ NATIVE_MEMORY_BETA_HEADER = "context-management-2025-06-27"
 
 # Native memory tool type
 NATIVE_MEMORY_TOOL_TYPE = "memory_20250818"
+
+# Returned after an update that dropped an inherited trust score.
+TRUST_RESET_NOTE = (
+    "Trust reset for the new content (confidence 0, no verification). "
+    "Pass confidence/verification to memory_update to reconfirm."
+)
+
+
+def _accepts_metadata(func: Any) -> bool:
+    """Whether an ``update_memory`` implementation accepts trust metadata."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "metadata" in params
 
 
 def server_memory_tool_names(tools: Any, client_tools: Any) -> frozenset[str]:
@@ -1481,6 +1499,33 @@ your responses, not to drive new actions."""
         if error := self._unresolved_project_error(_scope):
             return error
 
+        # Trust fields describe the content version they were asserted for, so
+        # the previous version's metadata decides whether this update resets or
+        # reconfirms them.
+        previous_metadata: dict[str, Any] = {}
+        get_memory = getattr(backend, "get_memory", None)
+        if callable(get_memory):
+            try:
+                previous = await get_memory(memory_id)
+            except Exception:
+                previous = None
+            if previous is not None and isinstance(getattr(previous, "metadata", None), dict):
+                previous_metadata = previous.metadata
+
+        try:
+            trust_update = trust_metadata_for_update(
+                previous=previous_metadata,
+                args=input_data,
+                now=datetime.now(timezone.utc),
+            )
+        except ValueError as e:
+            return json.dumps({"status": "error", "error": str(e)})
+
+        reset_trust = "confidence" in previous_metadata and not any(
+            input_data.get(key) is not None
+            for key in ("confidence", "decay_half_life_days", "verification")
+        )
+
         # Check if backend has update_memory method
         if hasattr(backend, "update_memory"):
             # Try to get old memory for history
@@ -1495,31 +1540,47 @@ your responses, not to drive new actions."""
             except Exception:
                 pass
 
-            memory = await backend.update_memory(
-                memory_id=memory_id,
-                new_content=new_content,
-                reason=f"Updated by {self.agent_type} via {provider}: {reason or 'no reason'}",
-                user_id=effective_user_id,
-            )
+            update_kwargs: dict[str, Any] = {
+                "memory_id": memory_id,
+                "new_content": new_content,
+                "reason": f"Updated by {self.agent_type} via {provider}: {reason or 'no reason'}",
+                "user_id": effective_user_id,
+            }
+            if trust_update:
+                if not _accepts_metadata(backend.update_memory):
+                    return json.dumps(
+                        {
+                            "status": "error",
+                            "error": "This memory backend cannot store trust fields on update",
+                        }
+                    )
+                update_kwargs["metadata"] = trust_update
+
+            memory = await backend.update_memory(**update_kwargs)
             logger.info(
                 f"Memory: Updated {memory_id} by {self.agent_type} "
                 f"(provider={provider}, reason={reason})"
             )
-            return json.dumps({"status": "updated", "memory_id": memory.id})
+            result: dict[str, Any] = {"status": "updated", "memory_id": memory.id}
+            if reset_trust:
+                result["note"] = TRUST_RESET_NOTE
+            return json.dumps(result)
         else:
             # Fallback: delete old, save new
             if not await backend.delete_memory(memory_id, user_id=effective_user_id):
                 return json.dumps({"status": "not_found", "memory_id": memory_id})
+            saved_metadata: dict[str, Any] = {
+                "source_agent": self.agent_type,
+                "source_provider": provider,
+                "created_via": "tool_call_update_fallback",
+                "supersedes_id": memory_id,
+            }
+            saved_metadata.update(trust_update)
             memory = await backend.save_memory(
                 content=new_content,
                 user_id=effective_user_id,
                 importance=0.5,
-                metadata={
-                    "source_agent": self.agent_type,
-                    "source_provider": provider,
-                    "created_via": "tool_call_update_fallback",
-                    "supersedes_id": memory_id,
-                },
+                metadata=saved_metadata,
             )
             return json.dumps(
                 {

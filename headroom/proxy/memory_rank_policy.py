@@ -95,14 +95,18 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
     if not math.isfinite(half_life) or half_life <= 0:
         return score
 
-    created_at = parse_memory_created_at(metadata.get("created_at_utc"))
-    if created_at is None:
+    # A reconfirmed version restarts its decay clock; a version saved once keeps
+    # measuring from when it was created.
+    decay_from = parse_memory_created_at(metadata.get("trust_asserted_at_utc"))
+    if decay_from is None:
+        decay_from = parse_memory_created_at(metadata.get("created_at_utc"))
+    if decay_from is None:
         return score
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=UTC)
+    if decay_from.tzinfo is None:
+        decay_from = decay_from.replace(tzinfo=UTC)
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
-    age_days = (now - created_at).total_seconds() / 86400.0
+    age_days = (now - decay_from).total_seconds() / 86400.0
     if age_days <= 0:
         return score
     return float(score * 0.5 ** (age_days / half_life))
@@ -139,6 +143,37 @@ def trust_metadata_from_args(args: Mapping[str, Any]) -> dict[str, Any]:
                 f"verification must be a list of: {', '.join(sorted(VERIFICATION_EVIDENCE))}"
             )
         trust["verification"] = sorted(set(raw))
+    return trust
+
+
+def trust_metadata_for_update(
+    *,
+    previous: Mapping[str, Any],
+    args: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Trust metadata for a new content version of an existing memory.
+
+    Trust fields describe the content version they were asserted for, so an
+    update overwrites them (never deletes keys, so mem0's metadata merge works):
+    restating ``confidence``/``verification`` reconfirms the new content and
+    restarts its decay clock at ``trust_asserted_at_utc``, while omitting them
+    resets the version to confidence 0 with no evidence. A memory that was never
+    scored stays unscored. An omitted half-life is inherited from the previous
+    version through the backend's metadata overlay.
+
+    Raises ``ValueError`` with a caller-facing message on invalid ``args``.
+    """
+    given = trust_metadata_from_args(args)
+    if not given and "confidence" not in previous:
+        return {}
+    trust: dict[str, Any] = {
+        "confidence": given.get("confidence", 0.0),
+        "verification": given.get("verification", []),
+        "trust_asserted_at_utc": now.isoformat(),
+    }
+    if "decay_half_life_days" in given:
+        trust["decay_half_life_days"] = given["decay_half_life_days"]
     return trust
 
 

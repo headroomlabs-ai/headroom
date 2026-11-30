@@ -41,7 +41,12 @@ from headroom.memory.adapters.graph_models import (
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult as PortsMemorySearchResult
 from headroom.memory.system import MemorySearchResult, MemorySystem
-from headroom.memory.tools import MEMORY_TOOLS, get_memory_tools, get_tool_names
+from headroom.memory.tools import (
+    MEMORY_TOOLS,
+    MEMORY_TOOLS_OPTIMIZED,
+    get_memory_tools,
+    get_tool_names,
+)
 
 # =============================================================================
 # Fixtures
@@ -947,16 +952,21 @@ class MockBackend:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         if memory_id not in self._memories:
             raise ValueError(f"Memory not found: {memory_id}")
 
         old_memory = self._memories[memory_id]
+        new_metadata = old_memory.metadata.copy()
+        if metadata:
+            new_metadata.update(metadata)
         new_memory = Memory(
             content=new_content,
             user_id=old_memory.user_id,
             importance=old_memory.importance,
             supersedes=memory_id,
+            metadata=new_metadata,
         )
         self._memories[new_memory.id] = new_memory
         old_memory.superseded_by = new_memory.id
@@ -1516,6 +1526,174 @@ class TestMemorySystem:
 
         assert result["success"] is False
         assert "min_trust" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_resets_inherited_trust(
+        self, memory_system, mock_backend
+    ):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Deploy target is staging",
+                "importance": 0.5,
+                "confidence": 0.9,
+                "verification": ["test_pass"],
+            },
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "Deploy target is production"},
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" in result["message"]
+        updated = mock_backend._memories[result["memory_id"]]
+        assert updated.metadata["confidence"] == 0.0
+        assert updated.metadata["verification"] == []
+        assert "trust_asserted_at_utc" in updated.metadata
+
+        search = await memory_system.process_tool_call(
+            "memory_search", {"query": "deploy target", "min_trust": 0.5}
+        )
+        # The old superseded version keeps its trust; the new content does not.
+        assert "Deploy target is production" not in [m["content"] for m in search["memories"]]
+        search = await memory_system.process_tool_call("memory_search", {"query": "deploy target"})
+        new_version = next(
+            m for m in search["memories"] if m["content"] == "Deploy target is production"
+        )
+        assert new_version["trust"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_reconfirms_trust(self, memory_system, mock_backend):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Deploy target is staging",
+                "importance": 0.5,
+                "confidence": 0.4,
+                "decay_half_life_days": 30,
+            },
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {
+                "memory_id": saved["memory_id"],
+                "new_content": "Deploy target is production",
+                "confidence": 0.95,
+                "verification": ["human_review"],
+            },
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" not in result["message"]
+        updated = mock_backend._memories[result["memory_id"]]
+        assert updated.metadata["confidence"] == 0.95
+        assert updated.metadata["verification"] == ["human_review"]
+        assert updated.metadata["decay_half_life_days"] == 30.0
+        assert "trust_asserted_at_utc" in updated.metadata
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_of_a_legacy_memory_stays_unscored(
+        self, memory_system, mock_backend
+    ):
+        saved = await memory_system.process_tool_call(
+            "memory_save", {"content": "Standup is at 9am", "importance": 0.5}
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "Standup is at 10am"},
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" not in result["message"]
+        assert mock_backend._memories[result["memory_id"]].metadata == {}
+        search = await memory_system.process_tool_call("memory_search", {"query": "standup"})
+        assert "trust" not in search["memories"][0]
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_rejects_invalid_trust(self, memory_system):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {"content": "x", "importance": 0.5, "confidence": 0.5},
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "y", "confidence": 2},
+        )
+
+        assert result["success"] is False
+        assert "confidence" in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tools", "label"),
+        [(MEMORY_TOOLS, "default"), (MEMORY_TOOLS_OPTIMIZED, "optimized")],
+    )
+    async def test_every_advertised_trust_field_is_honored(self, tools, label):
+        """The shared schemas and the SDK handler cannot drift apart per field."""
+        advertised = {
+            tool["function"]["name"]: {
+                key
+                for key in tool["function"]["parameters"]["properties"]
+                if key in {"confidence", "decay_half_life_days", "verification", "min_trust"}
+            }
+            for tool in tools
+        }
+        values = {
+            "confidence": 0.6,
+            "decay_half_life_days": 7,
+            "verification": ["test_pass"],
+        }
+
+        def matches(field: str, stored: Any, expected: Any) -> bool:
+            if field == "verification":
+                return stored == expected
+            return stored == pytest.approx(expected)
+
+        system = MemorySystem(MockBackend(), user_id="alice", session_id="s")
+
+        for field in sorted(advertised["memory_save"]):
+            assert field in values, f"{label}: memory_save advertises {field}"
+            saved = await system.process_tool_call(
+                "memory_save",
+                {"content": f"{field} memory", "importance": 0.5, field: values[field]},
+            )
+            assert saved["success"] is True
+            stored = system._backend._memories[saved["memory_id"]].metadata
+            assert matches(field, stored[field], values[field])
+
+        for field in sorted(advertised["memory_update"]):
+            assert field in values, f"{label}: memory_update advertises {field}"
+            saved = await system.process_tool_call(
+                "memory_save",
+                {"content": "before", "importance": 0.5, "confidence": 0.9},
+            )
+            updated = await system.process_tool_call(
+                "memory_update",
+                {
+                    "memory_id": saved["memory_id"],
+                    "new_content": "after",
+                    field: values[field],
+                },
+            )
+            assert updated["success"] is True, updated
+            stored = system._backend._memories[updated["memory_id"]].metadata
+            assert matches(field, stored[field], values[field])
+
+        assert "min_trust" in advertised["memory_search"], label
+        saved = await system.process_tool_call(
+            "memory_save", {"content": "low", "importance": 0.5, "confidence": 0.2}
+        )
+        kept = await system.process_tool_call("memory_search", {"query": "low", "min_trust": 0.2})
+        assert saved["memory_id"] in [m["memory_id"] for m in kept["memories"]]
+        dropped = await system.process_tool_call(
+            "memory_search", {"query": "low", "min_trust": 0.5}
+        )
+        assert saved["memory_id"] not in [m["memory_id"] for m in dropped["memories"]]
 
     @pytest.mark.asyncio
     async def test_process_tool_call_unknown_tool(self, memory_system):

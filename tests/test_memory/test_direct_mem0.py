@@ -642,3 +642,68 @@ async def test_update_and_delete_leave_another_users_memory_alone() -> None:
 
     assert await adapter.delete_memory("m1", user_id="alice") is True
     adapter._mem0_client.delete.assert_called_once_with(memory_id="m1")
+
+
+@pytest.mark.asyncio
+async def test_update_overwrites_trust_metadata_through_a_mem0_round_trip(tmp_path) -> None:
+    """mem0 merges update metadata into the payload: trust fields must overwrite.
+
+    Trust fields describe the content version they were asserted for, so the
+    update's confidence/verification win, the omitted half-life and the creation
+    stamp survive the merge, and the decay clock restarts at the assertion.
+    """
+    from datetime import datetime, timezone
+
+    from headroom.proxy.memory_rank_policy import memory_trust_score, trust_metadata_for_update
+
+    mem0_memory, qdrant = _inmemory_mem0(tmp_path)
+
+    adapter = DirectMem0Adapter(Mem0Config(enable_graph=False, collection_name="headroom_memories"))
+    adapter._ensure_initialized = AsyncMock()  # type: ignore[method-assign]
+    adapter._initialized = True
+    adapter._qdrant_client = qdrant
+    adapter._mem0_client = mem0_memory
+    adapter._embed = lambda text: _vec3(text)  # type: ignore[method-assign]
+
+    user_id = "tenant-a"
+    created_at = "2026-05-01T00:00:00+00:00"
+    previous_metadata: dict[str, Any] = {
+        "confidence": 0.9,
+        "verification": ["test_pass"],
+        "decay_half_life_days": 10.0,
+        "created_at_utc": created_at,
+    }
+    (memory_id,) = await adapter._write_facts_to_qdrant(
+        facts=["deploy target is staging"],
+        user_id=user_id,
+        importance=0.5,
+        metadata=previous_metadata,
+    )
+
+    asserted_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    trust_update = trust_metadata_for_update(
+        previous=previous_metadata,
+        args={"confidence": 0.6, "verification": ["human_review"]},
+        now=asserted_at,
+    )
+    await adapter.update_memory(
+        memory_id=memory_id,
+        new_content="deploy target is production",
+        user_id=user_id,
+        metadata=trust_update,
+    )
+
+    found = await adapter.search_memories("deploy target is production", user_id=user_id, top_k=5)
+    hit = next(r for r in found if r.memory.content == "deploy target is production")
+    metadata = hit.memory.metadata
+    assert metadata["confidence"] == 0.6
+    assert metadata["verification"] == ["human_review"]
+    assert metadata["decay_half_life_days"] == 10.0
+    assert metadata["created_at_utc"] == created_at
+    assert metadata["trust_asserted_at_utc"] == asserted_at.isoformat()
+
+    # 0.6 with one evidence kind: 0.5 + 0.6 * 0.5 = 0.8 at the assertion.
+    assert memory_trust_score(metadata=metadata, now=asserted_at) == pytest.approx(0.8)
+    # One half-life later it is 0.4; the 31-day-old creation stamp would be ~0.09.
+    later = asserted_at.replace(day=11)
+    assert memory_trust_score(metadata=metadata, now=later) == pytest.approx(0.4)

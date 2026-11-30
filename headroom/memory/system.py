@@ -19,6 +19,7 @@ from headroom.memory.tools import MEMORY_TOOLS, MEMORY_TOOLS_OPTIMIZED
 from headroom.proxy.memory_rank_policy import (
     memory_trust_score,
     parse_min_trust,
+    trust_metadata_for_update,
     trust_metadata_from_args,
 )
 
@@ -134,6 +135,7 @@ class MemoryBackend(Protocol):
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -144,6 +146,7 @@ class MemoryBackend(Protocol):
             new_content: New content to replace existing.
             reason: Reason for the update (for audit trail).
             user_id: User ID for validation (optional).
+            metadata: Overlaid onto the new version's metadata.
 
         Returns:
             The updated Memory object.
@@ -553,6 +556,9 @@ class MemorySystem:
         memory_id: str,
         new_content: str,
         reason: str,
+        confidence: float | None = None,
+        decay_half_life_days: float | None = None,
+        verification: list[str] | None = None,
     ) -> dict[str, Any]:
         """Update an existing memory.
 
@@ -560,6 +566,9 @@ class MemorySystem:
             memory_id: ID of the memory to update.
             new_content: New content to replace existing.
             reason: Reason for the update.
+            confidence: Trust in the new content (0.0 - 1.0).
+            decay_half_life_days: Days after which the new version's trust halves.
+            verification: Evidence that the new content was verified.
 
         Returns:
             Dict with success status, message, and updated memory details.
@@ -582,14 +591,42 @@ class MemorySystem:
                 "message": "Cannot update memories belonging to other users.",
             }
 
+        trust_args = {
+            "confidence": confidence,
+            "decay_half_life_days": decay_half_life_days,
+            "verification": verification,
+        }
+        try:
+            trust_update = trust_metadata_for_update(
+                previous=existing.metadata or {},
+                args=trust_args,
+                now=datetime.now(timezone.utc),
+            )
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
+        reset_trust = "confidence" in (existing.metadata or {}) and not any(
+            value is not None for value in trust_args.values()
+        )
+
+        update_kwargs: dict[str, Any] = {
+            "memory_id": memory_id,
+            "new_content": new_content,
+            "reason": reason,
+            "user_id": self._user_id,
+        }
+        if trust_update:
+            if not _accepts_kwarg(self._backend.update_memory, "metadata"):
+                return {
+                    "success": False,
+                    "error": "Backend does not support trust metadata on update",
+                    "message": "This memory backend cannot store trust fields on update.",
+                }
+            update_kwargs["metadata"] = trust_update
+
         # Update the memory
         try:
-            updated = await self._backend.update_memory(
-                memory_id=memory_id,
-                new_content=new_content,
-                reason=reason,
-                user_id=self._user_id,
-            )
+            updated = await self._backend.update_memory(**update_kwargs)
         except ValueError as e:
             return {
                 "success": False,
@@ -599,9 +636,16 @@ class MemorySystem:
 
         logger.info(f"Updated memory {memory_id}: {reason}")
 
+        message = f"Updated memory {memory_id}"
+        if reset_trust:
+            message += (
+                ". Trust reset for the new content (confidence 0, no verification). "
+                "Pass confidence/verification to memory_update to reconfirm."
+            )
+
         return {
             "success": True,
-            "message": f"Updated memory {memory_id}",
+            "message": message,
             "memory_id": updated.id,
             "old_content": existing.content,
             "new_content": updated.content,
@@ -713,6 +757,9 @@ class MemorySystem:
             memory_id=arguments["memory_id"],
             new_content=arguments["new_content"],
             reason=arguments.get("reason", "Updated by user"),
+            confidence=arguments.get("confidence"),
+            decay_half_life_days=arguments.get("decay_half_life_days"),
+            verification=arguments.get("verification"),
         )
 
     async def _handle_list(self, arguments: dict[str, Any]) -> dict[str, Any]:

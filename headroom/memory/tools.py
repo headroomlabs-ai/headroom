@@ -214,6 +214,22 @@ The update creates a new version while preserving history, allowing point-in-tim
                         "type": "string",
                         "description": "Explanation for why this memory is being updated (e.g., 'user correction', 'information changed', 'adding detail'). Stored for audit trail.",
                     },
+                    "confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "How confident you are the new content is correct. Restates trust for the new version: if this memory had a trust score and you omit it, the new version's trust resets to 0.",
+                    },
+                    "decay_half_life_days": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Days after which the new version's trust halves. Restated with confidence; if omitted, the previous half-life is kept.",
+                    },
+                    "verification": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["test_pass", "human_review"]},
+                        "description": "Evidence that the new content was verified. Restates trust for the new version: if omitted, the new version keeps no evidence.",
+                    },
                 },
                 "required": ["memory_id", "new_content"],
             },

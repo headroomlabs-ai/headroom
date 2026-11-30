@@ -13,6 +13,7 @@ from headroom.proxy.memory_rank_policy import (
     memory_trust_score,
     parse_memory_created_at,
     parse_min_trust,
+    trust_metadata_for_update,
     trust_metadata_from_args,
 )
 
@@ -200,3 +201,80 @@ def test_memory_trust_score_does_not_raise_on_malformed_metadata() -> None:
     assert memory_trust_score(
         metadata={"confidence": 0.5, "verification": ["human_review", 7, None]}, now=now
     ) == pytest.approx(0.75)
+
+
+def test_trust_metadata_for_update_leaves_a_legacy_memory_unscored() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    assert trust_metadata_for_update(previous={"source_agent": "codex"}, args={}, now=now) == {}
+    # A previous verification without a confidence is still an unscored memory.
+    assert (
+        trust_metadata_for_update(
+            previous={"verification": ["test_pass"]}, args={"reason": "x"}, now=now
+        )
+        == {}
+    )
+
+
+def test_trust_metadata_for_update_resets_an_inherited_trust() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    previous = {
+        "confidence": 0.9,
+        "verification": ["test_pass"],
+        "decay_half_life_days": 10.0,
+    }
+    assert trust_metadata_for_update(previous=previous, args={}, now=now) == {
+        "confidence": 0.0,
+        "verification": [],
+        "trust_asserted_at_utc": now.isoformat(),
+    }
+
+
+def test_trust_metadata_for_update_reconfirms_with_given_fields() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    args = {"confidence": 0.6, "verification": ["human_review"]}
+    assert trust_metadata_for_update(previous={"confidence": 0.9}, args=args, now=now) == {
+        "confidence": 0.6,
+        "verification": ["human_review"],
+        "trust_asserted_at_utc": now.isoformat(),
+    }
+
+
+def test_trust_metadata_for_update_only_includes_a_given_half_life() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    previous = {"confidence": 0.9, "decay_half_life_days": 10.0}
+    without = trust_metadata_for_update(previous=previous, args={"confidence": 0.5}, now=now)
+    assert "decay_half_life_days" not in without
+    with_half_life = trust_metadata_for_update(
+        previous=previous, args={"confidence": 0.5, "decay_half_life_days": 3}, now=now
+    )
+    assert with_half_life["decay_half_life_days"] == 3.0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [{"confidence": 1.5}, {"decay_half_life_days": 0}, {"verification": ["guess"]}],
+)
+def test_trust_metadata_for_update_rejects_invalid_args(args: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        trust_metadata_for_update(
+            previous={"confidence": 0.5},
+            args=args,
+            now=datetime(2026, 5, 31, tzinfo=_UTC),
+        )
+
+
+def test_memory_trust_score_decays_from_the_trust_assertion() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    metadata = {
+        "confidence": 1.0,
+        "verification": ["test_pass"],
+        "decay_half_life_days": 10.0,
+        "created_at_utc": (now - timedelta(days=400)).isoformat(),
+        "trust_asserted_at_utc": (now - timedelta(days=10)).isoformat(),
+    }
+    # Reconfirmed 10 days ago: one half-life, not the 40 the creation date implies.
+    assert memory_trust_score(metadata=metadata, now=now) == pytest.approx(0.5)
+
+    # An unparseable assertion timestamp falls back to the creation date.
+    metadata["trust_asserted_at_utc"] = "not-a-date"
+    assert memory_trust_score(metadata=metadata, now=now) == pytest.approx(0.5**40)

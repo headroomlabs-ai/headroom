@@ -255,6 +255,7 @@ class Mem0SystemAdapter:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -265,6 +266,7 @@ class Mem0SystemAdapter:
             new_content: New content to replace existing.
             reason: Reason for the update (for audit trail).
             user_id: User ID for validation (optional).
+            metadata: Overlaid onto the stored payload's metadata by mem0.
 
         Returns:
             The updated Memory object.
@@ -299,11 +301,10 @@ class Mem0SystemAdapter:
 
         # Update via Mem0
         try:
-            await asyncio.to_thread(
-                client.update,
-                memory_id=memory_id,
-                data=new_content,
-            )
+            update_kwargs: dict[str, Any] = {"memory_id": memory_id, "data": new_content}
+            if metadata:
+                update_kwargs["metadata"] = metadata
+            await asyncio.to_thread(client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e
 
