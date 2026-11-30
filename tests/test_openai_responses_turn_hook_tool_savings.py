@@ -489,15 +489,49 @@ def test_bypassed_request_with_null_messages_reaches_the_provider() -> None:
     assert resp.status_code == 200, resp.text
 
 
-def test_agent_profiles_with_the_same_opener_keep_their_own_holdout_keys() -> None:
-    """Two agent profiles (different instructions) both opening with the same
-    text, no conversation ids: they are different conversations and must not
-    share one key."""
+def _transcript_turns(instructions: list[str]) -> list[dict]:
+    """One id-less conversation resent in full each turn, with its instructions
+    edited between turns."""
+    prefix = "Follow the project conventions.\n" * 20
+    opener = {"role": "user", "content": "look this up"}
+    follow_up = [
+        {"role": "assistant", "content": "Here is what I found."},
+        {"role": "user", "content": "now summarize it"},
+    ]
+    return [
+        {
+            "model": "gpt-5.5",
+            "instructions": prefix + suffix,
+            "input": [opener, *(follow_up if turn else [])],
+            "stream": False,
+        }
+        for turn, suffix in enumerate(instructions)
+    ]
+
+
+def test_an_instructions_edit_keeps_a_transcript_in_one_holdout_arm(monkeypatch) -> None:
+    """A full-transcript client with no ids that edits its instructions between
+    turns must stay in one arm, the hook and core must agree on every turn, and
+    other openers must still spread across arms."""
     from headroom.proxy.output_arm_key import output_arm_key
+    from headroom.proxy.output_savings import assign_arm
 
-    def body(instructions: str) -> dict:
-        return {"model": "gpt-5.5", "instructions": instructions, "input": _user("hello")}
+    def arm_of(body: dict) -> str:
+        return assign_arm(output_arm_key(body, {}), 0.5)
 
-    assert output_arm_key(body("You review code."), {}) != output_arm_key(
-        body("You write release notes."), {}
-    )
+    turns = _transcript_turns(["You are a coding assistant.", "Summarize the conversation."])
+    assert len({output_arm_key(body, {}) for body in turns}) == 1
+    others = {arm_of({**turns[0], "input": _user(f"task {i}")}) for i in range(40)}
+    assert others == {"control", "treatment"}
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "3")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0.5")
+    hook = _KiroLikeSteering()
+    register_turn_hook(hook)
+    arm = arm_of(turns[0])
+
+    outcomes = _post_turns(turns)
+
+    assert hook.steered == [arm == "treatment"] * 2
+    assert [_arms(o) for o in outcomes] == [{arm}] * 2

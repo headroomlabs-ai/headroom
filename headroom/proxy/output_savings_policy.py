@@ -189,13 +189,11 @@ def conversation_key_from_body(body: dict[str, Any]) -> str:
         elif not body.get("messages"):
             # No conversation id: seed on the first user turn of ``input``, as
             # for chat. A constant here put every such conversation of a model
-            # in one holdout arm. ``instructions`` is folded in beside it (never
-            # instead of it), so two agent profiles that open with the same text
-            # still get their own keys.
+            # in one holdout arm. ``instructions`` stays out: clients edit it
+            # mid-conversation, which would move a conversation between arms.
+            # The cost is that two agent profiles opening with identical text
+            # share a key; a session header or response id separates them.
             _absorb(digest, "responses")
-            instructions = body.get("instructions")
-            if isinstance(instructions, str) and instructions:
-                _absorb(digest, without_trailing_steering_block(instructions))
             _absorb_first_responses_user_turn(digest, body.get("input"))
     return digest.hexdigest()
 
