@@ -443,6 +443,9 @@ class LangConfig:
     # Emit the output in source order instead of grouped by kind. C and C++
     # declare before use: grouping moved a namespace above the `#define` or
     # `constexpr` it uses, leaving output that parses but no longer compiles.
+    # JavaScript and TypeScript evaluate top-level code in order: grouping put
+    # `export const name = Base.name;` above `export class Base`, which reads
+    # the class before it exists.
     source_ordered: bool = False
 
 
@@ -471,6 +474,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("function ", "const ", "let ", "var ", "export ", "require("),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.TYPESCRIPT: LangConfig(
         import_nodes=frozenset({"import_statement", "import_declaration"}),
@@ -483,6 +487,7 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         detection_hints=("interface ", "type ", ": string", ": number", ": boolean"),
         class_body_node_types=frozenset({"class_body"}),
+        source_ordered=True,
     ),
     CodeLanguage.GO: LangConfig(
         import_nodes=frozenset({"import_declaration"}),
@@ -1919,25 +1924,30 @@ class CodeAwareCompressor(Transform):
             if isinstance(value, list) and name != "source_order"
         ]
         for child in root.children:
-            lists_before = {name: list(getattr(structure, name)) for name in list_fields}
+            # Lengths, not copies: the buckets and `import_entries` only grow
+            # while a root node is visited, so truncating undoes it. Copying
+            # them per root node made a 16,000-line barrel file take seconds.
+            lengths_before = {name: len(getattr(structure, name)) for name in list_fields}
             captured_before = len(captured_byte_ranges)
-            imports_before = set(import_entries)
+            imports_before = len(import_entries)
             visit(child)
             child_range = (child.start_byte, child.end_byte)
             nested_captures = any(
                 child.start_byte <= start and end <= child.end_byte
                 for start, end in captured_byte_ranges[captured_before:]
             )
-            if nested_captures and child_range not in captured_byte_ranges:
-                for name, value in lists_before.items():
-                    setattr(structure, name, value)
+            # Only this visit can have captured the root node's own range, so
+            # look in its additions: a lookup in the whole list was quadratic.
+            if nested_captures and child_range not in captured_byte_ranges[captured_before:]:
+                for name, length in lengths_before.items():
+                    del getattr(structure, name)[length:]
                 del captured_byte_ranges[captured_before:]
-                for start in set(import_entries) - imports_before:
+                for start in list(import_entries)[imports_before:]:
                     del import_entries[start]
             elif lang_config.source_ordered:
                 # Whatever this root node added to the buckets is its text.
                 for name in list_fields:
-                    for text in getattr(structure, name)[len(lists_before[name]) :]:
+                    for text in getattr(structure, name)[lengths_before[name] :]:
                         structure.source_order.append((child.start_byte, child.end_byte, text))
 
         # Capture top-level code that wasn't handled by any of the above.
@@ -1958,9 +1968,11 @@ class CodeAwareCompressor(Transform):
         if lang_config.decorator_node:
             declaration_nodes = declaration_nodes | {lang_config.decorator_node}
         saw_top_level_code = False
+        # A set: a list lookup per root node made this sweep quadratic.
+        captured_ranges = set(captured_byte_ranges)
         for child in root.children:
             child_range = (child.start_byte, child.end_byte)
-            if child_range in captured_byte_ranges:
+            if child_range in captured_ranges:
                 # Python runs top-level statements in source order. An import
                 # that follows executable code cannot be hoisted above it:
                 # `import sys; sys.path.insert(0, 'vendor'); import plugin`
@@ -2999,7 +3011,8 @@ def _assemble_in_source_order(structure: CodeStructure, code: str) -> str:
             gap_start = previous[1]
             if previous[1] > previous[0] and code_bytes[previous[1] - 1 : previous[1]] == b"\n":
                 gap_start -= 1
-            if re.search(rb"\n[ \t]*\n", code_bytes[gap_start:start]):
+            # `\r` too: a CRLF file's blank line is `\r\n\r\n`.
+            if re.search(rb"\n[ \t\r]*\n", code_bytes[gap_start:start]):
                 parts.append("")
         parts.append(text.rstrip("\n"))
         previous = (start, end)

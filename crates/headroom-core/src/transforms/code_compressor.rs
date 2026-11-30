@@ -163,7 +163,9 @@ struct LangConfig {
     prefix_wrapper_node_types: &'static [&'static str],
     /// Emit the output in source order instead of grouped by kind. C and C++
     /// declare before use: grouping moved a namespace above the `#define` or
-    /// `constexpr` it uses. Mirrors `LangConfig.source_ordered`.
+    /// `constexpr` it uses. JavaScript and TypeScript evaluate top-level code
+    /// in order: grouping put `export const name = Base.name;` above
+    /// `export class Base`. Mirrors `LangConfig.source_ordered`.
     source_ordered: bool,
 }
 
@@ -234,7 +236,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
@@ -249,7 +251,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Go => LangConfig {
             import_nodes: &["import_declaration"],
@@ -444,6 +446,52 @@ struct CodeStructure {
     /// `(start_byte, end_byte, text)` per emitted top-level fragment, filled
     /// for languages with `LangConfig::source_ordered`.
     source_order: Vec<(usize, usize, String)>,
+}
+
+/// Bucket lengths of a [`CodeStructure`], taken before a root node is
+/// visited so the visit can be undone by truncation.
+struct StructureLengths {
+    header_code: usize,
+    imports: usize,
+    type_definitions: usize,
+    class_definitions: usize,
+    function_signatures: usize,
+    function_bodies: usize,
+    top_level_code: usize,
+    other: usize,
+    reorder_unsafe: bool,
+    source_order: usize,
+}
+
+impl CodeStructure {
+    fn lengths(&self) -> StructureLengths {
+        StructureLengths {
+            header_code: self.header_code.len(),
+            imports: self.imports.len(),
+            type_definitions: self.type_definitions.len(),
+            class_definitions: self.class_definitions.len(),
+            function_signatures: self.function_signatures.len(),
+            function_bodies: self.function_bodies.len(),
+            top_level_code: self.top_level_code.len(),
+            other: self.other.len(),
+            reorder_unsafe: self.reorder_unsafe,
+            source_order: self.source_order.len(),
+        }
+    }
+
+    fn truncate_to(&mut self, lengths: &StructureLengths) {
+        self.header_code.truncate(lengths.header_code);
+        self.imports.truncate(lengths.imports);
+        self.type_definitions.truncate(lengths.type_definitions);
+        self.class_definitions.truncate(lengths.class_definitions);
+        self.function_signatures
+            .truncate(lengths.function_signatures);
+        self.function_bodies.truncate(lengths.function_bodies);
+        self.top_level_code.truncate(lengths.top_level_code);
+        self.other.truncate(lengths.other);
+        self.reorder_unsafe = lengths.reorder_unsafe;
+        self.source_order.truncate(lengths.source_order);
+    }
 }
 
 /// Mutable state of one structure extraction: the structure being built,
@@ -1175,14 +1223,14 @@ fn assemble_in_source_order(structure: &CodeStructure, code: &str) -> String {
     parts.join("\n")
 }
 
-/// True when `gap` has a line holding only spaces or tabs between two line
-/// breaks (Python's `\n[ \t]*\n`).
+/// True when `gap` has a line holding only spaces, tabs or a CR between two
+/// line breaks (Python's `\n[ \t\r]*\n`; a CRLF blank line is `\r\n\r\n`).
 fn has_blank_line(gap: &str) -> bool {
     let lines: Vec<&str> = gap.split('\n').collect();
     lines.len() > 2
         && lines[1..lines.len() - 1]
             .iter()
-            .any(|line| line.chars().all(|c| c == ' ' || c == '\t'))
+            .any(|line| line.chars().all(|c| c == ' ' || c == '\t' || c == '\r'))
 }
 
 /// Convert a tree-sitter column (a UTF-8 byte offset) to a char index, for
@@ -1725,7 +1773,10 @@ impl<'a> Ctx<'a> {
         // re-emits the uncaptured wrapper verbatim: its content would appear
         // twice. Undo the nested captures so the wrapper goes out once.
         for child in &root_children {
-            let snapshot = st.structure.clone();
+            // Lengths, not a clone: buckets only grow while a root node is
+            // visited, so truncating undoes it. Cloning every bucket per root
+            // node made a 16,000-line barrel file take seconds.
+            let snapshot = st.structure.lengths();
             let captured_before = st.captured.len();
             let imports_before = st.import_entries.len();
             self.visit(*child, &mut st);
@@ -1733,26 +1784,26 @@ impl<'a> Ctx<'a> {
             let nested_captures = st.captured[captured_before..]
                 .iter()
                 .any(|(s, e)| child.start_byte() <= *s && *e <= child.end_byte());
-            if nested_captures && !st.captured.contains(&child_range) {
-                st.structure = snapshot;
+            // Only this visit can have captured the root node's own range, so
+            // look in its additions: a lookup in the whole list was quadratic.
+            if nested_captures && !st.captured[captured_before..].contains(&child_range) {
+                st.structure.truncate_to(&snapshot);
                 st.captured.truncate(captured_before);
                 st.import_entries.truncate(imports_before);
             } else if self.lang.source_ordered {
                 // Whatever this root node added to the buckets is its text.
+                let st_ref = &st.structure;
                 let added: Vec<String> = [
-                    (&snapshot.header_code, &st.structure.header_code),
-                    (&snapshot.imports, &st.structure.imports),
-                    (&snapshot.type_definitions, &st.structure.type_definitions),
-                    (&snapshot.class_definitions, &st.structure.class_definitions),
-                    (
-                        &snapshot.function_signatures,
-                        &st.structure.function_signatures,
-                    ),
-                    (&snapshot.top_level_code, &st.structure.top_level_code),
-                    (&snapshot.other, &st.structure.other),
+                    (snapshot.header_code, &st_ref.header_code),
+                    (snapshot.imports, &st_ref.imports),
+                    (snapshot.type_definitions, &st_ref.type_definitions),
+                    (snapshot.class_definitions, &st_ref.class_definitions),
+                    (snapshot.function_signatures, &st_ref.function_signatures),
+                    (snapshot.top_level_code, &st_ref.top_level_code),
+                    (snapshot.other, &st_ref.other),
                 ]
                 .into_iter()
-                .flat_map(|(before, after)| after[before.len()..].iter().cloned())
+                .flat_map(|(before, after)| after[before..].iter().cloned())
                 .collect();
                 for text in added {
                     st.structure
@@ -3635,6 +3686,107 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             }
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
+    }
+
+    /// Mirrors tests/test_code_compressor_js_source_order.py: JavaScript and
+    /// TypeScript output keeps the source's top-level order, so a value that
+    /// reads a class stays below it.
+    #[test]
+    fn js_ts_top_level_order_is_kept() {
+        let ts = ts_method().replace("  a(x: number)", "  work(x: number)");
+        let js = js_method().replace("  a(x)", "  work(x)");
+        let cases: Vec<(&str, String, Vec<&str>)> = vec![
+            (
+                "typescript",
+                format!("export class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"),
+                vec!["export class Base {", "export const baseName = Base.name;"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "export abstract class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"
+                ),
+                vec![
+                    "export abstract class Base {",
+                    "export const baseName = Base.name;",
+                ],
+            ),
+            (
+                "typescript",
+                format!("export const Mixin = make();\nexport class C extends Mixin {{\n{ts}}}\n"),
+                vec!["export const Mixin = make();", "export class C extends Mixin {"],
+            ),
+            (
+                "javascript",
+                format!(
+                    "class Widget {{\n{js}}}\nconst widget = new Widget();\nexport default widget;\n"
+                ),
+                vec![
+                    "class Widget {",
+                    "const widget = new Widget();",
+                    "export default widget;",
+                ],
+            ),
+            (
+                "javascript",
+                format!(
+                    "const LIMIT = 10;\nexport function run() {{\n  let t = 0;\n{}\n  return t;\n}}\nexport const result = run();\n",
+                    export_steps()
+                ),
+                vec![
+                    "const LIMIT = 10;",
+                    "export function run() {",
+                    "export const result = run();",
+                ],
+            ),
+        ];
+        for (lang, code, fragments) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            let positions: Vec<usize> = fragments
+                .iter()
+                .map(|f| out.find(f).unwrap_or_else(|| panic!("{f} missing:\n{out}")))
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "order:\n{out}");
+            for f in &fragments {
+                assert_eq!(out.matches(f).count(), 1, "{out}");
+            }
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    #[test]
+    fn js_ts_doc_comment_and_blank_lines_stay_with_their_declarations() {
+        let code = format!(
+            "import {{ step }} from './step';\n\n/** The base. */\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(
+            out.starts_with(
+                "import { step } from './step';\n\n/** The base. */\nexport class Base {\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("}\n\nexport const baseName = Base.name;"),
+            "{out}"
+        );
+        assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `test_crlf_blank_lines_between_declarations_are_kept`: a CRLF
+    /// file's blank line (`\r\n\r\n`) is kept between fragments.
+    #[test]
+    fn crlf_blank_lines_between_declarations_are_kept() {
+        let code = format!(
+            "import {{ step }} from './step';\n\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let lf = compress_as(&code, "typescript").compressed;
+        let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
+        assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
+        assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
     }
 
     #[test]
