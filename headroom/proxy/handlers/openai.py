@@ -108,7 +108,7 @@ from headroom.providers.copilot import model_prefers_responses_api
 from headroom.providers.grok.runtime import DEFAULT_API_URL as XAI_API_URL
 from headroom.providers.proxy_targets import route_grok_to_xai
 from headroom.proxy import public_errors
-from headroom.proxy.attribution import bind_builtin_label
+from headroom.proxy.attribution import bind_builtin_label, get_current_attribution
 from headroom.proxy.auth_mode import (
     classify_auth_mode,
     classify_client,
@@ -2169,6 +2169,20 @@ def _openai_outcome_provider(
         if _is_xai_upstream(upstream_base_url)
         else "openai"
     )
+
+
+def bind_websocket_project(ws_headers: dict[str, str]) -> None:
+    """Bind a WebSocket session's project at the handshake.
+
+    An explicit ``X-Headroom-Project`` header wins. A prefix-only session
+    keeps the label ``WebSocketProjectPrefixMiddleware`` resolved: the legacy
+    value went through :func:`set_current_project`, which percent-decodes once
+    more, so rebinding from it would turn ``release%41`` into ``releaseA``.
+    """
+    header_project = classify_project(ws_headers)
+    set_current_project(header_project or get_current_project())
+    if header_project is not None or "project" not in get_current_attribution():
+        bind_builtin_label("project", get_current_project())
 
 
 class OpenAIHandlerMixin:
@@ -7967,8 +7981,7 @@ class OpenAIHandlerMixin:
         # explicit X-Headroom-Project header wins; otherwise fall back to the
         # /p/<name> path prefix already bound by WebSocketProjectPrefixMiddleware
         # so prefix-only clients (aider, Copilot BYOK, Cursor) stay attributed.
-        set_current_project(classify_project(ws_headers) or get_current_project())
-        bind_builtin_label("project", get_current_project())
+        bind_websocket_project(ws_headers)
         bind_builtin_label("client", client)
         metrics_for_inbound_ws = getattr(self, "metrics", None)
         if metrics_for_inbound_ws is not None and hasattr(

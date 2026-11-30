@@ -748,6 +748,63 @@ def test_literal_percent_project_names_stay_apart_from_request_to_ledger(tmp_pat
     assert new_input[0] == new_input[1] > 0
 
 
+def test_prefix_only_websocket_sessions_keep_the_resolved_project():
+    """The WS handshake must not rebind a prefix-only project from the legacy value.
+
+    ``set_current_project`` percent-decodes once more than the label resolver,
+    so rebinding from it turns ``release%41`` into ``releaseA``, and a session
+    named ``releaseA`` books to the same project.
+    """
+    from types import SimpleNamespace
+
+    from headroom.proxy.attribution import get_current_attribution
+    from headroom.proxy.handlers.openai import bind_websocket_project
+    from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
+    from headroom.proxy.server import WebSocketProjectPrefixMiddleware
+
+    resolved = []
+    booked = []
+
+    async def record_request(**kwargs):
+        booked.append(kwargs["attribution"].get("project"))
+
+    handler = SimpleNamespace(
+        metrics=SimpleNamespace(record_request=record_request), cost_tracker=None, logger=None
+    )
+
+    async def ws_app(scope, receive, send):
+        ws_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
+        resolved.append(get_current_attribution().get("project"))
+        bind_websocket_project(ws_headers)
+        # No turn-discovered project: the outcome carries none of its own.
+        await emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="ws-turn",
+                provider="openai",
+                model="gpt-4o",
+                original_tokens=100,
+                optimized_tokens=60,
+                output_tokens=5,
+                tokens_saved=40,
+                attempted_input_tokens=100,
+            ),
+        )
+
+    middleware = WebSocketProjectPrefixMiddleware(ws_app)
+    for path in ("/p/release%252541/v1/responses", "/p/releaseA/v1/responses"):
+        scope = {
+            "type": "websocket",
+            "path": path,
+            "headers": [(b"host", b"127.0.0.1:8787")],
+            "client": ("127.0.0.1", 1),
+        }
+        asyncio.run(middleware(scope, None, None))
+
+    assert resolved == ["release%41", "releaseA"]
+    assert booked == ["release%41", "releaseA"]
+
+
 def test_network_callers_do_not_see_labels(tmp_path, monkeypatch):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
