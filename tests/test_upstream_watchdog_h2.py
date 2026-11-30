@@ -29,6 +29,7 @@ from typing import Any
 
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import h2.settings
 import httpx
@@ -166,8 +167,13 @@ class _H2Upstream:
                 conn.flush()
         except (ConnectionError, asyncio.CancelledError):
             pass
-        except Exception as exc:  # surfaced by the tests' ``errors == []`` checks
+        except Exception as exc:  # surfaced by ``_bounded`` and ``errors == []``
             self.errors.append(exc)
+            # Fail the client's open streams now rather than at its read timeout.
+            with contextlib.suppress(Exception):
+                conn.h2.close_connection(error_code=h2.errors.ErrorCodes.INTERNAL_ERROR)
+                conn.flush()
+            writer.close()
 
     def _on_event(self, conn: _Conn, event: h2.events.Event) -> None:
         if isinstance(event, h2.events.RequestReceived):
@@ -195,6 +201,18 @@ async def _until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached")
         await asyncio.sleep(0.005)
+
+
+async def _bounded(upstream: _H2Upstream, awaitable: Any, timeout: float = 3.0) -> Any:
+    """Await a request with a short bound; a fixture failure fails fast, naming its error."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except UpstreamWatchdogTimeout:
+        raise
+    except (TimeoutError, httpx.TransportError) as exc:
+        if upstream.errors:
+            raise AssertionError(f"upstream fixture failed: {upstream.errors!r}") from exc
+        raise
 
 
 def _proxy(cert: str, *, watchdog_seconds: float, **config: Any) -> HeadroomProxy:
@@ -252,6 +270,15 @@ def cert(tmp_path: Path) -> tuple[str, str]:
 
 
 @pytest.fixture(autouse=True)
+def _no_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The proxy's clients keep httpx's trust_env, so an HTTP(S)_PROXY in the
+    # environment would route these loopback requests away from the fixture.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_native_margin(monkeypatch: pytest.MonkeyPatch) -> None:
     # The send deadline is max(watchdog, pool + connect + margin); without the
     # margin the 0.5 s watchdog is the bound under test.
@@ -267,7 +294,7 @@ async def test_held_stream_slot_times_out_recycles_and_fresh_client_answers(cert
         try:
             started = time.monotonic()
             with pytest.raises(UpstreamWatchdogTimeout) as excinfo:
-                await old_client.post(upstream.url("/next"), json={"n": 2})
+                await _bounded(upstream, old_client.post(upstream.url("/next"), json={"n": 2}))
             elapsed = time.monotonic() - started
 
             # (a) The jammed request fails at the watchdog bound, in the send
@@ -288,8 +315,8 @@ async def test_held_stream_slot_times_out_recycles_and_fresh_client_answers(cert
 
             # (c) The next request goes out on a new connection and is answered
             # instead of queueing behind the held slot.
-            response = await asyncio.wait_for(
-                proxy.http_client.post(upstream.url("/next"), json={"n": 3}), 2.0
+            response = await _bounded(
+                upstream, proxy.http_client.post(upstream.url("/next"), json={"n": 3})
             )
             assert response.status_code == 200
             assert response.http_version == "HTTP/2"
@@ -298,7 +325,7 @@ async def test_held_stream_slot_times_out_recycles_and_fresh_client_answers(cert
 
             # The held stream still finishes on the retired client, which then closes.
             upstream.conns[0].respond(upstream.conns[0].held[0])
-            assert (await asyncio.wait_for(held, 2.0)).status_code == 200
+            assert (await _bounded(upstream, held)).status_code == 200
             await _until(lambda: proxy._upstream_retirer.pending == 0)
             assert old_client.is_closed
             assert upstream.errors == []
@@ -319,11 +346,11 @@ async def test_retry_path_recovers_from_held_stream_slot(cert):
         held = await _hold_the_only_stream(upstream, proxy.http_client)
         try:
             started = time.monotonic()
-            response = await asyncio.wait_for(
+            response = await _bounded(
+                upstream,
                 proxy._retry_request(
                     "POST", upstream.url("/v1/messages"), {"x-api-key": "k"}, {"model": "m"}
                 ),
-                3.0,
             )
             assert response.status_code == 200
             assert time.monotonic() - started < WATCHDOG_SECONDS + 1.5
@@ -360,20 +387,20 @@ async def test_cancelled_slot_wait_leaves_stream_accounting_intact(cert):
         second_hold: asyncio.Task[httpx.Response] | None = None
         try:
             with pytest.raises(UpstreamWatchdogTimeout):
-                await client.post(upstream.url("/next"), json={"n": 2})
+                await _bounded(upstream, client.post(upstream.url("/next"), json={"n": 2}))
             assert fired == [generation]
 
             conn = upstream.conns[0]
             conn.respond(conn.held.pop())
-            assert (await asyncio.wait_for(held, 2.0)).status_code == 200
-            response = await asyncio.wait_for(client.post(upstream.url("/next"), json={}), 2.0)
+            assert (await _bounded(upstream, held)).status_code == 200
+            response = await _bounded(upstream, client.post(upstream.url("/next"), json={}))
             assert response.status_code == 200
             assert len(upstream.conns) == 1
 
             second_hold = asyncio.create_task(client.post(upstream.url("/hold"), json={}))
             await _until(lambda: bool(conn.held))
             with pytest.raises(UpstreamWatchdogTimeout):
-                await client.post(upstream.url("/next"), json={"n": 4})
+                await _bounded(upstream, client.post(upstream.url("/next"), json={"n": 4}))
             assert [p for _, _, p in upstream.requests] == ["/hold", "/next", "/hold"]
             assert generation.in_flight == 1  # only the second /hold
             assert upstream.errors == []
@@ -410,12 +437,12 @@ async def test_lowered_stream_limit_deadlocks_the_connection_and_recycle_escapes
             assert conn.settings_acks == 1
 
             with pytest.raises(UpstreamWatchdogTimeout) as excinfo:
-                await old_client.post(upstream.url("/next"), json={"n": 3})
+                await _bounded(upstream, old_client.post(upstream.url("/next"), json={"n": 3}))
             assert excinfo.value.phase == PHASE_SEND
             assert proxy.http_client is not old_client
 
-            response = await asyncio.wait_for(
-                proxy.http_client.post(upstream.url("/next"), json={"n": 4}), 2.0
+            response = await _bounded(
+                upstream, proxy.http_client.post(upstream.url("/next"), json={"n": 4})
             )
             assert response.status_code == 200
             assert upstream.requests[-1][0] == 1
