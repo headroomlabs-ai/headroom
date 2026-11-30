@@ -2415,6 +2415,20 @@ impl<'a> Ctx<'a> {
                         );
                         closing_text = closing_line.chars().take(end_col).collect();
                     }
+                } else if owns_terminator
+                    && !is_top_level(node)
+                    && node.end_position().row == body_end_line
+                {
+                    // No `;`: in a body the comments after the `}` still stay
+                    // with the member (`} // inner namespace`); nothing else
+                    // emits them. A wrapper that holds this class owns them
+                    // instead (`owns_terminator: false`).
+                    let end_col = trailing_comment_end(
+                        node,
+                        closing_line,
+                        char_col(closing_line, node.end_position().column),
+                    );
+                    closing_text = closing_line.chars().take(end_col).collect();
                 }
                 if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
@@ -3432,6 +3446,77 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(out.lines().any(|l| l == template), "{out}");
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_nested_closing_comment_without_semicolon_is_kept_once`:
+    /// a nested container or class that ends without a `;` keeps the
+    /// comments on its closing row, once.
+    #[test]
+    fn nested_closing_comment_without_semicolon_is_kept_once() {
+        let java_method = format!(
+            "    int work() {{\n        int n = 0;\n{}\n        return n;\n    }}\n",
+            body("        n += {i};", 60)
+        );
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} // important cache namespace\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // important cache namespace",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} /* inner */\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} /* inner */",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} // inner\n  int other = 2;\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // inner",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nextern \"C\" {{\n  int g();\n}} // C linkage\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // C linkage",
+            ),
+            (
+                "rust",
+                format!(
+                    "mod outer {{\n    mod inner {{\n        pub fn g() {{}}\n    }} // inner module\n}}\n\n{}",
+                    rust_work()
+                ),
+                "    } // inner module",
+            ),
+            (
+                "java",
+                format!(
+                    "class Outer {{\n    static class Inner {{\n        int x = 1;\n    }} // inner class\n{java_method}}}\n"
+                ),
+                "    } // inner class",
+            ),
+        ];
+        for (lang, code, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            let comment = closing_line.split_once('}').unwrap().1.trim();
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
         }
     }
 
