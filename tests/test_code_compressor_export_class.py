@@ -341,3 +341,80 @@ def test_class_multiline_comment_inside_the_class_node_is_kept(code):
     assert out.count(_MULTILINE_COMMENT) == 1, out
     assert "} " + _MULTILINE_COMMENT in out, out
     assert _valid(out, "typescript"), out
+
+
+_TS_WORK = "export function run(): void {\n" + _STEPS + "\n}\n"
+_JS_WORK = "export function run() {\n" + _STEPS + "\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "kept"),
+    [
+        pytest.param(
+            "typescript",
+            "@sealed\nclass C {} /* deployment notes:\nno side effects */\n",
+            "class C {} /* deployment notes:\nno side effects */",
+            id="decorated-multiline-comment",
+        ),
+        pytest.param(
+            "typescript",
+            "@sealed\nclass C {} // note\n",
+            "class C {} // note",
+            id="decorated-line-comment",
+        ),
+        pytest.param(
+            "typescript",
+            "@sealed\nclass C { x = 1; }\n",
+            "class C { x = 1; }",
+            id="decorated-member-on-brace-row",
+        ),
+        pytest.param(
+            "typescript",
+            "@sealed\nclass C { x = 1; } /* a\n   b */\n",
+            "class C { x = 1; } /* a\n   b */",
+            id="decorated-member-and-multiline-comment",
+        ),
+        pytest.param(
+            "javascript",
+            "@sealed\nclass C {} // note\n",
+            "class C {} // note",
+            id="js-decorated-line-comment",
+        ),
+    ],
+)
+def test_decorated_class_closing_on_its_header_row_is_kept_once(language, code, kept):
+    # A decorated class whose body opens and closes on one row: the header
+    # already holds that row, so the closing renderer must not emit it again.
+    work = _TS_WORK if language == "typescript" else _JS_WORK
+    out = _compress(code + work, language).compressed
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert out.count(kept) == 1, out
+    assert out.count("class C") == 1, out
+    assert _valid(out, language), out
+
+
+@pytest.mark.parametrize(
+    ("language", "kept"),
+    [
+        pytest.param("typescript", "export default class {} // note", id="line-comment"),
+        pytest.param("typescript", "export default class {} /* a */ /* b */", id="two-comments"),
+        pytest.param("typescript", "export default class {} /* a\n   b */", id="multiline-comment"),
+        pytest.param("typescript", "export default class { x = 1; } // note", id="with-member"),
+        pytest.param("javascript", "export default class {} // note", id="js-line-comment"),
+    ],
+)
+def test_one_line_anonymous_default_export_comment_is_kept_once(language, kept):
+    # `export default class {}` is an anonymous `class` node and the comment
+    # after it is a child of the export, so the export suffix is its only
+    # owner; the function path must not also keep it as a trailing comment.
+    work = _TS_WORK if language == "typescript" else _JS_WORK
+    out = _compress(kept + "\n" + work, language).compressed
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert out.count(kept) == 1, out
+    assert out.count("/*") == kept.count("/*"), out
+    assert out.count("note") == kept.count("note"), out
+    assert _valid(out, language), out
