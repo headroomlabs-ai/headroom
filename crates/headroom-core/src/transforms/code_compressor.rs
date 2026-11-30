@@ -448,6 +448,52 @@ struct CodeStructure {
     source_order: Vec<(usize, usize, String)>,
 }
 
+/// Bucket lengths of a [`CodeStructure`], taken before a root node is
+/// visited so the visit can be undone by truncation.
+struct StructureLengths {
+    header_code: usize,
+    imports: usize,
+    type_definitions: usize,
+    class_definitions: usize,
+    function_signatures: usize,
+    function_bodies: usize,
+    top_level_code: usize,
+    other: usize,
+    reorder_unsafe: bool,
+    source_order: usize,
+}
+
+impl CodeStructure {
+    fn lengths(&self) -> StructureLengths {
+        StructureLengths {
+            header_code: self.header_code.len(),
+            imports: self.imports.len(),
+            type_definitions: self.type_definitions.len(),
+            class_definitions: self.class_definitions.len(),
+            function_signatures: self.function_signatures.len(),
+            function_bodies: self.function_bodies.len(),
+            top_level_code: self.top_level_code.len(),
+            other: self.other.len(),
+            reorder_unsafe: self.reorder_unsafe,
+            source_order: self.source_order.len(),
+        }
+    }
+
+    fn truncate_to(&mut self, lengths: &StructureLengths) {
+        self.header_code.truncate(lengths.header_code);
+        self.imports.truncate(lengths.imports);
+        self.type_definitions.truncate(lengths.type_definitions);
+        self.class_definitions.truncate(lengths.class_definitions);
+        self.function_signatures
+            .truncate(lengths.function_signatures);
+        self.function_bodies.truncate(lengths.function_bodies);
+        self.top_level_code.truncate(lengths.top_level_code);
+        self.other.truncate(lengths.other);
+        self.reorder_unsafe = lengths.reorder_unsafe;
+        self.source_order.truncate(lengths.source_order);
+    }
+}
+
 /// Mutable state of one structure extraction: the structure being built,
 /// the captured byte ranges in capture order (rollback truncates them), and
 /// import entries keyed by start byte in insertion order.
@@ -1177,14 +1223,14 @@ fn assemble_in_source_order(structure: &CodeStructure, code: &str) -> String {
     parts.join("\n")
 }
 
-/// True when `gap` has a line holding only spaces or tabs between two line
-/// breaks (Python's `\n[ \t]*\n`).
+/// True when `gap` has a line holding only spaces, tabs or a CR between two
+/// line breaks (Python's `\n[ \t\r]*\n`; a CRLF blank line is `\r\n\r\n`).
 fn has_blank_line(gap: &str) -> bool {
     let lines: Vec<&str> = gap.split('\n').collect();
     lines.len() > 2
         && lines[1..lines.len() - 1]
             .iter()
-            .any(|line| line.chars().all(|c| c == ' ' || c == '\t'))
+            .any(|line| line.chars().all(|c| c == ' ' || c == '\t' || c == '\r'))
 }
 
 /// Convert a tree-sitter column (a UTF-8 byte offset) to a char index, for
@@ -1713,7 +1759,10 @@ impl<'a> Ctx<'a> {
         // re-emits the uncaptured wrapper verbatim: its content would appear
         // twice. Undo the nested captures so the wrapper goes out once.
         for child in &root_children {
-            let snapshot = st.structure.clone();
+            // Lengths, not a clone: buckets only grow while a root node is
+            // visited, so truncating undoes it. Cloning every bucket per root
+            // node made a 16,000-line barrel file take seconds.
+            let snapshot = st.structure.lengths();
             let captured_before = st.captured.len();
             let imports_before = st.import_entries.len();
             self.visit(*child, &mut st);
@@ -1721,26 +1770,26 @@ impl<'a> Ctx<'a> {
             let nested_captures = st.captured[captured_before..]
                 .iter()
                 .any(|(s, e)| child.start_byte() <= *s && *e <= child.end_byte());
-            if nested_captures && !st.captured.contains(&child_range) {
-                st.structure = snapshot;
+            // Only this visit can have captured the root node's own range, so
+            // look in its additions: a lookup in the whole list was quadratic.
+            if nested_captures && !st.captured[captured_before..].contains(&child_range) {
+                st.structure.truncate_to(&snapshot);
                 st.captured.truncate(captured_before);
                 st.import_entries.truncate(imports_before);
             } else if self.lang.source_ordered {
                 // Whatever this root node added to the buckets is its text.
+                let st_ref = &st.structure;
                 let added: Vec<String> = [
-                    (&snapshot.header_code, &st.structure.header_code),
-                    (&snapshot.imports, &st.structure.imports),
-                    (&snapshot.type_definitions, &st.structure.type_definitions),
-                    (&snapshot.class_definitions, &st.structure.class_definitions),
-                    (
-                        &snapshot.function_signatures,
-                        &st.structure.function_signatures,
-                    ),
-                    (&snapshot.top_level_code, &st.structure.top_level_code),
-                    (&snapshot.other, &st.structure.other),
+                    (snapshot.header_code, &st_ref.header_code),
+                    (snapshot.imports, &st_ref.imports),
+                    (snapshot.type_definitions, &st_ref.type_definitions),
+                    (snapshot.class_definitions, &st_ref.class_definitions),
+                    (snapshot.function_signatures, &st_ref.function_signatures),
+                    (snapshot.top_level_code, &st_ref.top_level_code),
+                    (snapshot.other, &st_ref.other),
                 ]
                 .into_iter()
-                .flat_map(|(before, after)| after[before.len()..].iter().cloned())
+                .flat_map(|(before, after)| after[before..].iter().cloned())
                 .collect();
                 for text in added {
                     st.structure
@@ -3621,6 +3670,20 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             "{out}"
         );
         assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `test_crlf_blank_lines_between_declarations_are_kept`: a CRLF
+    /// file's blank line (`\r\n\r\n`) is kept between fragments.
+    #[test]
+    fn crlf_blank_lines_between_declarations_are_kept() {
+        let code = format!(
+            "import {{ step }} from './step';\n\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let lf = compress_as(&code, "typescript").compressed;
+        let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
+        assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
+        assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
     }
 
     #[test]
