@@ -910,31 +910,46 @@ fn compress_words(
     let protected_lines = tabular_protected_line_ids(content);
 
     let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
+    // The model reads at most MAX_SEQ_LEN tokens per chunk. A chunk of URLs,
+    // code or citation markers tokenizes past that, and a word beyond the
+    // cut would get no keep decision at all. Advance by the words the
+    // tokenizer kept whole, so the rest start the next chunk and every word
+    // is scored or kept (#4175, #4328, #4669).
     let mut chunk_start = 0usize;
     while chunk_start < n_words {
         let end = (chunk_start + config.chunk_words).min(n_words);
-        let scored = scorer.encode(&words[chunk_start..end]).and_then(|chunk| {
-            let word_ids = chunk.word_ids.clone();
-            scorer.score(chunk).map(|scores| (word_ids, scores))
-        });
-        match scored {
-            Ok((word_ids, scores)) => {
-                let word_scores = max_score_per_word(&word_ids, &scores, usize::MAX);
-                select_words(
-                    config,
-                    &word_scores,
-                    chunk_start,
-                    target_ratio,
-                    &mut kept_ids,
-                );
-                add_must_keep_words(&mut kept_ids, &words[chunk_start..end], chunk_start);
-            }
-            // A chunk that fails inference is treated as "nothing salient
-            // here" — matches the Python reference's per-call
-            // passthrough-on-error.
+        let chunk_words = &words[chunk_start..end];
+        let encoded = match scorer.encode(chunk_words) {
+            Ok(encoded) => encoded,
             Err(_) => return passthrough(config, content, n_words),
+        };
+        let word_ids = encoded.word_ids.clone();
+        let scored = words_seen_whole(&word_ids, word_ids.len(), chunk_words.len());
+        if scored == 0 {
+            // One word fills the window by itself (a long URL or a minified
+            // line). The model cannot see it whole: keep it.
+            kept_ids.insert(chunk_start);
+            chunk_start += 1;
+            continue;
         }
-        chunk_start += config.chunk_words;
+        // A chunk that fails inference passes the whole input through, as
+        // the Python reference does.
+        let scores = match scorer.score(encoded) {
+            Ok(scores) => scores,
+            Err(_) => return passthrough(config, content, n_words),
+        };
+        // A word past `scored` is a prefix the cut left behind: it is
+        // rescored with the next chunk and must not take a slot here.
+        let word_scores = max_score_per_word(&word_ids, &scores, scored);
+        select_words(
+            config,
+            &word_scores,
+            chunk_start,
+            target_ratio,
+            &mut kept_ids,
+        );
+        add_must_keep_words(&mut kept_ids, &chunk_words[..scored], chunk_start);
+        chunk_start += scored;
     }
 
     // Tabular rows stay whole, so a column is never dropped in one row and
@@ -953,6 +968,22 @@ fn compress_words(
         compressed_tokens,
         compression_ratio: compressed_tokens as f64 / n_words as f64,
         model_used: config.model_id.clone(),
+    }
+}
+
+/// How many leading words of a chunk the model saw in full. `word_ids` maps
+/// each token to its word; truncation can stop inside a word, so once the
+/// chunk was cut (words are missing, or the token cap was hit) the last word
+/// present may be a prefix and is not counted.
+fn words_seen_whole(word_ids: &[Option<u32>], n_tokens: usize, n_words: usize) -> usize {
+    let Some(last) = word_ids.iter().flatten().max().map(|&w| w as usize) else {
+        return 0;
+    };
+    let cut = last + 1 < n_words || n_tokens >= MAX_SEQ_LEN;
+    if cut {
+        last
+    } else {
+        last + 1
     }
 }
 
@@ -1660,9 +1691,11 @@ mod tests {
         assert_eq!(c.min_words, 10);
     }
 
-    /// Stand-in for the model: one token per word (plus `[CLS]`/`[SEP]`),
-    /// scored 0.9 when `keep(word)` and 0.1 otherwise. The verdict travels in
-    /// the token id, so `score` needs no state.
+    /// Stand-in for the model: one token per word (200 for a word starting
+    /// `wide`, 600 for `huge`) between `[CLS]` and `[SEP]`, truncated to
+    /// [`MAX_SEQ_LEN`] like the real tokenizer, each token scored 0.9 when
+    /// `keep(word)` and 0.1 otherwise. The verdict travels in the token id,
+    /// so `score` needs no state.
     struct FakeScorer {
         keep: fn(&str) -> bool,
     }
@@ -1671,9 +1704,21 @@ mod tests {
         fn encode(&self, words: &[&str]) -> Result<EncodedChunk, BoxError> {
             let mut ids = vec![0];
             let mut word_ids = vec![None];
-            for (i, w) in words.iter().enumerate() {
-                ids.push(i64::from((self.keep)(w)));
-                word_ids.push(Some(i as u32));
+            'words: for (i, w) in words.iter().enumerate() {
+                let tokens = if w.starts_with("wide") {
+                    200
+                } else if w.starts_with("huge") {
+                    600
+                } else {
+                    1
+                };
+                for _ in 0..tokens {
+                    if ids.len() == MAX_SEQ_LEN - 1 {
+                        break 'words;
+                    }
+                    ids.push(i64::from((self.keep)(w)));
+                    word_ids.push(Some(i as u32));
+                }
             }
             ids.push(0);
             word_ids.push(None);
@@ -1808,6 +1853,45 @@ mod tests {
         let r = compress_with_fake(|_| false, content);
         assert_eq!(r.compressed, content, "nothing kept: passthrough");
         std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+    }
+
+    #[test]
+    fn words_seen_whole_drops_the_cut_word() {
+        let ids = |v: &[Option<u32>]| v.to_vec();
+        // Whole chunk seen.
+        assert_eq!(
+            words_seen_whole(&ids(&[None, Some(0), Some(1), None]), 4, 2),
+            2
+        );
+        // Words missing: the last present one may be a prefix.
+        assert_eq!(
+            words_seen_whole(&ids(&[None, Some(0), Some(1), None]), 4, 5),
+            1
+        );
+        // Token cap hit with every word present: same.
+        assert_eq!(
+            words_seen_whole(&ids(&[None, Some(0), Some(1), None]), 512, 2),
+            1
+        );
+        assert_eq!(words_seen_whole(&ids(&[None, None]), 2, 3), 0);
+    }
+
+    #[test]
+    fn words_past_the_token_cut_are_scored_by_the_next_window() {
+        let _guard = crate::test_support::env_lock();
+        // Chunk 1 holds 3 + 400 + 108 (truncated) tokens: `wide3` is cut, so
+        // it and every word after it start the next window.
+        let mut words = vec!["one", "two", "three", "wide1", "wide2", "wide3"];
+        words.extend(["tail"; 20]);
+        let content = words.join(" ");
+        let r = compress_with_fake(|_| true, &content);
+        assert_eq!(r.compressed, content, "every word was scored and kept");
+
+        // A word too long for any window is kept, though the model kept
+        // nothing: it never saw that word whole.
+        let content = format!("{}hugeword {}", "drop ".repeat(10), "drop ".repeat(10));
+        let r = compress_with_fake(|_| false, &content);
+        assert_eq!(r.compressed, "hugeword");
     }
 
     #[test]
