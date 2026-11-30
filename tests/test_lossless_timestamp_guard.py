@@ -206,10 +206,10 @@ def test_search_heading_without_clocks_cuts_at_the_first_colon() -> None:
     out = search_heading(text)
     assert out == "worker[9\n00:10 record 9-0\n01:10 record 9-1\n02:10 record 9-2"
     assert search_unheading(out) == text
-    # Except that a grep row which would read as a clock under its path stays whole;
-    # its other rows fold as on main.
+    # Without clocks it is main's fold, a grep row that would read as a clock included.
     rows = "ts=:10:30:10 x\nts=:11:30:10 y"
-    assert search_heading(rows) == rows
+    assert search_heading(rows) == "ts=\n10:30:10 x\n11:30:10 y"
+    assert search_unheading(search_heading(rows)) == rows
     assert search_heading("ts=:1:x\nts=:2:y") == "ts=\n1:x\n2:y"
     # Only clocks=True reads a row under a clock heading as a clock, or a row that
     # kept its ":" as one that needs none added; a ":" line that is no clock stays.
@@ -296,14 +296,15 @@ def test_main_s_cut_is_taken_when_keeping_the_clock_whole_saves_nothing() -> Non
     assert compact_lossless(text, "search") == search_heading(text) == "=14\n10:10 a\n11:10 b"
 
 
-def test_main_s_cut_leaves_whole_a_grep_row_that_would_read_as_a_clock() -> None:
-    # Cut at the first colon, these grep rows would print `=` over `10:30:10 a`, the
-    # clock fold of `=10:30:10 a`. Keeping their ":" saves nothing here, so they stay.
+def test_main_s_cut_folds_a_grep_row_that_reads_as_a_clock_when_its_colon_saves_nothing() -> None:
+    # Under the one-character heading `=`, rows that keep their ":" save nothing, so
+    # main's fold is taken (`=` over `10:30:10 a`): unfolded, the rows would go on to
+    # the lossy search compressor.
     text = "=:10:30:10 a\n=:11:30:10 b"
-    assert search_heading(text) == text
+    assert len(search_heading(text, clocks=True)) == len(text)
     out = compact_lossless(text, "search")
-    assert out == text
-    assert search_unheading(out, clocks=True) == text
+    assert out == search_heading(text) == "=\n10:30:10 a\n11:30:10 b"
+    assert search_unheading(out) == text
 
 
 def test_a_row_before_a_plain_line_that_reads_as_a_kept_colon_stays_whole() -> None:
@@ -325,14 +326,13 @@ def test_a_row_before_a_plain_line_that_reads_as_a_kept_colon_stays_whole() -> N
 
 def test_where_the_clock_fold_cannot_be_read_back_main_s_cut_folds_the_rest() -> None:
     # `time="` then `:8:48:02 y` are plain lines that a clock reading joins, so no
-    # clock fold is exact here. Main's cut folds the other rows and leaves the grep
-    # rows that would read as clocks whole.
+    # clock fold is exact here. Main's fold is taken, every grep row included.
     ambiguous = ["ts=:10:30:10 r1", "ts=:11:30:10 r2"]
     rows = [f"src/app.py:{n}:match {n}" for n in range(1, 30)]
     text = "\n".join([*ambiguous, 'time="', ":8:48:02 y", *rows])
     out = compact_lossless(text, "search")
     assert out == search_heading(text)
-    assert out.split("\n")[:2] == ambiguous
+    assert out.split("\n")[:3] == ["ts=", "10:30:10 r1", "11:30:10 r2"]
     assert search_unheading(out) == text
 
 

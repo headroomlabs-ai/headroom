@@ -22,7 +22,7 @@ from headroom.transforms.content_router import (
     _bash_command_is_search,
     _bash_program,
 )
-from headroom.transforms.lossless_compaction import search_unheading
+from headroom.transforms.lossless_compaction import search_heading, search_unheading
 
 SEARCH = frozenset({"grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack"})
 GREP = "".join(
@@ -237,6 +237,41 @@ def test_matches_of_a_file_named_like_a_clock_prefix_survive_the_lossy_router(pa
     assert out.split("\n")[0] == path
     assert out.split("\n")[1].startswith(":1:")
     assert search_unheading(out, clocks=True) == text
+
+
+def _grep_after_one(path, lines, word):
+    """GNU ``grep -nH -A1 word path``."""
+    out, printed = [], 0
+    for n, line in enumerate(lines, 1):
+        match = word in line
+        if not match and not (n > 1 and word in lines[n - 2]):
+            continue
+        if printed and n > printed + 1:
+            out.append("--")
+        sep = ":" if match else "-"
+        out.append(f"{path}{sep}{n}{sep}{line}")
+        printed = n
+    return "".join(f"{row}\n" for row in out)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["[", "=", '"'])
+def test_paired_clock_shaped_matches_survive_the_lossy_router(path, ccr, tokenizer):
+    # `grep -nH -A1 match '['`: two matches per group, each reading like a clock
+    # (`[:14:30:10 match`). Kept whole, a pair under a one-character heading saves
+    # nothing, so main's fold is taken and no match reaches the lossy compressor.
+    lines = [
+        f"30:10 match {i} " + "payload " * 12
+        if i >= 10 and i % 4 in (2, 3)
+        else f"context {i} " + "context " * 12
+        for i in range(1, 100)
+    ]
+    text = _grep_after_one(path, lines, "match")
+    assert compact_lossless(text, "search") == search_heading(text)
+    out, transforms = _route(f"grep -nH -A1 match '{path}'", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert search_unheading(out) == text
+    assert [n for n in range(10, 100) if n % 4 in (2, 3) and f"match {n} " not in out] == []
 
 
 # ---- path-listing fold (find/ls -1/rg -l): fold repeated parent dirs ----

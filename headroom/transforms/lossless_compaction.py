@@ -123,13 +123,10 @@ def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | No
             splits.append(None)
             continue
         cut = m.start("line")
-        if _CLOCK_ROW_RE.match(line, cut) and _opens_a_clock(m["path"]):
+        if clocks and _CLOCK_ROW_RE.match(line, cut) and _opens_a_clock(m["path"]):
             # Under ``ts=``, the row ``10:30:10 x`` of the grep row ``ts=:10:30:10 x``
-            # would read as the clock ``ts=10:30:10 x``. With clocks it keeps its ":"
-            # (no grep or ripgrep row starts with one); without, it stays whole.
-            if not clocks:
-                splits.append(None)
-                continue
+            # would read as the clock ``ts=10:30:10 x``, so it keeps its ":" (no grep
+            # or ripgrep row starts with one). Without clocks this is main's fold.
             cut -= 1
         splits.append((m["path"], line[cut:]))
     if not clocks:
@@ -678,10 +675,10 @@ def compact_lossless(content: str, kind: str) -> str:
             else:
                 best = content
                 if _CLOCK_ROW_RE.search(content):
-                    # No clock stays whole, so the cut at the first colon competes as
-                    # on main: a split clock beats no fold, as the rows would go on to
-                    # the lossy search and log compressors, which drop records.
-                    # It leaves a grep row that would read as a clock whole.
+                    # No clock stays whole, so main's fold competes as on main: a split
+                    # clock, or a grep row that reads as one, beats no fold, as the rows
+                    # would go on to the lossy search and log compressors, which drop
+                    # records.
                     candidate = search_heading(content)
                     if _smaller(candidate, best) and search_unheading(candidate) == content:
                         best = candidate
