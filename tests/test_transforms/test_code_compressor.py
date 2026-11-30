@@ -2571,3 +2571,22 @@ class TestSemicolonSeparatedStatements:
 
         assert compressed.count("x=1; y=(2 +") == 1
         assert compressed.count("            3)") == 1
+
+
+def test_call_key_matches_the_suffix_scan_it_replaces():
+    # `_make_omitted_comment` used to scan every `calls` key per body; the
+    # index must pick the same key: the bare name first, else the first
+    # qualified key (insertion order) ending in `.name`.
+    analysis = cc._SymbolAnalysis(
+        calls={"A.go": {"load"}, "B.go": {"save"}, "go": {"run"}, "A.B.stop": set()}
+    )
+    assert analysis.call_key("go") == "go"
+    del analysis.calls["go"]
+    fresh = cc._SymbolAnalysis(calls=dict(analysis.calls))
+    assert fresh.call_key("go") == "A.go"
+    assert fresh.call_key("stop") == "A.B.stop"
+    assert fresh.call_key("B.stop") == "A.B.stop"
+    assert fresh.call_key("missing") is None
+    assert cc._make_omitted_comment("go", 3, "  ", "#", fresh) == (
+        "  # [3 lines omitted; calls: load]"
+    )

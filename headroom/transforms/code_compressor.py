@@ -1030,6 +1030,33 @@ class _SymbolAnalysis:
     ref_counts: dict[str, int] = field(default_factory=dict)
     body_line_counts: dict[str, int] = field(default_factory=dict)
     bare_names: dict[str, str] = field(default_factory=dict)  # qname -> short_name
+    # Short name -> first qualified key in `calls` ending in `.short_name`,
+    # built on first use. `calls` is complete before the analysis is built.
+    _calls_by_short_name: dict[str, str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def call_key(self, func_name: str) -> str | None:
+        """The `calls` key for a function: its own name, else the first
+        qualified key ending in `.func_name` (insertion order).
+
+        Scanning every key for each compressed body was quadratic in the
+        number of functions; the index makes it a lookup.
+        """
+        if func_name in self.calls:
+            return func_name
+        if "." in func_name:
+            # Not a bare identifier: keep the plain suffix scan.
+            suffix = f".{func_name}"
+            return next((k for k in self.calls if k.endswith(suffix)), None)
+        index = self._calls_by_short_name
+        if index is None:
+            index = {}
+            for key in self.calls:
+                if "." in key:
+                    index.setdefault(key.rsplit(".", 1)[1], key)
+            self._calls_by_short_name = index
+        return index.get(func_name)
 
 
 class CodeAwareCompressor(Transform):
@@ -3268,19 +3295,14 @@ def _make_omitted_comment(
 ) -> str:
     """Build omitted comment with call information from analysis."""
     calls_info = ""
-    if analysis and func_name:
-        for key in (
-            func_name,
-            *(k for k in analysis.calls if k.endswith(f".{func_name}")),
-        ):
-            if key in analysis.calls:
-                called = analysis.calls[key]
-                if called:
-                    sorted_calls = sorted(called)[:5]
-                    calls_info = "; calls: " + ", ".join(sorted_calls)
-                    if len(called) > 5:
-                        calls_info += f" +{len(called) - 5} more"
-                break
+    key = analysis.call_key(func_name) if analysis and func_name else None
+    if analysis and key is not None:
+        called = analysis.calls[key]
+        if called:
+            sorted_calls = sorted(called)[:5]
+            calls_info = "; calls: " + ", ".join(sorted_calls)
+            if len(called) > 5:
+                calls_info += f" +{len(called) - 5} more"
     return f"{indent}{comment_prefix} [{omitted_count} lines omitted{calls_info}]"
 
 
