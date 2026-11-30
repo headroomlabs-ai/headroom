@@ -27,12 +27,14 @@ pub mod classifier;
 pub mod compactor;
 pub mod formatter;
 pub mod ir;
+pub(crate) mod verify;
 pub mod walker;
 
 pub use classifier::{classify_cell, CellClass, ClassifyConfig};
 pub use compactor::{compact, compact_with_store, CompactConfig};
 pub use formatter::{CsvSchemaFormatter, Formatter, JsonFormatter, MarkdownKvFormatter};
 pub use ir::{Bucket, CellValue, Compaction, FieldSpec, OpaqueKind, Row, Schema};
+use verify::decodes_to;
 pub use walker::{
     compact_document, emit_opaque_ccr_marker, try_parse_json_container, DocumentCompactor,
 };
@@ -114,6 +116,14 @@ impl CompactionStage {
         let c = compact(items, &self.config);
         let rendered = self.formatter.format(&c);
         (c, rendered)
+    }
+
+    /// Whether `rendered` (this stage's output for `items`) decodes back
+    /// to exactly `items`. Checked for the csv-schema formatter, the one
+    /// with a decoder ([`verify::decodes_to`]); the `json` and
+    /// `markdown-kv` presets have none yet and are taken as rendered.
+    pub fn round_trips(&self, rendered: &str, items: &[serde_json::Value]) -> bool {
+        self.formatter.name() != "csv-schema" || decodes_to(rendered, items)
     }
 
     /// Like [`Self::run`], but stash every opaque-blob payload into `store`

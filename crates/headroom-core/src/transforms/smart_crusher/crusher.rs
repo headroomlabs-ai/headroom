@@ -879,6 +879,11 @@ impl SmartCrusher {
         // lossless rendering shrinks the input by at least that much,
         // ship it — nothing dropped, no CCR retrieval needed.
         // Otherwise fall through to the lossy path.
+        //
+        // "Lossless" is checked, not assumed: csv-schema text must
+        // decode back to exactly `items`, in order. Buckets that reorder
+        // items, or a key with a `.` that would read back as a nested
+        // path, fail here and take the ordinary path instead.
         if let Some(stage) = &self.compaction {
             // Thread the CCR store so opaque-blob `<<ccr:HASH,...>>` markers
             // emitted by lossless:table compaction are actually retrievable
@@ -892,7 +897,10 @@ impl SmartCrusher {
                 } else {
                     0.0
                 };
-                if savings_ratio >= self.config.lossless_min_savings_ratio {
+                // The ratio first: it is cheap, the decode is not.
+                if savings_ratio >= self.config.lossless_min_savings_ratio
+                    && stage.round_trips(&rendered, items)
+                {
                     let kind = compaction_kind_str(&c);
                     return CrushArrayResult {
                         items: items.to_vec(), // nothing dropped
@@ -2283,6 +2291,30 @@ mod tests {
         assert!(result.ccr_hash.is_none());
         // items preserved (full original).
         assert_eq!(result.items.len(), 50);
+    }
+
+    #[test]
+    fn a_render_that_regroups_rows_is_not_shipped_as_lossless() {
+        // Interleaved kinds bucket by `kind`, which regroups the rows: the
+        // render no longer decodes to the input order, so it must not go
+        // out under a "lossless" strategy.
+        let c = crusher();
+        let items: Vec<Value> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    json!({"kind": "a", "id": i, "alpha": i})
+                } else {
+                    json!({"kind": "b", "id": i, "beta": format!("b{i}"), "gamma": i})
+                }
+            })
+            .collect();
+        let result = c.crush_array(&items, "", 1.0);
+        assert!(
+            !result.strategy_info.starts_with("lossless:"),
+            "got: {}",
+            result.strategy_info
+        );
+        assert!(result.compacted.is_none());
     }
 
     #[test]
