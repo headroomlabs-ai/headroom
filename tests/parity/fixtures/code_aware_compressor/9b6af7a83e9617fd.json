@@ -19,7 +19,7 @@
   "input_sha256": "9b6af7a83e9617fd541c8d040f63ad05a8a40095402bfdf8d4f0c7452a7d0752",
   "output": {
     "cache_key": null,
-    "compressed": "import { render } from './render';\n\nexport class Widget {\n    constructor(name) {\n        this.name = name;\n        // [1 lines omitted]\n    }\n    draw(ctx) {\n        ctx.clear();\n        ctx.draw(this.name);\n        // [3 lines omitted]\n    }\n}\nexport default class Panel {\n    open(ctx) {\n        for (const w of this.widgets) {\n            if (!w) {\n                continue;\n            }\n            w.draw(ctx);\n        }\n        // [1 lines omitted; calls: draw]\n    }\n}",
+    "compressed": "import { render } from './render';\n\nexport class Widget {\n    constructor(name) {\n        this.name = name;\n        // [1 lines omitted]\n    }\n    draw(ctx) {\n        ctx.clear();\n        ctx.draw(this.name);\n        // [3 lines omitted]\n    }\n}\n\nexport default class Panel {\n    open(ctx) {\n        for (const w of this.widgets) {\n            if (!w) {\n                continue;\n            }\n            w.draw(ctx);\n        }\n        // [1 lines omitted; calls: draw]\n    }\n}",
     "compressed_bodies": 0,
     "compressed_tokens": 119,
     "compression_ratio": 0.952,
@@ -38,6 +38,6 @@
     },
     "syntax_valid": true
   },
-  "recorded_at": "2026-11-30T10:27:01.217772+00:00",
+  "recorded_at": "2026-11-30T11:13:50.074855+00:00",
   "transform": "code_aware_compressor"
 }
