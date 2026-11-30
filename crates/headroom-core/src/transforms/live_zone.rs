@@ -661,6 +661,21 @@ fn run_kompress_init() {
     let _ = KOMPRESS_INSTANCE.set(slot);
     KOMPRESS_STATE.store(kompress_slot::READY, Ordering::Release);
     tracing::info!(event = "kompress_init_complete", kompress_ready = ready);
+    if ready {
+        // The latency canary takes seconds on slow hardware, so it runs on its
+        // own thread; until its verdict, the per-call time bounds keep a slow
+        // inference from wedging requests.
+        let spawned = std::thread::Builder::new()
+            .name("kompress-canary".into())
+            .spawn(|| {
+                if let Some(Some(kompress)) = KOMPRESS_INSTANCE.get() {
+                    kompress.run_canary();
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(event = "kompress_canary_spawn_failed", error = %e);
+        }
+    }
 }
 
 /// Non-blocking request-path accessor for the Kompress slot.

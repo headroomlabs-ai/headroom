@@ -29,16 +29,25 @@
 //! # Compression path (mirrors the Python ONNX/proxy path exactly)
 //!
 //! 1. Split words like Python's `str.split()`, remembering each word's
-//!    line. Fewer than `min_words` (64) words → passthrough.
-//! 2. For each `chunk_words`-sized (default 350) window of words:
-//!    tokenize with the word list as **pre-tokenized** input
-//!    (`is_split_into_words=True` in `transformers`), truncating to 512
-//!    tokens; recover `input_ids` / `attention_mask` / `word_ids`.
+//!    line. Fewer than `min_words` (64) words, or a degraded instance
+//!    (failed canary, failure latch) → passthrough.
+//! 2. From each chunk start, take up to `chunk_words` (default 350) words and
+//!    tokenize them as **pre-tokenized** input (`is_split_into_words=True`
+//!    in `transformers`), truncating to 512 tokens. Only the words the
+//!    tokenizer kept whole are scored; the next chunk starts at the first
+//!    word it cut. A word too long for any window is kept.
 //! 3. Run ONNX → `final_scores`. Reduce to **max score per word**.
 //! 4. Keep word `w` (global index `w + chunk_start`) when its max score
 //!    exceeds the threshold (default 0.5), or, when `target_ratio` is
-//!    set, when it is in the top-`ratio` fraction by score.
-//! 5. Emit the kept words, in original order, joined by single spaces.
+//!    set, when it is in the top-`ratio` fraction by score. Must-keep words
+//!    (numbers, paths, flags, negations, ...) and every word of a tabular
+//!    row are kept regardless.
+//! 5. Emit the kept words in original order: a space between words of one
+//!    source line, a newline where they cross lines.
+//!
+//! Between chunks, the request deadline keeps the rest verbatim, and the
+//! time budget or a busy execution slot passes the input through (see
+//! "Safety bounds" below).
 //!
 //! # Parity
 //!
@@ -61,7 +70,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -111,7 +120,7 @@ pub const MAX_SEQ_LEN: usize = 512;
 /// input shape is frozen to a static `[1, MAX_SEQ_LEN]` — required by the
 /// OpenVINO **NPU** EP, which cannot compile dynamic `seq` (it hangs during
 /// graph compilation on the dynamic-shape variants). When a static model is
-/// loaded, `score_chunk` right-pads each chunk to its fixed length (detected
+/// loaded, `ChunkScorer::score` right-pads each chunk to its fixed length (detected
 /// via [`detect_static_seq`]); dynamic models take the chunk's natural length
 /// and pay no padding cost. The static model is absent from a vanilla install
 /// (it is generated separately for NPU deployments), so this entry is simply
@@ -248,7 +257,7 @@ pub struct Kompress {
     tokenizer: Tokenizer,
     session: Mutex<Session>,
     /// `Some(n)` when the loaded ONNX has a **fixed** sequence dimension (a
-    /// static `[1, n]` input), in which case `score_chunk` right-pads every
+    /// static `[1, n]` input), in which case `ChunkScorer::score` right-pads every
     /// chunk to `n`. `None` for the usual dynamic-`seq` models, which take the
     /// chunk's natural length. Detected from the session's `input_ids` shape
     /// (see [`detect_static_seq`]). The static path exists for execution
@@ -280,7 +289,7 @@ fn detect_static_seq(session: &Session) -> Option<usize> {
 
 impl Kompress {
     /// Wrap built artifacts into a `Kompress`, detecting whether the loaded
-    /// model has a static sequence length (so `score_chunk` knows to pad).
+    /// model has a static sequence length (so `ChunkScorer::score` knows to pad).
     fn assemble(config: KompressConfig, tokenizer: Tokenizer, session: Session) -> Self {
         let static_seq = detect_static_seq(&session);
         Self {
@@ -577,6 +586,21 @@ impl Kompress {
     /// on this call's time budget.
     pub fn compress_with(&self, content: &str, options: CompressOptions) -> KompressResult {
         compress_words(self, &self.guards, &self.config, content, options)
+    }
+
+    /// Probe inference latency and disable ML compression for this instance
+    /// when it is too slow to finish inside a request (see
+    /// `HEADROOM_KOMPRESS_CANARY_SECONDS`, default 5 s). Blocking, seconds on
+    /// slow hardware: run it off the request path, after loading.
+    pub fn run_canary(&self) {
+        run_canary(self, &self.guards);
+    }
+
+    /// Why this instance stopped compressing (a failed canary, or repeated
+    /// inference failures), or `None` while it is healthy. Once set, every
+    /// call passes its input through.
+    pub fn degraded_reason(&self) -> Option<&str> {
+        self.guards.degraded.get().map(String::as_str)
     }
 
     /// Expose the active config (read-only).
@@ -1029,6 +1053,112 @@ struct Guards {
     /// `HEADROOM_COMPRESSION_DEADLINE_MS` in seconds, read on first use:
     /// operator config, not re-read per call (as in Python).
     deadline_s: OnceLock<f64>,
+    /// Why ML compression is off for the rest of the process (failed
+    /// canary, or the failure latch); every call then passes through.
+    degraded: OnceLock<String>,
+    /// Consecutive failed calls, reset by any call that compressed.
+    failures: AtomicU32,
+}
+
+/// Consecutive inference failures before Kompress latches to passthrough for
+/// the rest of the process: rides out a transient error, but catches a model
+/// that is broken for this install within the first few requests.
+const INFERENCE_FAILURE_LATCH: u32 = 3;
+
+impl Guards {
+    /// Count a failed call and, at [`INFERENCE_FAILURE_LATCH`] in a row,
+    /// disable ML compression. A model that fails every call would otherwise
+    /// log one warning per request forever while nothing gets compressed.
+    fn record_failure(&self, error: &BoxError) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.degraded.get().is_some() {
+            return;
+        }
+        if failures < INFERENCE_FAILURE_LATCH {
+            tracing::warn!(
+                event = "kompress_inference_failed",
+                failures,
+                latch = INFERENCE_FAILURE_LATCH,
+                error = %error,
+                "Kompress compression failed; passing the input through"
+            );
+            return;
+        }
+        let reason = format!("{failures} consecutive inference failures: {error}");
+        if self.degraded.set(reason).is_ok() {
+            tracing::error!(
+                event = "kompress_degraded",
+                failures,
+                error = %error,
+                "Kompress inference failed {failures} times in a row; ML compression is \
+                 DISABLED for this run and content passes through uncompressed"
+            );
+        }
+    }
+}
+
+/// Startup canary threshold, seconds: a probe inference slower than this
+/// disables Kompress (`<= 0` disables the check).
+const CANARY_THRESHOLD_ENV: &str = "HEADROOM_KOMPRESS_CANARY_SECONDS";
+const DEFAULT_CANARY_THRESHOLD_SECONDS: f64 = 5.0;
+const CANARY_SENTENCE: &str = "Headroom probes model latency at startup so a degraded runtime is \
+     detected before live traffic depends on it.";
+/// Words in the canary probe, sized like a small real chunk.
+const CANARY_WORDS: usize = 120;
+
+/// Time one inference over the canary probe (the slot wait excluded).
+fn timed_canary(scorer: &impl ChunkScorer, guards: &Guards) -> Result<Duration, BoxError> {
+    let words: Vec<&str> = CANARY_SENTENCE
+        .split_whitespace()
+        .cycle()
+        .take(CANARY_WORDS)
+        .collect();
+    let encoded = scorer.encode(&words)?;
+    let _slot = guards.gate.acquire(None);
+    let started = Instant::now();
+    scorer.score(encoded)?;
+    Ok(started.elapsed())
+}
+
+/// The startup canary: a machine where one small inference takes seconds
+/// (degraded ONNX runtimes on Windows) can never compress inside the
+/// proxy's stage timeout, so it passes everything through instead of timing
+/// out every request. One retry, since the first run pays one-off warmup.
+/// A probe that errors is skipped: `compress` handles a broken model.
+fn run_canary(scorer: &impl ChunkScorer, guards: &Guards) {
+    let Some(threshold) = positive_env_or(CANARY_THRESHOLD_ENV, DEFAULT_CANARY_THRESHOLD_SECONDS)
+    else {
+        return;
+    };
+    let probe = || -> Result<f64, BoxError> {
+        let elapsed = timed_canary(scorer, guards)?.as_secs_f64();
+        if elapsed > threshold {
+            return Ok(timed_canary(scorer, guards)?.as_secs_f64());
+        }
+        Ok(elapsed)
+    };
+    let elapsed = match probe() {
+        Ok(elapsed) => elapsed,
+        Err(e) => {
+            tracing::debug!(event = "kompress_canary_skipped", error = %e);
+            return;
+        }
+    };
+    if elapsed <= threshold {
+        tracing::debug!(event = "kompress_canary", elapsed_s = elapsed);
+        return;
+    }
+    let reason = format!("canary inference took {elapsed:.1}s (threshold {threshold:.1}s)");
+    if guards.degraded.set(reason).is_ok() {
+        tracing::warn!(
+            event = "kompress_degraded",
+            elapsed_s = elapsed,
+            threshold_s = threshold,
+            "Kompress canary inference took {elapsed:.1}s ({CANARY_WORDS}-word probe); ML \
+             compression is DISABLED for this run and content passes through uncompressed. \
+             Tune or disable the check with {CANARY_THRESHOLD_ENV}"
+        );
+    }
 }
 
 // ─── Chunk scoring ──────────────────────────────────────────────────────
@@ -1122,7 +1252,7 @@ fn compress_words(
     let started_at = options.deadline_started_at.unwrap_or_else(Instant::now);
     let (words, line_ids) = words_by_line(content);
     let n_words = words.len();
-    if n_words < config.min_words.max(MIN_WORDS) {
+    if n_words < config.min_words.max(MIN_WORDS) || guards.degraded.get().is_some() {
         return passthrough(config, content, n_words);
     }
     let protected_lines = tabular_protected_line_ids(content);
@@ -1174,7 +1304,10 @@ fn compress_words(
         let chunk_words = &words[chunk_start..end];
         let encoded = match scorer.encode(chunk_words) {
             Ok(encoded) => encoded,
-            Err(_) => return passthrough(config, content, n_words),
+            Err(e) => {
+                guards.record_failure(&e);
+                return passthrough(config, content, n_words);
+            }
         };
         let word_ids = encoded.word_ids.clone();
         let scored = words_seen_whole(&word_ids, word_ids.len(), chunk_words.len());
@@ -1218,8 +1351,12 @@ fn compress_words(
         // the Python reference does.
         let scores = scorer.score(encoded);
         drop(slot);
-        let Ok(scores) = scores else {
-            return passthrough(config, content, n_words);
+        let scores = match scores {
+            Ok(scores) => scores,
+            Err(e) => {
+                guards.record_failure(&e);
+                return passthrough(config, content, n_words);
+            }
         };
         // A word past `scored` is a prefix the cut left behind: it is
         // rescored with the next chunk and must not take a slot here.
@@ -1243,6 +1380,8 @@ fn compress_words(
         return passthrough(config, content, n_words);
     }
 
+    // A real inference landed: only consecutive failures reach the latch.
+    guards.failures.store(0, Ordering::Relaxed);
     let compressed_tokens = kept_ids.len();
     KompressResult {
         compressed: join_kept_words_by_line(&words, &line_ids, &kept_ids),
@@ -1991,6 +2130,8 @@ mod tests {
         keep: fn(&str) -> bool,
         /// How long each `score` call takes.
         delay: Duration,
+        /// Make every `score` call fail.
+        fail: bool,
     }
 
     impl FakeScorer {
@@ -1998,6 +2139,7 @@ mod tests {
             Self {
                 keep,
                 delay: Duration::ZERO,
+                fail: false,
             }
         }
     }
@@ -2033,6 +2175,9 @@ mod tests {
 
         fn score(&self, chunk: EncodedChunk) -> Result<Vec<f32>, BoxError> {
             std::thread::sleep(self.delay);
+            if self.fail {
+                return Err("inference failed".into());
+            }
             Ok(chunk
                 .ids
                 .iter()
@@ -2235,6 +2380,7 @@ mod tests {
             ACQUIRE_TIMEOUT_ENV,
             EXECUTION_WAIT_MS_ENV,
             REQUEST_DEADLINE_ENV,
+            CANARY_THRESHOLD_ENV,
             "HEADROOM_KOMPRESS_MUST_KEEP",
         ] {
             std::env::remove_var(name);
@@ -2390,6 +2536,63 @@ mod tests {
         assert_eq!(execution_wait_budget_seconds(), 3.0);
         assert_eq!(request_deadline_seconds(), 20.0);
         safety_env(&[]);
+    }
+
+    #[test]
+    fn repeated_inference_failures_latch_to_passthrough() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[]);
+        let failing = FakeScorer {
+            fail: true,
+            ..keeper()
+        };
+        let guards = Guards::default();
+        // Two failures, then a success: the count resets.
+        for _ in 0..2 {
+            assert!(run_five(&failing, &guards, CompressOptions::default()).is_passthrough());
+        }
+        assert_eq!(
+            run_five(&keeper(), &guards, CompressOptions::default()).compressed_tokens,
+            100
+        );
+        assert!(guards.degraded.get().is_none());
+
+        // Three in a row disable it, and a healthy model no longer runs.
+        for _ in 0..3 {
+            run_five(&failing, &guards, CompressOptions::default());
+        }
+        let reason = guards.degraded.get().expect("latched");
+        assert!(
+            reason.starts_with("3 consecutive inference failures"),
+            "{reason}"
+        );
+        assert!(run_five(&keeper(), &guards, CompressOptions::default()).is_passthrough());
+    }
+
+    #[test]
+    fn a_slow_canary_disables_compression() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[(CANARY_THRESHOLD_ENV, "0.05")]);
+        let guards = Guards::default();
+        run_canary(&keeper(), &guards);
+        assert!(guards.degraded.get().is_none(), "a fast model passes");
+
+        run_canary(&slow_keeper(), &guards);
+        let reason = guards.degraded.get().expect("a slow model fails twice");
+        assert!(reason.starts_with("canary inference took "), "{reason}");
+        assert!(run_five(&keeper(), &guards, CompressOptions::default()).is_passthrough());
+
+        // A failing probe is not a verdict, and <= 0 turns the check off.
+        let guards = Guards::default();
+        let failing = FakeScorer {
+            fail: true,
+            ..keeper()
+        };
+        run_canary(&failing, &guards);
+        safety_env(&[(CANARY_THRESHOLD_ENV, "0")]);
+        run_canary(&slow_keeper(), &guards);
+        safety_env(&[]);
+        assert!(guards.degraded.get().is_none());
     }
 
     #[test]
