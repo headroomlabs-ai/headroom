@@ -238,6 +238,8 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     expansion that would take the output past it raises before allocating.
     Runs in Rust, whose bound is in bytes: for non-ASCII text the bound is
     widened to ``4 * max_chars`` (a character is at most four UTF-8 bytes).
+    Only ASCII-digit counts that fit a machine word are markers; any other
+    ``... (repeated N times)`` line is ordinary text and kept as is.
     """
     from headroom._core import lossless_expand_runs
 

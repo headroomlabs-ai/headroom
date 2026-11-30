@@ -4496,8 +4496,12 @@ class ContentRouter(Transform):
         # exact folds, chained) competes too: it can stack a fold on top of
         # stripped colour and collapsed progress redraws, which no single
         # kind above does. Diffs and code are not offered (file bytes).
+        # Not in lossless-only mode: terminal normalisation drops redrawn
+        # (``\r``-overwritten) text, which HEADROOM_LOSSLESS's byte-exact
+        # contract does not allow. `getattr`: bare-instance tests have no config.
         rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
-        if rust_type is not None:
+        config = getattr(self, "config", None)
+        if rust_type is not None and not (config is not None and config.lossless):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
@@ -4648,14 +4652,21 @@ class ContentRouter(Transform):
             or content.startswith("--- ")
         )
 
-    def _small_result_fold(self, content: Any) -> tuple[str, str] | None:
+    def _is_read_observation(self, tool_id: str | None, msg_index: int | None) -> bool:
+        """Whether this observation came from a file read (HEADROOM_PROTECT_READS)."""
+        return (tool_id is not None and tool_id in self._protect_read_tool_ids) or (
+            msg_index is not None and msg_index in self._protect_read_msg_indices
+        )
+
+    def _small_result_fold(self, content: str, is_read: bool) -> tuple[str, str] | None:
         """The lossless fold of a small shell result kept off the lossy path.
 
         The small-result floor (#3590) guards against lossy compression;
         a lossless fold has no size floor, so it still applies, but only
-        when it is strictly smaller in tokens. ``None`` leaves it verbatim.
+        when it is strictly smaller in tokens. File reads stay verbatim
+        (exact bytes to patch). ``None`` leaves the result as it is.
         """
-        if not isinstance(content, str) or not content:
+        if is_read:
             return None
         folded, label = self._lossless_first(content, CompressionStrategy.PASSTHROUGH)
         if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
@@ -5129,8 +5140,39 @@ class ContentRouter(Transform):
                 [_ll_label],
                 True,
             )
+            # Same order as the Rust live zone: a fold at or below the target
+            # ratio of the input is enough on its own (Kompress may still layer
+            # on top, below). A weaker fold competes with the lossy compressor
+            # run on the terminal-normalised text (never on the folded text,
+            # whose headers a line-dropping compressor could separate from
+            # their rows). The lossy result needs the same margin over the
+            # fold as Kompress-after-fold, since it gives up reversibility.
+            if len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content):
+                normalised = terminal_text(content)
+                lossy = self._apply_strategy_to_content(
+                    normalised or content,
+                    strategy,
+                    context,
+                    language,
+                    question,
+                    bias,
+                    _allow_embedded=False,
+                    _lossless_stage=False,
+                )
+                if lossy[1] <= fold_result[1] * (1 - self._lossy_min_extra_savings):
+                    self._record_to_toin(
+                        strategy=strategy,
+                        content=content,
+                        compressed=lossy[0],
+                        original_tokens=original_tokens,
+                        compressed_tokens=lossy[1],
+                        language=language,
+                        context=context,
+                    )
+                    chain = (["lossless_terminal_text"] if normalised else []) + lossy[2]
+                    return lossy[0], lossy[1], chain, lossy[3]
+                return fold_result
             if _lossy_after_fold:
-                _fold_tokens = fold_result[1]
                 try:
                     _komp, _komp_tokens = self._try_ml_compressor(_ll_content, context, question)
                 except Exception as exc:  # noqa: BLE001
@@ -5139,33 +5181,16 @@ class ContentRouter(Transform):
                 if (
                     _komp is not None
                     and _komp_tokens is not None
-                    and _komp_tokens <= _fold_tokens * (1 - self._lossy_min_extra_savings)
+                    and _komp_tokens <= fold_result[1] * (1 - self._lossy_min_extra_savings)
                     and len(_komp) < len(_ll_content)
                 ):
-                    fold_result = (
+                    return (
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
                         bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
                     )
-            # Same order as the Rust live zone: a fold at or below the target
-            # ratio of the input is enough on its own. A weaker fold competes
-            # with the lossy compressor run on the terminal-normalised text
-            # (never on the folded text, whose headers a line-dropping
-            # compressor could separate from their rows); the smaller wins.
-            if len(_ll_content) <= _LOSSLESS_TARGET_RATIO * len(content):
-                return fold_result
-            lossy_result = self._apply_strategy_to_content(
-                terminal_text(content) or content,
-                strategy,
-                context,
-                language,
-                question,
-                bias,
-                _allow_embedded=False,
-                _lossless_stage=False,
-            )
-            return min(fold_result, lossy_result, key=lambda r: r[1])
+            return fold_result
 
         # CCR/lossy mode, nothing foldable (code/json/text/mixed) and no relevance
         # split → fall through to the lossy compressors below (kompress /
@@ -5588,15 +5613,16 @@ class ContentRouter(Transform):
                     output=compressed,
                     error=error,
                 )
-            self._record_to_toin(
-                strategy=strategy,
-                content=content,
-                compressed=compressed,
-                original_tokens=original_tokens,
-                compressed_tokens=compressed_tokens,
-                language=language,
-                context=context,
-            )
+            if _lossless_stage:  # the re-entry's caller records the winner
+                self._record_to_toin(
+                    strategy=strategy,
+                    content=content,
+                    compressed=compressed,
+                    original_tokens=original_tokens,
+                    compressed_tokens=compressed_tokens,
+                    language=language,
+                    context=context,
+                )
             reversible = (
                 compressed == content
                 or strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]
@@ -5621,15 +5647,16 @@ class ContentRouter(Transform):
             if dense is not None and dense[1] < original_tokens:
                 elided, elided_tokens = dense
                 strategy_chain.append("dense_elide")
-                self._record_to_toin(
-                    strategy=strategy,
-                    content=content,
-                    compressed=elided,
-                    original_tokens=original_tokens,
-                    compressed_tokens=elided_tokens,
-                    language=language,
-                    context=context,
-                )
+                if _lossless_stage:
+                    self._record_to_toin(
+                        strategy=strategy,
+                        content=content,
+                        compressed=elided,
+                        original_tokens=original_tokens,
+                        compressed_tokens=elided_tokens,
+                        language=language,
+                        context=context,
+                    )
                 return (
                     elided,
                     elided_tokens,
@@ -7578,10 +7605,17 @@ class ContentRouter(Transform):
                 # structured, so the model treats it as data instead of
                 # retrying. Large build/test logs still take the lossy path.
                 if _is_small_shell_result(tool_name, content, self.config.bash_tool_names):
-                    small_fold = self._small_result_fold(content)
+                    small_fold = self._small_result_fold(
+                        content, self._is_read_observation(tool_call_id, i)
+                    )
                     if small_fold is not None:
                         result_slots[i] = {**message, "content": small_fold[0]}
                         transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        route_counts["shell_small_result_fold"] = (
+                            route_counts.get("shell_small_result_fold", 0) + 1
+                        )
+                        if collect_diagnostics:
+                            _diag[i] = "compressed:shell_small_result_fold"
                         continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
@@ -7598,10 +7632,17 @@ class ContentRouter(Transform):
             if role == "function":
                 function_name = message.get("name", "")
                 if _is_small_shell_result(function_name, content, self.config.bash_tool_names):
-                    small_fold = self._small_result_fold(content)
+                    small_fold = self._small_result_fold(
+                        content, self._is_read_observation(None, i)
+                    )
                     if small_fold is not None:
                         result_slots[i] = {**message, "content": small_fold[0]}
                         transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        route_counts["shell_small_result_fold"] = (
+                            route_counts.get("shell_small_result_fold", 0) + 1
+                        )
+                        if collect_diagnostics:
+                            _diag[i] = "compressed:shell_small_result_fold"
                         continue
                     result_slots[i] = message
                     transforms_applied.append("router:shell_small_result_verbatim")
@@ -8920,7 +8961,9 @@ class ContentRouter(Transform):
                 # the string-form path above. Build/test logs above the floor
                 # still go through lossy compression.
                 if _is_small_shell_result(tool_name, tool_text, self.config.bash_tool_names):
-                    small_fold = self._small_result_fold(tool_text)
+                    small_fold = self._small_result_fold(
+                        tool_text, self._is_read_observation(tool_use_id, None)
+                    )
                     if small_fold is not None:
                         new_blocks.append(
                             {
@@ -8933,6 +8976,10 @@ class ContentRouter(Transform):
                             }
                         )
                         transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                        if route_counts is not None:
+                            route_counts["shell_small_result_fold"] = (
+                                route_counts.get("shell_small_result_fold", 0) + 1
+                            )
                         any_compressed = True
                         continue
                     new_blocks.append(block)

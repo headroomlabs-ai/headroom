@@ -56,3 +56,39 @@ def test_kill_switch_leaves_it_alone(tokenizer, monkeypatch):
     monkeypatch.setenv("HEADROOM_LOSSLESS_COMPACTION", "0")
     out, _ = _apply(COLOURED, tokenizer)
     assert out == COLOURED
+
+
+def test_lossless_only_mode_keeps_redrawn_progress_bytes() -> None:
+    # HEADROOM_LOSSLESS is byte-exact: terminal normalisation (which drops
+    # text a later \r redraw overwrote) must not run there.
+    from headroom.transforms.content_router import CompressionStrategy
+
+    block = "  10% fetching index\r 100% fetching index\n" * 3 + "done\n"
+    router = ContentRouter(ContentRouterConfig(lossless=True))
+    out, _, chain, reversible = router._apply_strategy_to_content(
+        block, CompressionStrategy.LOG, ""
+    )
+    assert "10% fetching index" in out
+    assert all("terminal_text" not in c for c in chain)
+
+
+def test_openai_tool_message_small_result_is_folded(tokenizer) -> None:
+    messages = [
+        {"role": "user", "content": "run it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"command": "cargo build"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": COLOURED},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    assert result.messages[2]["content"] == VISIBLE
