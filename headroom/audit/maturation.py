@@ -79,6 +79,7 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
         session_reads: list[tuple[str, int, int]] = []
         seen_files: set[str] = set()
         a_idx = 0
+        assistant_ids: set[str] = set()
         try:
             with path.open(errors="replace") as f:
                 for raw in f:
@@ -89,7 +90,10 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                     msg = line.get("message") or {}
                     role, content = msg.get("role"), msg.get("content")
                     if role == "assistant" and isinstance(content, list):
-                        a_idx += 1
+                        msg_id = msg.get("id")
+                        if not msg_id or msg_id not in assistant_ids:
+                            assistant_ids.add(msg_id)
+                            a_idx += 1
                         for b in content:
                             if isinstance(b, dict) and b.get("type") == "tool_use":
                                 name = b.get("name", "")

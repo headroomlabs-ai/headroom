@@ -164,6 +164,7 @@ def _audit_session(path: Path, agg: _Agg) -> None:
     read_events: list[tuple[str, int, int, bool]] = []  # (file, size, at, deduped)
     edit_files_at: list[tuple[int, str]] = []
     assistant_idx = 0
+    assistant_ids: set[str] = set()
     prev_ts: float | None = None
     had_gap = False
 
@@ -191,7 +192,10 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                 prev_ts = ts
 
             if role == "assistant" and isinstance(content, list):
-                assistant_idx += 1
+                msg_id = msg.get("id")
+                if not msg_id or msg_id not in assistant_ids:
+                    assistant_ids.add(msg_id)
+                    assistant_idx += 1
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_use":
                         name = b.get("name", "")

@@ -106,6 +106,30 @@ class TestAuditReads:
         r = audit_reads(tmp_path)
         assert r.sessions == 0
 
+    def test_turn_split_across_lines_counts_once(self, tmp_path):
+        from headroom.audit.maturation import simulate_maturation
+
+        def assistant(msg_id: str, block: dict) -> str:
+            return json.dumps({"message": {"id": msg_id, "role": "assistant", "content": [block]}})
+
+        # Claude Code writes each content block of a turn as its own line.
+        lines = [
+            assistant("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", CONTENT)]),
+            assistant("m2", {"type": "thinking", "thinking": "..."}),
+            assistant("m2", _tool_use("b1", "Bash", {"command": "ls"})),
+            _line("user", [_tool_result("b1", "ok")]),
+            assistant("m2", _tool_use("b2", "Bash", {"command": "pwd"})),
+            _line("user", [_tool_result("b2", "ok")]),
+            assistant("m3", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+        ]
+        proj = tmp_path / "p"
+        proj.mkdir()
+        (proj / "s.jsonl").write_text("\n".join(lines))
+
+        assert audit_reads(tmp_path).residency_median == 2
+        assert simulate_maturation(tmp_path).at_risk_edits[2] == 0
+
 
 class TestMaturationSim:
     def test_metrics(self, transcript_dir):
