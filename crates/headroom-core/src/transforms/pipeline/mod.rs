@@ -56,6 +56,9 @@
 //!   emits `[Template Tn: ...] (Nx)` + variant table; the exact
 //!   original is recoverable only through CCR when an offload runs
 //!   after the reformat.
+//! - [`reformats::TerminalText`] — drops what a terminal never shows
+//!   (colour, titles, `\r` progress redraws); contract: the
+//!   terminal-visible text is identical.
 //!
 //! Offloads:
 //! - [`offloads::JsonOffload`] — wraps `SmartCrusher` for JSON arrays
@@ -95,7 +98,7 @@ pub use config::{
 // docs for rationale.
 pub use offloads::{DiffNoise, DiffOffload, JsonOffload, LogOffload, ProseFieldOffload};
 pub use orchestrator::{CompressionPipeline, CompressionPipelineBuilder, PipelineResult};
-pub use reformats::{JsonMinifier, LogTemplate};
+pub use reformats::{JsonMinifier, LogTemplate, TerminalText};
 pub use traits::{
     CompressionContext, OffloadOutput, OffloadTransform, ReformatOutput, ReformatTransform,
     TransformError,
