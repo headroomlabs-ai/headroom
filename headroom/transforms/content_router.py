@@ -92,7 +92,7 @@ from .content_detector import (
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
-from .lossless_compaction import terminal_text
+from .lossless_compaction import has_clock, terminal_text
 from .lossless_provider import (
     get_lossless_generation,
     get_lossless_provider,
@@ -2229,7 +2229,9 @@ def content_cache_key(
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
 # "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks"
+# "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
+# and a fold above half the input competes with the lossy compressor.
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,rust-lossless"
 
 
 def _config_namespace(config: Any) -> str:
@@ -5147,7 +5149,16 @@ class ContentRouter(Transform):
             # whose headers a line-dropping compressor could separate from
             # their rows). The lossy result needs the same margin over the
             # fold as Kompress-after-fold, since it gives up reversibility.
-            if len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content):
+            # Except a search fold of rows with clocks (git blame, Java logs,
+            # `ts=14:10:10`): it is what keeps those records out of the search
+            # and log compressors, which drop them, so it ships however weak
+            # it is (#5041).
+            clock_rows = (
+                strategy in (CompressionStrategy.SEARCH, CompressionStrategy.LOG)
+                and _ll_label == "lossless_search"
+                and has_clock(content)
+            )
+            if not clock_rows and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content):
                 normalised = terminal_text(content)
                 lossy = self._apply_strategy_to_content(
                     normalised or content,

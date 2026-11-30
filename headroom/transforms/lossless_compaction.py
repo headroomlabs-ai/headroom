@@ -43,6 +43,7 @@ __all__ = [
     "compact_lossless",
     "rust_lossless_pass",
     "terminal_text",
+    "has_clock",
 ]
 
 from ..exceptions import CompressionError
@@ -112,6 +113,11 @@ _TIMESTAMP_ROW_RE = re.compile(
 # cut as on main.
 _CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[=\x22])$")
 _CLOCK_ROW_RE = re.compile(r"\d{1,2}:[0-5]\d:[0-5]\d(?!\d)")
+
+
+def has_clock(text: str) -> bool:
+    """True when ``text`` holds an ``H:MM:SS`` clock (see ``_CLOCK_ROW_RE``)."""
+    return _CLOCK_ROW_RE.search(text) is not None
 
 
 def _opens_a_clock(text: str) -> bool:
