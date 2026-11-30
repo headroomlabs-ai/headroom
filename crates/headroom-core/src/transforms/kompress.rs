@@ -58,7 +58,7 @@
 //! marker is intentionally **not** reproduced; the Rust side uses the
 //! canonical `<<ccr:HASH>>` marker convention.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -540,6 +540,100 @@ impl Kompress {
     }
 }
 
+// ─── Python-compatible text handling ────────────────────────────────────
+
+/// `str.isspace()`: Unicode `White_Space` plus the four ASCII information
+/// separators (`\x1c`-`\x1f`), which Python splits on and Rust does not.
+fn py_isspace(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Split into words like Python's `str.split()`, plus each word's source
+/// line (lines split on `\n` only, as `content.split("\n")` does).
+///
+/// Reconstruction must never join words from different source lines onto
+/// one line: that glues unrelated facts together (#3099).
+fn words_by_line(content: &str) -> (Vec<&str>, Vec<usize>) {
+    let mut words = Vec::new();
+    let mut line_ids = Vec::new();
+    for (line_idx, line) in content.split('\n').enumerate() {
+        for word in line.split(py_isspace).filter(|w| !w.is_empty()) {
+            words.push(word);
+            line_ids.push(line_idx);
+        }
+    }
+    (words, line_ids)
+}
+
+/// Rejoin kept words in order: a space between words of one source line, a
+/// newline wherever consecutive kept words crossed a line boundary.
+fn join_kept_words_by_line(
+    words: &[&str],
+    line_ids: &[usize],
+    kept_ids: &BTreeSet<usize>,
+) -> String {
+    let mut out = String::new();
+    let mut prev_line: Option<usize> = None;
+    for &i in kept_ids {
+        if let Some(prev) = prev_line {
+            out.push(if line_ids[i] == prev { ' ' } else { '\n' });
+        }
+        out.push_str(words[i]);
+        prev_line = Some(line_ids[i]);
+    }
+    out
+}
+
+/// `HEADROOM_KOMPRESS_MUST_KEEP=0` turns off the must-keep pattern and the
+/// tabular-row protection; anything else (or unset) leaves both on. Read per
+/// call, as Python does.
+fn must_keep_enabled() -> bool {
+    std::env::var("HEADROOM_KOMPRESS_MUST_KEEP").map_or(true, |v| v != "0")
+}
+
+/// Lines in a run of at least 3 consecutive lines that share a column count
+/// of at least 3, where columns are separated by 2+ whitespace characters
+/// (`ls -l`, `ps`, fixed-width tables). Such rows are kept whole (#3099).
+/// Empty when [`must_keep_enabled`] is off.
+fn tabular_protected_line_ids(content: &str) -> HashSet<usize> {
+    let mut protected = HashSet::new();
+    if !must_keep_enabled() {
+        return protected;
+    }
+    let cols: Vec<usize> = content.split('\n').map(column_count).collect();
+    let mut run_start = 0;
+    for i in 1..=cols.len() {
+        if i == cols.len() || cols[i] != cols[run_start] {
+            if cols[run_start] >= 3 && i - run_start >= 3 {
+                protected.extend(run_start..i);
+            }
+            run_start = i;
+        }
+    }
+    protected
+}
+
+/// `len(re.split(r"\s{2,}", line.strip()))`, or 0 for a blank line.
+fn column_count(line: &str) -> usize {
+    let stripped = line.trim_matches(py_isspace);
+    if stripped.is_empty() {
+        return 0;
+    }
+    let mut columns = 1;
+    let mut run = 0;
+    for c in stripped.chars() {
+        if py_isspace(c) {
+            run += 1;
+        } else {
+            if run >= 2 {
+                columns += 1;
+            }
+            run = 0;
+        }
+    }
+    columns
+}
+
 // ─── Chunk scoring ──────────────────────────────────────────────────────
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -626,11 +720,12 @@ fn compress_words(
     content: &str,
     target_ratio: Option<f64>,
 ) -> KompressResult {
-    let words: Vec<&str> = content.split_whitespace().collect();
+    let (words, line_ids) = words_by_line(content);
     let n_words = words.len();
     if n_words < config.min_words {
         return passthrough(config, content, n_words);
     }
+    let protected_lines = tabular_protected_line_ids(content);
 
     let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
     let mut chunk_start = 0usize;
@@ -659,18 +754,17 @@ fn compress_words(
         chunk_start += config.chunk_words;
     }
 
+    // Tabular rows stay whole, so a column is never dropped in one row and
+    // kept in the next.
+    kept_ids.extend((0..n_words).filter(|&i| protected_lines.contains(&line_ids[i])));
+
     if kept_ids.is_empty() {
         return passthrough(config, content, n_words);
     }
 
-    let compressed_words: Vec<&str> = kept_ids
-        .iter()
-        .filter(|&&w| w < n_words)
-        .map(|&w| words[w])
-        .collect();
-    let compressed_tokens = compressed_words.len();
+    let compressed_tokens = kept_ids.len();
     KompressResult {
-        compressed: compressed_words.join(" "),
+        compressed: join_kept_words_by_line(&words, &line_ids, &kept_ids),
         original: content.to_string(),
         original_tokens: n_words,
         compressed_tokens,
@@ -1381,6 +1475,102 @@ mod tests {
         assert_eq!(c.chunk_words, 350);
         assert_eq!(c.score_threshold, 0.5);
         assert_eq!(c.min_words, 10);
+    }
+
+    /// Stand-in for the model: one token per word (plus `[CLS]`/`[SEP]`),
+    /// scored 0.9 when `keep(word)` and 0.1 otherwise. The verdict travels in
+    /// the token id, so `score` needs no state.
+    struct FakeScorer {
+        keep: fn(&str) -> bool,
+    }
+
+    impl ChunkScorer for FakeScorer {
+        fn encode(&self, words: &[&str]) -> Result<EncodedChunk, BoxError> {
+            let mut ids = vec![0];
+            let mut word_ids = vec![None];
+            for (i, w) in words.iter().enumerate() {
+                ids.push(i64::from((self.keep)(w)));
+                word_ids.push(Some(i as u32));
+            }
+            ids.push(0);
+            word_ids.push(None);
+            Ok(EncodedChunk {
+                attn: vec![1; ids.len()],
+                ids,
+                word_ids,
+            })
+        }
+
+        fn score(&self, chunk: EncodedChunk) -> Result<Vec<f32>, BoxError> {
+            Ok(chunk
+                .ids
+                .iter()
+                .map(|&k| if k == 1 { 0.9 } else { 0.1 })
+                .collect())
+        }
+    }
+
+    fn test_config() -> KompressConfig {
+        KompressConfig {
+            min_words: MIN_WORDS,
+            ..KompressConfig::default()
+        }
+    }
+
+    fn compress_with_fake(keep: fn(&str) -> bool, content: &str) -> KompressResult {
+        compress_words(&FakeScorer { keep }, &test_config(), content, None)
+    }
+
+    #[test]
+    fn words_split_like_python_str_split() {
+        // \x1c-\x1f are whitespace to Python, not to Rust's split_whitespace.
+        let (words, lines) = words_by_line("a\u{1c}b  c\r\nd\n\ne\u{a0}f");
+        assert_eq!(words, ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(lines, [0, 0, 0, 1, 3, 3]);
+    }
+
+    #[test]
+    fn kept_words_keep_their_line_breaks() {
+        let _guard = crate::test_support::env_lock();
+        let content = "alpha drop beta\ndrop drop\ngamma drop delta\nepsilon zeta eta theta";
+        let r = compress_with_fake(|w| w != "drop", content);
+        // Line 1 lost every word, so lines 0 and 2 meet with one newline.
+        assert_eq!(
+            r.compressed,
+            "alpha beta\ngamma delta\nepsilon zeta eta theta"
+        );
+        assert_eq!(r.compressed_tokens, 8);
+    }
+
+    #[test]
+    fn tabular_rows_are_kept_whole() {
+        let _guard = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
+        let table = "drop words before the listing here\n\
+                     -rw-r--r--  1  user  staff  10  a.txt\n\
+                     -rw-r--r--  1  user  staff  20  b.txt\n\
+                     -rw-r--r--  1  user  staff  30  c.txt\n\
+                     drop words after the listing";
+        let protected = tabular_protected_line_ids(table);
+        assert_eq!(protected, HashSet::from([1, 2, 3]));
+        let r = compress_with_fake(|w| !w.starts_with("drop"), table);
+        assert_eq!(
+            r.compressed,
+            "words before the listing here\n\
+             -rw-r--r-- 1 user staff 10 a.txt\n\
+             -rw-r--r-- 1 user staff 20 b.txt\n\
+             -rw-r--r-- 1 user staff 30 c.txt\n\
+             words after the listing"
+        );
+        // Every word of a row is kept even when the model drops it.
+        let r = compress_with_fake(|w| w == "words", table);
+        assert!(r.compressed.contains("-rw-r--r-- 1 user staff 20 b.txt"));
+
+        // Two rows are not a table, and the must-keep switch turns it off.
+        assert!(tabular_protected_line_ids("a  b  c\nd  e  f\nplain").is_empty());
+        std::env::set_var("HEADROOM_KOMPRESS_MUST_KEEP", "0");
+        assert!(tabular_protected_line_ids(table).is_empty());
+        std::env::remove_var("HEADROOM_KOMPRESS_MUST_KEEP");
     }
 
     #[test]
