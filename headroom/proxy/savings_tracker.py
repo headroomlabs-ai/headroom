@@ -939,7 +939,8 @@ def _normalize_projects(raw: Any) -> dict[str, dict[str, Any]]:
         return {}
     projects: dict[str, dict[str, Any]] = {}
     for name, entry in raw.items():
-        cleaned_name = sanitize_project_name(name)
+        # Stored names were decoded when they were booked.
+        cleaned_name = sanitize_project_name(name, decode=False)
         if cleaned_name is None or not isinstance(entry, dict):
             continue
         normalized = _empty_project_entry()
@@ -1706,7 +1707,8 @@ class SavingsTracker:
         existing aggregate behavior is unchanged. The map is capped at
         ``DEFAULT_MAX_PROJECTS`` entries, evicting the smallest/oldest bucket.
         """
-        name = sanitize_project_name(project)
+        # ``project`` is the request's legacy project, decoded once already.
+        name = sanitize_project_name(project, decode=False)
         if name is None:
             return
         projects: dict[str, dict[str, Any]] = self._state.setdefault("projects", {})

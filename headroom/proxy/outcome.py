@@ -494,17 +494,10 @@ _AGENT_USAGE_TAGS: frozenset[str] = frozenset({"client", "stack", "headroom-stac
 def _discovered_project(project: str, resolved: str | None) -> bool:
     """Whether the legacy ``project`` names a project the resolved label does not.
 
-    The legacy value passes through :func:`set_current_project`, which
-    percent-decodes once more than the header resolver does, so a directory
-    named ``release%41`` arrives there as ``releaseA``. That is the same
-    project, already labelled correctly; only a handler that found a different
-    one (Codex project context) should replace the label.
+    Both are decoded exactly once, so they compare as they are. Only a handler
+    that found a different project (Codex project context) replaces the label.
     """
-    if resolved is None:
-        return True
-    from headroom.proxy.project_name_policy import sanitize_project_name
-
-    return project != resolved and project != sanitize_project_name(resolved)
+    return resolved is None or project != resolved
 
 
 async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:

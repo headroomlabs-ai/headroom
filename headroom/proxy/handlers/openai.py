@@ -2175,12 +2175,12 @@ def bind_websocket_project(ws_headers: dict[str, str]) -> None:
     """Bind a WebSocket session's project at the handshake.
 
     An explicit ``X-Headroom-Project`` header wins. A prefix-only session
-    keeps the label ``WebSocketProjectPrefixMiddleware`` resolved: the legacy
-    value went through :func:`set_current_project`, which percent-decodes once
-    more, so rebinding from it would turn ``release%41`` into ``releaseA``.
+    keeps both the legacy project and the label that
+    ``WebSocketProjectPrefixMiddleware`` bound, so the name is decoded once.
     """
     header_project = classify_project(ws_headers)
-    set_current_project(header_project or get_current_project())
+    if header_project is not None:
+        set_current_project(header_project)
     if header_project is not None or "project" not in get_current_attribution():
         bind_builtin_label("project", get_current_project())
 

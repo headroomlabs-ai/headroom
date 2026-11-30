@@ -63,6 +63,22 @@ def test_tracker_books_each_dimension_and_persists(tmp_path):
     assert set(SavingsTracker(path=path).snapshot()["projects"]) == {"web"}
 
 
+def test_legacy_projects_totals_book_decoded_names_as_they_are(tmp_path):
+    """The ``projects`` map books the decoded name and keeps it across a reload.
+
+    Decoding it again would merge ``release%41`` into ``releaseA``.
+    """
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=path)
+    names = ["release%41", "release%2541", "releaseA"]
+    for name in names:
+        tracker.record_request(model="gpt-4o", input_tokens=100, tokens_saved=10, project=name)
+    tracker.flush()
+
+    assert set(tracker.snapshot()["projects"]) == set(names)
+    assert set(SavingsTracker(path=path).snapshot()["projects"]) == set(names)
+
+
 def test_unattributed_requests_change_only_the_aggregate(tmp_path):
     tracker = SavingsTracker(path=tmp_path / "savings.json")
     tracker.record_request(model="gpt-4o", input_tokens=600, tokens_saved=400)
@@ -808,24 +824,29 @@ def test_literal_percent_prefix_projects_stay_apart_from_request_to_ledger(tmp_p
 
 
 def test_prefix_only_websocket_sessions_keep_the_resolved_project():
-    """The WS handshake must not rebind a prefix-only project from the legacy value.
+    """A prefix-only WS session keeps the project the middleware resolved.
 
-    ``set_current_project`` percent-decodes once more than the label resolver,
-    so rebinding from it turns ``release%41`` into ``releaseA``, and a session
-    named ``releaseA`` books to the same project.
+    The name is decoded once, by the ASGI server. The handshake must not
+    re-bind the legacy project, and outcome booking must not decode it again:
+    decoding is not idempotent, so each extra pass names another project
+    (``release%2541`` -> ``release%41`` -> ``releaseA``).
     """
     from types import SimpleNamespace
 
     from headroom.proxy.attribution import get_current_attribution
     from headroom.proxy.handlers.openai import bind_websocket_project
     from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
+    from headroom.proxy.project_context import get_current_project
     from headroom.proxy.server import WebSocketProjectPrefixMiddleware
 
     resolved = []
+    legacy = []
     booked = []
+    booked_legacy = []
 
     async def record_request(**kwargs):
         booked.append(kwargs["attribution"].get("project"))
+        booked_legacy.append(kwargs["project"])
 
     handler = SimpleNamespace(
         metrics=SimpleNamespace(record_request=record_request), cost_tracker=None, logger=None
@@ -835,6 +856,7 @@ def test_prefix_only_websocket_sessions_keep_the_resolved_project():
         ws_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
         resolved.append(get_current_attribution().get("project"))
         bind_websocket_project(ws_headers)
+        legacy.append(get_current_project())
         # No turn-discovered project: the outcome carries none of its own.
         await emit_request_outcome(
             handler,
@@ -851,8 +873,14 @@ def test_prefix_only_websocket_sessions_keep_the_resolved_project():
         )
 
     middleware = WebSocketProjectPrefixMiddleware(ws_app)
-    # On the wire ``/p/release%2541``; the ASGI server decodes the path once.
-    for raw_path in ("/p/release%2541/v1/responses", "/p/releaseA/v1/responses"):
+    # The raw (wire) path; the ASGI server hands over ``unquote(raw_path)``.
+    raw_paths = (
+        "/p/release%2541/v1/responses",
+        "/p/release%252541/v1/responses",
+        "/p/release%25252541/v1/responses",
+        "/p/releaseA/v1/responses",
+    )
+    for raw_path in raw_paths:
         scope = {
             "type": "websocket",
             "path": unquote(raw_path),
@@ -862,8 +890,13 @@ def test_prefix_only_websocket_sessions_keep_the_resolved_project():
         }
         asyncio.run(middleware(scope, None, None))
 
-    assert resolved == ["release%41", "releaseA"]
-    assert booked == ["release%41", "releaseA"]
+    names = ["release%41", "release%2541", "release%252541", "releaseA"]
+    assert resolved == names
+    # The legacy project matches the label, so it is not a newly discovered
+    # project and the booked label is the resolved one.
+    assert booked == names
+    assert legacy == names
+    assert booked_legacy == names
 
 
 def test_network_callers_do_not_see_labels(tmp_path, monkeypatch):
