@@ -40,6 +40,12 @@ class FakeBackend:
         self.deleted: list[str] = []
         self.accessed: list[list[str]] = []
         self.raise_on: str | None = None
+        self.stored_metadata: dict[str, dict[str, object]] = {}
+
+    async def get_memory(self, memory_id: str):  # noqa: ANN201
+        if self.raise_on == "get":
+            raise RuntimeError("lookup failed")
+        return SimpleNamespace(id=memory_id, metadata=self.stored_metadata.get(memory_id, {}))
 
     async def search_memories(self, **kwargs):  # noqa: ANN003
         self.searched.append(kwargs)
@@ -879,6 +885,9 @@ async def test_execute_search_update_delete_and_handler_status(
         def __init__(self) -> None:
             self.deleted: list[str] = []
             self.saved: list[dict[str, object]] = []
+
+        async def get_memory(self, memory_id: str) -> SimpleNamespace:
+            return SimpleNamespace(metadata={})
 
         async def delete_memory(self, memory_id: str, user_id: str | None = None):  # noqa: ANN201
             self.deleted.append(memory_id)
@@ -1983,6 +1992,47 @@ async def test_execute_search_rejects_invalid_min_trust(
     assert payload["status"] == "error"
     assert "min_trust" in payload["error"]
     assert backend.searched == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["raises", "returns_none"])
+async def test_execute_update_refuses_untrusted_edit_when_lookup_fails(
+    handler: MemoryHandler, lookup: str
+) -> None:
+    # A failed lookup must not read as "unscored": that would write no trust
+    # fields and let the new content keep the old confidence and verification.
+    backend = FakeBackend()
+    handler._backend = backend
+    backend.stored_metadata["m1"] = {"confidence": 0.9, "verification": ["test_pass"]}
+    if lookup == "raises":
+        backend.raise_on = "get"
+    else:
+
+        async def missing(memory_id: str) -> None:
+            return None
+
+        backend.get_memory = missing  # type: ignore[method-assign]
+
+    for args in ({}, {"verification": ["human_review"]}, {"decay_half_life_days": 7}):
+        payload = json.loads(
+            await handler._execute_update(
+                {"memory_id": "m1", "new_content": "edited", **args}, "u1"
+            )
+        )
+        assert payload["status"] == "error"
+        assert "update was not applied" in payload["error"]
+    assert backend.updated == []
+
+    # An explicit confidence sets the new version's trust without the lookup.
+    payload = json.loads(
+        await handler._execute_update(
+            {"memory_id": "m1", "new_content": "edited", "confidence": 0.6}, "u1"
+        )
+    )
+    assert payload["status"] == "updated"
+    trust = backend.updated[-1]["metadata"]
+    assert trust["confidence"] == 0.6
+    assert trust["verification"] == []
 
 
 def test_memory_save_variants_and_search_expose_trust_schemas() -> None:

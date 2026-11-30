@@ -707,3 +707,92 @@ async def test_update_overwrites_trust_metadata_through_a_mem0_round_trip(tmp_pa
     # One half-life later it is 0.4; the 31-day-old creation stamp would be ~0.09.
     later = asserted_at.replace(day=11)
     assert memory_trust_score(metadata=metadata, now=later) == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_sdk_trust_through_a_real_mem0_save_update_search(tmp_path) -> None:
+    """MemorySystem over Mem0SystemAdapter, persisted and searched by real mem0.
+
+    Covers reset and reconfirmation of an SDK-saved memory, and reconfirming a
+    legacy record whose trust fields were stored flat (no ``custom_metadata``).
+    """
+    import functools
+    from datetime import timedelta
+
+    from headroom.memory.backends.mem0_system_adapter import Mem0SystemAdapter
+    from headroom.memory.system import MemorySystem
+    from headroom.proxy.memory_rank_policy import memory_trust_score, parse_memory_created_at
+
+    mem0_memory, _qdrant = _inmemory_mem0(tmp_path)
+    # Store text verbatim: fact extraction would need a real LLM.
+    mem0_memory.add = functools.partial(mem0_memory.add, infer=False)
+    with pytest.warns(DeprecationWarning):
+        adapter = Mem0SystemAdapter(
+            Mem0Config(enable_graph=False, collection_name="headroom_memories")
+        )
+    adapter._backend._client = mem0_memory
+    system = MemorySystem(adapter, user_id="bob")
+
+    async def search(query: str, min_trust: float | None = None) -> list[dict[str, Any]]:
+        result = await system.process_tool_call(
+            "memory_search", {"query": query, "min_trust": min_trust}
+        )
+        assert result["success"] is True
+        return result["memories"]
+
+    saved = await system.process_tool_call(
+        "memory_save",
+        {
+            "content": "deploy target is staging",
+            "importance": 0.5,
+            "confidence": 0.9,
+            "verification": ["test_pass"],
+        },
+    )
+    memory_id = saved["memory_id"]
+    (hit,) = await search("deploy target is staging")
+    assert hit["trust"] == pytest.approx(0.95)
+
+    edited = await system.process_tool_call(
+        "memory_update",
+        {"memory_id": memory_id, "new_content": "deploy target is production", "reason": "moved"},
+    )
+    assert "Trust reset" in edited["message"]
+    assert await search("deploy target is production", min_trust=0.5) == []
+
+    await system.process_tool_call(
+        "memory_update",
+        {
+            "memory_id": memory_id,
+            "new_content": "deploy target is production",
+            "reason": "confirmed",
+            "confidence": 0.9,
+            "verification": ["test_pass"],
+        },
+    )
+    (hit,) = await search("deploy target is production", min_trust=0.9)
+    assert hit["trust"] == pytest.approx(0.95)
+
+    # A record saved before the adapter mirrored ``custom_metadata``.
+    legacy = mem0_memory.add(
+        "cache ttl is one hour",
+        user_id="bob",
+        metadata={"importance": 0.5, "confidence": 0.9, "decay_half_life_days": 7.0},
+    )
+    legacy_id = legacy["results"][0]["id"]
+    await system.process_tool_call(
+        "memory_update",
+        {
+            "memory_id": legacy_id,
+            "new_content": "cache ttl is two hours",
+            "reason": "reconfirmed",
+            "confidence": 0.8,
+        },
+    )
+    (hit,) = await adapter.search_memories("cache ttl is two hours", user_id="bob", top_k=1)
+    metadata = hit.memory.metadata
+    assert metadata["decay_half_life_days"] == 7.0
+    asserted_at = parse_memory_created_at(metadata["trust_asserted_at_utc"])
+    assert asserted_at is not None
+    later = asserted_at + timedelta(days=7)
+    assert memory_trust_score(metadata=metadata, now=later) == pytest.approx(0.4)

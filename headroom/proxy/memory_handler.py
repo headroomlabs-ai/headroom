@@ -1502,15 +1502,30 @@ your responses, not to drive new actions."""
         # Trust fields describe the content version they were asserted for, so
         # the previous version's metadata decides whether this update resets or
         # reconfirms them.
-        previous_metadata: dict[str, Any] = {}
+        previous = None
         get_memory = getattr(backend, "get_memory", None)
         if callable(get_memory):
             try:
                 previous = await get_memory(memory_id)
             except Exception:
                 previous = None
-            if previous is not None and isinstance(getattr(previous, "metadata", None), dict):
-                previous_metadata = previous.metadata
+        if previous is None and input_data.get("confidence") is None:
+            # Without the previous version we cannot tell a scored record from
+            # an unscored one, and guessing "unscored" would let the new content
+            # keep the old confidence and verification.
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": (
+                        f"Could not read memory {memory_id} to check its trust; "
+                        "the update was not applied. Retry, or pass confidence "
+                        "to set the new content's trust explicitly."
+                    ),
+                }
+            )
+        previous_metadata: dict[str, Any] = {}
+        if previous is not None and isinstance(getattr(previous, "metadata", None), dict):
+            previous_metadata = previous.metadata
 
         try:
             trust_update = trust_metadata_for_update(

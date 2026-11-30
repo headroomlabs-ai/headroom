@@ -150,3 +150,77 @@ async def test_trust_metadata_reaches_the_custom_metadata_that_search_reads(
     )
     now = datetime.now(timezone.utc)
     assert memory_trust_score(metadata=decoded.metadata, now=now) == 0.0
+
+
+def _mocked_adapter(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN202
+    from unittest.mock import AsyncMock, MagicMock
+
+    client = MagicMock()
+    client.add.return_value = {"results": [{"id": "m1", "memory": "fact"}]}
+    backend = MagicMock()
+    backend._ensure_client = AsyncMock(return_value=client)
+    monkeypatch.setattr(mem0_system_adapter, "Mem0Backend", lambda config: backend)
+    with pytest.warns(DeprecationWarning):
+        adapter = mem0_system_adapter.Mem0SystemAdapter()
+    return adapter, client
+
+
+def _decode(metadata: dict) -> dict:  # type: ignore[type-arg]
+    """Decode a stored payload's metadata the way Mem0Backend's search does."""
+    from headroom.memory.backends.mem0 import Mem0Backend
+
+    return Mem0Backend._mem0_result_to_memory(
+        object.__new__(Mem0Backend),
+        {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": metadata},
+    ).metadata
+
+
+async def test_explicit_custom_metadata_decodes_to_its_own_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter, client = _mocked_adapter(monkeypatch)
+
+    await adapter.save_memory(
+        content="fact",
+        user_id="bob",
+        importance=0.5,
+        metadata={"custom_metadata": {"source": "sdk"}},
+    )
+    saved = client.add.call_args.kwargs["metadata"]
+    assert _decode(saved) == {"source": "sdk"}
+
+    client.get.return_value = {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": saved}
+    await adapter.update_memory(
+        "m1", "edited fact", user_id="bob", metadata={"custom_metadata": {"reviewed": True}}
+    )
+    updated = {**saved, **client.update.call_args.kwargs["metadata"]}
+    assert _decode(updated) == {"source": "sdk", "reviewed": True}
+
+
+async def test_reconfirming_a_legacy_flat_record_keeps_its_half_life(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Records saved before the ``custom_metadata`` mirror hold trust flat only."""
+    from datetime import datetime, timedelta, timezone
+
+    from headroom.proxy.memory_rank_policy import memory_trust_score, trust_metadata_for_update
+
+    adapter, client = _mocked_adapter(monkeypatch)
+    legacy = {
+        "importance": 0.5,
+        "session_id": None,
+        "entities": [],
+        "confidence": 0.9,
+        "decay_half_life_days": 7.0,
+    }
+    client.get.return_value = {"id": "m1", "memory": "fact", "user_id": "bob", "metadata": legacy}
+
+    asserted_at = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    trust = trust_metadata_for_update(previous=legacy, args={"confidence": 0.8}, now=asserted_at)
+    await adapter.update_memory("m1", "edited fact", user_id="bob", metadata=trust)
+
+    decoded = _decode({**legacy, **client.update.call_args.kwargs["metadata"]})
+    assert decoded["decay_half_life_days"] == 7.0
+    assert "importance" not in decoded
+    later = asserted_at + timedelta(days=7)
+    assert memory_trust_score(metadata=decoded, now=later) == pytest.approx(0.4)
