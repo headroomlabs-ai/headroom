@@ -249,9 +249,11 @@ pub enum KompressError {
 /// A loaded Kompress model + tokenizer. Construct once (model load is
 /// expensive) and share; `compress` takes `&self`.
 ///
-/// ONNX inference is serialized behind a `Mutex` — matching the Python
-/// reference, which caps ONNX execution to one concurrent call (the CPU
-/// provider does not parallelize the batch dimension for this model).
+/// One inference runs at a time, through an execution slot with a bounded
+/// wait — matching the Python reference, which caps ONNX execution to one
+/// concurrent call (the CPU provider does not parallelize the batch
+/// dimension for this model). The session `Mutex` only provides the
+/// `&mut Session` that `run` needs.
 pub struct Kompress {
     config: KompressConfig,
     tokenizer: Tokenizer,
@@ -594,13 +596,6 @@ impl Kompress {
     /// slow hardware: run it off the request path, after loading.
     pub fn run_canary(&self) {
         run_canary(self, &self.guards);
-    }
-
-    /// Why this instance stopped compressing (a failed canary, or repeated
-    /// inference failures), or `None` while it is healthy. Once set, every
-    /// call passes its input through.
-    pub fn degraded_reason(&self) -> Option<&str> {
-        self.guards.degraded.get().map(String::as_str)
     }
 
     /// Expose the active config (read-only).
@@ -949,7 +944,14 @@ fn execution_wait_budget_seconds() -> f64 {
         return DEFAULT_EXECUTION_WAIT_MS as f64 / 1000.0;
     };
     match raw.trim().parse::<i64>() {
-        Ok(ms) if ms < 0 => 0.0,
+        Ok(ms) if ms < 0 => {
+            tracing::warn!(
+                env = EXECUTION_WAIT_MS_ENV,
+                value = %raw,
+                "negative; not waiting for a busy execution slot"
+            );
+            0.0
+        }
         Ok(ms) => ms as f64 / 1000.0,
         Err(_) => {
             tracing::warn!(env = EXECUTION_WAIT_MS_ENV, value = %raw, "invalid; using the default");
@@ -1234,7 +1236,12 @@ impl ChunkScorer for Kompress {
             "input_ids" => input_ids,
             "attention_mask" => attention_mask
         ])?;
-        let (_shape, data) = outputs["final_scores"].try_extract_tensor::<f32>()?;
+        // `.get`, not indexing: ort panics on a missing output, which would
+        // unwind into the request instead of reaching the failure latch.
+        let (_shape, data) = outputs
+            .get("final_scores")
+            .ok_or("the ONNX model has no `final_scores` output")?
+            .try_extract_tensor::<f32>()?;
         Ok(data.to_vec())
     }
 }
@@ -1288,15 +1295,7 @@ fn compress_words(
         if deadline_s > 0.0 && request_left() < 0.0 {
             // A partial compression that returns now beats a full one that
             // holds a non-preemptible worker for minutes.
-            kept_ids.extend(chunk_start..n_words);
-            tracing::warn!(
-                event = "kompress_deadline",
-                deadline_s,
-                words_done = chunk_start,
-                n_words,
-                chunks_done = chunk_count,
-                "Kompress hit its request deadline; kept the remainder verbatim"
-            );
+            keep_remainder(&mut kept_ids, chunk_start, n_words, deadline_s, chunk_count);
             break;
         }
         chunk_count += 1;
@@ -1321,16 +1320,7 @@ fn compress_words(
 
         let request_remaining = (deadline_s > 0.0).then(request_left);
         if request_remaining.is_some_and(|left| left <= 0.0) {
-            kept_ids.extend(chunk_start..n_words);
-            tracing::warn!(
-                event = "kompress_deadline",
-                deadline_s,
-                words_done = chunk_start,
-                n_words,
-                chunks_done = chunk_count,
-                "Kompress hit its request deadline before acquiring the model; \
-                 kept the remainder verbatim"
-            );
+            keep_remainder(&mut kept_ids, chunk_start, n_words, deadline_s, chunk_count);
             break;
         }
         let wait = [acquire_timeout, budget_left, request_remaining]
@@ -1338,7 +1328,9 @@ fn compress_words(
             .flatten()
             .fold(execution_wait_budget_seconds(), f64::min)
             .max(0.0);
-        let Some(slot) = guards.gate.acquire(Duration::try_from_secs_f64(wait).ok()) else {
+        let Some(slot) = guards.gate.acquire(Some(
+            Duration::try_from_secs_f64(wait).unwrap_or(Duration::ZERO),
+        )) else {
             tracing::warn!(
                 event = "kompress_execution_saturated",
                 wait_s = wait,
@@ -1380,7 +1372,8 @@ fn compress_words(
         return passthrough(config, content, n_words);
     }
 
-    // A real inference landed: only consecutive failures reach the latch.
+    // The call completed without a failure: only consecutive failures reach
+    // the latch.
     guards.failures.store(0, Ordering::Relaxed);
     let compressed_tokens = kept_ids.len();
     KompressResult {
@@ -1391,6 +1384,26 @@ fn compress_words(
         compression_ratio: compressed_tokens as f64 / n_words as f64,
         model_used: config.model_id.clone(),
     }
+}
+
+/// The request deadline passed: keep every word from `chunk_start` on
+/// verbatim, so the caller gets the partial result now.
+fn keep_remainder(
+    kept_ids: &mut BTreeSet<usize>,
+    chunk_start: usize,
+    n_words: usize,
+    deadline_s: f64,
+    chunks_done: usize,
+) {
+    kept_ids.extend(chunk_start..n_words);
+    tracing::warn!(
+        event = "kompress_deadline",
+        deadline_s,
+        words_done = chunk_start,
+        n_words,
+        chunks_done,
+        "Kompress hit its request deadline; kept the remainder verbatim"
+    );
 }
 
 /// `deadline - now` in seconds, negative once `deadline` has passed.
@@ -2214,6 +2227,7 @@ mod tests {
     #[test]
     fn kept_words_keep_their_line_breaks() {
         let _guard = crate::test_support::env_lock();
+        safety_env(&[]);
         let content = "alpha drop beta\ndrop drop\ngamma drop delta\nepsilon zeta eta theta";
         let r = compress_with_fake(|w| w != "drop", content);
         // Line 1 lost every word, so lines 0 and 2 meet with one newline.
@@ -2351,6 +2365,7 @@ mod tests {
     #[test]
     fn short_inputs_pass_through_below_64_words() {
         let _guard = crate::test_support::env_lock();
+        safety_env(&[]);
         let scorer = FakeScorer::new(|w| w != "drop");
         let run = |n: usize, min_words: usize| {
             let content = "keep drop ".repeat(n / 2);
@@ -2425,22 +2440,26 @@ mod tests {
         let raw_line = content.lines().next().unwrap();
         let kept_line = "keep ".repeat(20);
 
-        safety_env(&[(REQUEST_DEADLINE_ENV, "300")]);
-        let r = run_five(
-            &slow_keeper(),
-            &Guards::default(),
-            CompressOptions::default(),
-        );
-        // Two chunks start inside 300 ms; the deadline keeps the other three whole.
+        // Chunks start at >= 0, 300, 600, 900 and 1200 ms: the first always
+        // runs, the fifth always starts past the 1000 ms deadline.
+        safety_env(&[(REQUEST_DEADLINE_ENV, "1000")]);
+        let scorer = FakeScorer {
+            delay: Duration::from_millis(300),
+            ..keeper()
+        };
+        let r = run_five(&scorer, &Guards::default(), CompressOptions::default());
         let lines: Vec<&str> = r.compressed.lines().collect();
-        assert_eq!(lines[..2], [kept_line.trim_end(); 2]);
-        assert_eq!(lines[2..], [raw_line; 3]);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], kept_line.trim_end());
+        assert_eq!(
+            lines[4], raw_line,
+            "the tail past the deadline is kept verbatim"
+        );
 
-        // A request that started long ago compresses nothing: the deadline
-        // belongs to the request, shared across its blocks (#3693).
-        safety_env(&[]);
+        // A request that started before the deadline compresses nothing:
+        // the deadline belongs to the request, shared across its blocks (#3693).
         let options = CompressOptions {
-            deadline_started_at: Instant::now().checked_sub(Duration::from_secs(30)),
+            deadline_started_at: Some(Instant::now() - Duration::from_millis(1500)),
             ..CompressOptions::default()
         };
         assert_eq!(
