@@ -1759,7 +1759,9 @@ fn opens_body(line: &str, body: Node) -> bool {
         return false;
     }
     let rest = line[col + 1..].trim();
-    rest.starts_with("//")
+    // A `\`-continued line comment runs onto the next row, which the
+    // statement walker (skipping comments) would not emit.
+    (rest.starts_with("//") && !rest.ends_with('\\'))
         || (rest.starts_with("/*") && rest.ends_with("*/") && rest.matches("*/").count() == 1)
 }
 
@@ -1866,6 +1868,60 @@ impl<'a> Ctx<'a> {
         format!("{}\n", texts.join("\n"))
     }
 
+    /// Python root `child` (a definition, possibly decorated): records a
+    /// function's name, and for a class reports whether it names an earlier
+    /// root function at definition time, or rebinds one's name.
+    fn class_needs_earlier_function(
+        &self,
+        child: Node,
+        root_functions: &mut std::collections::HashSet<&'a str>,
+    ) -> bool {
+        let definition = if self.lang.decorator_node == Some(child.kind()) {
+            child.child_by_field_name("definition")
+        } else {
+            Some(child)
+        };
+        let Some(definition) = definition else {
+            return false;
+        };
+        let name = definition
+            .child_by_field_name("name")
+            .map(|n| self.node_text(n));
+        if self.lang.is_function(definition.kind()) {
+            root_functions.extend(name);
+            return false;
+        }
+        if !self.lang.is_class(definition.kind()) || root_functions.is_empty() {
+            return false;
+        }
+        if name.is_some_and(|n| root_functions.contains(n)) {
+            return true;
+        }
+        let mut names = std::collections::HashSet::new();
+        self.definition_time_names(child, &mut names);
+        names.iter().any(|n| root_functions.contains(n))
+    }
+
+    /// Identifiers evaluated when `node` is defined: everything except the
+    /// bodies of functions (which run when called).
+    fn definition_time_names(&self, node: Node, out: &mut std::collections::HashSet<&'a str>) {
+        if node.kind() == "identifier" {
+            out.insert(self.node_text(node));
+            return;
+        }
+        let deferred = if self.lang.is_function(node.kind()) {
+            node.child_by_field_name("body").map(|b| b.id())
+        } else {
+            None
+        };
+        let mut cursor = node.walk();
+        for c in node.children(&mut cursor) {
+            if Some(c.id()) != deferred {
+                self.definition_time_names(c, out);
+            }
+        }
+    }
+
     fn is_declaration(&self, kind: &str) -> bool {
         self.lang.is_function(kind)
             || self.lang.is_class(kind)
@@ -1889,9 +1945,17 @@ impl<'a> Ctx<'a> {
         let first_captured = captured.iter().map(|r| r.0).min();
         let mut saw_top_level_code = false;
         let mut demoted: Vec<usize> = Vec::new();
+        // Python functions seen so far at the root. Classes are assembled
+        // before functions, so a class that uses one of them while it is
+        // being defined (decorator, base, class attribute, default) would
+        // run before the function exists.
+        let mut root_functions: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
             if captured.contains(&(child.start_byte(), child.end_byte())) {
+                if is_python && self.class_needs_earlier_function(child, &mut root_functions) {
+                    structure.reorder_unsafe = true;
+                }
                 if is_python && saw_top_level_code {
                     // Python runs top-level statements in order: an import
                     // after executable code stays in place, not hoisted.
@@ -3036,5 +3100,67 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
         let r = eager().compress_with(&code, Some("python"), "");
         assert_eq!(r.compressed, code);
+    }
+
+    #[test]
+    fn python_class_using_an_earlier_function_is_returned_unchanged() {
+        // Classes are assembled before functions; `@register` would run
+        // before `register` exists.
+        let code = format!(
+            "def register(cls):\n    return cls\n\n# Public handlers\n\n@register\nclass Handler:\n    pass\n\n{}",
+            long_python_fn("helper")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        // A class that uses no earlier function still compresses.
+        let code = format!(
+            "def register(cls):\n    return cls\n\nclass Handler:\n    pass\n\n{}",
+            long_python_fn("helper")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_ne!(r.compressed, code);
+    }
+
+    #[test]
+    fn continued_comment_on_the_brace_row_keeps_statements_executable() {
+        let body: String = (0..10).map(|i| format!("    out[{i}] = {i};\n")).collect();
+        let code = format!(
+            "void run(int *out)\n{{ // setup \\\n   continues here\n    *out = 1;\n{body}}}\n"
+        );
+        let r = eager().compress_with(&code, Some("c"), "");
+        // Either unchanged, or `*out = 1;` is still on a code row.
+        if r.compressed != code {
+            assert!(
+                r.compressed.contains("continues here\n    *out = 1;"),
+                "{}",
+                r.compressed
+            );
+        }
+    }
+
+    #[test]
+    fn python_recovery_spends_at_most_its_parse_budget() {
+        // In the recovery pass every changed definition costs one module
+        // parse; past the budget a definition keeps its original text.
+        for (n, compressed) in [
+            (MAX_RECOVERY_PARSES, MAX_RECOVERY_PARSES),
+            (MAX_RECOVERY_PARSES + 1, MAX_RECOVERY_PARSES),
+        ] {
+            let code: String = (0..n)
+                .map(|i| format!("{}\n", long_python_fn(&format!("f{i}"))))
+                .collect();
+            let (out, _, _) = eager()
+                .compress_with_ast(&code, CodeLanguage::Python, "", true)
+                .expect("parses");
+            assert_eq!(out.matches("lines omitted").count(), compressed, "n={n}");
+            if n > MAX_RECOVERY_PARSES {
+                // The last definition is past the budget and stays whole.
+                assert!(out.contains(
+                    &long_python_fn(&format!("f{}", n - 1))
+                        .trim_end()
+                        .to_string()
+                ));
+            }
+        }
     }
 }
