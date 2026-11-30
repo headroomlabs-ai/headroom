@@ -132,6 +132,11 @@ class ReadMaturationManager:
         """Session state as JSON, for ``SessionTrackerStore.save_state``."""
         return {
             "matured": {k: [m.marker, m.ccr_hash] for k, m in self._matured.items()},
+            # Unused now. Still written, empty, because a process from before
+            # they were dropped requires both keys and otherwise rejects the
+            # whole state file, not only this conversation.
+            "booked": [],
+            "deltas": {},
         }
 
     @staticmethod

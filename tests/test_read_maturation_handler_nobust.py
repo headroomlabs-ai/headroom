@@ -629,6 +629,10 @@ def test_a_replayed_marker_counts_every_turn_but_is_new_input_once(monkeypatch):
         f"replay turns stopped counting the marker: matured turn saved {saved[first]}, "
         f"replay turns saved {replays}"
     )
+    matured_as_new_input = fresh[first] - (fresh[first - 1] if first else 0)
+    assert matured_as_new_input >= saved[first] * 0.8, (
+        f"the maturing turn was not booked as compression of new input: {fresh}"
+    )
     assert fresh[-1] - fresh[first] < saved[first] * 0.2, (
         f"replay turns were booked as compression of new input again: {fresh}"
     )

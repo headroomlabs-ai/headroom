@@ -559,9 +559,14 @@ def test_read_maturation_state_survives_a_restart(tmp_path: Path) -> None:
     assert adopted._matured == manager._matured
 
 
-def test_read_maturation_state_from_an_older_process_still_loads() -> None:
-    """Older processes wrote ``booked`` and ``deltas`` beside ``matured``."""
+def test_read_maturation_state_loads_across_the_removal_of_its_debt_keys() -> None:
+    """Older processes wrote ``booked`` and ``deltas`` beside ``matured`` and
+    require both to load a state file, so they are still written, empty."""
+    from headroom.config import ReadMaturationConfig
     from headroom.transforms.read_maturation import ReadMaturationManager
+
+    exported = ReadMaturationManager(ReadMaturationConfig(enabled=True)).export_state()
+    assert (exported["booked"], exported["deltas"]) == ([], {})
 
     legacy = {"matured": {"toolu_r00": ["[marker]", "abc"]}, "booked": ["toolu_r00"], "deltas": {}}
     assert ReadMaturationManager.validate_state(legacy) == {
