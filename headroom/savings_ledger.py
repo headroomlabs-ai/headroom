@@ -255,17 +255,17 @@ def _price_event(
         bases: list[str] = []
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
-        for tokens, region, earns, priced_mix in (
-            (compression, Region.LIVE_ZONE, True, mix),
-            (tool_schema, Region.PREFIX, True, mix),
-            (replayed, Region.PREFIX, mix.has_signal(), mix.with_prefix_tokens(replayed)),
+        for tokens, region, earns in (
+            (compression, Region.LIVE_ZONE, True),
+            (tool_schema, Region.PREFIX, True),
+            (replayed, Region.HISTORY, mix.has_signal()),
         ):
             if tokens <= 0:
                 continue
             priced = price_savings(
                 tokens,
                 model=model,
-                mix=priced_mix,
+                mix=mix,
                 region=region,
                 provider=provider,
                 fallback_rate_per_token=fallback_rate,
@@ -438,6 +438,10 @@ def record_savings_event(
             # caller did not pin `cost_usd` itself.
             if cost_usd is None:
                 event["cost_usd"] = round(list_usd, 6)
+    elif replayed:
+        # No breakdown, so the replayed share earns nothing. Say so on the
+        # event, or readers fall back to its list price.
+        event["cost_effective_usd"] = round(cost * (saved - replayed) / saved, 6)
 
     if not _paths.persistence_allowed("savings ledger"):
         return False

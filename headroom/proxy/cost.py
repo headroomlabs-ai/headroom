@@ -1240,19 +1240,16 @@ class CostTracker:
             self._saved_write_1h_by_tier[wkey] = self._saved_write_1h_by_tier.get(wkey, 0.0) + c_w1h
             self._saved_list_by_tier[wkey] = self._saved_list_by_tier.get(wkey, 0.0) + c_list
         if replayed_saved > 0 and billed_prompt > 0:
-            # Had they stayed, a warm request would have read them from cache
-            # on top of what it did read (see ``CacheMix.with_prefix_tokens``).
             r_read, r_w5m, r_w1h, r_list = _bucket_by_cache_mix(
                 replayed_saved,
-                cache_read_tokens=cache_read_tokens
-                + (replayed_saved if cache_read_tokens > 0 else 0),
+                cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=write_eff,
                 cache_write_5m_tokens=write_5m_eff,
                 cache_write_1h_tokens=write_1h_eff,
                 uncached_tokens=uncached_tokens,
-                region="prefix",
+                region="history",
             )
-            rkey = (key, long_context)
+            rkey = (key, long_context or crossed)
             for bucket, part in (
                 (self._saved_read_by_tier, r_read),
                 (self._saved_write_5m_by_tier, r_w5m),
@@ -1314,7 +1311,7 @@ class CostTracker:
                 model,
                 long_context=long_context,
                 tokens_saved=fresh_saved,
-                replayed_saved=replayed_saved if billed_prompt > 0 else 0,
+                replayed_saved=replayed_saved,
                 tokens_sent=tokens_sent,
                 cache_read=cache_read_tokens,
                 write=write_eff,
@@ -1598,7 +1595,7 @@ class CostTracker:
                 )
             else:
                 self._folded_input_usd += tokens_sent * uncached_price
-            self._folded_savings_usd += tokens_saved * uncached_price
+            self._folded_savings_usd += (tokens_saved + replayed_saved) * uncached_price
         out_price = self._get_output_price(model, long_context=long_context)
         if out_price:
             self._folded_output_usd += max(0, output) * out_price
@@ -1617,15 +1614,15 @@ class CostTracker:
             ca = self._get_cache_prices(model, long_context=long_context, for_billing=False)
             if ca:
                 self._folded_cache_aware_savings_usd += c5 * ca[1] + c1 * ca[2] + cl * ca[3]
-        if replayed_saved > 0:
+        if replayed_saved > 0 and cache_read + write + uncached > 0:
             rd, r5, r1, rl = _bucket_by_cache_mix(
                 replayed_saved,
-                cache_read_tokens=cache_read + (replayed_saved if cache_read > 0 else 0),
+                cache_read_tokens=cache_read,
                 cache_write_tokens=write,
                 cache_write_5m_tokens=write_5m,
                 cache_write_1h_tokens=write_1h,
                 uncached_tokens=uncached,
-                region="prefix",
+                region="history",
             )
             rp = self._get_cache_prices(model, long_context=long_context, for_billing=False)
             if rp:

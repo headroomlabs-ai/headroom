@@ -9,6 +9,7 @@ the ledger read 20-30x above the bill (#5092).
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -58,11 +59,41 @@ def test_a_cold_turn_prices_replayed_tokens_as_the_re_write() -> None:
     assert _usd(1_000, **COLD) == pytest.approx(_usd(0, novel=1_000, **COLD))
 
 
-def test_replay_larger_than_the_reads_is_still_priced_as_reads() -> None:
-    """Had the removed content stayed, the request would have read it from
-    cache too: the reads it did report are not a cap on it."""
-    small = {"cache_read_tokens": 20_000, "cache_write_1h_tokens": 2_000}
+def test_replay_is_read_from_cache_as_often_as_the_request_was() -> None:
+    """Only the head of the prompt was still cached (a quarter of it), so a
+    quarter of the replayed share is a read and the rest is the re-write."""
+    partial = {"cache_read_tokens": 30_000, "cache_write_1h_tokens": 90_000}
+    warm = {"cache_read_tokens": 120_000}
+    cold = {"cache_write_1h_tokens": 120_000}
+    expected = 0.25 * _usd(1_000, **warm) + 0.75 * _usd(1_000, **cold)
+    assert _usd(1_000, **partial) == pytest.approx(expected)
+
+
+def test_the_reads_a_request_reported_do_not_cap_the_replayed_share() -> None:
+    small = {"cache_read_tokens": 20_000}
     assert _usd(50_000, **small) == pytest.approx(50 * _usd(1_000, **small))
+
+
+def test_a_ledger_event_with_no_breakdown_does_not_fall_back_to_list(tmp_path: Any) -> None:
+    """With no cache breakdown the replayed share earns nothing, and the
+    reader must not credit its list price instead."""
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    for replayed in (0, 750):
+        record_savings_event(
+            tokens_before=11_000,
+            tokens_after=10_000,
+            model=MODEL,
+            source="proxy",
+            saved_replayed=replayed,
+            path=path,
+        )
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert rows[1]["cost_effective_usd"] == pytest.approx(rows[0]["cost_usd"] / 4, abs=1e-6)
+    assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(
+        rows[0]["cost_usd"] * 1.25, abs=1e-6
+    )
 
 
 def test_no_cache_breakdown_earns_nothing_for_replayed_tokens() -> None:

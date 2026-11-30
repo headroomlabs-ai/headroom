@@ -566,10 +566,10 @@ def estimate_request_savings_usd(
 
     * ``compression`` — live-zone content, which was never a cache read.
       ``replayed_tokens_saved`` is the share of ``compression_tokens_saved``
-      that an earlier turn of the same conversation already removed. It would
-      have sat in the cached prefix, so it is priced there against this
-      request's own cache mix. With no mix it earns nothing, because a read
-      cannot be told from a re-write.
+      that an earlier turn of the same conversation already removed. It is
+      priced as conversation history against this request's own cache mix: a
+      read to the extent the request was read from cache. With no mix it earns
+      nothing, because a read cannot be told from a re-write.
     * ``tool_schema`` — prefix content, which on a warm turn was *entirely* a
       cache read.
 
@@ -619,13 +619,11 @@ def estimate_request_savings_usd(
         not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
-    def _price(
-        tokens: Any, region: Region, *, long_tier: bool, priced_mix: CacheMix = mix
-    ) -> PricedSavings:
+    def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
         return price_savings(
             max(_coerce_int(tokens), 0),
             model=model,
-            mix=priced_mix,
+            mix=mix,
             region=region,
             long_context=long_tier,
             provider=provider,
@@ -640,12 +638,9 @@ def estimate_request_savings_usd(
         compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
     tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
-    replayed = _price(
-        replayed_tokens,
-        Region.PREFIX,
-        long_tier=long_context,
-        priced_mix=mix.with_prefix_tokens(replayed_tokens),
-    )
+    # Same tier as the fresh share: the uncompressed prompt would have carried
+    # both across the threshold.
+    replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)
     compression_usd = compression.usd + (replayed.usd if mix.has_signal() else 0.0)
     if crossed:
         compression_usd += long_context_premium_avoided_usd(
