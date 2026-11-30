@@ -1942,8 +1942,9 @@ class CodeAwareCompressor(Transform):
                 for name, length in lengths_before.items():
                     del getattr(structure, name)[length:]
                 del captured_byte_ranges[captured_before:]
-                for start in list(import_entries)[imports_before:]:
-                    del import_entries[start]
+                # Dicts keep insertion order, so the visit's entries are last.
+                while len(import_entries) > imports_before:
+                    import_entries.popitem()
             elif lang_config.source_ordered:
                 # Whatever this root node added to the buckets is its text.
                 for name in list_fields:
@@ -2047,7 +2048,7 @@ class CodeAwareCompressor(Transform):
         # Use line-based slicing from original code (not byte offsets) to
         # preserve indentation. This is critical for nested definitions
         # (methods inside classes).
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
         node_lines = _get_exact_node_lines(node, code_lines)
         node_text = "\n".join(node_lines)
@@ -2345,7 +2346,7 @@ class CodeAwareCompressor(Transform):
         indentation for each method's omitted-body comment.
         """
         # Use line-based extraction to preserve indentation
-        code_lines = code.split("\n")
+        code_lines = _code_lines(code)
         start_row = node.start_point[0]
         node_lines = _get_node_lines(node, code_lines)
 
@@ -2887,9 +2888,44 @@ class CodeAwareCompressor(Transform):
 # =========================================================================
 
 
+_source_cache = threading.local()
+
+
+def _code_bytes(code: str) -> bytes:
+    """Return the UTF-8 bytes of ``code``, encoding each source string once.
+
+    Tree-sitter offsets are byte offsets, so every node slice needs the
+    encoded file. Encoding it per slice made extraction quadratic in file
+    size. One entry per thread, keyed on the string's identity (the entry
+    holds the string, so its id can't be reused while cached): a different
+    string, even an equal one, is simply encoded again.
+    """
+    entry: tuple[str, bytes] | None = getattr(_source_cache, "entry", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    encoded = code.encode("utf-8")
+    _source_cache.entry = (code, encoded)
+    return encoded
+
+
+def _code_lines(code: str) -> list[str]:
+    """Return ``code.split("\\n")``, splitting each source string once.
+
+    Each function and class body used to split the whole file again, which
+    was quadratic in the number of definitions. Cached like `_code_bytes`.
+    Callers must not modify the list (the line helpers copy before editing).
+    """
+    entry: tuple[str, list[str]] | None = getattr(_source_cache, "lines", None)
+    if entry is not None and entry[0] is code:
+        return entry[1]
+    lines = code.split("\n")
+    _source_cache.lines = (code, lines)
+    return lines
+
+
 def _slice_code_bytes(code: str, start_byte: int, end_byte: int) -> str:
     """Extract source text using tree-sitter UTF-8 byte offsets."""
-    return code.encode("utf-8")[start_byte:end_byte].decode("utf-8")
+    return _code_bytes(code)[start_byte:end_byte].decode("utf-8")
 
 
 def _get_node_text(node: Any, code: str) -> str:

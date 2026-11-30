@@ -122,5 +122,8 @@ def test_crlf_blank_lines_between_declarations_are_kept():
     lf = _compress(code, "typescript").compressed
     crlf = _compress(code.replace("\n", "\r\n"), "typescript").compressed
 
+    # The input already has two blank lines, so also check that the method
+    # body was compressed: returning the input unchanged must fail.
+    assert len(lf) < len(code) // 2, lf
     assert lf.count("\n\n") == 2, lf
-    assert crlf.replace("\r", "").count("\n\n") == 2, crlf
+    assert crlf.replace("\r", "") == lf, crlf
