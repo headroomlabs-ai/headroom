@@ -48,16 +48,17 @@ pub const STRATEGY_CSV_SCHEMA: &str = "csv_schema";
 /// decodes back to exactly the parsed items and is shorter than `text`.
 /// Opaque-blob markers are off (nothing may need retrieval), and a number
 /// with 16 or more digits declines the whole input: it may not survive
-/// the f64 parse the comparison rests on.
+/// the f64 parse the comparison rests on. So does an object that repeats
+/// a key: the parse keeps only its last value.
 pub fn csv_schema_table(text: &str) -> Option<String> {
     use crate::transforms::smart_crusher::compaction::{
-        ClassifyConfig, CompactConfig, CompactionStage,
+        keys_are_unique, ClassifyConfig, CompactConfig, CompactionStage,
     };
     let long_number = text
         .as_bytes()
         .split(|b| !b.is_ascii_digit())
         .any(|run| run.len() >= 16);
-    if long_number {
+    if long_number || !keys_are_unique(text) {
         return None;
     }
     let items: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
@@ -109,6 +110,18 @@ pub fn lossless_pass(text: &str, content_type: ContentType) -> LosslessPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_schema_table_declines_a_repeated_key() {
+        let rows: Vec<String> = (0..8)
+            .map(|i| format!(r#"{{"id":{i},"name":"user_{i}","ok":true}}"#))
+            .collect();
+        assert!(csv_schema_table(&format!("[{}]", rows.join(","))).is_some());
+        let dup: Vec<String> = (0..8)
+            .map(|i| format!(r#"{{"id":{i},"name":"old","ok":true,"\u006eame":"user_{i}"}}"#))
+            .collect();
+        assert_eq!(csv_schema_table(&format!("[{}]", dup.join(","))), None);
+    }
 
     #[test]
     fn chains_normalisation_and_folds() {

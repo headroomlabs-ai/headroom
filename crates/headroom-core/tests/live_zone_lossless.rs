@@ -159,6 +159,33 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     );
     assert_eq!(table.unwrap().matches(key.as_str()).count(), 1);
 
+    //    The same array with a key repeated in each row: the parsed rows
+    //    keep only the last value, so no table may ship; every value
+    //    reaches the provider.
+    let dup_rows: Vec<String> = (0..3)
+        .map(|i| {
+            format!(
+                "{{\"{key}\":\"old {i}\",\"{key}\":\"{}\"}}",
+                format!("value {i} ").repeat(13)
+            )
+        })
+        .collect();
+    let dup_array = format!("[{}]", dup_rows.join(","));
+    assert!(dup_array.len() > 512);
+    let (dup_out, action) = run(&dup_array, &InMemoryCcrStore::new());
+    assert!(
+        !matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "csv_schema" | "smart_crusher",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    let dup_out = dup_out.unwrap_or(dup_array);
+    assert!((0..3).all(|i| dup_out.contains(&format!("old {i}"))));
+
     // 7. The kill switch turns every lossless reformat off.
     std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
     let (off_content, action) = run(&text, &InMemoryCcrStore::new());
