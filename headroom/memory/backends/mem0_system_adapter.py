@@ -125,6 +125,9 @@ class Mem0SystemAdapter:
             mem0_metadata["relationships"] = relationships
         if metadata:
             mem0_metadata.update(metadata)
+            # Mem0Backend's search reads caller metadata from ``custom_metadata``
+            # only, so mirror it there or search never sees it (e.g. trust).
+            mem0_metadata["custom_metadata"] = dict(metadata)
 
         # Call Mem0's add() directly - it extracts facts via LLM
         result = await asyncio.to_thread(
@@ -266,7 +269,8 @@ class Mem0SystemAdapter:
             new_content: New content to replace existing.
             reason: Reason for the update (for audit trail).
             user_id: User ID for validation (optional).
-            metadata: Overlaid onto the stored payload's metadata by mem0.
+            metadata: Overlaid onto the stored metadata, including the
+                ``custom_metadata`` copy that search reads.
 
         Returns:
             The updated Memory object.
@@ -303,7 +307,13 @@ class Mem0SystemAdapter:
         try:
             update_kwargs: dict[str, Any] = {"memory_id": memory_id, "data": new_content}
             if metadata:
-                update_kwargs["metadata"] = metadata
+                # Mem0 merges top-level keys only, so overlay ``custom_metadata``
+                # (what search reads) ourselves, as on save.
+                existing_custom = (existing_data.get("metadata") or {}).get("custom_metadata")
+                update_kwargs["metadata"] = {
+                    **metadata,
+                    "custom_metadata": {**(existing_custom or {}), **metadata},
+                }
             await asyncio.to_thread(client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e

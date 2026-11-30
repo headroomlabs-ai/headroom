@@ -215,6 +215,34 @@ def test_trust_metadata_for_update_leaves_a_legacy_memory_unscored() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"decay_half_life_days": 7}, {"decay_half_life_days": 7.0}),
+        ({"verification": []}, {"verification": []}),
+        ({"verification": ["test_pass"]}, {"verification": ["test_pass"]}),
+    ],
+)
+def test_trust_metadata_for_update_keeps_an_unscored_memory_unscored_without_confidence(
+    args: dict[str, object], expected: dict[str, object]
+) -> None:
+    # No confidence before and none given: store the fields like memory_save
+    # would, but never invent a confidence 0 that a positive min_trust would hide.
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    trust = trust_metadata_for_update(previous={"source_agent": "codex"}, args=args, now=now)
+    assert trust == expected
+    assert memory_trust_score(metadata=trust, now=now) is None
+
+
+def test_trust_metadata_for_update_scores_an_unscored_memory_given_confidence() -> None:
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    assert trust_metadata_for_update(previous={}, args={"confidence": 0.7}, now=now) == {
+        "confidence": 0.7,
+        "verification": [],
+        "trust_asserted_at_utc": now.isoformat(),
+    }
+
+
 def test_trust_metadata_for_update_resets_an_inherited_trust() -> None:
     now = datetime(2026, 5, 31, tzinfo=_UTC)
     previous = {

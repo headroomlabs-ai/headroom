@@ -95,3 +95,58 @@ async def test_delete_is_refused_unless_the_owner_is_confirmed(
     client.get.return_value = {"id": "m1", "memory": "x", "user_id": "bob"}
     assert await adapter.delete_memory("m1", user_id="bob") is True
     client.delete.assert_called_once_with(memory_id="m1")
+
+
+async def test_trust_metadata_reaches_the_custom_metadata_that_search_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mem0Backend's search decodes caller metadata from ``custom_metadata`` only.
+
+    Save and update must mirror caller metadata there, or trust written through
+    this adapter is invisible to ``memory_trust_score`` and ``min_trust``.
+    """
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    from headroom.memory.backends.mem0 import Mem0Backend
+    from headroom.proxy.memory_rank_policy import memory_trust_score
+
+    client = MagicMock()
+    client.add.return_value = {"results": [{"id": "m1", "memory": "fact"}]}
+    backend = MagicMock()
+    backend._ensure_client = AsyncMock(return_value=client)
+    monkeypatch.setattr(mem0_system_adapter, "Mem0Backend", lambda config: backend)
+    with pytest.warns(DeprecationWarning):
+        adapter = mem0_system_adapter.Mem0SystemAdapter()
+
+    await adapter.save_memory(
+        content="fact",
+        user_id="bob",
+        importance=0.5,
+        metadata={"source": "sdk", "confidence": 0.9, "verification": ["test_pass"]},
+    )
+    saved = client.add.call_args.kwargs["metadata"]
+    assert saved["custom_metadata"] == {
+        "source": "sdk",
+        "confidence": 0.9,
+        "verification": ["test_pass"],
+    }
+
+    client.get.return_value = {
+        "id": "m1",
+        "memory": "fact",
+        "user_id": "bob",
+        "metadata": {**saved},
+    }
+    reset = {"confidence": 0.0, "verification": []}
+    await adapter.update_memory("m1", "edited fact", user_id="bob", metadata=reset)
+    updated = client.update.call_args.kwargs["metadata"]
+    assert updated["custom_metadata"] == {"source": "sdk", **reset}
+
+    # Decode the stored payload the way Mem0Backend's search does.
+    decoded = Mem0Backend._mem0_result_to_memory(
+        object.__new__(Mem0Backend),
+        {"id": "m1", "memory": "edited fact", "user_id": "bob", "metadata": updated},
+    )
+    now = datetime.now(timezone.utc)
+    assert memory_trust_score(metadata=decoded.metadata, now=now) == 0.0

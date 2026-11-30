@@ -159,14 +159,15 @@ def trust_metadata_for_update(
     restating ``confidence``/``verification`` reconfirms the new content and
     restarts its decay clock at ``trust_asserted_at_utc``, while omitting them
     resets the version to confidence 0 with no evidence. A memory that was never
-    scored stays unscored. An omitted half-life is inherited from the previous
-    version through the backend's metadata overlay.
+    scored stays unscored until an update supplies a confidence: other fields are
+    stored as given, exactly as ``memory_save`` would. An omitted half-life is
+    inherited from the previous version through the backend's metadata overlay.
 
     Raises ``ValueError`` with a caller-facing message on invalid ``args``.
     """
     given = trust_metadata_from_args(args)
-    if not given and "confidence" not in previous:
-        return {}
+    if "confidence" not in previous and "confidence" not in given:
+        return given
     trust: dict[str, Any] = {
         "confidence": given.get("confidence", 0.0),
         "verification": given.get("verification", []),
