@@ -299,3 +299,45 @@ def test_class_closing_comment_inside_the_class_node_is_kept(language, code, clo
     assert closing_line in out.split("\n"), out
     assert out.count(comment) == 1, out
     assert _valid(out, language), out
+
+
+_MULTILINE_COMMENT = "/* multi\n   line */"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(
+            "export class C {\n" + _TS_METHOD + "} " + _MULTILINE_COMMENT + "\n", id="export-class"
+        ),
+        pytest.param(
+            "class C {\n" + _TS_METHOD + "} " + _MULTILINE_COMMENT + "\n", id="plain-class"
+        ),
+        pytest.param(
+            "export default class Named {\n" + _TS_METHOD + "} " + _MULTILINE_COMMENT + "\n",
+            id="named-default-export",
+        ),
+        pytest.param(
+            "export default class {\n" + _TS_METHOD + "} " + _MULTILINE_COMMENT + "\n",
+            id="anonymous-default-export",
+        ),
+        pytest.param(
+            "export class C {\n"
+            + _TS_METHOD
+            + "} "
+            + _MULTILINE_COMMENT
+            + "\nexport const y = 2;\n",
+            id="export-class-then-export",
+        ),
+    ],
+)
+def test_class_multiline_comment_inside_the_class_node_is_kept(code):
+    # A block comment after the `}` that ends on a later row is inside the
+    # class node when nothing follows it on that row; it is kept once.
+    out = _compress(code, "typescript").compressed
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert out.count(_MULTILINE_COMMENT) == 1, out
+    assert "} " + _MULTILINE_COMMENT in out, out
+    assert _valid(out, "typescript"), out

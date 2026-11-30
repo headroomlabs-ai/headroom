@@ -883,3 +883,23 @@ def test_nested_closing_comment_spanning_rows_is_kept_once(tail):
     assert out.count(comment) == 1, out
     assert ("} " + comment + tail) in out, out
     assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_class_attribute_after_the_body_is_kept(wrap):
+    # `__attribute__((aligned(32)))` after a C++ class body is part of the
+    # class node; dropping it would change the class's layout.
+    closing = "} __attribute__((aligned(32)));"
+    cls = "class S {\n  int a() {\n    int t = 0;\n" + _body("    t += step({i});", 40)
+    cls += "\n    return t;\n  }\n" + closing + "\n"
+    code = ("namespace n {\n" + cls + "}\n" if wrap else cls) + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert "step(30)" not in out, out
+    assert closing in out.split("\n"), out
+    assert out.count("__attribute__") == 1, out
+    assert _valid(out, "cpp"), out
