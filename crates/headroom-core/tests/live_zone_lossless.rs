@@ -1,0 +1,101 @@
+//! The live zone runs lossless reformats before any lossy compressor.
+//!
+//! One test function on purpose: it flips `HEADROOM_LOSSLESS_COMPACTION`,
+//! which every dispatch in this binary reads, so nothing else may run
+//! alongside it.
+
+mod common;
+
+use common::body_with_tool_result;
+use headroom_core::ccr::backends::InMemoryCcrStore;
+use headroom_core::ccr::CcrStore;
+use headroom_core::transforms::live_zone::{
+    compress_anthropic_live_zone_with_ccr, AuthMode, BlockAction, LiveZoneOutcome, DEFAULT_MODEL,
+};
+use headroom_core::transforms::pipeline::reformats::{lossless_pass, LOSSLESS_STRATEGIES};
+use headroom_core::transforms::{detect_content_type, ContentType};
+use serde_json::Value;
+
+/// A coloured install log whose progress lines redraw with `\r` and whose
+/// warnings repeat: every byte the lossless pass removes is invisible or
+/// repeated.
+fn install_log() -> String {
+    let mut s = String::new();
+    for i in 0..120 {
+        s.push_str(&format!("\x1b[32mCollecting\x1b[0m package-{i}\n"));
+        for pct in [10, 40, 70] {
+            s.push_str(&format!("  {pct}% downloading package-{i}.whl\r"));
+        }
+        s.push_str(&format!("  100% downloaded package-{i}.whl\n"));
+    }
+    for _ in 0..40 {
+        s.push_str("\x1b[33mWARNING: retrying connection to the package index\x1b[0m\n");
+    }
+    s
+}
+
+fn run(text: &str, store: &InMemoryCcrStore) -> (Option<String>, BlockAction) {
+    let (body, _) = body_with_tool_result(text);
+    let outcome =
+        compress_anthropic_live_zone_with_ccr(&body, 0, AuthMode::Payg, DEFAULT_MODEL, Some(store))
+            .expect("dispatcher");
+    let (content, manifest) = match outcome {
+        LiveZoneOutcome::Modified { new_body, manifest } => {
+            let v: Value = serde_json::from_str(new_body.get()).unwrap();
+            let content = v["messages"][0]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (Some(content), manifest)
+        }
+        LiveZoneOutcome::NoChange { manifest } => (None, manifest),
+    };
+    (content, common::tool_result_action(&manifest))
+}
+
+#[test]
+fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
+    let text = install_log();
+    let content_type = detect_content_type(&text).content_type;
+    assert_ne!(content_type, ContentType::SourceCode);
+    let expected = lossless_pass(&text, content_type)
+        .best
+        .expect("lossless pass applies");
+
+    // 1. Lossless output, no retrieval marker, nothing stored.
+    let store = InMemoryCcrStore::new();
+    let (content, action) = run(&text, &store);
+    let BlockAction::Compressed { strategy, .. } = action else {
+        panic!("expected Compressed, got {action:?}");
+    };
+    assert!(LOSSLESS_STRATEGIES.contains(&strategy), "{strategy}");
+    let content = content.expect("body modified");
+    assert_eq!(
+        content, expected.0,
+        "live zone ships the lossless pass verbatim"
+    );
+    assert!(!content.contains("<<ccr:"));
+    assert!(!content.contains('\x1b'));
+    assert!(content.contains("100% downloaded package-119.whl\n"));
+    assert!(content.contains("... (repeated 40 times)"));
+    assert_eq!(store.len(), 0);
+
+    // 2. Deterministic: the same input gives the same bytes.
+    assert_eq!(
+        run(&text, &InMemoryCcrStore::new()).0.as_deref(),
+        Some(content.as_str())
+    );
+
+    // 3. The kill switch turns every lossless reformat off.
+    std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
+    let (off_content, action) = run(&text, &InMemoryCcrStore::new());
+    std::env::remove_var("HEADROOM_LOSSLESS_COMPACTION");
+    assert_ne!(off_content.as_deref(), Some(content.as_str()));
+    match action {
+        BlockAction::Compressed { strategy, .. } => {
+            assert!(!LOSSLESS_STRATEGIES.contains(&strategy), "{strategy}")
+        }
+        BlockAction::NoCompressionApplied { .. } | BlockAction::RejectedNotSmaller { .. } => {}
+        other => panic!("unexpected action with the kill switch on: {other:?}"),
+    }
+}

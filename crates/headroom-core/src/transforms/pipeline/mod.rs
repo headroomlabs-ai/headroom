@@ -59,8 +59,11 @@
 //! - [`reformats::TerminalText`] — drops what a terminal never shows
 //!   (colour, titles, `\r` progress redraws); contract: the
 //!   terminal-visible text is identical.
-//! - [`reformats::LineRuns`], [`reformats::SearchHeading`], [`reformats::PathHeading`] — exact,
-//!   self-verified lossless folds.
+//! - [`reformats::LineRuns`], [`reformats::SearchHeading`],
+//!   [`reformats::PathHeading`] — exact, self-verified folds (identical
+//!   line runs, grep rows under their file/directory, path listings under
+//!   their directory). [`reformats::lossless_pass`] chains them; the live
+//!   zone runs it before any lossy compressor.
 //!
 //! Offloads:
 //! - [`offloads::JsonOffload`] — wraps `SmartCrusher` for JSON arrays
