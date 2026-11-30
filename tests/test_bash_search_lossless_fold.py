@@ -229,12 +229,13 @@ def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(pat
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 @pytest.mark.parametrize("path", ["ts=", "worker[", "web-1  | "])
 def test_matches_of_a_file_named_like_a_clock_prefix_survive_the_lossy_router(path, ccr, tokenizer):
-    # Every match reads like a clock (`ts=:10:30:10`); folded under `ts=:` they still
-    # stay out of the lossy search compressor, as on main.
+    # Every match reads like a clock (`ts=:10:30:10`); folded under `ts=` with each row
+    # keeping its ":", they still stay out of the lossy search compressor, as on main.
     text = "".join(f"{path}:{n}:{n % 60:02d}:10 record_{n:03}\n" for n in range(1, 100))
     out, transforms = _route("grep -rn record .", text, ccr, tokenizer)
     assert "router:bash:lossless_search" in transforms
-    assert out.split("\n")[0] == path + ":"
+    assert out.split("\n")[0] == path
+    assert out.split("\n")[1].startswith(":1:")
     assert search_unheading(out, clocks=True) == text
 
 

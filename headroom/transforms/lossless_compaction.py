@@ -98,9 +98,20 @@ _TIMESTAMP_ROW_RE = re.compile(
 # Cut at its first colon, the heading ends in the hour and the rows start at the
 # minute. ``clocks=True`` cuts before the hour where it follows an ISO date, a year
 # or an opener (``[``, ``=``, a quote, or Docker Compose's ``| ``; ``\x22`` is the
-# quote), and keeps any other clock whole.
+# quote). Without one it may be a file and a line (``report14:30:10``), so it is
+# cut as on main.
 _CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[=\x22])$")
 _CLOCK_ROW_RE = re.compile(r"\d{1,2}:[0-5]\d:[0-5]\d(?!\d)")
+
+
+def _opens_a_clock(text: str) -> bool:
+    """True when ``text`` ends in an opener (see ``_CLOCK_HEADING_RE``)."""
+    return text[-1:] in ' T=["' and _CLOCK_HEADING_RE.search(text) is not None
+
+
+def _keeps_its_colon(row: str) -> bool:
+    """``:10:30:10 x``: a grep row that kept its ":" under a clock heading."""
+    return row[:1] == ":" and _CLOCK_ROW_RE.match(row, 1) is not None
 
 
 def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | None]:
@@ -111,29 +122,32 @@ def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | No
         if m is None:
             splits.append(None)
             continue
-        path = m["path"]
-        # ``ts=`` over ``10:30:10 x`` is the clock fold of ``ts=10:30:10 x``, so a path
-        # that ends like an opener keeps its ":" in the heading (``ts=:``): no path
-        # holds a ":", so such a heading is never a clock's.
-        if path[-1] in ' T=["' and _CLOCK_HEADING_RE.search(path):  # the openers' ends
-            path += ":"
-        splits.append((path, line[m.start("line") :]))
+        cut = m.start("line")
+        if _CLOCK_ROW_RE.match(line, cut) and _opens_a_clock(m["path"]):
+            # Under ``ts=``, the row ``10:30:10 x`` of the grep row ``ts=:10:30:10 x``
+            # would read as the clock ``ts=10:30:10 x``. With clocks it keeps its ":"
+            # (no grep or ripgrep row starts with one); without, it stays whole.
+            if not clocks:
+                splits.append(None)
+                continue
+            cut -= 1
+        splits.append((m["path"], line[cut:]))
     if not clocks:
         return splits
-    # Lines whose first colon is inside a clock: the path ends in its hour.
-    cut: dict[int, tuple[str, int | None]] = {}
+    # Lines whose first colon is inside a clock that follows an opener: the path ends
+    # in its hour. A clock with no opener (``report14:30:10``) is cut as on main.
+    hours: dict[int, tuple[str, int]] = {}
     for i, split in enumerate(splits):
         if split and split[0][-1] in "0123456789":  # most paths end in a letter
             hour = len(split[0].rstrip("0123456789"))
-            if _CLOCK_ROW_RE.match(lines[i], hour):
-                opened = _CLOCK_HEADING_RE.search(lines[i], 0, hour) is not None
-                cut[i] = split[0], hour if opened else None
+            if _CLOCK_ROW_RE.match(lines[i], hour) and _opens_a_clock(lines[i][:hour]):
+                hours[i] = split[0], hour
     # A path that also has a row that is no clock is a file (``notes=14``) and folds
-    # by path. Any other clock is cut before its hour after an opener, or kept whole.
-    files = {split[0] for i, split in enumerate(splits) if split and i not in cut}
-    for i, (path, at) in cut.items():
+    # by path; any other such clock is cut before its hour.
+    files = {split[0] for i, split in enumerate(splits) if split and i not in hours}
+    for i, (path, hour) in hours.items():
         if path not in files:
-            splits[i] = None if at is None else (lines[i][:at], lines[i][at:])
+            splits[i] = lines[i][:hour], lines[i][hour:]
     return splits
 
 
@@ -353,9 +367,10 @@ def search_heading(text: str, *, clocks: bool = False) -> str:
     content), keeping the transform exactly reversible via
     :func:`search_unheading`.
 
-    With ``clocks=True`` a clock behind a prefix stays whole on its row (see
-    ``_CLOCK_HEADING_RE``), under a heading only if the next line shares it. Pass
-    the same flag to :func:`search_unheading`.
+    With ``clocks=True`` a clock behind an opener stays whole on its row (see
+    ``_CLOCK_HEADING_RE``), under a heading only if the next line shares it, and a
+    grep row that would read as one keeps its ``:`` (``ts=`` over ``:10:30:10 x``).
+    Pass the same flag to :func:`search_unheading`.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
@@ -371,8 +386,20 @@ def search_heading(text: str, *, clocks: bool = False) -> str:
             current = None
             continue
         heading, row = split
+        after = splits[i + 1] if i + 1 < len(lines) else None
+        if (
+            clocks
+            and i + 1 < len(lines)
+            and _keeps_its_colon(lines[i + 1])
+            and _opens_a_clock(heading)
+        ):
+            # A plain line like ``:10:30:10 x`` (no grep row starts with ":") right
+            # after a clock heading's group would read as one of its rows, so the row
+            # before it stays whole.
+            out.append(line)
+            current = None
+            continue
         if heading != current:
-            after = splits[i + 1] if i + 1 < len(lines) else None
             # A clock, or a heading that keeps its ":", drops nothing from the row,
             # so on its own it would only add a line.
             whole = len(heading) + len(row) == len(line)
@@ -392,9 +419,9 @@ def search_unheading(text: str, *, clocks: bool = False) -> str:
     A *header* line is any line that is not itself a ``line:content`` data row
     and is immediately followed by at least one ``line:content`` data row; it
     is consumed (not re-emitted) and its text becomes the ``path`` prefix for
-    the data rows that follow, until a non-data line appears. A heading that ends
-    in ``:`` already holds it, and with ``clocks=True`` a clock heading joins its
-    clock rows without a ``:``.
+    the data rows that follow, until a non-data line appears. With ``clocks=True``
+    a clock heading joins its clock rows, and the rows that kept their ``:``,
+    without adding one.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
@@ -407,20 +434,20 @@ def search_unheading(text: str, *, clocks: bool = False) -> str:
     while i < n:
         line = lines[i]
         data = _HEADING_ROW_RE.match(line)
-        if current_path is not None and data:
-            joined = current_path.endswith(":") or (clock and _CLOCK_ROW_RE.match(line))
-            joint = "" if joined else ":"
-            out.append(f"{current_path}{joint}{line}")
+        if current_path is not None and (data or (clock and _keeps_its_colon(line))):
+            joined = clock and (line[0] == ":" or _CLOCK_ROW_RE.match(line))
+            out.append(f"{current_path}{'' if joined else ':'}{line}")
             i += 1
             continue
         # Not a data row under an active header. Decide if THIS line is a new
         # header: it must not be a data row itself and must be followed by a
         # data row. If so, consume it as the path prefix (do not emit).
-        if not data and i + 1 < n and _HEADING_ROW_RE.match(lines[i + 1]):
-            current_path = line
-            clock = clocks and _CLOCK_HEADING_RE.search(line) is not None
-            i += 1
-            continue
+        if not data and i + 1 < n:
+            clock = clocks and _opens_a_clock(line)
+            if _HEADING_ROW_RE.match(lines[i + 1]) or (clock and _keeps_its_colon(lines[i + 1])):
+                current_path = line
+                i += 1
+                continue
         # Plain passthrough line (or a stray data row with no header): emit it
         # verbatim and clear any active grouping.
         current_path = None
@@ -654,11 +681,9 @@ def compact_lossless(content: str, kind: str) -> str:
                     # No clock stays whole, so the cut at the first colon competes as
                     # on main: a split clock beats no fold, as the rows would go on to
                     # the lossy search and log compressors, which drop records.
+                    # It leaves a grep row that would read as a clock whole.
                     candidate = search_heading(content)
-                    # One decoder reads every search fold, so the output needs no mode.
-                    if search_unheading(candidate, clocks=True) == content and _smaller(
-                        candidate, best
-                    ):
+                    if _smaller(candidate, best) and search_unheading(candidate) == content:
                         best = candidate
             folds: list[tuple[str, Callable[[str], str]]] = [
                 (search_dir_heading(content), search_dir_unheading),

@@ -14,6 +14,7 @@ import pytest
 from headroom.transforms.lossless_compaction import (
     compact_lossless,
     search_dir_heading,
+    search_dir_unheading,
     search_heading,
     search_unheading,
 )
@@ -200,15 +201,21 @@ def test_clock_headings_and_grep_headings_mix() -> None:
     assert search_unheading(out, clocks=True) == text
 
 
-def test_search_heading_without_clocks_still_cuts_at_the_first_colon() -> None:
+def test_search_heading_without_clocks_cuts_at_the_first_colon() -> None:
     text = "\n".join(_prefixed_log("worker[", 1)[:3])
     out = search_heading(text)
     assert out == "worker[9\n00:10 record 9-0\n01:10 record 9-1\n02:10 record 9-2"
     assert search_unheading(out) == text
-    # The one change without clocks: a path that ends like an opener keeps its ":".
-    assert search_heading("ts=:1:x\nts=:2:y") == "ts=:\n1:x\n2:y"
-    assert search_unheading("ts=:\n1:x\n2:y") == "ts=:1:x\nts=:2:y"
-    # Only clocks=True reads a row under a clock heading as a clock.
+    # Except that a grep row which would read as a clock under its path stays whole;
+    # its other rows fold as on main.
+    rows = "ts=:10:30:10 x\nts=:11:30:10 y"
+    assert search_heading(rows) == rows
+    assert search_heading("ts=:1:x\nts=:2:y") == "ts=\n1:x\n2:y"
+    # Only clocks=True reads a row under a clock heading as a clock, or a row that
+    # kept its ":" as one that needs none added; a ":" line that is no clock stays.
+    assert search_unheading("ts=\n:10:30:10 x", clocks=True) == "ts=:10:30:10 x"
+    assert search_unheading("ts=\n:10:30:10 x") == "ts=\n:10:30:10 x"
+    assert search_unheading("ts=\n:x", clocks=True) == "ts=\n:x"
     assert search_unheading("notes=\n14:30:10 x") == "notes=:14:30:10 x"
     assert search_unheading("notes=\n14:30:10 x", clocks=True) == "notes=14:30:10 x"
     assert search_unheading("notes=\n14:x", clocks=True) == "notes=:14:x"
@@ -272,13 +279,104 @@ def test_other_prefixes_fold_as_before(prefix: str) -> None:
 
 
 @pytest.mark.parametrize("prefix", ["host-1 ", "svc (", "a "])
-def test_a_clock_with_no_opener_stays_whole_where_other_clocks_fold(prefix: str) -> None:
+def test_a_clock_with_no_opener_is_cut_as_on_main_where_other_clocks_fold(prefix: str) -> None:
     other = _prefixed_log(prefix, 1)
     text = "\n".join(_prefixed_log("ts=", 1) + other)
     out = compact_lossless(text, "search")
     assert out.split("\n")[0] == "ts="
-    assert out.split("\n")[-len(other) :] == other
+    assert out.endswith("\n" + search_heading("\n".join(other)))
     assert search_unheading(out, clocks=True) == text
+
+
+def test_main_s_cut_is_taken_when_keeping_the_clock_whole_saves_nothing() -> None:
+    # Under the one-character heading `=`, the whole clocks save nothing (23 of 23);
+    # main's cut under `=14` does (19).
+    text = "=14:10:10 a\n=14:11:10 b"
+    assert len(search_heading(text, clocks=True)) == len(text)
+    assert compact_lossless(text, "search") == search_heading(text) == "=14\n10:10 a\n11:10 b"
+
+
+def test_main_s_cut_leaves_whole_a_grep_row_that_would_read_as_a_clock() -> None:
+    # Cut at the first colon, these grep rows would print `=` over `10:30:10 a`, the
+    # clock fold of `=10:30:10 a`. Keeping their ":" saves nothing here, so they stay.
+    text = "=:10:30:10 a\n=:11:30:10 b"
+    assert search_heading(text) == text
+    out = compact_lossless(text, "search")
+    assert out == text
+    assert search_unheading(out, clocks=True) == text
+
+
+def test_a_row_before_a_plain_line_that_reads_as_a_kept_colon_stays_whole() -> None:
+    # `:12:00:00 note` is a plain line; right after the `ts=` group it would read as one
+    # of its rows, so the row before it closes the group.
+    clocks = [f"ts=1{h}:30:10 r{h}" for h in range(5)]
+    text = "\n".join([*clocks, ":12:00:00 note"])
+    out = compact_lossless(text, "search")
+    assert out.split("\n")[0] == "ts="
+    assert out.split("\n")[-2:] == ["ts=14:30:10 r4", ":12:00:00 note"]
+    assert search_unheading(out, clocks=True) == text
+    # A heading that opens no clock reads no such line as its row: nothing to close.
+    other = "src/a.py:1:x\nsrc/a.py:2:y\n:12:00:00 note"
+    assert search_heading(other, clocks=True) == search_heading(other)
+    # Nor does any heading without clocks.
+    plain = "ts=:1:x\nts=:2:y\n:12:00:00 note"
+    assert search_heading(plain) == "ts=\n1:x\n2:y\n:12:00:00 note"
+
+
+def test_where_the_clock_fold_cannot_be_read_back_main_s_cut_folds_the_rest() -> None:
+    # `time="` then `:8:48:02 y` are plain lines that a clock reading joins, so no
+    # clock fold is exact here. Main's cut folds the other rows and leaves the grep
+    # rows that would read as clocks whole.
+    ambiguous = ["ts=:10:30:10 r1", "ts=:11:30:10 r2"]
+    rows = [f"src/app.py:{n}:match {n}" for n in range(1, 30)]
+    text = "\n".join([*ambiguous, 'time="', ":8:48:02 y", *rows])
+    out = compact_lossless(text, "search")
+    assert out == search_heading(text)
+    assert out.split("\n")[:2] == ambiguous
+    assert search_unheading(out) == text
+
+
+@pytest.mark.parametrize("pair", [["x=", ":10:30:10 y"], ['time="', ":9:05:01 z"]])
+def test_plain_lines_that_look_like_a_kept_colon_do_not_stop_main_s_fold(pair) -> None:
+    # Two plain lines, not a grep row: a clock reading would join them, so the
+    # clock-aware fold is not exact, but main's fold of the grep rows is still taken.
+    text = "\n".join([*pair, *(f"src/app.py:{n}:match {n}" for n in range(1, 30))])
+    out = compact_lossless(text, "search")
+    assert out == search_heading(text)
+    assert search_unheading(out) == text
+
+
+def test_main_s_cut_is_not_taken_when_it_does_not_read_back() -> None:
+    # `report` then `10:30:10 started` would read as a heading over its row, so main's
+    # cut of the grep rows above them is not exact; the directory fold is taken.
+    rows = [f"src/a.py:{n}:match {n}" for n in range(1, 20)]
+    text = "\n".join([*rows, "report", "10:30:10 started"])
+    assert search_unheading(search_heading(text)) != text
+    assert search_dir_unheading(compact_lossless(text, "search")) == text
+
+
+def test_numbered_file_matches_shaped_like_clocks_fold_as_on_main() -> None:
+    # `grep -nH '^10 record' report14 report`: `report14:30:10 record 30` is line 30
+    # of report14, not a clock, and it folds by file as on main.
+    rows = [f"report14:{n}:10 record {n}" for n in range(10, 55)]
+    text = "\n".join([*rows, "report:3:10 record a", "report:9:10 record b"])
+    out = compact_lossless(text, "search")
+    assert out == search_heading(text)
+    assert out.split("\n")[0] == "report14"
+    assert search_unheading(out, clocks=True) == search_unheading(out) == text
+
+
+def test_native_ripgrep_headings_read_as_on_main() -> None:
+    # `rg --heading -n match` over a file named `ts=:` heads its rows with `ts=:`.
+    native = "ts=:\n1:match one\n2:match two"
+    rows = "ts=::1:match one\nts=::2:match two"
+    assert search_unheading(native) == search_unheading(native, clocks=True) == rows
+    # The fold of `rg --no-heading -n match` over a file named `ts=` reads as rg's own
+    # heading for that file, and not as the one for `ts=:`.
+    grep = "ts=:1:match one\nts=:2:match two"
+    out = compact_lossless(grep, "search")
+    assert out == "ts=\n1:match one\n2:match two"
+    assert search_unheading(out) == search_unheading(out, clocks=True) == grep
 
 
 def test_when_no_clock_stays_whole_the_cut_competes_as_on_main() -> None:
@@ -293,16 +391,16 @@ def test_when_no_clock_stays_whole_the_cut_competes_as_on_main() -> None:
 def test_a_clock_log_and_a_grep_of_a_file_named_like_its_prefix_fold_apart(path: str) -> None:
     # Headed `ts=`, the rows of `ts=:10:30:10 record` (line 10 of a file named `ts=`)
     # would print exactly what the clock fold of `ts=10:30:10 record` prints. The
-    # grep heading keeps its ":", so both still fold and the output tells them apart.
+    # grep rows keep their ":", which no clock row or ripgrep row starts with, so
+    # both still fold and the output tells them apart.
     log = "\n".join(f"{path}{h}:30:10 record" for h in range(10, 24))
     grep = "\n".join(f"{path}:{n}:30:10 record" for n in range(10, 24))
     out_log, out_grep = compact_lossless(log, "search"), compact_lossless(grep, "search")
-    assert out_log.split("\n")[0] == path
-    assert out_grep.split("\n")[0] == path + ":"
-    assert out_log.split("\n")[1:] == out_grep.split("\n")[1:]
+    assert out_log.split("\n")[0] == out_grep.split("\n")[0] == path
+    assert out_grep.split("\n")[1:] == [":" + row for row in out_log.split("\n")[1:]]
     assert len(out_grep) < len(grep)
     assert search_unheading(out_log, clocks=True) == log
-    assert search_unheading(out_grep, clocks=True) == search_unheading(out_grep) == grep
+    assert search_unheading(out_grep, clocks=True) == grep
 
 
 @pytest.mark.parametrize("path", ["BUILD_REPORT", "notes ", "a=b.txt", "x[1].log"])
@@ -314,11 +412,11 @@ def test_rows_shaped_like_a_clock_fold_by_path_when_the_file_name_opens_none(pat
 
 
 @pytest.mark.parametrize("path", ["ts=", "worker[", "web-1  | "])
-def test_a_file_named_like_a_prefix_folds_under_its_path_and_colon(path: str) -> None:
+def test_a_file_named_like_a_prefix_folds_by_path_as_on_main(path: str) -> None:
     grep = "\n".join(f"{path}:{n}:normal text" for n in range(10, 40))
     out = compact_lossless(grep, "search")
     assert out == search_heading(grep)
-    assert out.split("\n")[0] == path + ":"
+    assert out.split("\n")[0] == path
     assert search_unheading(out, clocks=True) == search_unheading(out) == grep
 
 
