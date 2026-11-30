@@ -1068,7 +1068,14 @@ struct Ctx<'a> {
     /// Python recovery pass: keep a definition's original text wherever its
     /// rewrite alone breaks the module.
     recover: bool,
+    /// Module re-parses the recovery pass may still spend; once spent, a
+    /// changed definition keeps its original text (always valid in place).
+    recovery_parses_left: std::cell::Cell<usize>,
 }
+
+/// Upper bound on whole-module re-parses in one recovery pass, so a large
+/// module with many definitions cannot stall the request path.
+const MAX_RECOVERY_PARSES: usize = 32;
 
 impl CodeAwareCompressor {
     pub fn new(config: CodeCompressorConfig) -> Self {
@@ -1248,6 +1255,7 @@ impl CodeAwareCompressor {
             analysis: &analysis,
             config: &self.config,
             recover: recover && language == CodeLanguage::Python,
+            recovery_parses_left: std::cell::Cell::new(MAX_RECOVERY_PARSES),
         };
         let structure = ctx.extract_structure(root);
         if structure.reorder_unsafe {
@@ -1726,10 +1734,33 @@ const COMMENT_KINDS: &[&str] = &["comment", "line_comment", "block_comment"];
 /// alone (Rust outer attributes: `#[derive(...)]`, `#[cfg(...)]`).
 const ATTACHED_KINDS: &[&str] = &["attribute_item"];
 
-/// Python `s[:n]` where `n` is a tree-sitter *byte* column: the reference
-/// slices a `str` (code points) by it. Returns the byte offset of that cut.
-fn py_char_cut(s: &str, n: usize) -> usize {
-    s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
+/// Byte offset of a tree-sitter column (a UTF-8 byte count) within `s`,
+/// clamped to the line and floored to a char boundary. The Python reference
+/// slices its `str` by this byte column as if it counted characters, which
+/// cuts into the declaration after a multibyte character on the same row.
+fn column_cut(s: &str, column: usize) -> usize {
+    let mut cut = column.min(s.len());
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Whether `line` (the body's first row) holds only the opening brace,
+/// possibly after the signature's tail (Go's `) error {`) or before a
+/// trailing comment (`{ // init`): then the whole row is kept as the brace
+/// line and no statement on it is lost.
+fn opens_body(line: &str, body: Node) -> bool {
+    if line.trim().ends_with('{') {
+        return true;
+    }
+    let col = body.start_position().column;
+    if line.as_bytes().get(col) != Some(&b'{') {
+        return false;
+    }
+    let rest = line[col + 1..].trim();
+    rest.starts_with("//")
+        || (rest.starts_with("/*") && rest.ends_with("*/") && rest.matches("*/").count() == 1)
 }
 
 /// A `;` sibling on the declaration's last row (C++ `class A {...};`).
@@ -1764,7 +1795,7 @@ impl<'a> Ctx<'a> {
     fn node_lines(&self, node: Node) -> Vec<&'a str> {
         let start = node.start_position();
         let mut lines = self.code_lines[start.row..=node.end_position().row].to_vec();
-        let cut = py_char_cut(lines[0], start.column);
+        let cut = column_cut(lines[0], start.column);
         if !lines[0][..cut].trim().is_empty() {
             lines[0] = &lines[0][cut..];
         }
@@ -1772,7 +1803,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// Recovery pass: keep `candidate` only if splicing it in place of the
-    /// node's original text still parses. Mirrors `candidate_validator`.
+    /// node's original text still parses. Mirrors `candidate_validator`, but
+    /// spends at most `MAX_RECOVERY_PARSES` module parses.
     fn validated(&self, node: Node, candidate: String) -> String {
         if !self.recover {
             return candidate;
@@ -1781,6 +1813,11 @@ impl<'a> Ctx<'a> {
         if candidate == original {
             return candidate;
         }
+        let left = self.recovery_parses_left.get();
+        if left == 0 {
+            return original.to_string();
+        }
+        self.recovery_parses_left.set(left - 1);
         let module = format!(
             "{}{}{}",
             &self.code[..node.start_byte()],
@@ -1888,7 +1925,8 @@ impl<'a> Ctx<'a> {
                 structure.header_code.push(text.to_string());
             } else {
                 structure.top_level_code.push(text.to_string());
-                saw_top_level_code = true;
+                // A detached comment moves nothing that runs.
+                saw_top_level_code |= !COMMENT_KINDS.contains(&child.kind());
             }
         }
         if !demoted.is_empty() {
@@ -2089,7 +2127,7 @@ impl<'a> Ctx<'a> {
         let mut opening_brace_line: Option<&str> = None;
         let mut closing_brace_line: Option<&str> = None;
         if !self.lang.uses_colon_after_signature {
-            if !brace_in_signature && body_lines.first().is_some_and(|l| l.trim().ends_with('{')) {
+            if !brace_in_signature && body_lines.first().is_some_and(|l| opens_body(l, body_node)) {
                 opening_brace_line = Some(body_lines[0]);
                 body_lines = body_lines[1..].to_vec();
             }
@@ -2291,7 +2329,9 @@ impl<'a> Ctx<'a> {
         }
 
         let mut body_parts: Vec<String> = Vec::new();
-        let mut last_processed_end: i64 = -1;
+        // Members on a header row (`class Marker { value = 1; }`) are already
+        // emitted with it; re-reading their rows would duplicate the class.
+        let mut last_processed_end = (start_row + header_lines.len()) as i64 - 1;
         let mut bcursor = body_node.walk();
         for child in body_node.children(&mut bcursor) {
             if !child.is_named() {
@@ -2354,7 +2394,7 @@ impl<'a> Ctx<'a> {
         if !self.lang.uses_colon_after_signature {
             if body_end_line != start_row {
                 let closing_line = self.code_lines[body_end_line];
-                let cut = py_char_cut(closing_line, body_node.end_position().column);
+                let cut = column_cut(closing_line, body_node.end_position().column);
                 let mut closing_text = closing_line[..cut].to_string();
                 if same_line_trailing_semicolon(node).is_some() {
                     closing_text.push(';');
@@ -2671,8 +2711,13 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     fn python_definition_after_top_level_code_is_returned_unchanged() {
         // #4630: declarations are assembled before top-level code, so the
         // class would be defined before `marker = 1` runs.
-        let code = "import decimal\nmarker = 1\nclass Money(decimal.Decimal):\n    pass\n";
-        let r = eager().compress_with(code, Some("python"), "");
+        // The long function makes the reordered rewrite shorter, so only the
+        // ordering check (not the size guard) can return the input.
+        let code = format!(
+            "import decimal\nmarker = 1\nclass Money(decimal.Decimal):\n    pass\n\n{}",
+            long_python_fn("convert")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
         assert_eq!(r.compressed, code);
     }
 
@@ -2924,5 +2969,72 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             (r.language, r.compressed.as_str()),
             (CodeLanguage::Bash, sh.as_str())
         );
+    }
+
+    // ─── Review fixes ────────────────────────────────────────────────────
+
+    #[test]
+    fn one_line_class_is_emitted_once() {
+        let body: String = (0..10).map(|i| format!("  const v{i} = {i};\n")).collect();
+        let code =
+            format!("class Marker {{ value = 1; }}\n\nfunction run(x) {{\n{body}  return x;\n}}\n");
+        let r = eager().compress_with(&code, Some("javascript"), "");
+        assert_ne!(r.compressed, code);
+        assert_eq!(
+            r.compressed.matches("class Marker").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn multibyte_comment_before_a_declaration_keeps_its_modifiers() {
+        let body: String = (0..10).map(|i| format!("  const v{i} = {i};\n")).collect();
+        let code = format!("export /* 日本語 */ async function f(x) {{\n{body}  return x;\n}}\n");
+        let r = eager().compress_with(&code, Some("javascript"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .starts_with("export /* 日本語 */ async function f(x) {"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn opening_brace_followed_by_a_comment_is_kept() {
+        let body: String = (0..10).map(|i| format!("    int v{i} = {i};\n")).collect();
+        let code = format!("int run(int x)\n{{ // initialise the state\n{body}    return x;\n}}\n");
+        let r = eager().compress_with(&code, Some("c"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed.contains("{ // initialise the state\n"),
+            "{}",
+            r.compressed
+        );
+        assert!(r.syntax_valid);
+    }
+
+    #[test]
+    fn detached_python_comment_does_not_block_compression() {
+        let code = format!(
+            "import json\n\n# Public handlers\n\n{}",
+            long_python_fn("handle")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed.contains("# Public handlers"),
+            "{}",
+            r.compressed
+        );
+        // A real statement in the same place still keeps the order.
+        let code = format!(
+            "import json\n\nREADY = json.dumps(1)\n\n{}",
+            long_python_fn("handle")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
     }
 }
