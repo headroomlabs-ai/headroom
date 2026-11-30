@@ -755,8 +755,10 @@ impl SmartCrusher {
             // rendered CSV+schema string), use that string directly.
             // Re-encoding it as JSON would produce a quoted string
             // literal — double-encoded — which is not what callers
-            // expect in the wrapping field.
-            if processed != parsed {
+            // expect in the wrapping field. Embedded JSON that repeats
+            // a key is kept as it is, like a top-level document (see
+            // `smart_crush_content_with_hook`).
+            if processed != parsed && super::compaction::keys_are_unique(s) {
                 let rendered = match &processed {
                     Value::String(rendered_str) => rendered_str.clone(),
                     _ => serde_json::to_string(&processed).unwrap_or_else(|_| s.to_string()),
@@ -2334,6 +2336,21 @@ mod tests {
         let result = crusher().crush(&text, "", 1.0);
         assert!(!result.was_modified, "{}", result.strategy);
         assert_eq!(result.compressed, text);
+    }
+
+    #[test]
+    fn embedded_json_with_a_repeated_key_is_left_alone() {
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"note":"old {i}","status":"ok","note":"new {i}"}}"#))
+            .collect();
+        let inner = format!("[{}]", rows.join(","));
+        let text = serde_json::to_string(&json!({ "payload": inner })).unwrap();
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(
+            result.compressed.contains(r#"old 7"#),
+            "{}",
+            result.compressed
+        );
     }
 
     #[test]
