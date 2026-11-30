@@ -461,10 +461,24 @@ const COMMENT_NODE_TYPES: &[&str] = &["comment", "line_comment", "block_comment"
 /// attributes: `#[derive(...)]`, `#[cfg(...)]`).
 const ATTACHED_NODE_TYPES: &[&str] = &["attribute_item"];
 
+fn is_comment(node: Node) -> bool {
+    COMMENT_NODE_TYPES.contains(&node.kind())
+}
+
 /// A trailing `;` sibling on the declaration's last line (C++ `class X {};`).
+/// Same-row block comments in between are stepped over: in
+/// `class S {} /* note */;` the `;` still ends the class declaration.
+/// Mirrors `_get_same_line_trailing_semicolon`.
 fn same_line_trailing_semicolon(node: Node) -> Option<Node> {
-    node.next_sibling()
-        .filter(|n| n.kind() == ";" && n.start_position().row == node.end_position().row)
+    let row = node.end_position().row;
+    let mut sibling = node.next_sibling();
+    while let Some(s) = sibling {
+        if !(is_comment(s) && s.start_position().row == row && s.end_position().row == row) {
+            break;
+        }
+        sibling = s.next_sibling();
+    }
+    sibling.filter(|n| n.kind() == ";" && n.start_position().row == row)
 }
 
 // ─── Symbol analysis ────────────────────────────────────────────────────
@@ -1189,36 +1203,43 @@ fn is_top_level(node: Node) -> bool {
     false
 }
 
-/// Index in `rest` (the text after a node on its last line) just past the
-/// comments that open it. A line comment runs to the end of the line; a block
-/// comment ends at its `*/` (or runs on past the line), and whatever follows
-/// it belongs to a sibling. Mirrors `_trailing_comment_end`.
-fn trailing_comment_end(rest: &[char]) -> usize {
-    let starts = |i: usize, p: &str| {
-        p.chars()
-            .enumerate()
-            .all(|(k, c)| rest.get(i + k) == Some(&c))
-    };
-    let mut end = 0;
-    let mut i = 0;
+/// The sibling after `node`, or after the wrapper that ends with it
+/// (`template <class T> void f();` ends where its `template_declaration`
+/// does). Mirrors `_next_sibling_after`.
+fn next_sibling_after(node: Node) -> Option<Node> {
+    let mut current = node;
     loop {
-        while i < rest.len() && (rest[i] == ' ' || rest[i] == '\t') {
-            i += 1;
+        if let Some(sibling) = current.next_sibling() {
+            return Some(sibling);
         }
-        if i == rest.len() || starts(i, "//") || starts(i, "#") {
-            return rest.len();
+        let parent = current.parent()?;
+        if parent.end_byte() != current.end_byte() {
+            return None;
         }
-        if !starts(i, "/*") {
-            return end;
-        }
-        match (i + 2..rest.len().saturating_sub(1)).find(|&k| starts(k, "*/")) {
-            Some(close) => {
-                end = close + 2;
-                i = end;
-            }
-            None => return rest.len(),
-        }
+        current = parent;
     }
+}
+
+/// Char column in `last_line` just past the comments that follow `node` on
+/// it. Uses the parsed comment nodes, not a scan for `*/`: Rust block
+/// comments nest (`/* outer /* nested */ tail */`), so the first `*/` is not
+/// always the end. A comment that runs past the line (a line comment, or a
+/// block comment closed on a later row) keeps the rest of the line.
+/// Mirrors `_trailing_comment_end`.
+fn trailing_comment_end(node: Node, last_line: &str, mut end_col: usize) -> usize {
+    let row = node.end_position().row;
+    let mut sibling = next_sibling_after(node);
+    while let Some(s) = sibling {
+        if !is_comment(s) || s.start_position().row != row {
+            break;
+        }
+        if s.end_position().row != row {
+            return last_line.chars().count();
+        }
+        end_col = char_col(last_line, s.end_position().column);
+        sibling = s.next_sibling();
+    }
+    end_col
 }
 
 /// Assemble compressed code from structure. Mirrors `_assemble_compressed`.
@@ -1617,17 +1638,15 @@ impl<'a> Ctx<'a> {
         let mut lines = self.node_lines(node);
         let end = node.end_position();
         let last_line = self.code_lines[end.row];
-        let end_col = char_col(last_line, end.column);
+        let mut end_col = char_col(last_line, end.column);
+        if !is_top_level(node) {
+            end_col = trailing_comment_end(node, last_line, end_col);
+        }
         let rest: Vec<char> = last_line.chars().skip(end_col).collect();
-        let cut = if is_top_level(node) {
-            0
-        } else {
-            trailing_comment_end(&rest)
-        };
-        if rest[cut..].iter().any(|c| !c.is_whitespace()) {
+        if rest.iter().any(|c| !c.is_whitespace()) {
             if let Some(last) = lines.last_mut() {
                 // The first line may already be trimmed at the node's start.
-                let keep = last.chars().count() - (rest.len() - cut);
+                let keep = last.chars().count() - rest.len();
                 let kept: String = last.chars().take(keep).collect();
                 *last = kept.trim_end().to_string();
             }
@@ -2347,8 +2366,18 @@ impl<'a> Ctx<'a> {
                     .chars()
                     .take(char_col(closing_line, body_node.end_position().column))
                     .collect();
-                if same_line_trailing_semicolon(node).is_some() {
-                    closing_text.push(';');
+                if let Some(semicolon) = same_line_trailing_semicolon(node) {
+                    if is_top_level(node) {
+                        // A comment before the `;` is emitted on its own.
+                        closing_text.push(';');
+                    } else {
+                        // In a body the comment stays with the class:
+                        // `} /* note */;`.
+                        closing_text = closing_line
+                            .chars()
+                            .take(char_col(closing_line, semicolon.end_position().column))
+                            .collect();
+                    }
                 }
                 if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
@@ -3019,17 +3048,6 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(parses(&r.compressed, "rust"));
     }
 
-    #[test]
-    fn trailing_comment_end_stops_after_block_comments() {
-        let end = |s: &str| trailing_comment_end(&s.chars().collect::<Vec<_>>());
-        assert_eq!(end(" /* a */ mod b;"), 8);
-        assert_eq!(end(" /* a */ /* b */ x"), 16);
-        assert_eq!(end(" // rest"), 8);
-        assert_eq!(end(" /* open"), 8);
-        assert_eq!(end("   "), 3);
-        assert_eq!(end(" x /* a */"), 0);
-    }
-
     fn java_work() -> String {
         format!(
             "    void work() {{\n        int n = 0;\n{}\n    }}\n",
@@ -3219,6 +3237,68 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                 "[{lang}] comment not closed first:\n{out}"
             );
             assert!(parses(&out, lang), "[{lang}] output does not parse");
+        }
+    }
+
+    /// Mirrors `NESTED_RUST_COMMENTS` in
+    /// tests/test_code_compressor_wrapper_nodes.py: Rust block comments nest,
+    /// so a member's trailing comment ends at its parsed node, not at the
+    /// first `*/`.
+    #[test]
+    fn nested_rust_block_comment_stays_whole() {
+        for (code, comment) in [
+            (
+                format!(
+                    "mod m {{\n    fn f() {{}} /* outer /* nested */ tail */\n    pub const X: i32 = 2;\n}}\n\n{}",
+                    rust_work()
+                ),
+                "/* outer /* nested */ tail */",
+            ),
+            (
+                format!(
+                    "mod m {{\n    fn f() {{}} /* a /* b /* c */ */ d */ /* e */\n    pub const X: i32 = 2;\n}}\n\n{}",
+                    rust_work()
+                ),
+                "/* a /* b /* c */ */ d */ /* e */",
+            ),
+            (
+                format!(
+                    "fn f() {{}} /* outer /* nested */ tail */\npub const X: i32 = 2;\n\n{}",
+                    rust_work()
+                ),
+                "/* outer /* nested */ tail */",
+            ),
+        ] {
+            let out = compress_as(&code, "rust").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains("pub const X: i32 = 2;"), "{out}");
+            assert!(parses(&out, "rust"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `SEMICOLON_AFTER_COMMENT` in
+    /// tests/test_code_compressor_wrapper_nodes.py: a block comment between a
+    /// C++ class and its `;` no longer drops the `;`.
+    #[test]
+    fn cpp_class_keeps_its_semicolon_after_a_comment() {
+        let class_with_method = format!(
+            "class S {{\n public:\n  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n}} /* note */;\n",
+            body("    t += step({i});", 40)
+        );
+        for code in [
+            format!("class S {{}} /* note */;\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{}} /* note */;\nint v = 1;\n}}\n\n{}",
+                cpp_work()
+            ),
+            class_with_method.clone(),
+            format!("namespace n {{\n{class_with_method}int v = 1;\n}}\n"),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches("/* note */").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }
 
