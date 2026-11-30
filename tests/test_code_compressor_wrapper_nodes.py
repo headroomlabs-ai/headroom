@@ -762,3 +762,74 @@ def test_function_template_trailing_comment_appears_once(code, line, comment):
     assert line in out.split("\n"), out
     assert out.count(comment) == 1, out
     assert _valid(out, "cpp"), out
+
+
+_JAVA_METHOD = (
+    "    int work() {\n        int n = 0;\n"
+    + _body("        n += {i};", 60)
+    + "\n        return n;\n    }\n"
+)
+
+# A nested container or class that ends without a `;` keeps the comments on
+# its closing row: the enclosing body assigns them to it, and nothing else
+# emits them.
+NESTED_CLOSING_COMMENTS = [
+    (
+        "cpp-namespace-line-comment",
+        "cpp",
+        "namespace outer {\nnamespace inner {\n  int value = 1;\n} // important cache namespace\n}\n\n"
+        + _CPP_WORK,
+        "} // important cache namespace",
+    ),
+    (
+        "cpp-namespace-block-comment",
+        "cpp",
+        "namespace outer {\nnamespace inner {\n  int value = 1;\n} /* inner */\n}\n\n" + _CPP_WORK,
+        "} /* inner */",
+    ),
+    (
+        "cpp-namespace-before-a-member",
+        "cpp",
+        "namespace outer {\nnamespace inner {\n  int value = 1;\n} // inner\n  int other = 2;\n}\n\n"
+        + _CPP_WORK,
+        "} // inner",
+    ),
+    (
+        "cpp-extern-c-block",
+        "cpp",
+        'namespace outer {\nextern "C" {\n  int g();\n} // C linkage\n}\n\n' + _CPP_WORK,
+        "} // C linkage",
+    ),
+    (
+        "rust-module-in-module",
+        "rust",
+        "mod outer {\n    mod inner {\n        pub fn g() {}\n    } // inner module\n}\n\n"
+        + _RUST_WORK,
+        "    } // inner module",
+    ),
+    (
+        "java-nested-class",
+        "java",
+        "class Outer {\n    static class Inner {\n        int x = 1;\n    } // inner class\n"
+        + _JAVA_METHOD
+        + "}\n",
+        "    } // inner class",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "closing_line"),
+    [
+        pytest.param(language, code, line, id=name)
+        for name, language, code, line in NESTED_CLOSING_COMMENTS
+    ],
+)
+def test_nested_closing_comment_without_semicolon_is_kept_once(language, code, closing_line):
+    out = _compress(code, language).compressed
+    comment = closing_line.split("}", 1)[1].strip()
+
+    assert "// [" in out, "a function body should compress"
+    assert closing_line in out.split("\n"), out
+    assert out.count(comment) == 1, out
+    assert _valid(out, language), out
