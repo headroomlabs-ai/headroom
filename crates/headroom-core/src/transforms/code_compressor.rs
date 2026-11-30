@@ -2525,6 +2525,29 @@ impl<'a> Ctx<'a> {
                         .take(char_col(closing_line, node.end_position().column))
                         .collect();
                 }
+                // A comment that starts there and ends on a later row
+                // (`} /* note` / `continued */`) is inside the class node
+                // too: keep its rows, cut at the node's end.
+                let mut tail_rows: Vec<String> = Vec::new();
+                if semicolon.is_none()
+                    && node.end_byte() > body_node.end_byte()
+                    && node.end_position().row > body_end_line
+                {
+                    closing_text = closing_line.to_string();
+                    let end_row = node.end_position().row;
+                    tail_rows.extend(
+                        self.code_lines[body_end_line + 1..end_row]
+                            .iter()
+                            .map(|s| s.to_string()),
+                    );
+                    let last_row = self.code_lines[end_row];
+                    tail_rows.push(
+                        last_row
+                            .chars()
+                            .take(char_col(last_row, node.end_position().column))
+                            .collect(),
+                    );
+                }
                 if let Some(semicolon) = semicolon {
                     if is_top_level(node) {
                         // A comment before the `;` is emitted on its own.
@@ -2557,6 +2580,7 @@ impl<'a> Ctx<'a> {
                 if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
                 }
+                result_parts.extend(tail_rows);
             }
         } else if body_end_rel < node_lines.len() {
             result_parts.extend(node_lines[body_end_rel..].iter().map(|s| s.to_string()));
@@ -4057,6 +4081,52 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(out.lines().any(|l| l == closing_line), "{out}");
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_class_multiline_comment_inside_the_class_node_is_kept`:
+    /// a block comment after the `}` that ends on a later row is kept once.
+    #[test]
+    fn class_multiline_comment_inside_the_class_node_is_kept() {
+        let ts = ts_method();
+        let comment = "/* multi\n   line */";
+        for code in [
+            format!("export class C {{\n{ts}}} {comment}\n"),
+            format!("class C {{\n{ts}}} {comment}\n"),
+            format!("export default class Named {{\n{ts}}} {comment}\n"),
+            format!("export default class {{\n{ts}}} {comment}\n"),
+            format!("export class C {{\n{ts}}} {comment}\nexport const y = 2;\n"),
+        ] {
+            let out = compress_as(&code, "typescript").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains(&format!("}} {comment}")), "{out}");
+            assert!(parses(&out, "typescript"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_class_attribute_after_the_body_is_kept`: a GNU
+    /// attribute after a C++ class body is part of the class node and stays.
+    #[test]
+    fn cpp_class_attribute_after_the_body_is_kept() {
+        let method = format!(
+            "  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n",
+            body("    t += step({i});", 40)
+        );
+        let closing = "} __attribute__((aligned(32)));";
+        for code in [
+            format!("class S {{\n{method}{closing}\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{\n{method}{closing}\n}}\n\n{}",
+                cpp_work()
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.lines().any(|l| l == closing), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }
 
