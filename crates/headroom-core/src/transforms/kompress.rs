@@ -524,87 +524,65 @@ impl Kompress {
     /// Model-decides compression (the proxy path): keep words scoring
     /// above `config.score_threshold`.
     pub fn compress(&self, content: &str) -> KompressResult {
-        self.compress_inner(content, None)
+        compress_words(self, &self.config, content, None)
     }
 
     /// Forced-ratio compression: keep the top `target_ratio` fraction of
     /// words by score (at least one). `None` defers to the threshold path.
     /// The proxy never sets this — only the user-facing API does.
     pub fn compress_with_ratio(&self, content: &str, target_ratio: Option<f64>) -> KompressResult {
-        self.compress_inner(content, target_ratio)
+        compress_words(self, &self.config, content, target_ratio)
     }
 
-    fn compress_inner(&self, content: &str, target_ratio: Option<f64>) -> KompressResult {
-        let words: Vec<&str> = content.split_whitespace().collect();
-        let n_words = words.len();
-        if n_words < self.config.min_words {
-            return self.passthrough(content, n_words);
-        }
+    /// Expose the active config (read-only).
+    pub fn config(&self) -> &KompressConfig {
+        &self.config
+    }
+}
 
-        let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
-        let mut chunk_start = 0usize;
-        while chunk_start < n_words {
-            let end = (chunk_start + self.config.chunk_words).min(n_words);
-            match self.score_chunk(&words[chunk_start..end]) {
-                Ok(word_scores) => {
-                    self.select_words(&word_scores, chunk_start, target_ratio, &mut kept_ids);
-                }
-                Err(_) => {
-                    // A chunk that fails inference is treated as
-                    // "nothing salient here" — matches the Python
-                    // reference's per-call passthrough-on-error.
-                    return self.passthrough(content, n_words);
-                }
-            }
-            chunk_start += self.config.chunk_words;
-        }
+// ─── Chunk scoring ──────────────────────────────────────────────────────
 
-        if kept_ids.is_empty() {
-            return self.passthrough(content, n_words);
-        }
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-        let compressed_words: Vec<&str> = kept_ids
-            .iter()
-            .filter(|&&w| w < n_words)
-            .map(|&w| words[w])
-            .collect();
-        let compressed_tokens = compressed_words.len();
-        let compressed = compressed_words.join(" ");
-        let compression_ratio = if n_words == 0 {
-            1.0
-        } else {
-            compressed_tokens as f64 / n_words as f64
-        };
-        KompressResult {
-            compressed,
-            original: content.to_string(),
-            original_tokens: n_words,
-            compressed_tokens,
-            compression_ratio,
-            model_used: self.config.model_id.clone(),
-        }
+/// One tokenized chunk: the model inputs, and the word each token came from
+/// (`None` for special tokens).
+struct EncodedChunk {
+    ids: Vec<i64>,
+    attn: Vec<i64>,
+    word_ids: Vec<Option<u32>>,
+}
+
+/// The two model-facing steps of scoring one chunk. [`Kompress`] implements
+/// them with the ModernBERT tokenizer and the ONNX session; the unit tests
+/// substitute a fake so the chunking and safety logic run without the model.
+trait ChunkScorer {
+    /// Tokenize `words` as pre-split input, truncated to [`MAX_SEQ_LEN`].
+    fn encode(&self, words: &[&str]) -> Result<EncodedChunk, BoxError>;
+    /// Per-token salience for an encoded chunk, one score per token.
+    fn score(&self, chunk: EncodedChunk) -> Result<Vec<f32>, BoxError>;
+}
+
+impl ChunkScorer for Kompress {
+    fn encode(&self, words: &[&str]) -> Result<EncodedChunk, BoxError> {
+        let encoding = self.tokenizer.encode(
+            EncodeInput::Single(InputSequence::from(words.to_vec())),
+            true,
+        )?;
+        Ok(EncodedChunk {
+            ids: encoding.get_ids().iter().map(|&x| x as i64).collect(),
+            attn: encoding
+                .get_attention_mask()
+                .iter()
+                .map(|&x| x as i64)
+                .collect(),
+            word_ids: encoding.get_word_ids().to_vec(),
+        })
     }
 
-    /// Tokenize one chunk of words and return the **max score per word**
-    /// (`word_index -> score`). `word_index` is local to the chunk.
-    fn score_chunk(
-        &self,
-        chunk_words: &[&str],
-    ) -> Result<HashMap<usize, f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let seq_in: Vec<&str> = chunk_words.to_vec();
-        let encoding = self
-            .tokenizer
-            .encode(EncodeInput::Single(InputSequence::from(seq_in)), true)?;
-        let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-        let attn: Vec<i64> = encoding
-            .get_attention_mask()
-            .iter()
-            .map(|&x| x as i64)
-            .collect();
-        let word_ids = encoding.get_word_ids();
-        let mut ids = ids;
-        let mut attn = attn;
-
+    fn score(&self, chunk: EncodedChunk) -> Result<Vec<f32>, BoxError> {
+        let EncodedChunk {
+            mut ids, mut attn, ..
+        } = chunk;
         // Static-shape models (e.g. the OpenVINO NPU build, which cannot
         // compile a dynamic `seq`) require a fixed `[1, static_seq]` input, so
         // right-pad every chunk to that length. Real tokens occupy
@@ -627,84 +605,144 @@ impl Kompress {
 
         let input_ids = Tensor::from_array(([1usize, seq], ids))?;
         let attention_mask = Tensor::from_array(([1usize, seq], attn))?;
+        let mut session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outputs = session.run(ort::inputs![
+            "input_ids" => input_ids,
+            "attention_mask" => attention_mask
+        ])?;
+        let (_shape, data) = outputs["final_scores"].try_extract_tensor::<f32>()?;
+        Ok(data.to_vec())
+    }
+}
 
-        let scores: Vec<f32> = {
-            let mut session = self
-                .session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let outputs = session.run(ort::inputs![
-                "input_ids" => input_ids,
-                "attention_mask" => attention_mask
-            ])?;
-            let (_shape, data) = outputs["final_scores"].try_extract_tensor::<f32>()?;
-            data.to_vec()
-        };
-
-        let mut word_scores: HashMap<usize, f32> = HashMap::new();
-        for (idx, wid) in word_ids.iter().enumerate() {
-            let Some(w) = wid else { continue };
-            let Some(&s) = scores.get(idx) else { continue };
-            let entry = word_scores.entry(*w as usize).or_insert(f32::MIN);
-            if s > *entry {
-                *entry = s;
-            }
-        }
-        Ok(word_scores)
+/// The compression path shared by every [`Kompress`] entry point, generic
+/// over the scorer so tests can drive it without the model.
+fn compress_words(
+    scorer: &impl ChunkScorer,
+    config: &KompressConfig,
+    content: &str,
+    target_ratio: Option<f64>,
+) -> KompressResult {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    let n_words = words.len();
+    if n_words < config.min_words {
+        return passthrough(config, content, n_words);
     }
 
-    /// Apply the threshold or top-k rule to one chunk's per-word scores,
-    /// inserting kept **global** word indices into `kept_ids`.
-    fn select_words(
-        &self,
-        word_scores: &HashMap<usize, f32>,
-        chunk_start: usize,
-        target_ratio: Option<f64>,
-        kept_ids: &mut BTreeSet<usize>,
-    ) {
-        if word_scores.is_empty() {
-            return;
+    let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
+    let mut chunk_start = 0usize;
+    while chunk_start < n_words {
+        let end = (chunk_start + config.chunk_words).min(n_words);
+        let scored = scorer.encode(&words[chunk_start..end]).and_then(|chunk| {
+            let word_ids = chunk.word_ids.clone();
+            scorer.score(chunk).map(|scores| (word_ids, scores))
+        });
+        match scored {
+            Ok((word_ids, scores)) => {
+                let word_scores = max_score_per_word(&word_ids, &scores, usize::MAX);
+                select_words(
+                    config,
+                    &word_scores,
+                    chunk_start,
+                    target_ratio,
+                    &mut kept_ids,
+                );
+            }
+            // A chunk that fails inference is treated as "nothing salient
+            // here" — matches the Python reference's per-call
+            // passthrough-on-error.
+            Err(_) => return passthrough(config, content, n_words),
         }
-        match target_ratio {
-            Some(ratio) => {
-                // Stable top-k: iterate words in ascending index order so
-                // equal scores break toward the lower word index — this
-                // matches CPython's stable `sorted()` over the
-                // insertion-ordered score dict (tokens emitted in word
-                // order).
-                let mut ordered: Vec<(usize, f32)> =
-                    word_scores.iter().map(|(&w, &s)| (w, s)).collect();
-                ordered.sort_by_key(|&(w, _)| w);
-                ordered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                let num_keep = ((ordered.len() as f64 * ratio) as usize).max(1);
-                for &(w, _) in ordered.iter().take(num_keep) {
+        chunk_start += config.chunk_words;
+    }
+
+    if kept_ids.is_empty() {
+        return passthrough(config, content, n_words);
+    }
+
+    let compressed_words: Vec<&str> = kept_ids
+        .iter()
+        .filter(|&&w| w < n_words)
+        .map(|&w| words[w])
+        .collect();
+    let compressed_tokens = compressed_words.len();
+    KompressResult {
+        compressed: compressed_words.join(" "),
+        original: content.to_string(),
+        original_tokens: n_words,
+        compressed_tokens,
+        compression_ratio: compressed_tokens as f64 / n_words as f64,
+        model_used: config.model_id.clone(),
+    }
+}
+
+/// Reduce per-token scores to the **max score per word**, as
+/// `(chunk-local word index, score)` in first-seen (word) order. Words at
+/// index `limit` or beyond are left out.
+fn max_score_per_word(word_ids: &[Option<u32>], scores: &[f32], limit: usize) -> Vec<(usize, f32)> {
+    let mut word_scores: Vec<(usize, f32)> = Vec::new();
+    let mut slot_of: HashMap<usize, usize> = HashMap::new();
+    for (wid, &s) in word_ids.iter().zip(scores) {
+        let Some(w) = wid.map(|w| w as usize).filter(|&w| w < limit) else {
+            continue;
+        };
+        match slot_of.get(&w) {
+            Some(&slot) if s > word_scores[slot].1 => word_scores[slot].1 = s,
+            Some(_) => {}
+            None => {
+                slot_of.insert(w, word_scores.len());
+                word_scores.push((w, s));
+            }
+        }
+    }
+    word_scores
+}
+
+/// Apply the threshold or top-k rule to one chunk's per-word scores,
+/// inserting kept **global** word indices into `kept_ids`.
+fn select_words(
+    config: &KompressConfig,
+    word_scores: &[(usize, f32)],
+    chunk_start: usize,
+    target_ratio: Option<f64>,
+    kept_ids: &mut BTreeSet<usize>,
+) {
+    if word_scores.is_empty() {
+        return;
+    }
+    match target_ratio {
+        Some(ratio) => {
+            // Stable top-k over words in first-seen order, so equal scores
+            // break toward the lower word index — CPython's stable `sorted()`
+            // over the insertion-ordered score dict.
+            let mut ordered = word_scores.to_vec();
+            ordered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let num_keep = ((ordered.len() as f64 * ratio) as usize).max(1);
+            for &(w, _) in ordered.iter().take(num_keep) {
+                kept_ids.insert(w + chunk_start);
+            }
+        }
+        None => {
+            for &(w, s) in word_scores {
+                if s > config.score_threshold {
                     kept_ids.insert(w + chunk_start);
                 }
             }
-            None => {
-                for (&w, &s) in word_scores {
-                    if s > self.config.score_threshold {
-                        kept_ids.insert(w + chunk_start);
-                    }
-                }
-            }
         }
     }
+}
 
-    fn passthrough(&self, content: &str, n_words: usize) -> KompressResult {
-        KompressResult {
-            compressed: content.to_string(),
-            original: content.to_string(),
-            original_tokens: n_words,
-            compressed_tokens: n_words,
-            compression_ratio: 1.0,
-            model_used: self.config.model_id.clone(),
-        }
-    }
-
-    /// Expose the active config (read-only).
-    pub fn config(&self) -> &KompressConfig {
-        &self.config
+fn passthrough(config: &KompressConfig, content: &str, n_words: usize) -> KompressResult {
+    KompressResult {
+        compressed: content.to_string(),
+        original: content.to_string(),
+        original_tokens: n_words,
+        compressed_tokens: n_words,
+        compression_ratio: 1.0,
+        model_used: config.model_id.clone(),
     }
 }
 
