@@ -52,10 +52,11 @@ fn first_tool_result_action(out: &LiveZoneOutcome) -> BlockAction {
 
 #[test]
 fn below_threshold_no_compression_attempted() {
-    // 200 bytes of homogeneous JSON dicts — well below the 512 B
-    // JsonArray threshold. The dispatcher must record
-    // `BelowByteThreshold` and emit `NoChange`; no compressor runs.
-    let small_array: Vec<Value> = (0..3).map(|i| json!({"id": i, "v": "x"})).collect();
+    // A small JSON array below the 512 B JsonArray threshold that no
+    // lossless step can shrink (no two items share keys, so there is no
+    // table to make). The dispatcher must record `BelowByteThreshold` and
+    // emit `NoChange`; no lossy compressor runs below its threshold.
+    let small_array: Vec<Value> = vec![json!({"a": 1}), json!({"b": 2}), json!({"c": 3})];
     let payload = serde_json::to_string(&small_array).unwrap();
     assert!(
         payload.len() < 512,

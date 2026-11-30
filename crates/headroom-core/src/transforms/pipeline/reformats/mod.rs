@@ -29,7 +29,8 @@ pub use search_heading::SearchHeading;
 pub use terminal_text::TerminalText;
 
 /// Strategies whose output carries everything the input did (the
-/// [`lossless_pass`] steps plus `json_minifier`), so a block they rewrote
+/// [`lossless_pass`] steps, [`csv_schema_table`] and `json_minifier`), so
+/// a block they rewrote
 /// needs no CCR retrieval marker.
 pub const LOSSLESS_STRATEGIES: &[&str] = &[
     "json_minifier",
@@ -37,7 +38,42 @@ pub const LOSSLESS_STRATEGIES: &[&str] = &[
     "line_runs",
     "path_heading",
     "search_heading",
+    STRATEGY_CSV_SCHEMA,
 ];
+
+/// Strategy of [`csv_schema_table`].
+pub const STRATEGY_CSV_SCHEMA: &str = "csv_schema";
+
+/// A JSON array of objects as a csv-schema table, only when the table
+/// decodes back to exactly the parsed items and is shorter than `text`.
+/// Opaque-blob markers are off (nothing may need retrieval), and a number
+/// with 16 or more digits declines the whole input: it may not survive
+/// the f64 parse the comparison rests on.
+pub fn csv_schema_table(text: &str) -> Option<String> {
+    use crate::transforms::smart_crusher::compaction::{
+        ClassifyConfig, CompactConfig, CompactionStage,
+    };
+    let long_number = text
+        .as_bytes()
+        .split(|b| !b.is_ascii_digit())
+        .any(|run| run.len() >= 16);
+    if long_number {
+        return None;
+    }
+    let items: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+    let stage = CompactionStage::csv_schema(CompactConfig {
+        classify: ClassifyConfig {
+            emit_opaque_markers: false,
+            ..ClassifyConfig::default()
+        },
+        ..CompactConfig::default()
+    });
+    let (compaction, rendered) = stage.run(&items);
+    (compaction.was_compacted()
+        && rendered.len() < text.len()
+        && stage.round_trips(&rendered, &items))
+    .then_some(rendered)
+}
 
 /// What the lossless reformats made of one block.
 #[derive(Debug, Default)]

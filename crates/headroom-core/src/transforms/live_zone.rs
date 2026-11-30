@@ -115,7 +115,7 @@ use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
 use super::kompress::{Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
-use super::pipeline::reformats::{lossless_pass, LOSSLESS_STRATEGIES};
+use super::pipeline::reformats::{csv_schema_table, lossless_pass, STRATEGY_CSV_SCHEMA};
 use super::pipeline::JsonMinifier;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
 use super::smart_crusher::{SmartCrusher, SmartCrusherConfig};
@@ -1157,16 +1157,50 @@ fn compress_one_block(
     //    `dispatch_compressor` (which short-circuits on empty), so
     //    only check when the slot has real bytes — this preserves
     //    the existing "tool_result with no inner content" pathway.
+    //    The threshold is for the lossy compressors only: lossless steps
+    //    have no minimum size, so a small block still gets them when the
+    //    result is strictly smaller in tokens, and is left as it is
+    //    otherwise. No CCR marker, nothing stored.
     if !content_text.is_empty() && content_text.len() < threshold_for(content_type) {
-        return BlockOutcome {
-            message_index,
-            block_index,
-            block_type,
-            action: BlockAction::BelowByteThreshold {
+        let shrunk = lossless_below_threshold(content_text, content_type).and_then(
+            |(compressed, strategy)| {
+                let original_tokens = tokenizer.count_text(content_text);
+                let compressed_tokens = tokenizer.count_text(&compressed);
+                (compressed_tokens < original_tokens).then_some((
+                    compressed,
+                    strategy,
+                    original_tokens,
+                    compressed_tokens,
+                ))
+            },
+        );
+        let action = match shrunk {
+            Some((compressed, strategy, original_tokens, compressed_tokens)) => {
+                let action = BlockAction::Compressed {
+                    strategy,
+                    original_bytes: content_text.len(),
+                    compressed_bytes: compressed.len(),
+                    original_tokens,
+                    compressed_tokens,
+                };
+                replacements.push(Replacement {
+                    range: content_byte_range,
+                    replacement: serde_json::to_vec(&compressed)
+                        .expect("string is always JSON-encodable"),
+                });
+                action
+            }
+            None => BlockAction::BelowByteThreshold {
                 content_type: content_type.as_str(),
                 byte_count: content_text.len(),
                 threshold_bytes: threshold_for(content_type),
             },
+        };
+        return BlockOutcome {
+            message_index,
+            block_index,
+            block_type,
+            action,
         };
     }
 
@@ -1198,7 +1232,7 @@ fn compress_one_block(
             // rather forward the original than ship a bigger payload
             // for a 5-byte block.
             let (compressed_for_replacement, ccr_hash_emitted) =
-                if LOSSLESS_STRATEGIES.contains(&strategy) {
+                if super::pipeline::reformats::LOSSLESS_STRATEGIES.contains(&strategy) {
                     (compressed, None)
                 } else {
                     maybe_inject_ccr_marker(content_text, &compressed, ccr_store)
@@ -1716,6 +1750,22 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
         }
         other => other,
     }
+}
+
+/// The lossless rewrite of a block below its lossy byte threshold: the
+/// verified csv-schema table for a JSON array (above the threshold
+/// SmartCrusher already tries it first), the [`lossless_pass`] otherwise.
+fn lossless_below_threshold(
+    text: &str,
+    content_type: ContentType,
+) -> Option<(String, &'static str)> {
+    if arm_disabled(content_type) || !lossless_compaction_enabled() {
+        return None;
+    }
+    if content_type == ContentType::JsonArray {
+        return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
+    }
+    lossless_pass(text, content_type).best
 }
 
 /// The per-content-type compressor table behind [`dispatch_compressor`].

@@ -86,11 +86,41 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
         Some(content.as_str())
     );
 
-    // 3. The kill switch turns every lossless reformat off.
+    // 3. Lossless steps have no minimum size: a short coloured test run,
+    //    far below the 5 KiB PlainText threshold that keeps lossy
+    //    compressors away, still loses its escapes and nothing else.
+    let small = "\x1b[32m.\x1b[0m\x1b[32m.\x1b[0m\x1b[31mF\x1b[0m\n\x1b[1m\x1b[31mFAILED\x1b[0m tests/test_a.py::test_x - assert 1 == 2\n\x1b[31m1 failed\x1b[0m, \x1b[32m2 passed\x1b[0m in 0.01s\n";
+    let small_store = InMemoryCcrStore::new();
+    let (small_out, action) = run(small, &small_store);
+    assert!(
+        matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "terminal_text",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    assert_eq!(
+        small_out.as_deref(),
+        Some("..F\nFAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed, 2 passed in 0.01s\n")
+    );
+    assert_eq!(small_store.len(), 0);
+
+    // 4. The kill switch turns every lossless reformat off.
     std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
     let (off_content, action) = run(&text, &InMemoryCcrStore::new());
     std::env::remove_var("HEADROOM_LOSSLESS_COMPACTION");
     assert_ne!(off_content.as_deref(), Some(content.as_str()));
+    std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
+    let (small_off, small_action) = run(small, &InMemoryCcrStore::new());
+    std::env::remove_var("HEADROOM_LOSSLESS_COMPACTION");
+    assert_eq!(small_off, None);
+    assert!(matches!(
+        small_action,
+        BlockAction::BelowByteThreshold { .. }
+    ));
     match action {
         BlockAction::Compressed { strategy, .. } => {
             assert!(!LOSSLESS_STRATEGIES.contains(&strategy), "{strategy}")
