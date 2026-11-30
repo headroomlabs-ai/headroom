@@ -950,6 +950,11 @@ mod syntax_breaker {
             valid: bool,
             now: Instant,
         ) -> Option<usize> {
+            // An outcome from a compression that started before the trip
+            // must not refill the window cleared for the next cooldown.
+            if self.is_open(language, now) {
+                return None;
+            }
             let window = self.outcomes.entry(language).or_default();
             if window.len() == WINDOW {
                 window.pop_front();
@@ -2403,6 +2408,50 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(!b.is_open(lang, later));
         // The window was cleared: one more failure does not re-trip it.
         assert_eq!(b.record(lang, false, later), None);
+    }
+
+    #[test]
+    fn outcomes_recorded_while_open_do_not_carry_into_the_next_window() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Go;
+        for _ in 0..10 {
+            b.record(lang, false, t0);
+        }
+        assert!(b.is_open(lang, t0));
+        // Late failures from compressions already in flight when it opened.
+        for _ in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None);
+        }
+        let later = t0 + syntax_breaker::COOLDOWN;
+        // After the cooldown a single failure must not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
+        assert!(!b.is_open(lang, later));
+    }
+
+    #[test]
+    fn an_open_breaker_returns_the_input_unchanged() {
+        // Java is not compressed by any other test in this binary, so
+        // tripping its process-wide breaker here affects no other test.
+        let methods: String = (0..3)
+            .map(|i| {
+                let body: String = (0..10)
+                    .map(|j| format!("        int v{j} = {j};\n"))
+                    .collect();
+                format!("    public int m{i}() {{\n{body}        return {i};\n    }}\n")
+            })
+            .collect();
+        let code = format!("public class Box {{\n{methods}}}\n");
+        assert_ne!(
+            eager().compress_with(&code, Some("java"), "").compressed,
+            code
+        );
+        for _ in 0..10 {
+            syntax_breaker::record(CodeLanguage::Java, false);
+        }
+        let r = eager().compress_with(&code, Some("java"), "");
+        assert_eq!(r.compressed, code);
     }
 
     fn perl_script() -> String {
