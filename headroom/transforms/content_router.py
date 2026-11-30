@@ -3384,7 +3384,7 @@ class ContentRouter(Transform):
         # clear (no LRU bookkeeping — this is a within-request hit, not a
         # long-lived cache; `_cache` is the cross-request one).
         self._lossless_first_memo: dict[
-            tuple[int, int, CompressionStrategy, int], tuple[str, str | None]
+            tuple[int, int, CompressionStrategy, bool, int], tuple[str, str | None]
         ] = {}
         # Companion memo for the third-party half of STAGE 0, keyed by content
         # (plus the provider generation) but NOT by strategy — the provider
@@ -4418,7 +4418,7 @@ class ContentRouter(Transform):
         )
 
     def _lossless_first(
-        self, content: str, strategy: CompressionStrategy
+        self, content: str, strategy: CompressionStrategy, *, terminal: bool = True
     ) -> tuple[str, str | None]:
         """Byte/data-lossless first pass (intended design: always runs, pre-lossy).
 
@@ -4428,6 +4428,9 @@ class ContentRouter(Transform):
         trivial blank-run collapse. ``compact_lossless`` is self-verifying (exact
         inverse or unchanged) and returns the input when it cannot safely shrink,
         so this never loses information and is a strict no-op when nothing folds.
+
+        ``terminal=False`` leaves out the Rust pass, whose terminal
+        normalisation drops text a ``\\r`` redraw overwrote.
 
         Returns ``(folded, "lossless_<kind>")`` when a real byte shrink happened,
         else ``(content, None)``.
@@ -4452,7 +4455,7 @@ class ContentRouter(Transform):
         # that DEPENDS on the registered provider, so a provider registered (or
         # cleared) after a block was first folded must not be served the old
         # answer forever.
-        memo_key = (hash(content), len(content), strategy, get_lossless_generation())
+        memo_key = (hash(content), len(content), strategy, terminal, get_lossless_generation())
         memoized = memo.get(memo_key)
         if memoized is not None:
             return memoized
@@ -4503,7 +4506,7 @@ class ContentRouter(Transform):
         # contract does not allow. `getattr`: bare-instance tests have no config.
         rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
         config = getattr(self, "config", None)
-        if rust_type is not None and not (config is not None and config.lossless):
+        if terminal and rust_type is not None and not (config is not None and config.lossless):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
@@ -4660,17 +4663,35 @@ class ContentRouter(Transform):
             msg_index is not None and msg_index in self._protect_read_msg_indices
         )
 
-    def _small_result_fold(self, content: str, is_read: bool) -> tuple[str, str] | None:
+    def _observation_command(self, tool_id: str | None) -> str:
+        """The shell command that produced this observation, or ``""``."""
+        return self._tool_call_commands.get(tool_id, "") if tool_id else ""
+
+    def _small_result_fold(
+        self, content: str, *, tool_id: str | None, msg_index: int | None
+    ) -> tuple[str, str] | None:
         """The lossless fold of a small shell result kept off the lossy path.
 
         The small-result floor (#3590) guards against lossy compression;
         a lossless fold has no size floor, so it still applies, but only
         when it is strictly smaller in tokens. File reads stay verbatim
-        (exact bytes to patch). ``None`` leaves the result as it is.
+        (exact bytes to patch). Terminal normalisation (which drops text a
+        ``\\r`` redraw overwrote) only runs on output of a known command that
+        does not quote file bytes: a search hit, a read or a diff can hold a
+        literal ``\\r`` from the file. ``None`` leaves the result as it is.
         """
-        if is_read:
+        if self._is_read_observation(tool_id, msg_index):
             return None
-        folded, label = self._lossless_first(content, CompressionStrategy.PASSTHROUGH)
+        command = self._observation_command(tool_id)
+        terminal = (
+            bool(command)
+            and not _bash_command_is_search(command, self.config.bash_search_commands)
+            and not _is_read_command(command)
+            and not self._looks_like_diff(content)
+        )
+        folded, label = self._lossless_first(
+            content, CompressionStrategy.PASSTHROUGH, terminal=terminal
+        )
         if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
             return None
         return folded, label
@@ -7617,7 +7638,7 @@ class ContentRouter(Transform):
                 # retrying. Large build/test logs still take the lossy path.
                 if _is_small_shell_result(tool_name, content, self.config.bash_tool_names):
                     small_fold = self._small_result_fold(
-                        content, self._is_read_observation(tool_call_id, i)
+                        content, tool_id=tool_call_id, msg_index=i
                     )
                     if small_fold is not None:
                         result_slots[i] = {**message, "content": small_fold[0]}
@@ -7643,9 +7664,7 @@ class ContentRouter(Transform):
             if role == "function":
                 function_name = message.get("name", "")
                 if _is_small_shell_result(function_name, content, self.config.bash_tool_names):
-                    small_fold = self._small_result_fold(
-                        content, self._is_read_observation(None, i)
-                    )
+                    small_fold = self._small_result_fold(content, tool_id=None, msg_index=i)
                     if small_fold is not None:
                         result_slots[i] = {**message, "content": small_fold[0]}
                         transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
@@ -8973,7 +8992,7 @@ class ContentRouter(Transform):
                 # still go through lossy compression.
                 if _is_small_shell_result(tool_name, tool_text, self.config.bash_tool_names):
                     small_fold = self._small_result_fold(
-                        tool_text, self._is_read_observation(tool_use_id, None)
+                        tool_text, tool_id=tool_use_id, msg_index=None
                     )
                     if small_fold is not None:
                         new_blocks.append(

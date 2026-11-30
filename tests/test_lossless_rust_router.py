@@ -26,12 +26,12 @@ def tokenizer():
     return Tokenizer(provider.get_token_counter("gpt-4o"), "gpt-4o")
 
 
-def _apply(content: str, tokenizer) -> tuple[str, list[str]]:
+def _apply(content: str, tokenizer, command: str = "pytest") -> tuple[str, list[str]]:
     messages = [
         {
             "role": "assistant",
             "content": [
-                {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "pytest"}}
+                {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": command}}
             ],
         },
         {
@@ -92,3 +92,10 @@ def test_openai_tool_message_small_result_is_folded(tokenizer) -> None:
         messages, tokenizer, compress_user_messages=True
     )
     assert result.messages[2]["content"] == VISIBLE
+
+
+def test_short_search_hit_keeps_a_literal_carriage_return(tokenizer) -> None:
+    # The \r is file data quoted by grep, not a terminal redraw.
+    hit = "build.log:1:build failed\rretrying fetch from registry and waiting\n"
+    out, _ = _apply(hit, tokenizer, command="grep -Hn --label=build.log 'build failed'")
+    assert out == hit
