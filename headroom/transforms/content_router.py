@@ -92,6 +92,7 @@ from .content_detector import (
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
+from .lossless_compaction import terminal_text
 from .lossless_provider import (
     get_lossless_generation,
     get_lossless_provider,
@@ -2649,6 +2650,25 @@ class CompressionStrategy(Enum):
     PASSTHROUGH = "passthrough"
 
 
+#: Rust lossless-pass content type per strategy (``None``: not offered).
+#: Diffs and code carry file bytes; JSON goes through SmartCrusher, whose
+#: csv-schema table is verified in Rust.
+_RUST_LOSSLESS_TYPE: dict[CompressionStrategy, str | None] = {
+    CompressionStrategy.SEARCH: "search",
+    CompressionStrategy.LOG: "build",
+    CompressionStrategy.TABULAR: "tabular",
+    CompressionStrategy.DIFF: None,
+    CompressionStrategy.CODE_AWARE: None,
+    CompressionStrategy.SMART_CRUSHER: None,
+    CompressionStrategy.JSON_MINIFIER: None,
+}
+
+#: A lossless fold at or below this fraction of the input's characters ships
+#: on its own; a weaker one competes with the lossy compressor. Same value as
+#: the Rust pipeline's ``reformat_target_ratio`` default.
+_LOSSLESS_TARGET_RATIO = 0.5
+
+
 @dataclass
 class RoutingDecision:
     """Record of a single routing decision."""
@@ -4410,7 +4430,10 @@ class ContentRouter(Transform):
         Returns ``(folded, "lossless_<kind>")`` when a real byte shrink happened,
         else ``(content, None)``.
         """
-        from headroom.transforms.lossless_compaction import compact_lossless
+        from headroom.transforms.lossless_compaction import (
+            compact_lossless,
+            rust_lossless_pass,
+        )
 
         # Memo: `_has_lossless_fold` probes this method purely to decide whether a
         # small block is worth admitting and throws the result away, and the real
@@ -4468,6 +4491,16 @@ class ContentRouter(Transform):
                 continue
             if len(cand) < len(best):
                 best, best_label = cand, f"lossless_{kind}"
+
+        # The Rust pass the live zone runs (terminal normalisation, then the
+        # exact folds, chained) competes too: it can stack a fold on top of
+        # stripped colour and collapsed progress redraws, which no single
+        # kind above does. Diffs and code are not offered (file bytes).
+        rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
+        if rust_type is not None:
+            cand, step = rust_lossless_pass(content, rust_type)
+            if step is not None and len(cand) < len(best):
+                best, best_label = cand, f"lossless_{step}"
 
         # A registered lossless provider (headroom.transforms.lossless_provider)
         # competes on the GENERAL path too, not only on excluded-tool output via
@@ -4932,6 +4965,7 @@ class ContentRouter(Transform):
         question: str | None = None,
         bias: float = 1.0,
         _allow_embedded: bool = True,
+        _lossless_stage: bool = True,
     ) -> tuple[str, int, list[str], bool]:
         """Apply a compression strategy to content.
 
@@ -5010,7 +5044,12 @@ class ContentRouter(Transform):
         # tools route here by structure, not by command. `_lossless_first` is
         # self-verifying (exact inverse or unchanged) → never loses information,
         # and is a strict no-op returning (content, None) when nothing folds.
-        _ll_content, _ll_label = self._lossless_first(content, strategy)
+        # `_lossless_stage=False` is the lossy-only re-entry STAGE 0 itself
+        # makes when its fold falls short of the target ratio.
+        if _lossless_stage:
+            _ll_content, _ll_label = self._lossless_first(content, strategy)
+        else:
+            _ll_content, _ll_label = content, None
 
         # ── LOSSLESS-ONLY mode: stop at the byte-exact fold ──────────────────
         # HEADROOM_LOSSLESS=1 is an explicit no-unrecoverable-loss contract (the
@@ -5070,8 +5109,14 @@ class ContentRouter(Transform):
                 and _ll_label != "lossless_diff"
                 and not self._looks_like_diff(content)
             )
+            fold_result: tuple[str, int, list[str], bool] = (
+                _ll_content,
+                _estimate_tokens(_ll_content),
+                [_ll_label],
+                True,
+            )
             if _lossy_after_fold:
-                _fold_tokens = _estimate_tokens(_ll_content)
+                _fold_tokens = fold_result[1]
                 try:
                     _komp, _komp_tokens = self._try_ml_compressor(_ll_content, context, question)
                 except Exception as exc:  # noqa: BLE001
@@ -5083,13 +5128,30 @@ class ContentRouter(Transform):
                     and _komp_tokens <= _fold_tokens * (1 - self._lossy_min_extra_savings)
                     and len(_komp) < len(_ll_content)
                 ):
-                    return (
+                    fold_result = (
                         _komp,
                         _komp_tokens,
                         [_ll_label, CompressionStrategy.KOMPRESS.value],
                         bool(CCR_RETRIEVAL_MARKER_RE.search(_komp)),
                     )
-            return _ll_content, _estimate_tokens(_ll_content), [_ll_label], True
+            # Same order as the Rust live zone: a fold at or below the target
+            # ratio of the input is enough on its own. A weaker fold competes
+            # with the lossy compressor run on the terminal-normalised text
+            # (never on the folded text, whose headers a line-dropping
+            # compressor could separate from their rows); the smaller wins.
+            if len(_ll_content) <= _LOSSLESS_TARGET_RATIO * len(content):
+                return fold_result
+            lossy_result = self._apply_strategy_to_content(
+                terminal_text(content) or content,
+                strategy,
+                context,
+                language,
+                question,
+                bias,
+                _allow_embedded=False,
+                _lossless_stage=False,
+            )
+            return min(fold_result, lossy_result, key=lambda r: r[1])
 
         # CCR/lossy mode, nothing foldable (code/json/text/mixed) and no relevance
         # split → fall through to the lossy compressors below (kompress /
