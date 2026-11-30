@@ -15,7 +15,7 @@
 //!
 //! - Removed (invisible): SGR `ESC[…m`, OSC strings whose payload is
 //!   never printed (`ESC]0;title BEL`, see `INVISIBLE_OSC`), cursor show/hide and bracketed-paste
-//!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`, NUL, BEL, DEL.
+//!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`.
 //! - Emulated on a one-line screen: `\r` (cursor to column 0), backspace,
 //!   and erase-in-line `ESC[K` / `ESC[1K` / `ESC[2K`. The visible line is
 //!   what remains after every overwrite: `10%\r50%\r100%` → `100%`, and
@@ -23,7 +23,8 @@
 //! - Declined (input returned unchanged): cursor movement, erase-display,
 //!   alternate screen, other private modes, every other OSC (OSC 8
 //!   hyperlinks carry a target that is information, Kitty's OSC 66 prints
-//!   its text), other charsets, vertical
+//!   its text), other charsets, NUL, a bare BEL, DEL (data separators in
+//!   `-z` / `-print0` output), vertical
 //!   tab / form feed, and any unterminated escape. A line that needs
 //!   overwrite emulation is also declined if it holds a tab or a non-ASCII
 //!   character, whose column widths this module does not model — except
@@ -231,9 +232,12 @@ fn parse(line: &str) -> Option<Vec<Piece>> {
             ESC => escape(&mut chars)?,
             '\r' => Piece::CarriageReturn,
             '\x08' => Piece::Backspace,
-            '\0' | BEL | '\x7f' => Piece::Invisible,
             '\t' => Piece::Text(c),
-            c if (c as u32) < 0x20 => return None,
+            // NUL, a bare BEL and DEL print nothing, but they can be data:
+            // `git ls-files -z` / `find -print0` separate names with NUL.
+            // Dropping them would merge the names, so the line declines,
+            // as for every other control character.
+            c if (c as u32) < 0x20 || c == '\x7f' => return None,
             c => Piece::Text(c),
         };
         pieces.push(piece);
@@ -336,6 +340,13 @@ mod tests {
         assert_eq!(norm("\x1b]0;title\x07ok\n").as_deref(), Some("ok\n"));
         assert_eq!(norm("\x1b]66;s=2;Big\x07 ok\n"), None);
         assert_eq!(norm("\x1b]8;;https://x\x07x\x1b]8;;\x07\n"), None);
+    }
+
+    #[test]
+    fn nul_separated_names_are_left_alone() {
+        assert_eq!(norm("README.md\0Cargo.toml\0Cargo.lock\0"), None);
+        assert_eq!(norm("\x1b[31ma\x1b[0m\0b\n"), None);
+        assert_eq!(norm("ding\x07\n"), None);
     }
 
     #[test]
