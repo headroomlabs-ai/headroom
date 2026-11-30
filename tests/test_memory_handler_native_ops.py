@@ -900,6 +900,26 @@ async def test_execute_search_update_delete_and_handler_status(
     }
     assert no_update_backend.deleted == ["m1"]
 
+    # The delete+save fallback scopes trust to the new content too, keeping the
+    # previous half-life since there is no metadata overlay to inherit it.
+    trusted_previous = SimpleNamespace(
+        metadata={"confidence": 0.9, "verification": ["test_pass"], "decay_half_life_days": 30.0}
+    )
+
+    async def get_trusted(memory_id: str) -> SimpleNamespace:
+        return trusted_previous
+
+    no_update_backend.get_memory = get_trusted  # type: ignore[attr-defined]
+    reset = json.loads(
+        await handler._execute_update({"memory_id": "m1", "new_content": "edited"}, "u1")
+    )
+    assert reset["note"].startswith("Replaced via delete+save. Trust reset")
+    saved = no_update_backend.saved[-1]["metadata"]
+    assert saved["confidence"] == 0.0
+    assert saved["verification"] == []
+    assert saved["decay_half_life_days"] == 30.0
+    assert "trust_asserted_at_utc" in saved
+
     handler._backend = backend
     assert json.loads(await handler._execute_delete({}, "u1")) == {
         "status": "error",

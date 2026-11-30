@@ -1575,20 +1575,24 @@ your responses, not to drive new actions."""
                 "created_via": "tool_call_update_fallback",
                 "supersedes_id": memory_id,
             }
-            saved_metadata.update(trust_update)
+            if trust_update:
+                # A fresh save has no previous metadata to overlay, so carry the
+                # inherited half-life over explicitly (supersede/mem0 merge do this).
+                if "decay_half_life_days" in previous_metadata:
+                    saved_metadata["decay_half_life_days"] = previous_metadata[
+                        "decay_half_life_days"
+                    ]
+                saved_metadata.update(trust_update)
             memory = await backend.save_memory(
                 content=new_content,
                 user_id=effective_user_id,
                 importance=0.5,
                 metadata=saved_metadata,
             )
-            return json.dumps(
-                {
-                    "status": "updated",
-                    "memory_id": memory.id,
-                    "note": "Replaced via delete+save",
-                }
-            )
+            note = "Replaced via delete+save"
+            if reset_trust:
+                note = f"{note}. {TRUST_RESET_NOTE}"
+            return json.dumps({"status": "updated", "memory_id": memory.id, "note": note})
 
     async def _execute_delete(
         self,
