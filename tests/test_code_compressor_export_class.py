@@ -244,3 +244,58 @@ def test_default_export_closing_comment_appears_once(language, code, comment, cl
     assert out.count(comment) == 1, out
     assert closing_line in out.split("\n"), out
     assert _valid(out, language), out
+
+
+# The TS/JS grammars put a same-row comment after the class body inside the
+# class node (`class C {...} // note`). The class keeps it once: it is the
+# class's own text, and nothing else emits it.
+CLASS_NODE_CLOSING_COMMENTS = [
+    (
+        "ts-export-class",
+        "typescript",
+        "export class C {\n" + _TS_METHOD + "} // exported\nexport const x = 1;\n",
+        "} // exported",
+    ),
+    (
+        "ts-default-export-named",
+        "typescript",
+        "export default class Named {\n" + _TS_METHOD + "} // named\n",
+        "} // named",
+    ),
+    (
+        "ts-decorated-export",
+        "typescript",
+        "@sealed\nexport class D {\n" + _TS_METHOD + "} // decorated\n",
+        "} // decorated",
+    ),
+    (
+        "ts-plain-class",
+        "typescript",
+        "class P {\n" + _TS_METHOD + "} // plain\nconst y = 2;\n",
+        "} // plain",
+    ),
+    (
+        "js-plain-class",
+        "javascript",
+        "class P {\n" + _JS_METHOD + "} // plain js\n",
+        "} // plain js",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("language", "code", "closing_line"),
+    [
+        pytest.param(language, code, line, id=name)
+        for name, language, code, line in CLASS_NODE_CLOSING_COMMENTS
+    ],
+)
+def test_class_closing_comment_inside_the_class_node_is_kept(language, code, closing_line):
+    out = _compress(code, language).compressed
+    comment = closing_line.split("}", 1)[1].strip()
+
+    assert "// [" in out, out
+    assert "step(30)" not in out, out
+    assert closing_line in out.split("\n"), out
+    assert out.count(comment) == 1, out
+    assert _valid(out, language), out
