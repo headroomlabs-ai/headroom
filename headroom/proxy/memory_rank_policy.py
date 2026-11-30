@@ -82,7 +82,11 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
             for entry in verification
             if isinstance(entry, str) and entry in VERIFICATION_EVIDENCE
         }
-        score = 1.0 - (1.0 - score) * 0.5 ** len(kinds)
+        # Written so zero evidence leaves the score bit-exact: the naive
+        # ``1 - (1 - c) * 0.5**n`` rounds 0.2 to 0.19999999999999996, which
+        # would fail an equal ``min_trust``.
+        remaining_distrust = 0.5 ** len(kinds)
+        score = (1.0 - remaining_distrust) + score * remaining_distrust
 
     raw_half_life = metadata.get("decay_half_life_days")
     if isinstance(raw_half_life, bool) or not isinstance(raw_half_life, (int, float)):
@@ -102,6 +106,50 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
     if age_days <= 0:
         return score
     return float(score * 0.5 ** (age_days / half_life))
+
+
+def _real_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def trust_metadata_from_args(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate the optional trust fields of a ``memory_save`` call.
+
+    Returns only the fields that were given, normalized for storage.
+    Raises ``ValueError`` with a caller-facing message on invalid input.
+    """
+    trust: dict[str, Any] = {}
+    if (raw := args.get("confidence")) is not None:
+        confidence = _real_number(raw)
+        if confidence is None or not 0.0 <= confidence <= 1.0:
+            raise ValueError("confidence must be a number between 0 and 1")
+        trust["confidence"] = confidence
+    if (raw := args.get("decay_half_life_days")) is not None:
+        half_life = _real_number(raw)
+        if half_life is None or not half_life > 0:
+            raise ValueError("decay_half_life_days must be a positive number")
+        trust["decay_half_life_days"] = half_life
+    if (raw := args.get("verification")) is not None:
+        if not isinstance(raw, list) or any(
+            not isinstance(entry, str) or entry not in VERIFICATION_EVIDENCE for entry in raw
+        ):
+            raise ValueError(
+                f"verification must be a list of: {', '.join(sorted(VERIFICATION_EVIDENCE))}"
+            )
+        trust["verification"] = sorted(set(raw))
+    return trust
+
+
+def parse_min_trust(value: object) -> float | None:
+    """Validate a ``memory_search`` ``min_trust``; raises ``ValueError`` if invalid."""
+    if value is None:
+        return None
+    min_trust = _real_number(value)
+    if min_trust is None or not 0.0 <= min_trust <= 1.0:
+        raise ValueError("min_trust must be a number between 0 and 1")
+    return min_trust
 
 
 def boost_memory_score(

@@ -46,7 +46,11 @@ from headroom.memory.storage_router import (
     RequestContext,
     ResolvedScope,
 )
-from headroom.proxy.memory_rank_policy import VERIFICATION_EVIDENCE, memory_trust_score
+from headroom.proxy.memory_rank_policy import (
+    memory_trust_score,
+    parse_min_trust,
+    trust_metadata_from_args,
+)
 from headroom.proxy.public_errors import tool_result_error
 from headroom.proxy.tool_name_policy import extract_tool_name
 
@@ -1289,46 +1293,10 @@ your responses, not to drive new actions."""
         if not content:
             return json.dumps({"status": "error", "error": "content is required"})
 
-        confidence = input_data.get("confidence")
-        if confidence is not None and (
-            isinstance(confidence, bool)
-            or not isinstance(confidence, (int, float))
-            or not 0.0 <= float(confidence) <= 1.0
-        ):
-            return json.dumps(
-                {"status": "error", "error": "confidence must be a number between 0 and 1"}
-            )
-
-        decay_half_life_days = input_data.get("decay_half_life_days")
-        if decay_half_life_days is not None and (
-            isinstance(decay_half_life_days, bool)
-            or not isinstance(decay_half_life_days, (int, float))
-            or not float(decay_half_life_days) > 0
-        ):
-            return json.dumps(
-                {
-                    "status": "error",
-                    "error": "decay_half_life_days must be a positive number",
-                }
-            )
-
-        verification = input_data.get("verification")
-        if verification is not None and (
-            not isinstance(verification, list)
-            or any(
-                not isinstance(entry, str) or entry not in VERIFICATION_EVIDENCE
-                for entry in verification
-            )
-        ):
-            return json.dumps(
-                {
-                    "status": "error",
-                    "error": (
-                        "verification must be a list of: "
-                        f"{', '.join(sorted(VERIFICATION_EVIDENCE))}"
-                    ),
-                }
-            )
+        try:
+            trust_metadata = trust_metadata_from_args(input_data)
+        except ValueError as e:
+            return json.dumps({"status": "error", "error": str(e)})
 
         # Extract parameters
         importance = input_data.get("importance", 0.5)
@@ -1355,12 +1323,7 @@ your responses, not to drive new actions."""
             provenance_metadata["workspace_display"] = scope.display_name
             provenance_metadata["workspace_key"] = scope.project_key or ""
             provenance_metadata["storage_mode"] = scope.mode.value
-        if confidence is not None:
-            provenance_metadata["confidence"] = float(confidence)
-        if decay_half_life_days is not None:
-            provenance_metadata["decay_half_life_days"] = float(decay_half_life_days)
-        if verification is not None:
-            provenance_metadata["verification"] = sorted(set(verification))
+        provenance_metadata.update(trust_metadata)
 
         # Save to the resolved backend.
         memory = await backend.save_memory(
@@ -1439,16 +1402,10 @@ your responses, not to drive new actions."""
         include_related = input_data.get("include_related", True)
         entities_filter = input_data.get("entities")
 
-        min_trust = input_data.get("min_trust")
-        if min_trust is not None and (
-            isinstance(min_trust, bool)
-            or not isinstance(min_trust, (int, float))
-            or not 0.0 <= float(min_trust) <= 1.0
-        ):
-            return json.dumps(
-                {"status": "error", "error": "min_trust must be a number between 0 and 1"}
-            )
-        min_trust_threshold = float(min_trust) if min_trust is not None else None
+        try:
+            min_trust_threshold = parse_min_trust(input_data.get("min_trust"))
+        except ValueError as e:
+            return json.dumps({"status": "error", "error": str(e)})
 
         backend, _scope, effective_user_id = self._resolve_for_request(user_id, request_context)
         if error := self._unresolved_project_error(_scope):

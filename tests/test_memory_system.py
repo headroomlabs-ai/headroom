@@ -1440,6 +1440,84 @@ class TestMemorySystem:
         assert result["success"] is True
 
     @pytest.mark.asyncio
+    async def test_process_tool_call_save_stores_trust_fields(self, memory_system, mock_backend):
+        """The SDK honors the trust fields the shared tool schema advertises."""
+        result = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Auth caches tokens",
+                "importance": 0.5,
+                "metadata": {"source": "test"},
+                "confidence": 0.4,
+                "decay_half_life_days": 30,
+                "verification": ["test_pass", "test_pass"],
+            },
+        )
+
+        assert result["success"] is True
+        stored = mock_backend._memories[result["memory_id"]].metadata
+        assert stored["source"] == "test"
+        assert stored["confidence"] == 0.4
+        assert stored["decay_half_life_days"] == 30.0
+        assert stored["verification"] == ["test_pass"]
+        assert "created_at_utc" in stored
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_save_without_trust_adds_no_metadata(
+        self, memory_system, mock_backend
+    ):
+        result = await memory_system.process_tool_call(
+            "memory_save", {"content": "Plain fact", "importance": 0.5}
+        )
+
+        assert mock_backend._memories[result["memory_id"]].metadata == {}
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_save_rejects_invalid_trust(self, memory_system, mock_backend):
+        result = await memory_system.process_tool_call(
+            "memory_save", {"content": "x", "importance": 0.5, "confidence": 2}
+        )
+
+        assert result["success"] is False
+        assert "confidence" in result["error"]
+        assert mock_backend._memories == {}
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_search_reports_and_filters_trust(self, memory_system):
+        for content, extra in (
+            ("legacy", {}),
+            ("guess", {"confidence": 0.2}),
+            ("verified", {"confidence": 0.6, "verification": ["test_pass", "human_review"]}),
+        ):
+            await memory_system.process_tool_call(
+                "memory_save", {"content": content, "importance": 0.5, **extra}
+            )
+
+        result = await memory_system.process_tool_call("memory_search", {"query": "q"})
+        trust = {m["content"]: m.get("trust") for m in result["memories"]}
+        assert trust == {"legacy": None, "guess": 0.2, "verified": 0.9}
+
+        # Equality qualifies, legacy memories are never dropped.
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": 0.2}
+        )
+        assert result["count"] == 3
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": 0.5}
+        )
+        assert [m["content"] for m in result["memories"]] == ["legacy", "verified"]
+        assert result["count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_search_rejects_invalid_min_trust(self, memory_system):
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": "high"}
+        )
+
+        assert result["success"] is False
+        assert "min_trust" in result["error"]
+
+    @pytest.mark.asyncio
     async def test_process_tool_call_unknown_tool(self, memory_system):
         """Test process_tool_call with unknown tool name."""
         result = await memory_system.process_tool_call(

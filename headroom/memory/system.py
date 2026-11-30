@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import inspect
 import logging
+from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult
 from headroom.memory.tools import MEMORY_TOOLS, MEMORY_TOOLS_OPTIMIZED
+from headroom.proxy.memory_rank_policy import (
+    memory_trust_score,
+    parse_min_trust,
+    trust_metadata_from_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +456,7 @@ class MemorySystem:
         entities: list[str] | None = None,
         include_related: bool = False,
         top_k: int = 10,
+        min_trust: float | None = None,
     ) -> dict[str, Any]:
         """Search for relevant memories.
 
@@ -458,10 +465,17 @@ class MemorySystem:
             entities: Optional entity filter.
             include_related: Whether to include related memories.
             top_k: Maximum number of results.
+            min_trust: Drop results whose trust score is below this. Memories
+                saved without a confidence have no trust score and are kept.
 
         Returns:
             Dict with success status, message, and search results.
         """
+        try:
+            min_trust = parse_min_trust(min_trust)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
         # Validate top_k
         top_k = max(1, min(top_k, 50))
 
@@ -484,15 +498,24 @@ class MemorySystem:
             }
 
         # Format results for LLM
-        formatted_memories = [r.to_dict() for r in results]
+        now = datetime.now(timezone.utc)
+        formatted_memories = []
+        for r in results:
+            trust = memory_trust_score(metadata=r.memory.metadata or {}, now=now)
+            if min_trust is not None and trust is not None and trust < min_trust:
+                continue
+            entry = r.to_dict()
+            if trust is not None:
+                entry["trust"] = round(trust, 3)
+            formatted_memories.append(entry)
 
-        logger.info(f"Search '{query[:30]}...' returned {len(results)} results")
+        logger.info(f"Search '{query[:30]}...' returned {len(formatted_memories)} results")
 
         return {
             "success": True,
-            "message": f"Found {len(results)} relevant memories",
+            "message": f"Found {len(formatted_memories)} relevant memories",
             "memories": formatted_memories,
-            "count": len(results),
+            "count": len(formatted_memories),
         }
 
     async def handle_memory_list(self, limit: int = 10) -> dict[str, Any]:
@@ -647,12 +670,25 @@ class MemorySystem:
 
     async def _handle_save(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Internal dispatcher for memory_save."""
+        try:
+            trust_metadata = trust_metadata_from_args(arguments)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+        metadata = arguments.get("metadata")
+        if trust_metadata:
+            # Decay is measured from ``created_at_utc``, which only the proxy
+            # stamps on its own; record it here so half-lives work in the SDK.
+            metadata = {
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                **(metadata or {}),
+                **trust_metadata,
+            }
         return await self.handle_memory_save(
             content=arguments["content"],
             importance=arguments["importance"],
             entities=arguments.get("entities"),
             relationships=arguments.get("relationships"),
-            metadata=arguments.get("metadata"),
+            metadata=metadata,
             # Pre-extraction fields for optimized storage
             facts=arguments.get("facts"),
             extracted_entities=arguments.get("extracted_entities"),
@@ -668,6 +704,7 @@ class MemorySystem:
             entities=arguments.get("entities"),
             include_related=arguments.get("include_related", False),
             top_k=arguments.get("top_k", 10),
+            min_trust=arguments.get("min_trust"),
         )
 
     async def _handle_update(self, arguments: dict[str, Any]) -> dict[str, Any]:

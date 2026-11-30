@@ -12,6 +12,8 @@ from headroom.proxy.memory_rank_policy import (
     memory_recency_factor,
     memory_trust_score,
     parse_memory_created_at,
+    parse_min_trust,
+    trust_metadata_from_args,
 )
 
 _UTC = timezone.utc
@@ -83,6 +85,54 @@ def test_memory_trust_score_verification_halves_remaining_distrust() -> None:
     )
     assert one == pytest.approx(0.75)
     assert two == pytest.approx(0.875)
+
+
+@pytest.mark.parametrize("verification", [None, [], ["unknown"]])
+def test_memory_trust_score_without_evidence_keeps_confidence_exact(
+    verification: list[str] | None,
+) -> None:
+    # A min_trust equal to the saved confidence must still qualify, so the
+    # no-evidence path cannot introduce float error (0.2 -> 0.19999999999999996).
+    now = datetime(2026, 5, 31, tzinfo=_UTC)
+    metadata: dict[str, object] = {"confidence": 0.2}
+    if verification is not None:
+        metadata["verification"] = verification
+    assert memory_trust_score(metadata=metadata, now=now) == 0.2
+
+
+def test_trust_metadata_from_args_normalizes_given_fields() -> None:
+    assert trust_metadata_from_args({"content": "x"}) == {}
+    assert trust_metadata_from_args(
+        {"confidence": 1, "decay_half_life_days": 7, "verification": ["test_pass", "test_pass"]}
+    ) == {"confidence": 1.0, "decay_half_life_days": 7.0, "verification": ["test_pass"]}
+
+
+@pytest.mark.parametrize(
+    ("args", "field"),
+    [
+        ({"confidence": 1.5}, "confidence"),
+        ({"confidence": True}, "confidence"),
+        ({"confidence": "0.5"}, "confidence"),
+        ({"confidence": float("nan")}, "confidence"),
+        ({"decay_half_life_days": 0}, "decay_half_life_days"),
+        ({"decay_half_life_days": False}, "decay_half_life_days"),
+        ({"verification": "test_pass"}, "verification"),
+        ({"verification": ["guess"]}, "verification"),
+    ],
+)
+def test_trust_metadata_from_args_rejects_invalid_fields(
+    args: dict[str, object], field: str
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        trust_metadata_from_args(args)
+
+
+def test_parse_min_trust() -> None:
+    assert parse_min_trust(None) is None
+    assert parse_min_trust(0) == 0.0
+    for bad in (-0.1, 1.1, True, "0.5"):
+        with pytest.raises(ValueError, match="min_trust"):
+            parse_min_trust(bad)
 
 
 def test_memory_trust_score_ignores_duplicate_and_unknown_evidence() -> None:
