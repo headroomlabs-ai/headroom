@@ -1327,18 +1327,25 @@ def test_user_bus_reachable_accepts_dbus_address_options(
     """A reachable address still selects ``--user`` with options or escapes."""
     from headroom.install.runtime import _user_bus_reachable
 
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    # Keep the runtime-dir probe out of the picture: this test is about
+    # D-Bus address parsing, not about a bus file in XDG_RUNTIME_DIR.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_socket_dir / "empty"))
     bus = short_socket_dir / "bus"
     server = _listen(bus)
     try:
         monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus},guid=abc123")
         assert _user_bus_reachable() is True
 
-        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus},guid=abc123;")
-        assert _user_bus_reachable() is True
+        escaped_dir = short_socket_dir / "esc"
+        escaped = escaped_dir / "bus"
+        server2 = _listen(escaped)
+        try:
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={escaped_dir}/%62us")
+            assert _user_bus_reachable() is True
+        finally:
+            server2.close()
     finally:
         server.close()
-        bus.unlink()
 
 
 def test_user_bus_reachable_rejects_unreachable_address(
