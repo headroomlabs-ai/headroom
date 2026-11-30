@@ -840,6 +840,10 @@ async def test_sdk_plain_edit_of_nested_confidence_through_real_mem0(
     found = await system.handle_memory_search("deploy target is production", min_trust=0.5)
     if scored:
         assert found["memories"] == []
+        # The edit is still searchable; it was filtered for its zero trust.
+        (hit,) = (await system.handle_memory_search("deploy target is production"))["memories"]
+        assert hit["content"] == "deploy target is production"
+        assert hit["trust"] == 0.0
     else:
         (hit,) = found["memories"]
         assert "trust" not in hit
