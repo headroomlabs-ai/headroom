@@ -670,3 +670,61 @@ def test_cpp_class_keeps_its_semicolon_after_a_comment(code):
     assert "// [" in out, "a function body should compress"
     assert out.count("/* note */") == 1, out
     assert _valid(out, "cpp"), out
+
+
+_CPP_TEMPLATE_WITH_NOTE = "template <class T> class A {\n    int x;\n} /* note */;\n"
+
+# What follows a C++ class on its closing row (a comment, the `;`, a comment
+# after the `;`) has one owner and is emitted exactly once: the template
+# wrapper when it holds the class, else the class itself.
+CLASS_TERMINATORS = [
+    ("template-top-level", _CPP_TEMPLATE_WITH_NOTE + "\n" + _CPP_WORK, "} /* note */;"),
+    (
+        "template-in-namespace",
+        "namespace n {\n" + _CPP_TEMPLATE_WITH_NOTE + "}\n\n" + _CPP_WORK,
+        "} /* note */;",
+    ),
+    (
+        "one-line-template-in-namespace",
+        "namespace n {\ntemplate <class T> class A {} /* note */; // why\n}\n\n" + _CPP_WORK,
+        "template <class T> class A {} /* note */; // why",
+    ),
+    (
+        "template-with-comment-after-semicolon-in-namespace",
+        "namespace n {\ntemplate <class T> class A {\n    int x;\n} /* note */; // why\n}\n\n"
+        + _CPP_WORK,
+        "} /* note */; // why",
+    ),
+    (
+        "multi-line-class-with-comment-after-semicolon-in-namespace",
+        "namespace n {\nclass S {\n    int x;\n} /* note */; // why\n}\n\n" + _CPP_WORK,
+        "} /* note */; // why",
+    ),
+    (
+        "one-line-class-with-doc-after-semicolon-in-namespace",
+        "namespace n {\nclass S {} /* note */; ///< Stores the cache index\n}\n\n" + _CPP_WORK,
+        "class S {} /* note */; ///< Stores the cache index",
+    ),
+    (
+        "multi-line-class-with-doc-after-semicolon-in-namespace",
+        "namespace n {\nclass S {\n    int x;\n} /* note */; ///< Stores the cache index\n}\n\n"
+        + _CPP_WORK,
+        "} /* note */; ///< Stores the cache index",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("code", "closing_line"),
+    [pytest.param(code, line, id=name) for name, code, line in CLASS_TERMINATORS],
+)
+def test_cpp_class_terminator_and_its_comments_appear_once(code, closing_line):
+    out = _compress(code, "cpp").compressed
+
+    assert "// [" in out, "a function body should compress"
+    assert closing_line in out.split("\n"), out
+    assert out.count("/* note */") == 1, out
+    assert out.count("/* note */;") == 1, out
+    for comment in ("// why", "///< Stores the cache index"):
+        assert out.count(comment) == code.count(comment), out
+    assert _valid(out, "cpp"), out
