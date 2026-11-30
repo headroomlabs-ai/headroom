@@ -554,11 +554,53 @@ struct SymbolAnalysis {
     bare_names: HashMap<String, String>,
     /// qname → body line count.
     body_line_counts: HashMap<String, i64>,
+    /// qname → position in `calls`.
+    call_index: HashMap<String, usize>,
+    /// Short name → position of the first qualified key in `calls` ending in
+    /// `.short_name` (insertion order).
+    calls_by_short_name: HashMap<String, usize>,
 }
 
 impl SymbolAnalysis {
-    fn calls_of(&self, qname: &str) -> Option<&BTreeSet<String>> {
-        self.calls.iter().find(|(k, _)| k == qname).map(|(_, v)| v)
+    fn new(
+        scores: Vec<(String, f64)>,
+        calls: Vec<(String, BTreeSet<String>)>,
+        bare_names: HashMap<String, String>,
+        body_line_counts: HashMap<String, i64>,
+    ) -> Self {
+        let mut call_index = HashMap::with_capacity(calls.len());
+        let mut calls_by_short_name = HashMap::new();
+        for (i, (key, _)) in calls.iter().enumerate() {
+            call_index.entry(key.clone()).or_insert(i);
+            if let Some((_, short)) = key.rsplit_once('.') {
+                calls_by_short_name.entry(short.to_string()).or_insert(i);
+            }
+        }
+        Self {
+            scores,
+            calls,
+            bare_names,
+            body_line_counts,
+            call_index,
+            calls_by_short_name,
+        }
+    }
+
+    /// The `calls` entry for a function: its own name, else the first
+    /// qualified key ending in `.func_name` (insertion order). Mirrors
+    /// `_SymbolAnalysis.call_key`; the indexes replace a scan of every key
+    /// per compressed body, which was quadratic in the number of functions.
+    fn call_entry(&self, func_name: &str) -> Option<&BTreeSet<String>> {
+        let i = if let Some(&i) = self.call_index.get(func_name) {
+            Some(i)
+        } else if func_name.contains('.') {
+            // Not a bare identifier: keep the plain suffix scan.
+            let suffix = format!(".{func_name}");
+            self.calls.iter().position(|(k, _)| k.ends_with(&suffix))
+        } else {
+            self.calls_by_short_name.get(func_name).copied()
+        };
+        i.map(|i| &self.calls[i].1)
     }
 }
 
@@ -687,28 +729,16 @@ fn make_omitted_comment(
     analysis: &SymbolAnalysis,
 ) -> String {
     let mut calls_info = String::new();
-    if let Some(func_name) = func_name {
-        // Candidate keys: the bare name first, then every qname ending in
-        // `.func_name` (insertion order). Pick the first present in `calls`.
-        let suffix = format!(".{func_name}");
-        let mut candidates: Vec<&str> = vec![func_name];
-        for (k, _) in &analysis.calls {
-            if k.ends_with(&suffix) {
-                candidates.push(k.as_str());
-            }
-        }
-        for key in candidates {
-            if let Some(called) = analysis.calls_of(key) {
-                if !called.is_empty() {
-                    // BTreeSet iterates sorted == Python sorted(called).
-                    let sorted_calls: Vec<&str> =
-                        called.iter().take(5).map(|s| s.as_str()).collect();
-                    calls_info = format!("; calls: {}", sorted_calls.join(", "));
-                    if called.len() > 5 {
-                        calls_info.push_str(&format!(" +{} more", called.len() - 5));
-                    }
-                }
-                break;
+    if let Some(called) = func_name
+        .filter(|f| !f.is_empty())
+        .and_then(|f| analysis.call_entry(f))
+    {
+        if !called.is_empty() {
+            // BTreeSet iterates sorted == Python sorted(called).
+            let sorted_calls: Vec<&str> = called.iter().take(5).map(|s| s.as_str()).collect();
+            calls_info = format!("; calls: {}", sorted_calls.join(", "));
+            if called.len() > 5 {
+                calls_info.push_str(&format!(" +{} more", called.len() - 5));
             }
         }
     }
@@ -1121,22 +1151,22 @@ impl CodeAwareCompressor {
             };
             let structure = ctx.extract_structure(root);
             // Expose scores under short names (max per short name).
-            let mut symbol_scores: Vec<(String, f64)> = Vec::new();
+            let mut symbol_scores: OrderedMap<f64> = OrderedMap::default();
             for (qname, score) in &analysis.scores {
                 let short = analysis
                     .bare_names
                     .get(qname)
                     .cloned()
                     .unwrap_or_else(|| qname.clone());
-                if let Some(existing) = symbol_scores.iter_mut().find(|(k, _)| *k == short) {
-                    if *score > existing.1 {
-                        existing.1 = *score;
+                if let Some(existing) = symbol_scores.get_mut(&short) {
+                    if *score > *existing {
+                        *existing = *score;
                     }
                 } else {
-                    symbol_scores.push((short, *score));
+                    symbol_scores.put(short, *score);
                 }
             }
-            (structure, symbol_scores)
+            (structure, symbol_scores.into_vec())
         } else {
             (extract_generic_structure(code), Vec::new())
         };
@@ -1333,13 +1363,48 @@ fn assemble_compressed(structure: &CodeStructure) -> String {
 
 // ─── Symbol importance + body budget (impl CodeAwareCompressor) ─────────
 
-/// Insertion-ordered put: update value if key present (keeps position),
-/// else append. Mirrors Python dict assignment semantics.
-fn ordered_put<V>(v: &mut Vec<(String, V)>, key: String, val: V) {
-    if let Some(e) = v.iter_mut().find(|(k, _)| *k == key) {
-        e.1 = val;
-    } else {
-        v.push((key, val));
+/// Insertion-ordered map with hashed lookups. Putting a key again keeps its
+/// first position and takes the new value, like Python dict assignment.
+/// Replaces a `Vec` searched linearly per put, which was quadratic.
+struct OrderedMap<V> {
+    entries: Vec<(String, V)>,
+    index: HashMap<String, usize>,
+}
+
+impl<V> Default for OrderedMap<V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<V> OrderedMap<V> {
+    fn put(&mut self, key: String, val: V) {
+        if let Some(&i) = self.index.get(&key) {
+            self.entries[i].1 = val;
+        } else {
+            self.index.insert(key.clone(), self.entries.len());
+            self.entries.push((key, val));
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        let i = *self.index.get(key)?;
+        Some(&mut self.entries[i].1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, (String, V)> {
+        self.entries.iter()
+    }
+
+    fn into_vec(self) -> Vec<(String, V)> {
+        self.entries
     }
 }
 
@@ -1362,7 +1427,7 @@ impl CodeAwareCompressor {
         let is_def = |k: &str| lang.is_function(k) || lang.is_class(k);
 
         // Pass 1: collect definitions with qualified names (DFS, ordered).
-        let mut definitions: Vec<(String, Node)> = Vec::new();
+        let mut definitions: OrderedMap<Node> = OrderedMap::default();
         let mut bare_names: HashMap<String, String> = HashMap::new();
         collect_definitions(
             root,
@@ -1385,7 +1450,7 @@ impl CodeAwareCompressor {
         let defined_short_names: BTreeSet<String> = bare_names.values().cloned().collect();
         let mut function_calls: Vec<(String, BTreeSet<String>)> = Vec::new();
         let mut body_line_counts: HashMap<String, i64> = HashMap::new();
-        for (qname, node) in &definitions {
+        for (qname, node) in definitions.iter() {
             let func_short = bare_names.get(qname).cloned().unwrap_or_default();
             let mut calls: BTreeSet<String> = BTreeSet::new();
             collect_calls(*node, code, &defined_short_names, &func_short, &mut calls);
@@ -1401,7 +1466,7 @@ impl CodeAwareCompressor {
             *short_name_def_count.entry(short.clone()).or_insert(0) += 1;
         }
         let mut ref_counts: HashMap<String, i64> = HashMap::new();
-        for (qname, _) in &definitions {
+        for (qname, _) in definitions.iter() {
             let short = &bare_names[qname];
             let count = *all_identifiers.get(short).unwrap_or(&0);
             let def_count = *short_name_def_count.get(short).unwrap_or(&1);
@@ -1413,14 +1478,13 @@ impl CodeAwareCompressor {
 
         // Raw importance signals per symbol.
         let mut raw_signals: Vec<(String, f64)> = Vec::new();
-        for (qname, _) in &definitions {
+        // `function_calls` was filled in `definitions` order, one entry per
+        // (unique) key, so entry `i` belongs to definition `i`.
+        for (i, (qname, _)) in definitions.iter().enumerate() {
             let short = bare_names[qname].clone();
             let refs = *ref_counts.get(qname).unwrap_or(&0);
-            let fan_out = function_calls
-                .iter()
-                .find(|(k, _)| k == qname)
-                .map(|(_, s)| s.len())
-                .unwrap_or(0) as f64;
+            debug_assert_eq!(&function_calls[i].0, qname);
+            let fan_out = function_calls[i].1.len() as f64;
             let is_public = is_public_symbol(&short, language);
 
             let mut raw = refs as f64;
@@ -1467,12 +1531,7 @@ impl CodeAwareCompressor {
             }
         }
 
-        SymbolAnalysis {
-            scores,
-            calls: function_calls,
-            bare_names,
-            body_line_counts,
-        }
+        SymbolAnalysis::new(scores, function_calls, bare_names, body_line_counts)
     }
 
     /// Allocate per-symbol body-line budgets. Mirrors `_allocate_body_budget`.
@@ -1547,7 +1606,7 @@ fn collect_definitions<'t>(
     code: &str,
     is_def: &dyn Fn(&str) -> bool,
     decorator_node: Option<&str>,
-    definitions: &mut Vec<(String, Node<'t>)>,
+    definitions: &mut OrderedMap<Node<'t>>,
     bare_names: &mut HashMap<String, String>,
 ) {
     let nt = node.kind();
@@ -1558,7 +1617,7 @@ fn collect_definitions<'t>(
             } else {
                 format!("{parent_name}.{short}")
             };
-            ordered_put(definitions, qualified.clone(), node);
+            definitions.put(qualified.clone(), node);
             bare_names.insert(qualified.clone(), short);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -1586,7 +1645,7 @@ fn collect_definitions<'t>(
                         } else {
                             format!("{parent_name}.{short}")
                         };
-                        ordered_put(definitions, qualified.clone(), child);
+                        definitions.put(qualified.clone(), child);
                         bare_names.insert(qualified.clone(), short);
                         let mut gc = child.walk();
                         for grandchild in child.children(&mut gc) {
@@ -3626,6 +3685,35 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(out.contains("// ["), "{out}");
         assert!(out.contains("  x = 1\n  ;\n  [\"y\"] = 2;"), "{out}");
         assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `test_call_key_matches_the_suffix_scan_it_replaces`: the
+    /// indexes pick the key the old scan did, the bare name first, else the
+    /// first qualified key (insertion order) ending in `.name`.
+    #[test]
+    fn call_entry_matches_the_suffix_scan_it_replaces() {
+        let set =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| s.to_string()).collect() };
+        let calls = vec![
+            ("A.go".to_string(), set(&["load"])),
+            ("B.go".to_string(), set(&["save"])),
+            ("A.B.stop".to_string(), set(&[])),
+        ];
+        let with_bare = {
+            let mut c = calls.clone();
+            c.push(("go".to_string(), set(&["run"])));
+            SymbolAnalysis::new(Vec::new(), c, HashMap::new(), HashMap::new())
+        };
+        assert_eq!(with_bare.call_entry("go"), Some(&set(&["run"])));
+        let a = SymbolAnalysis::new(Vec::new(), calls, HashMap::new(), HashMap::new());
+        assert_eq!(a.call_entry("go"), Some(&set(&["load"])));
+        assert_eq!(a.call_entry("stop"), Some(&set(&[])));
+        assert_eq!(a.call_entry("B.stop"), Some(&set(&[])));
+        assert_eq!(a.call_entry("missing"), None);
+        assert_eq!(
+            make_omitted_comment(Some("go"), 3, "  ", "#", &a),
+            "  # [3 lines omitted; calls: load]"
+        );
     }
 
     /// Mirrors `test_cpp_class_terminator_and_its_comments_appear_once`: what
