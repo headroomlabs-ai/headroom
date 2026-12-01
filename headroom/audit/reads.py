@@ -161,15 +161,15 @@ def _audit_session(path: Path, agg: _Agg) -> None:
     tool_meta: dict[str, tuple[str, dict]] = {}
     file_reads: dict[str, list[tuple[str, str]]] = defaultdict(list)
     file_writes: dict[str, list[str]] = defaultdict(list)
-    read_events: list[tuple[str, int, int, bool]] = []  # (file, size, at, deduped)
+    read_events: list[tuple[str, int, int, int, bool]] = []  # (file, size, pos, at, deduped)
     edit_files_at: list[tuple[int, str]] = []
     assistant_idx = 0
-    assistant_ids: set[str] = set()
+    assistant_ids: set[str | None] = set()
     prev_ts: float | None = None
     had_gap = False
 
     with path.open(errors="replace") as f:
-        for raw in f:
+        for pos, raw in enumerate(f):
             try:
                 line = json.loads(raw)
             except json.JSONDecodeError:
@@ -203,7 +203,7 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                         tool_meta[b.get("id", "")] = (name, inp)
                         fp = inp.get("file_path") or inp.get("path") or ""
                         if name in _MUTATING_TOOLS and fp:
-                            edit_files_at.append((assistant_idx, fp))
+                            edit_files_at.append((pos, fp))
                             if name == "Write":
                                 file_writes[fp].append(str(inp.get("content", "")))
 
@@ -253,17 +253,17 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                             r.write_readback_calls += 1
                     if fp:
                         file_reads[fp].append((h, text))
-                    read_events.append((fp, size, assistant_idx, deduped))
+                    read_events.append((fp, size, pos, assistant_idx, deduped))
 
-    for fp, size, at, deduped in read_events:
+    for fp, size, pos, at, deduped in read_events:
         if size >= MIN_SIZE and fp and not deduped:
-            if any(idx > at and ef == fp for idx, ef in edit_files_at):
+            if any(epos > pos and ef == fp for epos, ef in edit_files_at):
                 r.stale_bytes += size
                 r.stale_calls += 1
         agg.residency.append(max(0, assistant_idx - at))
 
     per_file: dict[str, int] = defaultdict(int)
-    for fp, _, _, _ in read_events:
+    for fp, _, _, _, _ in read_events:
         if fp:
             per_file[fp] += 1
     if per_file:

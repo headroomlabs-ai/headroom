@@ -23,6 +23,18 @@ def _tool_result(tc_id: str, text: str) -> dict:
     return {"type": "tool_result", "tool_use_id": tc_id, "content": text}
 
 
+def _block(msg_id: str, block: dict) -> str:
+    """One content block of a turn, written as its own line like Claude Code does."""
+    return json.dumps({"message": {"id": msg_id, "role": "assistant", "content": [block]}})
+
+
+def _session(tmp_path, lines: list[str]):
+    proj = tmp_path / "p"
+    proj.mkdir()
+    (proj / "s.jsonl").write_text("\n".join(lines))
+    return tmp_path
+
+
 @pytest.fixture
 def transcript_dir(tmp_path):
     """Synthetic session: read foo.py twice (identical), partial read
@@ -109,26 +121,28 @@ class TestAuditReads:
     def test_turn_split_across_lines_counts_once(self, tmp_path):
         from headroom.audit.maturation import simulate_maturation
 
-        def assistant(msg_id: str, block: dict) -> str:
-            return json.dumps({"message": {"id": msg_id, "role": "assistant", "content": [block]}})
-
-        # Claude Code writes each content block of a turn as its own line.
         lines = [
-            assistant("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
             _line("user", [_tool_result("r1", CONTENT)]),
-            assistant("m2", {"type": "thinking", "thinking": "..."}),
-            assistant("m2", _tool_use("b1", "Bash", {"command": "ls"})),
+            _block("m2", {"type": "thinking", "thinking": "..."}),
+            _block("m2", _tool_use("b1", "Bash", {"command": "ls"})),
             _line("user", [_tool_result("b1", "ok")]),
-            assistant("m2", _tool_use("b2", "Bash", {"command": "pwd"})),
+            _block("m2", _tool_use("b2", "Bash", {"command": "pwd"})),
             _line("user", [_tool_result("b2", "ok")]),
-            assistant("m3", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _block("m3", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
         ]
-        proj = tmp_path / "p"
-        proj.mkdir()
-        (proj / "s.jsonl").write_text("\n".join(lines))
+        root = _session(tmp_path, lines)
 
-        assert audit_reads(tmp_path).residency_median == 2
-        assert simulate_maturation(tmp_path).at_risk_edits[2] == 0
+        assert audit_reads(root).residency_median == 2
+        assert simulate_maturation(root).at_risk_edits[2] == 0
+
+    def test_edit_after_read_in_same_turn_is_stale(self, tmp_path):
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", CONTENT)]),
+            _block("m1", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+        ]
+        assert audit_reads(_session(tmp_path, lines)).stale_calls == 1
 
 
 class TestMaturationSim:
@@ -161,6 +175,48 @@ class TestMaturationSim:
         r = simulate_maturation(tmp_path)
         assert r.big_reads == 1
         assert r.never_touched_again == 1
+
+    def test_reread_in_same_turn_touches_the_first_read(self, tmp_path):
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
+
+        big = "x" * (MATURE_FLOOR + 100)
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", big)]),
+            _block("m1", _tool_use("r2", "Read", {"file_path": "/x/foo.py", "offset": 1})),
+            _line("user", [_tool_result("r2", big)]),
+        ]
+        r = simulate_maturation(_session(tmp_path, lines))
+        assert r.big_reads == 2
+        assert r.never_touched_again == 1
+        assert r.next_touch_p50 == 0
+
+    def test_touch_earlier_in_edit_turn_is_zero_turns_back(self, tmp_path):
+        from headroom.audit.maturation import simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", CONTENT)]),
+            _block("m2", _tool_use("b1", "Bash", {"command": "ls"})),
+            _line("user", [_tool_result("b1", "ok")]),
+            _block("m3", _tool_use("r2", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r2", CONTENT)]),
+            _block("m3", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+        ]
+        r = simulate_maturation(_session(tmp_path, lines))
+        assert r.edits_with_prior_read == 1
+        assert r.at_risk_edits[1] == 0
+
+    def test_read_after_edit_in_same_turn_is_not_prior(self, tmp_path):
+        from headroom.audit.maturation import simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("e1", "ok")]),
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", CONTENT)]),
+        ]
+        assert simulate_maturation(_session(tmp_path, lines)).edits_without_prior_read == 1
 
     def test_render_runs(self, transcript_dir):
         from headroom.audit.maturation import render_sim_text, simulate_maturation

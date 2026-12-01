@@ -75,14 +75,14 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
 
     for path in sorted(root.glob("**/*.jsonl")):
         tool_meta: dict[str, tuple[str, dict]] = {}
-        timeline: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
-        session_reads: list[tuple[str, int, int]] = []
+        timeline: dict[str, list[tuple[int, int, str, int]]] = defaultdict(list)
+        session_reads: list[tuple[str, int, int, int]] = []
         seen_files: set[str] = set()
         a_idx = 0
-        assistant_ids: set[str] = set()
+        assistant_ids: set[str | None] = set()
         try:
             with path.open(errors="replace") as f:
-                for raw in f:
+                for pos, raw in enumerate(f):
                     try:
                         line = json.loads(raw)
                     except json.JSONDecodeError:
@@ -101,7 +101,7 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                                 tool_meta[b.get("id", "")] = (name, inp)
                                 fp = inp.get("file_path") or inp.get("path") or ""
                                 if name in _MUTATING and fp:
-                                    timeline[fp].append((a_idx, "edit", 0))
+                                    timeline[fp].append((pos, a_idx, "edit", 0))
                     if role == "user" and isinstance(content, list):
                         for b in content:
                             if not (isinstance(b, dict) and b.get("type") == "tool_result"):
@@ -121,18 +121,18 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                                 if partial:
                                     r.rereads_partial += 1
                             seen_files.add(fp)
-                            timeline[fp].append((a_idx, "read", size))
-                            session_reads.append((fp, a_idx, size))
+                            timeline[fp].append((pos, a_idx, "read", size))
+                            session_reads.append((fp, pos, a_idx, size))
         except OSError:
             continue
 
         for ops in timeline.values():
             ops.sort(key=lambda t: t[0])
-            for turn, kind, _size in ops:
+            for epos, turn, kind, _size in ops:
                 if kind != "edit":
                     continue
-                prev = [t for t, _, _ in ops if t < turn]
-                had_read = any(k == "read" and t <= turn for t, k, _ in ops)
+                prev = [t for p, t, _, _ in ops if p < epos]
+                had_read = any(k == "read" and p < epos for p, _, k, _ in ops)
                 if not had_read:
                     r.edits_without_prior_read += 1
                     continue
@@ -144,12 +144,12 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                         if gap > n:
                             at_risk[n] += 1
 
-        for fp, rturn, size in session_reads:
+        for fp, rpos, rturn, size in session_reads:
             if size < MATURE_FLOOR:
                 continue
             r.big_reads += 1
             r.big_read_bytes += size
-            later = [t for t, _, _ in timeline[fp] if t > rturn]
+            later = [t for p, t, _, _ in timeline[fp] if p > rpos]
             if later:
                 next_touch_gaps.append(min(later) - rturn)
             else:
