@@ -4546,13 +4546,19 @@ class ContentRouter(Transform):
         # The Rust pass the live zone runs (terminal normalisation, then the
         # exact folds, chained) competes too: it can stack a fold on top of
         # stripped colour and collapsed progress redraws, which no single
-        # kind above does. Diffs and code are not offered (file bytes).
+        # kind above does. Diffs (by structure too), code and explicit
+        # passthrough are not offered (file bytes, see `_keeps_file_bytes`).
         # Not in lossless-only mode: terminal normalisation drops redrawn
         # (``\r``-overwritten) text, which HEADROOM_LOSSLESS's byte-exact
         # contract does not allow. `getattr`: bare-instance tests have no config.
         rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
         config = getattr(self, "config", None)
-        if terminal and rust_type is not None and not (config is not None and config.lossless):
+        if (
+            terminal
+            and rust_type is not None
+            and not (config is not None and config.lossless)
+            and not self._keeps_file_bytes(content, strategy)
+        ):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
@@ -4658,7 +4664,7 @@ class ContentRouter(Transform):
         ``content -> result`` with no other input, so its answer cannot depend on
         the routing strategy. That matters because one block reaches
         ``_lossless_first`` twice under *different* strategies (the
-        ``_has_lossless_fold`` admission probe passes PASSTHROUGH, STAGE 0 passes
+        ``_has_lossless_fold`` admission probe passes TEXT, STAGE 0 passes
         the detected strategy), which would otherwise invoke third-party code
         twice per block. Same no-lock rationale as the ``_lossless_first`` memo.
         """
@@ -4702,6 +4708,18 @@ class ContentRouter(Transform):
             or content.startswith("@@ ")
             or content.startswith("--- ")
         )
+
+    def _keeps_file_bytes(self, content: str, strategy: CompressionStrategy) -> bool:
+        """Whether ``content`` must keep its bytes through every fold.
+
+        Diffs (by strategy or by structure, whatever the label), code and
+        explicit passthrough: no terminal normalisation and no lossy pass.
+        """
+        return strategy in {
+            CompressionStrategy.DIFF,
+            CompressionStrategy.CODE_AWARE,
+            CompressionStrategy.PASSTHROUGH,
+        } or self._looks_like_diff(content)
 
     def _is_read_observation(self, tool_id: str | None, msg_index: int | None) -> bool:
         """Whether this observation came from a file read (HEADROOM_PROTECT_READS)."""
@@ -4760,11 +4778,8 @@ class ContentRouter(Transform):
             bool(command)
             and not _bash_command_is_search(command, self.config.bash_search_commands)
             and not _is_read_command(command)
-            and not self._looks_like_diff(content)
         )
-        folded, label = self._lossless_first(
-            content, CompressionStrategy.PASSTHROUGH, terminal=terminal
-        )
+        folded, label = self._lossless_first(content, CompressionStrategy.TEXT, terminal=terminal)
         if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
             return None
         return folded, label
@@ -4780,7 +4795,7 @@ class ContentRouter(Transform):
         """
         if not isinstance(content, str):
             return False
-        return self._lossless_first(content, CompressionStrategy.PASSTHROUGH)[1] is not None
+        return self._lossless_first(content, CompressionStrategy.TEXT)[1] is not None
 
     # ── External compressor dispatch (opt-in; fail-open) ──────────────────────
 
@@ -5222,14 +5237,7 @@ class ContentRouter(Transform):
             # Diffs, code and explicit passthrough keep the fold as it is: no
             # lossy pass and no terminal normalisation, however weak the fold.
             _fold_is_final = (
-                strategy
-                in {
-                    CompressionStrategy.DIFF,
-                    CompressionStrategy.CODE_AWARE,
-                    CompressionStrategy.PASSTHROUGH,
-                }
-                or _ll_label == "lossless_diff"
-                or self._looks_like_diff(content)
+                self._keeps_file_bytes(content, strategy) or _ll_label == "lossless_diff"
             )
             _lossy_after_fold = self._lossless_then_lossy and not _fold_is_final
             fold_result: tuple[str, int, list[str], bool] = (

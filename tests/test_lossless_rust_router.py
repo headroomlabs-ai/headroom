@@ -345,12 +345,9 @@ DIFF_WITH_CR = (
 )
 
 
-@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
-def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
-    # A diff quotes file bytes: its weak index-strip fold ships unchanged, with
-    # no lossy pass and no terminal normalisation of the quoted \r.
+def _router_spying_on_lossy(monkeypatch, ccr: bool) -> tuple[ContentRouter, list[str]]:
+    """A router that records STAGE 0's lossy re-entry and terminal normalisation."""
     import headroom.transforms.content_router as content_router_module
-    from headroom.transforms.content_router import CompressionStrategy
 
     config = ContentRouterConfig()
     config.ccr_enabled = config.ccr_inject_marker = ccr
@@ -367,6 +364,16 @@ def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
         return apply_strategy(content, strategy, *args, **kwargs)
 
     monkeypatch.setattr(router, "_apply_strategy_to_content", spy)
+    return router, calls
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
+    # A diff quotes file bytes: its weak index-strip fold ships unchanged, with
+    # no lossy pass and no terminal normalisation of the quoted \r.
+    from headroom.transforms.content_router import CompressionStrategy
+
+    router, calls = _router_spying_on_lossy(monkeypatch, ccr)
     folded = DIFF_WITH_CR.replace("index 3f2a9c1..8b7d4e2 100644\n", "")
     assert len(folded) > len(DIFF_WITH_CR) / 2  # a weak fold
 
@@ -376,4 +383,40 @@ def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
 
     assert (out, chain, reversible) == (folded, ["lossless_diff"], True)
     assert "build failed\rretrying" in out
+    assert calls == []
+
+
+# A unified diff with no `index` line (so no `lossless_diff` fold) and a run of
+# identical context lines (so a plain run fold applies); the deletion line holds a
+# literal \r from the file.
+DIFF_REDRAW_LINE = "-10% fetching\r20% fetching\n"
+MISLABELLED_DIFF = (
+    "--- a/progress.txt\n"
+    "+++ b/progress.txt\n"
+    "@@ -1,8 +1,8 @@\n"
+    " header line of the progress file\n"
+    + " unchanged context line of the progress file\n" * 5
+    + DIFF_REDRAW_LINE
+    + "+done fetching\n"
+)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_structural_diff_keeps_its_bytes_under_a_non_diff_strategy(monkeypatch, ccr: bool) -> None:
+    # Only `_looks_like_diff` protects it: the strategy is TEXT and the fold is
+    # not a `lossless_diff`. The terminal-capable Rust pass would "redraw" the
+    # deletion line and alter the file bytes, and the weak fold must ship
+    # without a lossy pass or terminal normalisation.
+    from headroom.transforms.content_router import CompressionStrategy
+
+    router, calls = _router_spying_on_lossy(monkeypatch, ccr)
+    folded, label = router._lossless_first(MISLABELLED_DIFF, CompressionStrategy.TEXT)
+    assert label not in (None, "lossless_diff")
+    assert DIFF_REDRAW_LINE in folded
+    assert len(folded) > len(MISLABELLED_DIFF) / 2  # a weak fold
+
+    out, _, chain, _ = router._apply_strategy_to_content(
+        MISLABELLED_DIFF, CompressionStrategy.TEXT, ""
+    )
+    assert (out, chain) == (folded, [label])
     assert calls == []
