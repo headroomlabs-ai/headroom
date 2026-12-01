@@ -731,7 +731,7 @@ class SQLiteVectorIndex:
             scope_clause = f"AND rowid IN (SELECT rowid FROM vec_metadata WHERE {where})"
             knn_params += tuple(scope_values)
         knn_sql = f"""
-            SELECT rowid, distance
+            SELECT rowid, distance AS cosine_distance
             FROM vec_embeddings
             WHERE embedding MATCH ?
               AND k = ?
@@ -742,23 +742,23 @@ class SQLiteVectorIndex:
             # Older SQLite cannot pass the complete rowid IN set to vec0's
             # KNN planner. Use per-row distances if the fast search falls short.
             scoped_sql = f"""
-                SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS distance
+                SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS cosine_distance
                 FROM vec_metadata scoped
                 CROSS JOIN vec_embeddings v ON v.rowid = scoped.rowid
-                WHERE {where}
-                ORDER BY distance
+                WHERE {where} AND cosine_distance IS NOT NULL
+                ORDER BY cosine_distance
                 LIMIT ?
             """
             candidate_queries.append((scoped_sql, (serialized_query, *scope_values, k_with_buffer)))
 
-        results: list[VectorSearchResult] = []
+        matches: dict[str, VectorSearchResult] = {}
         with self._lock, self._get_conn() as conn:
             for candidate_sql, candidate_params in candidate_queries:
                 rows = conn.execute(
                     f"""
                     SELECT
                         knn.rowid,
-                        knn.distance,
+                        knn.cosine_distance AS distance,
                         m.memory_id,
                         m.user_id,
                         m.session_id,
@@ -771,17 +771,20 @@ class SQLiteVectorIndex:
                         m.metadata_json
                     FROM ({candidate_sql}) knn
                     JOIN vec_metadata m ON knn.rowid = m.rowid
-                    ORDER BY knn.distance
+                    ORDER BY knn.cosine_distance
                     """,
                     candidate_params,
                 ).fetchall()
 
-                results = []
+                results: list[VectorSearchResult] = []
 
                 for row in rows:
                     # Convert distance to similarity
                     # sqlite-vec cosine distance = 1 - cosine_similarity
-                    similarity = 1.0 - row["distance"]
+                    distance = row["distance"]
+                    if distance is None:
+                        continue
+                    similarity = 1.0 - distance
 
                     if similarity < filter.min_similarity:
                         continue
@@ -810,9 +813,15 @@ class SQLiteVectorIndex:
                     if len(results) >= filter.top_k:
                         break
 
+                # The two candidate queries can select different members of a tie.
+                for result in results:
+                    matches.setdefault(result.memory.id, result)
                 if len(results) >= filter.top_k:
                     break
 
+        results = sorted(matches.values(), key=lambda result: result.similarity, reverse=True)[
+            : filter.top_k
+        ]
         for i, result in enumerate(results):
             result.rank = i + 1
         return results
