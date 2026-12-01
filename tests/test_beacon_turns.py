@@ -204,3 +204,17 @@ def test_the_idle_gap_does_not_include_the_request_that_ended_it():
     )
 
     assert payload["turns"]["gap"]["hits"] == [1, 0, 0, 0, 0, 0, 0]
+
+
+def test_the_conversation_the_proxy_names_wins_over_the_outcomes_key():
+    """An outcome carries a conversation key only when savings are booked
+    against one. The proxy can know the conversation on turns that book none,
+    and without it every such turn would look like a conversation's first."""
+    payload = emit(
+        turn_outcome(TurnObservation(), conversation="thread", conversation_key=None),
+        turn_outcome(
+            TurnObservation(), conversation="thread", conversation_key=None, cache_read_tokens=5
+        ),
+    )
+
+    assert sum(payload["turns"]["gap"]["hits"]) == 1

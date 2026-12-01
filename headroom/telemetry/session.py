@@ -1755,7 +1755,9 @@ def _fold_extra(
     # not (MCP, WebSocket) simply contribute no turn.
     capture = tags.get(TURN_TAG) if is_dict_tags else None
     if capture is not None:
-        conversation = get("conversation_key", None)
+        # The proxy's own name for the conversation first: the outcome has a
+        # key only on turns whose savings are booked against one.
+        conversation = capture.conversation or get("conversation_key", None)
         observation = capture.observation(get("transforms_applied", ()))
         if observation is None:
             skip_turn(
