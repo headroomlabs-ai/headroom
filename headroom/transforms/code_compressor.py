@@ -2443,8 +2443,16 @@ class CodeAwareCompressor(Transform):
         # C++ `class S {};`: the `;` is a sibling of the class node, and the
         # extractor marks it captured with the class, so it must be emitted
         # here or the output loses it and fails validation.
+        # A body that opens and closes on the class's first row has nothing
+        # to compress either, even when the node runs on past it (C++
+        # `class S {} __attribute__((` / `aligned(32)));`): the rebuild below
+        # would emit that row as header and again as closing row.
         semicolon = _get_same_line_trailing_semicolon(node) if owns_terminator else None
-        if body_node is None or node.start_point[0] == node.end_point[0]:
+        if (
+            body_node is None
+            or node.start_point[0] == node.end_point[0]
+            or body_node.end_point[0] == node.start_point[0]
+        ):
             if semicolon is not None and not _is_top_level(node):
                 # In a body the comments stay with the class, on both sides
                 # of the `;`: `class S {} /* note */; ///< docs`.
