@@ -18,6 +18,7 @@ pub mod rollout;
 pub mod signals;
 pub mod tokenizer;
 pub mod transforms;
+pub mod turn_features;
 
 // Re-exports for the live-zone dispatcher (Phase B PR-B2 consumes this).
 // Hoisted to the crate root so the proxy crate gets one stable import

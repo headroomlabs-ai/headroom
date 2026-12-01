@@ -1,0 +1,1273 @@
+//! Content-free features of one model request ("turn"), for telemetry.
+//!
+//! A turn is one model API call. Everything the beacon reports about a turn's
+//! request is computed here, from the request body alone. The Python proxy
+//! calls it through `headroom-py`; it lives in the core so the Rust proxy can
+//! measure the same thing with the same code when it reports turns too.
+//!
+//! The output type is the privacy boundary: [`TurnFeatures`] holds counts,
+//! token estimates and closed enums only. Two fields carry data derived from
+//! the body, a retrieval hash and a content digest; both exist so the caller
+//! can match one request against another in memory, and neither may be
+//! exported. Tool names never leave this module: [`ToolCategory::of`] maps a
+//! short list of built-in harness tools to a category and everything else to
+//! `Mcp` or `Other`.
+//!
+//! Parallelism needs no response parsing. A client re-sends the previous
+//! assistant message with every request, so the tool calls of the turn that
+//! produced this request's tool results are counted from the request.
+//!
+//! Token figures use [`EstimatingCounter`], the proxy's character-density
+//! fallback, not a real tokenizer: they are for composition shares, not bills.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::tokenizer::{EstimatingCounter, Tokenizer};
+
+/// The request wire format a body is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// Anthropic `/v1/messages` (also Bedrock and Vertex Claude bodies).
+    AnthropicMessages,
+    /// OpenAI `/v1/chat/completions`.
+    OpenAiChat,
+    /// OpenAI `/v1/responses`.
+    OpenAiResponses,
+}
+
+impl Dialect {
+    /// Parse the name the Python binding passes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "anthropic" => Some(Self::AnthropicMessages),
+            "openai_chat" => Some(Self::OpenAiChat),
+            "openai_responses" => Some(Self::OpenAiResponses),
+            _ => None,
+        }
+    }
+
+    /// Characters per token for the estimator: the Claude calibration the
+    /// Python proxy uses for Anthropic, the generic one otherwise.
+    fn chars_per_token(self) -> f64 {
+        match self {
+            Self::AnthropicMessages => 3.5,
+            Self::OpenAiChat | Self::OpenAiResponses => 4.0,
+        }
+    }
+}
+
+/// Why a body could not be read.
+///
+/// The message says where the parser stopped, never what it found there: a
+/// parser's own message quotes the text it choked on, and that text is a
+/// request body.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnFeaturesError {
+    #[error(
+        "request body could not be read ({:?} error at line {} column {})",
+        .0.classify(), .0.line(), .0.column()
+    )]
+    InvalidBody(#[from] serde_json::Error),
+}
+
+/// List elements and nested objects one body may hold. A real request has a
+/// few thousand messages and blocks; past this the body is not a request
+/// worth describing, and reading on would cost memory in proportion to its
+/// element count.
+pub const MAX_NODES: usize = 100_000;
+/// Retrieval calls read from the last assistant turn. The calls themselves
+/// are all counted in [`TurnFeatures::tool_calls`].
+pub const MAX_RETRIEVALS: usize = 64;
+/// New tool results described one by one. A turn with more is still counted
+/// in full by [`TurnFeatures::new_results`].
+pub const MAX_NEW_RESULTS: usize = 256;
+/// Distinct retrieval markers read from one tool result.
+pub const MAX_MARKERS_PER_RESULT: usize = 16;
+
+/// What kind of tool a call names. A closed set: the wire carries the
+/// discriminant, never the name. Append only, so stored indices keep their
+/// meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ToolCategory {
+    Other = 0,
+    Mcp = 1,
+    Retrieve = 2,
+    Read = 3,
+    Bash = 4,
+    Grep = 5,
+    Glob = 6,
+    Edit = 7,
+    Write = 8,
+    WebFetch = 9,
+    WebSearch = 10,
+    Task = 11,
+    Todo = 12,
+}
+
+/// Names the CCR retrieval tool goes by: the injected tool and the aliases a
+/// client gives the Headroom MCP server's copy. Mirrors
+/// `headroom/ccr/tool_calls.py`.
+const RETRIEVE_TOOL_NAMES: [&str; 4] = [
+    "headroom_retrieve",
+    "headroom_headroom_retrieve",
+    "mcp__headroom__headroom_retrieve",
+    "mcp_headroom_headroom_retrieve",
+];
+
+impl ToolCategory {
+    /// Number of categories, i.e. the length of a per-category count array.
+    pub const COUNT: usize = 13;
+
+    /// Category of a tool name. Built-in harness tools match exactly; any
+    /// other name is `Mcp` (by its `mcp_` prefix) or `Other`.
+    pub fn of(name: &str) -> Self {
+        if RETRIEVE_TOOL_NAMES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+        {
+            return Self::Retrieve;
+        }
+        match name {
+            "Read" | "read" | "read_file" | "NotebookRead" => Self::Read,
+            "Bash" | "bash" | "BashOutput" | "KillShell" | "shell" | "local_shell"
+            | "shell_command" | "exec_command" => Self::Bash,
+            "Grep" | "grep" | "grep_files" => Self::Grep,
+            "Glob" | "glob" | "LS" | "list_dir" | "list_files" => Self::Glob,
+            "Edit"
+            | "edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "str_replace_based_edit_tool" => Self::Edit,
+            "Write" | "write" | "write_file" => Self::Write,
+            "WebFetch" | "web_fetch" => Self::WebFetch,
+            "WebSearch" | "web_search" => Self::WebSearch,
+            "Task" | "Agent" | "task" => Self::Task,
+            "TodoWrite" | "update_plan" => Self::Todo,
+            _ if name.starts_with("mcp_") => Self::Mcp,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Estimated tokens by what they are. Sums to the request's estimated size,
+/// less media, which is counted in blocks because it has no text to estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextTokens {
+    pub system: u64,
+    pub tool_defs: u64,
+    /// User and assistant prose.
+    pub text: u64,
+    /// Tool call names and arguments.
+    pub tool_use: u64,
+    /// Tool output, over the whole history.
+    pub tool_result: u64,
+    /// Visible thinking or reasoning-summary text.
+    pub thinking: u64,
+    /// Thinking signatures and encrypted reasoning: opaque payloads the client
+    /// must send back, priced by the provider at a rate this cannot see.
+    pub opaque: u64,
+    /// Images, documents and other parts with no text to estimate.
+    pub media_blocks: u32,
+}
+
+/// One tool result that arrived with this request, after the last assistant
+/// turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewToolResult {
+    pub tokens: u64,
+    /// Digest of the result's text, to tell whether a forwarded copy changed.
+    /// In-memory matching only; never export.
+    pub digest: u64,
+    /// Retrieval-marker hashes found in the text. In-memory matching only;
+    /// never export.
+    pub markers: Vec<String>,
+}
+
+/// Features of one request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnFeatures {
+    pub messages: u32,
+    pub context: ContextTokens,
+    /// Position of the last assistant turn in the message list, if any.
+    pub assistant_index: Option<u32>,
+    /// Tool calls the client ran for the last assistant turn.
+    pub tool_calls: u32,
+    /// The same calls by [`ToolCategory`] discriminant.
+    pub tool_categories: [u32; ToolCategory::COUNT],
+    /// One entry per retrieval call in the last assistant turn, for at most
+    /// [`MAX_RETRIEVALS`]: the hash it asked for, or empty when none could be
+    /// read. In-memory matching only; never export.
+    pub retrievals: Vec<String>,
+    /// Tool results that arrived after the last assistant turn.
+    pub new_results: u32,
+    /// The first [`MAX_NEW_RESULTS`] of them.
+    pub new_tool_results: Vec<NewToolResult>,
+}
+
+/// How a tool result changed between the client's request and the forwarded
+/// one, judged from the two texts alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FoldKind {
+    /// Forwarded as it arrived.
+    Unchanged = 0,
+    /// Changed, and the forwarded text gained a retrieval marker.
+    Retrievable = 1,
+    /// Changed with no new marker: a reformat, a cleanup, or an unmarked cut.
+    Rewritten = 2,
+}
+
+/// One new tool result, before and after the proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldOutcome {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub kind: FoldKind,
+    /// Marker hashes the forwarded text has and the client's did not.
+    /// In-memory matching only; never export.
+    pub new_markers: Vec<String>,
+}
+
+/// Pair the new tool results of the client's request with the forwarded ones.
+///
+/// `None` when the two requests do not carry the same number of new results,
+/// in which case there is no honest pairing and the caller reports no fold.
+pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<Vec<FoldOutcome>> {
+    if inbound.new_results != outbound.new_results {
+        return None;
+    }
+    let outcomes = inbound
+        .new_tool_results
+        .iter()
+        .zip(&outbound.new_tool_results)
+        .map(|(before, after)| {
+            let new_markers: Vec<String> = after
+                .markers
+                .iter()
+                .filter(|hash| !before.markers.contains(hash))
+                .cloned()
+                .collect();
+            let kind = if before.digest == after.digest && before.tokens == after.tokens {
+                FoldKind::Unchanged
+            } else if new_markers.is_empty() {
+                FoldKind::Rewritten
+            } else {
+                FoldKind::Retrievable
+            };
+            FoldOutcome {
+                tokens_in: before.tokens,
+                tokens_out: after.tokens,
+                kind,
+                new_markers,
+            }
+        })
+        .collect();
+    Some(outcomes)
+}
+
+/// Read the features of one request body.
+pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeaturesError> {
+    NODES_LEFT.set(MAX_NODES);
+    let body: Body<'_> = serde_json::from_slice(body)?;
+    let mut walk = Walk {
+        counter: EstimatingCounter::new(dialect.chars_per_token()),
+        features: TurnFeatures::default(),
+    };
+    if let Some(tools) = body.tools {
+        // Sized as text: the definitions themselves are never deserialized.
+        walk.features.context.tool_defs = walk.estimate(tools.get());
+    }
+    match dialect {
+        Dialect::AnthropicMessages => {
+            walk.features.context.system = walk.content_text_tokens(&body.system);
+            walk.anthropic(&body.messages);
+        }
+        Dialect::OpenAiChat => walk.openai_chat(&body.messages),
+        Dialect::OpenAiResponses => {
+            walk.features.context.system = walk.content_text_tokens(&body.instructions);
+            walk.openai_responses(&body.input);
+        }
+    }
+    Ok(walk.features)
+}
+
+// ------------------------------------------------------------------ parsing --
+//
+// One permissive node type covers a message, a content block, a Responses
+// item and a chat tool call: each is an object with some of the same optional
+// keys. Strings borrow from the body where they hold no escapes, and tool
+// definitions and call arguments stay raw, so a body is scanned rather than
+// rebuilt. A key of an unexpected JSON type reads as absent instead of failing
+// the body: telemetry must describe odd requests too.
+
+thread_local! {
+    /// What is left of [`MAX_NODES`] for the body being read on this thread.
+    /// Set by [`extract`], spent wherever a node is read: each list element,
+    /// and each object under a key.
+    static NODES_LEFT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Take one node from the budget, or fail the body.
+fn spend_node<E: serde::de::Error>() -> Result<(), E> {
+    let left = NODES_LEFT.get();
+    if left == 0 {
+        return Err(E::custom("more elements than MAX_NODES"));
+    }
+    NODES_LEFT.set(left - 1);
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct Body<'a> {
+    #[serde(borrow, default)]
+    system: Content<'a>,
+    #[serde(borrow, default)]
+    instructions: Content<'a>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    messages: Content<'a>,
+    #[serde(borrow, default)]
+    input: Content<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct Node<'a> {
+    #[serde(rename = "type", borrow, default, deserialize_with = "lenient_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    signature: Option<Cow<'a, str>>,
+    /// `redacted_thinking` payload.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    data: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    encrypted_content: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    content: Content<'a>,
+    /// Responses tool output.
+    #[serde(borrow, default)]
+    output: Content<'a>,
+    /// Responses reasoning summary.
+    #[serde(borrow, default)]
+    summary: Content<'a>,
+    /// Anthropic tool call arguments.
+    #[serde(borrow, default)]
+    input: Option<&'a RawValue>,
+    /// OpenAI tool call arguments, a JSON document inside a string.
+    #[serde(borrow, default)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tool_calls: Content<'a>,
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    function: Option<Box<Node<'a>>>,
+}
+
+/// A `content`-like value: a string, a list of nodes, or nothing usable.
+#[derive(Default)]
+enum Content<'a> {
+    #[default]
+    Empty,
+    Text(Cow<'a, str>),
+    Nodes(Vec<Node<'a>>),
+}
+
+impl<'a> Content<'a> {
+    fn nodes(&self) -> &[Node<'a>] {
+        match self {
+            Self::Nodes(nodes) => nodes,
+            _ => &[],
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
+            type Value = Content<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string, a list of objects, or any other value")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(value)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut nodes = Vec::new();
+                while let Some(element) = seq.next_element::<Element<'a>>()? {
+                    spend_node::<A::Error>()?;
+                    if let Element::Node(node) = element {
+                        nodes.push(*node);
+                    }
+                }
+                Ok(Content::Nodes(nodes))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Content::Empty)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor(PhantomData))
+    }
+}
+
+/// A list element: a node, a bare string (read as a text node), or skipped.
+enum Element<'a> {
+    Node(Box<Node<'a>>),
+    Skipped,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Element<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ElementVisitor<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for ElementVisitor<'a> {
+            type Value = Element<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object, a string, or any other value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let node = Node::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Element::Node(Box::new(node)))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(text_element(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(text_element(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Element::Skipped)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+        }
+
+        deserializer.deserialize_any(ElementVisitor(PhantomData))
+    }
+}
+
+fn text_element(text: Cow<'_, str>) -> Element<'_> {
+    Element::Node(Box::new(Node {
+        kind: Some(Cow::Borrowed("text")),
+        text: Some(text),
+        ..Node::default()
+    }))
+}
+
+/// A string, or `None` for a key holding anything else.
+fn lenient_str<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    Ok(match Content::deserialize(deserializer)? {
+        Content::Text(text) => Some(text),
+        _ => None,
+    })
+}
+
+/// An object, or `None` for a key holding anything else.
+fn lenient_node<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Node<'a>>>, D::Error> {
+    spend_node::<D::Error>()?;
+    Ok(match Element::deserialize(deserializer)? {
+        Element::Node(node) if node.kind.as_deref() != Some("text") => Some(node),
+        _ => None,
+    })
+}
+
+// ------------------------------------------------------------------ walking --
+
+/// Retrieval markers the compressors emit, each capturing its hash. Mirrors
+/// `CCRToolInjector._marker_patterns` in `headroom/ccr/tool_injection.py`.
+static MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"<<ccr:([a-f0-9]{12,24})\b",
+        r"|Retrieve (?:more|original): hash=([a-f0-9]{12,24})",
+        r"|\[[^\[\]\n]{0,200}?compressed[^\[\]\n]{0,200}?hash=([a-f0-9]{24})\]",
+    ))
+    .expect("marker pattern is a valid regex")
+});
+
+fn push_markers(text: &str, markers: &mut Vec<String>) {
+    if !text.contains("hash=") && !text.contains("<<ccr:") {
+        return;
+    }
+    for captures in MARKER_RE.captures_iter(text) {
+        if markers.len() >= MAX_MARKERS_PER_RESULT {
+            return;
+        }
+        let hash = captures
+            .iter()
+            .skip(1)
+            .flatten()
+            .next()
+            .map(|group| group.as_str());
+        if let Some(hash) = hash {
+            if !markers.iter().any(|known| known == hash) {
+                markers.push(hash.to_owned());
+            }
+        }
+    }
+}
+
+/// The hash a retrieval call asks for, read from its arguments.
+fn retrieval_hash(arguments: Option<&RawValue>) -> String {
+    #[derive(Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow, default, deserialize_with = "lenient_str")]
+        hash: Option<Cow<'a, str>>,
+    }
+
+    let Some(raw) = arguments.map(RawValue::get) else {
+        return String::new();
+    };
+    // OpenAI carries the arguments as a JSON document inside a string.
+    let unwrapped: Option<String> = if raw.starts_with('"') {
+        serde_json::from_str(raw).ok()
+    } else {
+        None
+    };
+    let document = unwrapped.as_deref().unwrap_or(raw);
+    let hash = serde_json::from_str::<Arguments<'_>>(document)
+        .ok()
+        .and_then(|arguments| arguments.hash.map(Cow::into_owned))
+        .unwrap_or_default();
+    let well_formed = (12..=24).contains(&hash.len())
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if well_formed {
+        hash
+    } else {
+        String::new()
+    }
+}
+
+const RESPONSES_CLIENT_CALLS: [&str; 6] = [
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "shell_call",
+    "apply_patch_call",
+    "computer_call",
+];
+
+struct Walk {
+    counter: EstimatingCounter,
+    features: TurnFeatures,
+}
+
+impl Walk {
+    fn estimate(&self, text: &str) -> u64 {
+        if text.is_empty() {
+            return 0;
+        }
+        // ASCII has no dense-script characters and one byte per character, so
+        // the estimator's answer is a division; skip its two decoding passes.
+        if text.is_ascii() {
+            let tokens = (text.len() as f64 / self.counter.chars_per_token() + 0.5) as u64;
+            return tokens.max(1);
+        }
+        self.counter.count_text(text) as u64
+    }
+
+    fn estimate_opt(&self, text: &Option<Cow<'_, str>>) -> u64 {
+        text.as_deref().map_or(0, |text| self.estimate(text))
+    }
+
+    fn estimate_raw(&self, raw: Option<&RawValue>) -> u64 {
+        raw.map_or(0, |raw| self.estimate(raw.get()))
+    }
+
+    /// Tokens of the text in a string or in the text parts of a list.
+    fn content_text_tokens(&self, content: &Content<'_>) -> u64 {
+        match content {
+            Content::Empty => 0,
+            Content::Text(text) => self.estimate(text),
+            Content::Nodes(nodes) => nodes.iter().map(|node| self.estimate_opt(&node.text)).sum(),
+        }
+    }
+
+    fn count_media(&mut self, content: &Content<'_>) {
+        let media = content
+            .nodes()
+            .iter()
+            .filter(|node| node.text.is_none() && node.kind.is_some())
+            .count();
+        self.features.context.media_blocks += media as u32;
+    }
+
+    /// Record one tool output: its tokens everywhere, and its identity when
+    /// it arrived after the last assistant turn.
+    fn tool_result(&mut self, content: &Content<'_>, is_new: bool) {
+        let tokens = self.content_text_tokens(content);
+        self.features.context.tool_result += tokens;
+        self.count_media(content);
+        if !is_new {
+            return;
+        }
+        self.features.new_results += 1;
+        if self.features.new_tool_results.len() >= MAX_NEW_RESULTS {
+            return;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut markers = Vec::new();
+        match content {
+            Content::Empty => {}
+            Content::Text(text) => {
+                text.hash(&mut hasher);
+                push_markers(text, &mut markers);
+            }
+            Content::Nodes(nodes) => {
+                for text in nodes.iter().filter_map(|node| node.text.as_deref()) {
+                    text.hash(&mut hasher);
+                    push_markers(text, &mut markers);
+                }
+            }
+        }
+        self.features.new_tool_results.push(NewToolResult {
+            tokens,
+            digest: hasher.finish(),
+            markers,
+        });
+    }
+
+    /// Record one tool call: its tokens everywhere, and its category when the
+    /// client ran it for the last assistant turn.
+    fn tool_call(&mut self, name: Option<&str>, arguments: Option<&RawValue>, in_last_turn: bool) {
+        self.features.context.tool_use +=
+            name.map_or(0, |name| self.estimate(name)) + self.estimate_raw(arguments);
+        if !in_last_turn {
+            return;
+        }
+        let category = ToolCategory::of(name.unwrap_or_default());
+        self.features.tool_calls += 1;
+        self.features.tool_categories[category as usize] += 1;
+        if category == ToolCategory::Retrieve && self.features.retrievals.len() < MAX_RETRIEVALS {
+            self.features.retrievals.push(retrieval_hash(arguments));
+        }
+    }
+
+    fn anthropic(&mut self, messages: &Content<'_>) {
+        let messages = messages.nodes();
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message.role.as_deref() == Some("assistant"));
+        self.features.messages = messages.len() as u32;
+        self.features.assistant_index = last_assistant.map(|index| index as u32);
+        for (index, message) in messages.iter().enumerate() {
+            let in_last_turn = Some(index) == last_assistant;
+            let after_last_turn = last_assistant.is_some_and(|last| index > last);
+            let blocks = match &message.content {
+                Content::Nodes(blocks) => blocks,
+                other => {
+                    self.features.context.text += self.content_text_tokens(other);
+                    continue;
+                }
+            };
+            for block in blocks {
+                match block.kind.as_deref().unwrap_or_default() {
+                    "tool_use" => {
+                        self.tool_call(block.name.as_deref(), block.input, in_last_turn);
+                    }
+                    "tool_result" => self.tool_result(&block.content, after_last_turn),
+                    "thinking" | "redacted_thinking" => {
+                        self.features.context.thinking += self.estimate_opt(&block.thinking);
+                        self.features.context.opaque +=
+                            self.estimate_opt(&block.signature) + self.estimate_opt(&block.data);
+                    }
+                    "image" | "document" => self.features.context.media_blocks += 1,
+                    // Tools the provider runs itself: context, not a client call.
+                    kind if kind.ends_with("_tool_use") => {
+                        self.tool_call(block.name.as_deref(), block.input, false);
+                    }
+                    kind if kind.ends_with("_tool_result") => {
+                        self.features.context.tool_result +=
+                            self.content_text_tokens(&block.content);
+                    }
+                    _ => self.features.context.text += self.estimate_opt(&block.text),
+                }
+            }
+        }
+    }
+
+    fn openai_chat(&mut self, messages: &Content<'_>) {
+        let messages = messages.nodes();
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message.role.as_deref() == Some("assistant"));
+        self.features.messages = messages.len() as u32;
+        self.features.assistant_index = last_assistant.map(|index| index as u32);
+        for (index, message) in messages.iter().enumerate() {
+            let in_last_turn = Some(index) == last_assistant;
+            let after_last_turn = last_assistant.is_some_and(|last| index > last);
+            match message.role.as_deref().unwrap_or_default() {
+                "system" | "developer" => {
+                    self.features.context.system += self.content_text_tokens(&message.content);
+                }
+                "tool" | "function" => self.tool_result(&message.content, after_last_turn),
+                _ => {
+                    self.features.context.text += self.content_text_tokens(&message.content);
+                    self.count_media(&message.content);
+                    for call in message.tool_calls.nodes() {
+                        let function = call.function.as_deref();
+                        self.tool_call(
+                            function.and_then(|function| function.name.as_deref()),
+                            function.and_then(|function| function.arguments),
+                            in_last_turn,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn openai_responses(&mut self, input: &Content<'_>) {
+        let items = match input {
+            Content::Nodes(items) => items,
+            other => {
+                self.features.context.text += self.content_text_tokens(other);
+                self.features.messages = u32::from(matches!(other, Content::Text(_)));
+                return;
+            }
+        };
+        self.features.messages = items.len() as u32;
+        let is_output = |item: &Node<'_>| {
+            item.kind
+                .as_deref()
+                .is_some_and(|kind| kind.ends_with("_output"))
+        };
+        let is_model_item = |item: &Node<'_>| {
+            let kind = item.kind.as_deref().unwrap_or("message");
+            kind == "reasoning"
+                || kind.ends_with("_call")
+                || (kind == "message" && item.role.as_deref() == Some("assistant"))
+        };
+        // The request ends with the outputs of the last model turn; that turn
+        // is the run of model items just before them.
+        let outputs_start = items.len()
+            - items
+                .iter()
+                .rev()
+                .take_while(|item| is_output(item))
+                .count();
+        let turn_start = outputs_start
+            - items[..outputs_start]
+                .iter()
+                .rev()
+                .take_while(|item| is_model_item(item))
+                .count();
+        if turn_start < outputs_start {
+            self.features.assistant_index = Some(turn_start as u32);
+        }
+        for (index, item) in items.iter().enumerate() {
+            let kind = item.kind.as_deref().unwrap_or("message");
+            if is_output(item) {
+                self.tool_result(&item.output, index >= outputs_start);
+            } else if kind.ends_with("_call") {
+                let client_ran = RESPONSES_CLIENT_CALLS.contains(&kind);
+                let in_last_turn = client_ran && (turn_start..outputs_start).contains(&index);
+                // The built-in shell and patch calls carry no name: their
+                // item type is the tool.
+                let name = item.name.as_deref().or(match kind {
+                    "local_shell_call" | "shell_call" => Some("shell"),
+                    "apply_patch_call" => Some("apply_patch"),
+                    _ => None,
+                });
+                self.tool_call(name, item.arguments.or(item.input), in_last_turn);
+            } else if kind == "reasoning" {
+                self.features.context.thinking += self.content_text_tokens(&item.summary);
+                self.features.context.opaque += self.estimate_opt(&item.encrypted_content);
+            } else if matches!(item.role.as_deref(), Some("system" | "developer")) {
+                self.features.context.system += self.content_text_tokens(&item.content);
+            } else {
+                self.features.context.text += self.content_text_tokens(&item.content);
+                self.count_media(&item.content);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn features(body: serde_json::Value, dialect: Dialect) -> TurnFeatures {
+        extract(body.to_string().as_bytes(), dialect).expect("body parses")
+    }
+
+    fn anthropic_tool_turn() -> serde_json::Value {
+        json!({
+            "model": "claude-test",
+            "system": [{"type": "text", "text": "You are a careful assistant."}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}, {"name": "Bash"}],
+            "metadata": {"user_id": "user_canary"},
+            "messages": [
+                {"role": "user", "content": "find the bug"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "look at the file", "signature": "c2ln"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/src/a.py"}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls -la"}},
+                    {"type": "tool_use", "id": "toolu_3", "name": "mcp__jira__get_issue", "input": {}},
+                    {"type": "tool_use", "id": "toolu_4", "name": "secret_internal_tool", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "line one\nline two"},
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                        {"type": "text", "text": "total 0"},
+                        {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                    ]},
+                    {"type": "tool_result", "tool_use_id": "toolu_3", "content": "issue body"},
+                    {"type": "tool_result", "tool_use_id": "toolu_4", "content": "ok"},
+                ]},
+            ],
+        })
+    }
+
+    #[test]
+    fn anthropic_counts_the_tool_calls_of_the_resent_assistant_turn() {
+        let found = features(anthropic_tool_turn(), Dialect::AnthropicMessages);
+
+        assert_eq!(found.messages, 3);
+        assert_eq!(found.assistant_index, Some(1));
+        assert_eq!(found.tool_calls, 4);
+        assert_eq!(found.tool_categories[ToolCategory::Read as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Mcp as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Other as usize], 1);
+        assert_eq!(found.new_results, 4);
+        assert_eq!(found.new_tool_results.len(), 4);
+        assert_eq!(found.context.media_blocks, 1);
+        assert!(found.context.system > 0);
+        assert!(found.context.tool_defs > 0);
+        assert!(found.context.thinking > 0);
+        assert!(found.context.opaque > 0);
+        assert!(found.context.tool_use > 0);
+        assert!(found.context.tool_result > 0);
+        assert!(found.retrievals.is_empty());
+    }
+
+    #[test]
+    fn a_new_user_prompt_has_no_tool_turn() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                {"role": "user", "content": "next question"},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.tool_calls, 0);
+        assert!(found.new_tool_results.is_empty());
+        assert_eq!(found.assistant_index, Some(1));
+    }
+
+    #[test]
+    fn a_retrieval_riding_with_another_call_is_reported_with_its_hash() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "mcp__headroom__headroom_retrieve",
+                     "input": {"hash": "0123456789abcdef01234567"}},
+                    {"type": "tool_use", "id": "b", "name": "Grep", "input": {"pattern": "x"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "original rows"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "match"},
+                ]},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(
+            found.retrievals,
+            vec!["0123456789abcdef01234567".to_string()]
+        );
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Retrieve as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Grep as usize], 1);
+    }
+
+    #[test]
+    fn a_retrieval_with_an_unreadable_hash_is_still_counted() {
+        let found = features(
+            json!({"messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "headroom_retrieve",
+                     "input": {"hash": "../../etc/passwd"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "miss"},
+                ]},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.retrievals, vec![String::new()]);
+    }
+
+    #[test]
+    fn every_marker_shape_yields_its_hash_once() {
+        let mut markers = Vec::new();
+        push_markers(
+            concat!(
+                "rows <<ccr:aaaaaaaaaaaa 40_rows_offloaded>> ",
+                "[100 items compressed to 10. Retrieve more: hash=bbbbbbbbbbbbbbbbbbbbbbbb] ",
+                "[Read content stale. Retrieve original: hash=cccccccccccc] ",
+                "[5 lines compressed. hash=dddddddddddddddddddddddd] ",
+                "again <<ccr:aaaaaaaaaaaa,blob,12>>",
+            ),
+            &mut markers,
+        );
+
+        assert_eq!(
+            markers,
+            vec![
+                "aaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbb",
+                "cccccccccccc",
+                "dddddddddddddddddddddddd",
+            ]
+        );
+    }
+
+    #[test]
+    fn fold_outcomes_classify_each_new_result_by_how_it_changed() {
+        let client = anthropic_tool_turn();
+        let mut forwarded = client.clone();
+        let results = forwarded["messages"][2]["content"]
+            .as_array_mut()
+            .expect("tool results");
+        results[0]["content"] = json!("line one <<ccr:abcdefabcdef 1_rows_offloaded>>");
+        results[2]["content"] = json!("issue");
+        let inbound = features(client, Dialect::AnthropicMessages);
+        let outbound = features(forwarded, Dialect::AnthropicMessages);
+
+        let outcomes = fold_outcomes(&inbound, &outbound).expect("same number of results");
+
+        let kinds: Vec<FoldKind> = outcomes.iter().map(|outcome| outcome.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FoldKind::Retrievable,
+                FoldKind::Unchanged,
+                FoldKind::Rewritten,
+                FoldKind::Unchanged,
+            ]
+        );
+        assert_eq!(outcomes[0].new_markers, vec!["abcdefabcdef".to_string()]);
+        assert!(outcomes[2].tokens_out <= outcomes[2].tokens_in);
+    }
+
+    #[test]
+    fn fold_outcomes_refuse_to_pair_requests_with_different_result_counts() {
+        let inbound = features(anthropic_tool_turn(), Dialect::AnthropicMessages);
+        let outbound = features(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(fold_outcomes(&inbound, &outbound), None);
+    }
+
+    #[test]
+    fn openai_chat_reads_tool_calls_and_tool_messages() {
+        let found = features(
+            json!({
+                "tools": [{"type": "function", "function": {"name": "shell"}}],
+                "messages": [
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": [{"type": "text", "text": "list files"},
+                                                 {"type": "image_url", "image_url": {"url": "data:x"}}]},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function",
+                         "function": {"name": "shell", "arguments": "{\"command\":[\"ls\"]}"}},
+                        {"id": "c2", "type": "function",
+                         "function": {"name": "headroom_retrieve",
+                                      "arguments": "{\"hash\":\"0123456789ab\"}"}},
+                    ]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                    {"role": "tool", "tool_call_id": "c2", "content": "rows"},
+                ],
+            }),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.retrievals, vec!["0123456789ab".to_string()]);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.context.media_blocks, 1);
+        assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn openai_responses_reads_the_last_model_turn_and_its_outputs() {
+        let found = features(
+            json!({
+                "instructions": "be brief",
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "run both"}]},
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}],
+                     "encrypted_content": "b3BhcXVl"},
+                    {"type": "function_call", "name": "shell", "call_id": "c1",
+                     "arguments": "{\"command\":[\"ls\"]}"},
+                    // The built-in patch tool: its item carries no name.
+                    {"type": "apply_patch_call", "call_id": "c2", "operation": {"type": "update_file"}},
+                    {"type": "web_search_call", "id": "ws1"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+                    {"type": "apply_patch_call_output", "call_id": "c2", "output": "done"},
+                ],
+            }),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Edit as usize], 1);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.assistant_index, Some(1));
+        assert!(found.context.thinking > 0);
+        assert!(found.context.opaque > 0);
+        assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn responses_outputs_without_their_calls_still_count_as_new_results() {
+        let found = features(
+            json!({"previous_response_id": "resp_1", "input": [
+                {"type": "function_call_output", "call_id": "c1", "output": "a"},
+                {"type": "function_call_output", "call_id": "c2", "output": "b"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.tool_calls, 0);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.assistant_index, None);
+    }
+
+    #[test]
+    fn keys_of_an_unexpected_type_read_as_absent() {
+        let found = features(
+            json!({
+                "system": 7,
+                "tools": {"not": "a list"},
+                "messages": [
+                    {"role": "user", "content": {"unexpected": "object"}},
+                    {"role": "assistant", "content": [
+                        "bare string",
+                        17,
+                        {"type": "tool_use", "name": 5, "input": "not an object"},
+                        {"type": ["text"], "text": null},
+                    ]},
+                ],
+            }),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.messages, 2);
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.tool_categories[ToolCategory::Other as usize], 1);
+    }
+
+    #[test]
+    fn ascii_text_is_estimated_exactly_as_the_estimator_would() {
+        let walk = Walk {
+            counter: EstimatingCounter::new(3.5),
+            features: TurnFeatures::default(),
+        };
+
+        for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {
+            assert_eq!(walk.estimate(text), walk.counter.count_text(text) as u64);
+        }
+        assert_eq!(walk.estimate("héllo 世界"), 3);
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_an_error() {
+        assert!(extract(b"not json", Dialect::AnthropicMessages).is_err());
+    }
+
+    #[test]
+    fn an_error_says_where_the_body_broke_and_quotes_none_of_it() {
+        let error = extract(
+            br#""zq7canary in a body that is one string""#,
+            Dialect::OpenAiChat,
+        )
+        .expect_err("a string is not a request");
+
+        let message = error.to_string();
+        assert!(message.contains("line 1"), "{message}");
+        assert!(!message.contains("zq7canary"), "{message}");
+    }
+
+    #[test]
+    fn a_body_with_more_elements_than_the_budget_is_an_error() {
+        let within = format!(r#"{{"messages":[{}]}}"#, vec!["{}"; MAX_NODES].join(","));
+        let over = format!(
+            r#"{{"messages":[{}]}}"#,
+            vec!["{}"; MAX_NODES + 1].join(",")
+        );
+
+        let found = extract(within.as_bytes(), Dialect::AnthropicMessages).expect("within budget");
+        assert_eq!(found.messages as usize, MAX_NODES);
+        assert!(extract(over.as_bytes(), Dialect::AnthropicMessages).is_err());
+        // The budget is per body: the next one starts with all of it.
+        assert!(extract(within.as_bytes(), Dialect::AnthropicMessages).is_ok());
+
+        // Objects nested under a key are nodes too, not only list elements.
+        let chain = format!("{}{{}}{}", r#"{"function":"#.repeat(100), "}".repeat(100));
+        let nested = format!(
+            r#"{{"messages":[{}]}}"#,
+            vec![chain.as_str(); MAX_NODES / 100].join(",")
+        );
+        assert!(extract(nested.as_bytes(), Dialect::OpenAiChat).is_err());
+    }
+
+    #[test]
+    fn a_turn_with_many_results_counts_all_and_describes_a_bounded_number() {
+        let results: Vec<_> = (0..MAX_NEW_RESULTS + 5)
+            .map(|n| json!({"type": "tool_result", "tool_use_id": n.to_string(), "content": "ok"}))
+            .collect();
+        let markers: String = (0..MAX_MARKERS_PER_RESULT + 5)
+            .map(|n| format!("<<ccr:{n:024x}>> "))
+            .collect();
+        let found = features(
+            json!({"messages": [
+                {"role": "assistant", "content": [{"type": "text", "text": "running"}]},
+                {"role": "user", "content": [{"type": "tool_result", "content": markers}]},
+                {"role": "user", "content": results},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.new_results as usize, MAX_NEW_RESULTS + 6);
+        assert_eq!(found.new_tool_results.len(), MAX_NEW_RESULTS);
+        assert_eq!(
+            found.new_tool_results[0].markers.len(),
+            MAX_MARKERS_PER_RESULT
+        );
+    }
+
+    #[test]
+    fn a_turn_with_many_retrievals_counts_all_and_reads_a_bounded_number() {
+        let calls: Vec<_> = (0..MAX_RETRIEVALS + 5)
+            .map(|n| {
+                json!({"type": "tool_use", "name": "headroom_retrieve",
+                       "input": {"hash": format!("{n:024x}")}})
+            })
+            .collect();
+        let found = features(
+            json!({"messages": [{"role": "assistant", "content": calls}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.tool_calls as usize, MAX_RETRIEVALS + 5);
+        assert_eq!(found.retrievals.len(), MAX_RETRIEVALS);
+    }
+
+    #[test]
+    fn tool_names_map_to_a_closed_set() {
+        assert_eq!(ToolCategory::of("Read"), ToolCategory::Read);
+        assert_eq!(ToolCategory::of("Agent"), ToolCategory::Task);
+        assert_eq!(
+            ToolCategory::of("HEADROOM_RETRIEVE"),
+            ToolCategory::Retrieve
+        );
+        assert_eq!(
+            ToolCategory::of("mcp__github__create_issue"),
+            ToolCategory::Mcp
+        );
+        assert_eq!(ToolCategory::of("read"), ToolCategory::Read);
+        assert_eq!(
+            ToolCategory::of("mcp_github_create_issue"),
+            ToolCategory::Mcp
+        );
+        assert_eq!(ToolCategory::of("Reader"), ToolCategory::Other);
+        assert_eq!(ToolCategory::of(""), ToolCategory::Other);
+        assert_eq!(ToolCategory::Todo as usize + 1, ToolCategory::COUNT);
+    }
+}
