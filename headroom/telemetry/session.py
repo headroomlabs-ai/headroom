@@ -1761,7 +1761,11 @@ def _fold_extra(
         observation = capture.observation(get("transforms_applied", ()))
         if observation is None:
             skip_turn(
-                sess.turn_stats, conversation=conversation, now=now, by_design=capture.skipped
+                sess.turn_stats,
+                conversation=conversation,
+                now=now,
+                by_design=capture.skipped,
+                kind=kind,
             )
         else:
             fold_turn(
