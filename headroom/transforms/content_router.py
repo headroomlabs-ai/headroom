@@ -3203,6 +3203,14 @@ class _PerRequestRuntimeState:
     # spend a dozen budgets. Set once per ``apply()``; see
     # ``_try_ml_compressor``.
     kompress_deadline_started_at: float | None = None
+    # Set once Kompress passed a block of THIS request through because its
+    # execution slot stayed busy (#5105). Each later call would wait for the
+    # same busy slot again (``HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS``, 3s by
+    # default) and usually pass through too, so a request with several blocks
+    # paid those waits back to back for no savings. Only set on state an
+    # ``apply()`` call owns (``ml_budget_active``); the next request tries
+    # again.
+    kompress_saturated: bool = False
 
 
 # Monotonic counter so each ContentRouter instance gets a uniquely named
@@ -5862,6 +5870,11 @@ class ContentRouter(Transform):
                             "pre-download: headroom-ai[ml] + first-run warmup."
                         )
                         self._kompress_warned = True
+                elif _ml_state.kompress_saturated:
+                    # An earlier block of this request already found the
+                    # execution slot busy; pass this one through now instead
+                    # of waiting for the same slot again (#5105).
+                    pass
                 else:
                     try:
                         compress_kwargs: dict[str, Any] = {
@@ -5926,6 +5939,16 @@ class ContentRouter(Transform):
                             # and not charging for it let a request retry its
                             # way past the ceiling.
                             self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
+                        if (
+                            getattr(result, "saturated", False)
+                            and _ml_state.ml_budget_active
+                            and not _ml_state.kompress_saturated
+                        ):
+                            _ml_state.kompress_saturated = True
+                            logger.info(
+                                "Kompress execution slot busy; passing this request's "
+                                "remaining blocks through without waiting for it again"
+                            )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
                     except Exception as e:

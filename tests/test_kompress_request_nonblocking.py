@@ -199,8 +199,53 @@ def test_saturation_fail_open_does_not_hang_request(monkeypatch):
     result = result_holder["result"]
     assert result.compressed == text
     assert result.compression_ratio == 1.0
+    # The router reads this to stop sending the rest of the request (#5105).
+    assert result.saturated is True
     after = kc.get_kompress_execution_stats()["execution_timeout_skips_total"]
     assert after == before + 1
+
+
+def test_batch_saturation_marks_every_passed_through_text(monkeypatch):
+    """The batched path's busy-slot bail is marked the same way (#5105)."""
+
+    class _FakeEncoding(dict):
+        def __init__(self, rows: list[list[str]]):
+            super().__init__()
+            width = max(len(r) for r in rows)
+            self._rows = [list(range(len(r))) + [None] * (width - len(r)) for r in rows]
+            self["input_ids"] = [[1] * width for _ in rows]
+            self["attention_mask"] = [[1] * width for _ in rows]
+
+        def word_ids(self, batch_index: int = 0):
+            return self._rows[batch_index]
+
+    class _FakeModel:
+        def get_scores(self, input_ids, attention_mask):  # pragma: no cover - never reached
+            raise AssertionError("no inference may run without an execution slot")
+
+    class _FakeTokenizer:
+        def __call__(self, rows, **kwargs):
+            return _FakeEncoding(rows)
+
+    execution_semaphore = threading.BoundedSemaphore(1)
+    execution_semaphore.acquire()
+    monkeypatch.setattr(kc, "_execution_semaphore", lambda *_a, **_k: execution_semaphore)
+    monkeypatch.setattr(
+        kc, "_load_kompress", lambda *args, **kwargs: (_FakeModel(), _FakeTokenizer(), "onnx")
+    )
+    monkeypatch.setenv("HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS", "1")
+
+    comp = KompressCompressor(KompressConfig(min_input_words=10))
+    monkeypatch.setattr(comp, "_should_use_sequential_fallback", lambda: False)
+    short = "too short"
+    texts = [" ".join(["word"] * 40), " ".join(["other"] * 40), short]
+
+    results = comp.compress_batch(texts, batch_size=4)
+
+    assert [r.compressed for r in results] == texts
+    assert [r.saturated for r in results] == [True, True, False], (
+        "only texts that waited on the busy slot are marked; a short text never needs one"
+    )
 
 
 def test_capacity_available_still_compresses(monkeypatch):
@@ -242,6 +287,7 @@ def test_capacity_available_still_compresses(monkeypatch):
     )
     assert 0 < result.compression_ratio < 1.0
     assert result.compressed != " ".join(["word"] * 20)
+    assert result.saturated is False
 
 
 def test_validation_probe_waits_for_execution_slot(monkeypatch):

@@ -1647,6 +1647,11 @@ class KompressResult:
     compression_ratio: float
     cache_key: str | None = None
     model_used: str = HF_MODEL_ID
+    # True when the content passed through because no execution slot freed up
+    # in time, so no inference ran. That says the model is busy, not anything
+    # about this content, so the router stops sending the rest of the same
+    # request here instead of making each block wait for the slot again.
+    saturated: bool = False
 
     @property
     def tokens_saved(self) -> int:
@@ -2126,7 +2131,7 @@ class KompressCompressor(Transform):
                         backend,
                         device_type,
                     )
-                    return self._passthrough(content, n_words)
+                    return self._passthrough(content, n_words, saturated=True)
 
                 with contextlib.ExitStack() as stack:
                     stack.callback(semaphore.release)
@@ -2476,7 +2481,7 @@ class KompressCompressor(Transform):
         budget = _capped_time_budget(_time_budget_cap_seconds)
         deadline = time.monotonic() + budget if budget is not None else None
 
-        def _bail_remaining(reason: str, batch_start: int) -> None:
+        def _bail_remaining(reason: str, batch_start: int, *, saturated: bool = False) -> None:
             # A text with ANY unprocessed chunk must pass through whole —
             # compressing from partial chunk coverage would silently drop the
             # words of the chunks that never ran.
@@ -2489,7 +2494,7 @@ class KompressCompressor(Transform):
             for text_idx, _, _, _ in chunk_queue[batch_start:]:
                 if results[text_idx] is None:
                     results[text_idx] = self._passthrough(
-                        contents[text_idx], len(word_lists[text_idx])
+                        contents[text_idx], len(word_lists[text_idx]), saturated=saturated
                     )
                     kept_ids_per_text.pop(text_idx, None)
 
@@ -2556,7 +2561,9 @@ class KompressCompressor(Transform):
                         "passing through remaining batch inputs",
                         wait_ms,
                     )
-                    _bail_remaining("model busy (semaphore acquire timed out)", batch_start)
+                    _bail_remaining(
+                        "model busy (semaphore acquire timed out)", batch_start, saturated=True
+                    )
                     break
 
                 with contextlib.ExitStack() as stack:
@@ -2748,13 +2755,16 @@ class KompressCompressor(Transform):
                 return True
         return True  # Conservative default: sequential
 
-    def _passthrough(self, content: str, n_words: int) -> KompressResult:
+    def _passthrough(
+        self, content: str, n_words: int, *, saturated: bool = False
+    ) -> KompressResult:
         return KompressResult(
             compressed=content,
             original=content,
             original_tokens=n_words,
             compressed_tokens=n_words,
             compression_ratio=1.0,
+            saturated=saturated,
         )
 
     def apply(
