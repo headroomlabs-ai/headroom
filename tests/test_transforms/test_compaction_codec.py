@@ -303,3 +303,17 @@ def test_nested_tables_and_buckets_decode_like_the_rust_verifier() -> None:
         {"rec": [{"kind": "a", "id": 5, "alpha": None}]},
         {"rec": {"_compaction": "other"}},
     ]
+
+
+def test_top_level_buckets_decode_in_the_order_written() -> None:
+    # Rows grouped by kind render as buckets; the native verifier ships that
+    # as lossless only when it decodes back in order, and so must this.
+    items = [
+        {"kind": "a", "id": i, "alpha": i}
+        if i < 20
+        else {"kind": "b", "id": i, "beta": f"b{i}", "gamma": i}
+        for i in range(40)
+    ]
+    comp = _crush(items)
+    assert comp.startswith("__buckets:"), comp[:80]
+    assert expand_compacted(comp) == items
