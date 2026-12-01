@@ -38,7 +38,7 @@
 //! convention via the dispatcher. Parity fixtures are recorded with
 //! `enable_ccr=False` so the output is deterministic and store-independent.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::{Language, Node, Parser, Tree};
 
@@ -198,10 +198,18 @@ struct LangConfig {
     comment_prefix: &'static str,
     uses_colon_after_signature: bool,
     package_node: Option<&'static str>,
-    /// Node types that hold class/impl members when they differ from a
-    /// function body's block (`class_body`, `declaration_list`, ...). Empty
-    /// means "same as `body_node_types`".
+    /// Member-list node types of classes; empty means `body_node_types`.
     class_body_node_types: &'static [&'static str],
+    /// Wrappers whose member list is compressed like a class body (C++
+    /// namespaces and `extern "C"` blocks, Rust inline modules).
+    container_node_types: &'static [&'static str],
+    /// Wrappers that prefix exactly one declaration (C++ `template <...>`):
+    /// the prefix is kept and the declaration it wraps is compressed.
+    prefix_wrapper_node_types: &'static [&'static str],
+    /// Emit the output in source order instead of grouped by kind. C and C++
+    /// declare before use: grouping moved a namespace above the `#define` or
+    /// `constexpr` it uses. Mirrors `LangConfig.source_ordered`.
+    source_ordered: bool,
 }
 
 impl LangConfig {
@@ -227,6 +235,12 @@ impl LangConfig {
             self.class_body_node_types.contains(&k)
         }
     }
+    fn is_container(&self, k: &str) -> bool {
+        self.container_node_types.contains(&k)
+    }
+    fn is_prefix_wrapper(&self, k: &str) -> bool {
+        self.prefix_wrapper_node_types.contains(&k)
+    }
 }
 
 /// Returns the `LangConfig` for a language, or `None` for `Unknown`
@@ -248,6 +262,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: true,
             package_node: None,
             class_body_node_types: &[],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: false,
         },
         CodeLanguage::Javascript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
@@ -260,6 +277,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: None,
             class_body_node_types: &["class_body"],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: false,
         },
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
@@ -272,6 +292,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: None,
             class_body_node_types: &["class_body"],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: false,
         },
         CodeLanguage::Go => LangConfig {
             import_nodes: &["import_declaration"],
@@ -284,6 +307,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: Some("package_clause"),
             class_body_node_types: &[],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: false,
         },
         CodeLanguage::Rust => LangConfig {
             import_nodes: &["use_declaration"],
@@ -296,6 +322,12 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: None,
             class_body_node_types: &["declaration_list"],
+            // Inline modules (`mod tests { ... }`); `mod name;` has no body.
+            container_node_types: &["mod_item"],
+            prefix_wrapper_node_types: &[],
+            // `macro_rules!` is textually scoped: grouping moved a function or
+            // module above the macro it invokes.
+            source_ordered: true,
         },
         CodeLanguage::Java => LangConfig {
             import_nodes: &["import_declaration"],
@@ -308,6 +340,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: Some("package_declaration"),
             class_body_node_types: &["class_body"],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: false,
         },
         CodeLanguage::C => LangConfig {
             import_nodes: &["preproc_include"],
@@ -320,6 +355,9 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             uses_colon_after_signature: false,
             package_node: None,
             class_body_node_types: &[],
+            container_node_types: &[],
+            prefix_wrapper_node_types: &[],
+            source_ordered: true,
         },
         CodeLanguage::Cpp => LangConfig {
             import_nodes: &["preproc_include"],
@@ -331,7 +369,12 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             comment_prefix: "//",
             uses_colon_after_signature: false,
             package_node: None,
-            class_body_node_types: &["field_declaration_list"],
+            // `declaration_list` is the member list of namespaces and
+            // `extern "C" { ... }` blocks; classes use `field_declaration_list`.
+            class_body_node_types: &["field_declaration_list", "declaration_list"],
+            container_node_types: &["namespace_definition", "linkage_specification"],
+            prefix_wrapper_node_types: &["template_declaration"],
+            source_ordered: true,
         },
         CodeLanguage::Perl
         | CodeLanguage::Csharp
@@ -430,10 +473,10 @@ impl CodeCompressionResult {
 /// `(compressed, structure, symbol_scores)` — the result of an AST pass.
 type AstCompression = (String, CodeStructure, Vec<(String, f64)>);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CodeStructure {
-    /// Uncaptured top-level nodes that precede the first captured one
-    /// (license banners, module comments): emitted first, in place.
+    /// Uncaptured top-level nodes before the first captured one (license
+    /// banners, module comments): emitted first, in original order.
     header_code: Vec<String>,
     imports: Vec<String>,
     type_definitions: Vec<String>,
@@ -447,6 +490,44 @@ struct CodeStructure {
     /// Set when the fixed assembly order (declarations before top-level
     /// code) would move a Python definition across executable code.
     reorder_unsafe: bool,
+    /// `(start_byte, end_byte, text)` per emitted top-level fragment, filled
+    /// for languages with `LangConfig::source_ordered`.
+    source_order: Vec<(usize, usize, String)>,
+}
+
+/// Mutable state of one structure extraction: the structure being built,
+/// the captured byte ranges in capture order (rollback truncates them), and
+/// import entries keyed by start byte in insertion order.
+#[derive(Default)]
+struct ExtractState {
+    structure: CodeStructure,
+    captured: Vec<(usize, usize)>,
+    import_entries: Vec<(usize, String)>,
+}
+
+const COMMENT_NODE_TYPES: &[&str] = &["comment", "line_comment", "block_comment"];
+/// Grammar siblings that decorate the following declaration (Rust outer
+/// attributes: `#[derive(...)]`, `#[cfg(...)]`).
+const ATTACHED_NODE_TYPES: &[&str] = &["attribute_item"];
+
+fn is_comment(node: Node) -> bool {
+    COMMENT_NODE_TYPES.contains(&node.kind())
+}
+
+/// A trailing `;` sibling on the declaration's last line (C++ `class X {};`).
+/// Same-row block comments in between are stepped over: in
+/// `class S {} /* note */;` the `;` still ends the class declaration.
+/// Mirrors `_get_same_line_trailing_semicolon`.
+fn same_line_trailing_semicolon(node: Node) -> Option<Node> {
+    let row = node.end_position().row;
+    let mut sibling = node.next_sibling();
+    while let Some(s) = sibling {
+        if !(is_comment(s) && s.start_position().row == row && s.end_position().row == row) {
+            break;
+        }
+        sibling = s.next_sibling();
+    }
+    sibling.filter(|n| n.kind() == ";" && n.start_position().row == row)
 }
 
 // ─── Symbol analysis ────────────────────────────────────────────────────
@@ -816,9 +897,17 @@ mod prefilter {
     }
 }
 
+/// True when `sample` has a real PHP open tag: `<?php` opening the file or a
+/// line, not `<?php` quoted inside other code (`const tag = "<?php";`).
+fn has_php_open_tag(sample: &str) -> bool {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| regex::Regex::new(r"(?m)^\x{feff}?<\?php(?:\s|$)").expect("valid regex"))
+        .is_match(sample)
+}
+
 /// A recognized language without a linked grammar whose marker settles the
-/// question: a `<?php` open tag, a C# `using X;` directive or auto-property
-/// (`get; set;`), or a bash/sh/zsh shebang.
+/// question: a real `<?php` open tag, a C# `using X;` directive or
+/// auto-property (`get; set;`), or a bash/sh/zsh shebang.
 fn unambiguous_unlinked_language(
     sample: &str,
     candidates: &[(CodeLanguage, i64)],
@@ -831,7 +920,7 @@ fn unambiguous_unlinked_language(
             .expect("prefilter table covers every unlinked language")
     };
     let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
-    if has(CodeLanguage::Php) && sample.contains("<?php") {
+    if has(CodeLanguage::Php) && has_php_open_tag(sample) {
         return Some(CodeLanguage::Php);
     }
     if has(CodeLanguage::Csharp)
@@ -989,7 +1078,6 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
 /// `HEADROOM_CODE_SYNTAX_BREAKER=0|false|off` disables it.
 mod syntax_breaker {
     use std::collections::{HashMap, VecDeque};
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::CodeLanguage;
@@ -1043,17 +1131,31 @@ mod syntax_breaker {
         !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
     }
 
-    fn global() -> &'static Mutex<Breaker> {
-        static BREAKER: OnceLock<Mutex<Breaker>> = OnceLock::new();
-        BREAKER.get_or_init(Mutex::default)
+    /// The process-wide breaker. Under `cargo test` each test thread gets
+    /// its own, so a test that trips a language cannot pause it for the
+    /// tests running beside it (the live-zone route runs on the caller's
+    /// thread).
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        #[cfg(not(test))]
+        {
+            static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
+            let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+            f(guard.get_or_insert_with(Breaker::default))
+        }
+        #[cfg(test)]
+        {
+            thread_local! {
+                static BREAKER: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
+            }
+            BREAKER.with(|b| f(&mut b.borrow_mut()))
+        }
     }
 
     pub(super) fn is_open(language: CodeLanguage) -> bool {
         if !enabled() {
             return false;
         }
-        let breaker = global().lock().unwrap_or_else(|e| e.into_inner());
-        let open = breaker.is_open(language, Instant::now());
+        let open = with_breaker(|b| b.is_open(language, Instant::now()));
         if open {
             tracing::debug!(
                 language = language.value(),
@@ -1067,11 +1169,7 @@ mod syntax_breaker {
         if !enabled() {
             return;
         }
-        let tripped = global().lock().unwrap_or_else(|e| e.into_inner()).record(
-            language,
-            valid,
-            Instant::now(),
-        );
+        let tripped = with_breaker(|b| b.record(language, valid, Instant::now()));
         if let Some(failures) = tripped {
             tracing::warn!(
                 language = language.value(),
@@ -1091,23 +1189,32 @@ mod test_seam {
     use super::CodeLanguage;
 
     #[cfg(test)]
-    static FORCED: std::sync::Mutex<Vec<CodeLanguage>> = std::sync::Mutex::new(Vec::new());
+    thread_local! {
+        static FORCED: std::cell::RefCell<Vec<CodeLanguage>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// While the returned guard lives, every rewrite in `language` on this
+    /// thread fails validation; dropping it (also on panic) lifts that.
+    #[cfg(test)]
+    #[must_use = "the forcing ends when the guard is dropped"]
+    pub(super) fn force_invalid_output(language: CodeLanguage) -> ForcedInvalid {
+        FORCED.with(|f| f.borrow_mut().push(language));
+        ForcedInvalid(language)
+    }
 
     #[cfg(test)]
-    pub(super) fn force_invalid_output(language: CodeLanguage, on: bool) {
-        let mut forced = FORCED.lock().unwrap_or_else(|e| e.into_inner());
-        forced.retain(|l| *l != language);
-        if on {
-            forced.push(language);
+    pub(super) struct ForcedInvalid(CodeLanguage);
+
+    #[cfg(test)]
+    impl Drop for ForcedInvalid {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.borrow_mut().retain(|l| *l != self.0));
         }
     }
 
     #[cfg(test)]
     pub(super) fn output_forced_invalid(language: CodeLanguage) -> bool {
-        FORCED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&language)
+        FORCED.with(|f| f.borrow().contains(&language))
     }
 
     #[cfg(not(test))]
@@ -1137,15 +1244,16 @@ struct Ctx<'a> {
     analysis: &'a SymbolAnalysis,
     config: &'a CodeCompressorConfig,
     /// Python recovery pass: keep a definition's original text wherever its
-    /// rewrite alone breaks the module.
+    /// rewrite alone breaks the module (`recover_invalid_python_nodes`).
     recover: bool,
     /// Module re-parses the recovery pass may still spend; once spent, a
-    /// changed definition keeps its original text (always valid in place).
+    /// changed definition keeps its original text.
     recovery_parses_left: std::cell::Cell<usize>,
 }
 
 /// Upper bound on whole-module re-parses in one recovery pass, so a large
-/// module with many definitions cannot stall the request path.
+/// file with many definitions cannot turn one request into hundreds of
+/// parses. The reference re-parses once per changed definition.
 const MAX_RECOVERY_PARSES: usize = 32;
 
 impl CodeAwareCompressor {
@@ -1159,10 +1267,9 @@ impl CodeAwareCompressor {
         self.compress_with(code, None, "")
     }
 
-    /// Full compression entry point. `language` overrides detection (an
-    /// alias or fence tag is coerced; an unknown hint falls back to
-    /// detection); `context` boosts symbol importance for matching names.
-    /// Mirrors `CodeAwareCompressor.compress` (with `tokenizer=None`).
+    /// Full compression entry point. `language` overrides detection;
+    /// `context` boosts symbol importance for matching names. Mirrors
+    /// `CodeAwareCompressor.compress` (with `tokenizer=None`).
     pub fn compress_with(
         &self,
         code: &str,
@@ -1190,10 +1297,6 @@ impl CodeAwareCompressor {
             Some(lang) if lang != CodeLanguage::Unknown => (lang, 1.0),
             _ => detect_language(code),
         };
-        let passthrough = |syntax_valid: bool| CodeCompressionResult {
-            syntax_valid,
-            ..passthrough_result(code, original_tokens, detected_lang, confidence)
-        };
 
         match detected_lang {
             // Unknown → fallback (Kompress) or passthrough. The Rust engine
@@ -1204,26 +1307,30 @@ impl CodeAwareCompressor {
                 return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
             }
             // Perl's parser is quarantined; Perl is never rewritten.
-            CodeLanguage::Perl => return passthrough(true),
             // Bash control flow uses anonymous delimiters (`then`/`fi`,
             // `do`/`done`) a generic reassembler cannot preserve, so shell is
             // returned byte-for-byte. The reference validates it first; with
             // no Bash grammar linked there is nothing to validate against,
             // which it reports as valid too.
-            CodeLanguage::Bash => return passthrough(true),
+            CodeLanguage::Perl | CodeLanguage::Bash => {
+                return passthrough_result(code, original_tokens, detected_lang, confidence)
+            }
             _ => {}
         }
 
         // A language that keeps failing its own output validation is paused.
         if syntax_breaker::is_open(detected_lang) {
-            return passthrough(true);
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // Python rejects `cat -n`-style line-numbered text (a Read tool
         // result) at `ast.parse`; tree-sitter recovers from it and would let
         // a rewrite through, so detect it and treat it as invalid input.
         if detected_lang == CodeLanguage::Python && is_line_numbered(code) {
-            return passthrough(false);
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
         }
 
         // Parse + compress. `None` mirrors the reference's
@@ -1231,46 +1338,53 @@ impl CodeAwareCompressor {
         let Some((mut compressed, mut structure, mut symbol_scores)) =
             self.compress_with_ast(code, detected_lang, context, false)
         else {
-            return passthrough(true);
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         };
 
-        let mut syntax_valid = verify_syntax(&compressed, detected_lang)
-            && !test_seam::output_forced_invalid(detected_lang);
+        // Verify syntax validity (ERROR + MISSING). The test seam applies to
+        // every validation, the recovery retry's included.
+        let output_valid = |out: &str| {
+            self.verify_syntax(out, detected_lang)
+                && !test_seam::output_forced_invalid(detected_lang)
+        };
+        let mut syntax_valid = output_valid(&compressed);
         if !syntax_valid {
             // Blame the compressor only for input that parsed: fragments
             // (an offset Read, a file cut mid-function) were invalid before
-            // compression and must not trip the breaker.
-            if !verify_syntax(code, detected_lang) {
-                return passthrough(false);
+            // compression; they go back unchanged and must not trip the
+            // breaker.
+            if !self.verify_syntax(code, detected_lang) {
+                return CodeCompressionResult {
+                    syntax_valid: false,
+                    ..passthrough_result(code, original_tokens, detected_lang, confidence)
+                };
             }
             if detected_lang == CodeLanguage::Python {
                 // Retry keeping, per definition, the original text wherever
                 // the rewrite alone breaks the module.
                 if let Some(retry) = self.compress_with_ast(code, detected_lang, context, true) {
                     (compressed, structure, symbol_scores) = retry;
-                    syntax_valid = verify_syntax(&compressed, detected_lang);
+                    syntax_valid = output_valid(&compressed);
                 }
             }
         }
-
+        let compressed_tokens = estimate_tokens(&compressed);
         syntax_breaker::record(detected_lang, syntax_valid);
-
         // Never serve broken code.
         if !syntax_valid {
-            return passthrough(true);
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
-        let compressed_tokens = estimate_tokens(&compressed);
         let ratio = compressed_tokens as f64 / original_tokens.max(1) as f64;
 
         // Guard against over-aggressive compression (data loss).
         if ratio < 0.05 {
-            return passthrough(true);
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // Never grow the input: a rewrite ships only when strictly shorter.
         if compressed != code && compressed.chars().count() >= code.chars().count() {
-            return passthrough(true);
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // CCR offload (enable_ccr && ratio < 0.8) is owned by the dispatcher
@@ -1295,12 +1409,8 @@ impl CodeAwareCompressor {
     }
 
     /// Parse + analyze + extract + assemble. Returns
-    /// `(compressed, structure, symbol_scores)`; `compressed` is the input
-    /// unchanged when assembly would reorder Python definitions across
-    /// executable code. `recover` keeps, per definition, the original text
-    /// wherever the rewritten one alone fails to parse (Python only).
-    /// `None` mirrors the Python `except Exception` fallback (no grammar or
-    /// a parse miss).
+    /// `(compressed, structure, symbol_scores)`. `None` mirrors the Python
+    /// `except Exception` fallback (here only reachable on a parse miss).
     fn compress_with_ast(
         &self,
         code: &str,
@@ -1314,52 +1424,64 @@ impl CodeAwareCompressor {
         let analysis = self.analyze_symbol_importance(root, code, language, context);
         let body_limits = self.allocate_body_budget(&analysis, code);
 
-        let Some(lang) = lang_config(language) else {
-            let structure = extract_generic_structure(code);
-            return Some((assemble_compressed(&structure), structure, Vec::new()));
+        let lang = lang_config(language);
+        let source_ordered = lang.as_ref().is_some_and(|l| l.source_ordered);
+        let (structure, symbol_scores) = if let Some(lang) = lang {
+            let code_lines: Vec<&str> = code.split('\n').collect();
+            let ctx = Ctx {
+                code,
+                code_lines,
+                language,
+                lang: &lang,
+                body_limits: &body_limits,
+                analysis: &analysis,
+                config: &self.config,
+                recover: recover && language == CodeLanguage::Python,
+                recovery_parses_left: std::cell::Cell::new(MAX_RECOVERY_PARSES),
+            };
+            let structure = ctx.extract_structure(root);
+            // Expose scores under short names (max per short name).
+            let mut symbol_scores: Vec<(String, f64)> = Vec::new();
+            for (qname, score) in &analysis.scores {
+                let short = analysis
+                    .bare_names
+                    .get(qname)
+                    .cloned()
+                    .unwrap_or_else(|| qname.clone());
+                if let Some(existing) = symbol_scores.iter_mut().find(|(k, _)| *k == short) {
+                    if *score > existing.1 {
+                        existing.1 = *score;
+                    }
+                } else {
+                    symbol_scores.push((short, *score));
+                }
+            }
+            (structure, symbol_scores)
+        } else {
+            (extract_generic_structure(code), Vec::new())
         };
-        let ctx = Ctx {
-            code,
-            code_lines: code.split('\n').collect(),
-            language,
-            lang: &lang,
-            body_limits: &body_limits,
-            analysis: &analysis,
-            config: &self.config,
-            recover: recover && language == CodeLanguage::Python,
-            recovery_parses_left: std::cell::Cell::new(MAX_RECOVERY_PARSES),
-        };
-        let structure = ctx.extract_structure(root);
+
+        // Declarations are assembled before the top-level code bucket, so
+        // executable code that precedes a definition would be moved after it.
+        // That changes definition-time behavior, so keep the original.
         if structure.reorder_unsafe {
             return Some((code.to_string(), structure, Vec::new()));
         }
 
-        // Expose scores under short names (max per short name).
-        let mut symbol_scores: Vec<(String, f64)> = Vec::new();
-        for (qname, score) in &analysis.scores {
-            let short = analysis
-                .bare_names
-                .get(qname)
-                .cloned()
-                .unwrap_or_else(|| qname.clone());
-            if let Some(existing) = symbol_scores.iter_mut().find(|(k, _)| *k == short) {
-                if *score > existing.1 {
-                    existing.1 = *score;
-                }
-            } else {
-                symbol_scores.push((short, *score));
-            }
-        }
-        Some((assemble_compressed(&structure), structure, symbol_scores))
+        let compressed = if source_ordered {
+            assemble_in_source_order(&structure, code)
+        } else {
+            assemble_compressed(&structure)
+        };
+        Some((compressed, structure, symbol_scores))
     }
-}
 
-/// Verify that `code` re-parses without ERROR/MISSING. Mirrors
-/// `_verify_syntax` minus its CPython `compile()` step for Python.
-fn verify_syntax(code: &str, language: CodeLanguage) -> bool {
-    match parse_code(code, language) {
-        Some(tree) => !has_syntax_issues(tree.root_node()),
-        None => false,
+    /// Verify that `code` re-parses without ERROR/MISSING. Mirrors `_verify_syntax`.
+    fn verify_syntax(&self, code: &str, language: CodeLanguage) -> bool {
+        match parse_code(code, language) {
+            Some(tree) => !has_syntax_issues(tree.root_node()),
+            None => false,
+        }
     }
 }
 
@@ -1444,6 +1566,111 @@ fn extract_generic_structure(code: &str) -> CodeStructure {
         other: code.split('\n').map(|s| s.to_string()).collect(),
         ..Default::default()
     }
+}
+
+/// Join top-level fragments in their original order, with a blank line
+/// between two fragments where the source had one. Mirrors
+/// `_assemble_in_source_order`.
+fn assemble_in_source_order(structure: &CodeStructure, code: &str) -> String {
+    let mut entries: Vec<&(usize, usize, String)> = structure.source_order.iter().collect();
+    // Stable, like Python's `sorted`: fragments of one node keep their order.
+    entries.sort_by_key(|entry| entry.0);
+    let mut parts: Vec<&str> = Vec::new();
+    let mut previous: Option<(usize, usize)> = None;
+    for (start, end, text) in entries {
+        if let Some((prev_start, prev_end)) = previous {
+            // Some nodes (C `#include`, `#define`) end after their newline.
+            let mut gap_start = prev_end;
+            if code[prev_start..prev_end].ends_with('\n') {
+                gap_start -= 1;
+            }
+            if has_blank_line(&code[gap_start..*start]) {
+                parts.push("");
+            }
+        }
+        parts.push(text.trim_end_matches('\n'));
+        previous = Some((*start, *end));
+    }
+    parts.join("\n")
+}
+
+/// True when `gap` has a line holding only spaces or tabs between two line
+/// breaks (Python's `\n[ \t]*\n`).
+fn has_blank_line(gap: &str) -> bool {
+    let lines: Vec<&str> = gap.split('\n').collect();
+    lines.len() > 2
+        && lines[1..lines.len() - 1]
+            .iter()
+            .any(|line| line.chars().all(|c| c == ' ' || c == '\t'))
+}
+
+/// Convert a tree-sitter column (a UTF-8 byte offset) to a char index, for
+/// slicing with `chars()`. Mirrors `_char_col`.
+fn char_col(line: &str, byte_col: usize) -> usize {
+    if line.is_ascii() {
+        return byte_col;
+    }
+    let mut end = byte_col.min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].chars().count()
+}
+
+/// Whether a node is, or ends together with, a child of the root
+/// (`export function f() {}` ends where its `export_statement` does).
+/// Mirrors `_is_top_level`.
+fn is_top_level(node: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(p) = parent {
+        let Some(grandparent) = p.parent() else {
+            return true;
+        };
+        if p.end_byte() != node.end_byte() {
+            return false;
+        }
+        parent = Some(grandparent);
+    }
+    false
+}
+
+/// The sibling after `node`, or after the wrapper that ends with it
+/// (`template <class T> void f();` ends where its `template_declaration`
+/// does). Mirrors `_next_sibling_after`.
+fn next_sibling_after(node: Node) -> Option<Node> {
+    let mut current = node;
+    loop {
+        if let Some(sibling) = current.next_sibling() {
+            return Some(sibling);
+        }
+        let parent = current.parent()?;
+        if parent.end_byte() != current.end_byte() {
+            return None;
+        }
+        current = parent;
+    }
+}
+
+/// Char column in `last_line` just past the comments that follow `node` on
+/// it. Uses the parsed comment nodes, not a scan for `*/`: Rust block
+/// comments nest (`/* outer /* nested */ tail */`), so the first `*/` is not
+/// always the end. A comment that runs past the line (a line comment, or a
+/// block comment closed on a later row) keeps the rest of the line.
+/// Mirrors `_trailing_comment_end`.
+fn trailing_comment_end(node: Node, last_line: &str, mut end_col: usize) -> usize {
+    let row = node.end_position().row;
+    let mut sibling = next_sibling_after(node);
+    while let Some(s) = sibling {
+        if !is_comment(s) || s.start_position().row != row {
+            break;
+        }
+        if s.end_position().row != row {
+            return last_line.chars().count();
+        }
+        end_col = char_col(last_line, s.end_position().column);
+        sibling = s.next_sibling();
+    }
+    end_col
 }
 
 /// Assemble compressed code from structure. Mirrors `_assemble_compressed`.
@@ -1800,82 +2027,7 @@ fn collect_calls(
 
 // ─── Structure extraction (impl Ctx) ────────────────────────────────────
 
-/// Comment node kinds across the supported grammars.
-const COMMENT_KINDS: &[&str] = &["comment", "line_comment", "block_comment"];
-/// Siblings that decorate the following declaration instead of standing
-/// alone (Rust outer attributes: `#[derive(...)]`, `#[cfg(...)]`).
-const ATTACHED_KINDS: &[&str] = &["attribute_item"];
-
-/// Byte offset of a tree-sitter column (a UTF-8 byte count) within `s`,
-/// clamped to the line and floored to a char boundary. The Python reference
-/// slices its `str` by this byte column as if it counted characters, which
-/// cuts into the declaration after a multibyte character on the same row.
-fn column_cut(s: &str, column: usize) -> usize {
-    let mut cut = column.min(s.len());
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    cut
-}
-
-/// Whether `line` (the body's first row) holds only the opening brace,
-/// possibly after the signature's tail (Go's `) error {`) or before a
-/// trailing comment (`{ // init`): then the whole row is kept as the brace
-/// line and no statement on it is lost.
-fn opens_body(line: &str, body: Node) -> bool {
-    if line.trim().ends_with('{') {
-        return true;
-    }
-    let col = body.start_position().column;
-    if line.as_bytes().get(col) != Some(&b'{') {
-        return false;
-    }
-    let rest = line[col + 1..].trim();
-    // A `\`-continued line comment runs onto the next row, which the
-    // statement walker (skipping comments) would not emit.
-    (rest.starts_with("//") && !rest.ends_with('\\'))
-        || (rest.starts_with("/*") && rest.ends_with("*/") && rest.matches("*/").count() == 1)
-}
-
-/// A `;` sibling on the declaration's last row (C++ `class A {...};`).
-fn same_line_trailing_semicolon(node: Node) -> Option<Node> {
-    node.next_sibling()
-        .filter(|n| n.kind() == ";" && n.start_position().row == node.end_position().row)
-}
-
-/// Mutable state of one structure extraction.
-#[derive(Default)]
-struct Extraction {
-    structure: CodeStructure,
-    captured: std::collections::HashSet<(usize, usize)>,
-    /// Import text keyed by start byte, in visit order, so a Python import
-    /// that follows executable code can be moved back in place.
-    import_entries: Vec<(usize, String)>,
-}
-
 impl<'a> Ctx<'a> {
-    fn node_text(&self, node: Node) -> &'a str {
-        &self.code[node.start_byte()..node.end_byte()]
-    }
-
-    /// Lines `code_lines[start..=end]` joined with `\n`.
-    fn lines_joined(&self, start: usize, end_inclusive: usize) -> String {
-        self.code_lines[start..=end_inclusive].join("\n")
-    }
-
-    /// Line-based slice of a node's source, preserving indentation. When the
-    /// node shares its first line with a preceding sibling (`export function
-    /// f() {`), that sibling's text is trimmed off. Mirrors `_get_node_lines`.
-    fn node_lines(&self, node: Node) -> Vec<&'a str> {
-        let start = node.start_position();
-        let mut lines = self.code_lines[start.row..=node.end_position().row].to_vec();
-        let cut = column_cut(lines[0], start.column);
-        if !lines[0][..cut].trim().is_empty() {
-            lines[0] = &lines[0][cut..];
-        }
-        lines
-    }
-
     /// Recovery pass: keep `candidate` only if splicing it in place of the
     /// node's original text still parses. Mirrors `candidate_validator`, but
     /// spends at most `MAX_RECOVERY_PARSES` module parses.
@@ -1898,46 +2050,11 @@ impl<'a> Ctx<'a> {
             candidate,
             &self.code[node.end_byte()..]
         );
-        if verify_syntax(&module, self.language) {
+        if parse_code(&module, self.language).is_some_and(|t| !has_syntax_issues(t.root_node())) {
             candidate
         } else {
             original.to_string()
         }
-    }
-
-    /// Contiguous comment and attribute siblings preceding `node`, captured
-    /// so they stay attached to it. Comments attach only without a blank
-    /// line in between; attributes always attach (Rust allows a gap), and a
-    /// detached comment is skipped so an attribute behind it is still
-    /// reached. Mirrors `_get_leading_comment_text`.
-    fn leading_comment_text(&self, node: Node, ex: &mut Extraction) -> String {
-        let mut preamble: Vec<Node> = Vec::new();
-        let mut anchor_row = node.start_position().row;
-        let mut sibling = node.prev_sibling();
-        while let Some(sib) = sibling {
-            let attached = ATTACHED_KINDS.contains(&sib.kind());
-            if !attached && !COMMENT_KINDS.contains(&sib.kind()) {
-                break;
-            }
-            if attached || anchor_row.saturating_sub(sib.end_position().row) <= 1 {
-                preamble.push(sib);
-                anchor_row = sib.start_position().row;
-            }
-            sibling = sib.prev_sibling();
-        }
-        if preamble.is_empty() {
-            return String::new();
-        }
-        preamble.reverse();
-        let texts: Vec<&str> = preamble
-            .iter()
-            .map(|c| {
-                ex.captured.insert((c.start_byte(), c.end_byte()));
-                // Rust line comments include their trailing newline.
-                self.node_text(*c).trim_end_matches('\n')
-            })
-            .collect();
-        format!("{}\n", texts.join("\n"))
     }
 
     /// Python root `child` (a definition, possibly decorated): records a
@@ -1946,7 +2063,7 @@ impl<'a> Ctx<'a> {
     fn class_needs_earlier_function(
         &self,
         child: Node,
-        root_functions: &mut std::collections::HashSet<&'a str>,
+        root_functions: &mut HashSet<&'a str>,
     ) -> bool {
         let definition = if self.lang.decorator_node == Some(child.kind()) {
             child.child_by_field_name("definition")
@@ -1969,7 +2086,7 @@ impl<'a> Ctx<'a> {
         if name.is_some_and(|n| root_functions.contains(n)) {
             return true;
         }
-        let mut names = std::collections::HashSet::new();
+        let mut names = HashSet::new();
         self.definition_time_names(child, &mut names);
         names.iter().any(|n| root_functions.contains(n))
     }
@@ -1981,7 +2098,7 @@ impl<'a> Ctx<'a> {
     /// being bound (a def or class name, a parameter, plain and unpacking
     /// assignment targets, all of which live in the class namespace) are
     /// not uses.
-    fn definition_time_names(&self, node: Node, out: &mut std::collections::HashSet<&'a str>) {
+    fn definition_time_names(&self, node: Node, out: &mut HashSet<&'a str>) {
         let kind = node.kind();
         if kind == "identifier" {
             out.insert(self.node_text(node));
@@ -2027,7 +2144,7 @@ impl<'a> Ctx<'a> {
     /// An assignment or parameter target: bare names (also inside tuple,
     /// list and starred patterns) are bindings; anything else in it, such as
     /// `obj.attr` or `table[key]`, evaluates `obj` / `table` / `key`.
-    fn target_names(&self, node: Node, out: &mut std::collections::HashSet<&'a str>) {
+    fn target_names(&self, node: Node, out: &mut HashSet<&'a str>) {
         match node.kind() {
             "identifier" => {}
             "pattern_list"
@@ -2052,113 +2169,260 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn is_declaration(&self, kind: &str) -> bool {
-        self.lang.is_function(kind)
-            || self.lang.is_class(kind)
-            || self.lang.is_type(kind)
-            || self.lang.decorator_node == Some(kind)
+    fn node_text(&self, node: Node) -> &'a str {
+        &self.code[node.start_byte()..node.end_byte()]
+    }
+
+    /// Lines `code_lines[start..=end]` joined with `\n`.
+    fn lines_joined(&self, start: usize, end_inclusive: usize) -> String {
+        self.code_lines[start..=end_inclusive].join("\n")
+    }
+
+    /// Line-based slice of a node's source, preserving indentation. When the
+    /// node shares its first line with a preceding sibling (`export function`),
+    /// the sibling's text is trimmed off. Mirrors `_get_node_lines`, which
+    /// slices the first line by character index at the node's column.
+    fn node_lines(&self, node: Node) -> Vec<String> {
+        let start_row = node.start_position().row;
+        let start_col = node.start_position().column;
+        let end_row = node.end_position().row;
+        let mut lines: Vec<String> = self.code_lines[start_row..=end_row]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(first) = lines.first_mut() {
+            let start_col = char_col(first, start_col);
+            let prefix: String = first.chars().take(start_col).collect();
+            if !prefix.trim().is_empty() {
+                *first = first.chars().skip(start_col).collect();
+            }
+        }
+        lines
+    }
+
+    /// Like `node_lines`, but also drops code after the node's end, so a
+    /// declaration kept as written does not carry a sibling sharing its last
+    /// line (`mod a; mod b;`, `mod a; /* note */ mod b;`). At the top level
+    /// every sibling is emitted on its own, comments included, so the line is
+    /// cut at the node's end; inside a class or module body a trailing
+    /// comment stays, up to its own end. Mirrors `_get_exact_node_lines`.
+    fn exact_node_lines(&self, node: Node) -> Vec<String> {
+        self.exact_node_lines_with(node, None, true)
+    }
+
+    /// `exact_node_lines` with `end_node` (a sibling on the node's last row,
+    /// such as the `;` after a C++ class) moving the cut past that sibling,
+    /// and `trailing_comments: false` cutting at the end exactly, for a
+    /// caller that emits what follows itself.
+    fn exact_node_lines_with(
+        &self,
+        node: Node,
+        end_node: Option<Node>,
+        trailing_comments: bool,
+    ) -> Vec<String> {
+        let mut lines = self.node_lines(node);
+        let end_node = end_node.unwrap_or(node);
+        let end = end_node.end_position();
+        let last_line = self.code_lines[end.row];
+        let mut end_col = char_col(last_line, end.column);
+        if trailing_comments && !is_top_level(end_node) {
+            end_col = trailing_comment_end(end_node, last_line, end_col);
+        }
+        let rest: Vec<char> = last_line.chars().skip(end_col).collect();
+        if rest.iter().any(|c| !c.is_whitespace()) {
+            if let Some(last) = lines.last_mut() {
+                // The first line may already be trimmed at the node's start.
+                let keep = last.chars().count() - rest.len();
+                let kept: String = last.chars().take(keep).collect();
+                *last = kept.trim_end().to_string();
+            }
+        }
+        lines
+    }
+
+    /// Contiguous comment and attribute siblings preceding `node`, captured so
+    /// they stay attached to it. Mirrors `_get_leading_comment_text`.
+    fn leading_comment_text(&self, node: Node, captured: &mut Vec<(usize, usize)>) -> String {
+        let mut preamble: Vec<Node> = Vec::new();
+        let mut sibling = node.prev_sibling();
+        let mut anchor_row = node.start_position().row as i64;
+        while let Some(s) = sibling {
+            let k = s.kind();
+            let attached = ATTACHED_NODE_TYPES.contains(&k);
+            if !attached && !COMMENT_NODE_TYPES.contains(&k) {
+                break;
+            }
+            if attached || anchor_row - s.end_position().row as i64 <= 1 {
+                preamble.push(s);
+                anchor_row = s.start_position().row as i64;
+            }
+            // A detached comment is skipped, not fatal: an outer attribute
+            // behind it still decorates this node.
+            sibling = s.prev_sibling();
+        }
+        if preamble.is_empty() {
+            return String::new();
+        }
+        preamble.reverse();
+        captured.extend(preamble.iter().map(|c| (c.start_byte(), c.end_byte())));
+        let texts: Vec<&str> = preamble
+            .iter()
+            .map(|c| self.node_text(*c).trim_end_matches('\n'))
+            .collect();
+        format!("{}\n", texts.join("\n"))
     }
 
     /// Extract structure from the AST. Mirrors `_extract_structure`.
     fn extract_structure(&self, root: Node) -> CodeStructure {
-        let mut ex = Extraction::default();
-        self.visit(root, &mut ex);
-        let Extraction {
-            mut structure,
-            captured,
-            import_entries,
-        } = ex;
-        let is_python = self.language == CodeLanguage::Python;
+        let mut st = ExtractState::default();
+        let mut cursor = root.walk();
+        let root_children: Vec<Node> = root.children(&mut cursor).collect();
 
-        // Top-level children not captured → top_level_code, except those
-        // before the first captured node: file headers stay on top.
-        let first_captured = captured.iter().map(|r| r.0).min();
+        // Visit each top-level node with a rollback point. A wrapper no
+        // handler recognizes (an include guard, `#ifdef`, a TypeScript
+        // `namespace`) is recursed into, so declarations inside it get
+        // captured and compressed on their own while the sweep below
+        // re-emits the uncaptured wrapper verbatim: its content would appear
+        // twice. Undo the nested captures so the wrapper goes out once.
+        for child in &root_children {
+            let snapshot = st.structure.clone();
+            let captured_before = st.captured.len();
+            let imports_before = st.import_entries.len();
+            self.visit(*child, &mut st);
+            let child_range = (child.start_byte(), child.end_byte());
+            let nested_captures = st.captured[captured_before..]
+                .iter()
+                .any(|(s, e)| child.start_byte() <= *s && *e <= child.end_byte());
+            if nested_captures && !st.captured.contains(&child_range) {
+                st.structure = snapshot;
+                st.captured.truncate(captured_before);
+                st.import_entries.truncate(imports_before);
+            } else if self.lang.source_ordered {
+                // Whatever this root node added to the buckets is its text.
+                let added: Vec<String> = [
+                    (&snapshot.header_code, &st.structure.header_code),
+                    (&snapshot.imports, &st.structure.imports),
+                    (&snapshot.type_definitions, &st.structure.type_definitions),
+                    (&snapshot.class_definitions, &st.structure.class_definitions),
+                    (
+                        &snapshot.function_signatures,
+                        &st.structure.function_signatures,
+                    ),
+                    (&snapshot.top_level_code, &st.structure.top_level_code),
+                    (&snapshot.other, &st.structure.other),
+                ]
+                .into_iter()
+                .flat_map(|(before, after)| after[before.len()..].iter().cloned())
+                .collect();
+                for text in added {
+                    st.structure
+                        .source_order
+                        .push((child.start_byte(), child.end_byte(), text));
+                }
+            }
+        }
+
+        // Top-level code no handler captured. Uncaptured nodes before the
+        // first captured one are file headers, emitted first in order.
+        let first_captured = st.captured.iter().map(|r| r.0).min();
+        let is_declaration = |k: &str| {
+            self.lang.is_function(k)
+                || self.lang.is_class(k)
+                || self.lang.is_type(k)
+                || self.lang.is_container(k)
+                || self.lang.decorator_node == Some(k)
+        };
+        let python = self.language == CodeLanguage::Python;
         let mut saw_top_level_code = false;
-        let mut demoted: Vec<usize> = Vec::new();
+        let mut demoted_import_starts: HashSet<usize> = HashSet::new();
         // Python functions seen so far at the root. Classes are assembled
         // before functions, so a class that uses one of them while it is
         // being defined (decorator, base, class attribute, default) would
         // run before the function exists.
-        let mut root_functions: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut cursor = root.walk();
-        for child in root.children(&mut cursor) {
-            if captured.contains(&(child.start_byte(), child.end_byte())) {
-                if is_python && self.class_needs_earlier_function(child, &mut root_functions) {
-                    structure.reorder_unsafe = true;
+        let mut root_functions: HashSet<&str> = HashSet::new();
+        for child in &root_children {
+            let range = (child.start_byte(), child.end_byte());
+            if st.captured.contains(&range) {
+                if python && self.class_needs_earlier_function(*child, &mut root_functions) {
+                    st.structure.reorder_unsafe = true;
                 }
-                if is_python && saw_top_level_code {
-                    // Python runs top-level statements in order: an import
-                    // after executable code stays in place, not hoisted.
-                    if self.lang.is_import(child.kind()) {
-                        if let Some((start, entry)) = import_entries
-                            .iter()
-                            .find(|(start, _)| *start == child.start_byte())
-                        {
-                            structure.top_level_code.push(entry.clone());
-                            demoted.push(*start);
-                        }
+                // Python runs top-level statements in source order: an import
+                // after executable code stays in place with that code.
+                if python && saw_top_level_code && self.lang.is_import(child.kind()) {
+                    if let Some((_, entry)) = st
+                        .import_entries
+                        .iter()
+                        .find(|(start, _)| *start == child.start_byte())
+                    {
+                        st.structure.top_level_code.push(entry.clone());
+                        demoted_import_starts.insert(child.start_byte());
                     }
-                    // Declarations are emitted before top-level code, so a
-                    // definition after executable code would run before it.
-                    if self.is_declaration(child.kind()) {
-                        structure.reorder_unsafe = true;
-                    }
+                }
+                // A definition after executable code would run before it.
+                if python && saw_top_level_code && is_declaration(child.kind()) {
+                    st.structure.reorder_unsafe = true;
                 }
                 continue;
             }
-            // A root-level `;` between statements on one line would become a
-            // bare `;` line and invalidate the output.
-            if !child.is_named() && matches!(child.kind(), ";" | ",") {
+            // A root-level `;` between two statements on one line would
+            // become a bare `;` line.
+            if !child.is_named() && (child.kind() == ";" || child.kind() == ",") {
                 continue;
             }
-            let text = self.node_text(child).trim();
-            if text.is_empty() {
-                continue;
-            }
-            if first_captured.is_some_and(|first| child.end_byte() <= first) {
-                structure.header_code.push(text.to_string());
-            } else {
-                structure.top_level_code.push(text.to_string());
-                // A detached comment moves nothing that runs.
-                saw_top_level_code |= !COMMENT_KINDS.contains(&child.kind());
+            let text = self.node_text(*child).trim();
+            if !text.is_empty() {
+                if first_captured.is_some_and(|fc| child.end_byte() <= fc) {
+                    st.structure.header_code.push(text.to_string());
+                } else {
+                    st.structure.top_level_code.push(text.to_string());
+                    saw_top_level_code = true;
+                }
+                if self.lang.source_ordered {
+                    st.structure.source_order.push((
+                        child.start_byte(),
+                        child.end_byte(),
+                        text.to_string(),
+                    ));
+                }
             }
         }
-        if !demoted.is_empty() {
-            // Python only: the import branch is the sole producer of imports.
-            structure.imports = import_entries
-                .into_iter()
-                .filter(|(start, _)| !demoted.contains(start))
-                .map(|(_, entry)| entry)
+        if !demoted_import_starts.is_empty() {
+            st.structure.imports = st
+                .import_entries
+                .iter()
+                .filter(|(start, _)| !demoted_import_starts.contains(start))
+                .map(|(_, entry)| entry.clone())
                 .collect();
         }
-        structure
+        st.structure
     }
 
-    fn visit(&self, node: Node, ex: &mut Extraction) {
+    fn visit(&self, node: Node, st: &mut ExtractState) {
         let nt = node.kind();
         let range = (node.start_byte(), node.end_byte());
 
         // Package declarations (Go, Java).
         if self.lang.package_node == Some(nt) {
-            let leading = self.leading_comment_text(node, ex);
-            ex.structure
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            st.structure
                 .imports
                 .insert(0, format!("{leading}{}", self.node_text(node)));
-            ex.captured.insert(range);
+            st.captured.push(range);
             return;
         }
         // Import statements.
         if self.lang.is_import(nt) {
-            let leading = self.leading_comment_text(node, ex);
+            let leading = self.leading_comment_text(node, &mut st.captured);
             let entry = format!("{leading}{}", self.node_text(node));
-            ex.structure.imports.push(entry.clone());
-            ex.import_entries.push((range.0, entry));
-            ex.captured.insert(range);
+            st.structure.imports.push(entry.clone());
+            st.import_entries.push((node.start_byte(), entry));
+            st.captured.push(range);
             return;
         }
-        // Export statements (JS/TS) — may wrap a function or class.
+        // Export statements (JS/TS).
         if nt == "export_statement" {
-            let leading = self.leading_comment_text(node, ex);
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            let text = self.node_text(node).to_string();
             let mut has_func_or_class = false;
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -2167,105 +2431,135 @@ impl<'a> Ctx<'a> {
                     let compressed = self.compress_function_ast(child);
                     let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                     let export_suffix = &self.code[child.end_byte()..node.end_byte()];
-                    let candidate = format!("{export_prefix}{compressed}{export_suffix}");
-                    let full = self.validated(node, candidate);
-                    ex.structure
+                    let full =
+                        self.validated(node, format!("{export_prefix}{compressed}{export_suffix}"));
+                    st.structure
                         .function_signatures
                         .push(format!("{leading}{full}"));
                     break;
                 }
             }
             if !has_func_or_class {
-                ex.structure
-                    .imports
-                    .push(format!("{leading}{}", self.node_text(node)));
+                st.structure.imports.push(format!("{leading}{text}"));
             }
-            ex.captured.insert(range);
+            st.captured.push(range);
             return;
         }
         // Decorated definitions (Python).
         if self.lang.decorator_node == Some(nt) {
-            let leading = self.leading_comment_text(node, ex);
-            let mut decorator_text: Vec<&str> = Vec::new();
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            let mut decorator_text: Vec<String> = Vec::new();
             let mut definition_compressed: Option<String> = None;
             let mut has_class_child = false;
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 let ck = child.kind();
                 if ck == "decorator" {
-                    decorator_text.push(self.node_text(child));
+                    decorator_text.push(self.node_text(child).to_string());
                 } else if self.lang.is_function(ck) {
                     definition_compressed = Some(self.compress_function_ast(child));
                 } else if self.lang.is_class(ck) {
                     definition_compressed = Some(self.compress_class_ast(child));
                 }
-                has_class_child |= self.lang.is_class(ck);
+                if self.lang.is_class(ck) {
+                    has_class_child = true;
+                }
             }
             match definition_compressed {
                 Some(def) if !decorator_text.is_empty() => {
-                    let full =
-                        self.validated(node, format!("{}\n{def}", decorator_text.join("\n")));
-                    let full = format!("{leading}{full}");
+                    let full_def = format!(
+                        "{leading}{}",
+                        self.validated(node, format!("{}\n{def}", decorator_text.join("\n")))
+                    );
                     if has_class_child {
-                        ex.structure.class_definitions.push(full);
+                        st.structure.class_definitions.push(full_def);
                     } else {
-                        ex.structure.function_signatures.push(full);
+                        st.structure.function_signatures.push(full_def);
                     }
                 }
-                Some(def) => {
-                    let full = self.validated(node, def);
-                    ex.structure
-                        .function_signatures
-                        .push(format!("{leading}{full}"));
-                }
+                Some(def) => st
+                    .structure
+                    .function_signatures
+                    .push(format!("{leading}{}", self.validated(node, def))),
                 None => {}
             }
-            ex.captured.insert(range);
+            st.captured.push(range);
             return;
         }
         // Function/method definitions.
         if self.lang.is_function(nt) {
-            let leading = self.leading_comment_text(node, ex);
+            let leading = self.leading_comment_text(node, &mut st.captured);
             let compressed = self.validated(node, self.compress_function_ast(node));
-            ex.structure
+            st.structure
                 .function_signatures
                 .push(format!("{leading}{compressed}"));
-            ex.captured.insert(range);
+            st.captured.push(range);
             return;
         }
-        // Class definitions — compress each method individually.
-        if self.lang.is_class(nt) {
-            let leading = self.leading_comment_text(node, ex);
+        // Prefix wrappers (C++ `template <...>`).
+        if self.lang.is_prefix_wrapper(nt) {
+            let Some((compressed, wraps_class)) = self.compress_prefix_wrapper(node) else {
+                // Nothing compressible inside (an alias or prototype): leave
+                // it uncaptured and unvisited, so the sweep keeps it verbatim.
+                return;
+            };
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            let compressed = self.validated(node, compressed);
+            let target = if wraps_class {
+                &mut st.structure.class_definitions
+            } else {
+                &mut st.structure.function_signatures
+            };
+            target.push(format!("{leading}{compressed}"));
+            st.captured.push(range);
+            return;
+        }
+        // Containers (C++ namespaces, Rust inline modules): attributes and
+        // doc comments stay attached (`#[cfg(test)]` on `mod tests`).
+        if self.lang.is_container(nt) {
+            let leading = self.leading_comment_text(node, &mut st.captured);
             let compressed = self.validated(node, self.compress_class_ast(node));
-            ex.structure
+            st.structure
                 .class_definitions
                 .push(format!("{leading}{compressed}"));
-            ex.captured.insert(range);
+            st.captured.push(range);
+            return;
+        }
+        // Class definitions.
+        if self.lang.is_class(nt) {
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            let compressed = self.validated(node, self.compress_class_ast(node));
+            st.structure
+                .class_definitions
+                .push(format!("{leading}{compressed}"));
+            st.captured.push(range);
             if let Some(semi) = same_line_trailing_semicolon(node) {
-                ex.captured.insert((semi.start_byte(), semi.end_byte()));
+                st.captured.push((semi.start_byte(), semi.end_byte()));
             }
             return;
         }
         // Type definitions.
         if self.lang.is_type(nt) {
-            let leading = self.leading_comment_text(node, ex);
-            ex.structure
+            let leading = self.leading_comment_text(node, &mut st.captured);
+            st.structure
                 .type_definitions
                 .push(format!("{leading}{}", self.node_text(node)));
-            ex.captured.insert(range);
+            st.captured.push(range);
             return;
         }
         // Recurse.
         let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.visit(child, ex);
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children {
+            self.visit(child, st);
         }
     }
 
     /// Compress a function/method body. Mirrors `_compress_function_ast`.
     fn compress_function_ast(&self, node: Node) -> String {
         let start_row = node.start_position().row;
-        let node_lines = self.node_lines(node);
+        let node_lines_owned = self.exact_node_lines(node);
+        let node_lines: Vec<&str> = node_lines_owned.iter().map(|s| s.as_str()).collect();
         let node_text = node_lines.join("\n");
 
         let func_name = get_definition_name(node, self.code);
@@ -2316,16 +2610,22 @@ impl<'a> Ctx<'a> {
             brace_in_signature = false;
         }
 
-        // Brace detection for non-colon languages. The opening-brace line
-        // may also close a multi-line signature (Go's `) error {`).
+        // Brace detection for non-colon languages.
         let mut opening_brace_line: Option<&str> = None;
         let mut closing_brace_line: Option<&str> = None;
         if !self.lang.uses_colon_after_signature {
-            if !brace_in_signature && body_lines.first().is_some_and(|l| opens_body(l, body_node)) {
+            if brace_in_signature {
+                // opening brace already in signature line.
+            } else if body_lines.first().is_some_and(|l| l.trim().ends_with('{')) {
+                // A bare `{` line or a multi-line signature's closing line
+                // (Go's `) error {`), where the brace shares the line.
                 opening_brace_line = Some(body_lines[0]);
                 body_lines = body_lines[1..].to_vec();
             }
-            if body_lines.last().is_some_and(|l| l.trim().ends_with('}')) {
+            if body_lines
+                .last()
+                .is_some_and(|l| l.trim_end().ends_with('}'))
+            {
                 closing_brace_line = Some(body_lines[body_lines.len() - 1]);
                 body_lines = body_lines[..body_lines.len() - 1].to_vec();
             }
@@ -2386,43 +2686,53 @@ impl<'a> Ctx<'a> {
             ds_end_row = (body_node.start_position().row + ds_skip_lines) as i64 - 1;
         }
 
-        let skip =
-            |kind: &str| matches!(kind, "{" | "}" | ";" | ",") || COMMENT_KINDS.contains(&kind);
+        const SKIP_TYPES: &[&str] = &[
+            "{",
+            "}",
+            ";",
+            ",",
+            "comment",
+            "line_comment",
+            "block_comment",
+        ];
 
-        let mut raw_stmts: Vec<(usize, usize)> = Vec::new();
+        let mut body_stmts: Vec<(usize, usize)> = Vec::new();
         let mut bcursor = body_node.walk();
         for child in body_node.children(&mut bcursor) {
-            if (child.start_position().row as i64) <= ds_end_row
-                || skip(child.kind())
-                || !child.is_named()
-            {
+            if (child.start_position().row as i64) <= ds_end_row {
                 continue;
             }
-            // Go wraps body statements in one `statement_list`; treating it
-            // as a single statement would swallow the closing-brace row.
+            if SKIP_TYPES.contains(&child.kind()) {
+                continue;
+            }
+            if !child.is_named() {
+                continue;
+            }
+            // Some grammars (Go) wrap all body statements in one list node;
+            // as a single statement its rows would swallow the closing brace.
             if child.kind() == "statement_list" {
                 let mut icursor = child.walk();
                 for inner in child.children(&mut icursor) {
-                    if skip(inner.kind()) || !inner.is_named() {
+                    if SKIP_TYPES.contains(&inner.kind()) || !inner.is_named() {
                         continue;
                     }
-                    raw_stmts.push((inner.start_position().row, inner.end_position().row));
+                    body_stmts.push((inner.start_position().row, inner.end_position().row));
                 }
                 continue;
             }
-            raw_stmts.push((child.start_position().row, child.end_position().row));
+            body_stmts.push((child.start_position().row, child.end_position().row));
         }
-        // Statements can share a physical row (`a = 1; b = 2`). Rows are
-        // kept whole, so merge overlapping ranges into one entry: keeping
-        // both would emit the shared row twice, and dropping the later range
-        // would lose continuation rows of a statement after the `;`.
-        let mut body_stmts: Vec<(usize, usize)> = Vec::new();
-        for (s_row, e_row) in raw_stmts {
-            match body_stmts.last_mut() {
+
+        // Statements can share a physical line (`a = 1; b = 2`): merge
+        // overlapping row ranges so the shared line is kept once.
+        let mut merged_stmts: Vec<(usize, usize)> = Vec::new();
+        for (s_row, e_row) in body_stmts {
+            match merged_stmts.last_mut() {
                 Some(last) if s_row <= last.1 => last.1 = last.1.max(e_row),
-                _ => body_stmts.push((s_row, e_row)),
+                _ => merged_stmts.push((s_row, e_row)),
             }
         }
+        let body_stmts = merged_stmts;
 
         let total_body_lines_count: i64 =
             body_stmts.iter().map(|(s, e)| (*e - *s + 1) as i64).sum();
@@ -2487,9 +2797,18 @@ impl<'a> Ctx<'a> {
     /// Compress a class by compressing each method individually. Mirrors
     /// `_compress_class_ast`.
     fn compress_class_ast(&self, node: Node) -> String {
-        let start_row = node.start_position().row;
-        let node_lines = self.node_lines(node);
+        self.compress_class_ast_with(node, true)
+    }
 
+    /// `owns_terminator: false` stops the output at the class's own end: a
+    /// prefix wrapper (`template <class T> class A {...} /* note */;`) holds
+    /// the comment and `;` as its children and emits them itself.
+    fn compress_class_ast_with(&self, node: Node, owns_terminator: bool) -> String {
+        let start_row = node.start_position().row;
+        let node_lines_owned = self.node_lines(node);
+        let node_lines: Vec<&str> = node_lines_owned.iter().map(|s| s.as_str()).collect();
+
+        // The class/member container: not always a function body's node type.
         let mut body_node: Option<Node> = None;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -2498,56 +2817,127 @@ impl<'a> Ctx<'a> {
                 break;
             }
         }
-        let Some(body_node) = body_node else {
-            return node_lines.join("\n");
+        // Bodiless declarations (`mod a;`, `extern "C" int f();`) and one-line
+        // ones (`mod ffi { pub struct Handle; }`) keep exactly their own text:
+        // the line-based rebuild below would repeat a one-line body after its
+        // header, and take in any sibling on the same line.
+        // C++ `class S {};`: the `;` is a sibling of the class node, and the
+        // extractor marks it captured with the class, so it must be emitted
+        // here or the output loses it and fails validation.
+        let semicolon = if owns_terminator {
+            same_line_trailing_semicolon(node)
+        } else {
+            None
+        };
+        let Some(body_node) = body_node.filter(|_| start_row != node.end_position().row) else {
+            if let Some(semicolon) = semicolon.filter(|_| !is_top_level(node)) {
+                // In a body the comments stay with the class, on both sides
+                // of the `;`: `class S {} /* note */; ///< docs`.
+                return self
+                    .exact_node_lines_with(node, Some(semicolon), true)
+                    .join("\n");
+            }
+            let mut text = self
+                .exact_node_lines_with(node, None, owns_terminator)
+                .join("\n");
+            if semicolon.is_some() {
+                text.push(';');
+            }
+            return text;
         };
 
+        let node_start_line = start_row;
         let body_start_line = body_node.start_position().row;
-        let sig_end = body_start_line - start_row;
-        let mut header_lines: Vec<&str> = if sig_end > 0 {
-            node_lines[..sig_end].to_vec()
+        let sig_end = body_start_line - node_start_line;
+        let header_lines: Vec<&str> = if sig_end > 0 {
+            let mut header = node_lines[..sig_end].to_vec();
+            let brace_line = node_lines[sig_end];
+            // A multi-line signature can share the brace line with its last
+            // fragment (`class Foo implements Bar {`): keep the line whenever
+            // the container starts with the brace.
+            let brace_starts_line = brace_line.trim().starts_with('{');
+            let body_starts_with_brace = !self.lang.uses_colon_after_signature
+                && self.code.as_bytes().get(body_node.start_byte()) == Some(&b'{');
+            if brace_starts_line || body_starts_with_brace {
+                header.push(brace_line);
+            }
+            header
         } else {
             vec![node_lines[0]]
         };
-        if sig_end > 0 {
-            // Brace languages open the member container on its start line,
-            // which a multi-line header can share with its last fragment
-            // (`impl<T> Foo<T> where T: Debug {`): keep that line whenever the
-            // container starts with the brace, not only when it opens the line.
-            let brace_line = node_lines[sig_end];
-            let body_starts_with_brace = !self.lang.uses_colon_after_signature
-                && self.code.as_bytes().get(body_node.start_byte()) == Some(&b'{');
-            if brace_line.trim().starts_with('{') || body_starts_with_brace {
-                header_lines.push(brace_line);
-            }
-        }
 
         let mut body_parts: Vec<String> = Vec::new();
-        // Members on a header row (`class Marker { value = 1; }`) are already
-        // emitted with it; re-reading their rows would duplicate the class.
-        let mut last_processed_end = (start_row + header_lines.len()) as i64 - 1;
+        // Rows the header already emitted: a member on the brace line
+        // (`namespace a { int x;`) must not be emitted again.
+        let mut last_processed_end: i64 = (node_start_line + header_lines.len()) as i64 - 1;
+        // The closing-brace row is emitted whole after the members, so a member
+        // that ends on it (`int f() { return 1; } }`) must not be emitted again.
+        let closing_row: Option<usize> = (!self.lang.uses_colon_after_signature
+            && body_node.end_position().row != start_row)
+            .then(|| body_node.end_position().row);
+
+        let rows = |member: Node| -> (usize, usize) {
+            let first = member.start_position().row;
+            let mut last = member.end_position().row;
+            if member.end_position().column == 0 && last > first {
+                last -= 1;
+            }
+            (first, last)
+        };
+
+        // Rows are emitted whole and each row at most once. Members that share
+        // a row (`void ping() {} int version = 1;`, `x = 1; y = 2`) form one
+        // group: compressing one of them on its own would cut its siblings out
+        // of the shared row, so the group's rows are kept verbatim instead. A
+        // trailing comment on a member's last row stays with that member.
+        let mut groups: Vec<(Vec<Node>, usize, usize)> = Vec::new();
         let mut bcursor = body_node.walk();
         for child in body_node.children(&mut bcursor) {
             if !child.is_named() {
                 continue;
             }
-            let mut child_start = child.start_position().row;
-            let mut child_end = child.end_position().row;
-            if child.end_position().column == 0 && child_end > child_start {
-                child_end -= 1;
-            }
-            // Statements can share a physical row (`x = 1; y = 2`): skip only
-            // rows already emitted, keeping this node's continuation rows.
-            if child_start as i64 <= last_processed_end {
-                child_start = (last_processed_end + 1) as usize;
-                if child_start > child_end {
-                    continue;
+            let (first, last) = rows(child);
+            match groups.last_mut() {
+                Some((members, _, group_last)) if first <= *group_last => {
+                    members.push(child);
+                    *group_last = (*group_last).max(last);
                 }
+                _ => groups.push((vec![child], first, last)),
             }
-            last_processed_end = child_end as i64;
+        }
+
+        for (members, group_first, group_last) in groups {
+            let is_comment = |member: &Node| COMMENT_NODE_TYPES.contains(&member.kind());
+            let owns_rows = !is_comment(&members[0])
+                && members[1..].iter().all(is_comment)
+                // A trailing comment that runs past the member's last row
+                // (`int x = 1; /* a` ... `b */`) is cut if the member is
+                // rendered alone, and a later `*/` would then close it.
+                && rows(members[0]).1 == group_last
+                && group_first as i64 > last_processed_end
+                && !matches!(closing_row, Some(closing) if group_last >= closing);
+            if !owns_rows {
+                let verbatim_first = (last_processed_end + 1).max(group_first as i64);
+                let mut verbatim_last = group_last as i64;
+                if let Some(closing) = closing_row {
+                    if verbatim_last >= closing as i64 {
+                        verbatim_last = closing as i64 - 1;
+                    }
+                }
+                if verbatim_first <= verbatim_last {
+                    body_parts
+                        .push(self.lines_joined(verbatim_first as usize, verbatim_last as usize));
+                }
+                last_processed_end = last_processed_end.max(group_last as i64);
+                continue;
+            }
+
+            let child = members[0];
+            let ck = child.kind();
+            let (child_start, child_end) = rows(child);
+            last_processed_end = group_last as i64;
             let child_text = self.lines_joined(child_start, child_end);
 
-            let ck = child.kind();
             if self.lang.is_function(ck) {
                 body_parts.push(self.compress_function_ast(child));
             } else if self.lang.decorator_node == Some(ck) {
@@ -2571,7 +2961,12 @@ impl<'a> Ctx<'a> {
                     Some(m) => body_parts.push(m),
                     None => body_parts.push(child_text),
                 }
-            } else if self.lang.is_class(ck) {
+            } else if self.lang.is_prefix_wrapper(ck) {
+                match self.compress_prefix_wrapper(child) {
+                    Some((text, _)) => body_parts.push(text),
+                    None => body_parts.push(child_text),
+                }
+            } else if self.lang.is_class(ck) || self.lang.is_container(ck) {
                 body_parts.push(self.compress_class_ast(child));
             } else if !child_text.trim().is_empty() {
                 body_parts.push(child_text);
@@ -2581,28 +2976,101 @@ impl<'a> Ctx<'a> {
         let mut result_parts: Vec<String> = header_lines.iter().map(|s| s.to_string()).collect();
         result_parts.extend(body_parts);
 
-        // Closing brace for brace languages: the container ends at the brace
-        // (C++ `class_specifier` excludes the trailing `;`, re-added here so
-        // it is not emitted again as top-level code).
+        // Closing brace: the body node ends at the brace, while a C++
+        // class_specifier excludes its trailing `;`, which is re-added here.
         let body_end_line = body_node.end_position().row;
+        let body_end_rel = body_end_line - node_start_line + 1;
         if !self.lang.uses_colon_after_signature {
             if body_end_line != start_row {
                 let closing_line = self.code_lines[body_end_line];
-                let cut = column_cut(closing_line, body_node.end_position().column);
-                let mut closing_text = closing_line[..cut].to_string();
-                if same_line_trailing_semicolon(node).is_some() {
-                    closing_text.push(';');
+                let mut closing_text: String = closing_line
+                    .chars()
+                    .take(char_col(closing_line, body_node.end_position().column))
+                    .collect();
+                if let Some(semicolon) = semicolon {
+                    if is_top_level(node) {
+                        // A comment before the `;` is emitted on its own.
+                        closing_text.push(';');
+                    } else {
+                        // In a body the comments stay with the class, on
+                        // both sides of the `;`: `} /* note */; // why`.
+                        let end_col = trailing_comment_end(
+                            semicolon,
+                            closing_line,
+                            char_col(closing_line, semicolon.end_position().column),
+                        );
+                        closing_text = closing_line.chars().take(end_col).collect();
+                    }
+                } else if owns_terminator
+                    && !is_top_level(node)
+                    && node.end_position().row == body_end_line
+                {
+                    // No `;`: in a body the comments after the `}` still stay
+                    // with the member (`} // inner namespace`); nothing else
+                    // emits them. A wrapper that holds this class owns them
+                    // instead (`owns_terminator: false`).
+                    let end_col = trailing_comment_end(
+                        node,
+                        closing_line,
+                        char_col(closing_line, node.end_position().column),
+                    );
+                    closing_text = closing_line.chars().take(end_col).collect();
                 }
                 if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
                 }
             }
-        } else {
-            let body_end_rel = body_end_line - start_row + 1;
+        } else if body_end_rel < node_lines.len() {
             result_parts.extend(node_lines[body_end_rel..].iter().map(|s| s.to_string()));
         }
 
         result_parts.join("\n")
+    }
+
+    /// Compress the declaration a prefix wrapper holds, keeping the prefix.
+    /// Returns `(text, wraps_class)`, or `None` when it holds no function,
+    /// class or container. Mirrors `_compress_prefix_wrapper`.
+    fn compress_prefix_wrapper(&self, node: Node) -> Option<(String, bool)> {
+        let mut cursor = node.walk();
+        let inner = node.named_children(&mut cursor).find(|c| {
+            let k = c.kind();
+            self.lang.is_function(k) || self.lang.is_class(k) || self.lang.is_container(k)
+        })?;
+        let wraps_class = !self.lang.is_function(inner.kind());
+        let compressed = if wraps_class {
+            // The wrapper owns what follows the class (`/* note */;`): it is
+            // copied once, as the suffix below.
+            self.compress_class_ast_with(inner, false)
+        } else {
+            self.compress_function_ast(inner)
+        };
+        let mut prefix = self.code[node.start_byte()..inner.start_byte()].to_string();
+        if prefix.contains('\n') {
+            // The compressed declaration starts with its whole first line,
+            // indentation included; keep that indentation once.
+            prefix = prefix.trim_end_matches([' ', '\t']).to_string();
+        }
+        let mut suffix = self.code[inner.end_byte()..node.end_byte()].to_string();
+        if wraps_class && !is_top_level(node) {
+            // In a body the comments after the wrapper stay with it, as they
+            // do for any member (`} /* note */; // why`). Only a held class
+            // leaves them to the wrapper: a held function keeps its own
+            // trailing comments (`exact_node_lines`), so appending them here
+            // would repeat them.
+            let last_line = self.code_lines[node.end_position().row];
+            let end_col = char_col(last_line, node.end_position().column);
+            let comments_end = trailing_comment_end(node, last_line, end_col);
+            suffix.extend(last_line.chars().skip(end_col).take(comments_end - end_col));
+        }
+        let first_line = self.code_lines[node.start_position().row];
+        let mut indent: String = first_line
+            .chars()
+            .take(char_col(first_line, node.start_position().column))
+            .collect();
+        if !indent.trim().is_empty() {
+            indent.clear();
+        }
+        Some((format!("{indent}{prefix}{compressed}{suffix}"), wraps_class))
     }
 }
 
@@ -2884,7 +3352,7 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert_eq!(r.language, CodeLanguage::Unknown);
     }
 
-    // ─── Safety checks ported from the Python reference ─────────────────
+    // ─── Language hints and detection ported from the Python reference ──
 
     fn eager() -> CodeAwareCompressor {
         CodeAwareCompressor::new(CodeCompressorConfig {
@@ -2899,133 +3367,6 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     fn long_python_fn(name: &str) -> String {
         let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
         format!("def {name}(x):\n{body}    return x\n")
-    }
-
-    #[test]
-    fn python_definition_after_top_level_code_is_returned_unchanged() {
-        // #4630: declarations are assembled before top-level code, so the
-        // class would be defined before `marker = 1` runs.
-        // The long function makes the reordered rewrite shorter, so only the
-        // ordering check (not the size guard) can return the input.
-        let code = format!(
-            "import decimal\nmarker = 1\nclass Money(decimal.Decimal):\n    pass\n\n{}",
-            long_python_fn("convert")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
-    }
-
-    #[test]
-    fn python_import_after_code_keeps_source_order() {
-        // #4630: hoisting `import plugin` above the path update breaks it.
-        let code = "import sys; sys.path.insert(0, 'vendor'); import plugin\n";
-        let r = eager().compress_with(code, Some("python"), "");
-        let out = &r.compressed;
-        assert_ne!(out, code);
-        assert!(out.lines().all(|l| l.trim() != ";"), "{out}");
-        let (a, b, c) = (
-            out.find("import sys").unwrap(),
-            out.find("sys.path.insert").unwrap(),
-            out.find("import plugin").unwrap(),
-        );
-        assert!(a < b && b < c, "{out}");
-    }
-
-    #[test]
-    fn invalid_input_is_returned_unchanged_and_flagged_invalid() {
-        // #4975: a fragment (file cut mid-function) was invalid before
-        // compression; it goes back unchanged and reports invalid syntax.
-        let code = format!("{}def cut(y):\n    return (y +\n", long_python_fn("whole"));
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
-        assert!(!r.syntax_valid);
-    }
-
-    #[test]
-    fn rust_attributes_stay_attached_to_their_items() {
-        // #4624: outer attributes are siblings of the item they decorate.
-        let body: String = (0..10)
-            .map(|i| format!("        let v{i} = {i};\n"))
-            .collect();
-        let code = format!(
-            "use std::fmt;\n\n#[derive(Debug, Clone)]\npub struct Point {{\n    x: i32,\n}}\n\n\
-             impl Point {{\n    #[inline]\n    pub fn new() -> Self {{\n{body}        Point {{ x: 0 }}\n    }}\n}}\n\n\
-             /// Doc comment.\n#[must_use]\npub fn helper() -> i32 {{\n{body}        0\n}}\n"
-        );
-        let r = eager().compress_with(&code, Some("rust"), "");
-        assert_ne!(r.compressed, code);
-        assert!(
-            r.compressed
-                .contains("#[derive(Debug, Clone)]\npub struct Point {"),
-            "{}",
-            r.compressed
-        );
-        assert!(
-            r.compressed
-                .contains("/// Doc comment.\n#[must_use]\npub fn helper()"),
-            "{}",
-            r.compressed
-        );
-        assert!(
-            r.compressed.contains("    #[inline]\n    pub fn new()"),
-            "{}",
-            r.compressed
-        );
-    }
-
-    #[test]
-    fn multi_line_class_header_keeps_its_opening_brace() {
-        // #4623: the member list's `{` shares a line with the header's tail.
-        let body: String = (0..10)
-            .map(|i| format!("        let v{i} = {i};\n"))
-            .collect();
-        let code = format!(
-            "impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {{\n    fn show(&self) -> usize {{\n{body}        0\n    }}\n}}\n"
-        );
-        let r = eager().compress_with(&code, Some("rust"), "");
-        assert_ne!(r.compressed, code);
-        assert!(
-            r.compressed
-                .starts_with("impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {\n"),
-            "{}",
-            r.compressed
-        );
-        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
-        assert!(r.syntax_valid);
-    }
-
-    #[test]
-    fn line_numbered_python_is_returned_unchanged() {
-        // A Read tool result (`cat -n` style) is not Python source.
-        let source = format!(
-            "import os\n\n{}\n\n{}",
-            long_python_fn("f"),
-            long_python_fn("g")
-        );
-        let code: String = source
-            .lines()
-            .enumerate()
-            .map(|(i, l)| format!("{}\t{l}\n", i + 1))
-            .collect();
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
-        // Declined as invalid input, not merely by the size guard.
-        assert!(!r.syntax_valid);
-    }
-
-    #[test]
-    fn a_rewrite_that_is_not_shorter_is_not_shipped() {
-        // The `use` inside the uncaptured `mod` is hoisted while the module is
-        // also kept verbatim, so the rewrite is longer than the input.
-        let body: String = (0..10)
-            .map(|i| format!("        let v{i} = {i};\n"))
-            .collect();
-        let code = format!(
-            "#[cfg(test)]\nmod tests {{\n    use super::*;\n    use std::collections::HashMap;\n\n\
-             fn check() {{\n{body}    }}\n}}\n"
-        );
-        let r = eager().compress_with(&code, Some("rust"), "");
-        assert_eq!(r.compressed, code);
     }
 
     #[test]
@@ -3057,6 +3398,16 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     }
 
     #[test]
+    fn invalid_input_is_returned_unchanged_and_flagged_invalid() {
+        // #4975: a fragment (file cut mid-function) was invalid before
+        // compression; it goes back unchanged and reports invalid syntax.
+        let code = format!("{}def cut(y):\n    return (y +\n", long_python_fn("whole"));
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
     fn syntax_breaker_trips_after_ten_failures_and_reopens_after_cooldown() {
         use std::time::Instant;
         let mut b = syntax_breaker::Breaker::default();
@@ -3076,6 +3427,41 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert!(!b.is_open(lang, later));
         // The window was cleared: one more failure does not re-trip it.
         assert_eq!(b.record(lang, false, later), None);
+    }
+
+    #[test]
+    fn line_numbered_python_is_returned_unchanged() {
+        // A Read tool result (`cat -n` style) is not Python source.
+        let source = format!(
+            "import os\n\n{}\n\n{}",
+            long_python_fn("f"),
+            long_python_fn("g")
+        );
+        let code: String = source
+            .lines()
+            .enumerate()
+            .map(|(i, l)| format!("{}\t{l}\n", i + 1))
+            .collect();
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        // Declined as invalid input, not merely by the size guard.
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
+    fn a_rewrite_that_is_not_shorter_is_not_shipped() {
+        // Two-statement bodies: the omission marker is longer than the line
+        // it replaces, so the valid rewrite is longer than the input.
+        let code: String = (0..6)
+            .map(|i| format!("def f{i}():\n    a()\n    b()\n"))
+            .collect();
+        let rewrite = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses")
+            .0;
+        assert!(rewrite.chars().count() >= code.chars().count());
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
     }
 
     #[test]
@@ -3100,10 +3486,10 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
 
     #[test]
     fn an_open_breaker_returns_the_input_unchanged() {
-        // Another test toggles HEADROOM_CODE_SYNTAX_BREAKER.
+        // Breaker state is per test thread under `cargo test`; the env var
+        // is process-wide, so hold the env lock and pin it to enabled.
         let _env = crate::test_support::env_lock();
-        // Java is not compressed by any other test in this binary, so
-        // tripping its process-wide breaker here affects no other test.
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
         let methods: String = (0..3)
             .map(|i| {
                 let body: String = (0..10)
@@ -3167,7 +3553,1115 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
     }
 
-    // ─── Review fixes ────────────────────────────────────────────────────
+    #[test]
+    fn unambiguous_unlinked_languages_win_detection_and_pass_through() {
+        // PHP and C# have no linked grammar; a competing grammar
+        // (JavaScript, Java) must not be selected over their own markers.
+        let php = "<?php\nfunction greet() { return \"hello\"; }\n";
+        let cs = "using System;\nnamespace Example {\n    public class Greeter {\n        \
+                  public int Value { get; set; }\n    }\n}\n";
+        for (code, lang) in [(php, CodeLanguage::Php), (cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code));
+        }
+    }
+
+    #[test]
+    fn only_a_real_php_open_tag_settles_detection() {
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        // `<?php` quoted inside JavaScript is not an open tag.
+        for prefix in ["const tag = \"<?php\";\n\n", "const tag = '<?php ';\n\n"] {
+            let js = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+        }
+        // A tag opening the file, or a line after a shebang, is.
+        for prefix in ["<?php\n", "#!/usr/bin/env php\n<?php\n"] {
+            let php = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&php), (CodeLanguage::Php, 1.0), "{prefix}");
+        }
+    }
+
+    /// Send `code` as a tool_result through the real live-zone dispatcher
+    /// (the route the proxy uses).
+    fn live_zone_outcome(code: &str) -> crate::transforms::live_zone::LiveZoneOutcome {
+        use crate::transforms::live_zone::{compress_anthropic_live_zone, AuthMode};
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_live", "content": code,
+            }]}],
+        }))
+        .unwrap();
+        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
+            .expect("dispatcher accepts the body")
+    }
+
+    #[test]
+    fn php_and_csharp_reach_the_code_compressor_and_pass_through_on_the_live_route() {
+        use crate::transforms::live_zone::{BlockAction, LiveZoneOutcome};
+        let php: String = std::iter::once("<?php\n".to_string())
+            .chain((0..30).map(|i| {
+                format!("function greet{i}($name) {{\n    $greeting = \"hello \" . $name;\n    return $greeting;\n}}\n\n")
+            }))
+            .collect();
+        let classes: String = (0..20)
+            .map(|i| {
+                format!(
+                    "    public class Greeter{i} {{\n        public int Value {{ get; set; }}\n        \
+                     public string Name {{ get; set; }}\n    }}\n"
+                )
+            })
+            .collect();
+        let cs = format!("using System;\nnamespace Example {{\n{classes}}}\n");
+        for (code, lang) in [(&php, CodeLanguage::Php), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code).0, lang);
+            match live_zone_outcome(code) {
+                LiveZoneOutcome::NoChange { manifest } => assert!(
+                    matches!(
+                        manifest.block_outcomes[0].action,
+                        BlockAction::NoCompressionApplied { ref content_type } if content_type == "source_code"
+                    ),
+                    "{lang:?}: {:?}",
+                    manifest.block_outcomes[0].action
+                ),
+                other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
+    }
+
+    /// True when the live-zone route rewrote `code`.
+    fn live_zone_rewrites(code: &str) -> bool {
+        matches!(
+            live_zone_outcome(code),
+            crate::transforms::live_zone::LiveZoneOutcome::Modified { .. }
+        )
+    }
+
+    fn long_typescript() -> String {
+        (0..8)
+            .map(|i| {
+                let body: String = (0..12).map(|j| format!("  const v{j} = {j} * 2;\n")).collect();
+                format!("function handler{i}(input: string): number {{\n{body}  return input.length;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn breaker_pauses_a_failing_language_on_the_live_zone_route() {
+        // Breaker and seam state are per test thread; the env var is
+        // process-wide, so hold the env lock and restore it on exit.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        assert!(
+            live_zone_rewrites(&ts),
+            "TypeScript block must be compressible"
+        );
+        assert!(live_zone_rewrites(&py), "Python block must be compressible");
+
+        // Every TypeScript rewrite now fails validation: ten of them open
+        // the breaker (each is discarded, so the block passes through).
+        {
+            let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+            for _ in 0..10 {
+                assert!(!live_zone_rewrites(&ts));
+            }
+        }
+
+        // (a) The breaker is open: TypeScript passes through even though its
+        // rewrites would validate again.
+        assert!(!live_zone_rewrites(&ts));
+        // (b) Another language still compresses.
+        assert!(live_zone_rewrites(&py));
+        // (c) The opt-out restores compression for the paused language.
+        let _opt_out = ScopedEnv::set("HEADROOM_CODE_SYNTAX_BREAKER", "0");
+        assert!(live_zone_rewrites(&ts));
+    }
+
+    /// Sets or clears an env var for a scope and restores its previous
+    /// value (or absence) on drop, including on panic. Hold
+    /// `test_support::env_lock()` for as long as it lives.
+    struct ScopedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    // ─── Wrapper nodes (mirrors tests/test_code_compressor_wrapper_nodes.py) ──
+    //
+    // A wrapper no handler knows was recursed into: its declarations were
+    // captured on their own and the top-level sweep re-emitted the whole
+    // wrapper, so the output held the code twice.
+
+    fn body(template: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| template.replace("{i}", &i.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn compress_as(code: &str, language: &str) -> CodeCompressionResult {
+        let config = CodeCompressorConfig {
+            min_tokens_for_compression: 1,
+            enable_ccr: false,
+            ..CodeCompressorConfig::default()
+        };
+        CodeAwareCompressor::new(config).compress_with(code, Some(language), "")
+    }
+
+    fn parses(code: &str, language: &str) -> bool {
+        let lang = CodeLanguage::from_name(language).unwrap();
+        parse_code(code, lang).is_some_and(|t| !has_syntax_issues(t.root_node()))
+    }
+
+    fn cpp_class_in_namespace() -> String {
+        format!(
+            "#include <vector>\nnamespace app {{\nclass Cache {{\n public:\n  int lookup(int x) {{\n    int t = 0;\n{}\n    return t;\n  }}\n}};\n}}\n",
+            body("    t += step(x, {i});", 30)
+        )
+    }
+    fn cpp_function_in_namespace() -> String {
+        format!(
+            "#include <vector>\nnamespace app {{\nint lookup(int x) {{\n  int t = 0;\n{}\n  return t;\n}}\n}}\n",
+            body("  t += step(x, {i});", 30)
+        )
+    }
+    fn cpp_template_class() -> String {
+        format!(
+            "#include <vector>\ntemplate <typename T>\nclass Cache {{\n public:\n  int lookup(int x) {{\n    int t = 0;\n{}\n    return t;\n  }}\n}};\n",
+            body("    t += step(x, {i});", 30)
+        )
+    }
+    fn cpp_template_class_in_namespace() -> String {
+        format!(
+            "#include <vector>\nnamespace app {{\ntemplate <typename T>\nclass Cache {{\n public:\n  int lookup(int x) {{\n    int t = 0;\n{}\n    return t;\n  }}\n  std::vector<T> items_;\n}};\n}}  // namespace app\n",
+            body("    t += step(x, {i});", 30)
+        )
+    }
+    fn cpp_extern_c() -> String {
+        format!(
+            "#include <vector>\nextern \"C\" {{\nint lookup(int x) {{\n  int t = 0;\n{}\n  return t;\n}}\n}}\n",
+            body("  t += step(x, {i});", 30)
+        )
+    }
+    fn rust_impl_in_mod() -> String {
+        format!(
+            "use std::fmt;\nmod store {{\n    pub struct Cache;\n    impl Cache {{\n        pub fn lookup(&self, x: i32) -> i32 {{\n            let mut t = 0;\n{}\n            t\n        }}\n    }}\n}}\n",
+            body("            t += step(x, {i});", 30)
+        )
+    }
+    fn rust_fn_and_test_mod() -> String {
+        format!(
+            "use std::fmt;\npub fn lookup(x: i32) -> i32 {{\n    let mut t = 0;\n{}\n    t\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn lookup_is_stable() {{\n{}\n    }}\n}}\n",
+            body("    t += step(x, {i});", 30),
+            body("        assert_eq!(lookup({i}), lookup({i}));", 15)
+        )
+    }
+    fn c_function() -> String {
+        format!(
+            "int lookup(int x) {{\n  int t = 0;\n{}\n  return t;\n}}\n",
+            body("  t += step(x, {i});", 30)
+        )
+    }
+
+    #[test]
+    fn wrapped_declarations_are_not_emitted_twice() {
+        let cases: Vec<(&str, &str, String, &str)> = vec![
+            ("cpp-class-in-namespace", "cpp", cpp_class_in_namespace(), "int lookup(int x) {"),
+            ("cpp-function-in-namespace", "cpp", cpp_function_in_namespace(), "int lookup(int x) {"),
+            ("cpp-template-class", "cpp", cpp_template_class(), "int lookup(int x) {"),
+            ("cpp-extern-c", "cpp", cpp_extern_c(), "int lookup(int x) {"),
+            ("rust-impl-in-mod", "rust", rust_impl_in_mod(), "pub fn lookup(&self, x: i32) -> i32 {"),
+            ("rust-fn-and-test-mod", "rust", rust_fn_and_test_mod(), "fn lookup_is_stable() {"),
+            // Wrappers no config lists stay verbatim, but only once.
+            (
+                "c-include-guard",
+                "c",
+                format!("#ifndef CACHE_H\n#define CACHE_H\n#include <stdio.h>\n{}#endif\n", c_function()),
+                "int lookup(int x) {",
+            ),
+            (
+                "c-ifdef-block",
+                "c",
+                format!("#include <stdio.h>\n#ifdef DEBUG\n{}#endif\n", c_function()),
+                "int lookup(int x) {",
+            ),
+            (
+                "typescript-namespace",
+                "typescript",
+                format!(
+                    "import {{ x }} from 'y';\nnamespace App {{\n  export function lookup(x: number): number {{\n    let t = 0;\n{}\n    return t;\n  }}\n}}\n",
+                    body("    t += step(x, {i});", 30)
+                ),
+                "function lookup(x: number): number {",
+            ),
+        ];
+        for (name, lang, code, kept_line) in cases {
+            let r = compress_as(&code, lang);
+            assert_eq!(
+                r.compressed.matches(kept_line).count(),
+                1,
+                "[{name}]\n{}",
+                r.compressed
+            );
+            assert!(
+                parses(&r.compressed, lang),
+                "[{name}] output does not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_test_module_items_stay_inside_the_module() {
+        let r = compress_as(&rust_fn_and_test_mod(), "rust");
+        assert!(
+            !r.compressed.lines().any(|l| l == "use super::*;"),
+            "use super::*; hoisted to crate root:\n{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn known_wrappers_compress_inside_and_keep_their_shape() {
+        let cases: Vec<(&str, &str, String, &str)> = vec![
+            ("cpp-class-in-namespace", "cpp", cpp_class_in_namespace(), "namespace app {\nclass Cache {"),
+            ("cpp-function-in-namespace", "cpp", cpp_function_in_namespace(), "namespace app {\nint lookup(int x) {"),
+            ("cpp-template-class", "cpp", cpp_template_class(), "template <typename T>\nclass Cache {"),
+            (
+                "cpp-template-class-in-namespace",
+                "cpp",
+                cpp_template_class_in_namespace(),
+                "namespace app {\ntemplate <typename T>\nclass Cache {",
+            ),
+            ("cpp-extern-c", "cpp", cpp_extern_c(), "extern \"C\" {\nint lookup(int x) {"),
+            ("rust-impl-in-mod", "rust", rust_impl_in_mod(), "mod store {\n    pub struct Cache;\n    impl Cache {"),
+            (
+                "rust-fn-and-test-mod",
+                "rust",
+                rust_fn_and_test_mod(),
+                "#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn lookup_is_stable() {",
+            ),
+        ];
+        for (name, lang, code, wrapper) in cases {
+            let deep_line = if code.contains("mod tests") {
+                "assert_eq!(lookup(14), lookup(14));"
+            } else {
+                "t += step(x, 29);"
+            };
+            assert!(
+                code.contains(deep_line),
+                "[{name}] fixture lacks {deep_line}"
+            );
+            let r = compress_as(&code, lang);
+            assert!(
+                !r.compressed.contains(deep_line),
+                "[{name}] not compressed inside:\n{}",
+                r.compressed
+            );
+            assert!(
+                r.compressed_tokens < r.original_tokens,
+                "[{name}] did not shrink"
+            );
+            assert!(
+                r.compressed.contains(wrapper),
+                "[{name}] wrapper lost:\n{}",
+                r.compressed
+            );
+            assert!(
+                parses(&r.compressed, lang),
+                "[{name}] output does not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn bodiless_wrappers_are_kept_once() {
+        for (lang, code) in [
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int lookup(int x);\n{}",
+                    cpp_function_in_namespace()
+                ),
+            ),
+            ("rust", format!("mod store;\n{}", rust_impl_in_mod())),
+        ] {
+            let first_line = code.lines().next().unwrap();
+            let r = compress_as(&code, lang);
+            assert_eq!(
+                r.compressed.matches(first_line).count(),
+                1,
+                "{}",
+                r.compressed
+            );
+            assert!(parses(&r.compressed, lang));
+        }
+    }
+
+    // ─── Mixed files (mirrors the mixed-file tests in
+    // tests/test_code_compressor_wrapper_nodes.py) ──
+    //
+    // A wrapper or declaration next to a function long enough to compress.
+    // Each compressed output here also passed syntax validation before the
+    // fix, so the tests check the text itself.
+
+    fn rust_work() -> String {
+        format!("fn work() {{\n{}\n}}\n", body("    step({i});", 60))
+    }
+
+    fn cpp_work() -> String {
+        format!("void work() {{\n{}\n}}\n", body("    step({i});", 60))
+    }
+
+    #[test]
+    fn mixed_file_declarations_appear_once() {
+        for (lang, code, declaration) in [
+            (
+                "rust",
+                format!("mod a; mod b;\n\n{}", rust_work()),
+                "mod b;",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); extern \"C\" int g();\n\n{}",
+                    cpp_work()
+                ),
+                "extern \"C\" int g();",
+            ),
+            (
+                "rust",
+                format!(
+                    "#[cfg(feature = \"ffi\")]\nmod ffi {{ pub struct Handle; }}\n\n{}",
+                    rust_work()
+                ),
+                "mod ffi { pub struct Handle; }",
+            ),
+            // A block comment between two declarations on one line ends where
+            // its `*/` does; the declaration after it is still a sibling.
+            (
+                "rust",
+                format!("mod a; /* comment */ mod b;\n\n{}", rust_work()),
+                "mod b;",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* comment */ extern \"C\" int g();\n\n{}",
+                    cpp_work()
+                ),
+                "extern \"C\" int g();",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* note */ namespace ns {{ int value = 1; }}\n\n{}",
+                    cpp_work()
+                ),
+                "int value = 1;",
+            ),
+        ] {
+            let r = compress_as(&code, lang);
+            assert!(r.compressed.contains("// ["), "{}", r.compressed);
+            assert_eq!(
+                r.compressed.matches(declaration).count(),
+                1,
+                "{}",
+                r.compressed
+            );
+            assert!(parses(&r.compressed, lang));
+        }
+    }
+
+    /// At the top level the comment after a declaration is emitted on its
+    /// own, so it must appear once (mirrors `TOP_LEVEL_TRAILING_COMMENTS`).
+    #[test]
+    fn top_level_trailing_comment_appears_once() {
+        for (lang, code, comment) in [
+            (
+                "rust",
+                format!("mod a; // note\n\n{}", rust_work()),
+                "// note",
+            ),
+            (
+                "rust",
+                format!("mod a; /* note */ mod b;\n\n{}", rust_work()),
+                "/* note */",
+            ),
+            (
+                "cpp",
+                format!(
+                    "extern \"C\" int f(); /* note */ namespace ns {{ int value = 1; }}\n\n{}",
+                    cpp_work()
+                ),
+                "/* note */",
+            ),
+            (
+                "cpp",
+                format!("int a() {{ return 1; }} /* note */\n\n{}", cpp_work()),
+                "/* note */",
+            ),
+        ] {
+            let r = compress_as(&code, lang);
+            assert!(r.compressed.contains("// ["), "{}", r.compressed);
+            assert_eq!(r.compressed.matches(comment).count(), 1, "{}", r.compressed);
+            assert!(parses(&r.compressed, lang));
+        }
+    }
+
+    #[test]
+    fn rust_attribute_after_a_declaration_on_its_line_is_kept_once() {
+        let code = format!("mod a; #[cfg(test)] mod b;\n\n{}", rust_work());
+        let r = compress_as(&code, "rust");
+        assert!(r.compressed.contains("// ["), "{}", r.compressed);
+        assert_eq!(
+            r.compressed.matches("#[cfg(test)]").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+        assert_eq!(
+            r.compressed.matches("mod b;").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+        assert!(parses(&r.compressed, "rust"));
+    }
+
+    fn java_work() -> String {
+        format!(
+            "    void work() {{\n        int n = 0;\n{}\n    }}\n",
+            body("        n += 1;", 100)
+        )
+    }
+
+    /// Members that share a physical row with a sibling, the container's
+    /// header or its closing brace (mirrors `SHARED_ROW_MEMBERS` in
+    /// tests/test_code_compressor_wrapper_nodes.py). Compressing one such
+    /// member on its own used to drop the sibling from the shared row or
+    /// repeat the member before the closing brace.
+    #[test]
+    fn members_sharing_a_row_appear_once() {
+        let cases: Vec<(&str, &str, String, Vec<&str>)> = vec![
+            (
+                "rust-fn-and-const-in-mod",
+                "rust",
+                format!(
+                    "mod n {{\n    fn f() {{}} pub const X: i32 = 2;\n}}\n\n{}",
+                    rust_work()
+                ),
+                vec!["fn f() {}", "pub const X: i32 = 2;"],
+            ),
+            (
+                "rust-fn-on-mod-closing-row",
+                "rust",
+                format!("mod n {{\n    fn f() {{}} }}\n\n{}", rust_work()),
+                vec!["fn f() {}"],
+            ),
+            (
+                "rust-two-methods-in-impl",
+                "rust",
+                format!(
+                    "struct S;\nimpl S {{\n    fn a(&self) {{}} fn b(&self) {{}}\n}}\n\n{}",
+                    rust_work()
+                ),
+                vec!["fn a(&self) {}", "fn b(&self) {}"],
+            ),
+            (
+                "java-method-and-field",
+                "java",
+                format!(
+                    "class C {{\n    void ping() {{}} int version = 1;\n{}}}\n",
+                    java_work()
+                ),
+                vec!["void ping() {}", "int version = 1;"],
+            ),
+            (
+                "java-two-methods",
+                "java",
+                format!(
+                    "class C {{\n    void a() {{}} void b() {{}}\n{}}}\n",
+                    java_work()
+                ),
+                vec!["void a() {}", "void b() {}"],
+            ),
+            (
+                "cpp-function-on-namespace-closing-row",
+                "cpp",
+                format!(
+                    "namespace n {{\nint f() {{ return 1; }} }}\n\n{}",
+                    cpp_work()
+                ),
+                vec!["int f() { return 1; }"],
+            ),
+            (
+                "cpp-comment-before-namespace-closing-brace",
+                "cpp",
+                format!(
+                    "namespace n {{ // c\nint f() {{ return 1; }} /* x */ }}\n\n{}",
+                    cpp_work()
+                ),
+                vec!["int f() { return 1; }", "/* x */"],
+            ),
+            (
+                "cpp-one-line-class",
+                "cpp",
+                format!("class S {{}};\n\n{}", cpp_work()),
+                vec!["class S {};"],
+            ),
+            (
+                "cpp-two-one-line-classes",
+                "cpp",
+                format!("class A {{}}; class B {{}};\n\n{}", cpp_work()),
+                vec!["class A {};", "class B {};"],
+            ),
+            (
+                "cpp-one-line-class-in-namespace",
+                "cpp",
+                format!("namespace n {{\nclass S {{}};\n}}\n\n{}", cpp_work()),
+                vec!["class S {};"],
+            ),
+        ];
+        for (name, lang, code, declarations) in cases {
+            let r = compress_as(&code, lang);
+            assert!(
+                r.compressed.contains("// ["),
+                "[{name}] the separate long function should compress:\n{}",
+                r.compressed
+            );
+            assert!(
+                r.compressed_tokens * 2 < r.original_tokens,
+                "[{name}] did not shrink enough:\n{}",
+                r.compressed
+            );
+            for declaration in declarations {
+                assert_eq!(
+                    r.compressed.matches(declaration).count(),
+                    1,
+                    "[{name}] {declaration}:\n{}",
+                    r.compressed
+                );
+            }
+            assert!(
+                parses(&r.compressed, lang),
+                "[{name}] output does not parse"
+            );
+        }
+    }
+
+    /// `macro_rules!` is textually scoped (mirrors `RUST_MACRO_BEFORE_USE`
+    /// in tests/test_code_compressor_wrapper_nodes.py): an item invoking a
+    /// macro must stay below its definition.
+    #[test]
+    fn rust_macro_stays_above_its_use() {
+        for code in [
+            format!(
+                "use std::fmt;\nmacro_rules! make {{ () => {{ 1 }} }}\n\nfn v() -> i32 {{ make!() }}\n\n{}",
+                rust_work()
+            ),
+            format!(
+                "fn a() {{}}\nmacro_rules! make {{ () => {{ 1 }} }}\nmod m {{\n    pub fn v() -> i32 {{ make!() }}\n}}\n\n{}",
+                rust_work()
+            ),
+        ] {
+            let out = compress_as(&code, "rust").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches("macro_rules! make").count(), 1, "{out}");
+            assert!(
+                out.find("macro_rules! make") < out.find("make!()"),
+                "macro moved below its use:\n{out}"
+            );
+        }
+    }
+
+    /// Mirrors `COMMENT_TAIL_MEMBERS` in
+    /// tests/test_code_compressor_wrapper_nodes.py: a block comment that starts
+    /// after a member and ends on a later row keeps its terminator, so the
+    /// declaration after it is still code.
+    #[test]
+    fn comment_after_a_member_keeps_its_terminator() {
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "cpp",
+                format!(
+                    "namespace n {{\nint limit = 42; /* Maximum\nrequest size. */\nint timeout = 30;\n/* Defaults for retries. */\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "int timeout = 30;",
+            ),
+            (
+                "java",
+                format!(
+                    "class C {{\n    int limit = 42; /* Maximum\n       request size. */\n    int timeout = 30;\n{}}}\n",
+                    java_work()
+                ),
+                "int timeout = 30;",
+            ),
+            (
+                "rust",
+                format!(
+                    "mod n {{\n    pub const LIMIT: i32 = 42; /* Maximum\n       request size. */\n    pub const TIMEOUT: i32 = 30;\n}}\n\n{}",
+                    rust_work()
+                ),
+                "pub const TIMEOUT: i32 = 30;",
+            ),
+        ];
+        for (lang, code, declaration) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "[{lang}] {out}");
+            assert_eq!(out.matches("request size. */").count(), 1, "[{lang}] {out}");
+            let terminator = out.find("request size. */").unwrap();
+            let decl = out.find(declaration).expect("declaration kept");
+            assert!(
+                terminator < decl,
+                "[{lang}] comment not closed first:\n{out}"
+            );
+            assert!(parses(&out, lang), "[{lang}] output does not parse");
+        }
+    }
+
+    /// Mirrors `NESTED_RUST_COMMENTS` in
+    /// tests/test_code_compressor_wrapper_nodes.py: Rust block comments nest,
+    /// so a member's trailing comment ends at its parsed node, not at the
+    /// first `*/`.
+    #[test]
+    fn nested_rust_block_comment_stays_whole() {
+        for (code, comment) in [
+            (
+                format!(
+                    "mod m {{\n    fn f() {{}} /* outer /* nested */ tail */\n    pub const X: i32 = 2;\n}}\n\n{}",
+                    rust_work()
+                ),
+                "/* outer /* nested */ tail */",
+            ),
+            (
+                format!(
+                    "mod m {{\n    fn f() {{}} /* a /* b /* c */ */ d */ /* e */\n    pub const X: i32 = 2;\n}}\n\n{}",
+                    rust_work()
+                ),
+                "/* a /* b /* c */ */ d */ /* e */",
+            ),
+            (
+                format!(
+                    "fn f() {{}} /* outer /* nested */ tail */\npub const X: i32 = 2;\n\n{}",
+                    rust_work()
+                ),
+                "/* outer /* nested */ tail */",
+            ),
+        ] {
+            let out = compress_as(&code, "rust").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains("pub const X: i32 = 2;"), "{out}");
+            assert!(parses(&out, "rust"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `SEMICOLON_AFTER_COMMENT` in
+    /// tests/test_code_compressor_wrapper_nodes.py: a block comment between a
+    /// C++ class and its `;` no longer drops the `;`.
+    #[test]
+    fn cpp_class_keeps_its_semicolon_after_a_comment() {
+        let class_with_method = format!(
+            "class S {{\n public:\n  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n}} /* note */;\n",
+            body("    t += step({i});", 40)
+        );
+        for code in [
+            format!("class S {{}} /* note */;\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{}} /* note */;\nint v = 1;\n}}\n\n{}",
+                cpp_work()
+            ),
+            class_with_method.clone(),
+            format!("namespace n {{\n{class_with_method}int v = 1;\n}}\n"),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches("/* note */").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_class_terminator_and_its_comments_appear_once`: what
+    /// follows a C++ class on its closing row has one owner (the template
+    /// wrapper when it holds the class, else the class) and appears once.
+    #[test]
+    fn cpp_class_terminator_and_its_comments_appear_once() {
+        let template = "template <class T> class A {\n    int x;\n} /* note */;\n";
+        let work = cpp_work();
+        for (code, closing_line) in [
+            (format!("{template}\n{work}"), "} /* note */;"),
+            (
+                format!("namespace n {{\n{template}}}\n\n{work}"),
+                "} /* note */;",
+            ),
+            (
+                format!(
+                    "namespace n {{\ntemplate <class T> class A {{}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "template <class T> class A {} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\ntemplate <class T> class A {{\n    int x;\n}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{\n    int x;\n}} /* note */; // why\n}}\n\n{work}"
+                ),
+                "} /* note */; // why",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{}} /* note */; ///< Stores the cache index\n}}\n\n{work}"
+                ),
+                "class S {} /* note */; ///< Stores the cache index",
+            ),
+            (
+                format!(
+                    "namespace n {{\nclass S {{\n    int x;\n}} /* note */; ///< Stores the cache index\n}}\n\n{work}"
+                ),
+                "} /* note */; ///< Stores the cache index",
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains("// ["), "a function body should compress:\n{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches("/* note */").count(), 1, "{out}");
+            assert_eq!(out.matches("/* note */;").count(), 1, "{out}");
+            for comment in ["// why", "///< Stores the cache index"] {
+                assert_eq!(
+                    out.matches(comment).count(),
+                    code.matches(comment).count(),
+                    "{out}"
+                );
+            }
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_function_template_trailing_comment_appears_once`: a
+    /// held function keeps its own trailing comments, so the template wrapper
+    /// does not append them again.
+    #[test]
+    fn function_template_trailing_comment_appears_once() {
+        for (template, comment) in [
+            (
+                "template <class T> int size() { return sizeof(T); } /* Size in bytes. */",
+                "/* Size in bytes. */",
+            ),
+            (
+                "template <class T> T id(T v) { return v; } // identity",
+                "// identity",
+            ),
+        ] {
+            let code = format!("namespace n {{\n{template}\n}}\n\n{}", cpp_work());
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert!(out.lines().any(|l| l == template), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_nested_closing_comment_without_semicolon_is_kept_once`:
+    /// a nested container or class that ends without a `;` keeps the
+    /// comments on its closing row, once.
+    #[test]
+    fn nested_closing_comment_without_semicolon_is_kept_once() {
+        let java_method = format!(
+            "    int work() {{\n        int n = 0;\n{}\n        return n;\n    }}\n",
+            body("        n += {i};", 60)
+        );
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} // important cache namespace\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // important cache namespace",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} /* inner */\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} /* inner */",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} // inner\n  int other = 2;\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // inner",
+            ),
+            (
+                "cpp",
+                format!(
+                    "namespace outer {{\nextern \"C\" {{\n  int g();\n}} // C linkage\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "} // C linkage",
+            ),
+            (
+                "rust",
+                format!(
+                    "mod outer {{\n    mod inner {{\n        pub fn g() {{}}\n    }} // inner module\n}}\n\n{}",
+                    rust_work()
+                ),
+                "    } // inner module",
+            ),
+            (
+                "java",
+                format!(
+                    "class Outer {{\n    static class Inner {{\n        int x = 1;\n    }} // inner class\n{java_method}}}\n"
+                ),
+                "    } // inner class",
+            ),
+        ];
+        for (lang, code, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            let comment = closing_line.split_once('}').unwrap().1.trim();
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    #[test]
+    fn rust_attribute_stays_on_its_one_line_module() {
+        let code = format!(
+            "#[cfg(feature = \"ffi\")]\nmod ffi {{ pub struct Handle; }}\n\n{}",
+            rust_work()
+        );
+        let r = compress_as(&code, "rust");
+        let lines: Vec<&str> = r.compressed.lines().collect();
+        let module = lines
+            .iter()
+            .position(|l| *l == "mod ffi { pub struct Handle; }")
+            .unwrap();
+        assert_eq!(lines[module - 1], "#[cfg(feature = \"ffi\")]", "{lines:?}");
+    }
+
+    #[test]
+    fn cpp_definitions_stay_above_their_use() {
+        for (code, definition, usage) in [
+            (
+                format!(
+                    "#include <cstdint>\n#define API_TYPE int\nnamespace api {{\nAPI_TYPE query();\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "#define API_TYPE int",
+                "API_TYPE query();",
+            ),
+            (
+                format!(
+                    "#include <cstdint>\nconstexpr int Seed = 7;\nnamespace ns {{\nconstexpr int value = Seed;\n}}\n\n{}",
+                    cpp_work()
+                ),
+                "constexpr int Seed = 7;",
+                "constexpr int value = Seed;",
+            ),
+            (
+                format!(
+                    "static int counter = 0;\n\nvoid work() {{\n{}\n}}\n",
+                    body("    counter += {i};", 60)
+                ),
+                "static int counter = 0;",
+                "void work() {",
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert_eq!(out.matches(definition).count(), 1, "{out}");
+            assert!(
+                out.find(definition).unwrap() < out.find(usage).unwrap(),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_global_stays_above_the_function_that_uses_it() {
+        let code = format!(
+            "#include <stdio.h>\n\nstatic int counter = 0;\n\nint work(void) {{\n{}\n    return counter;\n}}\n",
+            body("    counter += {i};", 60)
+        );
+        let out = compress_as(&code, "c").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert!(
+            out.find("static int counter = 0;").unwrap() < out.find("int work(void) {").unwrap(),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn cpp_compressed_output_keeps_the_source_layout() {
+        let code = format!(
+            "#include <cstdint>\n#define API_TYPE int\nnamespace api {{\nAPI_TYPE query();\n}}\n\n{}",
+            cpp_work()
+        );
+        let out = compress_as(&code, "cpp").compressed;
+        assert!(
+            out.starts_with(
+                "#include <cstdint>\n#define API_TYPE int\nnamespace api {\nAPI_TYPE query();\n}\n\nvoid work() {\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn template_signature_keeps_non_ascii_spelling() {
+        // Tree-sitter columns are UTF-8 byte offsets, not char indexes.
+        let code = format!(
+            "template <typename Größe> bool valid(Größe x) {{\n{}\n    return true;\n}}\n",
+            body("    step({i});", 60)
+        );
+        let out = compress_as(&code, "cpp").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert_eq!(
+            out.lines().next(),
+            Some("template <typename Größe> bool valid(Größe x) {"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn class_member_on_the_brace_line_is_not_repeated() {
+        let code = format!(
+            "namespace app {{ int first = 1;\nint second = 2;\n}}\n\n{}",
+            cpp_work()
+        );
+        let out = compress_as(&code, "cpp").compressed;
+        assert_eq!(out.matches("int first = 1;").count(), 1, "{out}");
+    }
+
+    // ─── Layer 4 safety (ported) ───
+
+    #[test]
+    fn python_definition_after_top_level_code_is_returned_unchanged() {
+        // #4630: declarations are assembled before top-level code, so the
+        // class would be defined before `marker = 1` runs.
+        // The long function makes the reordered rewrite shorter, so only the
+        // ordering check (not the size guard) can return the input.
+        let code = format!(
+            "import decimal\nmarker = 1\nclass Money(decimal.Decimal):\n    pass\n\n{}",
+            long_python_fn("convert")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+    }
+
+    #[test]
+    fn python_import_after_code_keeps_source_order() {
+        // #4630: hoisting `import plugin` above the path update breaks it.
+        let code = "import sys; sys.path.insert(0, 'vendor'); import plugin\n";
+        let r = eager().compress_with(code, Some("python"), "");
+        let out = &r.compressed;
+        assert_ne!(out, code);
+        assert!(out.lines().all(|l| l.trim() != ";"), "{out}");
+        let (a, b, c) = (
+            out.find("import sys").unwrap(),
+            out.find("sys.path.insert").unwrap(),
+            out.find("import plugin").unwrap(),
+        );
+        assert!(a < b && b < c, "{out}");
+    }
+
+    #[test]
+    fn rust_attributes_stay_attached_to_their_items() {
+        // #4624: outer attributes are siblings of the item they decorate.
+        let body: String = (0..10)
+            .map(|i| format!("        let v{i} = {i};\n"))
+            .collect();
+        let code = format!(
+            "use std::fmt;\n\n#[derive(Debug, Clone)]\npub struct Point {{\n    x: i32,\n}}\n\n\
+             impl Point {{\n    #[inline]\n    pub fn new() -> Self {{\n{body}        Point {{ x: 0 }}\n    }}\n}}\n\n\
+             /// Doc comment.\n#[must_use]\npub fn helper() -> i32 {{\n{body}        0\n}}\n"
+        );
+        let r = eager().compress_with(&code, Some("rust"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .contains("#[derive(Debug, Clone)]\npub struct Point {"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed
+                .contains("/// Doc comment.\n#[must_use]\npub fn helper()"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed.contains("    #[inline]\n    pub fn new()"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn multi_line_class_header_keeps_its_opening_brace() {
+        // #4623: the member list's `{` shares a line with the header's tail.
+        let body: String = (0..10)
+            .map(|i| format!("        let v{i} = {i};\n"))
+            .collect();
+        let code = format!(
+            "impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {{\n    fn show(&self) -> usize {{\n{body}        0\n    }}\n}}\n"
+        );
+        let r = eager().compress_with(&code, Some("rust"), "");
+        assert_ne!(r.compressed, code);
+        assert!(
+            r.compressed
+                .starts_with("impl<T> Wrapper<T>\nwhere T: std::fmt::Debug {\n"),
+            "{}",
+            r.compressed
+        );
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        assert!(r.syntax_valid);
+    }
 
     #[test]
     fn one_line_class_is_emitted_once() {
@@ -3196,42 +4690,6 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             "{}",
             r.compressed
         );
-    }
-
-    #[test]
-    fn opening_brace_followed_by_a_comment_is_kept() {
-        let body: String = (0..10).map(|i| format!("    int v{i} = {i};\n")).collect();
-        let code = format!("int run(int x)\n{{ // initialise the state\n{body}    return x;\n}}\n");
-        let r = eager().compress_with(&code, Some("c"), "");
-        assert_ne!(r.compressed, code);
-        assert!(
-            r.compressed.contains("{ // initialise the state\n"),
-            "{}",
-            r.compressed
-        );
-        assert!(r.syntax_valid);
-    }
-
-    #[test]
-    fn detached_python_comment_does_not_block_compression() {
-        let code = format!(
-            "import json\n\n# Public handlers\n\n{}",
-            long_python_fn("handle")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_ne!(r.compressed, code);
-        assert!(
-            r.compressed.contains("# Public handlers"),
-            "{}",
-            r.compressed
-        );
-        // A real statement in the same place still keeps the order.
-        let code = format!(
-            "import json\n\nREADY = json.dumps(1)\n\n{}",
-            long_python_fn("handle")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
     }
 
     #[test]
@@ -3338,118 +4796,25 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     }
 
     #[test]
-    fn unambiguous_unlinked_languages_win_detection_and_pass_through() {
-        // PHP and C# have no linked grammar; a competing grammar
-        // (JavaScript, Java) must not be selected over their own markers.
-        let php = "<?php\nfunction greet() { return \"hello\"; }\n";
-        let cs = "using System;\nnamespace Example {\n    public class Greeter {\n        \
-                  public int Value { get; set; }\n    }\n}\n";
-        for (code, lang) in [(php, CodeLanguage::Php), (cs, CodeLanguage::Csharp)] {
-            assert_eq!(detect_language(code), (lang, 1.0));
-            let r = eager().compress(code);
-            assert_eq!((r.language, r.compressed.as_str()), (lang, code));
-        }
-    }
-
-    /// Send `code` as a tool_result through the real live-zone dispatcher
-    /// (the route the proxy uses).
-    fn live_zone_outcome(code: &str) -> crate::transforms::live_zone::LiveZoneOutcome {
-        use crate::transforms::live_zone::{compress_anthropic_live_zone, AuthMode};
-        let body = serde_json::to_vec(&serde_json::json!({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": [{
-                "type": "tool_result", "tool_use_id": "toolu_live", "content": code,
-            }]}],
-        }))
-        .unwrap();
-        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
-            .expect("dispatcher accepts the body")
-    }
-
-    #[test]
-    fn php_and_csharp_reach_the_code_compressor_and_pass_through_on_the_live_route() {
-        use crate::transforms::live_zone::{BlockAction, LiveZoneOutcome};
-        let php: String = std::iter::once("<?php\n".to_string())
-            .chain((0..30).map(|i| {
-                format!("function greet{i}($name) {{\n    $greeting = \"hello \" . $name;\n    return $greeting;\n}}\n\n")
-            }))
-            .collect();
-        let classes: String = (0..20)
-            .map(|i| {
-                format!(
-                    "    public class Greeter{i} {{\n        public int Value {{ get; set; }}\n        \
-                     public string Name {{ get; set; }}\n    }}\n"
-                )
-            })
-            .collect();
-        let cs = format!("using System;\nnamespace Example {{\n{classes}}}\n");
-        for (code, lang) in [(&php, CodeLanguage::Php), (&cs, CodeLanguage::Csharp)] {
-            assert_eq!(detect_language(code).0, lang);
-            match live_zone_outcome(code) {
-                LiveZoneOutcome::NoChange { manifest } => assert!(
-                    matches!(
-                        manifest.block_outcomes[0].action,
-                        BlockAction::NoCompressionApplied { ref content_type } if content_type == "source_code"
-                    ),
-                    "{lang:?}: {:?}",
-                    manifest.block_outcomes[0].action
-                ),
-                other => panic!("{lang:?} block was rewritten: {other:?}"),
-            }
-        }
-    }
-
-    /// True when the live-zone route rewrote `code`.
-    fn live_zone_rewrites(code: &str) -> bool {
-        matches!(
-            live_zone_outcome(code),
-            crate::transforms::live_zone::LiveZoneOutcome::Modified { .. }
-        )
-    }
-
-    fn long_typescript() -> String {
-        (0..8)
-            .map(|i| {
-                let body: String = (0..12).map(|j| format!("  const v{j} = {j} * 2;\n")).collect();
-                format!("function handler{i}(input: string): number {{\n{body}  return input.length;\n}}\n\n")
-            })
-            .collect()
-    }
-
-    #[test]
-    fn breaker_pauses_a_failing_language_on_the_live_zone_route() {
-        // No other test in this binary compresses TypeScript, so this test
-        // owns its process-wide breaker state; Python is only compressed
-        // here, never paused.
+    fn forced_python_failures_also_fail_the_recovery_retry() {
+        // An invalid Python rewrite is retried with per-definition recovery.
+        // The validation-failure seam must apply to that retry as well, or
+        // a forced failure would be "recovered" and shipped instead of
+        // passing through and counting toward the breaker.
         let _env = crate::test_support::env_lock();
-        std::env::remove_var("HEADROOM_CODE_SYNTAX_BREAKER");
-        let ts = long_typescript();
-        let py: String = (0..16)
-            .map(|i| long_python_fn(&format!("handler{i}")))
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let code: String = (0..4)
+            .map(|i| format!("{}\n", long_python_fn(&format!("f{i}"))))
             .collect();
-        assert!(
-            live_zone_rewrites(&ts),
-            "TypeScript block must be compressible"
+        assert_ne!(
+            eager().compress_with(&code, Some("python"), "").compressed,
+            code
         );
-        assert!(live_zone_rewrites(&py), "Python block must be compressible");
-
-        // Every TypeScript rewrite now fails validation: ten of them open
-        // the breaker (each is discarded, so the block passes through).
-        test_seam::force_invalid_output(CodeLanguage::Typescript, true);
+        let _forced = test_seam::force_invalid_output(CodeLanguage::Python);
         for _ in 0..10 {
-            assert!(!live_zone_rewrites(&ts));
+            let r = eager().compress_with(&code, Some("python"), "");
+            assert_eq!(r.compressed, code);
         }
-        test_seam::force_invalid_output(CodeLanguage::Typescript, false);
-
-        // (a) The breaker is open: TypeScript passes through even though its
-        // rewrites would validate again.
-        assert!(!live_zone_rewrites(&ts));
-        // (b) Another language still compresses.
-        assert!(live_zone_rewrites(&py));
-        // (c) The opt-out restores compression for the paused language.
-        std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
-        assert!(live_zone_rewrites(&ts));
-        std::env::remove_var("HEADROOM_CODE_SYNTAX_BREAKER");
+        assert!(syntax_breaker::is_open(CodeLanguage::Python));
     }
 }

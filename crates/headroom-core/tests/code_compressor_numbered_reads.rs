@@ -2,7 +2,8 @@
 //! Python: CPython rejects them, so the Python reference returns them
 //! unchanged. The Rust port must do the same instead of rewriting (and
 //! growing) them. Fixtures are synthetic, in the three numbering styles a
-//! Read tool emits (`N\t`, right-aligned `N\t`, `N→`), shared with
+//! Read tool emits (`N\t`, right-aligned `N\t`, `N→`), plus one numbered Read
+//! followed by an unnumbered excerpt that autodetects as Python, shared with
 //! `tests/test_code_compressor_numbered_reads.py`.
 //!
 //! Run: `cargo test -p headroom-core --test code_compressor_numbered_reads`.
@@ -10,7 +11,9 @@
 use std::fs;
 use std::path::Path;
 
-use headroom_core::transforms::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
+use headroom_core::transforms::code_compressor::{
+    CodeAwareCompressor, CodeCompressorConfig, CodeLanguage,
+};
 
 #[test]
 fn numbered_python_reads_are_returned_unchanged() {
@@ -23,7 +26,7 @@ fn numbered_python_reads_are_returned_unchanged() {
         .collect();
     paths.sort();
     assert!(
-        paths.len() >= 9,
+        paths.len() >= 10,
         "expected the numbered-read fixtures in {}",
         dir.display()
     );
@@ -39,13 +42,23 @@ fn numbered_python_reads_are_returned_unchanged() {
                 "{} (hint {hint:?}) was rewritten",
                 path.display()
             );
-            if hint.is_some() {
+            // Hinted, or autodetected as Python, the line-number guard
+            // declines it as invalid input (not a generic passthrough).
+            if hint.is_some() || r.language == CodeLanguage::Python {
                 assert!(
                     !r.syntax_valid,
-                    "{} must be declined as invalid input",
+                    "{} (hint {hint:?}) must be declined as invalid input",
                     path.display()
                 );
             }
         }
     }
+
+    // At least one fixture must reach the guard without a hint: a numbered
+    // Read followed by an unnumbered excerpt detects as Python.
+    let mixed = fs::read_to_string(dir.join("mixed_numbered_with_excerpt.txt")).unwrap();
+    let r = compressor.compress_with(&mixed, None, "");
+    assert_eq!(r.language, CodeLanguage::Python);
+    assert!(!r.syntax_valid);
+    assert_eq!(r.compressed, mixed);
 }
