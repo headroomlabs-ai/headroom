@@ -382,6 +382,7 @@ class SQLiteGraphStore:
             ).fetchall()
             # Saves persist their notes before taking the same graph write lock.
             sources = find_sources(user_id, {entity["name_lower"] for entity in entities})
+            self._remove_batch_support(conn, user_id, memory_id)
             conn.execute(
                 """
                 DELETE FROM relationships WHERE user_id = ?
@@ -419,6 +420,40 @@ class SQLiteGraphStore:
                         WHERE id = ?""",
                         (entity_id,),
                     )
+
+    def _remove_batch_support(self, conn: sqlite3.Connection, user_id: str, memory_id: str) -> None:
+        """Drop a fact from the batch edges it supports."""
+        rows = conn.execute(
+            """
+            SELECT id, metadata FROM relationships
+            WHERE user_id = ? AND ? IN (
+                SELECT value FROM json_each(
+                    CASE WHEN json_valid(relationships.metadata)
+                         THEN relationships.metadata ELSE '{}' END,
+                    '$.source_memory_ids'
+                )
+            )
+            """,
+            (user_id, memory_id),
+        ).fetchall()
+        for row in rows:
+            metadata = json.loads(row["metadata"])
+            source_ids = metadata["source_memory_ids"]
+            if not isinstance(source_ids, list):
+                continue
+            remaining = [source_id for source_id in source_ids if source_id != memory_id]
+            if not remaining:
+                conn.execute("DELETE FROM relationships WHERE id = ?", (row["id"],))
+                continue
+            metadata["source_memory_id"] = remaining[0]
+            if len(remaining) == 1:
+                del metadata["source_memory_ids"]
+            else:
+                metadata["source_memory_ids"] = remaining
+            conn.execute(
+                "UPDATE relationships SET metadata = ? WHERE id = ?",
+                (json.dumps(metadata), row["id"]),
+            )
 
     async def delete_entity(self, entity_id: str) -> bool:
         """Delete an entity and all its relationships.

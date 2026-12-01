@@ -387,6 +387,12 @@ class LocalBackend:
 
             # Add relationships to graph
             if all_relationships:
+                relationship_metadata: dict[str, Any] = {"source_memory_id": primary_memory.id}
+                if isinstance(self._graph, SQLiteGraphStore) and len(memories_created) > 1:
+                    # Pre-extraction provides relationships for the whole batch.
+                    relationship_metadata["source_memory_ids"] = [
+                        memory.id for memory in memories_created
+                    ]
                 for rel in all_relationships:
                     source_name = rel.get("source", "").lower()
                     target_name = rel.get("target", "").lower()
@@ -404,7 +410,7 @@ class LocalBackend:
                             source_id=source_id,
                             target_id=target_id,
                             relation_type=rel_type,
-                            metadata={"source_memory_id": primary_memory.id},
+                            metadata=relationship_metadata,
                         )
                         await self._graph.add_relationship(relationship)
 

@@ -161,6 +161,42 @@ async def test_delete_keeps_entity_referenced_by_another_note_without_an_edge(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delete_first_fact", [True, False])
+async def test_fact_batch_edge_survives_until_all_facts_are_deleted(tmp_path, delete_first_fact):
+    backend = _persistent_backend(tmp_path)
+    await backend.save_memory("Dana and Acme are known", user_id="dev", entities=["Dana", "Acme"])
+    first = await backend.save_memory(
+        "Notes about Dana",
+        user_id="dev",
+        facts=["Prefers dark mode", "Dana works at Acme"],
+        extracted_entities=[{"entity": "Dana"}, {"entity": "Acme"}],
+        extracted_relationships=[
+            {"source": "Dana", "relationship": "works_at", "destination": "Acme"},
+        ],
+    )
+    second = next(
+        memory
+        for memory in await backend.get_user_memories("dev")
+        if memory.content == "Dana works at Acme"
+    )
+    target, survivor = (first, second) if delete_first_fact else (second, first)
+    original = await backend.query_subgraph(["Dana"], "dev", max_hops=1)
+    assert len(original.relationships) == 1
+
+    assert await backend.delete_memory(target.id)
+    assert await backend.get_memory(survivor.id) is not None
+    remaining = await backend.query_subgraph(["Dana"], "dev", max_hops=1)
+    assert {entity.name for entity in remaining.entities} == {"Dana", "Acme"}
+    assert [edge.id for edge in remaining.relationships] == [original.relationships[0].id]
+    assert remaining.relationships[0].metadata["source_memory_id"] == survivor.id
+
+    assert await backend.delete_memory(survivor.id)
+    graph = await backend.get_graph()
+    assert {entity.name for entity in await graph.get_entities_for_user("dev")} == {"Dana", "Acme"}
+    assert (await backend.query_subgraph(["Dana"], "dev", max_hops=1)).relationships == []
+
+
+@pytest.mark.asyncio
 async def test_save_with_explicit_null_entity_type_uses_the_default(tmp_path):
     backend = _persistent_backend(tmp_path)
     saved = await backend.save_memory(
