@@ -16,18 +16,13 @@ use headroom_core::transforms::pipeline::reformats::{lossless_pass, LOSSLESS_STR
 use headroom_core::transforms::{detect_content_type, ContentType};
 use serde_json::Value;
 
-/// A coloured install log whose progress lines redraw with `\r` and whose
-/// warnings repeat: every byte the lossless pass removes is invisible or
-/// repeated.
+/// A coloured install log whose warnings repeat: every byte the lossless
+/// pass removes is invisible or repeated. No `\r` progress frames: a bare
+/// `\r` is never treated as a redraw, so such a line declines the pass.
 fn install_log() -> String {
     let mut s = String::new();
     for i in 0..120 {
         s.push_str(&format!("\x1b[32mCollecting\x1b[0m package-{i}\n"));
-        for pct in [10, 40, 70] {
-            s.push_str(&format!("  {pct}% downloading package-{i}.whl\r"));
-        }
-        // The last frame keeps the shape of the ones it overwrites; a CR
-        // over differently worded text is not treated as a redraw.
         s.push_str(&format!("  100% downloading package-{i}.whl\n"));
     }
     for _ in 0..40 {
@@ -116,12 +111,18 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     assert_eq!(run(nul_list, &InMemoryCcrStore::new()).0, None);
 
     //    Records separated by bare CRs (a file read as is) are data, not a
-    //    progress redraw: all three reach the provider.
-    let cr_records = "alpha record\rbeta record!\rfinal record!\n";
-    let (cr_out, _) = run(cr_records, &InMemoryCcrStore::new());
-    let cr_out = cr_out.unwrap_or_else(|| cr_records.to_string());
-    for record in ["alpha record", "beta record!", "final record!"] {
-        assert!(cr_out.contains(record), "{record} lost: {cr_out:?}");
+    //    progress redraw, even when they share a shape: they reach the
+    //    provider byte for byte, separators included.
+    for cr_records in [
+        "alpha record\rbeta record!\rfinal record!\n",
+        "record 111\rrecord 222\rrecord 333\n",
+    ] {
+        let (cr_out, _) = run(cr_records, &InMemoryCcrStore::new());
+        assert_eq!(
+            cr_out.as_deref().unwrap_or(cr_records),
+            cr_records,
+            "CR-separated records changed"
+        );
     }
 
     // 5. Grep: when the search compressor's rewrite grows the text (an
