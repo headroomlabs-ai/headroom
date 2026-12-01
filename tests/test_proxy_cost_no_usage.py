@@ -23,7 +23,7 @@ def test_stats_include_stream_without_usage(
 
     class FixedTokenizer:
         def count_messages(self, messages: list[dict]) -> int:
-            return 1000
+            return 2000
 
         def count_text(self, text: str) -> int:
             return 1
@@ -96,5 +96,5 @@ def test_stats_include_stream_without_usage(
 
         measured, combined = observed
         assert measured == (1000, 0.0025)
-        assert combined == (2000, 0.005)
+        assert combined == (3000, 0.0075)
         assert app.state.proxy.cost_tracker.totals() == combined

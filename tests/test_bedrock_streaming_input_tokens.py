@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -152,8 +153,8 @@ def test_bedrock_streaming_preserves_nonzero_upstream_input_tokens() -> None:
     assert _message_start_input_tokens(body) == upstream_input_tokens
 
 
-def _post_stream_stats(backend: MagicMock) -> dict:
-    """Run one streamed turn and return /stats tokens (provenance counters)."""
+def _post_stream_stats(backend: MagicMock, section: str = "tokens") -> dict:
+    """Run one streamed turn and return the requested /stats section."""
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
@@ -175,7 +176,28 @@ def _post_stream_stats(backend: MagicMock) -> dict:
                 headers={"x-api-key": "sk-ant-test", "anthropic-version": "2023-06-01"},
             )
             assert resp.status_code == 200, resp.text[:200]
-            return client.get("/stats").json()["tokens"]
+            return client.get("/stats").json()[section]
+
+
+@pytest.mark.parametrize("uncached_tokens", [0, 1000])
+def test_bedrock_stream_prices_reported_uncached_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uncached_tokens: int
+) -> None:
+    from headroom.proxy.cost import CostTracker
+
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        CostTracker, "_get_cache_prices", lambda *a, **k: (0.3e-6, 3.75e-6, 6e-6, 3e-6)
+    )
+    backend = _make_bedrock_backend(
+        _bedrock_events(input_tokens=uncached_tokens, cache_read_input_tokens=4000)
+    )
+
+    cost = _post_stream_stats(backend, section="cost")
+
+    assert cost["total_input_tokens"] == 4000 + uncached_tokens
+    assert cost["total_input_cost_usd"] == round(0.0012 + uncached_tokens * 3e-6, 4)
 
 
 def test_bedrock_backfilled_input_is_reported_as_estimated() -> None:

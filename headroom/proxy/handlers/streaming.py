@@ -2419,6 +2419,9 @@ class StreamingMixin:
                         if isinstance(_bedrock_input, int)
                         else 0
                     ),
+                    uncached_input_tokens=(
+                        max(0, _bedrock_input) if isinstance(_bedrock_input, int) else 0
+                    ),
                     output_tokens=stream_state["output_tokens"],
                     tokens_saved=tokens_saved,
                     transforms_applied=transforms_applied,
