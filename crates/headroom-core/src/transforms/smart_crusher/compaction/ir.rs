@@ -44,7 +44,8 @@ pub struct FieldSpec {
     pub name: String,
     /// Inferred type tag. One of: `"int"`, `"float"`, `"string"`,
     /// `"bool"`, `"null"`, `"json"` (cells render as JSON literals —
-    /// last-resort), `"ccr"` (cells are CCR pointers).
+    /// last-resort), `"table"` (every present, non-null cell is a
+    /// [`CellValue::Nested`] sub-compaction).
     pub type_tag: String,
     /// True if at least one row had this field absent or `null`.
     pub nullable: bool,
@@ -135,6 +136,9 @@ pub enum Compaction {
         buckets: Vec<Bucket>,
         /// Total rows across all buckets BEFORE row-dropping.
         original_count: usize,
+        /// Bucket index (into `buckets`) of each input row, in input
+        /// order. Lets a decoder put the rows back where they were.
+        order: Vec<usize>,
     },
     /// Single CCR pointer — top-level opaque content. Rare; usually
     /// CCR refs live inside table cells, not at the top.
@@ -237,6 +241,7 @@ mod tests {
                 },
             ],
             original_count: 10,
+            order: vec![0, 0, 1],
         };
         assert_eq!(c.kept_row_count(), 3);
         assert_eq!(c.original_row_count(), 10);
