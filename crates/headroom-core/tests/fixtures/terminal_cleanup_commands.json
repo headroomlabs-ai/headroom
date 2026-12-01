@@ -366,5 +366,69 @@
  {
   "command": "",
   "allow": false
+ },
+ {
+  "command": "make test lint",
+  "allow": true
+ },
+ {
+  "command": "make -j8 build",
+  "allow": true
+ },
+ {
+  "command": "make -k -s test",
+  "allow": true
+ },
+ {
+  "command": "make test show-config",
+  "allow": false
+ },
+ {
+  "command": "make build print-file",
+  "allow": false
+ },
+ {
+  "command": "make -f other.mk test",
+  "allow": false
+ },
+ {
+  "command": "make -fother.mk test",
+  "allow": false
+ },
+ {
+  "command": "make VAR=1 test",
+  "allow": false
+ },
+ {
+  "command": "make -j 4 test",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep warn*",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x *.py",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x src/a.py",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep error?",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep [ab]rror",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x ~",
+  "allow": false
+ },
+ {
+  "command": "pytest tests/test_*.py",
+  "allow": false
  }
 ]
