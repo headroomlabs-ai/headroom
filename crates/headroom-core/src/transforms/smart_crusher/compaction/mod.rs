@@ -37,7 +37,7 @@ pub use formatter::{CsvSchemaFormatter, Formatter, JsonFormatter, MarkdownKvForm
 pub use ir::{Bucket, CellValue, Compaction, FieldSpec, OpaqueKind, Row, Schema};
 pub use unique_keys::{keys_are_unique, parses_faithfully, SERDE_PRIVATE_PREFIX};
 use verify::decodes_to_with_ccr;
-pub use verify::{ccr_hashes, decode, decodes_to, same_json};
+pub use verify::{decode, decodes_to, same_json};
 pub use walker::{
     compact_document, emit_opaque_ccr_marker, try_parse_json_container, DocumentCompactor,
 };

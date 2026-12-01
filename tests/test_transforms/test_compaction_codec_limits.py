@@ -63,3 +63,17 @@ def test_decoded_output_is_bounded_by_the_text() -> None:
 def test_header_and_legend_lines_hold_no_cr() -> None:
     assert expand_compacted('[1]{p:string} __dict:1\n@p=["x"]\r\n0\n') is None
     assert expand_compacted("[1]{a\rb:int}\n1\n") is None
+
+
+def test_the_size_limit_applies_to_a_wrapped_render_in_bytes(monkeypatch) -> None:
+    # Like Rust, the wrapper itself must fit in MAX_TEXT_BYTES bytes, not
+    # just its unwrapped render (or its character count).
+    from headroom.transforms import compaction_codec
+
+    render = "[2]{s:string}\n" + "é" * 50 + "\né\n"
+    wrapped = json.dumps(render, ensure_ascii=False)
+    inner_bytes = len(render.encode("utf-8"))
+    assert len(wrapped) <= inner_bytes < len(wrapped.encode("utf-8"))
+    monkeypatch.setattr(compaction_codec, "MAX_TEXT_BYTES", inner_bytes)
+    assert expand_compacted(render) is not None
+    assert expand_compacted(wrapped) is None

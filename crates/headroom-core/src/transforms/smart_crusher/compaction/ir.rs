@@ -15,6 +15,8 @@
 //! [`TabularCompactor`]: super::compactor::TabularCompactor
 //! [`Formatter`]: super::formatter::Formatter
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 /// What kind of opaque payload was substituted by CCR.
@@ -153,6 +155,38 @@ pub enum Compaction {
 }
 
 impl Compaction {
+    /// The CCR hashes of every opaque blob in this tree, nested tables
+    /// included: what a render of it references, whatever the format
+    /// (text markers or structured `_ccr` cells). Sorted, so a writer
+    /// that walks it stores them in the same order every time.
+    pub fn opaque_hashes(&self) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![self];
+        while let Some(c) = stack.pop() {
+            let rows: Box<dyn Iterator<Item = &Row>> = match c {
+                Compaction::Table { rows, .. } => Box::new(rows.iter()),
+                Compaction::Buckets { buckets, .. } => {
+                    Box::new(buckets.iter().flat_map(|b| b.rows.iter()))
+                }
+                Compaction::OpaqueRef { ccr_hash, .. } => {
+                    out.insert(ccr_hash.as_str());
+                    continue;
+                }
+                Compaction::Untouched(_) => continue,
+            };
+            for cell in rows.flat_map(|r| r.0.iter()) {
+                match cell {
+                    CellValue::OpaqueRef { ccr_hash, .. } => {
+                        out.insert(ccr_hash.as_str());
+                    }
+                    CellValue::Nested(sub) => stack.push(sub),
+                    CellValue::Scalar(_) | CellValue::Missing => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Total kept rows in this compaction (sum across buckets if
     /// applicable). 0 for `OpaqueRef` and `Untouched`.
     pub fn kept_row_count(&self) -> usize {
