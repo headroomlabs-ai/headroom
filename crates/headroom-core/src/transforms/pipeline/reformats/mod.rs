@@ -6,16 +6,19 @@
 //! CCR involvement; no marker emission.
 //!
 //! Exactly reversible (each verifies its own inverse before returning):
-//! [`LineRuns`], [`SearchHeading`], [`PathHeading`]. A normalisation
-//! whose contract is "the terminal-visible text is identical":
-//! [`TerminalText`].
+//! [`LineRuns`], [`SearchHeading`], [`PathHeading`].
+//!
+//! Not lossless, kept apart from the folds above: [`TerminalCleanup`]
+//! removes colour codes from command output (the terminal-visible text
+//! is identical, the bytes are not). Callers run it only on a known
+//! non-read shell command and never in byte-exact mode.
 
 pub mod json_minifier;
 pub mod line_runs;
 pub mod log_template;
 pub mod path_heading;
 pub mod search_heading;
-pub mod terminal_text;
+pub mod terminal_cleanup;
 mod text_lines;
 
 use super::traits::ReformatTransform;
@@ -26,7 +29,7 @@ pub use line_runs::LineRuns;
 pub use log_template::LogTemplate;
 pub use path_heading::PathHeading;
 pub use search_heading::SearchHeading;
-pub use terminal_text::TerminalText;
+pub use terminal_cleanup::TerminalCleanup;
 
 /// Strategies whose output carries everything the input did (the
 /// [`lossless_pass`] steps, [`csv_schema_table`] and `json_minifier`), so
@@ -34,7 +37,7 @@ pub use terminal_text::TerminalText;
 /// needs no CCR retrieval marker.
 pub const LOSSLESS_STRATEGIES: &[&str] = &[
     "json_minifier",
-    "terminal_text",
+    "terminal_cleanup",
     "line_runs",
     "path_heading",
     "search_heading",
@@ -87,16 +90,16 @@ pub struct LosslessPass {
 }
 
 /// Run every lossless reformat that fits `content_type`, in a fixed
-/// order: [`TerminalText`], then the exact folds [`PathHeading`],
+/// order: [`TerminalCleanup`], then the exact folds [`PathHeading`],
 /// [`SearchHeading`], [`LineRuns`], each on the previous step's output.
 /// Every fold verifies its own inverse, so the chain inverts by undoing
 /// the steps in reverse. Deterministic: same input, same bytes.
 pub fn lossless_pass(text: &str, content_type: ContentType) -> LosslessPass {
     let fits = |t: &dyn ReformatTransform| t.applies_to().contains(&content_type);
-    let normalized = fits(&TerminalText)
-        .then(|| TerminalText.normalize(text))
+    let normalized = fits(&TerminalCleanup)
+        .then(|| TerminalCleanup.normalize(text))
         .flatten();
-    let mut best = normalized.clone().map(|n| (n, TerminalText.name()));
+    let mut best = normalized.clone().map(|n| (n, TerminalCleanup.name()));
     let folds: [&dyn ReformatTransform; 3] = [&PathHeading, &SearchHeading, &LineRuns];
     for fold in folds.into_iter().filter(|f| fits(*f)) {
         let input = best.as_ref().map_or(text, |(s, _)| s.as_str());

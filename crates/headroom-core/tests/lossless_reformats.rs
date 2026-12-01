@@ -11,7 +11,7 @@ use headroom_core::transforms::pipeline::reformats::{
     line_runs::{collapse_runs, expand_runs},
     path_heading::{path_heading, path_unheading},
     search_heading::{search_dir_heading, search_dir_unheading, search_heading, search_unheading},
-    LineRuns, PathHeading, SearchHeading, TerminalText,
+    LineRuns, PathHeading, SearchHeading, TerminalCleanup,
 };
 use proptest::prelude::*;
 use serde_json::Value;
@@ -104,10 +104,10 @@ fn colour_is_stripped_and_every_line_kept() {
         .find(|(n, _)| n == "072_cargo_build_errors_color.json")
         .unwrap();
     let input = f["input"].as_str().unwrap();
-    let out = TerminalText.normalize(input).unwrap();
+    let out = TerminalCleanup.normalize(input).unwrap();
     assert!(!out.contains('\x1b'));
     assert_eq!(out.matches('\n').count(), input.matches('\n').count());
-    assert_eq!(TerminalText.normalize(&out), None, "not idempotent");
+    assert_eq!(TerminalCleanup.normalize(&out), None, "not idempotent");
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn carriage_return_redraws_are_left_unchanged() {
     for name in ["155_progress_cr.json", "093_pip_install_venv_tty.json"] {
         let (_, f) = fixtures().into_iter().find(|(n, _)| n == name).unwrap();
         let input = f["input"].as_str().unwrap();
-        assert_eq!(TerminalText.normalize(input), None, "{name}");
+        assert_eq!(TerminalCleanup.normalize(input), None, "{name}");
     }
 }
 
@@ -154,10 +154,10 @@ proptest! {
 
     #[test]
     fn terminal_normalisation_is_idempotent_and_escape_free(s in "[a-c\r\n\t\x1b\\[0-9;mK?l]{0,40}") {
-        if let Some(out) = TerminalText.normalize(&s) {
+        if let Some(out) = TerminalCleanup.normalize(&s) {
             prop_assert!(!out.contains('\x1b'));
             prop_assert_eq!(out.matches('\n').count(), s.matches('\n').count());
-            prop_assert_eq!(TerminalText.normalize(&out), None);
+            prop_assert_eq!(TerminalCleanup.normalize(&out), None);
         }
     }
 }

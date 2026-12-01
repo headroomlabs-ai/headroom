@@ -93,7 +93,7 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
         matches!(
             action,
             BlockAction::Compressed {
-                strategy: "terminal_text",
+                strategy: "terminal_cleanup",
                 ..
             }
         ),
