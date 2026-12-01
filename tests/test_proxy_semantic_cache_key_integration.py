@@ -391,3 +391,57 @@ def test_reordered_schema_properties_not_served_from_cache(field: str) -> None:
     # only ever saw the first order.
     assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-1", "resp-2"]
     assert seen == [list(city_first), list(country_first)]
+
+
+def test_tool_defaults_of_different_json_types_not_served_from_cache() -> None:
+    """A tool default that is an object and one that is a list of the same
+    pairs are different requests: the second must reach the upstream, and a
+    repeat of the first still hits its own entry."""
+    seen: list[object] = []
+
+    def tools(default: object) -> list[dict]:
+        schema = {
+            "type": "object",
+            "properties": {"config": {"type": "object", "default": default}},
+        }
+        return [{"name": "lookup", "description": "Look up a value", "input_schema": schema}]
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(body["tools"][0]["input_schema"]["properties"]["config"]["default"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"msg_{len(seen)}",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"resp-{len(seen)}"}],
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 3,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+
+        def body(default: object) -> dict:
+            request = _body("You are helpful.")
+            request["tools"] = tools(default)
+            return request
+
+        as_object = {"properties": {"a": 1}}
+        as_pairs = {"properties": [["a", 1]]}
+        responses = [
+            client.post("/v1/messages", headers=headers, json=body(default))
+            for default in (as_object, as_pairs, as_object)
+        ]
+
+    assert [r.status_code for r in responses] == [200] * 3
+    assert [_text(r) for r in responses] == ["resp-1", "resp-2", "resp-1"]
+    assert seen == [as_object, as_pairs]

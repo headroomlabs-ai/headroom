@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from headroom.proxy.semantic_cache_key_policy import (
@@ -47,6 +50,34 @@ def test_semantic_cache_key_keeps_schema_property_order() -> None:
         "type": "json_schema",
     }
     assert key(response_format=reordered_keywords) == key(response_format=response_format("a", "b"))
+
+
+def test_semantic_cache_key_keeps_literal_types_in_tool_defaults() -> None:
+    def tools(default: object) -> list[dict]:
+        schema = {
+            "type": "object",
+            "properties": {"config": {"type": "object", "default": default}},
+        }
+        return [{"name": "lookup", "input_schema": schema}]
+
+    def key(default: object) -> str:
+        return compute_semantic_cache_key(MESSAGES, MODEL, partition="p_test", tools=tools(default))
+
+    # An object default and a list of the same pairs are different JSON values.
+    assert key({"properties": {"a": 1}}) != key({"properties": [["a", 1]]})
+    # A default is data, not a schema: only schema property maps record order.
+    assert key({"properties": {"a": 1, "b": 2}}) == key({"properties": {"b": 2, "a": 1}})
+
+
+def test_semantic_cache_key_without_schema_properties_is_unchanged() -> None:
+    fields = {"system": "Be brief.", "temperature": 0.5, "tools": [{"name": "noop"}]}
+    expected = json.dumps(
+        {"partition": "p_test", "model": MODEL, "messages": MESSAGES, **fields}, sort_keys=True
+    )
+    assert (
+        compute_semantic_cache_key(MESSAGES, MODEL, partition="p_test", **fields)
+        == (hashlib.sha256(expected.encode()).hexdigest()[:32])
+    )
 
 
 def test_semantic_cache_key_ignores_moved_cache_control() -> None:
