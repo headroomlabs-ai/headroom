@@ -139,9 +139,15 @@ def emit(
 class _Turn:
     """Stands in for the proxy's capture of one request."""
 
-    def __init__(self, observation: TurnObservation | None, skipped: bool = False) -> None:
+    def __init__(
+        self,
+        observation: TurnObservation | None,
+        skipped: bool = False,
+        conversation: str | None = None,
+    ) -> None:
         self._observation = observation
         self.skipped = skipped
+        self.conversation = conversation
 
     def observation(self, transforms_applied: Any) -> TurnObservation | None:
         return self._observation
@@ -153,7 +159,7 @@ def turn_outcome(observation: TurnObservation | None, **fields: Any) -> Any:
     `observation` is what the proxy read from the request, or None for a
     request it could not read, or (`skipped=True`) did not set out to.
     """
-    capture = _Turn(observation, fields.pop("skipped", False))
+    capture = _Turn(observation, fields.pop("skipped", False), fields.pop("conversation", None))
     tags = {**fields.pop("tags", {}), T.TURN_TAG: capture}
     return type("TurnOutcome", (Outcome,), {"conversation_key": "c1", **fields, "tags": tags})()
 
