@@ -18,8 +18,10 @@
 //!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`.
 //! - Emulated on a one-line screen: `\r` (cursor to column 0), backspace,
 //!   and erase-in-line `ESC[K` / `ESC[1K` / `ESC[2K`. The visible line is
-//!   what remains after every overwrite: `10%\r50%\r100%` → `100%`, and
-//!   `abc\rX` → `Xbc`.
+//!   what remains after every overwrite: `10%\r50%\r100%` → `100%`. A
+//!   bare `\r` counts as a redraw only when the text it overwrites has the
+//!   same shape (see `redraws_only`); `alpha record\rbeta record!` may be
+//!   records separated by `\r`, so that line declines.
 //! - Declined (input returned unchanged): cursor movement, erase-display,
 //!   alternate screen, other private modes, every other OSC (OSC 8
 //!   hyperlinks carry a target that is information, Kitty's OSC 66 prints
@@ -162,6 +164,13 @@ fn visible_line(line: &str, out: &mut String) -> Option<()> {
     {
         return None;
     }
+    // A bare `\r` is a redraw only when the text it overwrites is the
+    // same line drawn again (a progress bar or counter). Otherwise it may
+    // separate records (classic Mac line endings, a file read as is), and
+    // overwriting them would lose data.
+    if !redraws_only(pieces) {
+        return None;
+    }
     // Each erase-to-start rewrites every cell before the cursor; bound the
     // count per line so one hostile line cannot make this quadratic.
     let erases_to_start = pieces
@@ -199,6 +208,44 @@ fn visible_line(line: &str, out: &mut String) -> Option<()> {
     }
     out.extend(cells.into_iter().map(|c| c.unwrap_or(' ')));
     Some(())
+}
+
+/// Whether every non-empty segment a `\r` overwrites has the shape of the
+/// segment drawn over it: once digits and progress-bar or spinner
+/// characters (`#=<>-.|/\\*+~_:` and spaces) are collapsed, one shape is
+/// a prefix of the other (`  10% fetching x` / `  40% fetching x`,
+/// `added 407` / `added 412, done`). Records that differ in their words
+/// (`alpha record` / `beta record!`) are not a redraw.
+fn redraws_only(pieces: &[Piece]) -> bool {
+    let mut segments: Vec<String> = vec![String::new()];
+    for p in pieces {
+        match p {
+            Piece::Text(c) => segments.last_mut().expect("one segment").push(*c),
+            Piece::CarriageReturn => segments.push(String::new()),
+            _ => {}
+        }
+    }
+    segments
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| shape(s))
+        .collect::<Vec<_>>()
+        .windows(2)
+        .all(|w| w[0].starts_with(&w[1]) || w[1].starts_with(&w[0]))
+}
+
+/// `text` with every run of digits and progress characters as one `#`.
+fn shape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let progress = c.is_ascii_digit() || "#=<>-.|/\\*+~_: ".contains(c);
+        if !progress {
+            out.push(c);
+        } else if !out.ends_with('#') {
+            out.push('#');
+        }
+    }
+    out
 }
 
 /// Index of the last piece that leaves the line empty with the cursor at
@@ -368,7 +415,13 @@ mod tests {
 
     #[test]
     fn a_shorter_redraw_leaves_the_tail_a_terminal_would_show() {
-        assert_eq!(norm("abc\rX").as_deref(), Some("Xbc"));
+        assert_eq!(norm("50%\r7").as_deref(), Some("70%"));
+    }
+
+    #[test]
+    fn cr_separated_records_are_not_a_redraw() {
+        assert_eq!(norm("alpha record\rbeta record!\rfinal record!\n"), None);
+        assert_eq!(norm("abc\rX"), None);
     }
 
     #[test]

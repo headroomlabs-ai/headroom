@@ -263,3 +263,43 @@ def test_container_shaped_string_cells_round_trip() -> None:
     block = _crush(records)
     assert block, "expected the table to compact"
     assert expand_compacted(block) == records
+
+
+def _json_cell_block(cells: list[object]) -> str:
+    """A csv-schema block with one quoted ``json`` column, as the native
+    formatter writes a nested render."""
+    rows = "".join(
+        '"' + json.dumps(c, separators=(",", ":")).replace('"', '""') + '"\n' for c in cells
+    )
+    return f"[{len(cells)}]{{rec:json}}\n{rows}"
+
+
+def test_nested_tables_and_buckets_decode_like_the_rust_verifier() -> None:
+    # A json cell can hold the native compactor's nested table or buckets
+    # render of an array. The Rust verifier ships such text as lossless only
+    # when it decodes back in order, so the public decoder restores the same
+    # array: bucket rows in the order written.
+    schema_a = [{"name": "kind"}, {"name": "id"}, {"name": "alpha"}]
+    schema_b = [{"name": "kind"}, {"name": "id"}, {"name": "meta.beta"}]
+    buckets = {
+        "_compaction": "buckets",
+        "_discriminator": "kind",
+        "_total": 3,
+        "_buckets": [
+            {"_key": "a", "_schema": schema_a, "_rows": [["a", 0, 0], ["a", 1, 1]]},
+            {"_key": "b", "_schema": schema_b, "_rows": [["b", 2, "x"]]},
+        ],
+    }
+    table = {"_compaction": "table", "_schema": schema_a, "_rows": [["a", 5, None]]}
+    decoded = expand_compacted(_json_cell_block([buckets, table, {"_compaction": "other"}]))
+    assert decoded == [
+        {
+            "rec": [
+                {"kind": "a", "id": 0, "alpha": 0},
+                {"kind": "a", "id": 1, "alpha": 1},
+                {"kind": "b", "id": 2, "meta": {"beta": "x"}},
+            ]
+        },
+        {"rec": [{"kind": "a", "id": 5, "alpha": None}]},
+        {"rec": {"_compaction": "other"}},
+    ]
