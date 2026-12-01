@@ -332,6 +332,10 @@ impl Decoder<'_> {
 /// `[N]{decl,...}` optionally followed by ` __dict:K`.
 fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     let (count, rest) = line.strip_prefix('[')?.split_once("]{")?;
+    let (count, marked) = match count.strip_suffix('+') {
+        Some(count) => (count, true),
+        None => (count, false),
+    };
     let n_rows = parse_decimal(count)?;
     let (body, n_legends) = match rest.strip_suffix('}') {
         Some(body) => (body, 0),
@@ -342,7 +346,7 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
         }
     };
     if body.is_empty() {
-        return (n_legends == 0).then_some((Vec::new(), n_rows, 0));
+        return (n_legends == 0 && !marked).then_some((Vec::new(), n_rows, 0));
     }
     let cols = body
         .split(',')
@@ -371,6 +375,10 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     let mut names = HashSet::with_capacity(cols.len());
     if !cols.iter().all(|c| names.insert(c.name.as_str())) {
         return None; // a repeated column name
+    }
+    // `+` marks exactly the headers that declare a `table` column.
+    if marked != cols.iter().any(|c| c.kind == Kind::Table) {
+        return None;
     }
     Some((cols, n_rows, n_legends))
 }
@@ -758,7 +766,7 @@ mod tests {
             "[01]{a:int}\n1\n",
             "[1]{a:int,a:int}\n1,2\n",
             "[1]{a:int,a.b:int}\n1,2\n",
-            "[1]{t:table}\n\"[1]{x:int}\n1\nextra\"\n",
+            "[1+]{t:table}\n\"[1]{x:int}\n1\nextra\"\n",
             // Bucket index far past the rows: rejected before anything is
             // sized by it (it used to abort on allocation).
             "__buckets:k\n__order:999999999999999999\n__key:a\n[1]{k:string}\na\n",
@@ -793,6 +801,24 @@ mod tests {
         let name = "k".repeat(20_000);
         let text = format!("[5000]{{{name}:string}}\n{}", "x\n".repeat(5000));
         assert_eq!(decode(&text), None);
+    }
+
+    #[test]
+    fn a_table_column_needs_the_nested_mark() {
+        // Without the mark, a decoder from before `table` columns would read
+        // the nested render as a string; with it, such a decoder rejects.
+        let unmarked = "[1]{t:table}\n\"[2]{x:int}\n1\n2\n\"\n";
+        assert_eq!(decode(unmarked), None);
+        let marked = "[1+]{t:table}\n\"[2]{x:int}\n1\n2\n\"\n";
+        assert_eq!(
+            decode(marked),
+            Some(vec![json!({"t": [{"x": 1}, {"x": 2}]})])
+        );
+        assert_eq!(
+            decode("[1+]{x:int}\n1\n"),
+            None,
+            "mark without a table column"
+        );
     }
 
     #[test]

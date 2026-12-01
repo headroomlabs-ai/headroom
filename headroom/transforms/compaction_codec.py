@@ -279,7 +279,9 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
     rb = line.find("]{")
     if rb < 0:
         raise _Reject
-    n_rows = _decimal(line[1:rb])
+    count = line[1:rb]
+    marked = count.endswith("+")
+    n_rows = _decimal(count[:-1] if marked else count)
     rest = line[rb + 2 :]
     if rest.endswith("}"):
         body, n_legends = rest[:-1], 0
@@ -291,7 +293,7 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         if n_legends == 0:
             raise _Reject
     if not body:
-        if n_legends:
+        if n_legends or marked:
             raise _Reject
         return [], n_rows, 0
     cols = []
@@ -303,6 +305,9 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         cols.append(_Column(name, kind))
     if len({c.name for c in cols}) != len(cols):
         raise _Reject  # a repeated column name
+    # `+` marks exactly the headers that declare a `table` column.
+    if marked != any(c.kind == "table" for c in cols):
+        raise _Reject
     return cols, n_rows, n_legends
 
 

@@ -43,7 +43,7 @@
 //! ```text
 //! render   = table / buckets
 //! table    = header LF legend{K} record{N}
-//! header   = "[" N "]{" [column *("," column)] "}" [" __dict:" K]
+//! header   = "[" N ["+"] "]{" [column *("," column)] "}" [" __dict:" K]
 //! column   = name ":" type ["?"]                 ; split at the LAST ':'
 //! type     = "int" / "float" / "bool" / "string" / "json" / "null" / "table"
 //! legend   = "@" name "=" json-array-of-strings LF   ; split at the FIRST '='
@@ -89,7 +89,10 @@
 //!   wrote generated nested tables that way, so it cannot be told from
 //!   data. The writer JSON-quotes any string that would parse.
 //!   `table`: a quoted cell holding a whole nested render (at most three
-//!   levels deep), which decodes to the array it encodes.
+//!   levels deep), which decodes to the array it encodes. A header has
+//!   `+` after its row count exactly when it declares a `table` column:
+//!   decoders released before `table` columns read an unknown type as a
+//!   string, and the `+` makes them reject the text instead.
 //!   A column with a legend: a bare decimal index into the legend, or a
 //!   quoted literal string. A legend names a `string` column without one
 //!   yet; a column whose name holds `=` cannot have a legend.
@@ -339,9 +342,13 @@ fn write_table(
     original_count: usize,
     fmt: &CsvSchemaFormatter,
 ) {
-    // Declaration line: [N]{col:type,col:type,...}
+    // Declaration line: [N]{col:type,col:type,...}, or [N+]{...} when a
+    // column is a `table` (see the module doc).
     out.push('[');
     out.push_str(&rows.len().to_string());
+    if schema.fields.iter().any(|f| f.type_tag == "table") {
+        out.push('+');
+    }
     out.push_str("]{");
     let col_decl: Vec<String> = schema
         .fields
@@ -824,7 +831,7 @@ mod tests {
         let out = CsvSchemaFormatter::new().format(&c);
         assert_eq!(
             out,
-            "[2]{event:string,payload:table}\n\
+            "[2+]{event:string,payload:table}\n\
              batch,\"[3]{x:int}\n1\n2\n3\n\"\n\
              batch,\"[2]{x:int}\n4\n5\n\"\n"
         );
