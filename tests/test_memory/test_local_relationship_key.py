@@ -8,11 +8,13 @@ See https://github.com/headroomlabs-ai/headroom/issues/4362 (item 7).
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
 from headroom.memory.backends.local import LocalBackend
 from headroom.memory.models import Memory
 from headroom.memory.tools import MEMORY_TOOLS
@@ -41,6 +43,53 @@ def _backend() -> tuple[LocalBackend, AsyncMock]:
         add_relationship=add_relationship,
     )
     return backend, add_relationship
+
+
+@pytest.mark.asyncio
+async def test_concurrent_saves_share_the_same_graph_entity(tmp_path, monkeypatch):
+    first, _ = _backend()
+    second, _ = _backend()
+    db_path = tmp_path / "graph.db"
+    stores = [SQLiteGraphStore(db_path), SQLiteGraphStore(db_path)]
+    first._graph, second._graph = stores
+    both_missed = asyncio.Event()
+    misses = 0
+
+    def pause_after_miss(lookup):
+        async def find(user_id, name):
+            nonlocal misses
+            entity = await lookup(user_id, name)
+            if name.lower() == "release" and entity is None:
+                misses += 1
+                if misses == 2:
+                    both_missed.set()
+                await asyncio.wait_for(both_missed.wait(), timeout=5)
+            return entity
+
+        return find
+
+    for store in stores:
+        monkeypatch.setattr(store, "get_entity_by_name", pause_after_miss(store.get_entity_by_name))
+
+    await asyncio.gather(
+        first.save_memory(
+            content="Release uses Blue",
+            user_id="dev",
+            entities=["Release", "Blue"],
+            relationships=[{"source": "Release", "relation": "uses", "target": "Blue"}],
+        ),
+        second.save_memory(
+            content="release uses Green",
+            user_id="dev",
+            entities=["release", "Green"],
+            relationships=[{"source": "release", "relation": "uses", "target": "Green"}],
+        ),
+    )
+
+    subgraph = await first.query_subgraph(["Release"], "dev", max_hops=1)
+    assert {entity.name.lower() for entity in subgraph.entities} == {"release", "blue", "green"}
+    entities = await stores[0].get_entities_for_user("dev")
+    assert sorted(entity.name.lower() for entity in entities) == ["blue", "green", "release"]
 
 
 def test_schema_names_the_key_relation() -> None:

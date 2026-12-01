@@ -325,16 +325,43 @@ class SQLiteGraphStore:
         """
         with self._lock:
             with self._get_conn() as conn:
-                cursor = conn.execute(
-                    "SELECT * FROM entities WHERE user_id = ? AND name_lower = ?",
-                    (user_id, name.lower()),
+                return self._find_entity_by_name(conn, user_id, name)
+
+    def _find_entity_by_name(
+        self, conn: sqlite3.Connection, user_id: str, name: str
+    ) -> Entity | None:
+        rows = conn.execute(
+            "SELECT * FROM entities WHERE user_id = ? AND name_lower = ?",
+            (user_id, name.lower()),
+        )
+        return next(
+            (entity for row in rows if (entity := self._row_to_entity(row)) is not None), None
+        )
+
+    async def get_or_add_entity(self, entity: Entity) -> Entity:
+        """Reuse the user's case-insensitive name match, or insert the new entity.
+
+        The write transaction serializes lookup and insertion across connections.
+        """
+        with self._lock, self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._find_entity_by_name(conn, entity.user_id, entity.name)
+            if existing is not None:
+                return existing
+
+            conn.execute(
+                """
+                INSERT INTO entities (
+                    id, user_id, name, name_lower, entity_type, description,
+                    properties, created_at, updated_at, metadata
+                ) VALUES (
+                    :id, :user_id, :name, :name_lower, :entity_type, :description,
+                    :properties, :created_at, :updated_at, :metadata
                 )
-                row = cursor.fetchone()
-
-                if row is None:
-                    return None
-
-                return self._row_to_entity(row)
+                """,
+                self._entity_to_row(entity),
+            )
+            return entity
 
     async def delete_entity(self, entity_id: str) -> bool:
         """Delete an entity and all its relationships.

@@ -22,13 +22,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from headroom.memory.adapters.graph_models import Entity, Relationship, Subgraph
+from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
 from headroom.memory.models import Memory, normalize_entity_refs
 from headroom.memory.ports import MemorySearchResult
 from headroom.models.config import ML_MODEL_DEFAULTS
 
 if TYPE_CHECKING:
     from headroom.memory.adapters.graph import InMemoryGraphStore
-    from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
     from headroom.memory.core import HierarchicalMemory
 
 logger = logging.getLogger(__name__)
@@ -199,8 +199,6 @@ class LocalBackend:
 
         # Choose graph store based on config
         if self._config.graph_persist:
-            from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
-
             # Derive graph db path from main db path if not specified
             if self._config.graph_db_path:
                 graph_db_path = self._config.graph_db_path
@@ -379,7 +377,10 @@ class LocalBackend:
                         entity_type=entity_type,
                         metadata={"source_memory_id": primary_memory.id},
                     )
-                    await self._graph.add_entity(entity)
+                    if isinstance(self._graph, SQLiteGraphStore):
+                        entity = await self._graph.get_or_add_entity(entity)
+                    else:
+                        await self._graph.add_entity(entity)
                     entity_id_map[entity_name.lower()] = entity.id
 
             # Add relationships to graph
