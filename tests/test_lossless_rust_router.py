@@ -270,3 +270,34 @@ def test_log_marker_redeems_the_router_input_byte_for_byte() -> None:
         entry = store.retrieve(h)
         assert entry is not None
         assert entry.original_content == log
+
+
+def test_breakpoint_before_trailing_text_keeps_the_result_unchanged(tokenizer) -> None:
+    # Merged into one marked block, the breakpoint would also cover the
+    # unmarked status text the client placed after it.
+    content = [
+        {"type": "text", "text": COLOURED, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "status: ok\n"},
+    ]
+    messages = [
+        {"role": "user", "content": "build it"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "bash",
+                    "input": {"command": "cargo build"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content}],
+        },
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True, prefix_replay_guaranteed=True
+    )
+    assert result.messages[2]["content"][0]["content"] == content

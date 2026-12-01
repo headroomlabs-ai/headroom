@@ -2844,12 +2844,26 @@ def _join_tool_result_text_blocks(blocks: list[Any]) -> str:
     return "".join(parts)
 
 
+def _breakpoint_ends_content(block: dict[str, Any]) -> bool:
+    """True when no sub-block breakpoint of ``block`` precedes other content.
+
+    A breakpoint ends at the sub-block carrying it. Rewriting a list-form
+    ``tool_result`` merges its sub-blocks into one, so a breakpoint on any
+    but the last would grow to cover the text after it.
+    """
+    inner = block.get("content")
+    if not isinstance(inner, list):
+        return True
+    return not any(isinstance(sub, dict) and "cache_control" in sub for sub in inner[:-1])
+
+
 def _rewrap_tool_result_text(blocks: list[Any], text: str) -> list[dict[str, Any]]:
     """Rewrap rewritten list-form ``tool_result`` text in one text block.
 
-    A ``cache_control`` breakpoint on a sub-block moves onto the new block
-    (the last one wins, as the breakpoint sits at the end of the content),
-    so a released fresh-turn result keeps the key the client staked out.
+    A ``cache_control`` breakpoint on the last sub-block moves onto the new
+    block, so a released fresh-turn result keeps the key the client staked
+    out (a breakpoint on an earlier sub-block keeps the result unreleased,
+    see :func:`_breakpoint_ends_content`).
     """
     out: dict[str, Any] = {"type": "text", "text": text}
     for b in blocks:
@@ -8901,7 +8915,9 @@ class ContentRouter(Transform):
             # message-level approximation; this is the per-block
             # guarantee that we never bust an explicit cache key.
             if _carries_cache_control(block) and not (
-                fresh_turn and block.get("type") == "tool_result"
+                fresh_turn
+                and block.get("type") == "tool_result"
+                and _breakpoint_ends_content(block)
             ):
                 new_blocks.append(block)
                 if route_counts is not None:
