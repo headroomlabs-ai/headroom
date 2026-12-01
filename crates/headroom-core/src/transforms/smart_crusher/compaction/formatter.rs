@@ -46,7 +46,7 @@
 //! header   = "[" N "]{" [column *("," column)] "}" [" __dict:" K]
 //! column   = name ":" type ["?"]                 ; split at the LAST ':'
 //! type     = "int" / "float" / "bool" / "string" / "json" / "null" / "table"
-//! legend   = "@" name "=" json-array-of-strings LF
+//! legend   = "@" name "=" json-array-of-strings LF   ; split at the FIRST '='
 //! record   = LF                                  ; a table with no columns
 //!          / cell *("," cell) LF                 ; one cell per column
 //! cell     = quoted / bare
@@ -84,7 +84,8 @@
 //!   `table`: a quoted cell holding a whole nested render (at most three
 //!   levels deep), which decodes to the array it encodes.
 //!   A column with a legend: a bare decimal index into the legend, or a
-//!   quoted literal string.
+//!   quoted literal string. A legend names a `string` column without one
+//!   yet; a column whose name holds `=` cannot have a legend.
 //! - **Buckets.** `__order:` lists, for each row in input order, the index
 //!   of the bucket it was written to (run-length: `0*3,1,0` is 0,0,0,1,0).
 //!   There are as many buckets as 1 + the largest index; each is used,

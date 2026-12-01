@@ -345,34 +345,23 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     Some((cols, n_rows, n_legends))
 }
 
-/// `@name=["v0","v1",...]`. Exactly one split of the line at an `=`
-/// must name a column in `open` (string columns without a legend yet)
-/// and leave a JSON array of strings; returns that column and legend.
+/// `@name=["v0","v1",...]`, split at the first `=`: `name` must be a
+/// column in `open` (string columns without a legend yet) and the rest a
+/// JSON array of strings. A column whose name holds `=` has no legend.
 fn parse_legend(open: &HashMap<String, usize>, line: &str) -> Option<(usize, Vec<String>)> {
-    let line = line.strip_prefix('@')?;
-    let mut found: Option<(usize, Vec<String>)> = None;
-    for (at, _) in line.match_indices('=') {
-        let Some(&i) = open.get(&line[..at]) else {
-            continue;
-        };
-        let Some(Value::Array(items)) = strict_json(&line[at + 1..])? else {
-            continue;
-        };
-        let strings = items
-            .into_iter()
-            .map(|v| match v {
-                Value::String(s) => Some(s),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(strings) = strings {
-            if found.is_some() {
-                return None;
-            }
-            found = Some((i, strings));
-        }
-    }
-    found
+    let (name, payload) = line.strip_prefix('@')?.split_once('=')?;
+    let &i = open.get(name)?;
+    let Some(Value::Array(items)) = strict_json(payload)? else {
+        return None;
+    };
+    let strings = items
+        .into_iter()
+        .map(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((i, strings))
 }
 
 /// One CSV cell from the start of `text`; returns it and the text after.
@@ -747,6 +736,14 @@ mod tests {
         ] {
             assert_eq!(decode(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_legend_line_of_equals_signs_is_linear() {
+        let text = format!("[0]{{a:string}} __dict:1\n@{}\n", "=".repeat(200_000));
+        let start = std::time::Instant::now();
+        assert_eq!(decode(&text), None);
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
     }
 
     #[test]

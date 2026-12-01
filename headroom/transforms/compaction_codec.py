@@ -298,26 +298,18 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
 
 
 def _parse_legend(open_cols: dict[str, _Column], line: str) -> tuple[_Column, list[str]]:
-    """``@name=["v0",...]``: exactly one split of the line at an ``=`` must
-    name a column in ``open_cols`` (string columns without a legend yet)
-    and leave a JSON array of strings."""
-    if not line.startswith("@"):
+    """``@name=["v0",...]``, split at the first ``=``: ``name`` must be a
+    column in ``open_cols`` (string columns without a legend yet) and the
+    rest a JSON array of strings. A column whose name holds ``=`` has no
+    legend."""
+    name, eq, payload = line[1:].partition("=")
+    col = open_cols.get(name)
+    if not line.startswith("@") or not eq or col is None:
         raise _Reject
-    line = line[1:]
-    found: tuple[_Column, list[str]] | None = None
-    at = line.find("=")
-    while at >= 0:
-        col = open_cols.get(line[:at])
-        if col is not None:
-            payload = _strict_json(line[at + 1 :])
-            if isinstance(payload, list) and all(isinstance(v, str) for v in payload):
-                if found is not None:
-                    raise _Reject
-                found = (col, payload)
-        at = line.find("=", at + 1)
-    if found is None:
+    value = _strict_json(payload)
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise _Reject
-    return found
+    return col, value
 
 
 class _Decoder:
@@ -534,7 +526,8 @@ def factor_values(text: str) -> str:
 
     legends: dict[int, list[str]] = {}  # col index -> distinct values (ordered)
     for j, col in enumerate(cols):
-        if col.kind != "string":
+        # A legend line splits at its first `=`, so such a name cannot have one.
+        if col.kind != "string" or "=" in col.name:
             continue
         order: list[str] = []
         seen: dict[str, int] = {}
