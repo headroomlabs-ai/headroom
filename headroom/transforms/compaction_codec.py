@@ -217,7 +217,7 @@ def _decode_cell(was_quoted: bool, value: str, col: _Column) -> tuple[bool, Any]
     if was_quoted:
         if col.type == "json":
             try:
-                return True, json.loads(value)
+                return True, _nested(json.loads(value))
             except (ValueError, TypeError):
                 return True, value
         return True, value  # quoted "" -> "", quoted "null" -> "null", etc.
@@ -239,10 +239,60 @@ def _decode_cell(was_quoted: bool, value: str, col: _Column) -> tuple[bool, Any]
         return True, value == "true"
     if col.type == "json":
         try:
-            return True, json.loads(value)
+            return True, _nested(json.loads(value))
         except (ValueError, TypeError):
             return True, value
     return True, value  # string / null / unknown
+
+
+#: Most ``.``-separated segments a nested column name may have; a deeper
+#: name is left undecoded (as the Rust csv-schema verifier does).
+_MAX_PATH_DEPTH = 64
+
+
+def _nested(value: Any) -> Any:
+    """A nested ``{"_compaction": "table" | "buckets", ...}`` render (a ``json``
+    cell holding an array the native compactor compacted) back to that array,
+    bucket rows in the order written; any other value as it is. Mirrors
+    ``smart_crusher::compaction::verify`` in Rust, so what it accepts as
+    lossless is what this decoder restores."""
+    if not isinstance(value, dict):
+        return value
+    kind = value.get("_compaction")
+    if kind == "table":
+        rows = _table_rows(value)
+    elif kind == "buckets" and isinstance(value.get("_buckets"), list):
+        rows = []
+        for bucket in value["_buckets"]:
+            part = _table_rows(bucket) if isinstance(bucket, dict) else None
+            if part is None:
+                return value
+            rows.extend(part)
+    else:
+        return value
+    return value if rows is None else rows
+
+
+def _table_rows(table: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The records of one nested ``_schema`` + ``_rows`` table, or ``None``."""
+    schema, rows = table.get("_schema"), table.get("_rows")
+    if not isinstance(schema, list) or not isinstance(rows, list):
+        return None
+    paths: list[list[str]] = []
+    for field in schema:
+        name = field.get("name") if isinstance(field, dict) else None
+        if not isinstance(name, str) or name.count(".") >= _MAX_PATH_DEPTH:
+            return None
+        paths.append(name.split("."))
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(paths):
+            return None
+        record: dict[str, Any] = {}
+        for path, cell in zip(paths, row):
+            _assign(record, path, _nested(cell))
+        records.append(record)
+    return records
 
 
 def _render_raw(was_quoted: bool, value: str) -> str:
