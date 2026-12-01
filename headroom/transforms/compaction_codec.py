@@ -81,10 +81,6 @@ class _Reject(Exception):
     """Internal: the text is not a valid render. Never escapes this module."""
 
 
-class _TooLong(ValueError):
-    """Internal: a JSON number token exceeds ``MAX_NUMBER_LEN``."""
-
-
 def _peel(text: str) -> str:
     """Strip a JSON-string wrapper around a densified block.
 
@@ -201,34 +197,40 @@ def _cell(s: str, i: int) -> tuple[bool, str, int]:
     return False, raw, end
 
 
-def _parse_int(token: str) -> int:
-    if len(token) > MAX_NUMBER_LEN:
-        raise _TooLong
-    return int(token)
-
-
-def _parse_float(token: str) -> float:
-    if len(token) > MAX_NUMBER_LEN:
-        raise _TooLong
-    return float(token)
-
-
 def _no_constant(token: str) -> Any:
     raise ValueError(f"not JSON: {token}")
 
 
 def _strict_json(text: str) -> Any:
     """``text`` as strict JSON, or ``_NOT_JSON``. Matches serde_json: no
-    NaN/Infinity, no lone surrogates, nesting at most ``MAX_JSON_DEPTH``."""
+    NaN/Infinity, no lone surrogates, nesting at most ``MAX_JSON_DEPTH``.
+    Valid JSON holding a number token over ``MAX_NUMBER_LEN`` rejects the
+    whole text; invalid JSON is just not JSON, whatever it holds."""
+    too_long: list[str] = []
+
+    def number(parse: Any) -> Any:
+        def hook(token: str) -> Any:
+            if len(token) > MAX_NUMBER_LEN:
+                too_long.append(token)
+                return 0  # placeholder: the text is rejected below
+            return parse(token)
+
+        return hook
+
     try:
         value = json.loads(
-            text, parse_int=_parse_int, parse_float=_parse_float, parse_constant=_no_constant
+            text,
+            parse_int=number(int),
+            parse_float=number(float),
+            parse_constant=_no_constant,
         )
-    except _TooLong:
-        raise _Reject from None
     except (ValueError, RecursionError):
         return _NOT_JSON
-    return value if _json_fits(value) else _NOT_JSON
+    if not _json_fits(value):
+        return _NOT_JSON
+    if too_long:
+        raise _Reject
+    return value
 
 
 def _json_fits(value: Any) -> bool:
@@ -290,29 +292,32 @@ def _parse_header(line: str) -> tuple[list[_Column], int, int]:
         if not sep or kind not in _TYPES or name.count(".") >= MAX_PATH_SEGMENTS:
             raise _Reject
         cols.append(_Column(name, kind))
+    if len({c.name for c in cols}) != len(cols):
+        raise _Reject  # a repeated column name
     return cols, n_rows, n_legends
 
 
-def _attach_legend(cols: list[_Column], line: str) -> None:
-    """``@name=["v0",...]`` must fit exactly one legend-less string column."""
+def _parse_legend(open_cols: dict[str, _Column], line: str) -> tuple[_Column, list[str]]:
+    """``@name=["v0",...]``: exactly one split of the line at an ``=`` must
+    name a column in ``open_cols`` (string columns without a legend yet)
+    and leave a JSON array of strings."""
     if not line.startswith("@"):
         raise _Reject
     line = line[1:]
     found: tuple[_Column, list[str]] | None = None
-    for col in cols:
-        if col.kind != "string" or col.legend is not None:
-            continue
-        if not line.startswith(col.name + "="):
-            continue
-        payload = _strict_json(line[len(col.name) + 1 :])
-        if not isinstance(payload, list) or not all(isinstance(v, str) for v in payload):
-            continue
-        if found is not None:
-            raise _Reject
-        found = (col, payload)
+    at = line.find("=")
+    while at >= 0:
+        col = open_cols.get(line[:at])
+        if col is not None:
+            payload = _strict_json(line[at + 1 :])
+            if isinstance(payload, list) and all(isinstance(v, str) for v in payload):
+                if found is not None:
+                    raise _Reject
+                found = (col, payload)
+        at = line.find("=", at + 1)
     if found is None:
         raise _Reject
-    found[0].legend = found[1]
+    return found
 
 
 class _Decoder:
@@ -337,6 +342,10 @@ class _Decoder:
             if n == 0 or len(order) + n > self.budget:
                 raise _Reject
             order.extend([_decimal(index)] * n)
+        # Every bucket holds at least one row, so a larger index is invalid;
+        # checked before ``counts`` is sized by it.
+        if max(order) >= len(order):
+            raise _Reject
         counts = [0] * (max(order) + 1)
         for b in order:
             counts[b] += 1
@@ -360,9 +369,13 @@ class _Decoder:
         cols, n_rows, n_legends = _parse_header(header)
         if n_rows > self.budget:
             raise _Reject
+        # Legend targets: string columns by name, each usable once.
+        open_cols = {c.name: c for c in cols if c.kind == "string"} if n_legends else {}
         for _ in range(n_legends):
             line, i = _line(s, i)
-            _attach_legend(cols, line)
+            col, legend = _parse_legend(open_cols, line)
+            del open_cols[col.name]
+            col.legend = legend
         rows = []
         for _ in range(n_rows):
             record, i = self.record(s, i, cols, nesting)

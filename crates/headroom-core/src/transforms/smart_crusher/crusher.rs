@@ -112,7 +112,11 @@ pub struct CrushArrayResult {
     pub items: Vec<Value>,
     /// Strategy debug string. One of:
     /// - `"none:adaptive_at_limit"` / `"skip:<reason>"` — passthrough
-    /// - `"lossless:table"` / `"lossless:buckets"` — lossless wins
+    /// - `"lossless:table"` / `"lossless:buckets"` — lossless wins: the
+    ///   render alone decodes to exactly the input
+    /// - `"ccr_backed:table"` / `"ccr_backed:buckets"` — the render's
+    ///   opaque cells are `<<ccr:...>>` markers; it decodes to the input
+    ///   only with the CCR store
     /// - `"smart_sample"` / `"top_n"` / `"cluster"` / `"time_series"` —
     ///   lossy path with row-dropping.
     pub strategy_info: String,
@@ -920,9 +924,10 @@ impl SmartCrusher {
         // Otherwise fall through to the lossy path.
         //
         // "Lossless" is checked, not assumed: csv-schema text must
-        // decode back to exactly `items`, in order. Buckets that reorder
-        // items, or a key with a `.` that would read back as a nested
-        // path, fail here and take the ordinary path instead.
+        // decode back to exactly `items` (order, types, key order). Rows
+        // whose keys disagree on order, or a key with a `.` that would
+        // read back as a nested path, fail here and take the ordinary
+        // path instead.
         if let Some(stage) = &self.compaction {
             // Thread the CCR store so opaque-blob `<<ccr:HASH,...>>` markers
             // emitted by lossless:table compaction are actually retrievable
@@ -2371,11 +2376,7 @@ mod tests {
         let result = c.crush_array(&items, "", 1.0);
         assert_eq!(result.strategy_info, "lossless:buckets");
         let text = result.compacted.expect("buckets ship");
-        let decoded = super::super::compaction::decode(&text).expect("decodes");
-        assert!(decoded
-            .iter()
-            .zip(&items)
-            .all(|(a, b)| super::super::compaction::same_json(a, b)));
+        assert!(super::super::compaction::decodes_to(&text, &items));
     }
 
     #[test]

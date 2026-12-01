@@ -13,6 +13,8 @@
 //! [`same_json`] semantics (JSON type, object key order and the lexical
 //! form of numbers all included).
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Number, Value};
 
 /// Substrings that mark removed or offloaded content. A text holding any
@@ -154,6 +156,11 @@ impl Decoder<'_> {
         let (line, mut rest) = rest.split_once('\n')?;
         let order = parse_runs(line, self.budget)?;
         let n_buckets = order.iter().max()? + 1;
+        // Every bucket holds at least one row, so a larger index is
+        // invalid; checked before `counts` is sized by it.
+        if n_buckets > order.len() {
+            return None;
+        }
         let mut counts = vec![0usize; n_buckets];
         for &b in &order {
             counts[b] += 1;
@@ -186,12 +193,25 @@ impl Decoder<'_> {
         if n_rows > self.budget {
             return None;
         }
+        // Legend targets: string columns by name, each usable once.
+        let mut open: HashMap<String, usize> = HashMap::new();
+        if n_legends > 0 {
+            open.extend(
+                cols.iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.kind == Kind::Str)
+                    .map(|(i, c)| (c.name.clone(), i)),
+            );
+        }
         for _ in 0..n_legends {
             let (line, after) = rest.split_once('\n')?;
-            attach_legend(&mut cols, line)?;
+            let (i, legend) = parse_legend(&open, line)?;
+            open.remove(cols[i].name.as_str());
+            cols[i].legend = Some(legend);
             rest = after;
         }
-        let mut rows = Vec::with_capacity(n_rows);
+        // Each record takes at least one byte of what is left.
+        let mut rows = Vec::with_capacity(n_rows.min(rest.len()));
         for _ in 0..n_rows {
             let (record, after) = self.record(rest, &cols, nesting)?;
             rows.push(record);
@@ -318,25 +338,24 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let mut names = HashSet::with_capacity(cols.len());
+    if !cols.iter().all(|c| names.insert(c.name.as_str())) {
+        return None; // a repeated column name
+    }
     Some((cols, n_rows, n_legends))
 }
 
-/// `@name=["v0","v1",...]`. The line must fit exactly one `string`
-/// column that has no legend yet.
-fn attach_legend(cols: &mut [Column], line: &str) -> Option<()> {
+/// `@name=["v0","v1",...]`. Exactly one split of the line at an `=`
+/// must name a column in `open` (string columns without a legend yet)
+/// and leave a JSON array of strings; returns that column and legend.
+fn parse_legend(open: &HashMap<String, usize>, line: &str) -> Option<(usize, Vec<String>)> {
     let line = line.strip_prefix('@')?;
     let mut found: Option<(usize, Vec<String>)> = None;
-    for (i, col) in cols.iter().enumerate() {
-        if col.kind != Kind::Str || col.legend.is_some() {
-            continue;
-        }
-        let Some(payload) = line
-            .strip_prefix(col.name.as_str())
-            .and_then(|r| r.strip_prefix('='))
-        else {
+    for (at, _) in line.match_indices('=') {
+        let Some(&i) = open.get(&line[..at]) else {
             continue;
         };
-        let Some(Value::Array(items)) = strict_json(payload)? else {
+        let Some(Value::Array(items)) = strict_json(&line[at + 1..])? else {
             continue;
         };
         let strings = items
@@ -353,9 +372,7 @@ fn attach_legend(cols: &mut [Column], line: &str) -> Option<()> {
             found = Some((i, strings));
         }
     }
-    let (i, strings) = found?;
-    cols[i].legend = Some(strings);
-    Some(())
+    found
 }
 
 /// One CSV cell from the start of `text`; returns it and the text after.
@@ -386,10 +403,11 @@ fn cell(text: &str) -> Option<(Cell, &str)> {
             }
         }
     }
-    // A CCR marker holds commas; it runs to its closing `>>`. (Only
-    // `decode_with_ccr` gets this far with one.)
+    // A CCR marker holds commas; it runs to its closing `>>`, on the same
+    // line. (Only `decode_with_ccr` gets this far with one.)
     let end = if text.starts_with(CCR_PREFIX) {
-        text.find(">>")? + 2
+        let line = &text[..text.find('\n').unwrap_or(text.len())];
+        line.find(">>")? + 2
     } else {
         text.find([',', '\n']).unwrap_or(text.len())
     };
@@ -722,6 +740,10 @@ mod tests {
             "[1]{a:int,a:int}\n1,2\n",
             "[1]{a:int,a.b:int}\n1,2\n",
             "[1]{t:table}\n\"[1]{x:int}\n1\nextra\"\n",
+            // Bucket index far past the rows: rejected before anything is
+            // sized by it (it used to abort on allocation).
+            "__buckets:k\n__order:999999999999999999\n__key:a\n[1]{k:string}\na\n",
+            "[0]{a:string,a:string}\n",
         ] {
             assert_eq!(decode(text), None, "{text:?}");
         }

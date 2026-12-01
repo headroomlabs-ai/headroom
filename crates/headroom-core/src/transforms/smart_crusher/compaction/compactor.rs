@@ -353,7 +353,7 @@ fn cell_from_value(
                 // A table cell keeps one key order for all its rows; rows
                 // that disagree stay a literal JSON array, which does.
                 if nesting < MAX_TABLE_NESTING
-                    && items.len() >= 2
+                    && items.len() >= cfg.min_items.max(2)
                     && items.iter().all(|i| matches!(i, Value::Object(_)))
                     && merged_key_order(items).is_some()
                 {
