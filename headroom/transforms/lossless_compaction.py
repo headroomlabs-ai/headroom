@@ -202,6 +202,8 @@ def collapse_runs(text: str) -> str:
     ``... (repeated N times)``. Exact inverse: :func:`expand_runs`.
     Runs in Rust (``reformats::line_runs``).
     """
+    if not _crosses_into_rust(text):
+        return text
     from headroom._core import lossless_collapse_runs
 
     return cast(str, lossless_collapse_runs(text))
@@ -248,7 +250,11 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     which caps the allocation, and the character count is checked after.
     Only ASCII-digit counts that fit a machine word are markers; any other
     ``... (repeated N times)`` line is ordinary text and kept as is.
+    Text Rust cannot read (see :func:`_crosses_into_rust`) was never folded
+    and is returned as is.
     """
+    if not _crosses_into_rust(text):
+        return text
     from headroom._core import lossless_expand_runs
 
     if max_chars is None:
@@ -464,6 +470,8 @@ def search_dir_heading(text: str, *, backslash: bool = False) -> str:
     directory (Windows tool output); pass the same flag to the inverse.
     Runs in Rust.
     """
+    if not _crosses_into_rust(text):
+        return text
     from headroom._core import lossless_search_dir_heading
 
     return cast(str, lossless_search_dir_heading(text, backslash))
@@ -471,6 +479,8 @@ def search_dir_heading(text: str, *, backslash: bool = False) -> str:
 
 def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
     """Exact inverse of :func:`search_dir_heading` (same ``backslash`` flag)."""
+    if not _crosses_into_rust(text):
+        return text
     from headroom._core import lossless_search_dir_unheading
 
     return cast(str, lossless_search_dir_unheading(text, backslash))
@@ -593,7 +603,7 @@ def rust_lossless_pass(content: str, content_type: str) -> tuple[str, str | None
     ``(content, None)`` when nothing applies or
     ``HEADROOM_LOSSLESS_COMPACTION`` is off.
     """
-    if not content or not _lossless_compaction_enabled():
+    if not content or not _lossless_compaction_enabled() or not _crosses_into_rust(content):
         return content, None
     from headroom._core import compact_lossless as _rust_compact_lossless
 
@@ -614,7 +624,7 @@ def terminal_cleanup(content: str) -> str | None:
     content-keyed cache that never sees the command, so it keeps colour
     codes there. The Rust live zone, which has the command, cleans at any
     size."""
-    if not content or not _lossless_compaction_enabled():
+    if not content or not _lossless_compaction_enabled() or not _crosses_into_rust(content):
         return None
     from headroom._core import terminal_cleanup as _rust_terminal_cleanup
 
@@ -626,9 +636,25 @@ def command_allows_cleanup(command: str) -> bool:
     an allowlisted build, test or lint run (``cargo build``, ``pytest``, ...)
     whose later pipe stages only filter it. The rule lives in Rust
     (``transforms::terminal_command``), shared with the live zone."""
+    if not _crosses_into_rust(command):
+        return False
     from headroom._core import terminal_command_allows_cleanup
 
     return bool(terminal_command_allows_cleanup(command))
+
+
+def _crosses_into_rust(text: str) -> bool:
+    """Whether ``text`` can be passed to a Rust step. A lone surrogate (which
+    ``json.loads`` keeps from an escaped ``\\ud800`` in tool arguments or
+    output) is not valid UTF-8, so the binding would raise; such text is left
+    as it is instead."""
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _smaller(candidate: str, original: str) -> bool:

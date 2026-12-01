@@ -154,6 +154,34 @@ def test_byte_exact_mode_runs_no_terminal_cleanup(tokenizer) -> None:
     assert not any("terminal_cleanup" in t for t in transforms), transforms
 
 
+LONE_SURROGATE = "\ud800"
+
+
+def test_rust_steps_pass_lone_surrogates_through() -> None:
+    # Escaped lone surrogates survive `json.loads`, but a Rust `&str` cannot
+    # hold them, so the binding would raise instead of declining.
+    from headroom.transforms import lossless_compaction as lc
+
+    text = f"Compiling a{LONE_SURROGATE}\n" * 6
+    assert lc.rust_lossless_pass(text, "build") == (text, None)
+    assert lc.terminal_cleanup(COLOURED + LONE_SURROGATE) is None
+    assert lc.command_allows_cleanup(f"cargo build --bin a{LONE_SURROGATE}") is False
+    for step in (lc.collapse_runs, lc.expand_runs, lc.search_dir_heading, lc.search_dir_unheading):
+        assert step(text) == text, step.__name__
+
+
+@pytest.mark.parametrize("lossless", [False, True], ids=["default", "byte-exact"])
+def test_lone_surrogates_reach_the_provider_unchanged(tokenizer, lossless: bool) -> None:
+    content = COLOURED + LONE_SURROGATE + "\n"
+    out, _ = _apply(
+        content,
+        tokenizer,
+        command=f"cargo build --bin a{LONE_SURROGATE}",
+        config=ContentRouterConfig(lossless=lossless),
+    )
+    assert out == content
+
+
 def test_openai_tool_message_small_result_is_folded(tokenizer) -> None:
     messages = [
         {"role": "user", "content": "run it"},
