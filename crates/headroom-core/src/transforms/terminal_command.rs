@@ -8,91 +8,51 @@
 //! request: an Anthropic `tool_result` names its `tool_use_id`, and the
 //! matching `tool_use` carries the tool `name` and `input.command`.
 //!
-//! The rule is an allowlist, kept small on purpose: the shell tool
-//! (`Bash` / `bash`) running known build, test, lint or package programs.
-//! Anything else (an unknown program, a read, search or diff, a subshell,
-//! a quoted or computed program name) gets no cleanup. A false "no" only
-//! leaves colour in place; a false "yes" could change a file's bytes.
+//! The rule is an allowlist of (program, subcommand) pairs, kept small on
+//! purpose: `cargo build`, `npm test`, `pytest`, ... Anything else (an
+//! unknown program or subcommand, `run`/`exec`, a read, search or diff,
+//! a subshell, a quoted or computed word, a `<` redirect) gets no cleanup.
+//! A false "no" only leaves colour in place; a false "yes" could change a
+//! file's bytes. Python's router calls [`command_allows_cleanup`] through
+//! PyO3, so both languages share this one rule; the shared cases live in
+//! `tests/fixtures/terminal_cleanup_commands.json`.
+//!
+//! Size: the live zone runs cleanup at any size, since it has the command.
+//! Python's router runs it only on small shell results (`_small_result_fold`):
+//! its large path compresses through a content-keyed cache that never sees
+//! the command, so above the small-result floor it keeps colour codes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 /// Tool names of a shell tool whose `input.command` is a shell string.
 const SHELL_TOOLS: [&str; 2] = ["Bash", "bash"];
 
-/// Programs whose output is a build, test, lint or package log, never a
-/// file's bytes.
-const BUILD_PROGRAMS: &[&str] = &[
-    "bazel",
-    "black",
-    "bun",
-    "bundle",
-    "cargo",
-    "clang",
-    "clang++",
-    "cmake",
-    "composer",
-    "ctest",
-    "dart",
-    "docker",
-    "dotnet",
-    "eslint",
-    "flutter",
-    "g++",
-    "gcc",
-    "go",
-    "gradle",
-    "gradlew",
-    "jest",
-    "make",
-    "meson",
-    "mix",
-    "mocha",
-    "mvn",
-    "mypy",
-    "ninja",
-    "nox",
-    "npm",
-    "phpunit",
-    "pip",
-    "pip3",
-    "pnpm",
-    "prettier",
-    "pyright",
-    "pytest",
-    "rake",
-    "rspec",
-    "ruff",
-    "rustc",
-    "sbt",
-    "swift",
-    "terraform",
-    "tox",
-    "tsc",
-    "vitest",
-    "xcodebuild",
-    "yarn",
-    "zig",
-];
-
-/// Python environment runners: `uv run pytest` counts as `pytest`.
+/// Python environment runners: `uv run pytest` is judged as `pytest`.
 const RUNNERS: [&str; 4] = ["hatch", "pdm", "poetry", "uv"];
 
-/// Later pipeline stages that only filter what the build program printed.
-const PIPE_FILTERS: &[&str] = &[
-    "grep", "egrep", "fgrep", "head", "rg", "sort", "tail", "tee", "uniq", "wc",
-];
-
-/// `tool_use` ids in `messages` whose result may get terminal cleanup:
-/// a shell tool call whose command passes [`command_allows_cleanup`].
+/// `tool_use` ids in `messages` whose result may get terminal cleanup: a
+/// shell tool call whose command passes [`command_allows_cleanup`]. An id
+/// that more than one `tool_use` carries is left out: its result cannot be
+/// tied to one command.
 pub fn cleanable_tool_use_ids(messages: &[Value]) -> HashSet<String> {
-    messages
+    let tool_uses: Vec<&Value> = messages
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
         .filter_map(|m| m.get("content").and_then(Value::as_array))
         .flatten()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .collect();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for id in tool_uses
+        .iter()
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+    {
+        *seen.entry(id).or_default() += 1;
+    }
+    tool_uses
+        .iter()
         .filter(|b| {
             b.get("name")
                 .and_then(Value::as_str)
@@ -103,13 +63,17 @@ pub fn cleanable_tool_use_ids(messages: &[Value]) -> HashSet<String> {
                 .and_then(Value::as_str)
                 .is_some_and(command_allows_cleanup)
         })
-        .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .filter(|id| seen.get(id) == Some(&1))
+        .map(str::to_string)
         .collect()
 }
 
-/// True when every command in `command` runs an allowlisted build
-/// program (after `cd`, env assignments and `time` / `timeout N`), and
-/// every later pipeline stage is a plain filter.
+/// True when every command in `command` is an allowlisted build, test or
+/// lint run (after `cd`, env assignments, `time` / `timeout N` and a
+/// runner's `run`), and every later pipeline stage only filters its
+/// output: `head` / `tail` with a line count, or `grep` / `rg` with plain
+/// flags and one pattern, never a file operand.
 pub fn command_allows_cleanup(command: &str) -> bool {
     let Some(segments) = split_commands(command) else {
         return false;
@@ -118,13 +82,13 @@ pub fn command_allows_cleanup(command: &str) -> bool {
     for stages in &segments {
         let words: Vec<&str> = stages[0].split_whitespace().collect();
         match program(&words) {
-            Some("cd") if stages.len() == 1 => {}
-            Some(p) if BUILD_PROGRAMS.contains(&p) => ran_build = true,
+            Some(("cd", _)) if stages.len() == 1 => {}
+            Some((name, args)) if build_run(name, args) => ran_build = true,
             _ => return false,
         }
         let filters_only = stages[1..].iter().all(|stage| {
             let words: Vec<&str> = stage.split_whitespace().collect();
-            program(&words).is_some_and(|p| PIPE_FILTERS.contains(&p))
+            program(&words).is_some_and(|(name, args)| stdin_filter(name, args))
         });
         if !filters_only {
             return false;
@@ -133,10 +97,67 @@ pub fn command_allows_cleanup(command: &str) -> bool {
     ran_build
 }
 
-/// The program a simple command runs: its first word after env
-/// assignments, `time` / `timeout DURATION` and a runner's `run`, without
-/// its directory. `None` for an empty command.
-fn program<'a>(words: &[&'a str]) -> Option<&'a str> {
+/// The allowlisted (program, subcommand) pairs. The subcommand is the
+/// first argument that is not a flag (`-x`) or a toolchain (`+nightly`).
+fn build_run(program: &str, args: &[&str]) -> bool {
+    let mut operands = args
+        .iter()
+        .copied()
+        .filter(|a| !a.starts_with('-') && !a.starts_with('+'));
+    let sub = operands.next();
+    let one_of = |allowed: &[&str]| sub.is_some_and(|s| allowed.contains(&s));
+    match program {
+        "cargo" => one_of(&["build", "test", "check", "clippy", "fmt", "bench", "doc"]),
+        "npm" | "pnpm" | "yarn" => one_of(&["install", "ci", "test", "build"]),
+        "bun" => one_of(&["install", "test"]),
+        "go" => one_of(&["build", "test", "vet"]),
+        "ruff" => one_of(&["check", "format"]),
+        "pip" | "pip3" | "poetry" => one_of(&["install"]),
+        "uv" => sub == Some("sync") || (sub == Some("pip") && operands.next() == Some("install")),
+        // No target, or a known build target: a recipe like `make show`
+        // could print anything.
+        "make" => sub.is_none() || one_of(&["build", "all", "test", "check", "lint"]),
+        "gradle" | "gradlew" => one_of(&["build", "test", "check", "assemble"]),
+        "mvn" => one_of(&["compile", "test", "package", "verify", "install"]),
+        "dotnet" => one_of(&["build", "test", "restore"]),
+        "swift" => one_of(&["build", "test"]),
+        "pytest" | "jest" | "vitest" | "mocha" | "tsc" | "eslint" | "mypy" | "pyright" | "tox"
+        | "nox" => true,
+        _ => false,
+    }
+}
+
+/// A later pipeline stage that reads only its stdin: `head` / `tail`
+/// with `-n N` or `-N`, or `grep` / `rg` with plain flags and exactly one
+/// pattern. A file operand or any other flag declines.
+fn stdin_filter(program: &str, args: &[&str]) -> bool {
+    match program {
+        "head" | "tail" => match args {
+            [] => true,
+            [n] => is_count(n.strip_prefix('-').unwrap_or("")),
+            ["-n", n] => is_count(n),
+            _ => false,
+        },
+        "grep" | "egrep" | "fgrep" | "rg" => {
+            let (flags, operands): (Vec<&str>, Vec<&str>) =
+                args.iter().partition(|a| a.starts_with('-'));
+            operands.len() == 1
+                && flags
+                    .iter()
+                    .all(|f| f.len() > 1 && f[1..].chars().all(|c| "iviEFwxcnoqs".contains(c)))
+        }
+        _ => false,
+    }
+}
+
+fn is_count(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The program a simple command runs and its arguments: past env
+/// assignments, `time` / `timeout DURATION`, a runner's `run` and
+/// `python -m`, without its directory. `None` for an empty command.
+fn program<'a, 'w>(words: &'w [&'a str]) -> Option<(&'a str, &'w [&'a str])> {
     let mut rest = words;
     loop {
         let word = *rest.first()?;
@@ -146,7 +167,8 @@ fn program<'a>(words: &[&'a str]) -> Option<&'a str> {
             "time" => &rest[1..],
             "timeout" => rest.get(2..)?,
             _ if RUNNERS.contains(&name) && rest.get(1) == Some(&"run") => &rest[2..],
-            _ => return Some(name),
+            "python" | "python3" if rest.get(1) == Some(&"-m") => &rest[2..],
+            _ => return Some((name, &rest[1..])),
         };
     }
 }
@@ -161,14 +183,11 @@ fn is_assignment(word: &str) -> bool {
 
 /// Split a shell string into commands (on `;`, `&&`, `||`, `&`, newline),
 /// each a list of pipeline stages (on `|`, `|&`). `None` when the string
-/// holds quotes, escapes, substitutions, subshells or here-docs: a quoted
-/// separator or a computed program name is not read here, so the caller
-/// declines.
+/// holds quotes, escapes, substitutions, subshells, an input redirect or a
+/// here-doc: a quoted separator, a computed program name or a file fed on
+/// stdin is not read here, so the caller declines.
 fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
-    if command.contains(['\'', '"', '\\', '`', '(', ')', '{', '}'])
-        || command.contains("<<")
-        || command.contains('$')
-    {
+    if command.contains(['\'', '"', '\\', '`', '(', ')', '{', '}', '$', '<']) {
         return None;
     }
     let mut commands = Vec::new();
@@ -184,7 +203,7 @@ fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
                 end_command(&mut commands, &mut stages, &mut current);
             }
             // `2>&1`, `&>file`, `>&2` are redirections, not a separator.
-            '&' if matches!(prev, '>' | '<') || chars.peek() == Some(&'>') => current.push(c),
+            '&' if prev == '>' || chars.peek() == Some(&'>') => current.push(c),
             '&' => end_command(&mut commands, &mut stages, &mut current),
             '|' if chars.peek() == Some(&'|') => {
                 chars.next();
@@ -218,47 +237,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn build_and_test_runs_allow_cleanup() {
-        for cmd in [
-            "cargo build",
-            "cd /repo && cargo test --no-fail-fast 2>&1 | tail -40",
-            "RUST_LOG=debug cargo test",
-            "timeout 600 npm run build",
-            "/usr/local/bin/pytest -q tests/a.py | grep FAIL",
-            "make lint; make test",
-            "uv run pytest &> out.log",
-        ] {
-            assert!(command_allows_cleanup(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn reads_searches_diffs_and_unknowns_do_not() {
-        for cmd in [
-            "cat app.log",
-            "sed -n '1,80p' src/main.rs",
-            "head -50 a.log",
-            "git show HEAD:src/a.rs",
-            "git diff",
-            "rg -n foo src",
-            "grep -r foo .",
-            "ls -la",
-            "cargo build && cat build.log",
-            "cargo build | cat - extra.txt",
-            "cargo build & cat x.log",
-            "cd repo",
-            "npm test $(cat args)",
-            "echo \"; cargo build\"",
-            "python script.py",
-            "uv run cat a.log",
-            "uv pip install x",
-            "",
-        ] {
-            assert!(!command_allows_cleanup(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
     fn ids_come_from_shell_tool_uses_only() {
         let messages = vec![
             json!({"role": "user", "content": "go"}),
@@ -271,5 +249,18 @@ mod tests {
         ];
         let ids = cleanable_tool_use_ids(&messages);
         assert_eq!(ids, HashSet::from(["build".to_string()]));
+    }
+
+    #[test]
+    fn an_id_shared_by_two_tool_uses_is_not_cleanable() {
+        let messages = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo build"}},
+            ]}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.log"}},
+            ]}),
+        ];
+        assert!(cleanable_tool_use_ids(&messages).is_empty());
     }
 }
