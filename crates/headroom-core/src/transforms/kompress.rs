@@ -598,6 +598,12 @@ impl Kompress {
         run_canary(self, &self.guards);
     }
 
+    /// False once a failed canary or the failure latch has turned ML
+    /// compression off for this instance: every call then passes through.
+    pub fn is_enabled(&self) -> bool {
+        self.guards.degraded.get().is_none()
+    }
+
     /// Expose the active config (read-only).
     pub fn config(&self) -> &KompressConfig {
         &self.config

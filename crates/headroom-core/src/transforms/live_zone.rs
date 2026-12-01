@@ -658,7 +658,6 @@ fn run_kompress_init() {
             }
         }
     };
-    let ready = slot.is_some();
     let _ = KOMPRESS_INSTANCE.set(slot);
     if let Some(Some(kompress)) = KOMPRESS_INSTANCE.get() {
         // The latency canary (seconds of inference) runs before the slot is
@@ -668,7 +667,10 @@ fn run_kompress_init() {
         kompress.run_canary();
     }
     KOMPRESS_STATE.store(kompress_slot::READY, Ordering::Release);
-    tracing::info!(event = "kompress_init_complete", kompress_ready = ready);
+    tracing::info!(
+        event = "kompress_init_complete",
+        kompress_ready = kompress_ready()
+    );
 }
 
 /// Non-blocking request-path accessor for the Kompress slot.
@@ -787,9 +789,7 @@ pub fn warm_live_zone_compressors() -> bool {
 fn warm_kompress_blocking() -> bool {
     loop {
         match KOMPRESS_STATE.load(Ordering::Acquire) {
-            kompress_slot::READY => {
-                return KOMPRESS_INSTANCE.get().is_some_and(|slot| slot.is_some());
-            }
+            kompress_slot::READY => return kompress_ready(),
             kompress_slot::UNINIT => {
                 if KOMPRESS_STATE
                     .compare_exchange(
@@ -807,6 +807,16 @@ fn warm_kompress_blocking() -> bool {
             _ => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
+}
+
+/// Whether the settled slot holds a model that will compress: loaded, and
+/// not turned off by a failed canary or the failure latch.
+#[cfg(feature = "ml")]
+fn kompress_ready() -> bool {
+    KOMPRESS_INSTANCE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(Kompress::is_enabled)
 }
 
 /// Without the `ml` feature there is no Kompress slot to warm.
