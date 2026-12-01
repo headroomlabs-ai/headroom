@@ -244,3 +244,29 @@ def test_short_error_output_in_top_level_text_blocks_stays_verbatim(tokenizer) -
         messages, tokenizer, compress_user_messages=True
     )
     assert result.messages[2]["content"] == [{"type": "text", "text": FAILURE}]
+
+
+def test_log_marker_redeems_the_router_input_byte_for_byte() -> None:
+    # Progress redraws and varied lines: the fold is weak, so the log
+    # compressor wins and drops lines behind a retrieval marker. The marker
+    # must redeem the bytes the router was given, redraws included.
+    from headroom.cache.compression_store import get_compression_store, reset_compression_store
+    from headroom.transforms.content_router import CompressionStrategy, _ccr_marker_hashes
+
+    reset_compression_store()
+    lines = []
+    for i in range(120):
+        lines.append(f"  {i % 100:3d}% downloading crate_{i} \r  done crate_{i} v0.{i}.0")
+        lines.append(f"[INFO] compiled module_{i} in {i * 7 % 997}ms with {i * 13 % 41} warnings")
+    log = "\n".join(lines) + "\n[ERROR] linker failed for target x86_64\n"
+
+    out, _, chain, _ = ContentRouter(ContentRouterConfig())._apply_strategy_to_content(
+        log, CompressionStrategy.LOG, ""
+    )
+    hashes = _ccr_marker_hashes(out)
+    assert hashes, chain
+    store = get_compression_store()
+    for h in hashes:
+        entry = store.retrieve(h)
+        assert entry is not None
+        assert entry.original_content == log

@@ -5209,8 +5209,11 @@ class ContentRouter(Transform):
             # on top, below). A weaker fold competes with the lossy compressor
             # run on the terminal-normalised text (never on the folded text,
             # whose headers a line-dropping compressor could separate from
-            # their rows). The lossy result needs the same margin over the
-            # fold as Kompress-after-fold, since it gives up reversibility.
+            # their rows). With retrieval markers on, it runs on the input
+            # itself: a compressor stores the text it was given as the marker's
+            # original, which must be the bytes the caller sent. The lossy
+            # result needs the same margin over the fold as Kompress-after-fold,
+            # since it gives up reversibility.
             # Except a search fold of rows with clocks (git blame, Java logs,
             # `ts=14:10:10`): it is what keeps those records out of the search
             # and log compressors, which drop them, so it ships however weak
@@ -5221,7 +5224,7 @@ class ContentRouter(Transform):
                 and has_clock(content)
             )
             if not clock_rows and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content):
-                normalised = terminal_text(content)
+                normalised = None if self.config.ccr_inject_marker else terminal_text(content)
                 lossy = self._apply_strategy_to_content(
                     normalised or content,
                     strategy,
