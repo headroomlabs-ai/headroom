@@ -10,6 +10,15 @@ from headroom.transforms.code_compressor import (
     CodeAwareCompressor,
     CodeCompressorConfig,
     CodeLanguage,
+    _check_tree_sitter_available,
+)
+
+# Without the `code` extra the compressor returns every input unchanged with
+# syntax_valid=True before reaching the line-number guard, so there is
+# nothing here to check.
+pytestmark = pytest.mark.skipif(
+    not _check_tree_sitter_available(),
+    reason="tree-sitter not installed (pip install headroom-ai[code])",
 )
 
 FIXTURE_DIR = Path(__file__).parent / "parity" / "code_compressor_numbered_reads"
