@@ -439,6 +439,7 @@ if (dir) {
   full.client_versions = [{ client: 'claude_code', version: '2.1.311', n: 2 }];
   full.install = { age_days: 12, container: false, ci: false };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
+  full.turns.miss = [{ reason: 'ttl_expiry', n: 1 }];
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
   const store = async (body, resource = resourceAttrs) => {
@@ -484,6 +485,15 @@ if (dir) {
   injected.client_versions[0].version = '2.1.311-host.internal'; // not a release number
   injected.install.hostname = 'build-7';
   injected.install.age_days = 'twelve';
+  injected.turns.note = 'free text';                             // unknown key
+  injected.turns.context.prompt = 12;                            // unknown nested counter
+  injected.turns.hist.mcp__acme__delete_customer = { edges: [1], counts: [1, 0] };
+  injected.turns.tools.push({ tool: 'mcp__acme__delete_customer', n: 1 }); // a raw tool name
+  injected.turns.folds[0].path = '/home/me/notes.md';
+  injected.turns.retrieval.by[0].hash = '0f0f0f0f0f0f0f0f0f0f0f0f';
+  injected.turns.rows.data.push('2.2.see_attached.1', 'src/app.py', '1.2e3', '1.-2', '');
+  injected.turns.rows.retrieval_data.push('customer 4411');
+  injected.turns.rows.fields = 'family.stop.My Project';
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
@@ -496,6 +506,8 @@ if (dir) {
   delete expected.install.age_days;
   expected.config.push({ key: 'endpoint' });
   expected.strata.push({ dim: 'arm', n: 1 });
+  expected.turns.tools.push({ n: 1 });
+  delete expected.turns.rows.fields;
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');
   assert.equal(badResource['headroom.stack'], undefined, 'non-scalar resource value stored');
 

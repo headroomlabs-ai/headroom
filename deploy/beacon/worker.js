@@ -112,6 +112,14 @@ const ALLOWED_KEYS = [
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
+  // What one model call looked like: what filled its context, how many tool
+  // calls it answered, what happened to each new tool result, and how often
+  // and how late a fold was retrieved. Aggregates over every turn plus a
+  // capped, unordered sample of turns. A sampled turn is a string of
+  // dot-separated integers (counts, power-of-two size buckets, indices into
+  // closed lists): no identifier, no timestamp, no name. See
+  // headroom/telemetry/turns.py for the row layout.
+  'turns',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -150,6 +158,16 @@ const USAGE = nums(
   'n', 'original', 'saved', 'tool_saved', 'output', 'cache_read', 'cache_write',
   'cache_write_inferred', 'cache_write_5m', 'cache_write_1h', 'uncached'
 );
+
+// One sampled turn: dot-separated small integers and nothing else, so a row
+// cannot carry text whatever a client puts in it.
+const TURN_ROW = /^\d{1,3}(?:\.\d{1,3}){0,63}$/;
+// TOOL_CATEGORIES in headroom/telemetry/turns.py. A tool name comes from the
+// user's own setup, so this field is held to the list itself, not to a shape a
+// real tool name could also have.
+const TURN_TOOL =
+  /^(?:other|mcp|retrieve|read|bash|grep|glob|edit|write|web_fetch|web_search|task|todo)$/;
+const HISTOGRAM = { edges: ['num'], counts: ['num'] };
 
 const NESTED = {
   schema_version: 'num',
@@ -212,6 +230,33 @@ const NESTED = {
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
+  // TurnStats.payload() in headroom/telemetry/turns.py.
+  turns: {
+    ...nums('layout', 'n', 'dropped', 'compared', 'markers_emitted'),
+    context: nums(
+      'system', 'tool_defs', 'text', 'tool_use', 'tool_result', 'thinking', 'opaque',
+      'media_blocks'
+    ),
+    hist: { tool_calls: HISTOGRAM, new_results: HISTOGRAM },
+    tools: [{ tool: TURN_TOOL, n: 'num' }],
+    folds: [{ class: SLUG, ...nums('n', 'tokens_in', 'tokens_out') }],
+    retrieval: {
+      ...nums('n', 'client', 'server'),
+      lag_edges: ['num'],
+      by: [{ class: SLUG, ...nums('n', 'rode_along', 'lag_unknown'), lag: ['num'] }],
+    },
+    gap: { edges_s: ['num'], hits: ['num'], misses: ['num'] },
+    miss: [{ reason: SLUG, n: 'num' }],
+    stop: [{ reason: SLUG, n: 'num' }],
+    rows: {
+      // Names of the row's fields, in order.
+      fields: /^[a-z_]{1,24}(?:\.[a-z_]{1,24}){0,63}$/,
+      ...nums('seen', 'retrieval_seen'),
+      data: [TURN_ROW],
+      retrieval_data: [TURN_ROW],
+      truncated: 'bool',
+    },
+  },
 };
 
 // A key allowed at the top but given no shape would be dropped in full. Fail
