@@ -9161,6 +9161,18 @@ class ContentRouter(Transform):
                         )
                         and shell_result_chars < _shell_result_min_chars()
                     ):
+                        small_fold = self._small_result_fold(
+                            block["text"], tool_id=_msg_tool_id or None, msg_index=None
+                        )
+                        if small_fold is not None:
+                            new_blocks.append({**block, "text": small_fold[0]})
+                            transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
+                            if route_counts is not None:
+                                route_counts["shell_small_result_fold"] = (
+                                    route_counts.get("shell_small_result_fold", 0) + 1
+                                )
+                            any_compressed = True
+                            continue
                         new_blocks.append(block)
                         transforms_applied.append("router:shell_small_result_verbatim")
                         if route_counts is not None:

@@ -38,9 +38,7 @@ def _apply(
         },
         {
             "role": "user",
-            "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": content, **result}
-            ],
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content, **result}],
         },
     ]
     result = ContentRouter(ContentRouterConfig()).apply(
@@ -184,9 +182,7 @@ def test_short_fold_keeps_a_nested_cache_breakpoint(tokenizer) -> None:
     ]
 
 
-def test_legacy_function_read_is_not_folded_under_read_protection(
-    tokenizer, monkeypatch
-) -> None:
+def test_legacy_function_read_is_not_folded_under_read_protection(tokenizer, monkeypatch) -> None:
     # A legacy role:function result has no call id to tie it to its command,
     # so with read protection on it may be a file read and stays byte-exact.
     monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
@@ -203,3 +199,48 @@ def test_legacy_function_read_is_not_folded_under_read_protection(
         messages, tokenizer, compress_user_messages=True
     )
     assert result.messages[2]["content"] == COLOURED
+
+
+def test_small_shell_output_in_top_level_text_blocks_is_folded(tokenizer) -> None:
+    messages = [
+        {"role": "user", "content": "build it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"command": "cargo build"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": COLOURED}]},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    assert result.messages[2]["content"] == [{"type": "text", "text": VISIBLE}]
+    assert "router:shell_small_result:lossless_terminal_text" in result.transforms_applied
+
+
+def test_short_error_output_in_top_level_text_blocks_stays_verbatim(tokenizer) -> None:
+    messages = [
+        {"role": "user", "content": "run it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": FAILURE}]},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    assert result.messages[2]["content"] == [{"type": "text", "text": FAILURE}]
