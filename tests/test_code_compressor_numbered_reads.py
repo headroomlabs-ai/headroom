@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from headroom.transforms.code_compressor import CodeAwareCompressor, CodeCompressorConfig
-
-FIXTURES = sorted(
-    (Path(__file__).parent / "parity" / "code_compressor_numbered_reads").glob("*.txt")
+from headroom.transforms.code_compressor import (
+    CodeAwareCompressor,
+    CodeCompressorConfig,
+    CodeLanguage,
 )
+
+FIXTURE_DIR = Path(__file__).parent / "parity" / "code_compressor_numbered_reads"
+FIXTURES = sorted(FIXTURE_DIR.glob("*.txt"))
 
 
 @pytest.mark.parametrize("path", FIXTURES, ids=lambda p: p.name)
@@ -20,8 +23,22 @@ def test_numbered_python_read_is_returned_unchanged(path: Path) -> None:
         CodeCompressorConfig(enable_ccr=False, fallback_to_kompress=False)
     )
     for language in ("python", None):
-        assert compressor.compress(text, language=language).compressed == text
+        result = compressor.compress(text, language=language)
+        assert result.compressed == text
+        if language or result.language is CodeLanguage.PYTHON:
+            assert not result.syntax_valid
+
+
+def test_mixed_numbered_read_autodetects_as_python_and_is_declined() -> None:
+    text = (FIXTURE_DIR / "mixed_numbered_with_excerpt.txt").read_text(encoding="utf-8")
+    compressor = CodeAwareCompressor(
+        CodeCompressorConfig(enable_ccr=False, fallback_to_kompress=False)
+    )
+    result = compressor.compress(text)
+    assert result.language is CodeLanguage.PYTHON
+    assert not result.syntax_valid
+    assert result.compressed == text
 
 
 def test_fixture_set_is_present() -> None:
-    assert len(FIXTURES) >= 9
+    assert len(FIXTURES) >= 10

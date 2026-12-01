@@ -3267,16 +3267,17 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
 
     #[test]
     fn a_rewrite_that_is_not_shorter_is_not_shipped() {
-        // The `use` inside the uncaptured `mod` is hoisted while the module is
-        // also kept verbatim, so the rewrite is longer than the input.
-        let body: String = (0..10)
-            .map(|i| format!("        let v{i} = {i};\n"))
+        // Two-statement bodies: the omission marker is longer than the line
+        // it replaces, so the valid rewrite is longer than the input.
+        let code: String = (0..6)
+            .map(|i| format!("def f{i}():\n    a()\n    b()\n"))
             .collect();
-        let code = format!(
-            "#[cfg(test)]\nmod tests {{\n    use super::*;\n    use std::collections::HashMap;\n\n\
-             fn check() {{\n{body}    }}\n}}\n"
-        );
-        let r = eager().compress_with(&code, Some("rust"), "");
+        let rewrite = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "")
+            .expect("parses")
+            .0;
+        assert!(rewrite.chars().count() >= code.chars().count());
+        let r = eager().compress_with(&code, Some("python"), "");
         assert_eq!(r.compressed, code);
     }
 
