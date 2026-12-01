@@ -2398,7 +2398,8 @@ class CodeAwareCompressor(Transform):
         # A body that opens and closes on the class's first row has nothing
         # to compress either, even when the node runs on past it (C++
         # `class S {} __attribute__((` / `aligned(32)));`): the rebuild below
-        # would emit that row as header and again as closing row.
+        # renders the rows after the body only when the body closes on a
+        # later row, so it would keep the first row and drop the rest.
         semicolon = _get_same_line_trailing_semicolon(node) if owns_terminator else None
         if (
             body_node is None
