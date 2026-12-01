@@ -1,8 +1,18 @@
-//! `TerminalText` — drop what a terminal never shows.
+//! `TerminalCleanup` — drop the colour codes a terminal never shows.
 //!
-//! Tool output captured from a TTY carries presentation bytes the model
-//! pays for and cannot see on a real terminal: colour (SGR), window-title
-//! OSC strings and cursor-visibility toggles. This reformat removes them.
+//! Command output captured from a TTY carries presentation bytes the
+//! model pays for and cannot see on a real terminal: colour (SGR),
+//! window-title OSC strings and cursor-visibility toggles. This step
+//! removes them.
+//!
+//! # Not a lossless reformat
+//!
+//! The removed bytes are gone; nothing can restore them. That is fine
+//! for a build or test run, where colour carries no information, and
+//! wrong for a file read or search hit, where an escape byte may be the
+//! content. So this step is never part of the lossless set: callers run
+//! it only on the output of a known shell command that is not a read,
+//! search or diff, and never in byte-exact mode.
 //!
 //! # Contract: the terminal-visible text is identical
 //!
@@ -36,26 +46,26 @@
 //! Text written under SGR 8 (conceal) is kept, although a terminal hides
 //! it: that leaks text, it never loses it.
 //!
-//! The contract is about what a terminal shows. Output where the escape
-//! bytes themselves are the subject (an agent testing its own colour
-//! output, a file that embeds a literal ESC) loses them; set
-//! `HEADROOM_LOSSLESS_COMPACTION=0` to turn every lossless reformat off.
+//! The contract is about what a terminal shows. Command output where the
+//! escape bytes themselves are the subject (an agent testing its own
+//! colour output) loses them; byte-exact mode or
+//! `HEADROOM_LOSSLESS_COMPACTION=0` turns this step off.
 //!
 //! Deterministic, no regex, one pass over the bytes.
 
 use crate::transforms::pipeline::traits::{ReformatOutput, ReformatTransform, TransformError};
 use crate::transforms::ContentType;
 
-const NAME: &str = "terminal_text";
+const NAME: &str = "terminal_cleanup";
 
 const ESC: char = '\x1b';
 const BEL: char = '\x07';
 
 /// See the module docs.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct TerminalText;
+pub struct TerminalCleanup;
 
-impl TerminalText {
+impl TerminalCleanup {
     /// The terminal-visible text of `text`, or `None` when that equals
     /// `text` or the input holds an effect this module does not model.
     pub fn normalize(&self, text: &str) -> Option<String> {
@@ -80,7 +90,7 @@ impl TerminalText {
     }
 }
 
-impl ReformatTransform for TerminalText {
+impl ReformatTransform for TerminalCleanup {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -207,7 +217,7 @@ mod tests {
     use super::*;
 
     fn norm(s: &str) -> Option<String> {
-        TerminalText.normalize(s)
+        TerminalCleanup.normalize(s)
     }
 
     #[test]
@@ -302,10 +312,10 @@ mod tests {
     #[test]
     fn apply_reports_skip_when_nothing_changes() {
         assert!(matches!(
-            TerminalText.apply("plain"),
+            TerminalCleanup.apply("plain"),
             Err(TransformError::Skipped { .. })
         ));
-        let r = TerminalText.apply("\x1b[1mx\x1b[0m").unwrap();
+        let r = TerminalCleanup.apply("\x1b[1mx\x1b[0m").unwrap();
         assert_eq!(r.output, "x");
         assert_eq!(r.bytes_saved, 8);
     }
