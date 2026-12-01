@@ -594,7 +594,7 @@ def test_schema_version_was_bumped():
     assert emit(Outcome())["schema_version"] == 2
 
 
-def test_worst_case_payload_fits_the_receivers_body_limit():
+def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
     """The client must not be able to build a body the Worker will refuse.
 
     Not a formality. The cap is checked on what ARRIVES, so an uncompressed
@@ -886,7 +886,7 @@ def test_the_client_budget_stays_under_every_deployed_receiver():
     )
 
 
-def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
+def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
     """The test above bounds what can be BUILT; this bounds what is SENT.
 
     `_fit_to_wire` is the thing standing between the two, and uncompressed v2
