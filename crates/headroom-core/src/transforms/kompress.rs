@@ -604,6 +604,17 @@ impl Kompress {
         self.guards.degraded.get().is_none()
     }
 
+    /// The request deadline this instance enforces
+    /// (`HEADROOM_COMPRESSION_DEADLINE_MS`, read once per instance), or `None`
+    /// when it is disabled.
+    #[cfg(test)]
+    pub(crate) fn request_deadline(&self) -> Option<Duration> {
+        let secs = *self.guards.deadline_s.get_or_init(request_deadline_seconds);
+        (secs > 0.0)
+            .then(|| Duration::try_from_secs_f64(secs).ok())
+            .flatten()
+    }
+
     /// Expose the active config (read-only).
     pub fn config(&self) -> &KompressConfig {
         &self.config
