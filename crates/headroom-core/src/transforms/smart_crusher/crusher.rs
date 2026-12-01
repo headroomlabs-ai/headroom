@@ -41,8 +41,8 @@ use super::analyzer::SmartAnalyzer;
 use super::builder::SmartCrusherBuilder;
 use super::classifier::{classify_array, ArrayType};
 use super::compaction::{
-    classify_cell, emit_opaque_ccr_marker, try_parse_json_container, CellClass, ClassifyConfig,
-    CompactConfig, Compaction, CompactionStage,
+    ccr_hashes, classify_cell, emit_opaque_ccr_marker, try_parse_json_container, CellClass,
+    ClassifyConfig, CompactConfig, Compaction, CompactionStage,
 };
 use super::config::SmartCrusherConfig;
 use super::crushers::{compute_k_split, crush_number_array, crush_string_array};
@@ -61,11 +61,25 @@ use crate::transforms::anchor_selector::AnchorSelector;
 struct StagedCcrWrites(std::sync::Mutex<std::collections::HashMap<String, String>>);
 
 impl StagedCcrWrites {
-    fn commit(&self, store: &dyn CcrStore) {
-        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        for (hash, payload) in writes {
-            store.put(&hash, &payload);
+    /// Store the blobs `rendered` references, and only those (a column
+    /// settled back to JSON stages blobs it does not use). False when
+    /// the store cannot hold them all at once, checked before writing,
+    /// or when any of them is not retrievable afterwards (a re-stored
+    /// hash keeps its old place in the eviction order): the render must
+    /// not ship then.
+    fn commit(&self, store: &dyn CcrStore, rendered: &str) -> bool {
+        let wanted = ccr_hashes(rendered);
+        if store.capacity().is_some_and(|cap| wanted.len() > cap) {
+            return false;
         }
+        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for hash in &wanted {
+            let Some(payload) = writes.get(*hash) else {
+                return false; // a marker this render did not stage
+            };
+            store.put(hash, payload);
+        }
+        wanted.iter().all(|hash| store.get(hash).is_some())
     }
 }
 
@@ -116,7 +130,8 @@ pub struct CrushArrayResult {
     ///   render alone decodes to exactly the input
     /// - `"ccr_backed:table"` / `"ccr_backed:buckets"` — the render's
     ///   opaque cells are `<<ccr:...>>` markers; it decodes to the input
-    ///   only with the CCR store
+    ///   only with the CCR store, which holds every blob it references
+    ///   when it ships (a render the store cannot hold does not ship)
     /// - `"smart_sample"` / `"top_n"` / `"cluster"` / `"time_series"` —
     ///   lossy path with row-dropping.
     pub strategy_info: String,
@@ -967,10 +982,13 @@ impl SmartCrusher {
                     (staged.is_some() && stage.round_trips_with_ccr(&rendered, items, &resolve))
                         .then_some("ccr_backed")
                 };
+                // Every marker the render ships must be retrievable; a
+                // render the store cannot back falls through below.
+                let label = label.filter(|_| match (&staged, &self.ccr_store) {
+                    (Some(staged), Some(store)) => staged.commit(store.as_ref(), &rendered),
+                    _ => true,
+                });
                 if let Some(label) = label {
-                    if let (Some(staged), Some(store)) = (&staged, &self.ccr_store) {
-                        staged.commit(store.as_ref());
-                    }
                     let kind = compaction_kind_str(&c);
                     return CrushArrayResult {
                         items: items.to_vec(), // nothing dropped
@@ -2467,6 +2485,69 @@ mod tests {
         assert!(rejected.compacted.is_none());
         let store = crusher.ccr_store().unwrap();
         assert!(hashes.iter().all(|h| store.get(h).is_none()));
+    }
+
+    #[test]
+    fn a_render_never_ships_markers_the_store_cannot_hold() {
+        // Ten distinct blobs, a store that holds four: shipping the table
+        // would leave six markers that nothing can resolve.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let rows: Vec<Value> = (0..10)
+            .map(|i| json!({"line": i, "blob": format!("{i}{}", "x".repeat(300))}))
+            .collect();
+        let mut crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(4, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(
+            !result.strategy_info.starts_with("ccr_backed:"),
+            "{}",
+            result.strategy_info
+        );
+        for text in result.compacted.iter().chain([&result.dropped_summary]) {
+            for hash in marker_hashes(text) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn blobs_of_a_column_settled_back_to_json_are_not_stored() {
+        // `rec` mixes arrays of records holding blobs with an empty array,
+        // so it stays a json column and its blobs stay inline; the blobs
+        // staged while trying it as a table must not reach the store.
+        let rows: Vec<Value> = (0..12)
+            .map(|i| {
+                let rec = if i == 0 {
+                    json!([])
+                } else {
+                    json!([{"k": 1, "blob": format!("{i}{}", "y".repeat(300))},
+                           {"k": 2, "blob": format!("{i}{}", "z".repeat(300))}])
+                };
+                json!({"id": i, "status": "ok", "rec": rec})
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        let table = result.compacted.expect("the table ships");
+        assert!(
+            table.contains(&"y".repeat(300)),
+            "blobs stay inline: {table}"
+        );
+        let referenced: std::collections::HashSet<String> =
+            marker_hashes(&table).into_iter().collect();
+        assert_eq!(
+            crusher.ccr_store().unwrap().len(),
+            referenced.len(),
+            "{table}"
+        );
     }
 
     #[test]
