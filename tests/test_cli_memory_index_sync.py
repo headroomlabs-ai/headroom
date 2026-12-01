@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -390,18 +390,23 @@ def test_clear_all_search_indexes_sqlite_vec_missing_returns_false(tmp_path):
 
 
 def test_reindex_replaces_stale_entries_with_current_memories(tmp_path):
-    """Records beyond the first page remain represented in rebuilt FTS."""
+    """Reindex replaces outdated text and fills missing entries."""
     db_path = tmp_path / "memory.db"
     store = SQLiteMemoryStore(str(db_path))
     memories = [_make_memory(f"id-{i}", f"content {i}") for i in range(5)]
+    memories[0].content = "current rollout"
     for memory in memories:
         asyncio.run(store.save(memory))
-    _seed_fts(db_path, memories[:2])
+    _seed_fts(db_path, [_make_memory(memories[0].id, "outdated rollout"), memories[1]])
+    fts = FTS5TextIndex(db_path)
+    assert [hit.memory_id for hit in fts.search("outdated")] == [memories[0].id]
 
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 0, result.output
     assert _fts_ids(db_path) == {memory.id for memory in memories}
+    assert not fts.search("outdated")
+    assert [hit.memory_id for hit in fts.search("current")] == [memories[0].id]
     assert "Re-indexed 5/5 memories" in result.output
 
 
@@ -561,6 +566,25 @@ def test_reindex_empty_store_indexes_nothing_and_succeeds(tmp_path):
     assert result.exit_code == 0, result.output
     assert _fts_ids(db_path) == set()
     assert "Re-indexed 0/0 memories" in result.output
+
+
+def test_reindex_preserves_utc_order_for_tied_matches(tmp_path):
+    db_path = tmp_path / "memory.db"
+    store = SQLiteMemoryStore(str(db_path))
+    earlier = _make_memory("alpha", "rollout alpha")
+    earlier.created_at = datetime(2026, 1, 1, 12, tzinfo=timezone(timedelta(hours=2)))
+    later = _make_memory("bravo", "rollout bravo")
+    later.created_at = datetime(2026, 1, 1, 11, tzinfo=timezone.utc)
+    for memory in (later, earlier):
+        asyncio.run(store.save(memory))
+    _seed_fts(db_path, [earlier, later])
+    fts = FTS5TextIndex(db_path)
+    assert [hit.memory_id for hit in fts.search("rollout", k=1)] == [earlier.id]
+
+    result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
+
+    assert result.exit_code == 0, result.output
+    assert [hit.memory_id for hit in fts.search("rollout", k=1)] == [earlier.id]
 
 
 def test_failed_reindex_preserves_previous_search_results(tmp_path, monkeypatch):
