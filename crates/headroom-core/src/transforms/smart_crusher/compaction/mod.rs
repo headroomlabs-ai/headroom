@@ -35,7 +35,7 @@ pub use classifier::{classify_cell, CellClass, ClassifyConfig};
 pub use compactor::{compact, compact_with_store, CompactConfig};
 pub use formatter::{CsvSchemaFormatter, Formatter, JsonFormatter, MarkdownKvFormatter};
 pub use ir::{Bucket, CellValue, Compaction, FieldSpec, OpaqueKind, Row, Schema};
-pub use unique_keys::keys_are_unique;
+pub use unique_keys::{keys_are_unique, parses_faithfully, SERDE_PRIVATE_PREFIX};
 use verify::decodes_to_with_ccr;
 pub use verify::{decode, decodes_to, same_json};
 pub use walker::{

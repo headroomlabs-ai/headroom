@@ -59,6 +59,10 @@ NULL_TOKEN = "null"
 
 #: Substrings that mark removed or offloaded content (see the grammar).
 REMOVAL_MARKERS = ("<<ccr:", "__dropped:", "_ccr_dropped", "Retrieve more: hash=")
+#: Object keys serde_json (arbitrary_precision) reads as numbers or raw values;
+#: text holding one is rejected so the Rust and Python decoders agree.
+SERDE_PRIVATE_PREFIX = "$serde_json::private::"
+
 
 # Resource bounds, equal to the Rust decoder's (``verify.rs``).
 MAX_TEXT_BYTES = 64 << 20
@@ -445,7 +449,7 @@ def _decode(text: str) -> list[dict[str, Any]] | None:
         size = len(text.encode("utf-8"))
     except UnicodeEncodeError:  # lone surrogates: not text a render can hold
         return None
-    if size > MAX_TEXT_BYTES or contains_removal_marker(text):
+    if size > MAX_TEXT_BYTES or contains_removal_marker(text) or SERDE_PRIVATE_PREFIX in text:
         return None
     try:
         rows, end = _Decoder(size).render(text, 0, 0)

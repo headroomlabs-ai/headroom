@@ -95,6 +95,11 @@ fn decode_inner(text: &str, ccr: Option<CcrResolver<'_>>) -> Option<Vec<Value>> 
     if text.len() > MAX_TEXT_BYTES {
         return None;
     }
+    // serde_json reads these keys as numbers or raw values, Python as
+    // object keys; the two decoders could not agree on such text.
+    if text.contains(super::unique_keys::SERDE_PRIVATE_PREFIX) {
+        return None;
+    }
     let skip_ccr = ccr.is_some();
     if REMOVAL_MARKERS
         .iter()
@@ -744,6 +749,18 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(decode(&text), None);
         assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn serde_private_keys_are_rejected() {
+        // With arbitrary_precision, serde_json reads these objects as a
+        // number or raw value; Python reads an object.
+        for cell in [
+            r#"{""$serde_json::private::Number"":""1""}"#,
+            r#"{""$serde_json::private::RawValue"":""[1]""}"#,
+        ] {
+            assert_eq!(decode(&format!("[1]{{v:json}}\n\"{cell}\"\n")), None);
+        }
     }
 
     #[test]

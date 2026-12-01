@@ -29,3 +29,22 @@ def test_no_legend_for_a_column_whose_name_holds_an_equals_sign() -> None:
     factored = factor_values(block)
     assert "@a=b=" not in factored
     assert expand_compacted(factored) == records
+
+
+SERDE_NUMBER = '{""$serde_json::private::Number"":""1""}'
+
+
+def test_serde_private_keys_are_rejected() -> None:
+    # serde_json (arbitrary_precision) reads these objects as a number or raw
+    # value, Python as an object: the two decoders cannot agree on them.
+    assert expand_compacted(f'[1]{{v:json}}\n"{SERDE_NUMBER}"\n') is None
+    raw = '{""$serde_json::private::RawValue"":""[1]""}'
+    assert expand_compacted(f'[1]{{v:json}}\n"{raw}"\n') is None
+
+
+def test_input_with_serde_private_keys_is_not_labelled_lossless() -> None:
+    # Parsing collapses such an object into a number, so a render of the
+    # parsed value would "decode exactly" to something that is not the input.
+    records = [{"id": i, "v": {"$serde_json::private::Number": "1"}} for i in range(40)]
+    result = SmartCrusher().crush_array_json(json.dumps(records))
+    assert not (result.get("strategy_info") or "").startswith("lossless:")

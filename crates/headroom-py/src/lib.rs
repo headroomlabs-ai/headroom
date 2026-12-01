@@ -20,7 +20,7 @@ use headroom_core::signals::{
 };
 use headroom_core::transforms::pipeline::JsonMinifier;
 use headroom_core::transforms::smart_crusher::compaction::{
-    ClassifyConfig, CompactConfig, DocumentCompactor,
+    ClassifyConfig, CompactConfig, DocumentCompactor, SERDE_PRIVATE_PREFIX,
 };
 use headroom_core::transforms::smart_crusher::{
     CrushResult as RustCrushResult, SmartCrusher as RustSmartCrusher,
@@ -862,6 +862,18 @@ impl PySmartCrusher {
         let query = query.to_string();
         let (kept_json, ccr_hash, dropped_summary, strategy_info, compacted, compaction_kind) = py
             .detach(|| {
+                // serde_json reads `$serde_json::private::*` keys as numbers
+                // or raw values; leave such input as it is.
+                if items_json.contains(SERDE_PRIVATE_PREFIX) {
+                    return (
+                        items_json.clone(),
+                        None,
+                        String::new(),
+                        "skip:serde_private_keys".to_string(),
+                        None,
+                        None,
+                    );
+                }
                 let parsed: serde_json::Value = serde_json::from_str(&items_json)
                     .unwrap_or_else(|e| panic!("items_json must be JSON: {e}"));
                 let items = match parsed {
@@ -909,6 +921,9 @@ impl PySmartCrusher {
         // re-serialize. None of it touches Python; release the GIL.
         let doc_json = doc_json.to_string();
         py.detach(|| {
+            if doc_json.contains(SERDE_PRIVATE_PREFIX) {
+                return doc_json; // parsing would not keep what it says
+            }
             let parsed: serde_json::Value = serde_json::from_str(&doc_json)
                 .unwrap_or_else(|e| panic!("doc_json must be JSON: {e}"));
             let mut dc = DocumentCompactor::new().with_config(CompactConfig {

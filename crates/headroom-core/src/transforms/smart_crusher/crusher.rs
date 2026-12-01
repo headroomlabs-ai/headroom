@@ -484,6 +484,11 @@ impl SmartCrusher {
         bias: f64,
         prose_hook: Option<&ProseHook<'_>>,
     ) -> (String, bool, String) {
+        // serde_json reads `$serde_json::private::*` keys as numbers or raw
+        // values, so the parsed value would not be the text: leave it alone.
+        if content.contains(super::compaction::SERDE_PRIVATE_PREFIX) {
+            return (content.to_string(), false, String::new());
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(content) else {
             return (content.to_string(), false, String::new());
         };
@@ -2377,6 +2382,19 @@ mod tests {
         assert_eq!(result.strategy_info, "lossless:buckets");
         let text = result.compacted.expect("buckets ship");
         assert!(super::super::compaction::decodes_to(&text, &items));
+    }
+
+    #[test]
+    fn serde_private_keys_in_the_input_are_left_alone() {
+        // serde_json (arbitrary_precision) parses this object as the number
+        // 1, so any rewrite of the parsed value would drop the object.
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"v":{{"$serde_json::private::Number":"1"}}}}"#))
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
     }
 
     #[test]
