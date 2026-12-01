@@ -897,52 +897,73 @@ mod prefilter {
     }
 }
 
-/// True when `sample` has a real PHP open tag: `<?php` opening the file or a
-/// line, not `<?php` quoted inside other code (`const tag = "<?php";`).
-fn has_php_open_tag(sample: &str) -> bool {
+fn php_open_tag() -> &'static regex::Regex {
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     TAG.get_or_init(|| regex::Regex::new(r"(?m)^\x{feff}?<\?php(?:\s|$)").expect("valid regex"))
-        .is_match(sample)
 }
 
-/// A recognized language without a linked grammar whose own marker is
-/// present: a real `<?php` open tag, a C# `using X;` directive or
-/// auto-property (`get; set;`), or a bash/sh/zsh shebang opening the input.
-/// The caller lets it win only when no linked grammar parses the sample
-/// cleanly, so a marker quoted inside well-formed code does not count.
-fn unambiguous_unlinked_language(
+/// A recognized language without a linked grammar whose own marker is in
+/// `sample`, with the byte offsets of each marker occurrence: a `<?php` open
+/// tag opening the file or a line, or a C# `using X;` directive or
+/// auto-property (`get; set;`). Bash is decided earlier, by its shebang.
+fn unlinked_language_marker(
     sample: &str,
     candidates: &[(CodeLanguage, i64)],
-) -> Option<CodeLanguage> {
-    let pattern = |lang: CodeLanguage, i: usize| {
-        prefilter::patterns()
-            .iter()
-            .find(|(l, _)| *l == lang)
-            .map(|(_, p)| &p[i])
-            .expect("prefilter table covers every unlinked language")
-    };
+) -> Option<(CodeLanguage, Vec<usize>)> {
     let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
-    if has(CodeLanguage::Php) && has_php_open_tag(sample) {
-        return Some(CodeLanguage::Php);
+    // Offset of the first non-blank character of each match.
+    let starts = |re: &regex::Regex| -> Vec<usize> {
+        re.find_iter(sample)
+            .map(|m| m.start() + (m.as_str().len() - m.as_str().trim_start().len()))
+            .collect()
+    };
+    if has(CodeLanguage::Php) {
+        let at = starts(php_open_tag());
+        if !at.is_empty() {
+            return Some((CodeLanguage::Php, at));
+        }
     }
-    if has(CodeLanguage::Csharp)
-        && (pattern(CodeLanguage::Csharp, 0).is_match(sample)
-            || pattern(CodeLanguage::Csharp, 3).is_match(sample))
-    {
-        return Some(CodeLanguage::Csharp);
+    if has(CodeLanguage::Csharp) {
+        let csharp = prefilter::patterns()
+            .iter()
+            .find(|(l, _)| *l == CodeLanguage::Csharp)
+            .map(|(_, p)| p)
+            .expect("prefilter table covers C#");
+        let mut at = starts(&csharp[0]);
+        at.extend(starts(&csharp[3]));
+        if !at.is_empty() {
+            return Some((CodeLanguage::Csharp, at));
+        }
     }
+    None
+}
+
+/// True when the input opens with a bash/sh/zsh shebang: an explicit
+/// interpreter declaration, decisive whatever else parses the body.
+fn opens_with_shell_shebang(sample: &str) -> bool {
     let first_line = sample
         .trim_start_matches('\u{feff}')
         .lines()
         .next()
         .unwrap_or("");
-    if has(CodeLanguage::Bash)
-        && first_line.starts_with("#!")
-        && pattern(CodeLanguage::Bash, 0).is_match(first_line)
-    {
-        return Some(CodeLanguage::Bash);
+    first_line.starts_with("#!")
+        && prefilter::patterns()
+            .iter()
+            .find(|(l, _)| *l == CodeLanguage::Bash)
+            .is_some_and(|(_, p)| p[0].is_match(first_line))
+}
+
+/// True when byte `pos` lies inside a string or comment node of `root`.
+fn inside_string_or_comment(root: Node, pos: usize) -> bool {
+    let mut node = root.descendant_for_byte_range(pos, pos + 1);
+    while let Some(n) = node {
+        let kind = n.kind();
+        if kind.contains("string") || kind.contains("comment") {
+            return true;
+        }
+        node = n.parent();
     }
-    None
+    false
 }
 
 /// Detect the language of `code`. Mirrors `detect_language`: regex prefilter
@@ -1019,8 +1040,16 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
     }
 
+    // Bash has no linked grammar; a shebang naming it decides, even when
+    // the body also parses as another language (bare commands are valid
+    // JavaScript statements).
+    if get(&candidates, CodeLanguage::Bash).is_some_and(|s| s > 0)
+        && opens_with_shell_shebang(&sample)
+    {
+        return (CodeLanguage::Bash, 1.0);
+    }
     // Checked against the parse phase below (see the marker check there).
-    let marker = unambiguous_unlinked_language(&sample, &candidates);
+    let marker = unlinked_language_marker(&sample, &candidates);
 
     // Phase 2: tree-sitter, fewest errors then most top-level children.
     // The remaining grammar-less candidates are skipped, as the reference
@@ -1029,6 +1058,7 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     let mut best_lang = CodeLanguage::Unknown;
     let mut min_errors = i64::MAX;
     let mut best_node_count: i64 = 0;
+    let mut best_tree = None;
 
     // Sort candidates by score desc, stable (preserves enum order on ties).
     let mut sorted_candidates = candidates.clone();
@@ -1048,15 +1078,21 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
             min_errors = error_count;
             best_lang = *lang;
             best_node_count = node_count;
+            best_tree = Some(tree);
         }
     }
 
-    // C#, PHP and Bash have no linked grammar, so the race above cannot
-    // weigh them and a competing grammar would win (PHP read as JavaScript,
-    // C# as Java). Their marker wins unless a linked grammar parses the
-    // sample cleanly, as it does when the marker is only quoted text.
-    if let Some(lang) = marker {
-        if best_lang == CodeLanguage::Unknown || min_errors > 0 {
+    // C# and PHP have no linked grammar, so the race above cannot weigh
+    // them and a competing grammar would win (PHP read as JavaScript, C# as
+    // Java, which also accepts `using System;`). Their marker wins unless
+    // every occurrence is quoted text (a string or comment) in the winning
+    // grammar's parse. A clean parse alone does not identify the language.
+    if let Some((lang, at)) = marker {
+        let quoted = best_tree.as_ref().is_some_and(|t: &Tree| {
+            at.iter()
+                .all(|&pos| inside_string_or_comment(t.root_node(), pos))
+        });
+        if !quoted {
             return (lang, 1.0);
         }
     }
@@ -3639,6 +3675,60 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // A shebang only counts at the very start of the input.
         let sh = "#!/bin/bash\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n";
         assert_eq!(detect_language(sh), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
+    fn unlinked_languages_that_also_parse_cleanly_elsewhere_pass_through() {
+        // Bare shell commands are valid JavaScript expression statements and
+        // `using System;` is a valid Java declaration, but a JavaScript or
+        // Java rewrite would corrupt them (a `//` marker is not a Bash
+        // comment). The reference labels both bash / csharp too.
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        let sh = format!(
+            "#!/bin/bash\nfunction diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        );
+        let calls: String = (0..12)
+            .map(|i| format!("        Console.WriteLine(\"line {i}\");\n"))
+            .collect();
+        let cs = format!(
+            "using System;\n\npublic class Greeter {{\n    public void Run() {{\n{calls}    }}\n}}\n"
+        );
+        for (code, lang) in [(&sh, CodeLanguage::Bash), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code.as_str()));
+        }
+    }
+
+    #[test]
+    fn bash_without_a_shebang_and_c_follow_the_reference() {
+        // Shell functions without a shebang are not rewritten; the
+        // reference (which labels this PHP) is no guide here, so the Rust
+        // port must at least not corrupt it.
+        let cmds: String = (0..12).map(|i| format!("  echo step{i};\n")).collect();
+        let sh = format!(
+            "function diagnostics() {{\n  pwd;\n{cmds}}}\n\nfunction report() {{\n{cmds}}}\n"
+        );
+        assert_eq!(eager().compress(&sh).compressed, sh);
+        // C is compressed by a C-family grammar (the reference may pick
+        // C++, which accepts it), never by an unrelated one.
+        let body: String = (0..12)
+            .map(|i| format!("    total += values[{i}] * {i};\n"))
+            .collect();
+        let c: String = std::iter::once("#include <stdio.h>\n\n".to_string())
+            .chain((0..3).map(|k| {
+                format!("static int sum{k}(const int *values) {{\n    int total = 0;\n{body}    return total;\n}}\n\n")
+            }))
+            .collect();
+        assert!(matches!(
+            detect_language(&c).0,
+            CodeLanguage::C | CodeLanguage::Cpp
+        ));
+        let r = eager().compress(&c);
+        assert!(r.syntax_valid && r.compressed != c);
     }
 
     #[test]
