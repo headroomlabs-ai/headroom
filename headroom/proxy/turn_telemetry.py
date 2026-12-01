@@ -15,8 +15,10 @@ is answering. Nothing here runs on the request path beyond creating the
 capture and queueing that job. The beacon picks the result up when the outcome
 is folded; a turn whose job has not finished by then is counted as dropped,
 never waited for. A request no body was forwarded for (a response-cache hit, a
-translated backend) or whose body is past the read limit is counted as
-skipped: there was nothing to describe, which is not a failure to.
+translated backend) is counted as skipped: there was nothing to describe, which
+is not a failure to. A body over the size compression stops at never gets
+here, because the handlers send it through the plain passthrough; the size
+check below is a backstop for a caller that does not.
 
 Every entry point is a no-op when the beacon is off.
 """
