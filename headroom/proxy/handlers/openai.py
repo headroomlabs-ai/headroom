@@ -5208,6 +5208,18 @@ class OpenAIHandlerMixin:
             if _th_raw_saved is not None:
                 tokens_saved = net_hook_tool_saving(_th_raw_saved, tags, _th_saved)
 
+        # The client re-sends the raw transcript every turn, so this diff is
+        # the conversation's running total: the funnel prices only its growth as
+        # fresh input.
+        _savings_key = getattr(openai_prefix_tracker, "savings_key", None)
+        chat_conversation_key = (
+            f"openai-chat:{_savings_key}" if isinstance(_savings_key, str) else None
+        )
+        # None on a turn that was not compressed, so it does not reset the total.
+        chat_conversation_saved = (
+            max(0, original_tokens - optimized_tokens) if _decision.should_compress else None
+        )
+
         # Compatibility shim: GPT-5 / o-series chat models REJECT the legacy
         # `max_tokens` ("Unsupported parameter … Use 'max_completion_tokens'
         # instead"); gpt-4o/4.1 accept `max_completion_tokens` too. openai-
@@ -5329,6 +5341,8 @@ class OpenAIHandlerMixin:
                         optimized_messages=optimized_messages,
                         original_messages=original_client_messages,
                         backend=request_backend,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 else:
                     # Non-streaming: use send_openai_message() → JSON
@@ -5606,6 +5620,8 @@ class OpenAIHandlerMixin:
                             if getattr(self.config, "log_full_messages", False)
                             else None,
                             client=client,
+                            conversation_key=chat_conversation_key,
+                            conversation_tokens_saved=chat_conversation_saved,
                         )
                     )
 
@@ -5698,6 +5714,8 @@ class OpenAIHandlerMixin:
                     prefix_tracker=openai_prefix_tracker,
                     original_messages=original_client_messages,
                     outcome_provider=openai_chat_outcome_provider,
+                    conversation_key=chat_conversation_key,
+                    conversation_tokens_saved=chat_conversation_saved,
                 )
 
             async def _direct_chat_turn() -> Response:
@@ -6239,6 +6257,8 @@ class OpenAIHandlerMixin:
                         if getattr(self.config, "log_full_messages", False)
                         else None,
                         client=client,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 )
 

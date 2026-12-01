@@ -893,9 +893,8 @@ class StreamingMixin:
         waste_signals: dict[str, int] | None = None,
         status_code: int = 200,
         # Set only by paths whose ``tokens_saved`` is the CONVERSATION's
-        # running total rather than this turn's -- OpenAI ``/v1/responses``,
-        # which re-sends and recompresses the whole transcript every turn.
-        # See ``conversation_savings``.
+        # running total rather than this turn's: every handler that receives
+        # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
@@ -2191,6 +2190,8 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2452,6 +2453,8 @@ class StreamingMixin:
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
@@ -2479,6 +2482,8 @@ class StreamingMixin:
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -2692,6 +2697,8 @@ class StreamingMixin:
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,
                     waste_signals=waste_signals,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
