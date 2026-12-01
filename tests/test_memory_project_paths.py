@@ -18,6 +18,7 @@ from headroom.memory.storage_router import (
     MemoryStorageMode,
     ProjectResolver,
     RequestContext,
+    extract_system_prompt,
 )
 from headroom.providers.codex.project_context import CodexProjectContextResolver
 
@@ -50,6 +51,26 @@ def test_relative_prompt_candidate_does_not_mask_absolute_fallback(prompt: str) 
     resolver = ProjectResolver()
     expected = resolver.resolve(_context(headers={"x-headroom-cwd": "/work/valid"}))
     context = RequestContext(headers={}, system_prompt=prompt, base_user_id="test")
+    assert resolver.resolve(context) == expected
+
+
+@pytest.mark.parametrize("fallback", ["line", "block"])
+def test_prompt_resolution_skips_a_candidate_with_unencodable_native_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: str
+) -> None:
+    bad, good = str(tmp_path / "bad-link"), str(tmp_path / "good")
+    resolver = ProjectResolver()
+    expected = resolver.resolve(_context(project_root_override=good))
+    native_realpath = os.path.realpath
+    native_path = SimpleNamespace(
+        realpath=lambda path: bad + "\udcff" if path == bad else native_realpath(path),
+        basename=os.path.basename,
+    )
+    monkeypatch.setattr(
+        storage_router, "os", SimpleNamespace(name=os.name, sep=os.sep, path=native_path)
+    )
+    tail = f"cwd: {good}" if fallback == "line" else f"<cwd>{good}</cwd>"
+    context = RequestContext(headers={}, system_prompt=f"cwd: {bad}\n{tail}", base_user_id="test")
     assert resolver.resolve(context) == expected
 
 
@@ -164,18 +185,22 @@ def test_posix_client_on_windows_never_resolves_against_proxy_filesystem(
 
 @pytest.mark.parametrize("relative_header", ["./repo", "C:repo", "%2E%2Frepo"])
 @pytest.mark.parametrize("pinned_matches", [False, True])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.windows_newline
 def test_codex_relative_header_uses_exact_turn_metadata_and_checks_pin(
-    tmp_path: Path, relative_header: str, pinned_matches: bool
+    tmp_path: Path, relative_header: str, pinned_matches: bool, line_ending: str
 ) -> None:
     state = tmp_path / "codex-state"
     state.mkdir()
     project = tmp_path / "repo"
     project.mkdir()
     rollout = state / "rollout.jsonl"
-    rollout.write_text(
-        json.dumps({"type": "turn_context", "payload": {"turn_id": "turn", "cwd": str(project)}})
-        + "\n"
-    )
+    # Write the selected wire bytes directly: platform newline translation
+    # must not decide which rollout format this resolver regression covers.
+    payload = {"type": "turn_context", "payload": {"turn_id": "turn", "cwd": str(project)}}
+    raw_rollout = (json.dumps(payload) + line_ending).encode("utf-8")
+    rollout.write_bytes(raw_rollout)
+    assert rollout.read_bytes() == raw_rollout
     with sqlite3.connect(state / "state_5.sqlite") as connection:
         connection.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)")
         connection.execute("INSERT INTO threads VALUES (?, ?)", ("thread", str(rollout)))
@@ -193,3 +218,75 @@ def test_codex_relative_header_uses_exact_turn_metadata_and_checks_pin(
         assert result.cwd is None
         assert result.project_key is None
         assert result.reason == "project_mismatch"
+
+
+def test_prompt_extraction_does_not_probe_filesystem_before_operator_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def native_realpath(path: str) -> str:
+        calls.append(path)
+        assert path == r"C:\work\operator", "Client metadata must not probe a remote filesystem"
+        return ntpath.normpath(path)
+
+    monkeypatch.setattr(
+        storage_router,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            sep="\\",
+            path=SimpleNamespace(
+                realpath=native_realpath, basename=ntpath.basename, isabs=ntpath.isabs
+            ),
+        ),
+    )
+    prompt = extract_system_prompt(
+        {
+            "system": r"cwd: \\server\share\repo",
+            "messages": [{"role": "user", "content": "new turn"}],
+        }
+    )
+    assert calls == []
+    resolved = ProjectResolver().resolve(
+        RequestContext(
+            headers={},
+            system_prompt=prompt,
+            base_user_id="test",
+            project_root_override=r"C:\work\operator",
+        )
+    )
+    assert resolved is not None
+    assert resolved[1] == "operator"
+    assert calls == [r"C:\work\operator"]
+
+
+@pytest.mark.parametrize("source", ["header", "prompt"])
+def test_unc_client_metadata_is_lexical_on_windows(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    def unexpected_realpath(path: str) -> str:
+        pytest.fail(f"Untrusted UNC metadata must not access the filesystem: {path}")
+
+    monkeypatch.setattr(
+        storage_router,
+        "os",
+        SimpleNamespace(
+            name="nt",
+            sep="\\",
+            path=SimpleNamespace(
+                realpath=unexpected_realpath, basename=ntpath.basename, isabs=ntpath.isabs
+            ),
+        ),
+    )
+    identities = []
+    for cwd in (r"\\server\share\repo", "//server/share/repo/"):
+        context = (
+            _context(headers={"x-headroom-cwd": cwd})
+            if source == "header"
+            else RequestContext(headers={}, system_prompt=f"cwd: {cwd}", base_user_id="test")
+        )
+        identities.append(ProjectResolver().resolve(context))
+    assert identities[0] is not None
+    assert identities[0][1] == "repo"
+    assert identities[0] == identities[1]

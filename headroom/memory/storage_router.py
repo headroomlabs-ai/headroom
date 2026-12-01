@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import ntpath
 import os
 import posixpath
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -189,8 +190,7 @@ class ProjectResolver:
                 return ident
 
         # Tier 4: parse client working-directory context from the system prompt.
-        sys_cwd = self._extract_cwd_from_system_prompt(ctx.system_prompt)
-        if sys_cwd:
+        for sys_cwd in self._iter_cwd_candidates(ctx.system_prompt):
             ident = self._identity_from_cwd(sys_cwd, reject_relative=True)
             if ident is not None:
                 return ident
@@ -215,8 +215,21 @@ class ProjectResolver:
     def _extract_cwd_from_system_prompt(
         cls, system_prompt: str, *, allow_cwd_block: bool = True
     ) -> str | None:
+        # Extraction runs before project precedence is applied. It must not
+        # probe a client path (notably a Windows network share).
+        return next(
+            (
+                cwd
+                for cwd in cls._iter_cwd_candidates(system_prompt, allow_cwd_block=allow_cwd_block)
+                if cls._is_usable_client_cwd(cwd)
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _iter_cwd_candidates(system_prompt: str, *, allow_cwd_block: bool = True) -> Iterator[str]:
         if not system_prompt:
-            return None
+            return
         for prefix in _CWD_PREFIXES:
             for raw_line in system_prompt.split("\n"):
                 line = raw_line.strip()
@@ -225,8 +238,8 @@ class ProjectResolver:
                 if not line.startswith(prefix):
                     continue
                 chunk = line[len(prefix) :].strip()
-                if chunk and cls._identity_from_cwd(chunk, reject_relative=True) is not None:
-                    return chunk
+                if chunk:
+                    yield chunk
         if allow_cwd_block:
             block_start = system_prompt.find("<cwd>")
             while block_start >= 0:
@@ -235,10 +248,19 @@ class ProjectResolver:
                 if block_end < 0:
                     break
                 chunk = system_prompt[block_start:block_end].strip()
-                if chunk and cls._identity_from_cwd(chunk, reject_relative=True) is not None:
-                    return chunk
+                if chunk:
+                    yield chunk
                 block_start = system_prompt.find("<cwd>", block_end + len("</cwd>"))
-        return None
+
+    @classmethod
+    def _is_usable_client_cwd(cls, cwd: str) -> bool:
+        if not (posixpath.isabs(cwd) or cls._is_windows_absolute(cwd)):
+            return False
+        try:
+            cwd.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
 
     @staticmethod
     def _is_windows_absolute(path: str) -> bool:
@@ -305,27 +327,34 @@ class ProjectResolver:
         # and system-prompt tiers.
         windows_absolute = cls._is_windows_absolute(cwd)
         posix_absolute = posixpath.isabs(cwd)
-        if reject_relative and not posix_absolute and not windows_absolute:
+        if reject_relative and not cls._is_usable_client_cwd(cwd):
             return None
         # Only client metadata can be foreign. Operator overrides keep native
         # realpath and the existing key spelling, including relative paths,
         # symlinks and POSIX paths with two leading slashes. Classify client
         # syntax independently of the host (Windows 3.13 rejects '/home/...'
         # in os.path.isabs), and never resolve foreign paths on the proxy FS.
-        foreign_windows = reject_relative and windows_absolute and os.name != "nt"
+        # A client UNC path stays lexical even on Windows: realpath can open
+        # the remote share. Only the operator's native override may do that.
+        lexical_windows = (
+            reject_relative
+            and windows_absolute
+            and (os.name != "nt" or cwd.startswith(("\\\\", "//")))
+        )
         foreign_posix = (
             reject_relative and posix_absolute and not windows_absolute and os.name == "nt"
         )
-        if foreign_windows:
-            # Collapse backslashes to forward slashes so the same path
-            # yields the same key regardless of host separator style, and
-            # drop trailing separators (but keep the drive root / UNC root).
-            normalised = cwd.replace("\\", "/").rstrip("/")
+        if lexical_windows:
+            # Normalize client spelling without probing the filesystem. Keep
+            # the native Windows key's backslashes for UNC compatibility below.
+            normalised = ntpath.normpath(cwd).replace("\\", "/").rstrip("/")
             if normalised.endswith(":"):
                 normalised += "/"
             elif not normalised:
                 normalised = cwd
             basename = posixpath.basename(normalised) or "root"
+            if os.name == "nt":
+                normalised = normalised.replace("/", "\\")
         elif foreign_posix:
             normalised = posixpath.normpath(cwd)
             basename = posixpath.basename(normalised) or "root"
