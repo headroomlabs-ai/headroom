@@ -897,15 +897,26 @@ mod tests {
 
     #[test]
     fn many_ccr_cells_on_one_line_are_linear() {
-        let n = 60_000;
-        let cols: Vec<String> = (0..n).map(|i| format!("c{i}:string")).collect();
-        let cells = vec!["<<ccr:ab,x,1B>>"; n].join(",");
-        let text = format!("[1]{{{}}}\n{cells}\n", cols.join(","));
-        let resolve = |h: &str| (h == "ab").then(|| "v".to_string());
-        let start = std::time::Instant::now();
-        let rows = decode_with_ccr(&text, &resolve).expect("decodes");
-        assert_eq!(rows[0]["c7"], json!("v"));
-        assert!(start.elapsed().as_secs_f64() < 0.5, "{:?}", start.elapsed());
+        // Scaling, not wall time, so a slow or unoptimised build passes:
+        // eight times the cells must cost well under the 64x a quadratic
+        // scan tends to (best of three runs each). Measured: linear
+        // 10-11x, the old quadratic scan 32-46x, debug and release.
+        let time = |n: usize| {
+            let cols: Vec<String> = (0..n).map(|i| format!("c{i}:string")).collect();
+            let cells = vec!["<<ccr:ab,x,1B>>"; n].join(",");
+            let text = format!("[1]{{{}}}\n{cells}\n", cols.join(","));
+            let resolve = |h: &str| (h == "ab").then(|| "v".to_string());
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let rows = decode_with_ccr(&text, &resolve).expect("decodes");
+                    assert_eq!(rows[0]["c7"], json!("v"));
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (small, large) = (time(10_000), time(80_000));
+        assert!(large < 20.0 * small, "10k: {small:.3}s, 80k: {large:.3}s");
     }
 
     #[test]
