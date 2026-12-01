@@ -3350,23 +3350,61 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
     }
 
-    /// A source-code tool_result through the real live-zone dispatcher (the
-    /// route the proxy uses); true when it was rewritten.
-    fn live_zone_rewrites(code: &str) -> bool {
-        use crate::transforms::live_zone::{
-            compress_anthropic_live_zone, AuthMode, LiveZoneOutcome,
-        };
+    /// Send `code` as a tool_result through the real live-zone dispatcher
+    /// (the route the proxy uses).
+    fn live_zone_outcome(code: &str) -> crate::transforms::live_zone::LiveZoneOutcome {
+        use crate::transforms::live_zone::{compress_anthropic_live_zone, AuthMode};
         let body = serde_json::to_vec(&serde_json::json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 64,
             "messages": [{"role": "user", "content": [{
-                "type": "tool_result", "tool_use_id": "toolu_breaker", "content": code,
+                "type": "tool_result", "tool_use_id": "toolu_live", "content": code,
             }]}],
         }))
         .unwrap();
-        let outcome = compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
-            .expect("dispatcher accepts the body");
-        matches!(outcome, LiveZoneOutcome::Modified { .. })
+        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
+            .expect("dispatcher accepts the body")
+    }
+
+    #[test]
+    fn php_and_csharp_reach_the_code_compressor_and_pass_through_on_the_live_route() {
+        use crate::transforms::live_zone::{BlockAction, LiveZoneOutcome};
+        let php: String = std::iter::once("<?php\n".to_string())
+            .chain((0..30).map(|i| {
+                format!("function greet{i}($name) {{\n    $greeting = \"hello \" . $name;\n    return $greeting;\n}}\n\n")
+            }))
+            .collect();
+        let classes: String = (0..20)
+            .map(|i| {
+                format!(
+                    "    public class Greeter{i} {{\n        public int Value {{ get; set; }}\n        \
+                     public string Name {{ get; set; }}\n    }}\n"
+                )
+            })
+            .collect();
+        let cs = format!("using System;\nnamespace Example {{\n{classes}}}\n");
+        for (code, lang) in [(&php, CodeLanguage::Php), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code).0, lang);
+            match live_zone_outcome(code) {
+                LiveZoneOutcome::NoChange { manifest } => assert!(
+                    matches!(
+                        manifest.block_outcomes[0].action,
+                        BlockAction::NoCompressionApplied { ref content_type } if content_type == "source_code"
+                    ),
+                    "{lang:?}: {:?}",
+                    manifest.block_outcomes[0].action
+                ),
+                other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
+    }
+
+    /// True when the live-zone route rewrote `code`.
+    fn live_zone_rewrites(code: &str) -> bool {
+        matches!(
+            live_zone_outcome(code),
+            crate::transforms::live_zone::LiveZoneOutcome::Modified { .. }
+        )
     }
 
     fn long_typescript() -> String {
