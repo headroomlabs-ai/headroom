@@ -3321,3 +3321,24 @@ def test_string_tool_results_are_gated_in_every_compress_worker(
     router.apply(messages, _ChurnTokenizer(), protect_recent=0, protect_analysis_context=False)
 
     assert calls == [(True, ["lossless_log"])] * results
+
+
+def test_legacy_function_result_does_not_replay_an_ungated_cache_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ungated extraction of the same bytes is cached; the function result stays gated."""
+    router, prose, _ = _weak_fold_router(monkeypatch)
+    folded, _ = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+    kwargs = {"protect_recent": 0, "protect_analysis_context": False}
+
+    warm = router.apply(
+        [{"role": "assistant", "content": _WEAK_FOLD_HTML}], _ChurnTokenizer(), **kwargs
+    )
+    assert warm.messages[0]["content"] == prose  # the ungated entry is cached
+
+    result = router.apply(
+        [{"role": "function", "name": "render_page", "content": _WEAK_FOLD_HTML}],
+        _ChurnTokenizer(),
+        **kwargs,
+    )
+    assert result.messages[0]["content"] in (_WEAK_FOLD_HTML, folded)
