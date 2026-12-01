@@ -855,6 +855,18 @@ mod tests {
     }
 
     #[test]
+    fn json_cells_nest_at_most_max_json_depth() {
+        // MAX_JSON_DEPTH mirrors serde_json's recursion limit; Python
+        // enforces the same constant itself.
+        let nested = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+        assert!(matches!(
+            strict_json(&nested(MAX_JSON_DEPTH)),
+            Some(Some(_))
+        ));
+        assert_eq!(strict_json(&nested(MAX_JSON_DEPTH + 1)), Some(None));
+    }
+
+    #[test]
     fn ccr_cells_resolve_only_through_a_resolver() {
         let text = "[1]{id:int,blob:string}\n1,<<ccr:abc123,base64,2.0KB>>\n";
         assert_eq!(decode(text), None);
