@@ -98,52 +98,27 @@ fn every_returned_fold_round_trips_and_shrinks() {
 }
 
 #[test]
-fn terminal_output_keeps_its_lines_and_loses_its_escapes() {
-    for name in [
-        "155_progress_cr.json",
-        "093_pip_install_venv_tty.json",
-        "072_cargo_build_errors_color.json",
-    ] {
-        let (_, f) = fixtures().into_iter().find(|(n, _)| n == name).unwrap();
-        let input = f["input"].as_str().unwrap();
-        let out = TerminalText.normalize(input).expect(name);
-        assert!(!out.contains('\x1b'), "{name}");
-        assert!(
-            !out.split('\n')
-                .any(|l| l.trim_end_matches('\r').contains('\r')),
-            "{name}: a redraw survived"
-        );
-        assert_eq!(
-            out.matches('\n').count(),
-            input.matches('\n').count(),
-            "{name}"
-        );
-        assert_eq!(TerminalText.normalize(&out), None, "{name}: not idempotent");
-    }
-}
-
-#[test]
-fn a_progress_bar_keeps_only_its_final_frame() {
+fn colour_is_stripped_and_every_line_kept() {
     let (_, f) = fixtures()
         .into_iter()
-        .find(|(n, _)| n == "155_progress_cr.json")
+        .find(|(n, _)| n == "072_cargo_build_errors_color.json")
         .unwrap();
     let input = f["input"].as_str().unwrap();
     let out = TerminalText.normalize(input).unwrap();
-    for (raw, shown) in input.split('\n').zip(out.split('\n')) {
-        if let Some(last) = raw.rsplit('\r').find(|s| !s.is_empty()) {
-            assert!(
-                shown.starts_with(last),
-                "{shown:?} should start with {last:?}"
-            );
-        }
+    assert!(!out.contains('\x1b'));
+    assert_eq!(out.matches('\n').count(), input.matches('\n').count());
+    assert_eq!(TerminalText.normalize(&out), None, "not idempotent");
+}
+
+#[test]
+fn carriage_return_redraws_are_left_unchanged() {
+    // A bare `\r` (and erase-in-line) is never emulated: the same bytes
+    // also separate records, so the whole input passes through.
+    for name in ["155_progress_cr.json", "093_pip_install_venv_tty.json"] {
+        let (_, f) = fixtures().into_iter().find(|(n, _)| n == name).unwrap();
+        let input = f["input"].as_str().unwrap();
+        assert_eq!(TerminalText.normalize(input), None, "{name}");
     }
-    assert!(
-        out.len() * 4 < input.len(),
-        "{} -> {}",
-        input.len(),
-        out.len()
-    );
 }
 
 fn line() -> impl Strategy<Value = String> {

@@ -2,46 +2,39 @@
 //!
 //! Tool output captured from a TTY carries presentation bytes the model
 //! pays for and cannot see on a real terminal: colour (SGR), window-title
-//! OSC strings, cursor-visibility toggles, and progress bars that redraw
-//! the same line with `\r` hundreds of times. This reformat removes them.
+//! OSC strings and cursor-visibility toggles. This reformat removes them.
 //!
 //! # Contract: the terminal-visible text is identical
 //!
-//! The output is exactly the text a terminal would display for the
-//! input, line by line. That is a normalisation, not a byte-exact
-//! inverse: colour and redraw history are gone. Anything whose visible
-//! effect is not fully modelled here makes the whole input pass through
-//! unchanged instead of being guessed at:
+//! The output is the input with invisible escape sequences removed and
+//! every other byte kept in place. Colour is gone; no visible character
+//! is moved, merged or overwritten. Anything whose visible effect is not
+//! a plain removal makes the whole input pass through unchanged:
 //!
 //! - Removed (invisible): SGR `ESC[…m`, OSC strings whose payload is
-//!   never printed (`ESC]0;title BEL`, see `INVISIBLE_OSC`), cursor show/hide and bracketed-paste
-//!   mode toggles (`ESC[?25l`, `ESC[?2004h`), `ESC(B`.
-//! - Emulated on a one-line screen: `\r` (cursor to column 0), backspace,
-//!   and erase-in-line `ESC[K` / `ESC[1K` / `ESC[2K`. The visible line is
-//!   what remains after every overwrite: `10%\r50%\r100%` → `100%`. A
-//!   bare `\r` counts as a redraw only when the text it overwrites has the
-//!   same shape (see `redraws_only`); `alpha record\rbeta record!` may be
-//!   records separated by `\r`, so that line declines.
-//! - Declined (input returned unchanged): cursor movement, erase-display,
-//!   alternate screen, other private modes, every other OSC (OSC 8
-//!   hyperlinks carry a target that is information, Kitty's OSC 66 prints
-//!   its text), other charsets, NUL, a bare BEL, DEL (data separators in
-//!   `-z` / `-print0` output), vertical
-//!   tab / form feed, and any unterminated escape. A line that needs
-//!   overwrite emulation is also declined if it holds a tab or a non-ASCII
-//!   character, whose column widths this module does not model — except
-//!   for what precedes a `\r` + erase-line, which can never show.
+//!   never printed (`ESC]0;title BEL`, see `INVISIBLE_OSC`), cursor
+//!   show/hide and bracketed-paste mode toggles (`ESC[?25l`,
+//!   `ESC[?2004h`), `ESC(B`.
+//! - Declined (input returned unchanged): a bare `\r`, backspace and
+//!   erase-in-line (`ESC[K`, `ESC[1K`, `ESC[2K`). These are not emulated
+//!   as redraws: a bare `\r` also separates records (classic Mac line
+//!   endings, a file read as is), and records of the same shape
+//!   (`record 111\rrecord 222`) look exactly like a progress counter, so
+//!   collapsing them would lose data with no copy to recover it from.
+//! - Also declined: cursor movement, erase-display, alternate screen,
+//!   other private modes, every other OSC (OSC 8 hyperlinks carry a
+//!   target that is information, Kitty's OSC 66 prints its text), other
+//!   charsets, NUL, a bare BEL, DEL (data separators in `-z` / `-print0`
+//!   output), vertical tab / form feed, and any unterminated escape.
 //!
 //! A `\r` immediately before `\n` (or at the end of the text) is a CRLF
-//! line ending, not a redraw: it is kept byte-for-byte, so CRLF output
-//! (HTTP headers, Windows files) is untouched.
+//! line ending: it is kept byte-for-byte, so CRLF output (HTTP headers,
+//! Windows files) is untouched.
 //!
 //! # Known limits
 //!
-//! The screen is taken as unbounded in width: captured tool output has no
-//! terminal width, so `\r` and erase act on the whole logical line, not
-//! on its last wrapped row. Text written under SGR 8 (conceal) is kept,
-//! although a terminal hides it: that leaks text, it never loses it.
+//! Text written under SGR 8 (conceal) is kept, although a terminal hides
+//! it: that leaks text, it never loses it.
 //!
 //! The contract is about what a terminal shows. Output where the escape
 //! bytes themselves are the subject (an agent testing its own colour
@@ -56,8 +49,6 @@ use crate::transforms::ContentType;
 const NAME: &str = "terminal_text";
 
 const ESC: char = '\x1b';
-/// Erase-to-start sequences one line may hold before it is declined.
-const MAX_ERASE_TO_START: usize = 64;
 const BEL: char = '\x07';
 
 /// See the module docs.
@@ -97,7 +88,7 @@ impl ReformatTransform for TerminalText {
     fn applies_to(&self) -> &[ContentType] {
         // Terminal output shapes. Not JsonArray (a raw ESC is not valid
         // JSON), and not SourceCode, GitDiff or SearchResults: their lines
-        // quote file bytes, where a lone `\r` is content, not a redraw.
+        // quote file bytes, where an escape sequence is content.
         &[
             ContentType::BuildOutput,
             ContentType::PlainText,
@@ -128,182 +119,37 @@ fn needs_work(text: &str) -> bool {
     })
 }
 
-/// One parsed unit of a line.
-enum Piece {
-    Text(char),
-    CarriageReturn,
-    Backspace,
-    /// Erase-in-line with its mode: 0 = to end, 1 = to start, 2 = whole line.
-    Erase(u8),
-    Invisible,
-}
-
-/// Append the visible form of `line` (no `\n`) to `out`; `None` declines.
+/// Append `line` (no `\n`, no CRLF `\r`) to `out` without its invisible
+/// escape sequences; `None` declines.
 fn visible_line(line: &str, out: &mut String) -> Option<()> {
-    let pieces = parse(line)?;
-    // Nothing before the last "cursor home + line erased" can show, whatever
-    // its column widths, so only what follows it is emulated.
-    let pieces = &pieces[last_reset(&pieces).map_or(0, |i| i + 1)..];
-    let overwrites = pieces.iter().any(|p| {
-        matches!(
-            p,
-            Piece::CarriageReturn | Piece::Backspace | Piece::Erase(_)
-        )
-    });
-    if !overwrites {
-        out.extend(pieces.iter().filter_map(|p| match p {
-            Piece::Text(c) => Some(*c),
-            _ => None,
-        }));
-        return Some(());
-    }
-    // Overwrite emulation needs one column per character.
-    if pieces
-        .iter()
-        .any(|p| matches!(p, Piece::Text(c) if !c.is_ascii() || *c == '\t'))
-    {
-        return None;
-    }
-    // A bare `\r` is a redraw only when the text it overwrites is the
-    // same line drawn again (a progress bar or counter). Otherwise it may
-    // separate records (classic Mac line endings, a file read as is), and
-    // overwriting them would lose data.
-    if !redraws_only(pieces) {
-        return None;
-    }
-    // Each erase-to-start rewrites every cell before the cursor; bound the
-    // count per line so one hostile line cannot make this quadratic.
-    let erases_to_start = pieces
-        .iter()
-        .filter(|p| matches!(p, Piece::Erase(1)))
-        .count();
-    if erases_to_start > MAX_ERASE_TO_START {
-        return None;
-    }
-    // `None` is a cell no character was left in (never written, or erased).
-    let mut cells: Vec<Option<char>> = Vec::new();
-    let mut cursor = 0usize;
-    for p in pieces {
-        match *p {
-            Piece::Text(c) => {
-                if cursor >= cells.len() {
-                    cells.resize(cursor + 1, None);
-                }
-                cells[cursor] = Some(c);
-                cursor += 1;
-            }
-            Piece::CarriageReturn => cursor = 0,
-            Piece::Backspace => cursor = cursor.saturating_sub(1),
-            Piece::Erase(0) => cells.truncate(cursor),
-            Piece::Erase(1) => {
-                let end = (cursor + 1).min(cells.len());
-                cells[..end].iter_mut().for_each(|c| *c = None);
-            }
-            Piece::Erase(_) => cells.clear(),
-            Piece::Invisible => {}
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ESC => escape(&mut chars)?,
+            '\t' => out.push(c),
+            // A bare `\r`, backspace, NUL, a bare BEL and DEL are declined:
+            // `\r` may separate records, and NUL separates names in
+            // `git ls-files -z` / `find -print0`.
+            c if (c as u32) < 0x20 || c == '\x7f' => return None,
+            c => out.push(c),
         }
     }
-    while cells.last() == Some(&None) {
-        cells.pop();
-    }
-    out.extend(cells.into_iter().map(|c| c.unwrap_or(' ')));
     Some(())
 }
 
-/// Whether every non-empty segment a `\r` overwrites has the shape of the
-/// segment drawn over it: once digits and progress-bar or spinner
-/// characters (`#=<>-.|/\\*+~_:` and spaces) are collapsed, one shape is
-/// a prefix of the other (`  10% fetching x` / `  40% fetching x`,
-/// `added 407` / `added 412, done`). Records that differ in their words
-/// (`alpha record` / `beta record!`) are not a redraw.
-fn redraws_only(pieces: &[Piece]) -> bool {
-    let mut segments: Vec<String> = vec![String::new()];
-    for p in pieces {
-        match p {
-            Piece::Text(c) => segments.last_mut().expect("one segment").push(*c),
-            Piece::CarriageReturn => segments.push(String::new()),
-            _ => {}
-        }
-    }
-    segments
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| shape(s))
-        .collect::<Vec<_>>()
-        .windows(2)
-        .all(|w| w[0].starts_with(&w[1]) || w[1].starts_with(&w[0]))
-}
-
-/// `text` with every run of digits and progress characters as one `#`.
-fn shape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let progress = c.is_ascii_digit() || "#=<>-.|/\\*+~_: ".contains(c);
-        if !progress {
-            out.push(c);
-        } else if !out.ends_with('#') {
-            out.push('#');
-        }
-    }
-    out
-}
-
-/// Index of the last piece that leaves the line empty with the cursor at
-/// column 0: `\r` then erase-to-end or erase-line, or erase-line then `\r`.
-fn last_reset(pieces: &[Piece]) -> Option<usize> {
-    let mut prev: Option<&Piece> = None;
-    let mut reset = None;
-    for (i, p) in pieces.iter().enumerate() {
-        if matches!(p, Piece::Invisible) {
-            continue;
-        }
-        let homes_and_clears = matches!(
-            (prev, p),
-            (Some(Piece::CarriageReturn), Piece::Erase(0 | 2))
-                | (Some(Piece::Erase(2)), Piece::CarriageReturn)
-        );
-        if homes_and_clears {
-            reset = Some(i);
-        }
-        prev = Some(p);
-    }
-    reset
-}
-
-/// Split a line into pieces; `None` on anything unmodelled.
-fn parse(line: &str) -> Option<Vec<Piece>> {
-    let mut pieces = Vec::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        let piece = match c {
-            ESC => escape(&mut chars)?,
-            '\r' => Piece::CarriageReturn,
-            '\x08' => Piece::Backspace,
-            '\t' => Piece::Text(c),
-            // NUL, a bare BEL and DEL print nothing, but they can be data:
-            // `git ls-files -z` / `find -print0` separate names with NUL.
-            // Dropping them would merge the names, so the line declines,
-            // as for every other control character.
-            c if (c as u32) < 0x20 || c == '\x7f' => return None,
-            c => Piece::Text(c),
-        };
-        pieces.push(piece);
-    }
-    Some(pieces)
-}
-
-/// Parse the escape sequence after an ESC.
-fn escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
+/// Consume the escape sequence after an ESC: `Some` when it is
+/// invisible, `None` when it declines.
+fn escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
     match chars.next()? {
         '[' => csi(chars),
         ']' => osc(chars),
-        '(' => (chars.next()? == 'B').then_some(Piece::Invisible),
+        '(' => (chars.next()? == 'B').then_some(()),
         _ => None,
     }
 }
 
 /// CSI: parameter bytes 0x30–0x3F, intermediates 0x20–0x2F, one final byte.
-fn csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
+fn csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
     let mut params = String::new();
     while let Some(&c) = chars.peek() {
         if !('\x30'..='\x3f').contains(&c) {
@@ -325,21 +171,15 @@ fn csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
         return None;
     }
     match fin {
-        'm' => Some(Piece::Invisible),
-        'K' => match params.as_str() {
-            "" | "0" => Some(Piece::Erase(0)),
-            "1" => Some(Piece::Erase(1)),
-            "2" => Some(Piece::Erase(2)),
-            _ => None,
-        },
-        'h' | 'l' => matches!(params.as_str(), "?25" | "?2004").then_some(Piece::Invisible),
+        'm' => Some(()),
+        'h' | 'l' => matches!(params.as_str(), "?25" | "?2004").then_some(()),
         _ => None,
     }
 }
 
 /// OSC: up to BEL or ST (`ESC \`). Only the codes in [`INVISIBLE_OSC`]
 /// are removed; any other declines.
-fn osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
+fn osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
     let mut body = String::new();
     loop {
         match chars.next()? {
@@ -350,7 +190,7 @@ fn osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
         }
     }
     let code = body.split(';').next().unwrap_or("");
-    INVISIBLE_OSC.contains(&code).then_some(Piece::Invisible)
+    INVISIBLE_OSC.contains(&code).then_some(())
 }
 
 /// OSC codes whose payload a terminal never prints: titles (0-2), colour
@@ -406,41 +246,32 @@ mod tests {
     }
 
     #[test]
-    fn progress_redraw_keeps_the_final_frame() {
-        assert_eq!(
-            norm("10%\r50%\r100%\ndone\n").as_deref(),
-            Some("100%\ndone\n")
-        );
-    }
-
-    #[test]
-    fn a_shorter_redraw_leaves_the_tail_a_terminal_would_show() {
-        assert_eq!(norm("50%\r7").as_deref(), Some("70%"));
-    }
-
-    #[test]
-    fn cr_separated_records_are_not_a_redraw() {
+    fn a_bare_cr_is_never_a_redraw() {
         assert_eq!(norm("alpha record\rbeta record!\rfinal record!\n"), None);
-        assert_eq!(norm("abc\rX"), None);
+        assert_eq!(norm("record 111\rrecord 222\rrecord 333\n"), None);
+        assert_eq!(norm("10%\r50%\r100%\n"), None);
+        // colour elsewhere does not let the CR line through
+        assert_eq!(norm("\x1b[1mok\x1b[0m\n10%\r100%\n"), None);
     }
 
     #[test]
-    fn erase_before_redraw_shows_only_the_redraw() {
+    fn backspace_and_erase_in_line_decline() {
+        assert_eq!(norm("ab\x08c\n"), None);
+        for erase in ["\x1b[K", "\x1b[0K", "\x1b[1K", "\x1b[2K"] {
+            assert_eq!(
+                norm(&format!("\x1b[31mx\x1b[0m{erase}done\n")),
+                None,
+                "{erase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colour_on_crlf_lines_keeps_the_crlf() {
         assert_eq!(
-            norm("Downloading 100 files...\x1b[2K\rDone\n").as_deref(),
-            Some("Done\n")
+            norm("\x1b[32mok\x1b[0m\r\nnext\r\n").as_deref(),
+            Some("ok\r\nnext\r\n")
         );
-        assert_eq!(norm("50%\r1\x1b[K\n").as_deref(), Some("1\n"));
-    }
-
-    #[test]
-    fn redraw_then_crlf_keeps_the_crlf() {
-        assert_eq!(norm("1/3\r3/3\r\n").as_deref(), Some("3/3\r\n"));
-    }
-
-    #[test]
-    fn backspace_overwrites() {
-        assert_eq!(norm("ab\x08c").as_deref(), Some("ac"));
     }
 
     #[test]
@@ -461,19 +292,6 @@ mod tests {
         assert_eq!(norm("\x1b]8;;https://x\x1b\\x\x1b]8;;\x1b\\"), None);
         // unterminated escape
         assert_eq!(norm("x\x1b["), None);
-        // overwrite with a tab or wide character
-        assert_eq!(norm("a\tb\rc"), None);
-        assert_eq!(norm("日本\rx"), None);
-        // more erase-to-start sequences than the per-line bound
-        assert_eq!(norm(&"a\x1b[1K".repeat(65)), None);
-    }
-
-    #[test]
-    fn a_wide_progress_bar_erased_before_each_redraw_keeps_its_last_frame() {
-        assert_eq!(
-            norm("\x1b[?25l━━ 0%\r\x1b[2K━━━━ 50%\r\x1b[2K━━━━━━ 100%\n\x1b[?25hok\n").as_deref(),
-            Some("━━━━━━ 100%\nok\n")
-        );
     }
 
     #[test]
