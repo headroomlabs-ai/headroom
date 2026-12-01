@@ -2843,6 +2843,20 @@ def _join_tool_result_text_blocks(blocks: list[Any]) -> str:
     return "".join(parts)
 
 
+def _rewrap_tool_result_text(blocks: list[Any], text: str) -> list[dict[str, Any]]:
+    """Rewrap rewritten list-form ``tool_result`` text in one text block.
+
+    A ``cache_control`` breakpoint on a sub-block moves onto the new block
+    (the last one wins, as the breakpoint sits at the end of the content),
+    so a released fresh-turn result keeps the key the client staked out.
+    """
+    out: dict[str, Any] = {"type": "text", "text": text}
+    for b in blocks:
+        if isinstance(b, dict) and "cache_control" in b:
+            out["cache_control"] = b["cache_control"]
+    return [out]
+
+
 def _is_small_mcp_result(tool_name: Any, text: Any) -> bool:
     """True when ``text`` is an MCP tool's output short enough to keep verbatim.
 
@@ -7659,9 +7673,7 @@ class ContentRouter(Transform):
                 # structured, so the model treats it as data instead of
                 # retrying. Large build/test logs still take the lossy path.
                 if _is_small_shell_result(tool_name, content, self.config.bash_tool_names):
-                    small_fold = self._small_result_fold(
-                        content, tool_id=tool_call_id, msg_index=i
-                    )
+                    small_fold = self._small_result_fold(content, tool_id=tool_call_id, msg_index=i)
                     if small_fold is not None:
                         result_slots[i] = {**message, "content": small_fold[0]}
                         transforms_applied.append(f"router:shell_small_result:{small_fold[1]}")
@@ -8988,7 +9000,9 @@ class ContentRouter(Transform):
                         {
                             **block,
                             "content": (
-                                [{"type": "text", "text": folded}] if _tr_list_form else folded
+                                _rewrap_tool_result_text(tool_content, folded)
+                                if _tr_list_form
+                                else folded
                             ),
                         }
                     )
@@ -9015,7 +9029,7 @@ class ContentRouter(Transform):
                             {
                                 **block,
                                 "content": (
-                                    [{"type": "text", "text": small_fold[0]}]
+                                    _rewrap_tool_result_text(tool_content, small_fold[0])
                                     if _tr_list_form
                                     else small_fold[0]
                                 ),
@@ -9088,7 +9102,7 @@ class ContentRouter(Transform):
                             {
                                 **block,
                                 "content": (
-                                    [{"type": "text", "text": compressed_content}]
+                                    _rewrap_tool_result_text(tool_content, compressed_content)
                                     if _tr_list_form
                                     else compressed_content
                                 ),

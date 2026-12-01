@@ -145,3 +145,40 @@ def test_is_error_flag_keeps_a_short_result_verbatim(tokenizer) -> None:
     failed = "\x1b[1m\x1b[31mcommand not found: tokenizer_lite\x1b[0m\n"
     assert _apply(failed, tokenizer)[0] != failed  # foldable without the flag
     assert _apply(failed, tokenizer, is_error=True)[0] == failed
+
+
+def test_short_fold_keeps_a_nested_cache_breakpoint(tokenizer) -> None:
+    # The newest tool_result is released for compression; its sub-block's
+    # cache_control must ride on the rewritten block.
+    messages = [
+        {"role": "user", "content": "build it"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "bash",
+                    "input": {"command": "cargo build"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "text", "text": COLOURED, "cache_control": {"type": "ephemeral"}}
+                    ],
+                }
+            ],
+        },
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True, prefix_replay_guaranteed=True
+    )
+    assert result.messages[2]["content"][0]["content"] == [
+        {"type": "text", "text": VISIBLE, "cache_control": {"type": "ephemeral"}}
+    ]
