@@ -6,8 +6,30 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 
-var live = args.Contains("--live");
-var revision = args.FirstOrDefault(arg => !arg.StartsWith("--")) ?? "HEAD";
+static (string Revision, bool Live, bool SelfTest) ParseArguments(string[] values)
+{
+    string? revision = null;
+    string? mode = null;
+    foreach (var value in values)
+    {
+        if (value is "--live" or "--self-test")
+        {
+            if (mode != null) throw new ArgumentException("Specify one mode exactly once");
+            mode = value;
+        }
+        else if (value.StartsWith('-')) throw new ArgumentException("Unknown option: " + value);
+        else if (revision != null) throw new ArgumentException("Specify at most one git revision");
+        else revision = value;
+    }
+    if (mode == "--self-test" && revision != null)
+        throw new ArgumentException("--self-test does not accept a git revision");
+    return (revision ?? "HEAD", mode == "--live", mode == "--self-test");
+}
+
+(string revision, bool live, bool selfTest) parsed;
+try { parsed = ParseArguments(args); }
+catch (ArgumentException error) { Console.Error.WriteLine(error.Message); return 2; }
+var (revision, live, selfTest) = parsed;
 var bash = OperatingSystem.IsWindows()
     ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe")
     : "bash";
@@ -52,8 +74,17 @@ void ValidateLabel((int Code, string Output, string Error) result)
         throw new Exception("Live test requires the existing label with unchanged metadata");
 }
 
-if (args.Contains("--self-test"))
+if (selfTest)
 {
+    foreach (var invalid in new[] { new[] { "--lve" }, new[] { "HEAD", "other" }, new[] { "--live", "--live" }, new[] { "--live", "--self-test" }, new[] { "HEAD", "--self-test" } })
+    {
+        var refused = false;
+        try { ParseArguments(invalid); }
+        catch (ArgumentException) { refused = true; }
+        if (!refused) throw new Exception("Invalid CLI arguments were accepted");
+    }
+    if (ParseArguments(["--live"]).Live != true || ParseArguments(["HEAD"]).Live)
+        throw new Exception("CLI mode selection regression");
     var valid = new[] { "label", "create", "status: stale", "--repo", "headroomlabs-ai/headroom", "--color", "ededed", "--description", "No recent activity; may be closed if it stays inactive", "--force" };
     var malformed = new[] { "label", "create", "status:", "stale", "--repo", "headroomlabs-ai/headroom", "--color", "ededed", "--description", "No recent activity; may be closed if it stays inactive", "--force" };
     foreach (var (values, expected) in new[] { (valid, 0), (malformed, 99) })
@@ -68,7 +99,7 @@ if (args.Contains("--self-test"))
     try { RequireReviewedSource("echo unreviewed-command"); }
     catch (Exception error) when (error.Message.StartsWith("Unreviewed workflow source refused")) { rejected = true; }
     if (!rejected) throw new Exception("Unreviewed source was accepted");
-    Console.WriteLine("PASS self-tests: argument boundaries, sleep arity, stderr notices, unreviewed-source rejection");
+    Console.WriteLine("PASS self-tests: CLI options, argument boundaries, sleep arity, stderr notices, unreviewed-source rejection");
     return 0;
 }
 
