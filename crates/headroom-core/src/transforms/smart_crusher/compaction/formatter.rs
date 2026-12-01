@@ -81,8 +81,10 @@
 //! - **Cells.** In every column a bare empty cell is an absent key and a
 //!   bare `null` is JSON null. Otherwise, by column type:
 //!   `string`: the cell text, bare or quoted.
-//!   `int`/`float`: a bare RFC 8259 number token of at most 640 bytes,
-//!   kept as written (`1.0`, `1e3`, `-0` stay distinct from `1`, `1000`, `0`).
+//!   `int`/`float`: a bare RFC 8259 number token of at most 640 bytes.
+//!   Its digits are kept as written (`1.0`, `1e3`, `-0` stay distinct from
+//!   `1`, `1000`, `0`); only the exponent's spelling is normalised, as
+//!   serde_json writes it (`1E3`, `1e3`, `1E+3` all read as `1e+3`).
 //!   `bool`: bare `true` / `false`. `null`: nothing else.
 //!   `json`: the cell text (bare or quoted) parsed as strict JSON (no
 //!   `NaN`/`Infinity`, no lone surrogates, nesting at most 127, numbers at
@@ -106,7 +108,8 @@
 //!   bucket block without an `__order:` line was written before order was
 //!   recorded and decodes to nothing.
 //! - **Exactness.** Decoding yields the input value with its JSON types,
-//!   object key order and number tokens. Python, which has no lexical
+//!   object key order and number tokens (up to exponent spelling, above).
+//!   Python, which has no lexical
 //!   numbers, yields what `json.loads` of the input yields.
 //!
 //! Every producer of csv-schema text (`SmartCrusher::crush_array`, the
