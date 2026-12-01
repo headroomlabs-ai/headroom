@@ -13,6 +13,7 @@ import logging
 import re
 import threading
 from http.server import HTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -560,3 +561,36 @@ def test_a_request_survives_a_body_the_reader_rejects(beacon, monkeypatch, caplo
     assert (event["turns"]["n"], event["turns"]["dropped"]) == (0, 1)
     assert "request body not read (ValueError)" in caplog.text
     assert CANARY not in caplog.text.lower()
+
+
+# ---------------------------------------------------------------------------
+# the Worker's fixture
+# ---------------------------------------------------------------------------
+
+
+def test_the_workers_sample_event_has_the_turns_section_the_client_sends():
+    """deploy/beacon/test-rollup.mjs proves the Worker stores every field of
+    sample-event.json. That only covers `turns` while the sample has the
+    fields this client sends, so a field added here has to be added there."""
+    from headroom.cli.telemetry import _sample_payload
+
+    def plain(value: dict[str, Any]) -> Any:
+        if "kvlistValue" in value:
+            return {kv["key"]: plain(kv["value"]) for kv in value["kvlistValue"]["values"]}
+        if "arrayValue" in value:
+            return [plain(item) for item in value["arrayValue"]["values"]]
+        return next(iter(value.values()))
+
+    def fields(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: fields(item) for key, item in value.items()}
+        return [fields(value[0])] if isinstance(value, list) and value else type(value).__name__
+
+    path = Path(__file__).resolve().parents[1] / "deploy/beacon/sample-event.json"
+    record = json.loads(path.read_text())["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]
+    sample = plain(record["body"])["turns"]
+    sent = plain(S._any_value(_sample_payload()["turns"]))
+    assert fields(sample) == fields(sent), (
+        "deploy/beacon/sample-event.json is out of date: replace its `turns` entry with the "
+        "one from `headroom telemetry --json` and teach deploy/beacon/worker.js the new field"
+    )
