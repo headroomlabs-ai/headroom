@@ -4160,11 +4160,18 @@ class OpenAIHandlerMixin:
         # so it never leaks upstream.  Fail-open: any malformed value is
         # silently ignored and the full message list is used instead.
         _klt_raw = request.headers.get("x-headroom-keep-last-turns", "").strip()
+        cache_original_messages = original_client_messages
+        history_trimmed = False
         if _klt_raw and not _bypass:
             try:
                 _klt = int(_klt_raw)
                 messages, _klt_dropped = apply_keep_last_turns(messages, _klt)
                 if _klt_dropped:
+                    # Trimming is intentional request policy, not a transform
+                    # failure. Restore only this retained history, and do not
+                    # replay positions from an earlier, untrimmed request.
+                    cache_original_messages = copy.deepcopy(messages)
+                    history_trimmed = True
                     logger.info(
                         "[%s] keep-last-turns=%d: dropped %d leading messages",
                         request_id,
@@ -4464,9 +4471,9 @@ class OpenAIHandlerMixin:
 
         _final = finalize_turn(
             optimized_messages,
-            original_client_messages,
-            openai_prefix_tracker.get_last_original_messages(),
-            openai_prefix_tracker.get_last_forwarded_messages(),
+            cache_original_messages,
+            None if history_trimmed else openai_prefix_tracker.get_last_original_messages(),
+            None if history_trimmed else openai_prefix_tracker.get_last_forwarded_messages(),
             count_tokens=tokenizer.count_messages,
             # Same reasoning as the Anthropic call site: inside the
             # provider-confirmed prefix the replay source IS what OpenAI
@@ -4668,7 +4675,7 @@ class OpenAIHandlerMixin:
 
         if is_cache_mode(self.config.mode):
             optimized_messages, restored_count = self._restore_frozen_prefix(
-                original_client_messages,
+                cache_original_messages,
                 optimized_messages,
                 frozen_message_count=openai_frozen_count,
             )
@@ -4683,9 +4690,9 @@ class OpenAIHandlerMixin:
             # provably safe. Token counts are recomputed from the final body below.
             optimized_messages = finalize_turn(
                 optimized_messages,
-                original_client_messages,
-                openai_prefix_tracker.get_last_original_messages(),
-                openai_prefix_tracker.get_last_forwarded_messages(),
+                cache_original_messages,
+                None if history_trimmed else openai_prefix_tracker.get_last_original_messages(),
+                None if history_trimmed else openai_prefix_tracker.get_last_forwarded_messages(),
                 confirmed_frozen_count=_openai_confirmed_frozen,
             ).messages
 
@@ -4698,7 +4705,7 @@ class OpenAIHandlerMixin:
         from headroom.cache.prefix_tracker import mirror_client_message_cache_control
 
         optimized_messages = mirror_client_message_cache_control(
-            optimized_messages, original_client_messages
+            optimized_messages, cache_original_messages
         )
 
         from headroom.proxy.helpers import enforce_cache_breakpoint_budget

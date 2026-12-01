@@ -1372,3 +1372,51 @@ def test_cache_mode_does_not_duplicate_surviving_frozen_messages(
         assert response.status_code == 200
 
     assert captured == [history]
+
+
+@pytest.mark.parametrize("keep_turns", [0, 1])
+@pytest.mark.parametrize("warm_cache", [False, True], ids=["cold", "warm"])
+def test_cache_mode_respects_requested_history_trim(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    keep_turns: int,
+    warm_cache: bool,
+) -> None:
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "content": "old response"},
+        {"role": "user", "content": "recent request"},
+        {"role": "assistant", "content": "recent response"},
+        {"role": "user", "content": "live request"},
+    ]
+    expected = [history[0], *history[5 - 2 * keep_turns :]]
+    previous = history[:-1] if warm_cache else []
+    captured = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        assert "x-headroom-keep-last-turns" not in request.headers
+        captured.append(json.loads(request.content)["messages"])
+        return _provider_reply(request)
+
+    with _make_proxy_client() as client:
+        proxy = client.app.state.proxy
+        proxy.config.optimize = True
+        proxy.config.mode = "cache"
+        _install_tracker(proxy, _FakePrefixTracker(0, previous, previous))
+        proxy.openai_pipeline.apply = _compress_unfrozen_tool_results
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        response = client.post(
+            "/v1/chat/completions",
+            headers={
+                "authorization": "Bearer test-key",
+                "x-headroom-keep-last-turns": str(keep_turns),
+            },
+            json={"model": "gpt-4o-mini", "messages": history},
+        )
+        assert response.status_code == 200
+
+    assert captured == [expected]
