@@ -74,15 +74,16 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
     at_risk = dict.fromkeys(QUIESCE_CANDIDATES, 0)
 
     for path in sorted(root.glob("**/*.jsonl")):
-        tool_meta: dict[str, tuple[str, dict]] = {}
+        tool_meta: dict[str, tuple[str, dict, int]] = {}
         timeline: dict[str, list[tuple[int, int, str, int]]] = defaultdict(list)
         session_reads: list[tuple[str, int, int, int]] = []
         seen_files: set[str] = set()
         a_idx = 0
+        calls = 0
         assistant_ids: set[str | None] = set()
         try:
             with path.open(errors="replace") as f:
-                for pos, raw in enumerate(f):
+                for raw in f:
                     try:
                         line = json.loads(raw)
                     except json.JSONDecodeError:
@@ -96,17 +97,18 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                             a_idx += 1
                         for b in content:
                             if isinstance(b, dict) and b.get("type") == "tool_use":
+                                calls += 1
                                 name = b.get("name", "")
                                 inp = b.get("input") or {}
-                                tool_meta[b.get("id", "")] = (name, inp)
+                                tool_meta[b.get("id", "")] = (name, inp, calls)
                                 fp = inp.get("file_path") or inp.get("path") or ""
                                 if name in _MUTATING and fp:
-                                    timeline[fp].append((pos, a_idx, "edit", 0))
+                                    timeline[fp].append((calls, a_idx, "edit", 0))
                     if role == "user" and isinstance(content, list):
                         for b in content:
                             if not (isinstance(b, dict) and b.get("type") == "tool_result"):
                                 continue
-                            name, inp = tool_meta.get(b.get("tool_use_id", ""), ("", {}))
+                            name, inp, pos = tool_meta.get(b.get("tool_use_id", ""), ("", {}, 0))
                             if name != "Read":
                                 continue
                             fp = inp.get("file_path") or inp.get("path") or ""

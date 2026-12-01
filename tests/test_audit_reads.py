@@ -216,7 +216,22 @@ class TestMaturationSim:
             _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
             _line("user", [_tool_result("r1", CONTENT)]),
         ]
-        assert simulate_maturation(_session(tmp_path, lines)).edits_without_prior_read == 1
+        root = _session(tmp_path, lines)
+        assert simulate_maturation(root).edits_without_prior_read == 1
+        assert audit_reads(root).stale_calls == 0
+
+    def test_read_and_edit_batched_in_one_turn(self, tmp_path):
+        from headroom.audit.maturation import simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _block("m1", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", CONTENT)]),
+            _line("user", [_tool_result("e1", "ok")]),
+        ]
+        root = _session(tmp_path, lines)
+        assert simulate_maturation(root).edits_with_prior_read == 1
+        assert audit_reads(root).stale_calls == 1
 
     def test_render_runs(self, transcript_dir):
         from headroom.audit.maturation import render_sim_text, simulate_maturation

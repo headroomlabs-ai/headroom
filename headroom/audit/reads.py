@@ -158,18 +158,19 @@ class _Agg:
 
 def _audit_session(path: Path, agg: _Agg) -> None:
     r = agg.report
-    tool_meta: dict[str, tuple[str, dict]] = {}
+    tool_meta: dict[str, tuple[str, dict, int]] = {}
     file_reads: dict[str, list[tuple[str, str]]] = defaultdict(list)
     file_writes: dict[str, list[str]] = defaultdict(list)
     read_events: list[tuple[str, int, int, int, bool]] = []  # (file, size, pos, at, deduped)
     edit_files_at: list[tuple[int, str]] = []
     assistant_idx = 0
+    calls = 0
     assistant_ids: set[str | None] = set()
     prev_ts: float | None = None
     had_gap = False
 
     with path.open(errors="replace") as f:
-        for pos, raw in enumerate(f):
+        for raw in f:
             try:
                 line = json.loads(raw)
             except json.JSONDecodeError:
@@ -198,12 +199,13 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                     assistant_idx += 1
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "tool_use":
+                        calls += 1
                         name = b.get("name", "")
                         inp = b.get("input") or {}
-                        tool_meta[b.get("id", "")] = (name, inp)
+                        tool_meta[b.get("id", "")] = (name, inp, calls)
                         fp = inp.get("file_path") or inp.get("path") or ""
                         if name in _MUTATING_TOOLS and fp:
-                            edit_files_at.append((pos, fp))
+                            edit_files_at.append((calls, fp))
                             if name == "Write":
                                 file_writes[fp].append(str(inp.get("content", "")))
 
@@ -212,7 +214,7 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                     if not (isinstance(b, dict) and b.get("type") == "tool_result"):
                         continue
                     tid = b.get("tool_use_id", "")
-                    name, inp = tool_meta.get(tid, ("", {}))
+                    name, inp, pos = tool_meta.get(tid, ("", {}, 0))
                     text = _block_text(b.get("content"))
                     size = len(text.encode("utf-8", errors="replace"))
                     agg.tool_bytes[name or "unknown"] += size
