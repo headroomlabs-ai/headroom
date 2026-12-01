@@ -12,6 +12,7 @@ in a background daemon thread instead.
 from __future__ import annotations
 
 import threading
+import time
 
 from headroom.transforms import kompress_compressor as kc
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
@@ -247,6 +248,131 @@ def test_batch_saturation_marks_every_passed_through_text(monkeypatch):
         "only texts that waited on the busy slot are marked; a short text never needs one"
     )
     assert not any(r.slot_acquired for r in results), "no text held the busy slot"
+
+
+class _FirstAcquireOnlySemaphore:
+    """Grants the slot once, then reports it busy on every later ask."""
+
+    def __init__(self) -> None:
+        self.grants = 0
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        if self.grants == 0:
+            self.grants += 1
+            return True
+        return False
+
+    def release(self) -> None:
+        pass
+
+
+class _BatchEncoding(dict):
+    def __init__(self, rows: list[list[str]]):
+        super().__init__()
+        width = max(len(r) for r in rows)
+        self._rows = [list(range(len(r))) + [None] * (width - len(r)) for r in rows]
+        self["input_ids"] = [[1] * width for _ in rows]
+        self["attention_mask"] = [[1] * width for _ in rows]
+
+    def word_ids(self, batch_index: int = 0):
+        return self._rows[batch_index]
+
+
+class _BatchTokenizer:
+    def __call__(self, rows, **kwargs):
+        return _BatchEncoding(rows)
+
+
+def _mixed_batch_compressor(monkeypatch, model) -> tuple[KompressCompressor, list[str]]:
+    monkeypatch.setattr(
+        kc, "_load_kompress", lambda *args, **kwargs: (model, _BatchTokenizer(), "onnx")
+    )
+    comp = KompressCompressor(KompressConfig(min_input_words=10, chunk_words=20))
+    monkeypatch.setattr(comp, "_should_use_sequential_fallback", lambda: False)
+    # Text 0 spans two chunks, text 1 one: with batch_size=1 the first batch
+    # runs text 0's first chunk, and the bailout hits text 0's second chunk
+    # (partial) and text 1 (untouched).
+    return comp, [" ".join(["word"] * 40), " ".join(["other"] * 20)]
+
+
+def test_batch_budget_bailout_keeps_per_text_slot_history(monkeypatch):
+    """A time-budget bailout after text 0 ran a chunk still reports that text 0
+    held the slot; an untouched text does not (#5105)."""
+
+    class _SlowModel:
+        def get_scores(self, input_ids, attention_mask):
+            time.sleep(0.1)
+            return [[0.0] * len(row) for row in input_ids]
+
+    monkeypatch.setattr(kc, "_execution_semaphore", lambda *_a, **_k: threading.BoundedSemaphore(1))
+    comp, texts = _mixed_batch_compressor(monkeypatch, _SlowModel())
+
+    results = comp.compress_batch(texts, batch_size=1, _time_budget_cap_seconds=0.05)
+
+    assert [r.compressed for r in results] == texts
+    assert [r.saturated for r in results] == [False, False]
+    assert [r.slot_acquired for r in results] == [True, False]
+
+
+def test_batch_saturation_bailout_keeps_per_text_slot_history(monkeypatch):
+    """A busy-slot bailout after text 0 ran a chunk marks both texts saturated
+    but keeps text 0's slot history (#5105)."""
+
+    class _Model:
+        def get_scores(self, input_ids, attention_mask):
+            return [[0.0] * len(row) for row in input_ids]
+
+    semaphore = _FirstAcquireOnlySemaphore()
+    monkeypatch.setattr(kc, "_execution_semaphore", lambda *_a, **_k: semaphore)
+    comp, texts = _mixed_batch_compressor(monkeypatch, _Model())
+
+    results = comp.compress_batch(texts, batch_size=1)
+
+    assert [r.compressed for r in results] == texts
+    assert [r.saturated for r in results] == [True, True]
+    assert [r.slot_acquired for r in results] == [True, False]
+
+
+def test_single_text_saturation_after_a_held_chunk_keeps_slot_history(monkeypatch):
+    """compress() whose later chunk finds the slot busy is saturated, and still
+    reports that its first chunk held the slot (#5105)."""
+
+    class _FakeEncoding(dict):
+        def __init__(self, word_count: int):
+            super().__init__()
+            self._ids = list(range(word_count))
+            self["input_ids"] = [[1 for _ in range(word_count)]]
+            self["attention_mask"] = [[1 for _ in range(word_count)]]
+
+        def word_ids(self, batch_index: int = 0):
+            return self._ids
+
+    class _FakeModel:
+        def get_scores(self, input_ids, attention_mask):
+            return [[1.0 if idx % 2 == 0 else 0.0 for idx in range(len(input_ids[0]))]]
+
+        def get_keep_mask(self, input_ids, attention_mask):
+            return [[idx % 2 == 0 for idx in range(len(input_ids[0]))]]
+
+    class _FakeTokenizer:
+        def __call__(self, chunk_words, **kwargs):
+            return _FakeEncoding(len(chunk_words))
+
+    semaphore = _FirstAcquireOnlySemaphore()
+    monkeypatch.setattr(kc, "_execution_semaphore", lambda *_a, **_k: semaphore)
+    monkeypatch.setattr(
+        kc, "_load_kompress", lambda *args, **kwargs: (_FakeModel(), _FakeTokenizer(), "onnx")
+    )
+    text = " ".join(["word"] * 40)
+
+    result = KompressCompressor(KompressConfig(min_input_words=10, chunk_words=20)).compress(
+        text, allow_download=False
+    )
+
+    assert semaphore.grants == 1
+    assert result.compressed == text
+    assert result.saturated is True
+    assert result.slot_acquired is True
 
 
 def test_capacity_available_still_compresses(monkeypatch):

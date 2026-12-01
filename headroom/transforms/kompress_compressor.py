@@ -2144,7 +2144,11 @@ class KompressCompressor(Transform):
                         backend,
                         device_type,
                     )
-                    return self._passthrough(content, n_words, saturated=True)
+                    # An earlier chunk may already have held the slot; keep
+                    # that history alongside the saturation verdict (#5105).
+                    return self._passthrough(
+                        content, n_words, saturated=True, slot_acquired=slot_acquired
+                    )
 
                 slot_acquired = True
                 with contextlib.ExitStack() as stack:
@@ -2501,7 +2505,8 @@ class KompressCompressor(Transform):
         def _bail_remaining(reason: str, batch_start: int, *, saturated: bool = False) -> None:
             # A text with ANY unprocessed chunk must pass through whole —
             # compressing from partial chunk coverage would silently drop the
-            # words of the chunks that never ran.
+            # words of the chunks that never ran. A text whose earlier chunk
+            # already held the slot still reports that (#5105).
             _log_giveup(
                 reason,
                 backend=backend,
@@ -2511,7 +2516,10 @@ class KompressCompressor(Transform):
             for text_idx, _, _, _ in chunk_queue[batch_start:]:
                 if results[text_idx] is None:
                     results[text_idx] = self._passthrough(
-                        contents[text_idx], len(word_lists[text_idx]), saturated=saturated
+                        contents[text_idx],
+                        len(word_lists[text_idx]),
+                        saturated=saturated,
+                        slot_acquired=text_idx in acquired_texts,
                     )
                     kept_ids_per_text.pop(text_idx, None)
 
