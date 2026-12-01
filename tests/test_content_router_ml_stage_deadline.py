@@ -676,3 +676,110 @@ def test_permit_is_held_until_the_worker_finishes_not_the_caller() -> None:
         release.set()
     assert _wait_until(lambda: _free_permits(remote) == _CAPPED_CALL_WORKERS)
     remote.close()
+
+
+# --- #5105: a busy Kompress execution slot is waited on once per request ---
+
+
+@dataclass
+class _BusyResult:
+    compressed: str
+    compressed_tokens: int
+    saturated: bool
+
+
+class _BusyKompress:
+    """Stands in for Kompress whose execution slot never frees up.
+
+    Each call waits ``wait_s`` (the slot wait) and returns the text unchanged,
+    as the real compressor does on ``semaphore is None``. ``saturated=False``
+    models a compressor that does not report the reason.
+    """
+
+    def __init__(self, wait_s: float, *, saturated: bool = True) -> None:
+        self.wait_s = wait_s
+        self.saturated = saturated
+        self.calls = 0
+
+    def is_ready(self) -> bool:
+        return True
+
+    def ensure_background_load(self) -> None:  # pragma: no cover - never reached
+        raise AssertionError("stub is always ready")
+
+    def compress(self, text: str, **_kwargs: object) -> _BusyResult:
+        self.calls += 1
+        time.sleep(self.wait_s)
+        return _BusyResult(
+            compressed=text,
+            compressed_tokens=cr._estimate_tokens(text),
+            saturated=self.saturated,
+        )
+
+
+def test_a_busy_slot_is_waited_on_once_per_request(monkeypatch) -> None:
+    """#5105: once Kompress reports its slot busy, the rest of the request
+    skips it instead of each block waiting for the same slot again."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")  # isolate from #3711
+    unreported = _BusyKompress(wait_s=0.01, saturated=False)
+    monkeypatch.setattr(cr.ContentRouter, "_get_kompress", lambda self: unreported)
+    _apply(cr.ContentRouter(cr.ContentRouterConfig()))
+    assert unreported.calls > 1, "payload no longer reaches Kompress more than once"
+
+    busy = _BusyKompress(wait_s=0.01)
+    monkeypatch.setattr(cr.ContentRouter, "_get_kompress", lambda self: busy)
+    _apply(cr.ContentRouter(cr.ContentRouterConfig()))
+
+    assert busy.calls == 1, (
+        f"a busy slot was waited on {busy.calls} times in one request "
+        f"({unreported.calls} blocks reach Kompress)"
+    )
+
+
+def test_a_busy_slot_does_not_carry_into_the_next_request(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    busy = _BusyKompress(wait_s=0.0)
+    monkeypatch.setattr(cr.ContentRouter, "_get_kompress", lambda self: busy)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+
+    # Different prose per request: the router caches its verdict per block,
+    # so a repeated payload would never reach Kompress the second time.
+    for seed in (1, 2):
+        router.apply(
+            [
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": _prose(40_000, seed=seed),
+                        }
+                    ],
+                },
+            ],
+            _Tokenizer(),
+            frozen_message_count=1,
+            min_tokens_to_compress=1,
+        )
+
+    assert busy.calls == 2, "each request must try the slot again"
+
+
+def test_direct_callers_keep_trying_a_busy_slot(monkeypatch) -> None:
+    """Outside ``apply()`` there is no request to scope the skip to."""
+    busy = _BusyKompress(wait_s=0.0)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    monkeypatch.setattr(router, "_get_kompress", lambda: busy)
+    text = _prose(2_000)
+
+    for _ in range(2):
+        out, _tokens = router._try_ml_compressor(text, context="")
+        assert out == text
+
+    assert busy.calls == 2
