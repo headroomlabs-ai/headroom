@@ -4055,6 +4055,18 @@ class AnthropicHandlerMixin:
             # BOTH endpoints (pre-compression snapshot vs final outbound messages) with
             # the handler tokenizer so the delta is meaningful. This also captures any
             # turn-hook fold (optimized_messages is post-hook). Runs unconditionally.
+            #
+            # The client re-sends the raw conversation every turn and the frozen
+            # prefix replays its compressed form, so this diff is the
+            # conversation's RUNNING total, not this turn's removal. The outcome
+            # funnel prices only its growth as fresh input and the rest as
+            # cached prefix (#5069, #5092). None (the wire body was reverted)
+            # leaves the running total untouched.
+            _conversation_saved: int | None = max(0, tokens_saved)
+            _savings_key = getattr(prefix_tracker, "savings_key", None)
+            _conversation_key = (
+                f"anthropic:{_savings_key}" if isinstance(_savings_key, str) else None
+            )
             try:
                 _orig_snapshot = original_client_messages  # noqa: F821 (bound at request start)
                 # Off the event loop (#2810): both passes are CPU-bound real BPE
@@ -4099,6 +4111,10 @@ class AnthropicHandlerMixin:
                 tokens_saved = net_hook_tool_saving(
                     original_tokens - optimized_tokens - _replay_debt, tags, _th_saved
                 )
+                # Without the replay debt: differencing the running total is
+                # already first-appearance, and subtracting the debt as well
+                # would hide new compression behind a matured Read.
+                _conversation_saved = max(0, original_tokens - optimized_tokens)
                 # Attribute the fold to the hook ONLY when the hook itself reduced
                 # tokens (same-tokenizer pre vs post) — not when the recount above
                 # merely normalized a cross-estimator scale difference.
@@ -4317,6 +4333,8 @@ class AnthropicHandlerMixin:
                             prefix_tracker=prefix_tracker,
                             optimized_messages=optimized_messages,
                             backend=request_backend,
+                            conversation_key=_conversation_key,
+                            conversation_tokens_saved=_conversation_saved,
                         )
                     else:
                         async with stage_timer.measure("upstream_connect"):
@@ -4481,6 +4499,8 @@ class AnthropicHandlerMixin:
                                 optimized_tokens=optimized_tokens,
                                 output_tokens=output_tokens,
                                 tokens_saved=tokens_saved,
+                                conversation_key=_conversation_key,
+                                conversation_tokens_saved=_conversation_saved,
                                 attempted_input_tokens=attempted_input_tokens,
                                 provider_input_tokens=(
                                     uncached_input_tokens + cr_tokens + cw_tokens
@@ -4734,6 +4754,7 @@ class AnthropicHandlerMixin:
                     tools = body.get("tools")
                     optimized_tokens = original_tokens
                     tokens_saved = 0
+                    _conversation_saved = None
                     transforms_applied = []
 
                 log_cache_breakpoints(
@@ -4794,6 +4815,8 @@ class AnthropicHandlerMixin:
                         pipeline_timing=pipeline_timing,
                         prefix_tracker=prefix_tracker,
                         original_messages=original_client_messages,
+                        conversation_key=_conversation_key,
+                        conversation_tokens_saved=_conversation_saved,
                         original_body_bytes=original_body_bytes,
                         body_mutated=body_mutation_tracker.mutated,
                         mutation_reasons=body_mutation_tracker.reasons,
@@ -5712,6 +5735,8 @@ class AnthropicHandlerMixin:
                                 ),
                                 output_tokens=output_tokens,
                                 tokens_saved=tokens_saved,
+                                conversation_key=_conversation_key,
+                                conversation_tokens_saved=_conversation_saved,
                                 attempted_input_tokens=optimized_tokens + tokens_saved,
                                 cache_read_tokens=cr_tokens,
                                 cache_write_tokens=cw_tokens,
