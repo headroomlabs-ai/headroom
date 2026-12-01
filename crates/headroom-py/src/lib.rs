@@ -47,8 +47,12 @@ use headroom_core::transforms::{
     TextCrusher as RustTextCrusher, TextCrusherConfig as RustTextCrusherConfig,
     TextCrusherResult as RustTextCrusherResult,
 };
+use headroom_core::turn_features::{
+    extract as rust_extract_turn_features, fold_outcomes as rust_fold_outcomes,
+    Dialect as RustTurnDialect,
+};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedStr;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBytes, PyDict};
 
 /// Identity stub used by the Python smoke test to verify linkage.
@@ -1809,6 +1813,88 @@ impl PyTextCrusher {
     }
 }
 
+/// Content-free features of one model request, for the telemetry beacon.
+///
+/// `inbound` is the body the client sent, `outbound` the body the proxy
+/// forwarded, `dialect` one of `anthropic`, `openai_chat`,
+/// `openai_responses`. Returns a dict of counts and token estimates:
+///
+/// - `messages`, `context`: of the forwarded body. `context` is `(system,
+///   tool_defs, text, tool_use, tool_result, thinking, opaque, media_blocks)`.
+/// - `assistant_index`, `tool_calls`, `tool_categories`, `retrievals`,
+///   `new_results`: of the client's body.
+/// - `folds`: one `(tokens_in, tokens_out, kind, new_marker_hashes)` per new
+///   tool result, for at most the first 256, or `None` when the two bodies
+///   cannot be paired.
+///
+/// `retrievals` and the marker hashes are for matching in memory and must not
+/// be exported. Raises `ValueError` for an unknown dialect or a body that
+/// cannot be read; the message says where the parser stopped and quotes none
+/// of the body. Releases the GIL while it reads the bodies.
+#[pyfunction]
+fn turn_features<'py>(
+    py: Python<'py>,
+    inbound: PyBackedBytes,
+    outbound: PyBackedBytes,
+    dialect: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dialect = RustTurnDialect::from_name(dialect).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "unknown turn dialect {dialect:?}; expected anthropic, openai_chat or openai_responses"
+        ))
+    })?;
+    let (client, forwarded) = py
+        .detach(move || {
+            let client = rust_extract_turn_features(&inbound, dialect)?;
+            // The same bytes object: forwarded untouched, read it once.
+            let forwarded = if std::ptr::eq::<[u8]>(&*outbound, &*inbound) {
+                client.clone()
+            } else {
+                rust_extract_turn_features(&outbound, dialect)?
+            };
+            Ok::<_, headroom_core::turn_features::TurnFeaturesError>((client, forwarded))
+        })
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+
+    let context = forwarded.context;
+    let folds = rust_fold_outcomes(&client, &forwarded).map(|outcomes| {
+        outcomes
+            .into_iter()
+            .map(|fold| {
+                (
+                    fold.tokens_in,
+                    fold.tokens_out,
+                    fold.kind as u8,
+                    fold.new_markers,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let result = PyDict::new(py);
+    result.set_item("messages", forwarded.messages)?;
+    result.set_item(
+        "context",
+        (
+            context.system,
+            context.tool_defs,
+            context.text,
+            context.tool_use,
+            context.tool_result,
+            context.thinking,
+            context.opaque,
+            context.media_blocks,
+        ),
+    )?;
+    result.set_item("assistant_index", client.assistant_index)?;
+    result.set_item("tool_calls", client.tool_calls)?;
+    result.set_item("tool_categories", client.tool_categories.to_vec())?;
+    result.set_item("retrievals", client.retrievals)?;
+    result.set_item("new_results", client.new_results)?;
+    result.set_item("folds", folds)?;
+    Ok(result)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Bridge Rust diagnostics into Python's `logging`. headroom-core emits
@@ -1824,6 +1910,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(hello, m)?)?;
     m.add_function(wrap_pyfunction!(minify_json, m)?)?;
+    m.add_function(wrap_pyfunction!(turn_features, m)?)?;
     m.add_class::<PyDiffCompressorConfig>()?;
     m.add_class::<PyDiffCompressionResult>()?;
     m.add_class::<PyDiffCompressorStats>()?;
