@@ -13,7 +13,7 @@ var end = Array.FindIndex(lines, start + 1, line => line.Trim() == "PY");
 if (end < 0) throw new Exception("CI audit checker terminator not found");
 var source = string.Join('\n', lines[(start + 1)..end].Select(line => line.Length >= 10 ? line[10..] : line));
 
-async Task<(int Code, string Output)> Run(string directory, string matrixDirectory, string audit)
+async Task<(int Code, string Output)> Run(string directory, string matrixDirectory, string audit, DateOnly? today = null)
 {
     var info = new ProcessStartInfo(python)
     {
@@ -21,7 +21,12 @@ async Task<(int Code, string Output)> Run(string directory, string matrixDirecto
         RedirectStandardOutput = true, RedirectStandardError = true
     };
     info.Environment["AUDIT_DIRECTORY"] = matrixDirectory;
-    foreach (var argument in new[] { "-c", source, audit }) info.ArgumentList.Add(argument);
+    // Fixture-only clock injection keeps scope tests active after the cutoff.
+    // Real-report mode leaves today null and executes the unmodified checker.
+    var clock = today is { } date
+        ? $"import datetime\nclass FixtureDate(datetime.date):\n @classmethod\n def today(cls): return cls({date.Year}, {date.Month}, {date.Day})\ndatetime.date = FixtureDate\n"
+        : "";
+    foreach (var argument in new[] { "-c", clock + source, audit }) info.ArgumentList.Add(argument);
     using var process = Process.Start(info)!;
     var stdout = process.StandardOutput.ReadToEndAsync();
     var stderr = process.StandardError.ReadToEndAsync();
@@ -77,18 +82,47 @@ foreach (var scenario in scenarios)
         if (!scenario.Empty)
             report["vulnerabilities"]!["tar"] = new JsonObject
             {
-                ["via"] = scenario.InheritedMissing ? new JsonArray("absent-package") : new JsonArray(new JsonObject
+                ["via"] = new JsonArray(new JsonObject
                 {
                     ["url"] = "https://github.com/advisories/" + (scenario.Unlisted ? "GHSA-unlisted" : scenario.Advisory), ["severity"] = "high"
                 }),
                 ["nodes"] = new JsonArray(scenario.Node)
             };
+        if (scenario.InheritedMissing)
+            report["vulnerabilities"]!["parent"] = new JsonObject
+            {
+                ["via"] = new JsonArray("absent-package"), ["nodes"] = new JsonArray("node_modules/parent")
+            };
         var package = new JsonObject { ["name"] = scenario.Package, ["private"] = scenario.Private };
         foreach (var (name, value) in new[] { ("npm-audit-exceptions.json", policy), ("package-lock.json", locked), ("audit.json", report), ("package.json", package) })
             await File.WriteAllTextAsync(Path.Combine(directory, name), value.ToJsonString());
-        var result = await Run(directory, scenario.Directory, Path.Combine(directory, "audit.json"));
-        var expected = scenario.Allowed && DateOnly.FromDateTime(DateTime.Today) <= DateOnly.Parse(scenario.Expires);
-        if ((result.Code == 0) != expected) throw new Exception(scenario.Name + ": " + result.Output);
+        var audit = Path.Combine(directory, "audit.json");
+        var result = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 1));
+        if ((result.Code == 0) != scenario.Allowed) throw new Exception(scenario.Name + ": " + result.Output);
+        if (scenario.Allowed)
+        {
+            var expired = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 16));
+            if (expired.Code == 0) throw new Exception(scenario.Name + " remained allowed after expiry");
+        }
+        if (scenario.InheritedMissing)
+        {
+            if (!result.Output.Contains("parent via absent-package (no entry for absent-package)") ||
+                result.Output.Contains("STALE EXCEPTION"))
+                throw new Exception("Inherited finding was masked by another rejection: " + result.Output);
+            // A passing exception is consumed by the direct tar finding above.
+            // Disabling only this guard must make the malformed report pass,
+            // proving that this fixture detects removal of that guard.
+            const string guard = "if via not in vulns:";
+            if (!source.Contains(guard)) throw new Exception("Inherited guard changed: update its mutation probe");
+            var original = source;
+            try
+            {
+                source = source.Replace(guard, "if False:");
+                var mutant = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 1));
+                if (mutant.Code != 0) throw new Exception("Inherited fixture has another rejection path: " + mutant.Output);
+            }
+            finally { source = original; }
+        }
         Console.WriteLine("PASS " + scenario.Name);
     }
     finally
