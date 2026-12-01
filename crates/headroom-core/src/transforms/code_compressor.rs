@@ -3261,6 +3261,7 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             "count = 0\n    count += register(1)",
             "slots = {}\n    slots[register] = 1",
             "slots = {}\n    *slots[register], tail = (1, 2)",
+            "first, *register.handlers = ('a', 'b')",
         ] {
             let code = format!(
                 "def register(cls):\n    return cls\n\nclass Handler:\n    {statement}\n\n{}",
