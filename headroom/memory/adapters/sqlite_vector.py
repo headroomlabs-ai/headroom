@@ -721,24 +721,39 @@ class SQLiteVectorIndex:
             if value is not None:
                 conditions.append(condition)
                 scope_values.append(value)
+        where = " AND ".join(conditions)
+        serialized_query = self._serialize_f32(query_vector)
+        k_with_buffer = filter.top_k * 10  # Leave room for the remaining post-filters.
+        legacy_scope = bool(where) and sqlite3.sqlite_version_info < (3, 38, 0)
         scope_clause = ""
-        if conditions:
-            where = " AND ".join(conditions)
+        knn_params: tuple[bytes | int | str, ...] = (serialized_query, k_with_buffer)
+        if where and not legacy_scope:
             scope_clause = f"AND rowid IN (SELECT rowid FROM vec_metadata WHERE {where})"
+            knn_params += tuple(scope_values)
+        knn_sql = f"""
+            SELECT rowid, distance
+            FROM vec_embeddings
+            WHERE embedding MATCH ?
+              AND k = ?
+              {scope_clause}
+        """
+        candidate_queries = [(knn_sql, knn_params)]
+        if legacy_scope:
+            # Older SQLite cannot pass the complete rowid IN set to vec0's
+            # KNN planner. Use per-row distances if the fast search falls short.
+            scoped_sql = f"""
+                SELECT v.rowid, vec_distance_cosine(v.embedding, ?) AS distance
+                FROM vec_metadata scoped
+                CROSS JOIN vec_embeddings v ON v.rowid = scoped.rowid
+                WHERE {where}
+                ORDER BY distance
+                LIMIT ?
+            """
+            candidate_queries.append((scoped_sql, (serialized_query, *scope_values, k_with_buffer)))
 
-        with self._lock:
-            with self._get_conn() as conn:
-                # sqlite-vec returns distance (lower = more similar for L2)
-                # For cosine, we need to convert: similarity = 1 - distance
-                # But sqlite-vec's cosine distance is already 1 - cosine_similarity
-                # So similarity = 1 - distance
-
-                # Get more results than needed for post-filtering
-                k_with_buffer = filter.top_k * 10
-
-                # Query sqlite-vec for nearest neighbors
-                # sqlite-vec requires 'k = ?' constraint
-                # Use subquery to get KNN results first, then join with metadata
+        results: list[VectorSearchResult] = []
+        with self._lock, self._get_conn() as conn:
+            for candidate_sql, candidate_params in candidate_queries:
                 rows = conn.execute(
                     f"""
                     SELECT
@@ -754,20 +769,14 @@ class SQLiteVectorIndex:
                         m.entity_refs,
                         m.content,
                         m.metadata_json
-                    FROM (
-                        SELECT rowid, distance
-                        FROM vec_embeddings
-                        WHERE embedding MATCH ?
-                          AND k = ?
-                          {scope_clause}
-                    ) knn
+                    FROM ({candidate_sql}) knn
                     JOIN vec_metadata m ON knn.rowid = m.rowid
                     ORDER BY knn.distance
                     """,
-                    (self._serialize_f32(query_vector), k_with_buffer, *scope_values),
+                    candidate_params,
                 ).fetchall()
 
-                results: list[VectorSearchResult] = []
+                results = []
 
                 for row in rows:
                     # Convert distance to similarity
@@ -801,11 +810,12 @@ class SQLiteVectorIndex:
                     if len(results) >= filter.top_k:
                         break
 
-                # Assign ranks
-                for i, result in enumerate(results):
-                    result.rank = i + 1
+                if len(results) >= filter.top_k:
+                    break
 
-                return results
+        for i, result in enumerate(results):
+            result.rank = i + 1
+        return results
 
     def _passes_filter(self, meta: VectorMetadata, filter: VectorFilter) -> bool:
         """Check if metadata passes filter constraints."""

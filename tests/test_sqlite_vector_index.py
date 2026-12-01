@@ -11,6 +11,7 @@ Tests verify:
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 
 import numpy as np
@@ -231,7 +232,12 @@ class TestSQLiteVectorIndex:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("field", ["user_id", "session_id", "agent_id"])
-    async def test_scope_is_applied_before_nearest_neighbor_limit(self, index, field):
+    @pytest.mark.parametrize("legacy_sqlite", [False, True])
+    async def test_scope_is_applied_before_nearest_neighbor_limit(
+        self, index, field, legacy_sqlite, monkeypatch
+    ):
+        if legacy_sqlite:
+            monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 37, 2))
         query = np.zeros(384, dtype=np.float32)
         query[0] = 1
         weaker_match = query * 0.8
