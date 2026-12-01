@@ -7895,9 +7895,11 @@ class ContentRouter(Transform):
             # Key on the request policy and effective compressor inputs too:
             # identical content can produce different results under each.
             # Tool ground truth is gated against lossy-unrecoverable results below
-            # (#1307). Partition its cache namespace so a gated tool entry is never
-            # served from — or poisons — an ungated entry for byte-identical content.
-            enforce_reversibility = role == "tool"
+            # (#1307); legacy `role: function` results are tool output too, as in
+            # the block path. Partition its cache namespace so a gated tool entry is
+            # never served from — or poisons — an ungated entry for byte-identical
+            # content.
+            enforce_reversibility = role in ("tool", "function")
             content_key = self._content_cache_key(
                 content, gated=enforce_reversibility, bias=msg_bias, context=context
             )

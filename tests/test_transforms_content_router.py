@@ -3253,3 +3253,35 @@ def test_ungated_compress_keeps_the_smaller_html_extraction(
     monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
 
     assert router.compress(_WEAK_FOLD_HTML).compressed == prose
+
+
+def _weak_fold_router(monkeypatch: pytest.MonkeyPatch) -> tuple[ContentRouter, str, list[str]]:
+    """A router whose HTML extraction beats the weak fold of ``_WEAK_FOLD_HTML``."""
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    prose = "Release guide. Stages one to twelve."
+    extractor, seen = _stub_html_extractor(prose)
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+    return router, prose, seen
+
+
+def test_legacy_function_html_result_is_gated_like_a_tool_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A string-form legacy function result is tool output: no unmarked extraction."""
+    router, prose, seen = _weak_fold_router(monkeypatch)
+    folded, _ = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+
+    result = router.apply(
+        [{"role": "function", "name": "render_page", "content": _WEAK_FOLD_HTML}],
+        _ChurnTokenizer(),
+        protect_recent=0,
+        protect_analysis_context=False,
+    )
+
+    assert seen, "extractor never ran: routing did not reach the HTML strategy"
+    assert result.messages[0]["content"] in (_WEAK_FOLD_HTML, folded)
