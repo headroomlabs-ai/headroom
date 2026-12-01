@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import posixpath
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -224,15 +225,19 @@ class ProjectResolver:
                 if not line.startswith(prefix):
                     continue
                 chunk = line[len(prefix) :].strip()
-                if chunk:
+                if chunk and cls._identity_from_cwd(chunk, reject_relative=True) is not None:
                     return chunk
         if allow_cwd_block:
             block_start = system_prompt.find("<cwd>")
-            if block_start >= 0:
+            while block_start >= 0:
                 block_start += len("<cwd>")
                 block_end = system_prompt.find("</cwd>", block_start)
-                if block_end >= 0:
-                    return system_prompt[block_start:block_end].strip() or None
+                if block_end < 0:
+                    break
+                chunk = system_prompt[block_start:block_end].strip()
+                if chunk and cls._identity_from_cwd(chunk, reject_relative=True) is not None:
+                    return chunk
+                block_start = system_prompt.find("<cwd>", block_end + len("</cwd>"))
         return None
 
     @staticmethod
@@ -248,7 +253,11 @@ class ProjectResolver:
         with Windows semantics regardless of host.
         """
         # Drive-rooted: a single ASCII letter, ``:``, then a separator.
-        if len(path) >= 3 and path[1] == ":" and path[0].isalpha():
+        if (
+            len(path) >= 3
+            and path[1] == ":"
+            and path[0] in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        ):
             return path[2] in ("\\", "/")
         # UNC: two leading separators then a server/share component.
         return path.startswith("\\\\") or path.startswith("//")
@@ -295,18 +304,19 @@ class ProjectResolver:
         # base. ``reject_relative`` is therefore set only on the client header
         # and system-prompt tiers.
         windows_absolute = cls._is_windows_absolute(cwd)
-        if reject_relative and not os.path.isabs(cwd) and not windows_absolute:
+        posix_absolute = posixpath.isabs(cwd)
+        if reject_relative and not posix_absolute and not windows_absolute:
             return None
-        # Normalise so symlinked / trailing-slash variants collapse to
-        # the same key. ``realpath`` falls back to the input when the
-        # path doesn't exist on this host, which is the right behaviour
-        # for a proxy that may run on a different machine than the
-        # client (in that case we still want a stable key per cwd
-        # string). Windows-absolute paths are normalised with Windows
-        # semantics instead of POSIX ``realpath``: on a POSIX proxy
-        # ``realpath`` would treat ``C:\\Users\\Client`` as a relative
-        # POSIX filename and fold the proxy cwd into the key (#4169).
-        if windows_absolute:
+        # Only client metadata can be foreign. Operator overrides keep native
+        # realpath and the existing key spelling, including relative paths,
+        # symlinks and POSIX paths with two leading slashes. Classify client
+        # syntax independently of the host (Windows 3.13 rejects '/home/...'
+        # in os.path.isabs), and never resolve foreign paths on the proxy FS.
+        foreign_windows = reject_relative and windows_absolute and os.name != "nt"
+        foreign_posix = (
+            reject_relative and posix_absolute and not windows_absolute and os.name == "nt"
+        )
+        if foreign_windows:
             # Collapse backslashes to forward slashes so the same path
             # yields the same key regardless of host separator style, and
             # drop trailing separators (but keep the drive root / UNC root).
@@ -315,12 +325,17 @@ class ProjectResolver:
                 normalised += "/"
             elif not normalised:
                 normalised = cwd
+            basename = posixpath.basename(normalised) or "root"
+        elif foreign_posix:
+            normalised = posixpath.normpath(cwd)
+            basename = posixpath.basename(normalised) or "root"
         else:
             try:
                 normalised = os.path.realpath(cwd)
             except (OSError, ValueError):
                 normalised = cwd
             normalised = normalised.rstrip(os.sep) or os.sep
+            basename = os.path.basename(normalised) or "root"
         # A path with no UTF-8 form cannot be hashed without a lossy encoding
         # that could merge distinct directories onto one store. It reaches
         # here either from the input (an unpaired surrogate, e.g. a
@@ -333,7 +348,6 @@ class ProjectResolver:
             encoded = normalised.encode("utf-8")
         except UnicodeEncodeError:
             return None
-        basename = os.path.basename(normalised) or "root"
         safe_basename = cls._sanitize_basename(basename) or "project"
         digest = hashlib.sha256(encoded).hexdigest()[:16]
         key = f"{safe_basename}-{digest}"
