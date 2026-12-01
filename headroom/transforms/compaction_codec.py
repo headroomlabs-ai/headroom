@@ -477,14 +477,21 @@ def _raw_record(s: str, i: int, n_cols: int) -> tuple[list[tuple[bool, str]], in
     return cells, i
 
 
-def _decode(text: str) -> list[dict[str, Any]] | None:
+def _utf8_size(text: str) -> int | None:
+    """``text``'s UTF-8 byte length, or ``None`` when it holds lone
+    surrogates (not text a render can hold) or exceeds ``MAX_TEXT_BYTES``."""
     if len(text) > MAX_TEXT_BYTES:  # never fewer bytes than characters
         return None
     try:
         size = len(text.encode("utf-8"))
-    except UnicodeEncodeError:  # lone surrogates: not text a render can hold
+    except UnicodeEncodeError:
         return None
-    if size > MAX_TEXT_BYTES or contains_removal_marker(text) or SERDE_PRIVATE_PREFIX in text:
+    return size if size <= MAX_TEXT_BYTES else None
+
+
+def _decode(text: str) -> list[dict[str, Any]] | None:
+    size = _utf8_size(text)
+    if size is None or contains_removal_marker(text) or SERDE_PRIVATE_PREFIX in text:
         return None
     try:
         rows, end = _Decoder(size, MAX_EXPANSION * len(text)).render(text, 0, 0)
@@ -502,6 +509,9 @@ def expand_compacted(text: str) -> list[dict[str, Any]] | None:
     JSON-string-wrapped render is accepted. Never raises.
     """
     if not isinstance(text, str) or len(text) > MAX_TEXT_BYTES:
+        return None
+    # Like Rust, a wrapper must itself fit (in bytes), not just its render.
+    if text[:1] == '"' and _utf8_size(text) is None:
         return None
     return _decode(_peel(text))
 
