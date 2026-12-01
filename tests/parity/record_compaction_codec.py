@@ -364,7 +364,7 @@ def _record_legacy(path: Path) -> None:
             out.append(
                 {"name": f"legacy/{name}", "input": _tiled(text), "render": crushed["compacted"]}
             )
-    path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
+    path.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -379,11 +379,13 @@ def main() -> None:
     cases = _with_expected(_produce(_inputs()))
     legacy_inputs = OUT_DIR / "legacy_inputs.json"
     if legacy_inputs.exists():
-        legacy = json.loads(legacy_inputs.read_text())
+        legacy = json.loads(legacy_inputs.read_text(encoding="utf-8"))
         for case in legacy:
             case["lossless"] = None
         cases += _with_expected(legacy)
-    (OUT_DIR / "cases.json").write_text(json.dumps(cases, indent=1, ensure_ascii=False) + "\n")
+    (OUT_DIR / "cases.json").write_text(
+        json.dumps(cases, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     logger.info("wrote %d cases to %s", len(cases), OUT_DIR / "cases.json")
 
 

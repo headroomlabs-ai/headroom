@@ -18,7 +18,9 @@ import pytest
 from headroom.transforms.compaction_codec import expand_compacted, same_json
 
 CASES: list[dict[str, Any]] = json.loads(
-    (Path(__file__).parents[1] / "parity/fixtures/compaction_codec/cases.json").read_text()
+    (Path(__file__).parents[1] / "parity/fixtures/compaction_codec/cases.json").read_text(
+        encoding="utf-8"
+    )
 )
 
 

@@ -24,7 +24,9 @@ from headroom.transforms.smart_crusher import SmartCrusher
 
 OLD_COMMIT = "557de2dfb"
 REPO = Path(__file__).parents[2]
-CASES = json.loads((REPO / "tests/parity/fixtures/compaction_codec/cases.json").read_text())
+CASES = json.loads(
+    (REPO / "tests/parity/fixtures/compaction_codec/cases.json").read_text(encoding="utf-8")
+)
 PRODUCERS = ("render/", "crusher/", "walker/", "factor_values/")
 
 
@@ -35,7 +37,7 @@ def old_codec() -> types.ModuleType:
             ["git", "show", f"{OLD_COMMIT}:headroom/transforms/compaction_codec.py"],
             cwd=REPO,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
