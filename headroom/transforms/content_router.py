@@ -2230,9 +2230,12 @@ def content_cache_key(
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
 # "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
+# "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
+# lines, `table` columns and key-order-preserving columns; older renders of
+# the same input differ and some no longer decode.
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,rust-lossless"
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2,rust-lossless"
 
 
 def _config_namespace(config: Any) -> str:

@@ -9,6 +9,18 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use std::collections::HashSet;
 use std::fmt;
 
+/// Object keys that `serde_json` (built with `arbitrary_precision` and
+/// `raw_value`, as in this crate) reads as a number or a raw value rather
+/// than an object, so a parsed value no longer says what the text said.
+pub const SERDE_PRIVATE_PREFIX: &str = "$serde_json::private::";
+
+/// True when parsing `json` into a `serde_json::Value` keeps everything it
+/// says: valid JSON, no repeated key, and no key `serde_json` reads as
+/// something other than an object key ([`SERDE_PRIVATE_PREFIX`]).
+pub fn parses_faithfully(json: &str) -> bool {
+    !json.contains(SERDE_PRIVATE_PREFIX) && keys_are_unique(json)
+}
+
 /// True when `json` is valid JSON in which no object repeats a key, at
 /// any depth. Keys are compared decoded, so `"a"` and `"a"` are the
 /// same key.
