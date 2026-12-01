@@ -3,8 +3,9 @@
 Covers the feature that lets a downstream dashboard stack output-shaping
 savings as a distinct daily segment: SavingsTracker.record_request accepts a
 per-request output_tokens_saved, accumulates it into each time bucket as
-output_tokens_saved_delta / output_savings_usd_delta, and the read-only
-SavingsRecorder.estimate_request_savings supplies that per-request number.
+output_tokens_saved_delta / output_savings_usd_delta, and
+SavingsRecorder.request_savings_range supplies that per-request range.
+Also covers the legacy estimate_request_savings point-estimate API directly.
 """
 
 from __future__ import annotations
@@ -101,7 +102,8 @@ def test_estimate_request_savings_zero_for_control_and_unknown(tmp_path):
     # No shaping label at all.
     assert rec.estimate_request_savings(["something-else"], 600) == 0
     # Treatment but output exceeded the baseline -> clamped to 0, never negative.
-    assert rec.estimate_request_savings([stratum_label("treatment", key)], 5000) == 0
+    shaped = [stratum_label("treatment", key), "output_shaper:verbosity:L4"]
+    assert rec.estimate_request_savings(shaped, 5000) == 0
 
 
 @pytest.fixture
