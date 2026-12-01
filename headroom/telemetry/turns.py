@@ -1,0 +1,719 @@
+"""Per-turn telemetry for the anonymous beacon.
+
+A turn is one model API call through the proxy. The session summary in
+:mod:`headroom.telemetry.session` reports how much a session moved and saved;
+this module adds what each call looked like, so compression can be judged
+against what a turn actually costs:
+
+* what fills the context (system prompt, tool definitions, prose, tool calls,
+  tool results, thinking);
+* how many tool calls the agent makes per turn, and of what kind;
+* what happened to each new tool result (forwarded as it arrived, reformatted,
+  or folded behind a retrieval marker), in tokens;
+* how often a fold is retrieved, how many turns later, and whether the
+  retrieval rode along with other tool calls;
+* how long the conversation was idle before the turn, and whether the prompt
+  cache survived.
+
+# Shape
+
+Two things are reported, both inside one ``turns`` section of the session
+event:
+
+* **Aggregates**, always: sums and fixed-bucket histograms over every turn of
+  the session. Their size is bounded by the closed lists below, not by what a
+  session happened to do.
+* **Rows**, capped: a uniform reservoir sample of turns, plus a second small
+  sample of turns that carried a retrieval. A row is what makes a joint
+  question answerable (retrieval lag by fold class by context size) without a
+  table for every combination.
+
+A row is a string of dot-separated integers and nothing else. Each integer is
+a small count, ``bit_length`` of a token or millisecond figure (so sizes are
+known to a factor of two), or an index into one of the closed lists below. A
+row has no identifier, no timestamp and no position in the session: the sample
+is sent sorted, and what it says about time is one bucketed gap.
+
+# What never leaves the process
+
+The proxy hands this module a :class:`TurnObservation`: counts, token
+estimates and closed slugs. The only content-derived values in it are
+retrieval-marker hashes, which are digests of tool output. They are used here
+as dictionary keys, to match a retrieval to the turn that emitted its marker,
+and are never written to the payload. Tool names are reduced to
+:data:`TOOL_CATEGORIES` before they reach this module.
+
+# Conversations
+
+Lag in turns and idle time are properties of one conversation, while a beacon
+session is every conversation an install ran in one burst. State is therefore
+kept per conversation key, in a bounded least-recently-used table. The key is
+whatever the proxy uses to tell conversations apart; it is only ever a
+dictionary key here.
+"""
+
+from __future__ import annotations
+
+import random
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from headroom.utils import remember_bounded
+
+# The key under which the proxy hangs a turn's capture on the request's tags,
+# the one dict that reaches the outcome funnel from every handler. The capture
+# has one method the beacon calls: ``observation(transforms_applied)``.
+TURN_TAG = "_headroom_turn"
+
+# Row layout version. Bump it when ROW_FIELDS changes meaning, not when a field
+# is appended: a reader keys on the `fields` string shipped with the rows.
+LAYOUT = 1
+
+# ------------------------------------------------------------ vocabularies --
+#
+# Closed, and APPEND-ONLY: rows carry the index, so reordering or removing an
+# entry would silently change what stored rows mean.
+
+MODEL_FAMILIES = ("other", "opus", "sonnet", "haiku", "fable", "mythos", "gpt", "gemini")
+# Every harness name the beacon may carry: the session's `client_usage` and
+# `client_versions` rows by name, a turn row here by position. A new harness
+# goes at the end.
+KNOWN_HARNESSES = (
+    "aider",
+    "anthropic_cli",
+    "antigravity",
+    "claude",
+    "claude_code",
+    "claude_vscode",
+    "codex",
+    "copilot",
+    "cursor",
+    "droid",
+    "grok_build",
+    "omp",
+    "openclaw",
+    "opencode",
+    "strands",
+    "zed",
+)
+# A row's `harness`: 0 a harness outside the list, 1 a turn none claimed.
+HARNESSES = ("other", "unidentified", *KNOWN_HARNESSES)
+STOP_REASONS = (
+    "unknown",
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "pause_turn",
+    "refusal",
+    "other",
+)
+# Mirrors `ToolCategory` in crates/headroom-core/src/turn_features.rs.
+TOOL_CATEGORIES = (
+    "other",
+    "mcp",
+    "retrieve",
+    "read",
+    "bash",
+    "grep",
+    "glob",
+    "edit",
+    "write",
+    "web_fetch",
+    "web_search",
+    "task",
+    "todo",
+)
+# What happened to one new tool result on its way through the proxy.
+#   passthrough        forwarded as it arrived
+#   lossless           reformatted, recoverable from the forwarded text
+#   terminal_cleanup   control codes removed, not recoverable
+#   lossy_retrievable  cut, with a marker to retrieve the original
+#   ccr_backed         reformatted with the remainder held for retrieval
+#   lossy              cut, no marker
+#   rewritten          changed, and the labels do not say which of the above
+FOLD_CLASSES = (
+    "unknown",
+    "passthrough",
+    "lossless",
+    "terminal_cleanup",
+    "lossy_retrievable",
+    "ccr_backed",
+    "lossy",
+    "rewritten",
+)
+CACHE_MISS_REASONS = ("none", "ttl_expiry", "prefix_change", "unknown")
+# Turn kinds, as `_turn_kind` in session.py assigns them and in its priority
+# order: response cache, upstream 5xx, upstream 4xx, passthrough, compressed
+# to no effect, compressed, none of these.
+TURN_KINDS = "cfepzso"
+# `tool` row value for a turn whose calls span more than one category.
+_MIXED_TOOLS = len(TOOL_CATEGORIES)
+
+# Provider spellings of the same stop reasons.
+_STOP_ALIASES = {
+    "stop": "end_turn",
+    "completed": "end_turn",
+    "length": "max_tokens",
+    "incomplete": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "content_filter": "refusal",
+}
+
+CONTEXT_FIELDS = (
+    "system",
+    "tool_defs",
+    "text",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "opaque",
+    "media_blocks",
+)
+
+# One row, in order. `b:` fields are bit_length buckets, `e:` fields index a
+# list above, the rest are counts clipped to the stated ceiling.
+ROW_FIELDS = (
+    "family",  # e: MODEL_FAMILIES
+    "harness",  # e: HARNESSES
+    "stop",  # e: STOP_REASONS
+    "kind",  # e: TURN_KINDS
+    "gap",  # 0 first turn of the conversation, else 1 + index into GAP_EDGES_S
+    "miss",  # e: CACHE_MISS_REASONS
+    "uncached",  # b: provider-reported uncached input tokens
+    "cache_read",  # b
+    "cache_write",  # b
+    "output",  # b
+    "system",  # b: estimated tokens, as are the next six
+    "tool_defs",  # b
+    "text",  # b
+    "tool_use",  # b
+    "tool_result",  # b
+    "thinking",  # b
+    "opaque",  # b
+    "msgs",  # b: messages in the request
+    "tool_calls",  # tool calls in the assistant turn this request answers, max 31
+    "tool",  # e: TOOL_CATEGORIES when every call shares one, else len(TOOL_CATEGORIES)
+    "new_results",  # tool results that arrived with this request, max 31
+    "results_in",  # b: their estimated tokens as the client sent them
+    "results_out",  # b: and as forwarded
+    "lossy_folds",  # new results cut (lossy_retrievable, ccr_backed, lossy), max 31
+    "markers",  # retrieval markers emitted on this turn, max 31
+    "retrievals",  # retrievals seen on this turn, max 15
+    "others",  # tool calls riding with the first retrieval, max 31
+    "lag",  # turns between the first retrieval and its marker, max 62
+    "fold",  # e: FOLD_CLASSES of the fold the first retrieval reversed
+    "overhead",  # b: compression milliseconds
+    "ttfb",  # b: milliseconds to the first upstream byte, 0 when unmeasured
+    "total",  # b: total request milliseconds
+    "flags",  # 1 forwarded body compared, 2 retrieval served by the proxy, 4 lag known
+)
+FLAG_COMPARED = 1
+FLAG_SERVER_RETRIEVAL = 2
+FLAG_LAG_KNOWN = 4
+
+# Gap since the previous turn, in seconds, for the cache-survival curve. The
+# provider's real prompt-cache TTL is an empirical question (nobody documents
+# it accurately and it drifts), and (gap -> hit rate) across a fleet is the
+# measurement. Edges bracket the two published Anthropic TTLs (5m, 1h). The
+# session reports it over all its turns, this module per conversation.
+GAP_EDGES_S: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0, 600.0, 1_800.0)
+_COUNT_EDGES: tuple[float, ...] = (1, 2, 3, 4, 6, 8, 16)
+_HIST_EDGES: dict[str, tuple[float, ...]] = {
+    # Tool calls in the assistant turn a request answers. Bucket 0 is the turns
+    # that answer none: a new prompt, or a client that does not re-send the turn.
+    "tool_calls": _COUNT_EDGES,
+    # Tool results that arrived with the request.
+    "new_results": _COUNT_EDGES,
+}
+# Turns between a marker and its retrieval. Bucket 0 is a retrieval asked for
+# by the response to the very request that carried the marker.
+LAG_EDGES: tuple[float, ...] = (1, 2, 3, 5, 9, 17, 33)
+
+# Rows kept per session. Every heartbeat re-sends them, so this is paid for on
+# each report; at ~75 bytes a row the two samples cost about 4KB before gzip.
+MAX_ROWS = 32
+MAX_RETRIEVAL_ROWS = 16
+
+MAX_CONVERSATIONS = 256
+MAX_MARKERS = 512
+MAX_COUNTED_RETRIEVALS = 64
+
+_BITS_CAP = 40
+_LAG_CAP = 62
+_OTHERS_CAP = 31
+
+
+# A strategy that follows the naming convention starts with its class, which
+# is how a strategy this version has never heard of is still classed right.
+# No strategy is named `ccr_backed` or `terminal_cleanup` yet; the classes are
+# here so the ones being written are counted from their first release.
+_CLASS_PREFIXES = ("ccr_backed", "terminal_cleanup", "lossless")
+
+
+def retrievable_class(strategy: Any) -> str:
+    """Class of a fold that left a retrieval marker, from its stored strategy.
+
+    The store keeps the strategy an entry was written under: ``ccr_backed:table``,
+    ``lossless:table``, or a compressor's own name such as ``log``. A reformat
+    whose remainder is held for retrieval is ``ccr_backed``; anything else that
+    left a marker is a cut, which is what a compressor does unless its name
+    says otherwise. ``unknown`` when the store has no strategy for it.
+    """
+    head = str(strategy or "").strip().lower().split(":", 1)[0]
+    if not head:
+        return "unknown"
+    return "ccr_backed" if head.startswith(("ccr_backed", "lossless")) else "lossy_retrievable"
+
+
+def rewritten_class(transforms: Any) -> str:
+    """Class of a tool result that changed without gaining a marker.
+
+    The proxy knows that such a result changed, not which fold changed it; the
+    turn's transform labels may say. A label reads ``router:<where>:<strategy>``,
+    the strategy a ``+``-joined chain when more than one ran, and a strategy
+    that follows the convention starts with its class (``lossless_json``,
+    ``terminal_cleanup``). The class is reported only when the labels leave no
+    doubt: every fold among them names the same class. One fold whose label
+    names none (a compressor by its own name) could equally be the one that
+    changed this result, so the answer is then ``rewritten``. Labels for
+    content the router left alone (``router:protected:...``,
+    ``router:excluded:...``) and labels of other pipeline stages say nothing
+    either way.
+    """
+    classes: set[str] = set()
+    for label in transforms or ():
+        parts = str(label).lower().split(":")
+        named: set[str] = set()
+        for chain in parts:
+            segments = chain.split("+")
+            found = [
+                prefix
+                for segment in segments
+                for prefix in _CLASS_PREFIXES
+                if segment.startswith(prefix)
+            ]
+            # A lossless fold followed by a compressor is a cut.
+            named.update(["lossy"] if found and len(found) < len(segments) else found)
+        if named:
+            classes |= named
+        elif parts[0] == "router" and parts[1:2] not in (["protected"], ["excluded"]):
+            return "rewritten"
+    return classes.pop() if len(classes) == 1 else "rewritten"
+
+
+@dataclass
+class TurnObservation:
+    """What the proxy saw of one turn's request.
+
+    Counts, token estimates and slugs from the closed lists above. The marker
+    hashes are digests of tool output: match on them, never export them.
+    """
+
+    family: str = "other"
+    messages: int = 0
+    # Estimated tokens by CONTEXT_FIELDS.
+    context: tuple[int, ...] = (0,) * len(CONTEXT_FIELDS)
+    # Position of the assistant turn this request answers, if it was re-sent.
+    assistant_index: int | None = None
+    tool_calls: int = 0
+    # Calls by TOOL_CATEGORIES.
+    tool_categories: tuple[int, ...] = (0,) * len(TOOL_CATEGORIES)
+    new_results: int = 0
+    # (tokens_in, tokens_out, fold class, hashes of markers emitted) per new
+    # tool result, for at most the first 256 of them, or None when the
+    # forwarded body could not be compared.
+    folds: list[tuple[int, int, str, list[str]]] | None = None
+    # (marker hash, fold class if the proxy could name it) per retrieval the
+    # client ran for the assistant turn this request answers.
+    retrievals: list[tuple[str, str]] = field(default_factory=list)
+    # (marker hash, fold class if known, client tool calls the model made
+    # alongside) per retrieval the proxy served while answering this request.
+    server_retrievals: list[tuple[str, str, int]] = field(default_factory=list)
+    cache_miss: str = "none"
+
+
+@dataclass
+class _Conversation:
+    turn: int = 0
+    last_seen: float = 0.0
+    # marker hash -> (turn that emitted it, FOLD_CLASSES index), oldest first
+    markers: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # (assistant position, marker hash) of retrievals already counted, so a
+    # request the client sends twice does not count its retrieval twice.
+    counted: dict[tuple[int, str], None] = field(default_factory=dict)
+
+
+# Conversation key -> state, least recently used first.
+_conversations: dict[str, _Conversation] = {}
+_conversations_lock = threading.Lock()
+
+
+def reset_conversations() -> None:
+    """Forget every conversation. For tests."""
+    with _conversations_lock:
+        _conversations.clear()
+
+
+def _conversation(key: str | None) -> _Conversation:
+    """The state for `key`, most recently used last. No key, no memory."""
+    if not key:
+        return _Conversation()
+    with _conversations_lock:
+        state = _conversations.get(key) or _Conversation()
+        remember_bounded(_conversations, key, state, MAX_CONVERSATIONS)
+        return state
+
+
+def _bits(value: Any) -> int:
+    """`bit_length` bucket: 0 for nothing, k for [2**(k-1), 2**k)."""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(max(number, 0).bit_length(), _BITS_CAP)
+
+
+def _index(vocabulary: tuple[str, ...] | str, value: Any) -> int:
+    try:
+        return vocabulary.index(value)
+    except ValueError:
+        return 0
+
+
+def bucket(edges: tuple[float, ...], value: float) -> int:
+    """Index of the first edge `value` falls under, else the open-ended tail."""
+    for index, edge in enumerate(edges):
+        if value < edge:
+            return index
+    return len(edges)
+
+
+def _stop_slug(reason: Any) -> str:
+    text = str(reason or "").strip().lower()
+    if not text:
+        return "unknown"
+    text = _STOP_ALIASES.get(text, text)
+    return text if text in STOP_REASONS else "other"
+
+
+class _Reservoir:
+    """A uniform sample of at most `size` rows, in no order (Algorithm R)."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self.seen = 0
+        self.rows: list[str] = []
+
+    def offer(self, row: str) -> None:
+        self.seen += 1
+        if len(self.rows) < self.size:
+            self.rows.append(row)
+            return
+        # Which turns land in the sample is not a secret: no need for more
+        # than the default generator.
+        slot = random.randrange(self.seen)
+        if slot < self.size:
+            self.rows[slot] = row
+
+
+@dataclass
+class TurnStats:
+    """One beacon session's turn aggregates and row samples."""
+
+    n: int = 0
+    dropped: int = 0
+    context: list[int] = field(default_factory=lambda: [0] * len(CONTEXT_FIELDS))
+    hists: dict[str, list[int]] = field(
+        default_factory=lambda: {
+            name: [0] * (len(edges) + 1) for name, edges in _HIST_EDGES.items()
+        }
+    )
+    tools: list[int] = field(default_factory=lambda: [0] * len(TOOL_CATEGORIES))
+    # FOLD_CLASSES index -> [results, tokens_in, tokens_out]
+    folds: dict[int, list[int]] = field(default_factory=dict)
+    compared: int = 0
+    markers_emitted: int = 0
+    retrievals: int = 0
+    client_retrievals: int = 0
+    server_retrievals: int = 0
+    # FOLD_CLASSES index -> [retrievals, rode along, lag unknown, *lag buckets]
+    retrieved: dict[int, list[int]] = field(default_factory=dict)
+    gap_hits: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
+    gap_misses: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
+    miss: list[int] = field(default_factory=lambda: [0] * len(CACHE_MISS_REASONS))
+    stop: list[int] = field(default_factory=lambda: [0] * len(STOP_REASONS))
+    rows: _Reservoir = field(default_factory=lambda: _Reservoir(MAX_ROWS))
+    retrieval_rows: _Reservoir = field(default_factory=lambda: _Reservoir(MAX_RETRIEVAL_ROWS))
+
+    def payload(self) -> dict[str, Any]:
+        """The `turns` section of the session event. Content-free.
+
+        Lists of records wherever the keys would otherwise be data, for the
+        reason spelled out on `by_strategy` in session.py: an object keyed by
+        whatever a session happened to see changes column type between rows.
+        """
+        return {
+            "layout": LAYOUT,
+            # Turns described below. `session.turns` also counts turns no
+            # request was captured for (MCP calls, unwired paths).
+            "n": self.n,
+            # Turns a request was captured for and nothing could be reported:
+            # the body was not read in time, or could not be read.
+            "dropped": self.dropped,
+            # Estimated tokens over every turn, by what they were. Shares of
+            # the context, not bills: the estimator is characters-per-token.
+            "context": dict(zip(CONTEXT_FIELDS, self.context, strict=True)),
+            "hist": {
+                name: {"edges": list(_HIST_EDGES[name]), "counts": list(counts)}
+                for name, counts in sorted(self.hists.items())
+            },
+            # Tool calls by category, over the assistant turns the requests
+            # answered. Sums to the calls counted in `hist.tool_calls`.
+            "tools": [
+                {"tool": TOOL_CATEGORIES[index], "n": count}
+                for index, count in enumerate(self.tools)
+                if count
+            ],
+            # New tool results by what happened to them, with their estimated
+            # tokens before and after. Only turns in `compared`.
+            "folds": [
+                {
+                    "class": FOLD_CLASSES[index],
+                    "n": counts[0],
+                    "tokens_in": counts[1],
+                    "tokens_out": counts[2],
+                }
+                for index, counts in sorted(self.folds.items())
+            ],
+            # Turns whose forwarded body was compared with the client's.
+            "compared": self.compared,
+            "markers_emitted": self.markers_emitted,
+            "retrieval": {
+                "n": self.retrievals,
+                # Run by the client and seen in the assistant turn it re-sent.
+                "client": self.client_retrievals,
+                # Served by the proxy inside one request: a model round trip
+                # the client never saw.
+                "server": self.server_retrievals,
+                "lag_edges": list(LAG_EDGES),
+                # By the class of the fold that was reversed. `rode_along` is
+                # the retrievals that shared their assistant turn with other
+                # tool calls; `lag_unknown` those whose marker this process did
+                # not see emitted; `lag` the rest, by turns since the marker.
+                "by": [
+                    {
+                        "class": FOLD_CLASSES[index],
+                        "n": counts[0],
+                        "rode_along": counts[1],
+                        "lag_unknown": counts[2],
+                        "lag": counts[3:],
+                    }
+                    for index, counts in sorted(self.retrieved.items())
+                ],
+            },
+            # Prompt-cache hits by idle time, like the session-level `cache`
+            # but per conversation: a session interleaves conversations, so
+            # its gaps are shorter than any one conversation's.
+            "gap": {
+                "edges_s": list(GAP_EDGES_S),
+                "hits": list(self.gap_hits),
+                "misses": list(self.gap_misses),
+            },
+            "miss": [
+                {"reason": CACHE_MISS_REASONS[index], "n": count}
+                for index, count in enumerate(self.miss)
+                if count and index
+            ],
+            "stop": [
+                {"reason": STOP_REASONS[index], "n": count}
+                for index, count in enumerate(self.stop)
+                if count
+            ],
+            "rows": {
+                "fields": ".".join(ROW_FIELDS),
+                # Turns the sample was drawn from, so a row weighs seen / len(data).
+                "seen": self.rows.seen,
+                # Sorted: the sample is kept in arrival order, and sent in an
+                # order that says nothing about when a turn happened.
+                "data": sorted(self.rows.rows),
+                "retrieval_seen": self.retrieval_rows.seen,
+                "retrieval_data": sorted(self.retrieval_rows.rows),
+                # Set when the rows were shed to fit the wire. Always present.
+                "truncated": False,
+            },
+        }
+
+
+def skip_turn(stats: TurnStats, *, conversation: str | None, now: float) -> None:
+    """Account for a captured turn that produced no observation.
+
+    The turn still happened, so the conversation's clock and turn count move:
+    otherwise the next retrieval's lag would be measured one turn short.
+    """
+    stats.dropped += 1
+    state = _conversation(conversation)
+    state.turn += 1
+    state.last_seen = now
+
+
+def fold_turn(
+    stats: TurnStats,
+    observation: TurnObservation,
+    *,
+    conversation: str | None,
+    now: float,
+    kind: str,
+    harness: str,
+    get: Callable[..., Any],
+) -> None:
+    """Fold one turn into `stats`.
+
+    `get` reads a field of the request outcome by name, `kind` is the turn's
+    letter from the session trajectory's alphabet, and `harness` the label the
+    session's `client_usage` counts the turn under.
+    """
+    state = _conversation(conversation)
+    turn = state.turn + 1
+    gap = now - state.last_seen if state.turn else None
+    state.turn = turn
+    state.last_seen = now
+
+    stats.n += 1
+    for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):
+        stats.context[index] += max(int(tokens), 0)
+    stats.hists["tool_calls"][bucket(_COUNT_EDGES, observation.tool_calls)] += 1
+    stats.hists["new_results"][bucket(_COUNT_EDGES, observation.new_results)] += 1
+    used = [
+        (index, count)
+        for index, count in enumerate(observation.tool_categories[: len(TOOL_CATEGORIES)])
+        if count > 0
+    ]
+    for index, count in used:
+        stats.tools[index] += count
+
+    # -- folds --------------------------------------------------------------
+    results_in = results_out = lossy_folds = markers = 0
+    if observation.folds is not None:
+        stats.compared += 1
+        for tokens_in, tokens_out, cls, hashes in observation.folds:
+            cls_index = _index(FOLD_CLASSES, cls)
+            counts = stats.folds.setdefault(cls_index, [0, 0, 0])
+            counts[0] += 1
+            counts[1] += max(int(tokens_in), 0)
+            counts[2] += max(int(tokens_out), 0)
+            results_in += max(int(tokens_in), 0)
+            results_out += max(int(tokens_out), 0)
+            if cls in ("lossy_retrievable", "ccr_backed", "lossy"):
+                lossy_folds += 1
+            for marker in hashes:
+                if marker not in state.markers:
+                    markers += 1
+                remember_bounded(state.markers, marker, (turn, cls_index), MAX_MARKERS)
+        stats.markers_emitted += markers
+
+    # -- retrievals ---------------------------------------------------------
+    # A retrieval the client ran was asked for by the PREVIOUS turn's response
+    # and is seen now, in the assistant turn the client re-sent; one the proxy
+    # served happened during this turn.
+    position = -1 if observation.assistant_index is None else observation.assistant_index
+    riding = max(observation.tool_calls - len(observation.retrievals), 0)
+    seen: list[tuple[int, int, int, bool]] = []  # (class, lag or -1, riding calls, served here)
+    for marker, hint in observation.retrievals:
+        if marker and (position, marker) in state.counted:
+            continue
+        if marker:
+            remember_bounded(state.counted, (position, marker), None, MAX_COUNTED_RETRIEVALS)
+        seen.append((*_resolve(state, marker, hint, turn - 1), riding, False))
+    for marker, hint, client_calls in observation.server_retrievals:
+        seen.append((*_resolve(state, marker, hint, turn), max(client_calls, 0), True))
+    for cls_index, lag, others, served in seen:
+        stats.retrievals += 1
+        if served:
+            stats.server_retrievals += 1
+        else:
+            stats.client_retrievals += 1
+        counts = stats.retrieved.setdefault(cls_index, [0] * (4 + len(LAG_EDGES)))
+        counts[0] += 1
+        if others:
+            counts[1] += 1
+        if lag < 0:
+            counts[2] += 1
+        else:
+            counts[3 + bucket(LAG_EDGES, lag)] += 1
+
+    # -- cache and stop -----------------------------------------------------
+    cache_read = int(get("cache_read_tokens") or 0)
+    if gap is not None:
+        idle = bucket(GAP_EDGES_S, gap)
+        if cache_read > 0:
+            stats.gap_hits[idle] += 1
+        else:
+            stats.gap_misses[idle] += 1
+    miss = _index(CACHE_MISS_REASONS, observation.cache_miss)
+    stats.miss[miss] += 1
+    stop = _index(STOP_REASONS, _stop_slug(get("stop_reason", None)))
+    stats.stop[stop] += 1
+
+    # -- row ----------------------------------------------------------------
+    first = seen[0] if seen else (0, -1, 0, False)
+    flags = (
+        (FLAG_COMPARED if observation.folds is not None else 0)
+        | (FLAG_SERVER_RETRIEVAL if any(served for *_, served in seen) else 0)
+        | (FLAG_LAG_KNOWN if first[1] >= 0 else 0)
+    )
+    context = [_bits(tokens) for tokens in observation.context[:7]]
+    row = ".".join(
+        str(value)
+        for value in (
+            _index(MODEL_FAMILIES, observation.family),
+            _index(HARNESSES, harness),
+            stop,
+            _index(TURN_KINDS, kind),
+            0 if gap is None else 1 + bucket(GAP_EDGES_S, gap),
+            miss,
+            _bits(get("uncached_input_tokens")),
+            _bits(cache_read),
+            _bits(get("cache_write_tokens")),
+            _bits(get("output_tokens")),
+            *context,
+            _bits(observation.messages),
+            min(max(observation.tool_calls, 0), 31),
+            used[0][0] if len(used) == 1 else (_MIXED_TOOLS if used else 0),
+            min(max(observation.new_results, 0), 31),
+            _bits(results_in),
+            _bits(results_out),
+            min(lossy_folds, 31),
+            min(markers, 31),
+            min(len(seen), 15),
+            min(first[2], _OTHERS_CAP),
+            min(max(first[1], 0), _LAG_CAP),
+            first[0],
+            _bits(get("overhead_ms", 0.0)),
+            _bits(get("ttfb_ms", 0.0)),
+            _bits(get("total_latency_ms", 0.0)),
+            flags,
+        )
+    )
+    stats.rows.offer(row)
+    if seen:
+        stats.retrieval_rows.offer(row)
+
+
+def _resolve(state: _Conversation, marker: str, hint: str, asked_on: int) -> tuple[int, int]:
+    """(fold class index, lag in turns or -1) for one retrieval.
+
+    The conversation's own record of the marker wins: it has the turn. A marker
+    this conversation has no record of (written before the process started, in
+    another conversation, or long enough ago to have left the table) has no
+    lag, and takes its class from the proxy's hint.
+    """
+    known = state.markers.get(marker) if marker else None
+    if known is None:
+        return _index(FOLD_CLASSES, hint), -1
+    emitted_on, cls_index = known
+    return cls_index, max(asked_on - emitted_on, 0)

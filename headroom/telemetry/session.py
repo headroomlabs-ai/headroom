@@ -107,6 +107,11 @@ them apart by presence):
 * A session that is at least half a day old is closed by the first request on
   a later UTC day (``ended: "rollover"``), so an always-on proxy reports about
   one row per day instead of a single total that grows for weeks.
+* ``turns`` — what one model call looked like: what filled its context, how
+  many tool calls it answered, what happened to each new tool result, and how
+  often and how late a fold was retrieved. Aggregates over every turn, plus a
+  capped, unordered sample of turns as rows of small integers. Built in
+  :mod:`headroom.telemetry.turns`, which says what is and is not in a row.
 
 Everything added is a counter, a ratio, or a slug from a vocabulary that is
 closed in code. Two things are still refused on principle: anything derived
@@ -137,6 +142,16 @@ from pathlib import Path
 from typing import Any
 
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.telemetry.turns import (
+    GAP_EDGES_S,
+    KNOWN_HARNESSES,
+    TURN_KINDS,
+    TURN_TAG,
+    TurnStats,
+    bucket,
+    fold_turn,
+    skip_turn,
+)
 from headroom.utils import remember_bounded
 
 logger = logging.getLogger(__name__)
@@ -291,12 +306,6 @@ _HIST_EDGES: dict[str, tuple[float, ...]] = {
     "msgs": (5, 20, 50, 100, 250, 500),
 }
 
-# Gap since the previous turn, in seconds, for the cache-survival curve. The
-# provider's real prompt-cache TTL is an empirical question — nobody documents
-# it accurately and it drifts — and (gap -> hit rate) across a fleet is the
-# measurement. Edges bracket the two published Anthropic TTLs (5m, 1h).
-_CACHE_GAP_EDGES: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0, 600.0, 1_800.0)
-
 # Turn-index buckets for the trajectory curve: turn 1, turns 2-3, 4-7, ... 512+.
 # Log-spaced rather than deciles because a session's turn count is not known
 # until it ends, and a cumulative snapshot cannot re-bin what it already wrote.
@@ -314,7 +323,7 @@ _TRAJECTORY_BUCKETS = 10
 #   z  compression ran and removed nothing
 #   s  compression ran and removed something
 #   o  none of the above (nothing was eligible, no bypass reason given)
-_TURN_KINDS = frozenset("cfepzso")
+_TURN_KINDS = frozenset(TURN_KINDS)
 
 # Cap on the run-length trajectory string. A 1400-turn session that alternates
 # kinds every turn would otherwise write ~2.8KB of runs on its own.
@@ -401,26 +410,8 @@ MAX_CLIENT_VERSIONS = 16
 # pool into "other". Mirrors `CLIENT_UA_MAP` in headroom/proxy/auth_policy.py
 # and `_KNOWN_WRAP_AGENTS` in context.py; duplicated because this package does
 # not import `headroom.proxy` (see `record_stack`), and a test holds them equal.
-_KNOWN_CLIENTS = frozenset(
-    {
-        "aider",
-        "anthropic_cli",
-        "antigravity",
-        "claude",
-        "claude_code",
-        "claude_vscode",
-        "codex",
-        "copilot",
-        "cursor",
-        "droid",
-        "grok_build",
-        "omp",
-        "openclaw",
-        "opencode",
-        "strands",
-        "zed",
-    }
-)
+# The names are listed in turns.py, in the order a turn row refers to them.
+_KNOWN_CLIENTS = frozenset(KNOWN_HARNESSES)
 # Labels for turns no harness claimed, so `client_usage` sums to
 # `session.turns`. Measured on the corpus: a quarter of sessions carried no
 # harness at all, and most of those turns came through /v1/compress.
@@ -543,14 +534,6 @@ def _client_slug(value: Any) -> str:
     """
     text = str(value or "").strip().lower().replace("-", "_")
     return text if _SLUG_RE.match(text) else "other"
-
-
-def _bucket(edges: tuple[float, ...], value: float) -> int:
-    """Index of the first edge `value` falls under, else the open-ended tail."""
-    for index, edge in enumerate(edges):
-        if value < edge:
-            return index
-    return len(edges)
 
 
 def _bump(counter: dict[str, int], key: str, *, cap: int = MAX_SHAPES) -> None:
@@ -911,8 +894,8 @@ class _Session:
     reread_compressed_tokens: int = 0
     shapes: dict[tuple[str, str], list[int]] = field(default_factory=dict)
     tool_shapes: dict[str, list[int]] = field(default_factory=dict)
-    cache_gap_hits: list[int] = field(default_factory=lambda: [0] * (len(_CACHE_GAP_EDGES) + 1))
-    cache_gap_misses: list[int] = field(default_factory=lambda: [0] * (len(_CACHE_GAP_EDGES) + 1))
+    cache_gap_hits: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
+    cache_gap_misses: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
     cache_write_5m: int = 0
     cache_write_1h: int = 0
     cache_inferred_turns: int = 0
@@ -938,12 +921,13 @@ class _Session:
     client_usage: dict[str, list[int]] = field(default_factory=dict)
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    turn_stats: TurnStats = field(default_factory=TurnStats)
 
     def observe(self, name: str, value: float) -> None:
         """Record one sample into a named histogram."""
         counts = self.hists.get(name)
         if counts is not None:
-            counts[_bucket(_HIST_EDGES[name], value)] += 1
+            counts[bucket(_HIST_EDGES[name], value)] += 1
 
     def append_kind(self, kind: str) -> None:
         """Extend the run-length trajectory string by one turn.
@@ -1157,6 +1141,10 @@ class _Session:
         # case has to be a missing v2 key, never a lost session.
         try:
             snapshot.update(self._payload_v2())
+            # After the merge, so a fault in it costs `turns` and nothing else.
+            # Absent for a session no request was captured in (MCP-only).
+            if self.turn_stats.n or self.turn_stats.dropped:
+                snapshot["turns"] = self.turn_stats.payload()
         except Exception:
             logger.debug("telemetry: v2 payload section failed", exc_info=True)
         self.seq += 1
@@ -1259,7 +1247,7 @@ class _Session:
             # honestly. The first turn of a session has no previous turn and is
             # excluded from both, so hits + misses == turns - 1.
             "cache": {
-                "gap_edges_s": list(_CACHE_GAP_EDGES),
+                "gap_edges_s": list(GAP_EDGES_S),
                 "hits": list(self.cache_gap_hits),
                 "misses": list(self.cache_gap_misses),
                 "write_5m": self.cache_write_5m,
@@ -1680,7 +1668,7 @@ def _fold_extra(
 
     # -- cache physics ------------------------------------------------------
     if prev_seen is not None:
-        index = _bucket(_CACHE_GAP_EDGES, now - prev_seen)
+        index = bucket(GAP_EDGES_S, now - prev_seen)
         if int(get("cache_read_tokens") or 0) > 0:
             sess.cache_gap_hits[index] += 1
         else:
@@ -1696,15 +1684,14 @@ def _fold_extra(
     sess.traj_turns[index] += 1
     sess.traj_tokens[index] += original
     sess.traj_saved[index] += saved
-    sess.append_kind(
-        _turn_kind(
-            cached=cached,
-            status=status,
-            passthrough=passthrough,
-            attempted=attempted,
-            saved=saved,
-        )
+    kind = _turn_kind(
+        cached=cached,
+        status=status,
+        passthrough=passthrough,
+        attempted=attempted,
+        saved=saved,
     )
+    sess.append_kind(kind)
 
     # -- harness and 4xx ----------------------------------------------------
     client = get("client", None)
@@ -1760,6 +1747,27 @@ def _fold_extra(
             sess.tool_shapes[tool_key] = counts
         for i in range(3):
             counts[i] += staged[i]
+
+    # -- per-turn telemetry -------------------------------------------------
+    # Last, so a fault here cannot cost a signal above it. The proxy hangs a
+    # capture of the request on the tags it hands every outcome; paths that do
+    # not (MCP, WebSocket) simply contribute no turn.
+    capture = tags.get(TURN_TAG) if is_dict_tags else None
+    if capture is not None:
+        conversation = get("conversation_key", None)
+        observation = capture.observation(get("transforms_applied", ()))
+        if observation is None:
+            skip_turn(sess.turn_stats, conversation=conversation, now=now)
+        else:
+            fold_turn(
+                sess.turn_stats,
+                observation,
+                conversation=conversation,
+                now=now,
+                kind=kind,
+                harness=label,
+                get=get,
+            )
 
 
 # --------------------------------------------------------------------------
@@ -1904,6 +1912,16 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
     try:
         if wire <= _MAX_WIRE_BYTES:
             return raw
+        # The turn rows go first. They are a sample, and every total they were
+        # drawn from stays in the `turns` aggregates.
+        rows = (payload.get("turns") or {}).get("rows")
+        if isinstance(rows, dict) and (rows.get("data") or rows.get("retrieval_data")):
+            rows["data"] = []
+            rows["retrieval_data"] = []
+            rows["truncated"] = True
+            raw, wire = encode(payload)
+            if wire <= _MAX_WIRE_BYTES:
+                return raw
         shapes = payload.get("shapes")
         if not isinstance(shapes, dict):
             return raw

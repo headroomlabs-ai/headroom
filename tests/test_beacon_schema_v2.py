@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 
 from headroom.telemetry import session as S
+from headroom.telemetry import turns as T
+from headroom.telemetry.turns import TurnObservation
 
 # ---------------------------------------------------------------------------
 # The v1 payload, spelled out. Changing anything in this literal is a schema
@@ -134,6 +136,65 @@ def emit(
     return rows[-1]
 
 
+class _Turn:
+    """Stands in for the proxy's capture of one request."""
+
+    def __init__(self, observation: TurnObservation | None) -> None:
+        self._observation = observation
+
+    def observation(self, transforms_applied: Any) -> TurnObservation | None:
+        return self._observation
+
+
+def turn_outcome(observation: TurnObservation | None, **fields: Any) -> Any:
+    """An outcome whose request the proxy captured for the `turns` section.
+
+    `observation` is what the proxy read from the request, or None for a
+    request it could not read.
+    """
+    tags = {**fields.pop("tags", {}), T.TURN_TAG: _Turn(observation)}
+    return type("TurnOutcome", (Outcome,), {"conversation_key": "c1", **fields, "tags": tags})()
+
+
+def busy_turn(index: int) -> TurnObservation:
+    """Turn `index` of a conversation, landing in every table `turns` has.
+
+    Folds one result of each class behind its own marker, retrieves the markers
+    of eight earlier turns (one per lag bucket) and one the conversation never
+    saw emitted.
+    """
+    return TurnObservation(
+        family=T.MODEL_FAMILIES[index % len(T.MODEL_FAMILIES)],
+        messages=900,
+        context=(900_000,) * len(T.CONTEXT_FIELDS),
+        assistant_index=index,
+        tool_calls=30,
+        tool_categories=(3,) * len(T.TOOL_CATEGORIES),
+        new_results=30,
+        folds=[
+            (900_000, 400_000, cls, [f"{index:012x}{n:012x}"])
+            for n, cls in enumerate(T.FOLD_CLASSES)
+        ],
+        retrievals=[
+            (f"{index - back:012x}{n:012x}", "unknown")
+            for n, back in enumerate((1, 2, 3, 5, 9, 17, 33, 40))
+        ],
+        server_retrievals=[("f" * 24, T.FOLD_CLASSES[index % len(T.FOLD_CLASSES)], index % 3)],
+        cache_miss=T.CACHE_MISS_REASONS[index % len(T.CACHE_MISS_REASONS)],
+    )
+
+
+def nine_digits(value: Any) -> Any:
+    """`value` with every number in it at nine digits."""
+    if isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, (int, float)):
+        return 987_654_321
+    if isinstance(value, list):
+        return [nine_digits(item) for item in value]
+    return {key: nine_digits(item) for key, item in value.items()}
+
+
 @pytest.fixture(autouse=True)
 def _clean_staging():
     """Staging is module state; a leak across tests would double-count."""
@@ -142,7 +203,9 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
+    T.reset_conversations()
     yield
+    T.reset_conversations()
     S._staged_strategies.clear()
     S._staged_stacks.clear()
     S._staged_shapes.clear()
@@ -582,7 +645,9 @@ def test_allowlist_covers_every_emitted_key():
     without_comments = re.sub(r"//[^\n]*", "", match.group(1))
     allowed = set(re.findall(r"'([a-z_]+)'", without_comments))
 
-    emitted = set(emit(Outcome()))
+    # `turns` is only sent by a session the proxy captured a request in.
+    emitted = set(emit(Outcome(), turn_outcome(TurnObservation())))
+    assert "turns" in emitted
     missing = emitted - allowed
     assert not missing, f"worker.js would silently discard: {sorted(missing)}"
     assert V1_TOP <= allowed, "a v1 key was removed from the allowlist"
@@ -633,7 +698,12 @@ def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
                     "transforms_applied": (
                         f"output_shaper:stratum:m|kind{index % 40}|b{index % 9}|tools",
                     ),
-                    "tags": {"passthrough_reason": f"reason{index % 20}"},
+                    "tags": {
+                        "passthrough_reason": f"reason{index % 20}",
+                        T.TURN_TAG: _Turn(busy_turn(index)),
+                    },
+                    "conversation_key": "c1",
+                    "stop_reason": T.STOP_REASONS[index % len(T.STOP_REASONS)],
                     "waste_signals": dict.fromkeys(
                         (*S._WASTE_KEYS, "reread", "reread_compressed"), 9
                     ),
@@ -641,6 +711,11 @@ def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
             )()
         )
     payload = emit(*outcomes)
+    turns = payload["turns"]
+    assert len(turns["rows"]["data"]) == T.MAX_ROWS
+    assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS
+    assert len(turns["folds"]) == len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
+    payload["turns"] = nine_digits(turns)
     body = json.dumps(
         S.build_otlp_logs(payload, S.resource_attributes()), separators=(",", ":")
     ).encode()
@@ -903,7 +978,13 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
         type(
             f"O{index}",
             (Outcome,),
-            {"status_code": 400 + (index % 99), "client": f"harness_{index % 70}"},
+            {
+                "status_code": 400 + (index % 99),
+                "client": f"harness_{index % 70}",
+                "tags": {T.TURN_TAG: _Turn(busy_turn(index))},
+                "conversation_key": "c1",
+                "stop_reason": T.STOP_REASONS[index % len(T.STOP_REASONS)],
+            },
         )()
         for index in range(600)
     ]
@@ -920,10 +1001,17 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
         {"client": names[i % len(names)], "version": f"1234.1234.{1000 + i}", "n": 987_654_321}
         for i in range(S.MAX_CLIENT_VERSIONS)
     ]
+    # Nor can the turn aggregates. Their rows can, and go before any shape row.
+    payload["turns"] = nine_digits(payload["turns"])
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
     assert len(sent) <= 64 * 1024, f"sent {len(sent):,} B, over the 64KB receiver cap"
     assert payload["tokens"]["saved"] == saved, "trimming cost a v1 counter"
+    turns = payload["turns"]
+    assert turns["n"] == 987_654_321 and len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
+    assert (turns["rows"]["data"], turns["rows"]["retrieval_data"]) == ([], [])
+    assert turns["rows"]["truncated"] is True
+    assert payload["shapes"]["by_content"], "the turn section crowded out every shape row"
 
 
 # ---------------------------------------------------------------------------
