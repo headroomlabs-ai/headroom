@@ -246,6 +246,7 @@ def test_batch_saturation_marks_every_passed_through_text(monkeypatch):
     assert [r.saturated for r in results] == [True, True, False], (
         "only texts that waited on the busy slot are marked; a short text never needs one"
     )
+    assert not any(r.slot_acquired for r in results), "no text held the busy slot"
 
 
 def test_capacity_available_still_compresses(monkeypatch):
@@ -288,6 +289,25 @@ def test_capacity_available_still_compresses(monkeypatch):
     assert 0 < result.compression_ratio < 1.0
     assert result.compressed != " ".join(["word"] * 20)
     assert result.saturated is False
+    # Holding the slot is what lets the router stop probing it (#5105).
+    assert result.slot_acquired is True
+
+
+def test_short_input_passthrough_does_not_report_the_slot(monkeypatch):
+    """A block under the word floor returns before asking for a slot: it is
+    neither saturated nor proof that the slot is free (#5105)."""
+
+    def _no_load(*_args, **_kwargs):  # pragma: no cover - never reached
+        raise AssertionError("a short input must not load the model")
+
+    monkeypatch.setattr(kc, "_load_kompress", _no_load)
+    comp = KompressCompressor(KompressConfig(min_input_words=10))
+
+    result = comp.compress("too short to compress")
+
+    assert result.compressed == "too short to compress"
+    assert result.saturated is False
+    assert result.slot_acquired is False
 
 
 def test_validation_probe_waits_for_execution_slot(monkeypatch):

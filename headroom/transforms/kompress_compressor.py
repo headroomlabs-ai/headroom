@@ -1711,6 +1711,12 @@ class KompressResult:
     # about this content, so the router stops sending the rest of the same
     # request here instead of making each block wait for the slot again.
     saturated: bool = False
+    # True when this call held an execution slot, i.e. the slot was free when
+    # it asked. False on every passthrough that returned before asking (short
+    # input, degraded model, model not cached, budget gone), which says
+    # nothing about the slot. The router only stops probing the slot one call
+    # at a time once a call reports this (#5105).
+    slot_acquired: bool = False
 
     @property
     def tokens_saved(self) -> int:
@@ -1889,6 +1895,11 @@ class KompressCompressor(Transform):
     # origin.
     shares_request_deadline: bool = True
     accepts_time_budget_cap: bool = True
+    # Calls wait on a process-wide execution slot and report it through
+    # ``KompressResult.saturated`` / ``slot_acquired``. The router probes that
+    # slot once per request only for compressors that set this (#5105);
+    # ``RemoteKompressCompressor`` has no such slot.
+    uses_execution_slot: bool = True
 
     def __init__(self, config: KompressConfig | None = None):
         self.config = config or KompressConfig()
@@ -2067,6 +2078,8 @@ class KompressCompressor(Transform):
         t_deadline = time.perf_counter() if _deadline_started_at is None else _deadline_started_at
         words, line_ids = _words_by_line(content)
         n_words = len(words)
+        # Set once a chunk of this call held the execution slot (#5105).
+        slot_acquired = False
 
         if n_words < max(10, self.config.min_input_words) or self._degraded_reason is not None:
             return self._passthrough(content, n_words)
@@ -2134,7 +2147,7 @@ class KompressCompressor(Transform):
                             device_type=device_type,
                             n_words=n_words,
                         )
-                        return self._passthrough(content, n_words)
+                        return self._passthrough(content, n_words, slot_acquired=slot_acquired)
 
                 if deadline_s and (time.perf_counter() - t_deadline) > deadline_s:
                     # Keep everything from here on verbatim and stop: a partial
@@ -2222,6 +2235,7 @@ class KompressCompressor(Transform):
                     )
                     return self._passthrough(content, n_words, saturated=True)
 
+                slot_acquired = True
                 with contextlib.ExitStack() as stack:
                     stack.callback(semaphore.release)
                     if not is_onnx:
@@ -2287,7 +2301,7 @@ class KompressCompressor(Transform):
                         chunk_count,
                         inference_ms,
                     )
-                return self._passthrough(content, n_words)
+                return self._passthrough(content, n_words, slot_acquired=slot_acquired)
 
             compressed_words = [words[w] for w in sorted(kept_ids) if w < n_words]
             compressed = _join_kept_words_by_line(words, line_ids, kept_ids)
@@ -2316,7 +2330,7 @@ class KompressCompressor(Transform):
                     )
                     original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
-                        return self._passthrough(content, n_words)
+                        return self._passthrough(content, n_words, slot_acquired=slot_acquired)
                     compressed = marked
 
             ratio = compressed_tokens / original_tokens if original_tokens else 1.0
@@ -2328,6 +2342,7 @@ class KompressCompressor(Transform):
                 compression_ratio=ratio,
                 cache_key=cache_key,
                 model_used=self.config.model_id,
+                slot_acquired=slot_acquired,
             )
 
             if inference_ms >= 1000.0:
@@ -2353,10 +2368,10 @@ class KompressCompressor(Transform):
                 "Kompress model %s not cached; passing through without compression",
                 self.config.model_id,
             )
-            return self._passthrough(content, n_words)
+            return self._passthrough(content, n_words, slot_acquired=slot_acquired)
         except Exception as e:
             self._record_inference_failure(e)
-            return self._passthrough(content, n_words)
+            return self._passthrough(content, n_words, slot_acquired=slot_acquired)
 
     def _record_inference_failure(self, exc: BaseException) -> None:
         """Log a failed inference, and latch to degraded after repeated failures.
@@ -2559,6 +2574,8 @@ class KompressCompressor(Transform):
         is_onnx = backend.startswith("onnx")
         device_type = _model_device_type(model, backend)
         kept_ids_per_text: dict[int, set[int]] = {i: set() for i in range(n) if results[i] is None}
+        # Texts with a chunk that held the execution slot (#5105).
+        acquired_texts: set[int] = set()
         inference_ms = 0.0
         deadline_s = getattr(self, "_deadline_s", None)
         if deadline_s is None:
@@ -2654,6 +2671,7 @@ class KompressCompressor(Transform):
                     )
                     break
 
+                acquired_texts.update(text_idx for text_idx, _, _, _ in batch)
                 with contextlib.ExitStack() as stack:
                     stack.callback(semaphore.release)
                     if not is_onnx:
@@ -2715,7 +2733,9 @@ class KompressCompressor(Transform):
                 for text_idx, _, _, _ in batch:
                     if results[text_idx] is None:
                         results[text_idx] = self._passthrough(
-                            contents[text_idx], len(word_lists[text_idx])
+                            contents[text_idx],
+                            len(word_lists[text_idx]),
+                            slot_acquired=text_idx in acquired_texts,
                         )
                         kept_ids_per_text.pop(text_idx, None)
 
@@ -2732,8 +2752,9 @@ class KompressCompressor(Transform):
                 if line_id in protected_line_ids_list[text_idx]:
                     kept_ids.add(i)
 
+            slot_acquired = text_idx in acquired_texts
             if not kept_ids:
-                results[text_idx] = self._passthrough(content, n_words)
+                results[text_idx] = self._passthrough(content, n_words, slot_acquired=slot_acquired)
                 continue
 
             compressed_words = [words[w] for w in sorted(kept_ids) if w < n_words]
@@ -2760,7 +2781,9 @@ class KompressCompressor(Transform):
                     )
                     original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
-                        results[text_idx] = self._passthrough(content, n_words)
+                        results[text_idx] = self._passthrough(
+                            content, n_words, slot_acquired=slot_acquired
+                        )
                         continue
                     compressed = marked
 
@@ -2772,6 +2795,7 @@ class KompressCompressor(Transform):
                 compression_ratio=compressed_tokens / original_tokens if original_tokens else 1.0,
                 cache_key=cache_key,
                 model_used=self.config.model_id,
+                slot_acquired=slot_acquired,
             )
 
         # Safety: every slot must be populated.
@@ -2843,7 +2867,12 @@ class KompressCompressor(Transform):
         return True  # Conservative default: sequential
 
     def _passthrough(
-        self, content: str, n_words: int, *, saturated: bool = False
+        self,
+        content: str,
+        n_words: int,
+        *,
+        saturated: bool = False,
+        slot_acquired: bool = False,
     ) -> KompressResult:
         return KompressResult(
             compressed=content,
@@ -2853,6 +2882,7 @@ class KompressCompressor(Transform):
             compression_ratio=1.0,
             model_used=self.config.model_id,
             saturated=saturated,
+            slot_acquired=slot_acquired,
         )
 
     def apply(
