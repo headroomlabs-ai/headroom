@@ -76,6 +76,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+use ort::session::builder::AutoDevicePolicy;
 use ort::session::Session;
 use ort::value::Tensor;
 use thiserror::Error;
@@ -1550,7 +1551,15 @@ fn build_session(path: &Path) -> Result<Session, Box<dyn std::error::Error + Sen
     // Every Kompress constructor (from_files / from_pretrained / from_cache)
     // funnels through here, so guarding here covers all of them.
     ort_session_preconditions().map_err(|(reason, e)| format!("{reason}: {e}"))?;
-    let session = Session::builder()?.commit_from_file(path)?;
+    // `ort` (api-22+) sets the "max efficiency" (prefer-NPU) device policy on
+    // every new builder. With the pip ONNX Runtime on macOS that selects
+    // CoreML, which takes about half the int8-wo graph in ~200 partitions and
+    // runs each chunk ~3x slower than the CPU provider. Python runs this model
+    // on `CPUExecutionProvider` only; prefer the CPU device to match.
+    let session = Session::builder()?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(ort::Error::<()>::from)?
+        .commit_from_file(path)?;
     Ok(session)
 }
 
