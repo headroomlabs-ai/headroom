@@ -115,8 +115,13 @@ def test_trust_metadata_from_args_normalizes_given_fields() -> None:
         ({"confidence": True}, "confidence"),
         ({"confidence": "0.5"}, "confidence"),
         ({"confidence": float("nan")}, "confidence"),
+        ({"confidence": float("inf")}, "confidence"),
+        ({"confidence": 10**400}, "confidence"),
         ({"decay_half_life_days": 0}, "decay_half_life_days"),
         ({"decay_half_life_days": False}, "decay_half_life_days"),
+        ({"decay_half_life_days": float("inf")}, "decay_half_life_days"),
+        ({"decay_half_life_days": float("nan")}, "decay_half_life_days"),
+        ({"decay_half_life_days": 10**400}, "decay_half_life_days"),
         ({"verification": "test_pass"}, "verification"),
         ({"verification": ["guess"]}, "verification"),
     ],
@@ -176,7 +181,7 @@ def test_memory_trust_score_treats_missing_or_future_timestamps_as_neutral() -> 
 def test_memory_trust_score_ignores_invalid_half_life() -> None:
     now = datetime(2026, 5, 31, tzinfo=_UTC)
     created = (now - timedelta(days=10)).isoformat()
-    for half_life in (0, -5.0, "ten", None, True):
+    for half_life in (0, -5.0, "ten", None, True, float("inf"), 10**400):
         assert memory_trust_score(
             metadata={
                 "confidence": 0.6,
@@ -201,6 +206,8 @@ def test_memory_trust_score_does_not_raise_on_malformed_metadata() -> None:
     assert memory_trust_score(
         metadata={"confidence": 0.5, "verification": ["human_review", 7, None]}, now=now
     ) == pytest.approx(0.75)
+    # A stored confidence too large for a float is unscored, not an exception.
+    assert memory_trust_score(metadata={"confidence": 10**400}, now=now) is None
 
 
 def test_trust_metadata_for_update_leaves_a_legacy_memory_unscored() -> None:

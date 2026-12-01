@@ -63,7 +63,8 @@ def _stored_confidence(metadata: Mapping[str, Any]) -> float | None:
         return None
     try:
         confidence = float(raw_confidence)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: an int too large for float (e.g. 10**400).
         return None
     return confidence if math.isfinite(confidence) else None
 
@@ -102,7 +103,10 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
     raw_half_life = metadata.get("decay_half_life_days")
     if isinstance(raw_half_life, bool) or not isinstance(raw_half_life, (int, float)):
         return score
-    half_life = float(raw_half_life)
+    try:
+        half_life = float(raw_half_life)
+    except OverflowError:
+        return score
     if not math.isfinite(half_life) or half_life <= 0:
         return score
 
@@ -124,9 +128,15 @@ def memory_trust_score(*, metadata: Mapping[str, Any], now: datetime) -> float |
 
 
 def _real_number(value: object) -> float | None:
+    """A finite float for a usable number, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int too large for float (e.g. 10**400).
+        return None
+    return number if math.isfinite(number) else None
 
 
 def trust_metadata_from_args(args: Mapping[str, Any]) -> dict[str, Any]:
