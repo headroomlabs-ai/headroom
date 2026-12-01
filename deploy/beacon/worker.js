@@ -167,6 +167,24 @@ const TURN_ROW = /^\d{1,3}(?:\.\d{1,3}){0,63}$/;
 // real tool name could also have.
 const TURN_TOOL =
   /^(?:other|mcp|retrieve|read|bash|grep|glob|edit|write|web_fetch|web_search|task|todo)$/;
+// The other names a `turns` record carries, each held to its own list in
+// turns.py for the same reason: a slug check alone would store any lowercase
+// word a client put there. FOLD_CLASSES, CACHE_MISS_REASONS, STOP_REASONS.
+const TURN_FOLD =
+  /^(?:unknown|passthrough|lossless|terminal_cleanup|lossy_retrievable|ccr_backed|lossy|rewritten)$/;
+const TURN_MISS = /^(?:none|ttl_expiry|prefix_change|unknown)$/;
+const TURN_STOP =
+  /^(?:unknown|end_turn|tool_use|max_tokens|stop_sequence|pause_turn|refusal|other)$/;
+// Every row layout a client has shipped: ROW_FIELDS in turns.py, joined. A new
+// layout is added here, never matched by shape.
+const TURN_ROW_LAYOUTS = [
+  'family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs'
+    + '.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in'
+    + '.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags',
+];
+const TURN_ROW_FIELDS = new RegExp(
+  `^(?:${TURN_ROW_LAYOUTS.map((layout) => layout.replaceAll('.', '\\.')).join('|')})$`
+);
 const HISTOGRAM = { edges: ['num'], counts: ['num'] };
 
 const NESTED = {
@@ -232,25 +250,25 @@ const NESTED = {
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
   // TurnStats.payload() in headroom/telemetry/turns.py.
   turns: {
-    ...nums('layout', 'n', 'dropped', 'compared', 'markers_emitted'),
+    ...nums('layout', 'n', 'dropped', 'not_forwarded', 'compared', 'markers_emitted'),
     context: nums(
       'system', 'tool_defs', 'text', 'tool_use', 'tool_result', 'thinking', 'opaque',
       'media_blocks'
     ),
     hist: { tool_calls: HISTOGRAM, new_results: HISTOGRAM },
     tools: [{ tool: TURN_TOOL, n: 'num' }],
-    folds: [{ class: SLUG, ...nums('n', 'tokens_in', 'tokens_out') }],
+    folds: [{ class: TURN_FOLD, ...nums('n', 'tokens_in', 'tokens_out') }],
     retrieval: {
       ...nums('n', 'client', 'server'),
       lag_edges: ['num'],
-      by: [{ class: SLUG, ...nums('n', 'rode_along', 'lag_unknown'), lag: ['num'] }],
+      by: [{ class: TURN_FOLD, ...nums('n', 'rode_along', 'lag_unknown'), lag: ['num'] }],
     },
     gap: { edges_s: ['num'], hits: ['num'], misses: ['num'] },
-    miss: [{ reason: SLUG, n: 'num' }],
-    stop: [{ reason: SLUG, n: 'num' }],
+    miss: [{ reason: TURN_MISS, n: 'num' }],
+    stop: [{ reason: TURN_STOP, n: 'num' }],
     rows: {
       // Names of the row's fields, in order.
-      fields: /^[a-z_]{1,24}(?:\.[a-z_]{1,24}){0,63}$/,
+      fields: TURN_ROW_FIELDS,
       ...nums('seen', 'retrieval_seen'),
       data: [TURN_ROW],
       retrieval_data: [TURN_ROW],
