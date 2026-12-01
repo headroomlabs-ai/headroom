@@ -4931,4 +4931,33 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
         assert!(syntax_breaker::is_open(CodeLanguage::Python));
     }
+
+    #[test]
+    fn python_recovery_keeps_a_broken_definition_and_compresses_the_rest() {
+        // First-line docstring extraction turns `"""Say "hi"` into
+        // `"""Say "hi""""`, which does not parse. The recovery retry keeps
+        // that definition's original text and still compresses the other.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let quoted = format!(
+            "def quoted(x):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n{body}    return x\n"
+        );
+        let code = format!("{quoted}\n\ndef plain(x):\n{body}    return x\n");
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert!(r.compressed.contains(quoted.trim_end()), "{}", r.compressed);
+        assert_eq!(
+            r.compressed.matches("lines omitted").count(),
+            1,
+            "{}",
+            r.compressed
+        );
+    }
 }
