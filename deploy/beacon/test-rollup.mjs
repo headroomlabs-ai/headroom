@@ -440,7 +440,7 @@ if (dir) {
   full.install = { age_days: 12, container: false, ci: false };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
   full.turns.miss = [{ reason: 'ttl_expiry', n: 1 }];
-  full.turns.not_forwarded = 3;
+  full.turns.skipped = 3;
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
   const store = async (body, resource = resourceAttrs) => {

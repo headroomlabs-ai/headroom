@@ -250,7 +250,7 @@ const NESTED = {
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
   // TurnStats.payload() in headroom/telemetry/turns.py.
   turns: {
-    ...nums('layout', 'n', 'dropped', 'not_forwarded', 'compared', 'markers_emitted'),
+    ...nums('layout', 'n', 'dropped', 'skipped', 'compared', 'markers_emitted'),
     context: nums(
       'system', 'tool_defs', 'text', 'tool_use', 'tool_result', 'thinking', 'opaque',
       'media_blocks'
