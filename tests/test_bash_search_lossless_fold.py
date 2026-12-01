@@ -274,6 +274,8 @@ def test_paired_clock_shaped_matches_survive_the_lossy_router(path, ccr, tokeniz
     assert "router:bash:lossless_search" in transforms
     assert search_unheading(out) == text
     assert [n for n in range(10, 100) if n % 4 in (2, 3) and f"match {n} " not in out] == []
+
+
 def _ansi_tracing_log(count: int = 2000) -> str:
     lines = []
     for i in range(count):
