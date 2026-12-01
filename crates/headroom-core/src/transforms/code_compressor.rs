@@ -787,6 +787,36 @@ mod prefilter {
     }
 }
 
+/// A recognized language without a linked grammar whose marker settles the
+/// question: a `<?php` open tag, a C# `using X;` directive or auto-property
+/// (`get; set;`), or a bash/sh/zsh shebang.
+fn unambiguous_unlinked_language(
+    sample: &str,
+    candidates: &[(CodeLanguage, i64)],
+) -> Option<CodeLanguage> {
+    let pattern = |lang: CodeLanguage, i: usize| {
+        prefilter::patterns()
+            .iter()
+            .find(|(l, _)| *l == lang)
+            .map(|(_, p)| &p[i])
+            .expect("prefilter table covers every unlinked language")
+    };
+    let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
+    if has(CodeLanguage::Php) && sample.contains("<?php") {
+        return Some(CodeLanguage::Php);
+    }
+    if has(CodeLanguage::Csharp)
+        && (pattern(CodeLanguage::Csharp, 0).is_match(sample)
+            || pattern(CodeLanguage::Csharp, 3).is_match(sample))
+    {
+        return Some(CodeLanguage::Csharp);
+    }
+    if has(CodeLanguage::Bash) && pattern(CodeLanguage::Bash, 0).is_match(sample) {
+        return Some(CodeLanguage::Bash);
+    }
+    None
+}
+
 /// Detect the language of `code`. Mirrors `detect_language`: regex prefilter
 /// → tree-sitter fewest-errors → regex-only fallback.
 pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
@@ -861,9 +891,17 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
     }
 
+    // C#, PHP and Bash have no linked grammar, so the parse phase below
+    // cannot weigh them and a competing grammar would win instead (PHP read
+    // as JavaScript, C# as Java). Where their own marker is unambiguous they
+    // win outright, as they do in the reference, whose grammars parse them.
+    if let Some(lang) = unambiguous_unlinked_language(&sample, &candidates) {
+        return (lang, 1.0);
+    }
+
     // Phase 2: tree-sitter, fewest errors then most top-level children.
-    // Candidates without a linked grammar (C#, PHP, Bash) are skipped, as the
-    // reference skips a grammar its parser cannot load.
+    // The remaining grammar-less candidates are skipped, as the reference
+    // skips a grammar its parser cannot load.
     let code_bytes_src = char_prefix(code, 10000);
     let mut best_lang = CodeLanguage::Unknown;
     let mut min_errors = i64::MAX;
@@ -1017,6 +1055,39 @@ mod syntax_breaker {
     }
 }
 
+/// Test-only validation-failure seam: lets a test make every rewrite in a
+/// language fail validation, to drive the syntax breaker through the real
+/// compressor and live-zone route. Compiled out of non-test builds.
+mod test_seam {
+    use super::CodeLanguage;
+
+    #[cfg(test)]
+    static FORCED: std::sync::Mutex<Vec<CodeLanguage>> = std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    pub(super) fn force_invalid_output(language: CodeLanguage, on: bool) {
+        let mut forced = FORCED.lock().unwrap_or_else(|e| e.into_inner());
+        forced.retain(|l| *l != language);
+        if on {
+            forced.push(language);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_forced_invalid(language: CodeLanguage) -> bool {
+        FORCED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&language)
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn output_forced_invalid(_language: CodeLanguage) -> bool {
+        false
+    }
+}
+
 // ─── Compressor ─────────────────────────────────────────────────────────
 
 /// AST-preserving code compressor. Construct with a config and call
@@ -1126,7 +1197,8 @@ impl CodeAwareCompressor {
         let compressed_tokens = estimate_tokens(&compressed);
 
         // Verify syntax validity (ERROR + MISSING).
-        let syntax_valid = self.verify_syntax(&compressed, detected_lang);
+        let syntax_valid = self.verify_syntax(&compressed, detected_lang)
+            && !test_seam::output_forced_invalid(detected_lang);
         // Blame the compressor only for input that parsed: fragments (an
         // offset Read, a file cut mid-function) were invalid before
         // compression; they go back unchanged and must not trip the breaker.
@@ -2532,6 +2604,8 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
 
     #[test]
     fn an_open_breaker_returns_the_input_unchanged() {
+        // Another test toggles HEADROOM_CODE_SYNTAX_BREAKER.
+        let _env = crate::test_support::env_lock();
         // Java is not compressed by any other test in this binary, so
         // tripping its process-wide breaker here affects no other test.
         let methods: String = (0..3)
@@ -2595,5 +2669,83 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             (r.language, r.compressed.as_str()),
             (CodeLanguage::Bash, sh.as_str())
         );
+    }
+
+    #[test]
+    fn unambiguous_unlinked_languages_win_detection_and_pass_through() {
+        // PHP and C# have no linked grammar; a competing grammar
+        // (JavaScript, Java) must not be selected over their own markers.
+        let php = "<?php\nfunction greet() { return \"hello\"; }\n";
+        let cs = "using System;\nnamespace Example {\n    public class Greeter {\n        \
+                  public int Value { get; set; }\n    }\n}\n";
+        for (code, lang) in [(php, CodeLanguage::Php), (cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code));
+        }
+    }
+
+    /// A source-code tool_result through the real live-zone dispatcher (the
+    /// route the proxy uses); true when it was rewritten.
+    fn live_zone_rewrites(code: &str) -> bool {
+        use crate::transforms::live_zone::{
+            compress_anthropic_live_zone, AuthMode, LiveZoneOutcome,
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_breaker", "content": code,
+            }]}],
+        }))
+        .unwrap();
+        let outcome = compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
+            .expect("dispatcher accepts the body");
+        matches!(outcome, LiveZoneOutcome::Modified { .. })
+    }
+
+    fn long_typescript() -> String {
+        (0..8)
+            .map(|i| {
+                let body: String = (0..12).map(|j| format!("  const v{j} = {j} * 2;\n")).collect();
+                format!("function handler{i}(input: string): number {{\n{body}  return input.length;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn breaker_pauses_a_failing_language_on_the_live_zone_route() {
+        // No other test in this binary compresses TypeScript, so this test
+        // owns its process-wide breaker state; Python is only compressed
+        // here, never paused.
+        let _env = crate::test_support::env_lock();
+        std::env::remove_var("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        assert!(
+            live_zone_rewrites(&ts),
+            "TypeScript block must be compressible"
+        );
+        assert!(live_zone_rewrites(&py), "Python block must be compressible");
+
+        // Every TypeScript rewrite now fails validation: ten of them open
+        // the breaker (each is discarded, so the block passes through).
+        test_seam::force_invalid_output(CodeLanguage::Typescript, true);
+        for _ in 0..10 {
+            assert!(!live_zone_rewrites(&ts));
+        }
+        test_seam::force_invalid_output(CodeLanguage::Typescript, false);
+
+        // (a) The breaker is open: TypeScript passes through even though its
+        // rewrites would validate again.
+        assert!(!live_zone_rewrites(&ts));
+        // (b) Another language still compresses.
+        assert!(live_zone_rewrites(&py));
+        // (c) The opt-out restores compression for the paused language.
+        std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
+        assert!(live_zone_rewrites(&ts));
+        std::env::remove_var("HEADROOM_CODE_SYNTAX_BREAKER");
     }
 }
