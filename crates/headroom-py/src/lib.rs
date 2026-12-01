@@ -64,6 +64,42 @@ fn minify_json(py: Python<'_>, content: PyBackedStr) -> PyResult<Option<String>>
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
+/// The Rust csv-schema decoder, for cross-language checks: the array
+/// `text` decodes to, serialized as JSON (number tokens as written), or
+/// `None`. Must agree with `headroom.transforms.compaction_codec`.
+#[pyfunction]
+fn compaction_decode(py: Python<'_>, text: &str) -> Option<String> {
+    let text = text.to_string();
+    py.detach(move || {
+        headroom_core::transforms::smart_crusher::compaction::decode(&text)
+            .map(|rows| serde_json::Value::Array(rows).to_string())
+    })
+}
+
+/// The csv-schema render of a JSON array of objects under the default
+/// compaction config (no CCR markers), and whether the text alone decodes
+/// back to exactly that array. For cross-language checks and fuzzing.
+#[pyfunction]
+fn compaction_render(py: Python<'_>, items_json: &str) -> PyResult<(String, bool)> {
+    use headroom_core::transforms::smart_crusher::compaction::{
+        compact, decodes_to, CompactConfig, CsvSchemaFormatter, Formatter,
+    };
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("items_json: {e}")))?;
+    Ok(py.detach(move || {
+        let cfg = CompactConfig {
+            classify: ClassifyConfig {
+                emit_opaque_markers: false,
+                ..ClassifyConfig::default()
+            },
+            ..CompactConfig::default()
+        };
+        let rendered = CsvSchemaFormatter::new().format(&compact(&items, &cfg));
+        let exact = decodes_to(&rendered, &items);
+        (rendered, exact)
+    }))
+}
+
 fn type_name(v: &serde_json::Value) -> &'static str {
     match v {
         serde_json::Value::Null => "null",
@@ -1824,6 +1860,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(hello, m)?)?;
     m.add_function(wrap_pyfunction!(minify_json, m)?)?;
+    m.add_function(wrap_pyfunction!(compaction_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(compaction_render, m)?)?;
     m.add_class::<PyDiffCompressorConfig>()?;
     m.add_class::<PyDiffCompressionResult>()?;
     m.add_class::<PyDiffCompressorStats>()?;
