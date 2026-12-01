@@ -43,6 +43,7 @@ __all__ = [
     "compact_lossless",
     "rust_lossless_pass",
     "terminal_cleanup",
+    "command_allows_cleanup",
     "has_clock",
 ]
 
@@ -607,13 +608,27 @@ def terminal_cleanup(content: str) -> str | None:
     movement), or ``HEADROOM_LOSSLESS_COMPACTION`` is off. Runs in Rust.
 
     Not lossless: the removed bytes cannot be restored. Callers run it only
-    on the output of a known shell command that is not a read, search or
-    diff, and never in byte-exact mode (``HEADROOM_LOSSLESS``)."""
+    on output of a shell command that :func:`command_allows_cleanup` allows,
+    and never in byte-exact mode (``HEADROOM_LOSSLESS``). The router does so
+    only for small shell results: its large path compresses through a
+    content-keyed cache that never sees the command, so it keeps colour
+    codes there. The Rust live zone, which has the command, cleans at any
+    size."""
     if not content or not _lossless_compaction_enabled():
         return None
     from headroom._core import terminal_cleanup as _rust_terminal_cleanup
 
     return cast("str | None", _rust_terminal_cleanup(content))
+
+
+def command_allows_cleanup(command: str) -> bool:
+    """Whether the output of shell ``command`` may get :func:`terminal_cleanup`:
+    an allowlisted build, test or lint run (``cargo build``, ``pytest``, ...)
+    whose later pipe stages only filter it. The rule lives in Rust
+    (``transforms::terminal_command``), shared with the live zone."""
+    from headroom._core import terminal_command_allows_cleanup
+
+    return bool(terminal_command_allows_cleanup(command))
 
 
 def _smaller(candidate: str, original: str) -> bool:

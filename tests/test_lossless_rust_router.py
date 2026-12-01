@@ -89,6 +89,47 @@ def test_a_file_read_keeps_its_colour_codes(tokenizer, command: str) -> None:
     assert not any("terminal_cleanup" in t for t in transforms), transforms
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "xxd f.bin",
+        "od -c f",
+        "jq -C . f.json",
+        "awk 1 a.py",
+        "python script.py",
+        "ls --color=always",
+        "svn diff",
+        "cat a.py | tee /tmp/x",
+        "find . | xargs cat",
+        "make && git diff",
+        "git --no-pager diff",
+        "git -C r show",
+        "git -c color.ui=always log -p",
+        "cargo build | grep x a.py",
+        "cargo run",
+    ],
+)
+def test_commands_off_the_shared_allowlist_keep_their_colour(tokenizer, command: str) -> None:
+    out, transforms = _apply(COLOURED, tokenizer, command=command)
+    assert out == COLOURED, transforms
+
+
+def test_shared_command_fixture_matches_the_rust_rule() -> None:
+    # The same cases the Rust live zone checks: one allowlist, in Rust.
+    import json
+    from pathlib import Path
+
+    from headroom.transforms.lossless_compaction import command_allows_cleanup
+
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "crates/headroom-core/tests/fixtures/terminal_cleanup_commands.json"
+    )
+    cases = json.loads(fixture.read_text())
+    wrong = [c["command"] for c in cases if command_allows_cleanup(c["command"]) != c["allow"]]
+    assert wrong == []
+
+
 def test_large_coloured_log_fold_is_exact(tokenizer) -> None:
     # Above the small-result floor no step strips colour: the log fold is an
     # exact run collapse.

@@ -93,7 +93,7 @@ from .content_detector import (
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
-from .lossless_compaction import has_clock, terminal_cleanup
+from .lossless_compaction import command_allows_cleanup, has_clock, terminal_cleanup
 from .lossless_provider import (
     get_lossless_generation,
     get_lossless_provider,
@@ -1262,15 +1262,6 @@ def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[
             continue
         return base, toks[i + 1 :]
     return "", []
-
-
-def _is_diff_command(command: str) -> bool:
-    """True when ``command`` prints a diff or a commit (``diff``, ``git diff``,
-    ``git show``, ``git log``, ...): its lines quote file bytes."""
-    prog, rest = _bash_program(_strip_cd_prefix(command))
-    if prog == "git":
-        return bool(rest) and rest[0].lower() in {"diff", "show", "log", "blame", "format-patch"}
-    return prog in {"diff", "colordiff", "delta"}
 
 
 def _bash_command_is_search(command: str, search_commands: frozenset[str]) -> bool:
@@ -4784,16 +4775,17 @@ class ContentRouter(Transform):
         """``content`` without colour codes, or ``None`` to keep its bytes.
 
         Terminal cleanup is not lossless, so it runs only on the output of a
-        known shell command that is not a read, search or diff (whose lines
-        quote file bytes, where an escape byte may be content), and never in
-        byte-exact mode (``HEADROOM_LOSSLESS``).
+        command the shared Rust allowlist accepts (:func:`command_allows_cleanup`:
+        build, test and lint runs, never a read, search or diff, whose lines
+        quote file bytes), and never in byte-exact mode (``HEADROOM_LOSSLESS``).
+        Only small shell results reach it: the large path compresses through a
+        content-keyed cache that never sees the command, so it keeps colour
+        codes, while the Rust live zone cleans at any size.
         """
         if (
             not command
             or self.config.lossless
-            or _is_read_command(command)
-            or _is_diff_command(command)
-            or _bash_command_is_search(command, self.config.bash_search_commands)
+            or not command_allows_cleanup(command)
             or self._keeps_file_bytes(content, CompressionStrategy.TEXT)
         ):
             return None

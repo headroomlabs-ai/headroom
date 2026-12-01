@@ -12,6 +12,7 @@ use headroom_core::transforms::pipeline::reformats::{
     csv_schema_table, line_runs, lossless_pass, search_heading as search, TerminalCleanup,
     STRATEGY_CSV_SCHEMA,
 };
+use headroom_core::transforms::terminal_command;
 use headroom_core::transforms::ContentType;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -54,6 +55,13 @@ fn terminal_cleanup(py: Python<'_>, text: PyBackedStr) -> Option<String> {
     py.detach(|| TerminalCleanup.normalize(&text))
 }
 
+/// Whether the output of shell `command` may get terminal cleanup: the
+/// one allowlist the Rust live zone uses too.
+#[pyfunction]
+fn terminal_command_allows_cleanup(command: &str) -> bool {
+    terminal_command::command_allows_cleanup(command)
+}
+
 #[pyfunction]
 fn lossless_collapse_runs(py: Python<'_>, text: PyBackedStr) -> String {
     py.detach(|| line_runs::collapse_runs(&text))
@@ -81,6 +89,7 @@ fn lossless_search_dir_unheading(py: Python<'_>, text: PyBackedStr, backslash: b
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compact_lossless, m)?)?;
     m.add_function(wrap_pyfunction!(terminal_cleanup, m)?)?;
+    m.add_function(wrap_pyfunction!(terminal_command_allows_cleanup, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_collapse_runs, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_expand_runs, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_search_dir_heading, m)?)?;
