@@ -905,9 +905,11 @@ fn has_php_open_tag(sample: &str) -> bool {
         .is_match(sample)
 }
 
-/// A recognized language without a linked grammar whose marker settles the
-/// question: a real `<?php` open tag, a C# `using X;` directive or
-/// auto-property (`get; set;`), or a bash/sh/zsh shebang.
+/// A recognized language without a linked grammar whose own marker is
+/// present: a real `<?php` open tag, a C# `using X;` directive or
+/// auto-property (`get; set;`), or a bash/sh/zsh shebang opening the input.
+/// The caller lets it win only when no linked grammar parses the sample
+/// cleanly, so a marker quoted inside well-formed code does not count.
 fn unambiguous_unlinked_language(
     sample: &str,
     candidates: &[(CodeLanguage, i64)],
@@ -929,7 +931,15 @@ fn unambiguous_unlinked_language(
     {
         return Some(CodeLanguage::Csharp);
     }
-    if has(CodeLanguage::Bash) && pattern(CodeLanguage::Bash, 0).is_match(sample) {
+    let first_line = sample
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap_or("");
+    if has(CodeLanguage::Bash)
+        && first_line.starts_with("#!")
+        && pattern(CodeLanguage::Bash, 0).is_match(first_line)
+    {
         return Some(CodeLanguage::Bash);
     }
     None
@@ -1009,13 +1019,8 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
     }
 
-    // C#, PHP and Bash have no linked grammar, so the parse phase below
-    // cannot weigh them and a competing grammar would win instead (PHP read
-    // as JavaScript, C# as Java). Where their own marker is unambiguous they
-    // win outright, as they do in the reference, whose grammars parse them.
-    if let Some(lang) = unambiguous_unlinked_language(&sample, &candidates) {
-        return (lang, 1.0);
-    }
+    // Checked against the parse phase below (see the marker check there).
+    let marker = unambiguous_unlinked_language(&sample, &candidates);
 
     // Phase 2: tree-sitter, fewest errors then most top-level children.
     // The remaining grammar-less candidates are skipped, as the reference
@@ -1043,6 +1048,16 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
             min_errors = error_count;
             best_lang = *lang;
             best_node_count = node_count;
+        }
+    }
+
+    // C#, PHP and Bash have no linked grammar, so the race above cannot
+    // weigh them and a competing grammar would win (PHP read as JavaScript,
+    // C# as Java). Their marker wins unless a linked grammar parses the
+    // sample cleanly, as it does when the marker is only quoted text.
+    if let Some(lang) = marker {
+        if best_lang == CodeLanguage::Unknown || min_errors > 0 {
+            return (lang, 1.0);
         }
     }
 
@@ -1131,23 +1146,53 @@ mod syntax_breaker {
         !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
     }
 
-    /// The process-wide breaker. Under `cargo test` each test thread gets
-    /// its own, so a test that trips a language cannot pause it for the
-    /// tests running beside it (the live-zone route runs on the caller's
-    /// thread).
+    /// The process-wide breaker shared by every proxy worker thread.
+    fn with_process_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
+        let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Breaker::default))
+    }
+
+    #[cfg(not(test))]
     fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
-        #[cfg(not(test))]
-        {
-            static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
-            let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
-            f(guard.get_or_insert_with(Breaker::default))
+        with_process_breaker(f)
+    }
+
+    // Under `cargo test` each test thread gets its own breaker, so a test
+    // that trips a language cannot pause it for the tests beside it (the
+    // live-zone route runs on the caller's thread). A thread holding a
+    // `ProcessBreaker` guard uses the release-build process-wide one.
+    #[cfg(test)]
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
+        static USE_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        if USE_PROCESS.with(std::cell::Cell::get) {
+            with_process_breaker(f)
+        } else {
+            LOCAL.with(|b| f(&mut b.borrow_mut()))
         }
-        #[cfg(test)]
-        {
-            thread_local! {
-                static BREAKER: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
-            }
-            BREAKER.with(|b| f(&mut b.borrow_mut()))
+    }
+
+    /// While the returned guard lives, this thread uses the process-wide
+    /// breaker that release builds use.
+    #[cfg(test)]
+    #[must_use = "the thread reverts to its own breaker when the guard is dropped"]
+    pub(super) fn use_process_breaker() -> ProcessBreaker {
+        USE_PROCESS.with(|u| u.set(true));
+        ProcessBreaker
+    }
+
+    #[cfg(test)]
+    pub(super) struct ProcessBreaker;
+
+    #[cfg(test)]
+    impl Drop for ProcessBreaker {
+        fn drop(&mut self) {
+            USE_PROCESS.with(|u| u.set(false));
         }
     }
 
@@ -3385,6 +3430,35 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     }
 
     #[test]
+    fn markers_inside_well_parsed_code_do_not_override_its_grammar() {
+        // A PHP tag, shell shebang or C# accessor quoted inside a file that a
+        // linked grammar parses cleanly must not label it PHP/Bash/C# (which
+        // would pass the whole file through uncompressed).
+        let funcs: String = (0..4)
+            .map(|i| long_python_fn(&format!("render{i}")))
+            .collect();
+        for (embedded, label) in [
+            ("<?php\necho 'hi';\n", "php tag"),
+            ("#!/bin/bash\nset -e\necho ok\n", "shebang"),
+            ("public int Value { get; set; }\n", "c# accessor"),
+            ("using System;\nnamespace Example {\n}\n", "c# using"),
+        ] {
+            let py = format!("\"\"\"Template:\n{embedded}\"\"\"\n\n{funcs}");
+            assert_eq!(detect_language(&py).0, CodeLanguage::Python, "{label}");
+            let r = eager().compress(&py);
+            assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+        }
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        let js = format!("const tag = `\n<?php echo 1; ?>\n`;\n\n{js_fns}");
+        assert_eq!(detect_language(&js).0, CodeLanguage::Javascript);
+        // A shebang only counts at the very start of the input.
+        let sh = "#!/bin/bash\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n";
+        assert_eq!(detect_language(sh), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
     fn only_a_real_php_open_tag_settles_detection() {
         let js_fns: String = (0..4)
             .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
@@ -3500,6 +3574,46 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // (c) The opt-out restores compression for the paused language.
         let _opt_out = ScopedEnv::set("HEADROOM_CODE_SYNTAX_BREAKER", "0");
         assert!(live_zone_rewrites(&ts));
+    }
+
+    #[test]
+    fn a_trip_on_one_worker_thread_pauses_the_language_on_another() {
+        // Release builds share one breaker across the proxy's worker
+        // threads. Worker A trips TypeScript through the live-zone route;
+        // worker B, a different thread, then sees TypeScript paused while
+        // Python still compresses. A thread on its own (test-local) breaker
+        // is unaffected. No other test uses the process-wide breaker.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(live_zone_rewrites(&ts), "TypeScript must be compressible");
+                    let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+                    for _ in 0..10 {
+                        assert!(!live_zone_rewrites(&ts));
+                    }
+                })
+                .join()
+                .expect("worker A");
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(!live_zone_rewrites(&ts), "paused on another worker");
+                    assert!(live_zone_rewrites(&py), "other languages still compress");
+                })
+                .join()
+                .expect("worker B");
+            scope
+                .spawn(|| assert!(live_zone_rewrites(&ts)))
+                .join()
+                .expect("test-local thread");
+        });
     }
 
     /// Sets or clears an env var for a scope and restores its previous
