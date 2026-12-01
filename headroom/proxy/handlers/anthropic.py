@@ -1705,6 +1705,9 @@ class AnthropicHandlerMixin:
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
             )
+            from headroom.proxy.turn_telemetry import begin_turn
+
+            begin_turn(tags, dialect="anthropic", inbound=original_body_bytes, model=model)
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
             # preserves the rawPredict wire format, where the model only exists in the URL.

@@ -625,7 +625,10 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(retrieval_calls)
+                retrieval_results = ccr_handler.serve_withheld_retrievals(
+                    retrieval_calls,
+                    client_calls=sum(1 for block in content if is_client_call(block)),
+                )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(
                     f"[{request_id}] CCR: Served {len(retrieval_results)}/"
@@ -1340,6 +1343,7 @@ class StreamingMixin:
             codex_wire_debug_enabled,
             log_outbound_request,
         )
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         outbound = select_outbound_body(
             body=body,
@@ -1348,6 +1352,7 @@ class StreamingMixin:
             mutation_reasons=list(mutation_reasons or []),
         )
         outbound_bytes, outbound_source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes)
         outbound_headers = {**headers, "content-type": "application/json"}
         log_outbound_request(
             forwarder="streaming",

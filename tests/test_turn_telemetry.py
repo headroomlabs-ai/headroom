@@ -1,0 +1,562 @@
+"""Per-turn beacon telemetry, from a request on the wire to the session event.
+
+The proxy tests run the real app against a scripted provider and read the
+event the beacon would send, so they cover the whole path: the handler hooks,
+the Rust reader behind ``headroom._core.turn_features``, the fold into the
+session, and the wire encoding.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from http.server import HTTPServer
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+import httpx  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from headroom.proxy import turn_telemetry  # noqa: E402
+from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+from headroom.telemetry import session as S  # noqa: E402
+from headroom.telemetry import turns as T  # noqa: E402
+from tests.test_beacon_gzip import _Recorder  # noqa: E402
+
+# Lower case and unlike anything Headroom writes, so one case-folded search of
+# the wire finds it however it was carried.
+CANARY = "zq7canary"
+
+ANTHROPIC = {"x-api-key": f"sk-ant-{CANARY}key", "anthropic-version": "2023-06-01"}
+OPENAI = {"authorization": f"Bearer sk-{CANARY}key"}
+
+
+def job_log(lines: int = 3000) -> str:
+    """A long, regular tool result with a few errors in it: one the proxy folds."""
+    return "\n".join(
+        f"2026-11-30T10:{n // 60 % 60:02d}:{n % 60:02d}Z "
+        + (
+            f"ERROR worker-{n % 7} batch {n} failed in /srv/{CANARY}logs: timeout after 30s"
+            if n % 97 == 0
+            else f"INFO worker-{n % 7} processed batch {n} in {20 + n % 13}ms"
+        )
+        for n in range(1, lines + 1)
+    )
+
+
+def tool_use(call_id: str, name: str, **arguments: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
+
+
+def tool_result(call_id: str, content: Any) -> dict[str, Any]:
+    return {"type": "tool_result", "tool_use_id": call_id, "content": content}
+
+
+class Provider:
+    """A scripted model API behind the proxy. Keeps every body it was sent."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self._replies: list[list[dict[str, Any]]] = []
+
+    def will_reply(self, *content: dict[str, Any]) -> None:
+        """Queue the content of the next Anthropic reply."""
+        self._replies.append(list(content))
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        # A real provider takes far longer to answer than the request takes to
+        # read. This one answers at once, so it waits for the reader instead.
+        turn_telemetry.drain()
+        body = json.loads(request.content)
+        self.sent.append(body)
+        path = request.url.path
+        if path.endswith("/chat/completions"):
+            return httpx.Response(200, json=self._chat_completion(body))
+        if path.endswith("/responses"):
+            return httpx.Response(200, json=self._response(body))
+        text = {"type": "text", "text": f"{CANARY}completion"}
+        content = self._replies.pop(0) if self._replies else [text]
+        message = {
+            "id": f"msg_{CANARY}response",
+            "type": "message",
+            "role": "assistant",
+            "model": body["model"],
+            "content": content,
+            "stop_reason": "tool_use"
+            if any(b["type"] == "tool_use" for b in content)
+            else "end_turn",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 12,
+                "cache_read_input_tokens": 2_000,
+                "cache_creation_input_tokens": 300,
+                "output_tokens": 40,
+            },
+        }
+        if body.get("stream"):
+            return httpx.Response(
+                200, content=_sse(message), headers={"content-type": "text/event-stream"}
+            )
+        return httpx.Response(200, json=message)
+
+    @staticmethod
+    def _chat_completion(body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": f"chatcmpl-{CANARY}",
+            "object": "chat.completion",
+            "model": body["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": f"{CANARY}completion"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 900,
+                "completion_tokens": 40,
+                "total_tokens": 940,
+                "prompt_tokens_details": {"cached_tokens": 512},
+            },
+        }
+
+    @staticmethod
+    def _response(body: dict[str, Any]) -> dict[str, Any]:
+        text = {"type": "output_text", "text": f"{CANARY}completion"}
+        return {
+            "id": f"resp_{CANARY}",
+            "object": "response",
+            "status": "completed",
+            "model": body["model"],
+            "output": [{"type": "message", "role": "assistant", "content": [text]}],
+            "usage": {
+                "input_tokens": 900,
+                "output_tokens": 40,
+                "total_tokens": 940,
+                "input_tokens_details": {"cached_tokens": 512},
+            },
+        }
+
+
+def _sse(message: dict[str, Any]) -> bytes:
+    """An Anthropic message as the event stream a streaming client reads."""
+    start = {**message, "content": [], "stop_reason": None}
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"type": "message_start", "message": start})
+    ]
+    for index, block in enumerate(message["content"]):
+        if block["type"] == "text":
+            opening = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": block["text"]}
+        else:
+            opening = {**block, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        start_event = {"type": "content_block_start", "index": index, "content_block": opening}
+        events += [
+            ("content_block_start", start_event),
+            (
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": delta},
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": index}),
+        ]
+    events += [
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": message["stop_reason"], "stop_sequence": None},
+                "usage": {"output_tokens": message["usage"]["output_tokens"]},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+@pytest.fixture
+def beacon(monkeypatch):
+    """The beacon on, with nothing left over from another test.
+
+    The endpoint is a closed loopback port: a test that reads the event takes
+    it from the aggregator, and nothing can reach the real collector.
+    """
+    from headroom.cache.backends import InMemoryBackend
+    from headroom.cache.compression_store import get_compression_store, reset_compression_store
+
+    monkeypatch.setenv("HEADROOM_BEACON", "on")
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    monkeypatch.setenv("HEADROOM_TELEMETRY_ENDPOINT", "http://127.0.0.1:9/v1/logs")
+    monkeypatch.setattr(S, "_aggregator", None)
+    T.reset_conversations()
+    reset_compression_store()
+    get_compression_store(backend=InMemoryBackend())
+    yield
+    turn_telemetry.drain()
+    T.reset_conversations()
+    reset_compression_store()
+
+
+@pytest.fixture
+def sink(beacon, monkeypatch):
+    """A loopback collector the beacon posts to. Yields the bodies it received."""
+    server = HTTPServer(("127.0.0.1", 0), _Recorder)
+    server.box = {"events": [], "encodings": [], "wire_bytes": [], "refused": 0, "over": 0}  # type: ignore[attr-defined]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address[:2]
+    monkeypatch.setenv("HEADROOM_TELEMETRY_ENDPOINT", f"http://{host!s}:{port}/v1/logs")
+    yield server.box["events"]  # type: ignore[attr-defined]
+    server.shutdown()
+    server.server_close()
+
+
+def proxy(provider: Provider) -> TestClient:
+    """The real proxy, compressing, with `provider` as every upstream."""
+    app = create_app(
+        ProxyConfig(
+            optimize=True,
+            mode="token",
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            log_requests=False,
+            image_optimize=False,
+            ccr_context_tracking=False,
+        )
+    )
+    app.state.proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+    return TestClient(app)
+
+
+def session_event() -> dict[str, Any]:
+    """Close the live beacon session and return the event it would send."""
+    rows: list[dict[str, Any]] = []
+    S.get_session_aggregator().flush_all(emit=rows.append)
+    return rows[-1]
+
+
+# ---------------------------------------------------------------------------
+# privacy
+# ---------------------------------------------------------------------------
+
+
+def test_nothing_from_a_request_reaches_the_beacon(sink):
+    """The canary: every place a request can carry text, a path, a name or an
+    id carries one here, through all four wired paths, and none may be on the
+    wire. The event must still describe all four turns, so an empty payload
+    cannot pass."""
+    provider = Provider()
+    client = proxy(provider)
+    home = f"/home/{CANARY}user"
+    custom = f"{CANARY}_tool"
+    mcp = f"mcp__{CANARY}srv__lookup"
+    schema = {"type": "object", "properties": {f"{CANARY}_prop": {"type": "string"}}}
+    conversation = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 256,
+        "metadata": {"user_id": f"user_{CANARY}meta_account__session_{CANARY}"},
+        "system": [{"type": "text", "text": f"You are {CANARY}system. cwd: {home}/project"}],
+        "tools": [
+            {"name": custom, "description": f"{CANARY}description", "input_schema": schema},
+            {"name": mcp, "description": f"{CANARY}description", "input_schema": schema},
+        ],
+        "messages": [
+            {"role": "user", "content": f"Fix {CANARY}prompt in {home}/app.py"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": f"{CANARY}thinking",
+                        "signature": f"{CANARY}signature",
+                    },
+                    {"type": "text", "text": f"{CANARY}assistant"},
+                    tool_use(f"toolu_{CANARY}1", "Read", file_path=f"{home}/app.py"),
+                    tool_use(
+                        f"toolu_{CANARY}2",
+                        "Bash",
+                        command=f"curl https://{CANARY}host.example/v1?token={CANARY}secret",
+                    ),
+                    tool_use(f"toolu_{CANARY}3", mcp, query=f"{CANARY}query"),
+                    tool_use(f"toolu_{CANARY}4", custom, **{f"{CANARY}_prop": f"{CANARY}value"}),
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    tool_result(f"toolu_{CANARY}1", f"def {CANARY}function(): pass"),
+                    tool_result(f"toolu_{CANARY}2", [{"type": "text", "text": f"{CANARY}output"}]),
+                    tool_result(f"toolu_{CANARY}3", job_log()),
+                    tool_result(f"toolu_{CANARY}4", f"{CANARY}result"),
+                ],
+            },
+        ],
+    }
+    function = {"name": custom, "description": f"{CANARY}description", "parameters": schema}
+    chat = {
+        "model": "gpt-4o",
+        "user": f"{CANARY}enduser",
+        "tools": [{"type": "function", "function": function}],
+        "messages": [
+            {"role": "system", "content": f"{CANARY}system"},
+            {"role": "user", "content": f"{CANARY}prompt"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call_{CANARY}1",
+                        "type": "function",
+                        "function": {
+                            "name": "shell",
+                            "arguments": f'{{"command": "cat {home}/.env"}}',
+                        },
+                    },
+                    {
+                        "id": f"call_{CANARY}2",
+                        "type": "function",
+                        "function": {
+                            "name": custom,
+                            "arguments": f'{{"url": "https://{CANARY}host.example"}}',
+                        },
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": f"call_{CANARY}1", "content": f"KEY={CANARY}secret"},
+            {"role": "tool", "tool_call_id": f"call_{CANARY}2", "content": job_log()},
+        ],
+    }
+    responses = {
+        "model": "gpt-4o",
+        "instructions": f"{CANARY}instructions",
+        "prompt_cache_key": f"{CANARY}cachekey",
+        "metadata": {"ticket": f"{CANARY}ticket"},
+        "tools": [{"type": "function", **function}],
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": f"{CANARY}prompt"}]},
+            {
+                "type": "reasoning",
+                "id": f"rs_{CANARY}",
+                "summary": [{"type": "summary_text", "text": f"{CANARY}summary"}],
+                "encrypted_content": f"{CANARY}encrypted",
+            },
+            {
+                "type": "function_call",
+                "call_id": f"call_{CANARY}3",
+                "name": custom,
+                "arguments": f'{{"path": "{home}/notes.md"}}',
+            },
+            {"type": "function_call_output", "call_id": f"call_{CANARY}3", "output": job_log()},
+        ],
+    }
+    agent = {"user-agent": f"claude-cli/2.1.0 (external, cli) {CANARY}agent"}
+    request_id = {"x-request-id": f"{CANARY}requestid"}
+    for path, headers, body in (
+        ("/v1/messages", {**ANTHROPIC, **agent, **request_id}, conversation),
+        ("/v1/messages", {**ANTHROPIC, **agent}, {**conversation, "stream": True}),
+        ("/v1/chat/completions", {**OPENAI, **request_id}, chat),
+        ("/v1/responses", OPENAI, responses),
+    ):
+        response = client.post(path, headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        assert CANARY in response.text, "the provider's reply did not come back"
+    assert CANARY in json.dumps(provider.sent[0]), "the request was not forwarded"
+
+    built: list[dict[str, Any]] = []
+
+    def post(payload: dict[str, Any]) -> None:
+        built.append(payload)
+        S._post_blocking(payload)
+
+    S.get_session_aggregator().flush_all(emit=post)
+
+    turns = built[-1]["turns"]
+    assert (turns["n"], turns["dropped"], turns["compared"]) == (4, 0, 4)
+    assert turns["markers_emitted"] >= 1, "no canary-bearing result was folded"
+    assert {row["tool"] for row in turns["tools"]} == {"read", "bash", "mcp", "other"}
+    assert len(turns["rows"]["data"]) == 4
+
+    assert len(sink) == 1, "the event did not reach the collector"
+    wire = json.dumps(sink).lower()
+    assert '"turns"' in wire
+    assert CANARY not in wire
+
+
+@pytest.mark.parametrize("switch", ["HEADROOM_BEACON=off", "DO_NOT_TRACK=1", "HEADROOM_OFFLINE=1"])
+def test_every_beacon_switch_stops_turn_capture(beacon, monkeypatch, switch):
+    name, _, value = switch.partition("=")
+    monkeypatch.setenv(name, value)
+
+    tags: dict[str, Any] = {}
+    turn_telemetry.begin_turn(tags, dialect="anthropic", inbound=b"{}", model="claude-sonnet-4-6")
+    assert tags == {}, "a request was captured with the beacon switched off"
+
+    body = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert proxy(Provider()).post("/v1/messages", headers=ANTHROPIC, json=body).status_code == 200
+    assert S._aggregator is None, "an outcome was buffered with the beacon switched off"
+
+
+# ---------------------------------------------------------------------------
+# what a conversation reports
+# ---------------------------------------------------------------------------
+
+
+def test_a_conversation_reports_parallel_calls_a_fold_and_its_late_retrievals(beacon):
+    """Six turns of one agent conversation:
+
+    1  a prompt                       the model asks for three tools at once
+    2  three results, one large       the proxy folds the large one behind a marker
+    3  one result
+    4  one result                     the model retrieves the fold through the
+                                      client's own MCP server, and greps
+    5  the two results                the model retrieves again through the
+                                      proxy's tool, and globs: the proxy serves
+                                      it and the model re-issues the glob
+    6  one result                     done
+    """
+    provider = Provider()
+    client = proxy(provider)
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "Why did the nightly job fail?"}]
+
+    def turn(*reply: dict[str, Any]) -> None:
+        """Send the conversation so far; append what the client saw come back."""
+        provider.will_reply(*reply)
+        body = {"model": "claude-sonnet-4-6", "max_tokens": 256, "messages": messages}
+        response = client.post("/v1/messages", headers=ANTHROPIC, json=body)
+        assert response.status_code == 200, response.text
+        messages.append({"role": "assistant", "content": response.json()["content"]})
+
+    def results(*contents: str) -> None:
+        calls = [b for b in messages[-1]["content"] if b["type"] == "tool_use"]
+        assert len(calls) == len(contents)
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    tool_result(c["id"], text) for c, text in zip(calls, contents, strict=True)
+                ],
+            }
+        )
+
+    turn(
+        tool_use("t1", "Read", file_path="/repo/ci.yml"),
+        tool_use("t2", "Bash", command="git log -3"),
+        tool_use("t3", "mcp__ci__get_job_log", job="nightly"),
+    )
+    results("jobs:\n  nightly:\n    runs-on: linux", "abc123 fix retry", job_log())
+    turn(tool_use("t4", "Edit", file_path="/repo/ci.yml", old_string="a", new_string="b"))
+    marker = re.search(r"hash=([a-f0-9]{24})", json.dumps(provider.sent[-1]))
+    assert marker, "the proxy did not fold the job log behind a marker"
+    results("edited")
+    turn(tool_use("t5", "Read", file_path="/repo/retry.py"))
+    results("def retry(): ...")
+    turn(
+        tool_use("t6", "mcp__headroom__headroom_retrieve", hash=marker.group(1)),
+        tool_use("t7", "Grep", pattern="timeout"),
+    )
+    results("(the original log)", "retry.py:8: timeout = 30")
+    # The proxy answers the retrieval itself and asks the model again.
+    provider.will_reply(
+        tool_use("t8", "headroom_retrieve", hash=marker.group(1)),
+        tool_use("t9", "Glob", pattern="**/*.yml"),
+    )
+    turn(tool_use("t9", "Glob", pattern="**/*.yml"))
+    assert [b["name"] for b in messages[-1]["content"]] == ["Glob"]
+    results("ci.yml")
+    turn({"type": "text", "text": "The nightly job timed out; the retry is fixed."})
+
+    event = session_event()
+    turns = event["turns"]
+    assert (turns["n"], turns["dropped"], turns["compared"]) == (6, 0, 6)
+    # The marker's hash matched the retrievals to their fold. It stays here.
+    assert marker.group(1) not in json.dumps(event)
+
+    # Parallelism: tool calls in the assistant turn each request answers.
+    assert turns["hist"]["tool_calls"] == {
+        "edges": [1, 2, 3, 4, 6, 8, 16],
+        "counts": [1, 3, 1, 1, 0, 0, 0, 0],
+    }
+    assert {row["tool"]: row["n"] for row in turns["tools"]} == {
+        "read": 2,
+        "bash": 1,
+        "mcp": 1,
+        "edit": 1,
+        "retrieve": 1,
+        "grep": 1,
+        "glob": 1,
+    }
+
+    # Compression: eight new tool results, one of them cut behind a marker.
+    folds = {row["class"]: row for row in turns["folds"]}
+    assert sum(row["n"] for row in folds.values()) == 8
+    cut = folds["lossy_retrievable"]
+    assert cut["n"] == 1 and cut["tokens_out"] * 10 < cut["tokens_in"]
+    assert turns["markers_emitted"] == 1
+
+    # Retrieval: the marker went out on turn 2. The client ran the first
+    # retrieval for the response to turn 4, two turns later; the proxy served
+    # the second on turn 5, three turns later. Each rode with one other call.
+    assert turns["retrieval"] == {
+        "n": 2,
+        "client": 1,
+        "server": 1,
+        "lag_edges": [1, 2, 3, 5, 9, 17, 33],
+        "by": [
+            {
+                "class": "lossy_retrievable",
+                "n": 2,
+                "rode_along": 2,
+                "lag_unknown": 0,
+                "lag": [0, 0, 1, 1, 0, 0, 0, 0],
+            }
+        ],
+    }
+    assert turns["stop"] == [{"reason": "end_turn", "n": 1}, {"reason": "tool_use", "n": 5}]
+
+    # One sampled row per turn, and the retrieval turn sampled a second time.
+    rows = turns["rows"]
+    fields = rows["fields"].split(".")
+    assert (rows["seen"], len(rows["data"]), rows["retrieval_seen"]) == (6, 6, 1)
+    retrieval = dict(zip(fields, map(int, rows["retrieval_data"][0].split(".")), strict=True))
+    assert retrieval["family"] == T.MODEL_FAMILIES.index("sonnet")
+    assert (retrieval["tool_calls"], retrieval["new_results"]) == (2, 2)
+    assert (retrieval["retrievals"], retrieval["others"], retrieval["lag"]) == (2, 1, 2)
+    assert retrieval["fold"] == T.FOLD_CLASSES.index("lossy_retrievable")
+    assert retrieval["flags"] == T.FLAG_COMPARED | T.FLAG_SERVER_RETRIEVAL | T.FLAG_LAG_KNOWN
+    assert all(re.fullmatch(r"\d{1,3}(\.\d{1,3})*", row) for row in rows["data"])
+
+
+def test_a_request_survives_a_body_the_reader_rejects(beacon, monkeypatch, caplog):
+    """Telemetry never costs a request: the turn is counted as dropped. And a
+    parser's message quotes what it choked on, so it is not what gets logged."""
+    import headroom._core as core
+
+    def reject(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, Any]:
+        raise ValueError(f'invalid type: string "{CANARY}", expected a request')
+
+    monkeypatch.setattr(core, "turn_features", reject)
+    headers = {"x-api-key": "test-key", "anthropic-version": "2023-06-01"}
+    body = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with caplog.at_level(logging.DEBUG, logger="headroom.proxy.turn_telemetry"):
+        response = proxy(Provider()).post("/v1/messages", headers=headers, json=body)
+        event = session_event()
+
+    assert response.status_code == 200, response.text
+    assert event["session"]["turns"] == 1
+    assert (event["turns"]["n"], event["turns"]["dropped"]) == (0, 1)
+    assert "request body not read (ValueError)" in caplog.text
+    assert CANARY not in caplog.text.lower()

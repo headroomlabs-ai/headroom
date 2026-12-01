@@ -603,6 +603,17 @@ class CompressionStore:
                 "ttl": entry.ttl,
             }
 
+    def strategy_of(self, hash_key: str) -> str | None:
+        """The strategy an entry was stored under, or None when there is none.
+
+        A pure read, for measurement: it answers for an expired entry too and
+        never deletes one, so asking cannot change what a later retrieval of
+        the same hash reports.
+        """
+        with self._lock:
+            entry = self._backend.get(hash_key)
+        return None if entry is None else entry.compression_strategy
+
     def _log_retrieval_payload(
         self,
         *,

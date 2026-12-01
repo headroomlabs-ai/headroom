@@ -159,6 +159,20 @@ def test_entry_status_reports_expiration_metadata():
     assert store.exists(hash_key) is False
 
 
+def test_strategy_of_reads_an_expired_entry_without_deleting_it():
+    """Telemetry asks which strategy wrote an entry. Asking must not change
+    what a later retrieval of the same hash is told."""
+    store = CompressionStore(default_ttl=1)
+
+    with patch("headroom.cache.compression_store.time.time", return_value=1000.0):
+        hash_key = store.store(original="payload", compressed="p", compression_strategy="log")
+
+    with patch("headroom.cache.compression_store.time.time", return_value=1002.0):
+        assert store.strategy_of(hash_key) == "log"
+        assert store.get_entry_status(hash_key)["status"] == "expired"
+    assert store.strategy_of("0" * 24) is None
+
+
 # =============================================================================
 # Fixtures
 # =============================================================================

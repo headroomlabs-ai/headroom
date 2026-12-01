@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.anthropic_wire import AnthropicSSEEnvelope
+from headroom.proxy.turn_telemetry import note_server_retrieval
 
 from ..cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from .tool_calls import (
@@ -133,17 +134,22 @@ class CCRResponseHandler:
         self._retrieval_count = 0
         self._retrieval_count_lock = __import__("threading").Lock()
 
-    def serve_withheld_retrievals(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def serve_withheld_retrievals(
+        self, tool_calls: list[dict[str, Any]], *, client_calls: int = 0
+    ) -> list[dict[str, Any]]:
         """Run Anthropic ``headroom_retrieve`` calls withheld from a stream.
 
         Returns one ``tool_result`` block per call that names a hash, in call
         order, for the continuation round the streaming path sends upstream.
         A call without a parsable hash gets no result, so the caller can tell
-        the round cannot be replayed.
+        the round cannot be replayed. ``client_calls`` is how many client tool
+        calls the model made in the same turn, for telemetry.
         """
         ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
         if not ccr_calls:
             return []
+        for call in ccr_calls:
+            note_server_retrieval(call.hash_key, client_calls)
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
         results = [self._execute_retrieval(call) for call in ccr_calls]
@@ -554,6 +560,8 @@ class CCRResponseHandler:
             logger.info(f"CCR: Handling {len(ccr_calls)} retrieval(s) in round {rounds}")
 
             # Execute all CCR retrievals
+            for call in ccr_calls:
+                note_server_retrieval(call.hash_key, len(other_calls))
             results = [self._execute_retrieval(call) for call in ccr_calls]
 
             # Log retrieval stats
