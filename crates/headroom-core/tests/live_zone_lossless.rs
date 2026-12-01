@@ -26,7 +26,9 @@ fn install_log() -> String {
         for pct in [10, 40, 70] {
             s.push_str(&format!("  {pct}% downloading package-{i}.whl\r"));
         }
-        s.push_str(&format!("  100% downloaded package-{i}.whl\n"));
+        // The last frame keeps the shape of the ones it overwrites; a CR
+        // over differently worded text is not treated as a redraw.
+        s.push_str(&format!("  100% downloading package-{i}.whl\n"));
     }
     for _ in 0..40 {
         s.push_str("\x1b[33mWARNING: retrying connection to the package index\x1b[0m\n");
@@ -76,7 +78,7 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     );
     assert!(!content.contains("<<ccr:"));
     assert!(!content.contains('\x1b'));
-    assert!(content.contains("100% downloaded package-119.whl\n"));
+    assert!(content.contains("100% downloading package-119.whl\n"));
     assert!(content.contains("... (repeated 40 times)"));
     assert_eq!(store.len(), 0);
 
@@ -112,6 +114,15 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     //    decoration: they reach the provider unchanged.
     let nul_list = "README.md\0Cargo.toml\0Cargo.lock\0AGENTS.md\0";
     assert_eq!(run(nul_list, &InMemoryCcrStore::new()).0, None);
+
+    //    Records separated by bare CRs (a file read as is) are data, not a
+    //    progress redraw: all three reach the provider.
+    let cr_records = "alpha record\rbeta record!\rfinal record!\n";
+    let (cr_out, _) = run(cr_records, &InMemoryCcrStore::new());
+    let cr_out = cr_out.unwrap_or_else(|| cr_records.to_string());
+    for record in ["alpha record", "beta record!", "final record!"] {
+        assert!(cr_out.contains(record), "{record} lost: {cr_out:?}");
+    }
 
     // 5. Grep: when the search compressor's rewrite grows the text (an
     //    omission summary over few rows), the exact heading fold ships
@@ -185,6 +196,11 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     );
     let dup_out = dup_out.unwrap_or(dup_array);
     assert!((0..3).all(|i| dup_out.contains(&format!("old {i}"))));
+    //    Below the threshold too.
+    let small_dup = r#"[{"k":"old 0","k":"new 0"},{"k":"old 1","k":"new 1"}]"#;
+    let (small_dup_out, _) = run(small_dup, &InMemoryCcrStore::new());
+    let small_dup_out = small_dup_out.unwrap_or_else(|| small_dup.to_string());
+    assert!(small_dup_out.contains("old 0") && small_dup_out.contains("old 1"));
 
     // 7. The kill switch turns every lossless reformat off.
     std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");
