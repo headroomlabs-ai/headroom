@@ -85,6 +85,8 @@
 //!   Its digits are kept as written (`1.0`, `1e3`, `-0` stay distinct from
 //!   `1`, `1000`, `0`); only the exponent's spelling is normalised, as
 //!   serde_json writes it (`1E3`, `1e3`, `1E+3` all read as `1e+3`).
+//!   A number inside a `json` cell is held to the same 640 bytes, measured
+//!   in that written form.
 //!   `bool`: bare `true` / `false`. `null`: nothing else.
 //!   `json`: the cell text (bare or quoted) parsed as strict JSON (no
 //!   `NaN`/`Infinity`, no lone surrogates, nesting at most 127, numbers at

@@ -569,7 +569,8 @@ fn is_json_number(s: &str) -> bool {
 
 /// Parse `s` as strict JSON (RFC 8259: no `NaN`, no lone surrogates,
 /// nesting at most [`MAX_JSON_DEPTH`]). `Some(None)` = not JSON;
-/// `None` = JSON holding a number token longer than [`MAX_NUMBER_LEN`],
+/// `None` = JSON holding a number token longer than [`MAX_NUMBER_LEN`] as
+/// serde_json writes it (`1e5` becomes `1e+5`; Python measures the same),
 /// which rejects the whole text.
 fn strict_json(s: &str) -> Option<Option<Value>> {
     let Ok(v) = serde_json::from_str::<Value>(s) else {

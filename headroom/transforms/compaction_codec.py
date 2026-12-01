@@ -213,13 +213,16 @@ def _no_constant(token: str) -> Any:
 def _strict_json(text: str) -> Any:
     """``text`` as strict JSON, or ``_NOT_JSON``. Matches serde_json: no
     NaN/Infinity, no lone surrogates, nesting at most ``MAX_JSON_DEPTH``.
-    Valid JSON holding a number token over ``MAX_NUMBER_LEN`` rejects the
+    Valid JSON holding a number token over ``MAX_NUMBER_LEN`` (measured as
+    serde_json writes it: an unsigned exponent gains a ``+``) rejects the
     whole text; invalid JSON is just not JSON, whatever it holds."""
     too_long: list[str] = []
 
     def number(parse: Any) -> Any:
         def hook(token: str) -> Any:
-            if len(token) > MAX_NUMBER_LEN:
+            e = max(token.find("e"), token.find("E"))
+            serde_len = len(token) + (e >= 0 and token[e + 1] not in "+-")
+            if serde_len > MAX_NUMBER_LEN:
                 too_long.append(token)
                 return 0  # placeholder: the text is rejected below
             return parse(token)

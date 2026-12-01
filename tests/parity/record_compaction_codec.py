@@ -259,6 +259,9 @@ HANDWRITTEN = {
     "table_cell_unmarked": '[1]{t:table}\n"[2]{x:int}\n1\n2\n"\n',
     "mark_without_table": "[1+]{x:int}\n1\n",
     "json_string_wrapped": json.dumps("[1]{x:int}\n7\n"),
+    # A json cell's number is measured as serde_json writes it (`e1` -> `e+1`).
+    "json_number_unsigned_exponent_641": '[1]{v:json}\n"[0.' + "1" * 636 + 'e1]"\n',
+    "json_number_unsigned_exponent_640": '[1]{v:json}\n"[0.' + "1" * 635 + 'e1]"\n',
     "legend_line_cr": '[1]{p:string} __dict:1\n@p=["x"]\r\n0\n',
     "header_name_cr": "[1]{a\rb:int}\n1\n",
     "json_string_wrapped_twice": json.dumps(json.dumps("[1]{x:int}\n7\n")),
