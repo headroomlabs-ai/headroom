@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -584,6 +585,9 @@ def test_reindex_preserves_utc_order_for_tied_matches(tmp_path):
     result = CliRunner().invoke(main, ["memory", "reindex", "--db-path", str(db_path)])
 
     assert result.exit_code == 0, result.output
+    with closing(sqlite3.connect(str(db_path))) as connection:
+        order = connection.execute("SELECT memory_id FROM memory_fts ORDER BY rowid").fetchall()
+    assert order == [(earlier.id,), (later.id,)]
     assert [hit.memory_id for hit in fts.search("rollout", k=1)] == [earlier.id]
 
 
