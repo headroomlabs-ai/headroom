@@ -2228,7 +2228,10 @@ def content_cache_key(
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
 # "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks"
+# "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
+# lines, `table` columns and key-order-preserving columns; older renders of
+# the same input differ and some no longer decode.
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2"
 
 
 def _config_namespace(config: Any) -> str:
