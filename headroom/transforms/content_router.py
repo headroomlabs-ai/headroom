@@ -5219,17 +5219,19 @@ class ContentRouter(Transform):
         # tail, never doing worse than the fold. Code and explicit passthrough
         # remain lossless; Kompress would also corrupt diff hunks.
         if _ll_label is not None:
-            _lossy_after_fold = (
-                self._lossless_then_lossy
-                and strategy
-                not in {
+            # Diffs, code and explicit passthrough keep the fold as it is: no
+            # lossy pass and no terminal normalisation, however weak the fold.
+            _fold_is_final = (
+                strategy
+                in {
                     CompressionStrategy.DIFF,
                     CompressionStrategy.CODE_AWARE,
                     CompressionStrategy.PASSTHROUGH,
                 }
-                and _ll_label != "lossless_diff"
-                and not self._looks_like_diff(content)
+                or _ll_label == "lossless_diff"
+                or self._looks_like_diff(content)
             )
+            _lossy_after_fold = self._lossless_then_lossy and not _fold_is_final
             fold_result: tuple[str, int, list[str], bool] = (
                 _ll_content,
                 _estimate_tokens(_ll_content),
@@ -5255,7 +5257,11 @@ class ContentRouter(Transform):
                 and _ll_label == "lossless_search"
                 and has_clock(content)
             )
-            if not clock_rows and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content):
+            if (
+                not _fold_is_final
+                and not clock_rows
+                and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content)
+            ):
                 normalised = None if self.config.ccr_inject_marker else terminal_text(content)
                 lossy = self._apply_strategy_to_content(
                     normalised or content,

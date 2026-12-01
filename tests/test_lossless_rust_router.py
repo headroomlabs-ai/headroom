@@ -329,3 +329,51 @@ def test_failure_split_across_text_blocks_stays_verbatim(tokenizer) -> None:
         messages, tokenizer, compress_user_messages=True
     )
     assert result.messages[2]["content"] == content
+
+
+DIFF_WITH_CR = (
+    "diff --git a/build.log b/build.log\n"
+    "index 3f2a9c1..8b7d4e2 100644\n"
+    "--- a/build.log\n"
+    "+++ b/build.log\n"
+    "@@ -1,4 +1,4 @@\n"
+    " build started for target x86_64-unknown-linux-gnu\n"
+    "-build failed\rretrying fetch from registry and waiting\n"
+    "+build passed\rretrying fetch from registry and waiting\n"
+    " build finished for target x86_64-unknown-linux-gnu\n"
+    " artefacts written to target/release\n"
+)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
+    # A diff quotes file bytes: its weak index-strip fold ships unchanged, with
+    # no lossy pass and no terminal normalisation of the quoted \r.
+    import headroom.transforms.content_router as content_router_module
+    from headroom.transforms.content_router import CompressionStrategy
+
+    config = ContentRouterConfig()
+    config.ccr_enabled = config.ccr_inject_marker = ccr
+    router = ContentRouter(config)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        content_router_module, "terminal_text", lambda text: calls.append("terminal_text")
+    )
+    apply_strategy = router._apply_strategy_to_content
+
+    def spy(content, strategy, *args, **kwargs):
+        if kwargs.get("_lossless_stage") is False:
+            calls.append("lossy")
+        return apply_strategy(content, strategy, *args, **kwargs)
+
+    monkeypatch.setattr(router, "_apply_strategy_to_content", spy)
+    folded = DIFF_WITH_CR.replace("index 3f2a9c1..8b7d4e2 100644\n", "")
+    assert len(folded) > len(DIFF_WITH_CR) / 2  # a weak fold
+
+    out, _, chain, reversible = router._apply_strategy_to_content(
+        DIFF_WITH_CR, CompressionStrategy.DIFF, ""
+    )
+
+    assert (out, chain, reversible) == (folded, ["lossless_diff"], True)
+    assert "build failed\rretrying" in out
+    assert calls == []
