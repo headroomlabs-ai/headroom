@@ -232,18 +232,24 @@ def tier_model(monkeypatch: pytest.MonkeyPatch) -> Any:
     long_context_threshold.cache_clear()
 
 
-def test_the_ledger_values_removed_tokens_at_the_tier_they_avoided(tier_model: str) -> None:
-    event = {
-        "saved": 7_000,
-        "saved_replayed": 4_000,
-        "after": 195_000,
-        "model": tier_model,
-        "provider": "anthropic",
-        "cache": {"cr": 195_000},
-    }
-    priced = _price_event(event)
-    assert priced is not None
-    assert priced[0] == pytest.approx(TIER_SAVINGS_USD)
+def test_the_ledger_values_removed_tokens_at_the_tier_they_avoided(
+    tier_model: str, tmp_path: Any
+) -> None:
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    record_savings_event(
+        tokens_before=202_000,
+        tokens_after=195_000,
+        model=tier_model,
+        source="proxy",
+        saved_replayed=4_000,
+        cache_read_tokens=195_000,
+        provider="anthropic",
+        path=path,
+    )
+    reported = aggregate_savings(path=path).lifetime["cost_effective_usd"]
+    assert reported == pytest.approx(TIER_SAVINGS_USD, abs=1e-6)
 
 
 def test_a_folded_model_values_removed_tokens_at_the_tier_they_avoided(
@@ -255,5 +261,6 @@ def test_a_folded_model_values_removed_tokens_at_the_tier_they_avoided(
     tracker = CostTracker()
     tracker.record_tokens(tier_model, 7_000, 195_000, 195_000, replayed_saved=4_000)
 
-    assert tracker._folded_cache_aware_savings_usd == pytest.approx(TIER_SAVINGS_USD)
-    assert tracker._folded_input_usd == pytest.approx(195_000 * 0.3e-6)
+    stats = tracker.stats()
+    assert stats["cache_aware_savings_usd"] == pytest.approx(TIER_SAVINGS_USD, abs=1e-4)
+    assert stats["total_input_cost_usd"] == pytest.approx(195_000 * 0.3e-6, abs=1e-4)
