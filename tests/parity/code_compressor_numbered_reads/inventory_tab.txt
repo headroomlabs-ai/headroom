@@ -1,0 +1,39 @@
+1	"""Synthetic inventory module (numbered-Read fixture source)."""
+2	
+3	import json
+4	from dataclasses import dataclass, field
+5	
+6	
+7	@dataclass
+8	class Item:
+9	    name: str
+10	    quantity: int = 0
+11	    tags: list[str] = field(default_factory=list)
+12	
+13	
+14	def load_items(path):
+15	    with open(path) as handle:
+16	        raw = json.load(handle)
+17	    items = []
+18	    for entry in raw:
+19	        item = Item(entry["name"], entry.get("quantity", 0))
+20	        item.tags.extend(entry.get("tags", []))
+21	        if item.quantity < 0:
+22	            raise ValueError(f"negative quantity for {item.name}")
+23	        items.append(item)
+24	    items.sort(key=lambda i: i.name)
+25	    return items
+26	
+27	
+28	def restock(items, threshold=5, amount=10):
+29	    changed = []
+30	    for item in items:
+31	        if item.quantity >= threshold:
+32	            continue
+33	        item.quantity += amount
+34	        changed.append(item.name)
+35	    return changed
+36	
+37	
+38	if __name__ == "__main__":
+39	    print(restock(load_items("items.json")))
