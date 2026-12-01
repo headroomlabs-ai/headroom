@@ -12,9 +12,10 @@
   },
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "npm": "12.2.3",
+    "npm": "12.2.2",
     "cross-spawn": "7.1.2",
     "ws": "8.23.1",
+    "tar": "8.0.4",
     "zod": "4.6.7",
     "openclaw": {
       "minimatch": "11.0.10",

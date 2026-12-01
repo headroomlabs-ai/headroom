@@ -35,6 +35,37 @@ if (process.argv[2] === '--serve') {
     return true;
   };
 
+  test('the lockfile audits every installed npm bundled package', (t) => {
+    const locked = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package-lock.json'), 'utf8')).packages;
+    let count = 0;
+    function visit(nodeModules) {
+      if (!fs.existsSync(nodeModules)) return;
+      function check(directory) {
+        const manifest = path.join(directory, 'package.json');
+        if (!fs.existsSync(manifest)) return;
+        const installed = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        const key = path.relative(process.cwd(), directory).split(path.sep).join('/');
+        assert.ok(locked[key], `${key} is installed but absent from the audit lock`);
+        assert.equal(locked[key].version, installed.version, `${key} audit/install version mismatch`);
+        assert.equal(locked[key].inBundle, true, `${key} must be recorded as bundled`);
+        count++;
+        visit(path.join(directory, 'node_modules'));
+      }
+      for (const entry of fs.readdirSync(nodeModules, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const directory = path.join(nodeModules, entry.name);
+        if (entry.name.startsWith('@')) {
+          for (const child of fs.readdirSync(directory, { withFileTypes: true })) {
+            if (child.isDirectory()) check(path.join(directory, child.name));
+          }
+        } else check(directory);
+      }
+    }
+    visit(path.join(process.cwd(), 'node_modules', 'npm', 'node_modules'));
+    assert.ok(count > 0, 'no bundled npm packages were inspected');
+    t.diagnostic(`${count} installed bundled package entries match the audit lock`);
+  });
+
   test('npm bundles the fixed undici and ip-address instead of excepting them', () => {
     const exceptions = JSON.parse(
       fs.readFileSync(path.join(process.cwd(), 'npm-audit-exceptions.json'), 'utf8'),
@@ -61,6 +92,58 @@ if (process.argv[2] === '--serve') {
       () => ajv.compile({ $ref: '%68ttps://example.invalid/defs.json' }),
       { message: 'URI scheme is malformed.' },
     );
+  });
+
+  test('tar sync-stream extraction settles after a failing entry (GHSA-25mm-r35j-6hgm)', () => {
+    const result = spawnSync(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      const tar = require(process.argv[1]);
+      const { Header, x } = tar;
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-'));
+      const header = Buffer.alloc(512);
+      new Header({ path: 'missing-link', type: 'Link', linkpath: 'nonexistent', size: 0, mode: 420 }).encode(header, 0);
+      const archive = Buffer.concat([header, Buffer.alloc(1024)]);
+      if (typeof tar.extractSync === 'function') {
+        // tar 8 replaced the sync stream API with a synchronous operation.
+        tar.extractSync({ input: archive, cwd: directory, onwarn() {} });
+        fs.rmdirSync(directory);
+        process.exit(0);
+      }
+      const stream = x({ sync: true, cwd: directory });
+      let settled = false;
+      for (const event of ['end', 'finish', 'close', 'error']) stream.on(event, () => { settled = true; });
+      stream.on('warn', () => {});
+      stream.end(archive);
+      setTimeout(() => { fs.rmdirSync(directory); process.exit(settled ? 0 : 1); }, 250);
+    `, fromTools.resolve('tar')], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.error, undefined, `tar child exceeded its time bound: ${result.error}`);
+    assert.equal(result.status, 0, `tar extraction failed to settle: ${result.stderr}`);
+  });
+
+  test('tar preserves the file-based extraction API used by OpenClaw', async () => {
+    const os = require('node:os');
+    const tar = fromTools('tar');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-api-'));
+    const packageRoot = path.join(directory, 'package');
+    const extracted = path.join(directory, 'extracted');
+    const archive = path.join(directory, 'package.tgz');
+    fs.mkdirSync(packageRoot);
+    fs.mkdirSync(extracted);
+    fs.writeFileSync(path.join(packageRoot, 'index.js'), 'module.exports = 42;');
+    try {
+      await tar.create({ cwd: directory, file: archive, gzip: true }, ['package/index.js']);
+      await tar.extract({ cwd: extracted, file: archive, preservePaths: false, strict: true, strip: 1 });
+      assert.equal(fs.readFileSync(path.join(extracted, 'index.js'), 'utf8'), 'module.exports = 42;');
+    } finally {
+      for (const file of [path.join(extracted, 'index.js'), archive, path.join(packageRoot, 'index.js')]) {
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+      }
+      fs.rmdirSync(extracted);
+      fs.rmdirSync(packageRoot);
+      fs.rmdirSync(directory);
+    }
   });
 
   test('minimatch bounds the **/.. expansion instead of comparing every pair (GHSA-g3hv-75wg-m249)', () => {
