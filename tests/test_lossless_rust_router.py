@@ -301,3 +301,31 @@ def test_breakpoint_before_trailing_text_keeps_the_result_unchanged(tokenizer) -
         messages, tokenizer, compress_user_messages=True, prefix_replay_guaranteed=True
     )
     assert result.messages[2]["content"][0]["content"] == content
+
+
+def test_failure_split_across_text_blocks_stays_verbatim(tokenizer) -> None:
+    # One error indicator per fragment: only the whole result is a failure,
+    # and the fold would overwrite the start of the first diagnostic.
+    content = [
+        {"type": "text", "text": "fatal: could not open the fixture\rDone\n"},
+        {"type": "text", "text": "worker crash\n"},
+    ]
+    messages = [
+        {"role": "user", "content": "run it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": content},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    assert result.messages[2]["content"] == content

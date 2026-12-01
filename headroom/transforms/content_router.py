@@ -8882,6 +8882,8 @@ class ContentRouter(Transform):
             if role in ("tool", "function")
             else 0
         )
+        # Error protection of that whole result, computed once on first use.
+        shell_result_error: bool | None = None
 
         # Role-based gate for `text` blocks. Tool/function roles are tool
         # outputs and compress freely; assistant defaults to skip (cache
@@ -9227,8 +9229,26 @@ class ContentRouter(Transform):
                         )
                         and shell_result_chars < _shell_result_min_chars()
                     ):
-                        small_fold = self._small_result_fold(
-                            block["text"], tool_id=_msg_tool_id or None, msg_index=None
+                        # Error protection reads the whole result: its
+                        # indicators can sit in different fragments.
+                        if shell_result_error is None:
+                            shell_result_error = self._is_protected_error(
+                                _join_tool_result_text_blocks(
+                                    [
+                                        b
+                                        for b in content_blocks
+                                        if isinstance(b, dict)
+                                        and b.get("type") == "text"
+                                        and isinstance(b.get("text"), str)
+                                    ]
+                                )
+                            )
+                        small_fold = (
+                            None
+                            if shell_result_error
+                            else self._small_result_fold(
+                                block["text"], tool_id=_msg_tool_id or None, msg_index=None
+                            )
                         )
                         if small_fold is not None:
                             new_blocks.append({**block, "text": small_fold[0]})
