@@ -467,17 +467,6 @@ fn cell(text: &str) -> Option<(Cell, &str)> {
     ))
 }
 
-/// The distinct hashes of the well-formed CCR markers in `text`, nested
-/// renders included: what a render needs the store to hold.
-pub fn ccr_hashes(text: &str) -> HashSet<&str> {
-    text.match_indices(CCR_PREFIX)
-        .filter_map(|(at, _)| {
-            let marker = &text[at..];
-            ccr_hash(&marker[..ccr_marker_end(marker)?])
-        })
-        .collect()
-}
-
 /// Index just past the first `>>` in `text`, or `None` when an LF (or
 /// the end) comes first. Scans only the marker itself, so a line of many
 /// markers stays linear.
