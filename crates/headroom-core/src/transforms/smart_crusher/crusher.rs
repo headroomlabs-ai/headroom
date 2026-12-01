@@ -33,6 +33,7 @@
 //! Python side, locking byte-equal output. The TOIN/CCR/feedback
 //! integration ports happen later (Stage 3c.2 follow-ups).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -41,8 +42,8 @@ use super::analyzer::SmartAnalyzer;
 use super::builder::SmartCrusherBuilder;
 use super::classifier::{classify_array, ArrayType};
 use super::compaction::{
-    ccr_hashes, classify_cell, emit_opaque_ccr_marker, try_parse_json_container, CellClass,
-    ClassifyConfig, CompactConfig, Compaction, CompactionStage,
+    classify_cell, emit_opaque_ccr_marker, try_parse_json_container, CellClass, ClassifyConfig,
+    CompactConfig, Compaction, CompactionStage,
 };
 use super::config::SmartCrusherConfig;
 use super::crushers::{compute_k_split, crush_number_array, crush_string_array};
@@ -61,23 +62,22 @@ use crate::transforms::anchor_selector::AnchorSelector;
 struct StagedCcrWrites(std::sync::Mutex<std::collections::HashMap<String, String>>);
 
 impl StagedCcrWrites {
-    /// Store the blobs `rendered` references, and only those (a column
-    /// settled back to JSON stages blobs it does not use). False when
-    /// the store cannot hold them all at once, checked before writing,
-    /// or when any of them is not retrievable afterwards (a re-stored
-    /// hash keeps its old place in the eviction order): the render must
-    /// not ship then.
-    fn commit(&self, store: &dyn CcrStore, rendered: &str) -> bool {
-        let wanted = ccr_hashes(rendered);
-        if store.capacity().is_some_and(|cap| wanted.len() > cap) {
+    /// Store the blobs in `wanted` (the shipped compaction's
+    /// [`Compaction::opaque_hashes`]), and only those: a column settled
+    /// back to JSON stages blobs the render does not use. Checks the
+    /// whole set before writing anything: false when one was never
+    /// staged or the store cannot hold them all at once. Writes in sorted
+    /// order, so the outcome does not depend on iteration order, then
+    /// false when any is not retrievable (a re-stored hash keeps its old
+    /// place in the eviction order). On false the render must not ship.
+    fn commit(&self, store: &dyn CcrStore, wanted: &BTreeSet<&str>) -> bool {
+        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let fits = !store.capacity().is_some_and(|cap| wanted.len() > cap);
+        if !fits || !wanted.iter().all(|hash| writes.contains_key(*hash)) {
             return false;
         }
-        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        for hash in &wanted {
-            let Some(payload) = writes.get(*hash) else {
-                return false; // a marker this render did not stage
-            };
-            store.put(hash, payload);
+        for hash in wanted {
+            store.put(hash, &writes[*hash]);
         }
         wanted.iter().all(|hash| store.get(hash).is_some())
     }
@@ -985,7 +985,9 @@ impl SmartCrusher {
                 // Every marker the render ships must be retrievable; a
                 // render the store cannot back falls through below.
                 let label = label.filter(|_| match (&staged, &self.ccr_store) {
-                    (Some(staged), Some(store)) => staged.commit(store.as_ref(), &rendered),
+                    (Some(staged), Some(store)) => {
+                        staged.commit(store.as_ref(), &c.opaque_hashes())
+                    }
                     _ => true,
                 });
                 if let Some(label) = label {
@@ -2508,8 +2510,10 @@ mod tests {
             "{}",
             result.strategy_info
         );
-        for text in result.compacted.iter().chain([&result.dropped_summary]) {
-            for hash in marker_hashes(text) {
+        // The lossy fallback's own `<<ccr:HASH N_rows_offloaded>>` is
+        // stored by the runtime, not here; only the render's blobs are.
+        if let Some(text) = &result.compacted {
+            for hash in referenced_hashes(text) {
                 assert!(store.get(&hash).is_some(), "dead marker {hash} in {text}");
             }
         }
@@ -2548,6 +2552,87 @@ mod tests {
             referenced.len(),
             "{table}"
         );
+    }
+
+    /// Blob hashes a render references, as `<<ccr:HASH,...>>` text
+    /// markers or as structured `{"_ccr": HASH}` cells (json formatter).
+    fn referenced_hashes(text: &str) -> Vec<String> {
+        let upto = |rest: &str, end: char| rest.split(end).next().unwrap_or("").to_string();
+        let markers = text.split("<<ccr:").skip(1).map(|r| upto(r, ','));
+        let cells = text.split(r#""_ccr":""#).skip(1).map(|r| upto(r, '"'));
+        markers.chain(cells).collect()
+    }
+
+    #[test]
+    fn every_blob_a_structured_render_references_is_stored() {
+        for format in ["json", "markdown-kv"] {
+            let rows: Vec<Value> = (0..12)
+                .map(|i| {
+                    json!({"id": i, "status": "ok",
+                           "blob": format!("{i}{}", "x".repeat(300)),
+                           "rec": [{"k": 1, "blob": format!("{i}{}", "y".repeat(300))},
+                                   {"k": 2, "blob": format!("{i}{}", "z".repeat(300))}]})
+                })
+                .collect();
+            let crusher = SmartCrusher::with_compaction_format(
+                SmartCrusherConfig {
+                    lossless_min_savings_ratio: 0.0,
+                    ..SmartCrusherConfig::default()
+                },
+                format,
+            )
+            .unwrap();
+            let result = crusher.crush_array(&rows, "", 1.0);
+            let text = result.compacted.expect("the render ships");
+            let hashes = referenced_hashes(&text);
+            assert!(!hashes.is_empty(), "{format}: {text}");
+            let store = crusher.ccr_store().unwrap();
+            for hash in hashes {
+                assert!(store.get(&hash).is_some(), "{format}: dead {hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn marker_text_in_a_quoted_cell_is_data_not_a_reference() {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({"line": i, "blob": format!("{i}{}", "x".repeat(300)),
+                       "note": "Previous result: <<ccr:deadbeefcafe,string,300B>>"})
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(
+            result.strategy_info.starts_with("ccr_backed:"),
+            "{}",
+            result.strategy_info
+        );
+        let store = crusher.ccr_store().unwrap();
+        assert_eq!(store.len(), 10, "only the ten real blobs are stored");
+    }
+
+    #[test]
+    fn admission_does_not_depend_on_write_order() {
+        // A store of two holding a (oldest) and b; a render needs a and
+        // c. Whether both survive must not depend on hash-set iteration
+        // order, which differs per set.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let outcomes: std::collections::HashSet<bool> = (0..32)
+            .map(|_| {
+                let store = InMemoryCcrStore::with_capacity_and_ttl(2, DEFAULT_TTL);
+                store.put("a1", "A");
+                store.put("b1", "B");
+                let staged = StagedCcrWrites::default();
+                staged.put("a1", "A");
+                staged.put("c1", "C");
+                staged.commit(&store, &BTreeSet::from(["a1", "c1"]))
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "admission varied with write order");
     }
 
     #[test]
