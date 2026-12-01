@@ -350,9 +350,12 @@ fn cell_from_value(
         CellClass::JsonArray => {
             // Recurse if the inner array is array-of-objects; else scalar.
             if let Value::Array(items) = v {
+                // A table cell keeps one key order for all its rows; rows
+                // that disagree stay a literal JSON array, which does.
                 if nesting < MAX_TABLE_NESTING
                     && items.len() >= 2
                     && items.iter().all(|i| matches!(i, Value::Object(_)))
+                    && merged_key_order(items).is_some()
                 {
                     return CellValue::Nested(Box::new(compact_inner(
                         items,
@@ -823,6 +826,19 @@ mod tests {
                 assert_eq!(schema.fields[1].type_tag, "json");
                 assert!(matches!(&rows[0].0[1], CellValue::Scalar(Value::Array(_))));
             }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_rows_that_disagree_on_key_order_stay_json() {
+        let rec: Value = serde_json::from_str(r#"[{"b":1,"c":2},{"c":3,"b":4}]"#).unwrap();
+        let items = vec![
+            json!({"id": 1, "rec": rec.clone()}),
+            json!({"id": 2, "rec": rec}),
+        ];
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, .. } => assert_eq!(schema.fields[1].type_tag, "json"),
             other => panic!("expected Table, got {other:?}"),
         }
     }
