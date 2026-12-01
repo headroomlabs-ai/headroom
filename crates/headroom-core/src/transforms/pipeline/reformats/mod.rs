@@ -6,16 +6,19 @@
 //! CCR involvement; no marker emission.
 //!
 //! Exactly reversible (each verifies its own inverse before returning):
-//! [`LineRuns`], [`SearchHeading`], [`PathHeading`]. A normalisation
-//! whose contract is "the terminal-visible text is identical":
-//! [`TerminalText`].
+//! [`LineRuns`], [`SearchHeading`], [`PathHeading`].
+//!
+//! Not lossless, kept apart from the folds above: [`TerminalCleanup`]
+//! removes colour codes from command output (the terminal-visible text
+//! is identical, the bytes are not). Callers run it only on a known
+//! non-read shell command and never in byte-exact mode.
 
 pub mod json_minifier;
 pub mod line_runs;
 pub mod log_template;
 pub mod path_heading;
 pub mod search_heading;
-pub mod terminal_text;
+pub mod terminal_cleanup;
 mod text_lines;
 
 use super::traits::ReformatTransform;
@@ -26,7 +29,7 @@ pub use line_runs::LineRuns;
 pub use log_template::LogTemplate;
 pub use path_heading::PathHeading;
 pub use search_heading::SearchHeading;
-pub use terminal_text::TerminalText;
+pub use terminal_cleanup::TerminalCleanup;
 
 /// Strategies whose output carries everything the input did (the
 /// [`lossless_pass`] steps, [`csv_schema_table`] and `json_minifier`), so
@@ -34,7 +37,6 @@ pub use terminal_text::TerminalText;
 /// needs no CCR retrieval marker.
 pub const LOSSLESS_STRATEGIES: &[&str] = &[
     "json_minifier",
-    "terminal_text",
     "line_runs",
     "path_heading",
     "search_heading",
@@ -76,35 +78,26 @@ pub fn csv_schema_table(text: &str) -> Option<String> {
     .then_some(rendered)
 }
 
-/// What the lossless reformats made of one block.
-#[derive(Debug, Default)]
-pub struct LosslessPass {
-    /// The terminal-visible text, when it differs from the input.
-    pub normalized: Option<String>,
-    /// The smallest lossless rewrite (normalised, then folded) and the
-    /// strategy of its last step; `None` when nothing applied.
-    pub best: Option<(String, &'static str)>,
-}
-
-/// Run every lossless reformat that fits `content_type`, in a fixed
-/// order: [`TerminalText`], then the exact folds [`PathHeading`],
-/// [`SearchHeading`], [`LineRuns`], each on the previous step's output.
-/// Every fold verifies its own inverse, so the chain inverts by undoing
-/// the steps in reverse. Deterministic: same input, same bytes.
-pub fn lossless_pass(text: &str, content_type: ContentType) -> LosslessPass {
-    let fits = |t: &dyn ReformatTransform| t.applies_to().contains(&content_type);
-    let normalized = fits(&TerminalText)
-        .then(|| TerminalText.normalize(text))
-        .flatten();
-    let mut best = normalized.clone().map(|n| (n, TerminalText.name()));
+/// The smallest exact rewrite of `text` and the strategy of its last
+/// step, or `None` when nothing applied. Runs the folds that fit
+/// `content_type` in a fixed order, [`PathHeading`], [`SearchHeading`],
+/// [`LineRuns`], each on the previous step's output. Every fold verifies
+/// its own inverse, so the chain inverts by undoing the steps in reverse.
+/// Deterministic: same input, same bytes. [`TerminalCleanup`] is not
+/// part of it.
+pub fn lossless_pass(text: &str, content_type: ContentType) -> Option<(String, &'static str)> {
     let folds: [&dyn ReformatTransform; 3] = [&PathHeading, &SearchHeading, &LineRuns];
-    for fold in folds.into_iter().filter(|f| fits(*f)) {
+    let mut best: Option<(String, &'static str)> = None;
+    for fold in folds
+        .into_iter()
+        .filter(|f| f.applies_to().contains(&content_type))
+    {
         let input = best.as_ref().map_or(text, |(s, _)| s.as_str());
         if let Ok(out) = fold.apply(input) {
             best = Some((out.output, fold.name()));
         }
     }
-    LosslessPass { normalized, best }
+    best
 }
 
 #[cfg(test)]
@@ -124,27 +117,27 @@ mod tests {
     }
 
     #[test]
-    fn chains_normalisation_and_folds() {
+    fn folds_repeated_lines_and_keeps_colour_codes() {
         let line = "\x1b[33mwarning: unused variable `x`\x1b[0m";
         let text = format!("{line}\n{line}\n{line}\n{line}\n");
-        let pass = lossless_pass(&text, ContentType::BuildOutput);
         assert_eq!(
-            pass.normalized.as_deref(),
-            Some("warning: unused variable `x`\n".repeat(4).as_str())
+            lossless_pass(&text, ContentType::BuildOutput),
+            Some((format!("{line}\n... (repeated 4 times)\n"), "line_runs"))
         );
+    }
+
+    #[test]
+    fn terminal_cleanup_is_not_a_lossless_strategy() {
+        assert!(!LOSSLESS_STRATEGIES.contains(&TerminalCleanup.name()));
         assert_eq!(
-            pass.best,
-            Some((
-                "warning: unused variable `x`\n... (repeated 4 times)\n".to_string(),
-                "line_runs"
-            ))
+            lossless_pass("\x1b[1mok\x1b[0m\n", ContentType::BuildOutput),
+            None
         );
     }
 
     #[test]
     fn source_code_is_left_alone() {
-        let text = "\x1b[1mfn main() {}\x1b[0m\n";
-        let pass = lossless_pass(text, ContentType::SourceCode);
-        assert!(pass.normalized.is_none() && pass.best.is_none());
+        let text = "fn main() {}\nfn main() {}\nfn main() {}\n";
+        assert_eq!(lossless_pass(text, ContentType::SourceCode), None);
     }
 }

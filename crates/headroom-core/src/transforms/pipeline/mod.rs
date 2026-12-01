@@ -56,9 +56,10 @@
 //!   emits `[Template Tn: ...] (Nx)` + variant table; the exact
 //!   original is recoverable only through CCR when an offload runs
 //!   after the reformat.
-//! - [`reformats::TerminalText`] — drops what a terminal never shows
-//!   (colour, titles, `\r` progress redraws); contract: the
-//!   terminal-visible text is identical.
+//! - [`reformats::TerminalCleanup`] — terminal cleanup, not lossless:
+//!   drops what a terminal never shows (colour, titles, cursor toggles)
+//!   from command output; a bare `\r` declines. Never run on file reads
+//!   or in byte-exact mode.
 //! - [`reformats::LineRuns`], [`reformats::SearchHeading`],
 //!   [`reformats::PathHeading`] — exact, self-verified folds (identical
 //!   line runs, grep rows under their file/directory, path listings under
@@ -104,7 +105,7 @@ pub use config::{
 pub use offloads::{DiffNoise, DiffOffload, JsonOffload, LogOffload, ProseFieldOffload};
 pub use orchestrator::{CompressionPipeline, CompressionPipelineBuilder, PipelineResult};
 pub use reformats::{
-    JsonMinifier, LineRuns, LogTemplate, PathHeading, SearchHeading, TerminalText,
+    JsonMinifier, LineRuns, LogTemplate, PathHeading, SearchHeading, TerminalCleanup,
 };
 pub use traits::{
     CompressionContext, OffloadOutput, OffloadTransform, ReformatOutput, ReformatTransform,

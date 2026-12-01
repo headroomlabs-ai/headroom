@@ -8,7 +8,7 @@
 //! `compact_lossless` runs the whole pass the Rust live zone runs.
 
 use headroom_core::transforms::pipeline::reformats::{
-    csv_schema_table, line_runs, lossless_pass, search_heading as search, TerminalText,
+    csv_schema_table, line_runs, lossless_pass, search_heading as search, TerminalCleanup,
     STRATEGY_CSV_SCHEMA,
 };
 use headroom_core::transforms::ContentType;
@@ -35,7 +35,7 @@ fn compact_lossless(
         let best = if ct == ContentType::JsonArray {
             csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA))
         } else {
-            lossless_pass(text, ct).best
+            lossless_pass(text, ct)
         };
         match best {
             Some((out, strategy)) => (out, Some(strategy)),
@@ -45,10 +45,10 @@ fn compact_lossless(
 }
 
 /// The terminal-visible text, or `None` when it equals the input or holds
-/// an effect `TerminalText` does not model.
+/// an effect `TerminalCleanup` does not model.
 #[pyfunction]
 fn lossless_terminal_text(py: Python<'_>, text: PyBackedStr) -> Option<String> {
-    py.detach(|| TerminalText.normalize(&text))
+    py.detach(|| TerminalCleanup.normalize(&text))
 }
 
 #[pyfunction]
