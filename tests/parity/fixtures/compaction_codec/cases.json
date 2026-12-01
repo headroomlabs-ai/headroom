@@ -1022,6 +1022,27 @@
   "expected": null
  },
  {
+  "name": "handwritten/json_string_wrapped",
+  "input": null,
+  "render": "\"[1]{x:int}\\n7\\n\"",
+  "lossless": null,
+  "expected": "[{\"x\":7}]"
+ },
+ {
+  "name": "handwritten/json_string_wrapped_twice",
+  "input": null,
+  "render": "\"\\\"[1]{x:int}\\\\n7\\\\n\\\"\"",
+  "lossless": null,
+  "expected": null
+ },
+ {
+  "name": "handwritten/json_string_wrapped_escaped_marker",
+  "input": null,
+  "render": "\"[1]{x:string}\\n\\u003c<ccr:abc>>\\n\"",
+  "lossless": null,
+  "expected": null
+ },
+ {
   "name": "handwritten/table_cell_bare",
   "input": null,
   "render": "[1+]{t:table}\nx\n",

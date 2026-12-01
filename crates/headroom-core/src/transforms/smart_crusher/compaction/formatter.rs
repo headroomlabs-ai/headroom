@@ -41,6 +41,7 @@
 //! the text encodes, or nothing; never a partial or guessed value.
 //!
 //! ```text
+//! text     = render / json-string     ; a JSON string whose value is a render
 //! render   = table / buckets
 //! table    = header LF legend{K} record{N}
 //! header   = "[" N ["+"] "]{" [column *("," column)] "}" [" __dict:" K]

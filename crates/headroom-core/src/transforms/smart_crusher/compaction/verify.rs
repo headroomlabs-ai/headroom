@@ -101,6 +101,17 @@ fn decode_inner(text: &str, ccr: Option<CcrResolver<'_>>) -> Option<Vec<Value>> 
     if text.len() > MAX_TEXT_BYTES {
         return None;
     }
+    // A render never starts with `"`; text that does is read as one JSON
+    // string wrapping a render (how tool results store one), and every
+    // check below applies to the unwrapped text.
+    if text.starts_with('"') {
+        let inner: String = serde_json::from_str(text).ok()?;
+        return decode_render(&inner, ccr);
+    }
+    decode_render(text, ccr)
+}
+
+fn decode_render(text: &str, ccr: Option<CcrResolver<'_>>) -> Option<Vec<Value>> {
     // serde_json reads these keys as numbers or raw values, Python as
     // object keys; the two decoders could not agree on such text.
     if text.contains(super::unique_keys::SERDE_PRIVATE_PREFIX) {
@@ -819,6 +830,16 @@ mod tests {
             None,
             "mark without a table column"
         );
+    }
+
+    #[test]
+    fn one_json_string_wrapper_is_peeled_and_checked() {
+        let wrapped = serde_json::to_string("[1]{x:int}\n7\n").unwrap();
+        assert_eq!(decode(&wrapped), Some(vec![json!({"x": 7})]));
+        // The checks apply to the unwrapped text, where escapes are gone.
+        assert_eq!(decode(r#""[1]{x:string}\n\u003c<ccr:abc>>\n""#), None);
+        let twice = serde_json::to_string(&wrapped).unwrap();
+        assert_eq!(decode(&twice), None);
     }
 
     #[test]

@@ -258,6 +258,9 @@ HANDWRITTEN = {
     "table_cell": '[1+]{t:table}\n"[2]{x:int}\n1\n2\n"\n',
     "table_cell_unmarked": '[1]{t:table}\n"[2]{x:int}\n1\n2\n"\n',
     "mark_without_table": "[1+]{x:int}\n1\n",
+    "json_string_wrapped": json.dumps("[1]{x:int}\n7\n"),
+    "json_string_wrapped_twice": json.dumps(json.dumps("[1]{x:int}\n7\n")),
+    "json_string_wrapped_escaped_marker": '"[1]{x:string}\\n\\u003c<ccr:abc>>\\n"',
     "table_cell_bare": "[1+]{t:table}\nx\n",
     "table_cell_trailing": '[1+]{t:table}\n"[1]{x:int}\n1\nextra"\n',
     "table_cell_depth_4": '[1+]{t:table}\n"[1+]{t:table}\n""[1+]{t:table}\n""""[1+]{t:table}\n'

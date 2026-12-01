@@ -96,7 +96,7 @@ def _peel(text: str) -> str:
     it re-serializes the compacted block as a JSON string, so the stored content
     is ``"[N]{...}\\n..."`` (leading quote, escaped newlines) rather than the
     bare block. A render never starts with ``"``, so peeling is unambiguous;
-    it is a convenience outside the grammar.
+    the grammar's ``text`` rule allows one such wrapper, in both decoders.
     """
     if text[:1] == '"':
         try:
@@ -464,6 +464,8 @@ class _Decoder:
 
 
 def _decode(text: str) -> list[dict[str, Any]] | None:
+    if len(text) > MAX_TEXT_BYTES:  # never fewer bytes than characters
+        return None
     try:
         size = len(text.encode("utf-8"))
     except UnicodeEncodeError:  # lone surrogates: not text a render can hold
@@ -485,7 +487,7 @@ def expand_compacted(text: str) -> list[dict[str, Any]] | None:
     form whose meaning cannot be established (see the module doc). A
     JSON-string-wrapped render is accepted. Never raises.
     """
-    if not isinstance(text, str):
+    if not isinstance(text, str) or len(text) > MAX_TEXT_BYTES:
         return None
     return _decode(_peel(text))
 
