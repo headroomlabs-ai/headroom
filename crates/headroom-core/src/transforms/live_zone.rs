@@ -1885,18 +1885,35 @@ mod tests {
     }
 
     /// Every block of a request shares the request's Kompress deadline: with
-    /// the request started an hour ago, no block may start a fresh deadline
-    /// and compress. Deterministic: no real deadline is still open after an
-    /// hour, whatever the inference speed. Needs the model; a host without
-    /// it (or whose model failed its canary) has nothing to check.
+    /// a request that started longer ago than the deadline, no block may
+    /// start a fresh deadline and compress. Deterministic: the request start
+    /// is derived from the deadline the loaded instance actually enforces
+    /// (read once per process, so the test cannot pin it), not from
+    /// inference speed. Skips, saying why, where the check cannot run: no
+    /// model, a failed canary, the deadline disabled or too short for the
+    /// control, or the plain-text arm switched off.
     #[cfg(feature = "ml")]
     #[test]
     fn blocks_of_an_expired_request_are_not_compressed() {
         let _guard = crate::test_support::env_lock();
+        let skip = |why: &str| eprintln!("NOTE: skipped, {why}; nothing to check.");
         if !warm_live_zone_compressors() {
-            eprintln!("NOTE: Kompress not loaded on this host; nothing to check.");
-            return;
+            return skip("Kompress is not loaded and enabled on this host");
         }
+        if arm_disabled(ContentType::PlainText) {
+            return skip("HEADROOM_LIVE_ZONE_DISABLE_ARMS turns off the plain-text arm");
+        }
+        let Some(deadline) = kompress_cached().and_then(Kompress::request_deadline) else {
+            return skip("HEADROOM_COMPRESSION_DEADLINE_MS disables the request deadline");
+        };
+        if deadline < std::time::Duration::from_secs(5) {
+            return skip("the request deadline is too short for the fresh-request control");
+        }
+        let Some(expired_start) =
+            Instant::now().checked_sub(deadline + std::time::Duration::from_secs(1))
+        else {
+            return skip("the request deadline reaches back before this process's clock");
+        };
         let prose = |round: usize| {
             (0..60)
                 .map(|i| {
@@ -1931,9 +1948,8 @@ mod tests {
             compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, Instant::now()).unwrap();
         assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
 
-        let hour_ago = Instant::now() - std::time::Duration::from_secs(3600);
         let expired =
-            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, hour_ago).unwrap();
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, expired_start).unwrap();
         assert_eq!(
             compressed(&expired),
             0,
