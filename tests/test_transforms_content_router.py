@@ -3174,3 +3174,61 @@ def test_embedded_json_mixed_tool_output_preserves_every_record(
             assert recovered == rows
         else:
             assert output == content
+
+
+_WEAK_FOLD_HTML = (
+    "<!DOCTYPE html>\n<html><head><title>Release guide</title></head><body>\n"
+    + "\n".join(
+        f'<li><a href="/docs/section-{i}" class="nav-link nav-item-{i}">Section {i}</a></li>'
+        for i in range(40)
+    )
+    + "\n"
+    + '<div class="spacer"></div>\n' * 4
+    + "<article><h1>Release guide</h1>\n"
+    + "\n".join(
+        f"<p>Paragraph {i} explains how the release pipeline handles stage {i}.</p>"
+        for i in range(12)
+    )
+    + "\n</article></body></html>\n"
+)
+
+
+def test_unmarked_html_extraction_does_not_displace_the_fold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A weak lossless fold competes with the lossy compressor in STAGE 0.
+
+    An unmarked HTML extraction is smaller, but tool output rejects it with
+    markers on (#1307); winning on tokens alone lost the fold too.
+    """
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    extractor, seen = _stub_html_extractor("Release guide. Stages one to twelve.")
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+    folded, label = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+    assert label is not None and len(folded) > len(_WEAK_FOLD_HTML) / 2
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "render_page", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _WEAK_FOLD_HTML}],
+        },
+    ]
+    result = router.apply(
+        messages,
+        _ChurnTokenizer(),
+        compress_user_messages=True,
+        protect_recent=0,
+        protect_analysis_context=False,
+    )
+
+    assert seen, "extractor never ran: routing did not reach the HTML strategy"
+    assert result.messages[1]["content"][0]["content"] == folded

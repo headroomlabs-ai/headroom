@@ -5235,7 +5235,16 @@ class ContentRouter(Transform):
                     _allow_embedded=False,
                     _lossless_stage=False,
                 )
-                if lossy[1] <= fold_result[1] * (1 - self._lossy_min_extra_savings):
+                # With markers on, tool output rejects an unmarked lossy result
+                # of these strategies (#1307), so it must not displace the fold.
+                unrecoverable = (
+                    self.config.ccr_inject_marker
+                    and strategy in self.LOSSY_UNMARKED_STRATEGIES
+                    and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
+                )
+                if not unrecoverable and lossy[1] <= fold_result[1] * (
+                    1 - self._lossy_min_extra_savings
+                ):
                     self._record_to_toin(
                         strategy=strategy,
                         content=content,
