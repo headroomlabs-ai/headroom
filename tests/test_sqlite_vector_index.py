@@ -230,6 +230,31 @@ class TestSQLiteVectorIndex:
         assert results[0].memory.session_id == "session1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["user_id", "session_id", "agent_id"])
+    async def test_scope_is_applied_before_nearest_neighbor_limit(self, index, field):
+        query = np.zeros(384, dtype=np.float32)
+        query[0] = 1
+        weaker_match = query * 0.8
+        weaker_match[1] = 0.6
+        scope = {"user_id": "dev", "session_id": "work", "agent_id": "editor"}
+        for i in range(12):
+            await index.index(
+                Memory(
+                    content=f"Closer result {i}",
+                    embedding=query,
+                    **{**scope, field: "other"},
+                )
+            )
+        expected = Memory(content="Result in scope", embedding=weaker_match, **scope)
+        await index.index(expected)
+
+        results = await index.search(VectorFilter(query_vector=query, top_k=1, **scope))
+
+        assert [result.memory.id for result in results] == [expected.id]
+        unscoped = await index.search(VectorFilter(query_vector=query, top_k=1))
+        assert unscoped[0].memory.id != expected.id
+
+    @pytest.mark.asyncio
     async def test_min_similarity_filter(self, index):
         """Test minimum similarity threshold."""
         np.random.seed(42)

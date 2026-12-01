@@ -709,6 +709,23 @@ class SQLiteVectorIndex:
                 f"index dimension {self._dimension}"
             )
 
+        # Restrict the candidate rowids inside the vec0 query so nearer
+        # out-of-scope vectors cannot consume the candidate limit.
+        conditions: list[str] = []
+        scope_values: list[str] = []
+        for condition, value in (
+            ("user_id = ?", filter.user_id),
+            ("session_id = ?", filter.session_id),
+            ("agent_id = ?", filter.agent_id),
+        ):
+            if value is not None:
+                conditions.append(condition)
+                scope_values.append(value)
+        scope_clause = ""
+        if conditions:
+            where = " AND ".join(conditions)
+            scope_clause = f"AND rowid IN (SELECT rowid FROM vec_metadata WHERE {where})"
+
         with self._lock:
             with self._get_conn() as conn:
                 # sqlite-vec returns distance (lower = more similar for L2)
@@ -723,7 +740,7 @@ class SQLiteVectorIndex:
                 # sqlite-vec requires 'k = ?' constraint
                 # Use subquery to get KNN results first, then join with metadata
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT
                         knn.rowid,
                         knn.distance,
@@ -742,11 +759,12 @@ class SQLiteVectorIndex:
                         FROM vec_embeddings
                         WHERE embedding MATCH ?
                           AND k = ?
+                          {scope_clause}
                     ) knn
                     JOIN vec_metadata m ON knn.rowid = m.rowid
                     ORDER BY knn.distance
                     """,
-                    (self._serialize_f32(query_vector), k_with_buffer),
+                    (self._serialize_f32(query_vector), k_with_buffer, *scope_values),
                 ).fetchall()
 
                 results: list[VectorSearchResult] = []
