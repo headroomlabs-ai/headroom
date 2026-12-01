@@ -897,9 +897,17 @@ mod prefilter {
     }
 }
 
+/// True when `sample` has a real PHP open tag: `<?php` opening the file or a
+/// line, not `<?php` quoted inside other code (`const tag = "<?php";`).
+fn has_php_open_tag(sample: &str) -> bool {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| regex::Regex::new(r"(?m)^\x{feff}?<\?php(?:\s|$)").expect("valid regex"))
+        .is_match(sample)
+}
+
 /// A recognized language without a linked grammar whose marker settles the
-/// question: a `<?php` open tag, a C# `using X;` directive or auto-property
-/// (`get; set;`), or a bash/sh/zsh shebang.
+/// question: a real `<?php` open tag, a C# `using X;` directive or
+/// auto-property (`get; set;`), or a bash/sh/zsh shebang.
 fn unambiguous_unlinked_language(
     sample: &str,
     candidates: &[(CodeLanguage, i64)],
@@ -912,7 +920,7 @@ fn unambiguous_unlinked_language(
             .expect("prefilter table covers every unlinked language")
     };
     let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
-    if has(CodeLanguage::Php) && sample.contains("<?php") {
+    if has(CodeLanguage::Php) && has_php_open_tag(sample) {
         return Some(CodeLanguage::Php);
     }
     if has(CodeLanguage::Csharp)
@@ -3021,6 +3029,23 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert_eq!(detect_language(code), (lang, 1.0));
             let r = eager().compress(code);
             assert_eq!((r.language, r.compressed.as_str()), (lang, code));
+        }
+    }
+
+    #[test]
+    fn only_a_real_php_open_tag_settles_detection() {
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        // `<?php` quoted inside JavaScript is not an open tag.
+        for prefix in ["const tag = \"<?php\";\n\n", "const tag = '<?php ';\n\n"] {
+            let js = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+        }
+        // A tag opening the file, or a line after a shebang, is.
+        for prefix in ["<?php\n", "#!/usr/bin/env php\n<?php\n"] {
+            let php = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&php), (CodeLanguage::Php, 1.0), "{prefix}");
         }
     }
 
