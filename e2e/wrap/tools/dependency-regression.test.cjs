@@ -20,7 +20,7 @@ if (process.argv[2] === '--serve') {
   const test = require('node:test');
   const assert = require('node:assert/strict');
   const http = require('node:http');
-  const { fork } = require('node:child_process');
+  const { fork, spawnSync } = require('node:child_process');
 
   // Bundled copies npm does not let overrides reach, so the npm pin itself has
   // to carry the fix. 12.2.2 is the first release that does.
@@ -68,23 +68,21 @@ if (process.argv[2] === '--serve') {
     const fromOpenclaw = createRequire(
       path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'),
     );
-    const { Minimatch } = fromOpenclaw('minimatch');
-    const { partsMatch } = Minimatch.prototype;
-    assert.equal(typeof partsMatch, 'function', 'minimatch internals changed: rewrite this check');
-    let calls = 0;
-    Minimatch.prototype.partsMatch = function countedPartsMatch(...args) {
-      calls++;
-      return partsMatch.apply(this, args);
-    };
-    try {
-      // Each `**/../x/y` doubles the expanded pattern parts: 4096 here.
+    // Exercise public behavior in a bounded child process. Patched minimatch
+    // uses private methods, so instrumenting partsMatch no longer works.
+    const result = spawnSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict');
+      const { Minimatch } = require(process.argv[1]);
       const mm = new Minimatch('**/../x/y/'.repeat(12) + 'z', { optimizationLevel: 2 });
       assert.equal(mm.match('x/y/'.repeat(12) + 'z'), true);
-    } finally {
-      Minimatch.prototype.partsMatch = partsMatch;
-    }
-    // minimatch 10.2.6 compares every pair of parts: 8,386,560 calls.
-    assert.ok(calls < 100000, `${calls} pairwise part comparisons`);
+      assert.equal(mm.match('x/y/'.repeat(12) + 'not-z'), false);
+      assert.throws(
+        () => new Minimatch('**/../x/y/'.repeat(16) + 'z', { optimizationLevel: 2 }),
+        { name: 'RangeError', message: /too many patterns/ },
+      );
+    `, fromOpenclaw.resolve('minimatch')], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.error, undefined, `glob expansion exceeded its time bound: ${result.error}`);
+    assert.equal(result.status, 0, result.stderr);
   });
 
   test('unsupported charset with invalid gzip leaves the Express process healthy', async (t) => {
