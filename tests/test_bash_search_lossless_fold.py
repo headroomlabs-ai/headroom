@@ -216,6 +216,30 @@ def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, toke
 
 
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("command", ["grep record app.log", "cat app.log"])
+@pytest.mark.parametrize("row", _PREFIXED_CLOCKS.values(), ids=_PREFIXED_CLOCKS)
+def test_a_ready_kompress_that_keeps_every_word_does_not_displace_the_fold(
+    row, command, ccr, tokenizer, monkeypatch
+):
+    # With Kompress loaded, the relevance split sends the low-relevance records
+    # through it. A Kompress pass that keeps every word (here it drops only the
+    # final newline) saves less than the search fold, so the fold must ship.
+    from headroom.transforms import kompress_compressor as kc
+
+    def keep_every_word(self, content, *args, **kwargs):
+        kept = content.rstrip("\n")
+        return kc.KompressResult(kept, content, len(content), len(kept), 1.0)
+
+    monkeypatch.setattr(kc.KompressCompressor, "is_ready", lambda self: True)
+    monkeypatch.setattr(kc.KompressCompressor, "compress", keep_every_word)
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route(command, text, ccr, tokenizer)
+    assert any(t.endswith(":lossless_search") for t in transforms), transforms
+    assert search_unheading(out, clocks=True) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 @pytest.mark.parametrize("path", ["results,14", "my notes 14", "ts=14", "x[14"])
 def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(path, ccr, tokenizer):
     # Every other match looks like the rest of a clock (`ts=14:30:10 items`).
