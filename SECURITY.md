@@ -125,8 +125,9 @@ host, and what the local admin surface does and does not allow. The summary:
   (one call is one turn). The same three switches turn it off, and it goes to the same
   endpoint. Every value in it is a count, an estimated token total, or a name from a list
   fixed in `headroom/telemetry/turns.py`:
-  - `layout`, `n`, `dropped`, `compared`: the row layout version, turns described, turns
-    that could not be read, and turns whose forwarded body was compared with the client's.
+  - `layout`, `n`, `dropped`, `skipped`, `compared`: the row layout version, turns
+    described, turns that could not be read, turns there was no forwarded body to read
+    (or one too large to), and turns whose forwarded body was compared with the client's.
   - `context`: estimated tokens by part of the request (`system`, `tool_defs`, `text`,
     `tool_use`, `tool_result`, `thinking`, `opaque`), and `media_blocks`, a count.
   - `hist.tool_calls`, `hist.new_results`: tool calls answered and tool results received

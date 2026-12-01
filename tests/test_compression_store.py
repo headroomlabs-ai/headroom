@@ -173,6 +173,35 @@ def test_strategy_of_reads_an_expired_entry_without_deleting_it():
     assert store.strategy_of("0" * 24) is None
 
 
+def test_strategy_of_does_not_hold_up_a_request_storing_an_entry():
+    """Telemetry reads strategies from its own thread. A slow backend read
+    there (a network round trip, on Redis) must not stall the request path."""
+    reading, release = threading.Event(), threading.Event()
+
+    class SlowRead(InMemoryBackend):
+        def get(self, hash_key: str) -> Any:
+            if hash_key == asked:
+                reading.set()
+                release.wait(5)
+            return super().get(hash_key)
+
+    asked = "0" * 24
+    store = CompressionStore(backend=SlowRead())
+    reader = threading.Thread(target=store.strategy_of, args=(asked,))
+    reader.start()
+    try:
+        assert reading.wait(5)
+        stored = threading.Thread(
+            target=store.store, kwargs={"original": "payload", "compressed": "p"}
+        )
+        stored.start()
+        stored.join(2)
+        assert not stored.is_alive(), "store() waited for a telemetry read"
+    finally:
+        release.set()
+        reader.join(5)
+
+
 # =============================================================================
 # Fixtures
 # =============================================================================

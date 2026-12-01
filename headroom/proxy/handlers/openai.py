@@ -6529,7 +6529,17 @@ class OpenAIHandlerMixin:
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
-        begin_turn(tags, dialect="openai_responses", inbound=original_body_bytes, model=model)
+        begin_turn(
+            tags,
+            dialect="openai_responses",
+            inbound=original_body_bytes,
+            model=model,
+            # The outcome carries a conversation key only for a turn whose
+            # savings are booked against one.
+            conversation=turn_conversation_key(
+                body, session_id=_responses_session_header(request.headers)
+            ),
+        )
         client = classify_client(headers)
 
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound

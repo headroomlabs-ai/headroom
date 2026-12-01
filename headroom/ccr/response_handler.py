@@ -70,6 +70,16 @@ def _openai_message_extras(message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _note_served(calls: list[CCRToolCall], results: list[Any], client_calls: int) -> None:
+    """Tell turn telemetry which retrievals found their content.
+
+    A hash that has expired or was never stored was asked for, not served.
+    """
+    for call, result in zip(calls, results, strict=True):
+        if result.success:
+            note_server_retrieval(call.hash_key, client_calls)
+
+
 @dataclass
 class CCRToolResult:
     """Result of handling a CCR tool call."""
@@ -148,11 +158,10 @@ class CCRResponseHandler:
         ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
         if not ccr_calls:
             return []
-        for call in ccr_calls:
-            note_server_retrieval(call.hash_key, client_calls)
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
         results = [self._execute_retrieval(call) for call in ccr_calls]
+        _note_served(ccr_calls, results, client_calls)
         message = self._create_tool_result_message(results, "anthropic")
         return list(message.get("content", []))
 
@@ -560,9 +569,8 @@ class CCRResponseHandler:
             logger.info(f"CCR: Handling {len(ccr_calls)} retrieval(s) in round {rounds}")
 
             # Execute all CCR retrievals
-            for call in ccr_calls:
-                note_server_retrieval(call.hash_key, len(other_calls))
             results = [self._execute_retrieval(call) for call in ccr_calls]
+            _note_served(ccr_calls, results, len(other_calls))
 
             # Log retrieval stats
             total_items = sum(r.items_retrieved for r in results)

@@ -563,6 +563,80 @@ def test_a_request_survives_a_body_the_reader_rejects(beacon, monkeypatch, caplo
     assert CANARY not in caplog.text.lower()
 
 
+def _begin(body: bytes = b'{"messages": []}', **kwargs: Any) -> turn_telemetry.TurnCapture:
+    tags: dict[str, Any] = {}
+    turn_telemetry.begin_turn(tags, dialect="anthropic", inbound=body, model="m", **kwargs)
+    return tags[T.TURN_TAG]
+
+
+def test_a_request_nothing_was_forwarded_for_is_skipped_not_dropped(beacon, monkeypatch):
+    """A response-cache hit or a translated backend sends no body through the
+    forwarder, and a body past the read limit is not read. Neither is a
+    failure to describe a turn, which is what `dropped` counts."""
+    never_forwarded = _begin()
+    read = _begin()
+    read.note_forwarded_body(b'{"messages": []}')
+    monkeypatch.setattr(turn_telemetry, "COMPRESSION_BODY_MAX_BYTES", 8)
+    oversized = _begin()
+    oversized.note_forwarded_body(b'{"messages": []}')
+    turn_telemetry.drain()
+
+    assert (never_forwarded.skipped, oversized.skipped, read.skipped) == (True, True, False)
+    assert never_forwarded.observation(()) is None and read.observation(()) is not None
+
+
+def test_queued_reads_are_bounded_by_the_bytes_they_hold(beacon, monkeypatch):
+    """Eight queued reads of 16 MB bodies would pin a quarter of a gigabyte
+    behind a stalled reader. The bytes are budgeted, not only the jobs."""
+    import headroom._core as core
+
+    release = threading.Event()
+    real = core.turn_features
+
+    def stalled(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, Any]:
+        release.wait(5)
+        return real(inbound, outbound, dialect)
+
+    monkeypatch.setattr(core, "turn_features", stalled)
+    body = b'{"messages": [' + b" " * 1000 + b"]}"
+    monkeypatch.setattr(turn_telemetry, "MAX_PENDING_BYTES", 2 * len(body))
+    captures = [_begin(body) for _ in range(4)]
+    for capture in captures:
+        capture.note_forwarded_body(body)
+    release.set()
+    turn_telemetry.drain()
+
+    described = [capture.observation(()) is not None for capture in captures]
+    assert described == [True, True, False, False]
+    assert not any(capture.skipped for capture in captures)
+
+
+def test_retrievals_served_in_one_request_are_kept_to_a_bound(beacon):
+    capture = _begin()
+    for index in range(500):
+        capture.note_server_retrieval(f"{index:024x}", 0)
+    capture.note_forwarded_body(b'{"messages": []}')
+    turn_telemetry.drain()
+
+    assert len(capture.observation(()).server_retrievals) == turn_telemetry.MAX_SERVER_RETRIEVALS
+
+
+def test_a_responses_turn_keeps_its_conversation_when_no_savings_are_booked(beacon):
+    """The outcome names a conversation only for a turn whose savings are
+    booked against one. A short turn that changes nothing still belongs to
+    its conversation, or its idle gap and retrieval lag are lost."""
+    client = proxy(Provider())
+    body = {"model": "gpt-4o", "input": [{"role": "user", "content": "hi"}]}
+    for _ in range(2):
+        response = client.post(
+            "/v1/responses", headers={**OPENAI, "session_id": "thread-1"}, json=body
+        )
+        assert response.status_code == 200, response.text
+
+    gap = session_event()["turns"]["gap"]
+    assert sum(gap["hits"]) + sum(gap["misses"]) == 1
+
+
 # ---------------------------------------------------------------------------
 # the Worker's fixture
 # ---------------------------------------------------------------------------

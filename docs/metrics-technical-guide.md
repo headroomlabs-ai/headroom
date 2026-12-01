@@ -299,7 +299,8 @@ The section is read from the request body the client sent and the body the proxy
 |---|---|
 | `layout` | Version of the row layout below. |
 | `n` | Turns described. |
-| `dropped` | Turns captured but not described: the body was not read before the response finished, could not be parsed, was over 16 MB or 100,000 elements, or did not go upstream through the HTTP forwarder (a translated backend). |
+| `dropped` | Turns the proxy set out to describe and could not: the body was not read before the response finished, could not be parsed, had more than 100,000 elements, or the reader's queue was full. |
+| `skipped` | Turns it did not set out to describe: no body went upstream through the HTTP forwarder (the response cache answered, or a translated backend did), or the body was over 16 MB. A request the proxy refuses or hands to its plain passthrough before it is parsed is in neither count; `session.turns` minus `n`, `dropped` and `skipped` is those and the paths that capture nothing. |
 | `compared` | Turns whose forwarded body was compared with the client's. `folds` covers these. |
 | `context.system` · `.tool_defs` · `.text` · `.tool_use` · `.tool_result` · `.thinking` · `.opaque` | Estimated tokens in the forwarded request, by what they are: system prompt, tool definitions, user and assistant prose, tool call names and arguments, tool output, visible thinking, and opaque payloads the client must send back (thinking signatures, encrypted reasoning). |
 | `context.media_blocks` | Images, documents and other parts with no text to estimate. A count. |
@@ -328,14 +329,14 @@ A row is a string of dot-separated integers, in the order named by `rows.fields`
 | `family` | Model family: 0 other, 1 opus, 2 sonnet, 3 haiku, 4 fable, 5 mythos, 6 gpt, 7 gemini. |
 | `harness` | The harness that sent the turn, from the same fixed list `client_usage` uses: 0 one outside the list, 1 none identified, then 2 aider, 3 anthropic_cli, 4 antigravity, 5 claude, 6 claude_code, 7 claude_vscode, 8 codex, 9 copilot, 10 cursor, 11 droid, 12 grok_build, 13 omp, 14 openclaw, 15 opencode, 16 strands, 17 zed. |
 | `stop` | Stop reason: 0 unknown, 1 end_turn, 2 tool_use, 3 max_tokens, 4 stop_sequence, 5 pause_turn, 6 refusal, 7 other. |
-| `kind` | 0 served from the response cache, 1 upstream 5xx, 2 4xx, 3 passed through, 4 compression saved nothing, 5 compression saved tokens, 6 nothing to compress. |
-| `gap` | 0 for a conversation's first turn, else 1 + the `gap.edges_s` bucket of the idle time before it. |
+| `kind` | 0 served from the response cache (never sampled: those turns are in `skipped`), 1 upstream 5xx, 2 4xx, 3 passed through, 4 compression saved nothing, 5 compression saved tokens, 6 nothing to compress. |
+| `gap` | 0 for a conversation's first turn, else 1 + the `gap.edges_s` bucket of the idle time before it, from the previous response to this request's arrival. |
 | `miss` | Cache miss cause: 0 none, 1 ttl_expiry, 2 prefix_change, 3 unknown. |
 | `uncached` · `cache_read` · `cache_write` · `output` | Buckets of the provider-reported token counts. |
 | `system` · `tool_defs` · `text` · `tool_use` · `tool_result` · `thinking` · `opaque` | Buckets of the estimated context tokens, as in `context`. |
 | `msgs` | Bucket of the number of messages in the request. |
 | `tool_calls` | Tool calls in the assistant turn this request answers, at most 31. |
-| `tool` | Their category when they share one (0 other, 1 mcp, 2 retrieve, 3 read, 4 bash, 5 grep, 6 glob, 7 edit, 8 write, 9 web_fetch, 10 web_search, 11 task, 12 todo), 13 when mixed. |
+| `tool` | Their category when they share one (0 other, 1 mcp, 2 retrieve, 3 read, 4 bash, 5 grep, 6 glob, 7 edit, 8 write, 9 web_fetch, 10 web_search, 11 task, 12 todo), 99 when mixed. |
 | `new_results` | Tool results that arrived with this request, at most 31. |
 | `results_in` · `results_out` | Buckets of their estimated tokens as received and as forwarded. |
 | `lossy_folds` | New results that were cut, at most 31. |

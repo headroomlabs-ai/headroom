@@ -79,6 +79,9 @@ def _example_turns() -> list[Any]:
 class _ExampleTurn:
     """Stands in for the proxy's capture of one request."""
 
+    skipped = False
+    conversation = None
+
     def __init__(self, observation: Any) -> None:
         self._observation = observation
 

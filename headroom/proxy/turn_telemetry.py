@@ -14,7 +14,9 @@ background thread, after the forwarded bytes are known and while the provider
 is answering. Nothing here runs on the request path beyond creating the
 capture and queueing that job. The beacon picks the result up when the outcome
 is folded; a turn whose job has not finished by then is counted as dropped,
-never waited for.
+never waited for. A request no body was forwarded for (a response-cache hit, a
+translated backend) or whose body is past the read limit is counted as
+skipped: there was nothing to describe, which is not a failure to.
 
 Every entry point is a no-op when the beacon is off.
 """
@@ -41,11 +43,16 @@ from headroom.telemetry.turns import (
 
 logger = logging.getLogger(__name__)
 
-# Jobs allowed to wait. Each one pins two request bodies in memory until it
-# runs, so a stalled worker must shed turns rather than queue them.
+# Jobs allowed to wait, and the request bytes they may pin between them until
+# they run: a stalled worker must shed turns rather than queue them. The byte
+# budget is two of the largest bodies read, each with its forwarded copy.
 MAX_PENDING = 8
-# Markers one turn may ask the compression store about.
-MAX_STORE_LOOKUPS = 64
+MAX_PENDING_BYTES = 4 * COMPRESSION_BODY_MAX_BYTES
+# Markers one turn may ask the compression store about. Each is a backend
+# read that decodes the stored entry.
+MAX_STORE_LOOKUPS = 8
+# Retrievals the proxy serves inside one request that a turn reports.
+MAX_SERVER_RETRIEVALS = 16
 
 # `FoldKind` in crates/headroom-core/src/turn_features.rs.
 _UNCHANGED, _RETRIEVABLE = 0, 1
@@ -56,28 +63,35 @@ _current: contextvars.ContextVar[TurnCapture | None] = contextvars.ContextVar(
 _lock = threading.Lock()
 _executor: ThreadPoolExecutor | None = None
 _pending = 0
+_pending_bytes = 0
 
 
-def _submit(job: Any) -> Future[Any] | None:
-    """Queue `job` on the telemetry thread, or return None when it is full."""
-    global _executor, _pending
+def _submit(job: Any, size: int) -> Future[Any] | None:
+    """Queue `job`, which holds `size` bytes of request bodies until it has run.
+
+    Returns None when the telemetry thread already has as many jobs or as
+    many bytes waiting as it may.
+    """
+    global _executor, _pending, _pending_bytes
     with _lock:
-        if _pending >= MAX_PENDING:
+        if _pending >= MAX_PENDING or _pending_bytes + size > MAX_PENDING_BYTES:
             return None
         if _executor is None:
             _executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="headroom-turn-telemetry"
             )
         _pending += 1
+        _pending_bytes += size
         executor = _executor
 
     def run() -> Any:
-        global _pending
+        global _pending, _pending_bytes
         try:
             return job()
         finally:
             with _lock:
                 _pending -= 1
+                _pending_bytes -= size
 
     # The request's context goes with the job: the compression store it reads
     # can be request-scoped.
@@ -110,9 +124,19 @@ class TurnCapture:
         "_future",
         "_inbound",
         "_server_retrievals",
+        "conversation",
+        "skipped",
     )
 
-    def __init__(self, *, dialect: str, inbound: bytes, family: str) -> None:
+    def __init__(
+        self, *, dialect: str, inbound: bytes, family: str, conversation: str | None = None
+    ) -> None:
+        # The conversation this request belongs to, when the handler knows it
+        # apart from the key its outcome books savings under. In memory only.
+        self.conversation = conversation
+        # True until a body the reader takes is forwarded: the beacon counts
+        # such a request as skipped, not as one it failed to describe.
+        self.skipped = True
         self._dialect = dialect
         self._family = family
         self._inbound: bytes | None = inbound
@@ -134,11 +158,14 @@ class TurnCapture:
         # image data, and the scan is linear in its size.
         if max(len(inbound), len(outbound)) > COMPRESSION_BODY_MAX_BYTES:
             return
+        self.skipped = False
         dialect = self._dialect
-        self._future = _submit(lambda: _read_request(inbound, outbound, dialect))
+        size = len(inbound) + (0 if outbound is inbound else len(outbound))
+        self._future = _submit(lambda: _read_request(inbound, outbound, dialect), size)
 
     def note_server_retrieval(self, marker: str, client_calls: int) -> None:
-        self._server_retrievals.append((marker, client_calls))
+        if len(self._server_retrievals) < MAX_SERVER_RETRIEVALS:
+            self._server_retrievals.append((marker, client_calls))
 
     def note_cache_miss(self, reason: str) -> None:
         self._cache_miss = reason if reason in CACHE_MISS_REASONS else "unknown"
@@ -220,20 +247,31 @@ def _read_request(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, An
 
 
 def begin_turn(
-    tags: MutableMapping[str, Any], *, dialect: str, inbound: bytes | None, model: Any
+    tags: MutableMapping[str, Any],
+    *,
+    dialect: str,
+    inbound: bytes | None,
+    model: Any,
+    conversation: str | None = None,
 ) -> None:
     """Start capturing this request for the beacon. No-op when it is off.
 
     `dialect` is the wire format of the body: ``anthropic``, ``openai_chat`` or
     ``openai_responses``. `tags` is the request's tag dict, which carries the
-    capture to the outcome funnel.
+    capture to the outcome funnel. `conversation` names the request's
+    conversation when the outcome's own key would not.
     """
     from headroom.proxy.output_savings_policy import model_family
     from headroom.telemetry.beacon import is_beacon_enabled
 
     if inbound is None or not is_beacon_enabled():
         return
-    capture = TurnCapture(dialect=dialect, inbound=inbound, family=model_family(str(model or "")))
+    capture = TurnCapture(
+        dialect=dialect,
+        inbound=inbound,
+        family=model_family(str(model or "")),
+        conversation=conversation,
+    )
     tags[TURN_TAG] = capture
     _current.set(capture)
 
