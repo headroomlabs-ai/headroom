@@ -176,6 +176,31 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     let (read_large, _) = run_command("cat install.log", &text);
     assert!(read_large.unwrap_or_else(|| text.clone()).contains('\x1b'));
 
+    //    A tool_use id shared by a build command and a Read call: the result
+    //    cannot be tied to the build, so it keeps its bytes.
+    let shared_id = body_of(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "cargo build"}},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "test.log"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": small},
+            ]},
+        ],
+    }));
+    let (shared_out, _) = dispatch(&shared_id, 2, &InMemoryCcrStore::new());
+    assert_eq!(shared_out.as_deref().unwrap_or(small), small);
+
+    //    A filter stage that reads a file, or an unlisted subcommand: no cleanup.
+    for command in ["cargo build | grep x a.py", "cargo run", "make show"] {
+        let (out, _) = run_command(command, small);
+        assert_eq!(out.as_deref().unwrap_or(small), small, "{command}");
+    }
+
     //    Byte-exact mode: no terminal cleanup, even for a build command.
     std::env::set_var("HEADROOM_LOSSLESS", "1");
     let (exact_small, _) = run_command("cargo test", small);
