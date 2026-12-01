@@ -137,6 +137,7 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
             continue
 
         for ops in timeline.values():
+            ops[:] = [op for op in ops if op[0] not in rejected]
             ops.sort(key=lambda t: t[0])
             for epos, turn, kind, _size in ops:
                 if kind != "edit":
@@ -159,9 +160,7 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                 continue
             r.big_reads += 1
             r.big_read_bytes += size
-            later = [
-                t for p, t, _, _ in timeline[fp] if (t > rturn or p > seen) and p not in rejected
-            ]
+            later = [t for p, t, _, _ in timeline[fp] if t > rturn or p > seen]
             if later:
                 next_touch_gaps.append(min(later) - rturn)
             else:

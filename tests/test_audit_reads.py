@@ -226,8 +226,10 @@ class TestMaturationSim:
         lines = [
             _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
             _block("m1", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
-            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
-            _line("user", [_tool_result("e1", "ok")]),
+            _line(
+                "user",
+                [_tool_result("r1", "x" * (MATURE_FLOOR + 100)), _tool_result("e1", "ok")],
+            ),
         ]
         root = _session(tmp_path, lines)
         r = simulate_maturation(root)
@@ -270,6 +272,36 @@ class TestMaturationSim:
         assert r.never_touched_again == 0
         assert r.next_touch_p50 == 1
         assert audit_reads(root).stale_calls == 1
+
+    @pytest.mark.parametrize(
+        ("name", "inp", "result", "is_error"),
+        [
+            ("Bash", {"command": "pwd"}, "ok", False),
+            (
+                "Edit",
+                {"file_path": "/x/foo.py"},
+                "<tool_use_error>String to replace not found in file</tool_use_error>",
+                True,
+            ),
+        ],
+    )
+    def test_rejected_edit_is_not_a_touch(self, tmp_path, name, inp, result, is_error):
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
+            _block("m2", _tool_use("b1", "Bash", {"command": "ls"})),
+            _line("user", [_tool_result("b1", "ok")]),
+            _block("m3", _tool_use("t1", name, inp)),
+            _line("user", [_tool_result("t1", result, is_error=is_error)]),
+            _block("m4", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("e1", "ok")]),
+        ]
+        r = simulate_maturation(_session(tmp_path, lines))
+        assert r.edits_with_prior_read == 1
+        assert r.next_touch_p50 == 3
+        assert r.at_risk_edits == {1: 1, 2: 1, 3: 0, 5: 0, 10: 0, 25: 0}
 
     def test_render_runs(self, transcript_dir):
         from headroom.audit.maturation import render_sim_text, simulate_maturation
