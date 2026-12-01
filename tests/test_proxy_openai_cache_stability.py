@@ -57,7 +57,7 @@ class _FakePrefixTracker:
 def _make_proxy_client(**config_overrides) -> TestClient:  # noqa: ANN003
     config = ProxyConfig(
         optimize=False,
-        cache_enabled=False,
+        cache_enabled=config_overrides.pop("cache_enabled", False),
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
         log_requests=False,
@@ -1420,3 +1420,66 @@ def test_cache_mode_respects_requested_history_trim(
         assert response.status_code == 200
 
     assert captured == [expected]
+
+
+def test_response_cache_partitions_normalized_history_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "content": "old response"},
+        {"role": "user", "content": "recent request"},
+        {"role": "assistant", "content": "recent response"},
+        {"role": "user", "content": "live request"},
+    ]
+    captured = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        captured.append(messages)
+        reply = _provider_reply(request).json()
+        reply["choices"][0]["message"]["content"] = f"forwarded-{len(messages)}"
+        return httpx.Response(200, json=reply)
+
+    cases = [
+        ("0", False, 2),
+        ("00", False, 2),
+        (None, False, 6),
+        ("invalid", False, 6),
+        ("-1", False, 6),
+        ("1", False, 4),
+        ("+01", False, 4),
+        ("0", True, 6),
+    ]
+    with _make_proxy_client(cache_enabled=True) as client:
+        proxy = client.app.state.proxy
+        proxy.config.optimize = True
+        proxy.config.mode = "cache"
+        _install_tracker(proxy, _FakePrefixTracker(0))
+        proxy.openai_pipeline.apply = _compress_unfrozen_tool_results
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        for limit, bypass, expected_count in cases:
+            headers = {"authorization": "Bearer test-key"}
+            if limit is not None:
+                headers["x-headroom-keep-last-turns"] = limit
+            if bypass:
+                headers["x-headroom-bypass"] = "true"
+            response = client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "gpt-4o-mini", "messages": history},
+            )
+            assert response.status_code == 200
+            assert (
+                response.json()["choices"][0]["message"]["content"] == f"forwarded-{expected_count}"
+            )
+
+    assert captured == [
+        [history[0], history[-1]],
+        history,
+        [history[0], *history[3:]],
+    ]
