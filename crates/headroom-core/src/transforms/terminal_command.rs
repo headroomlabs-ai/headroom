@@ -11,7 +11,8 @@
 //! The rule is an allowlist of (program, subcommand) pairs, kept small on
 //! purpose: `cargo build`, `npm test`, `pytest`, ... Anything else (an
 //! unknown program or subcommand, `run`/`exec`, a read, search or diff,
-//! a subshell, a quoted or computed word, a `<` redirect) gets no cleanup.
+//! a subshell, a quoted or computed word, a glob, a `<` redirect, a `make`
+//! goal outside the build set) gets no cleanup.
 //! A false "no" only leaves colour in place; a false "yes" could change a
 //! file's bytes. Python's router calls [`command_allows_cleanup`] through
 //! PyO3, so both languages share this one rule; the shared cases live in
@@ -114,9 +115,7 @@ fn build_run(program: &str, args: &[&str]) -> bool {
         "ruff" => one_of(&["check", "format"]),
         "pip" | "pip3" | "poetry" => one_of(&["install"]),
         "uv" => sub == Some("sync") || (sub == Some("pip") && operands.next() == Some("install")),
-        // No target, or a known build target: a recipe like `make show`
-        // could print anything.
-        "make" => sub.is_none() || one_of(&["build", "all", "test", "check", "lint"]),
+        "make" => make_run(args),
         "gradle" | "gradlew" => one_of(&["build", "test", "check", "assemble"]),
         "mvn" => one_of(&["compile", "test", "package", "verify", "install"]),
         "dotnet" => one_of(&["build", "test", "restore"]),
@@ -125,6 +124,24 @@ fn build_run(program: &str, args: &[&str]) -> bool {
         | "nox" => true,
         _ => false,
     }
+}
+
+/// `make` with no goal or only known build goals, and only flags that take
+/// no separate argument. Make runs every goal it is given, so one recipe
+/// like `show` in `make test show` could print a file; and a flag such as
+/// `-f other.mk` or `-C dir` changes which recipes run, so it declines.
+fn make_run(args: &[&str]) -> bool {
+    const GOALS: [&str; 5] = ["build", "all", "test", "check", "lint"];
+    args.iter().all(|a| match a.strip_prefix('-') {
+        Some(flag) => {
+            matches!(flag, "k" | "s" | "B" | "-keep-going" | "-silent")
+                || flag
+                    .strip_prefix('j')
+                    .is_some_and(|n| n.is_empty() || is_count(n))
+                || flag.strip_prefix("-jobs=").is_some_and(is_count)
+        }
+        None => GOALS.contains(a),
+    })
 }
 
 /// A later pipeline stage that reads only its stdin: `head` / `tail`
@@ -183,11 +200,15 @@ fn is_assignment(word: &str) -> bool {
 
 /// Split a shell string into commands (on `;`, `&&`, `||`, `&`, newline),
 /// each a list of pipeline stages (on `|`, `|&`). `None` when the string
-/// holds quotes, escapes, substitutions, subshells, an input redirect or a
-/// here-doc: a quoted separator, a computed program name or a file fed on
-/// stdin is not read here, so the caller declines.
+/// holds quotes, escapes, substitutions, subshells, an input redirect, a
+/// here-doc or a glob: a quoted separator, a computed program name, a file
+/// fed on stdin or a pattern the shell expands into file names (`grep
+/// warn*` can run as `grep warning warnings.log`) is not read here, so the
+/// caller declines.
 fn split_commands(command: &str) -> Option<Vec<Vec<String>>> {
-    if command.contains(['\'', '"', '\\', '`', '(', ')', '{', '}', '$', '<']) {
+    if command.contains([
+        '\'', '"', '\\', '`', '(', ')', '{', '}', '$', '<', '*', '?', '[', ']', '~',
+    ]) {
         return None;
     }
     let mut commands = Vec::new();
