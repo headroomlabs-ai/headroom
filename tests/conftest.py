@@ -134,8 +134,13 @@ def _scrub_developer_copilot_tokens(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(scope="session")
+def _ccr_store_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("ccr-store")
+
+
 @pytest.fixture(autouse=True)
-def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
+def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory, _ccr_store_dir):
     for key in list(os.environ):
         if key.startswith("HEADROOM_"):
             monkeypatch.delenv(key, raising=False)
@@ -149,6 +154,10 @@ def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
     # which tests assert stays empty when nothing is persisted.
     cache_dir = tmp_path_factory.mktemp("compression-cache")
     monkeypatch.setenv("HEADROOM_COMPRESSION_CACHE_PATH", str(cache_dir / "compression_cache.db"))
+    # The CCR retrieval store defaults to the developer's ~/.headroom/ccr_store.db,
+    # and reset_compression_store() empties it, wiping a live proxy's entries.
+    # One file per session: the global store outlives a single test.
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", str(_ccr_store_dir / "ccr_store.db"))
     # The scrub also deletes the HEADROOM_HARD_WATCHDOG_SECS=0 opt-out CI sets
     # (#3845), so every test that enters the proxy lifespan armed the 90s
     # production watchdog inside pytest; it hard-exits the process with code 1
