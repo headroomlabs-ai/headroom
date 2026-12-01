@@ -401,19 +401,11 @@ class _Decoder:
         self, s: str, i: int, cols: list[_Column], nesting: int
     ) -> tuple[dict[str, Any], int]:
         record: dict[str, Any] = {}
-        if not cols:
-            if not s.startswith("\n", i):
-                raise _Reject
-            return record, i + 1
-        last = len(cols) - 1
-        for n, col in enumerate(cols):
-            quoted, text, i = _cell(s, i)
+        cells, i = _raw_record(s, i, len(cols))
+        for (quoted, text), col in zip(cells, cols):
             present, value = self.value(quoted, text, col, nesting)
             if present:
                 _assign(record, col.path, value)
-            if not s.startswith("\n" if n == last else ",", i):
-                raise _Reject
-            i += 1
         return record, i
 
     def value(self, quoted: bool, text: str, col: _Column, nesting: int) -> tuple[bool, Any]:
@@ -462,6 +454,23 @@ class _Decoder:
                 raise _Reject
             return True, rows
         raise _Reject
+
+
+def _raw_record(s: str, i: int, n_cols: int) -> tuple[list[tuple[bool, str]], int]:
+    """The ``(quoted, text)`` cells of one record at ``s[i:]`` and the index
+    after its LF; a record with no columns is a lone LF."""
+    if not n_cols:
+        if not s.startswith("\n", i):
+            raise _Reject
+        return [], i + 1
+    cells = []
+    for n in range(n_cols):
+        quoted, text, i = _cell(s, i)
+        cells.append((quoted, text))
+        if not s.startswith("\n" if n == n_cols - 1 else ",", i):
+            raise _Reject
+        i += 1
+    return cells, i
 
 
 def _decode(text: str) -> list[dict[str, Any]] | None:
@@ -513,13 +522,7 @@ def _raw_table(text: str) -> tuple[str, list[_Column], list[list[tuple[bool, str
             return None
         rows = []
         for _ in range(n_rows):
-            cells = []
-            for n, _col in enumerate(cols):
-                quoted, value, i = _cell(text, i)
-                cells.append((quoted, value))
-                if not text.startswith("\n" if n == len(cols) - 1 else ",", i):
-                    return None
-                i += 1
+            cells, i = _raw_record(text, i, len(cols))
             rows.append(cells)
     except _Reject:
         return None
