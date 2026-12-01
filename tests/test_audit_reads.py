@@ -19,8 +19,8 @@ def _tool_use(tc_id: str, name: str, inp: dict) -> dict:
     return {"type": "tool_use", "id": tc_id, "name": name, "input": inp}
 
 
-def _tool_result(tc_id: str, text: str) -> dict:
-    return {"type": "tool_result", "tool_use_id": tc_id, "content": text}
+def _tool_result(tc_id: str, text: str, **extra) -> dict:
+    return {"type": "tool_result", "tool_use_id": tc_id, "content": text, **extra}
 
 
 def _block(msg_id: str, block: dict) -> str:
@@ -221,16 +221,54 @@ class TestMaturationSim:
         assert audit_reads(root).stale_calls == 0
 
     def test_read_and_edit_batched_in_one_turn(self, tmp_path):
-        from headroom.audit.maturation import simulate_maturation
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
 
         lines = [
             _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
             _block("m1", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
-            _line("user", [_tool_result("r1", CONTENT)]),
+            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
             _line("user", [_tool_result("e1", "ok")]),
         ]
         root = _session(tmp_path, lines)
-        assert simulate_maturation(root).edits_with_prior_read == 1
+        r = simulate_maturation(root)
+        assert r.edits_with_prior_read == 1
+        assert r.never_touched_again == 1
+        assert audit_reads(root).stale_calls == 0
+
+    @pytest.mark.parametrize(
+        ("result", "is_error", "stale"),
+        [
+            ("ok", False, 1),
+            ("<tool_use_error>String to replace not found in file</tool_use_error>", True, 0),
+            ("Interrupted: it may have partially or fully completed.", True, 1),
+        ],
+    )
+    def test_edit_in_next_turn(self, tmp_path, result, is_error, stale):
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
+            _block("m2", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("e1", result, is_error=is_error)]),
+        ]
+        root = _session(tmp_path, lines)
+        assert audit_reads(root).stale_calls == stale
+        assert simulate_maturation(root).never_touched_again == 1 - stale
+
+    def test_read_result_logged_after_later_turns(self, tmp_path):
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
+
+        lines = [
+            _block("m1", _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _block("m2", _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+            _block("m3", _tool_use("b1", "Bash", {"command": "ls"})),
+            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
+        ]
+        root = _session(tmp_path, lines)
+        r = simulate_maturation(root)
+        assert r.never_touched_again == 0
+        assert r.next_touch_p50 == 1
         assert audit_reads(root).stale_calls == 1
 
     def test_render_runs(self, transcript_dir):

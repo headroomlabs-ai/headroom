@@ -40,6 +40,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from headroom.transforms.read_lifecycle import _rejected_before_running
+
 MIN_SIZE = 512  # matches ReadLifecycleConfig.min_size_bytes
 _LINE_NUM_RE = re.compile(r"^\s*\d+\t", re.M)
 
@@ -158,11 +160,13 @@ class _Agg:
 
 def _audit_session(path: Path, agg: _Agg) -> None:
     r = agg.report
-    tool_meta: dict[str, tuple[str, dict, int]] = {}
+    tool_meta: dict[str, tuple[str, dict, int, int]] = {}
     file_reads: dict[str, list[tuple[str, str]]] = defaultdict(list)
     file_writes: dict[str, list[str]] = defaultdict(list)
-    read_events: list[tuple[str, int, int, int, bool]] = []  # (file, size, pos, at, deduped)
-    edit_files_at: list[tuple[int, str]] = []
+    # (file, size, call turn, calls so far, at, deduped)
+    read_events: list[tuple[str, int, int, int, int, bool]] = []
+    edit_files_at: list[tuple[int, int, str]] = []
+    rejected: set[int] = set()
     assistant_idx = 0
     calls = 0
     assistant_ids: set[str | None] = set()
@@ -202,10 +206,10 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                         calls += 1
                         name = b.get("name", "")
                         inp = b.get("input") or {}
-                        tool_meta[b.get("id", "")] = (name, inp, calls)
+                        tool_meta[b.get("id", "")] = (name, inp, calls, assistant_idx)
                         fp = inp.get("file_path") or inp.get("path") or ""
                         if name in _MUTATING_TOOLS and fp:
-                            edit_files_at.append((calls, fp))
+                            edit_files_at.append((calls, assistant_idx, fp))
                             if name == "Write":
                                 file_writes[fp].append(str(inp.get("content", "")))
 
@@ -214,7 +218,10 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                     if not (isinstance(b, dict) and b.get("type") == "tool_result"):
                         continue
                     tid = b.get("tool_use_id", "")
-                    name, inp, pos = tool_meta.get(tid, ("", {}, 0))
+                    name, inp, pos, turn = tool_meta.get(tid, ("", {}, 0, 0))
+                    if name in _MUTATING_TOOLS and b.get("is_error"):
+                        if _rejected_before_running(b.get("content")):
+                            rejected.add(pos)
                     text = _block_text(b.get("content"))
                     size = len(text.encode("utf-8", errors="replace"))
                     agg.tool_bytes[name or "unknown"] += size
@@ -255,17 +262,21 @@ def _audit_session(path: Path, agg: _Agg) -> None:
                             r.write_readback_calls += 1
                     if fp:
                         file_reads[fp].append((h, text))
-                    read_events.append((fp, size, pos, assistant_idx, deduped))
+                    read_events.append((fp, size, turn, calls, assistant_idx, deduped))
 
-    for fp, size, pos, at, deduped in read_events:
+    for fp, size, turn, seen, at, deduped in read_events:
         if size >= MIN_SIZE and fp and not deduped:
-            if any(epos > pos and ef == fp for epos, ef in edit_files_at):
+            # An edit in a later reply, or later in this one once the result is back.
+            if any(
+                ef == fp and (t > turn or p > seen) and p not in rejected
+                for p, t, ef in edit_files_at
+            ):
                 r.stale_bytes += size
                 r.stale_calls += 1
         agg.residency.append(max(0, assistant_idx - at))
 
     per_file: dict[str, int] = defaultdict(int)
-    for fp, _, _, _, _ in read_events:
+    for fp, *_ in read_events:
         if fp:
             per_file[fp] += 1
     if per_file:
