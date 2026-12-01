@@ -1902,21 +1902,47 @@ impl<'a> Ctx<'a> {
         names.iter().any(|n| root_functions.contains(n))
     }
 
-    /// Identifiers evaluated when `node` is defined: everything except the
-    /// bodies of functions (which run when called).
+    /// Identifiers *used* when `node` is defined: decorators, bases and
+    /// keywords, class-body statements, parameter defaults and annotations.
+    /// Function bodies (run when called) and names being bound (a def or
+    /// class name, a parameter, the target of a plain assignment, all of
+    /// which live in the class namespace) are not uses.
     fn definition_time_names(&self, node: Node, out: &mut std::collections::HashSet<&'a str>) {
-        if node.kind() == "identifier" {
+        let kind = node.kind();
+        if kind == "identifier" {
             out.insert(self.node_text(node));
             return;
         }
-        let deferred = if self.lang.is_function(node.kind()) {
-            node.child_by_field_name("body").map(|b| b.id())
-        } else {
-            None
+        // Names bound here, not used.
+        if matches!(kind, "list_splat_pattern" | "dictionary_splat_pattern") {
+            return;
+        }
+        let skipped: Vec<usize> = match kind {
+            "function_definition" | "class_definition" => ["name", "body"]
+                .into_iter()
+                .filter(|f| kind == "function_definition" || *f == "name")
+                .filter_map(|f| node.child_by_field_name(f))
+                .map(|n| n.id())
+                .collect(),
+            "default_parameter" | "typed_default_parameter" => node
+                .child_by_field_name("name")
+                .map(|n| n.id())
+                .into_iter()
+                .collect(),
+            "assignment" => node
+                .child_by_field_name("left")
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| n.id())
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
         };
         let mut cursor = node.walk();
-        for c in node.children(&mut cursor) {
-            if Some(c.id()) != deferred {
+        for (i, c) in node.children(&mut cursor).enumerate() {
+            // A bare parameter name, or the name of a typed parameter.
+            let parameter_name = c.kind() == "identifier"
+                && (kind == "parameters" || (kind == "typed_parameter" && i == 0));
+            if !parameter_name && !skipped.contains(&c.id()) {
                 self.definition_time_names(c, out);
             }
         }
@@ -3108,6 +3134,24 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // before `register` exists.
         let code = format!(
             "def register(cls):\n    return cls\n\n# Public handlers\n\n@register\nclass Handler:\n    pass\n\n{}",
+            long_python_fn("helper")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        // A method, parameter or class attribute that merely shares an
+        // earlier function's name is a binding in the class namespace, not
+        // a use, so the module still compresses.
+        let code = format!(
+            "def register(cls):\n    return cls\n\nclass Handler:\n    register = 1\n\n    \
+             def register(self, register=None):\n        return register\n\n{}",
+            long_python_fn("helper")
+        );
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_ne!(r.compressed, code);
+        // A default value naming it is a use.
+        let code = format!(
+            "def register(cls):\n    return cls\n\nclass Handler:\n    \
+             def run(self, hook=register):\n        return hook\n\n{}",
             long_python_fn("helper")
         );
         let r = eager().compress_with(&code, Some("python"), "");
