@@ -440,6 +440,7 @@ if (dir) {
   full.install = { age_days: 12, container: false, ci: false };
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
   full.turns.miss = [{ reason: 'ttl_expiry', n: 1 }];
+  full.turns.skipped = 3;
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
   const store = async (body, resource = resourceAttrs) => {
@@ -493,7 +494,12 @@ if (dir) {
   injected.turns.retrieval.by[0].hash = '0f0f0f0f0f0f0f0f0f0f0f0f';
   injected.turns.rows.data.push('2.2.see_attached.1', 'src/app.py', '1.2e3', '1.-2', '');
   injected.turns.rows.retrieval_data.push('customer 4411');
-  injected.turns.rows.fields = 'family.stop.My Project';
+  // Slug-shaped, so a shape check would store each of these.
+  injected.turns.rows.fields = 'family.acme_payroll_migration.harness';
+  injected.turns.folds.push({ class: 'acme_customer_x', n: 1, tokens_in: 2, tokens_out: 1 });
+  injected.turns.retrieval.by.push({ class: 'acme_customer_x', n: 1 });
+  injected.turns.miss.push({ reason: 'acme_customer_x', n: 1 });
+  injected.turns.stop.push({ reason: 'acme_customer_x', n: 1 });
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
@@ -507,6 +513,10 @@ if (dir) {
   expected.config.push({ key: 'endpoint' });
   expected.strata.push({ dim: 'arm', n: 1 });
   expected.turns.tools.push({ n: 1 });
+  expected.turns.folds.push({ n: 1, tokens_in: 2, tokens_out: 1 });
+  expected.turns.retrieval.by.push({ n: 1 });
+  expected.turns.miss.push({ n: 1 });
+  expected.turns.stop.push({ n: 1 });
   delete expected.turns.rows.fields;
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');
   assert.equal(badResource['headroom.stack'], undefined, 'non-scalar resource value stored');

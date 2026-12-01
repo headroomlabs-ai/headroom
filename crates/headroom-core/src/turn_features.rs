@@ -377,10 +377,19 @@ struct Node<'a> {
     /// OpenAI tool call arguments, a JSON document inside a string.
     #[serde(borrow, default)]
     arguments: Option<&'a RawValue>,
+    /// Responses built-in shell call: the command.
+    #[serde(borrow, default)]
+    action: Option<&'a RawValue>,
+    /// Responses built-in patch call: the diff.
+    #[serde(borrow, default)]
+    operation: Option<&'a RawValue>,
     #[serde(borrow, default)]
     tool_calls: Content<'a>,
     #[serde(borrow, default, deserialize_with = "lenient_node")]
     function: Option<Box<Node<'a>>>,
+    /// Chat Completions before `tool_calls`: one call, on the message.
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    function_call: Option<Box<Node<'a>>>,
 }
 
 /// A `content`-like value: a string, a list of nodes, or nothing usable.
@@ -788,8 +797,9 @@ impl Walk {
                 _ => {
                     self.features.context.text += self.content_text_tokens(&message.content);
                     self.count_media(&message.content);
-                    for call in message.tool_calls.nodes() {
-                        let function = call.function.as_deref();
+                    let calls = message.tool_calls.nodes().iter();
+                    let functions = calls.map(|call| call.function.as_deref());
+                    for function in functions.chain(message.function_call.as_deref().map(Some)) {
                         self.tool_call(
                             function.and_then(|function| function.name.as_deref()),
                             function.and_then(|function| function.arguments),
@@ -822,14 +832,21 @@ impl Walk {
                 || kind.ends_with("_call")
                 || (kind == "message" && item.role.as_deref() == Some("assistant"))
         };
-        // The request ends with the outputs of the last model turn; that turn
-        // is the run of model items just before them.
-        let outputs_start = items.len()
-            - items
-                .iter()
-                .rev()
-                .take_while(|item| is_output(item))
-                .count();
+        // The last model turn is the last run of model items, and the outputs
+        // after it are new, whether or not a user message follows them. A
+        // request that carries no model item (it continues a stored response)
+        // ends with the new outputs.
+        let outputs_start = match items.iter().rposition(is_model_item) {
+            Some(last) => last + 1,
+            None => {
+                items.len()
+                    - items
+                        .iter()
+                        .rev()
+                        .take_while(|item| is_output(item))
+                        .count()
+            }
+        };
         let turn_start = outputs_start
             - items[..outputs_start]
                 .iter()
@@ -853,8 +870,13 @@ impl Walk {
                     "apply_patch_call" => Some("apply_patch"),
                     _ => None,
                 });
-                self.tool_call(name, item.arguments.or(item.input), in_last_turn);
-            } else if kind == "reasoning" {
+                let arguments = item.arguments.or(item.input);
+                self.tool_call(
+                    name,
+                    arguments.or(item.action).or(item.operation),
+                    in_last_turn,
+                );
+            } else if kind == "reasoning" || kind == "compaction" {
                 self.features.context.thinking += self.content_text_tokens(&item.summary);
                 self.features.context.opaque += self.estimate_opt(&item.encrypted_content);
             } else if matches!(item.role.as_deref(), Some("system" | "developer")) {
@@ -1112,6 +1134,72 @@ mod tests {
         assert!(found.context.thinking > 0);
         assert!(found.context.opaque > 0);
         assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn a_responses_request_ending_in_a_user_message_still_finds_the_model_turn() {
+        let found = features(
+            json!({"input": [
+                {"role": "user", "content": "run it"},
+                {"type": "function_call", "name": "shell", "call_id": "c1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+                {"role": "user", "content": "and now explain"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.assistant_index, Some(1));
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.new_results, 1);
+    }
+
+    #[test]
+    fn responses_native_calls_and_compaction_count_their_payloads() {
+        let tokens = |item: serde_json::Value| {
+            features(json!({"input": [item]}), Dialect::OpenAiResponses).context
+        };
+        let command = "cargo test --workspace --no-fail-fast -- --nocapture ".repeat(20);
+        let bare = tokens(json!({"type": "local_shell_call", "call_id": "c1"}));
+        let shell = tokens(json!({"type": "local_shell_call", "call_id": "c1",
+                                  "action": {"type": "exec", "command": [command]}}));
+        let patch = tokens(json!({"type": "apply_patch_call", "call_id": "c1",
+                                  "operation": {"type": "update_file", "diff": command}}));
+        let compaction = tokens(json!({"type": "compaction", "encrypted_content": command}));
+
+        assert!(shell.tool_use > bare.tool_use + 100);
+        assert!(patch.tool_use > 100);
+        assert!(compaction.opaque > 100);
+    }
+
+    #[test]
+    fn a_legacy_chat_function_call_is_a_tool_call() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "fetch it"},
+                {"role": "assistant", "content": null, "function_call": {
+                    "name": "headroom_retrieve", "arguments": "{\"hash\":\"0123456789ab\"}"}},
+                {"role": "function", "name": "headroom_retrieve", "content": "rows"},
+            ]}),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.retrievals, vec!["0123456789ab".to_string()]);
+        assert_eq!(found.new_results, 1);
+    }
+
+    #[test]
+    fn tool_arguments_nested_past_the_parser_depth_limit_do_not_cost_the_turn() {
+        // Arguments are skipped, not parsed, so their depth is not the
+        // reader's concern, for an ordinary call or a retrieval.
+        let deep = format!("{}1{}", "[".repeat(5_000), "]".repeat(5_000));
+        for name in ["Read", "headroom_retrieve"] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"assistant","content":[{{"type":"tool_use","name":"{name}","input":{deep}}}]}}]}}"#
+            );
+            let found = extract(body.as_bytes(), Dialect::AnthropicMessages).expect("body reads");
+            assert_eq!(found.tool_calls, 1);
+        }
     }
 
     #[test]

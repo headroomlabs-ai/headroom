@@ -149,8 +149,10 @@ CACHE_MISS_REASONS = ("none", "ttl_expiry", "prefix_change", "unknown")
 # order: response cache, upstream 5xx, upstream 4xx, passthrough, compressed
 # to no effect, compressed, none of these.
 TURN_KINDS = "cfepzso"
-# `tool` row value for a turn whose calls span more than one category.
-_MIXED_TOOLS = len(TOOL_CATEGORIES)
+_RETRIEVE = TOOL_CATEGORIES.index("retrieve")
+# `tool` row value for a turn whose calls span more than one category. Fixed,
+# and out of the list's reach: the list can grow without changing its meaning.
+_MIXED_TOOLS = 99
 
 # Provider spellings of the same stop reasons.
 _STOP_ALIASES = {
@@ -197,7 +199,7 @@ ROW_FIELDS = (
     "opaque",  # b
     "msgs",  # b: messages in the request
     "tool_calls",  # tool calls in the assistant turn this request answers, max 31
-    "tool",  # e: TOOL_CATEGORIES when every call shares one, else len(TOOL_CATEGORIES)
+    "tool",  # e: TOOL_CATEGORIES when every call shares one, else 99
     "new_results",  # tool results that arrived with this request, max 31
     "results_in",  # b: their estimated tokens as the client sent them
     "results_out",  # b: and as forwarded
@@ -427,6 +429,7 @@ class TurnStats:
 
     n: int = 0
     dropped: int = 0
+    skipped: int = 0
     context: list[int] = field(default_factory=lambda: [0] * len(CONTEXT_FIELDS))
     hists: dict[str, list[int]] = field(
         default_factory=lambda: {
@@ -465,6 +468,10 @@ class TurnStats:
             # Turns a request was captured for and nothing could be reported:
             # the body was not read in time, or could not be read.
             "dropped": self.dropped,
+            # Turns the proxy did not set out to describe: nothing went
+            # upstream through its HTTP forwarder (a response-cache hit, a
+            # translated backend), or the body was past the size it reads.
+            "skipped": self.skipped,
             # Estimated tokens over every turn, by what they were. Shares of
             # the context, not bills: the estimator is characters-per-token.
             "context": dict(zip(CONTEXT_FIELDS, self.context, strict=True)),
@@ -549,13 +556,20 @@ class TurnStats:
         }
 
 
-def skip_turn(stats: TurnStats, *, conversation: str | None, now: float) -> None:
+def skip_turn(
+    stats: TurnStats, *, conversation: str | None, now: float, by_design: bool = False
+) -> None:
     """Account for a captured turn that produced no observation.
 
-    The turn still happened, so the conversation's clock and turn count move:
-    otherwise the next retrieval's lag would be measured one turn short.
+    `by_design` tells a turn the proxy never set out to describe from one it
+    failed to. Either way the turn happened, so the conversation's clock and
+    turn count move: otherwise the next retrieval's lag would be measured one
+    turn short.
     """
-    stats.dropped += 1
+    if by_design:
+        stats.skipped += 1
+    else:
+        stats.dropped += 1
     state = _conversation(conversation)
     state.turn += 1
     state.last_seen = now
@@ -579,7 +593,10 @@ def fold_turn(
     """
     state = _conversation(conversation)
     turn = state.turn + 1
-    gap = now - state.last_seen if state.turn else None
+    # `now` is when the response completed. The cache sat idle until the
+    # request arrived, so the request's own duration is not part of the gap.
+    took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
+    gap = max(now - took - state.last_seen, 0.0) if state.turn else None
     state.turn = turn
     state.last_seen = now
 
@@ -595,6 +612,23 @@ def fold_turn(
     ]
     for index, count in used:
         stats.tools[index] += count
+
+    # -- retrievals the client ran -------------------------------------------
+    # Asked for by the PREVIOUS turn's response and seen now, in the assistant
+    # turn the client re-sent. Resolved before this turn's folds are recorded:
+    # identical content folds to the same hash, so a turn can retrieve an old
+    # marker and write it again, and the retrieval answers the old one.
+    position = -1 if observation.assistant_index is None else observation.assistant_index
+    # Every retrieval call, not only the ones read: the reader stops at a cap.
+    retrieve_calls = sum(observation.tool_categories[_RETRIEVE : _RETRIEVE + 1])
+    riding = max(observation.tool_calls - max(retrieve_calls, len(observation.retrievals)), 0)
+    seen: list[tuple[int, int, int, bool]] = []  # (class, lag or -1, riding calls, served here)
+    for marker, hint in observation.retrievals:
+        if marker and (position, marker) in state.counted:
+            continue
+        if marker:
+            remember_bounded(state.counted, (position, marker), None, MAX_COUNTED_RETRIEVALS)
+        seen.append((*_resolve(state, marker, hint, turn - 1), riding, False))
 
     # -- folds --------------------------------------------------------------
     results_in = results_out = lossy_folds = markers = 0
@@ -616,19 +650,8 @@ def fold_turn(
                 remember_bounded(state.markers, marker, (turn, cls_index), MAX_MARKERS)
         stats.markers_emitted += markers
 
-    # -- retrievals ---------------------------------------------------------
-    # A retrieval the client ran was asked for by the PREVIOUS turn's response
-    # and is seen now, in the assistant turn the client re-sent; one the proxy
-    # served happened during this turn.
-    position = -1 if observation.assistant_index is None else observation.assistant_index
-    riding = max(observation.tool_calls - len(observation.retrievals), 0)
-    seen: list[tuple[int, int, int, bool]] = []  # (class, lag or -1, riding calls, served here)
-    for marker, hint in observation.retrievals:
-        if marker and (position, marker) in state.counted:
-            continue
-        if marker:
-            remember_bounded(state.counted, (position, marker), None, MAX_COUNTED_RETRIEVALS)
-        seen.append((*_resolve(state, marker, hint, turn - 1), riding, False))
+    # -- retrievals the proxy served -----------------------------------------
+    # These happened during this turn, so a marker written by it has lag 0.
     for marker, hint, client_calls in observation.server_retrievals:
         seen.append((*_resolve(state, marker, hint, turn), max(client_calls, 0), True))
     for cls_index, lag, others, served in seen:
