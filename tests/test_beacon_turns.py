@@ -107,3 +107,100 @@ def test_a_marked_fold_is_classed_by_the_prefix_of_its_stored_strategy(stored, e
 )
 def test_a_changed_result_is_classed_only_when_the_labels_leave_no_doubt(transforms, expected):
     assert T.rewritten_class(transforms) == expected
+
+
+def _row(payload, name):
+    rows = payload["turns"]["rows"]
+    return int(rows["data"][0].split(".")[rows["fields"].split(".").index(name)])
+
+
+def test_the_closed_lists_keep_their_order():
+    """Stored rows hold positions in these lists. A name inserted anywhere
+    but the end changes what every row already stored means."""
+    assert T.HARNESSES[:18] == (
+        "other", "unidentified", "aider", "anthropic_cli", "antigravity", "claude",
+        "claude_code", "claude_vscode", "codex", "copilot", "cursor", "droid",
+        "grok_build", "omp", "openclaw", "opencode", "strands", "zed",
+    )  # fmt: skip
+    assert T.TOOL_CATEGORIES[:13] == (
+        "other", "mcp", "retrieve", "read", "bash", "grep", "glob", "edit", "write",
+        "web_fetch", "web_search", "task", "todo",
+    )  # fmt: skip
+    assert T.FOLD_CLASSES[:8] == (
+        "unknown", "passthrough", "lossless", "terminal_cleanup", "lossy_retrievable",
+        "ccr_backed", "lossy", "rewritten",
+    )  # fmt: skip
+    assert T.MODEL_FAMILIES[:8] == (
+        "other", "opus", "sonnet", "haiku", "fable", "mythos", "gpt", "gemini",
+    )  # fmt: skip
+
+
+def test_a_turn_of_mixed_tools_has_a_value_no_category_can_grow_into():
+    mixed = TurnObservation(tool_calls=2, tool_categories=(0, 0, 0, 1, 1, *[0] * 8))
+
+    assert _row(emit(turn_outcome(mixed)), "tool") == 99
+
+
+def test_a_request_skipped_by_design_is_not_a_dropped_one():
+    """A response-cache hit never had a body to compare. Counting it with
+    the turns telemetry failed to read would hide how often that happens."""
+    turns = emit(
+        turn_outcome(TurnObservation()), turn_outcome(None), turn_outcome(None, skipped=True)
+    )["turns"]
+
+    assert (turns["n"], turns["dropped"], turns["skipped"]) == (1, 1, 1)
+    assert emit(turn_outcome(None, skipped=True))["turns"]["skipped"] == 1
+
+
+def test_a_marker_emitted_again_with_its_own_retrieval_keeps_the_real_lag():
+    """Identical content gets the same hash, so the turn that retrieves an
+    old marker can also carry a new result folded behind it."""
+    marker = "cd" * 12
+    fold = [(900, 40, "lossy_retrievable", [marker])]
+    retrieve = tuple(int(name == "retrieve") for name in T.TOOL_CATEGORIES)
+    turns = emit(
+        turn_outcome(TurnObservation(new_results=1, folds=fold)),
+        turn_outcome(TurnObservation()),
+        turn_outcome(TurnObservation()),
+        turn_outcome(
+            TurnObservation(
+                assistant_index=5,
+                tool_calls=1,
+                tool_categories=retrieve,
+                retrievals=[(marker, "unknown")],
+                new_results=1,
+                folds=fold,
+            )
+        ),
+    )["turns"]
+
+    (by,) = turns["retrieval"]["by"]
+    assert by["lag"] == [0, 0, 1, 0, 0, 0, 0, 0]  # asked on turn 3, written on turn 1
+    assert turns["markers_emitted"] == 1
+
+
+def test_retrievals_past_the_read_limit_are_not_counted_as_calls_riding_along():
+    """Only the first 64 retrievals of a turn are read. The rest are still
+    retrievals, not other tools sharing the turn."""
+    only_retrievals = TurnObservation(
+        assistant_index=1,
+        tool_calls=70,
+        tool_categories=tuple(70 * int(name == "retrieve") for name in T.TOOL_CATEGORIES),
+        retrievals=[(f"{n:024x}", "unknown") for n in range(64)],
+    )
+    payload = emit(turn_outcome(only_retrievals))
+
+    assert payload["turns"]["retrieval"]["by"][0]["rode_along"] == 0
+    assert _row(payload, "others") == 0
+
+
+def test_the_idle_gap_does_not_include_the_request_that_ended_it():
+    """Outcomes are stamped when the response completes. A reply that took
+    40 seconds after 25 idle ones waited 25 seconds, not 65."""
+    payload = emit(
+        turn_outcome(TurnObservation()),
+        turn_outcome(TurnObservation(), total_latency_ms=40_000.0, cache_read_tokens=10),
+        step=65.0,
+    )
+
+    assert payload["turns"]["gap"]["hits"] == [1, 0, 0, 0, 0, 0, 0]

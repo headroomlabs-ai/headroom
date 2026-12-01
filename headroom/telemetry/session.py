@@ -1143,8 +1143,9 @@ class _Session:
             snapshot.update(self._payload_v2())
             # After the merge, so a fault in it costs `turns` and nothing else.
             # Absent for a session no request was captured in (MCP-only).
-            if self.turn_stats.n or self.turn_stats.dropped:
-                snapshot["turns"] = self.turn_stats.payload()
+            turn_stats = self.turn_stats
+            if turn_stats.n or turn_stats.dropped or turn_stats.skipped:
+                snapshot["turns"] = turn_stats.payload()
         except Exception:
             logger.debug("telemetry: v2 payload section failed", exc_info=True)
         self.seq += 1
@@ -1757,7 +1758,9 @@ def _fold_extra(
         conversation = get("conversation_key", None)
         observation = capture.observation(get("transforms_applied", ()))
         if observation is None:
-            skip_turn(sess.turn_stats, conversation=conversation, now=now)
+            skip_turn(
+                sess.turn_stats, conversation=conversation, now=now, by_design=capture.skipped
+            )
         else:
             fold_turn(
                 sess.turn_stats,
