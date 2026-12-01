@@ -164,6 +164,49 @@ def _is_already_compressed(text: str) -> bool:
     return any(marker in text for marker in _ALREADY_COMPRESSED_MARKERS)
 
 
+# The hash inside a retrieval marker, in every shape listed above. The lower
+# bound is 12 hex chars: the Rust row-drop path emits SHA-256[:12].
+_CCR_MARKER_HASH_RE = re.compile(
+    r"(?:Retrieve (?:more|original): hash=|<<ccr:)([0-9a-fA-F]{12,64})(?![0-9a-fA-F])"
+)
+
+
+def _ccr_marker_hashes(text: str) -> set[str]:
+    """Lowercased hashes referenced by the retrieval markers in ``text``."""
+    return {match.group(1).lower() for match in _CCR_MARKER_HASH_RE.finditer(text)}
+
+
+def _ccr_markers_live(text: str, store: Any = None) -> bool:
+    """Whether every retrieval marker in ``text`` still resolves.
+
+    ``store`` must be the store the markers were written to: a request may be
+    served by an explicit ``compression_store`` while the process default is
+    empty, and checking the default would then evict a valid result. ``None``
+    resolves the request-scoped store as before.
+
+    A marker is a pointer, so it is only as good as the CCR entry behind it.
+    Nothing to check (no marker) is live by definition. A store that is absent
+    or failing keeps the previous behaviour (serve the text): a liveness check
+    that cannot run must not turn cached output into a miss, and a miss only
+    costs a recompression anyway — the marker it would produce is no better.
+    """
+    hashes = _ccr_marker_hashes(text)
+    if not hashes:
+        return True
+    try:
+        if store is None:
+            from ..cache.compression_store import get_compression_store
+
+            store = get_compression_store()
+        # ``None`` means the store could not answer: an outage is not an
+        # eviction, and dropping the result would throw away data that is
+        # still retrievable once the store comes back.
+        return store.all_live(hashes) is not False
+    except Exception:  # noqa: BLE001 - never break a request over a cache check
+        logger.debug("CCR marker liveness check failed", exc_info=True)
+        return True
+
+
 def _estimate_tokens(text: str) -> int:
     """Size-proportional token estimate for section ratio decisions.
 
@@ -847,10 +890,10 @@ def _strip_cd_prefix(command: str) -> str:
     return c
 
 
-def _is_read_command(command: str) -> bool:
+def _is_read_command(command: str, *, git_tree_operand: str | None = None) -> bool:
     """True when a shell command's output is essentially raw FILE CONTENT the agent
     will read/edit from — ``cat``/``head``/``tail``/``nl``/``less``/``more`` of a file,
-    or ``sed -n`` range-printing.
+    ``sed -n`` range-printing, or ``git show REV:PATH`` of a versioned file.
 
     Such reads must NOT be lossy-compressed: the agent needs the exact bytes to produce
     a precise patch. Lossy-compressing them was observed (SWE-bench, mini-swe-agent) to
@@ -887,36 +930,41 @@ def _is_read_command(command: str) -> bool:
     # unprotect the read next to it.
     if re.search(r"(^|\s)<<", c):
         return False
-    return any(_segment_is_read(seg) for seg in _command_segments(c))
+    segments = _command_segments(c)
+    if git_tree_operand is not None and len(segments) != 1:
+        return False
+    return any(_segment_is_read(seg, git_tree_operand=git_tree_operand) for seg in segments)
 
 
 # Separators that start a NEW command. A pipeline (`|`) deliberately does NOT:
 # downstream stages consume the previous stage's output, not a file, so
 # `grep -n x a.py | head -40` is derived search output (compressible), while
 # `cat a.py | head -40` is a file read (caught via the first stage).
-_CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;")
+_CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;|\n")
 
 
 def _command_segments(command: str) -> list[str]:
     """Split a shell string into the independently-executed commands in it.
 
-    Splits on ``;``, ``&&`` and ``||`` — never on a single ``|``. Pipelines are kept
+    Splits on command-ending newlines, ``;``, ``&&`` and ``||``. Pipelines are kept
     whole so the segment's own writes (``cat a.py | tee b.py``) stay visible; the
     reduction to the first stage happens in :func:`_segment_is_read`. Separators inside
     quotes (``sed -n '/a;b/p' foo.py``) are part of an argument, not a new command.
     """
     masked = _mask_quoted(command)
-    segments: list[str] = []
+    segments: list[tuple[int, int]] = []
     start = 0
     for m in _CMD_SEPARATOR_RE.finditer(masked):
-        segments.append(command[start : m.start()])
+        if m.group() == "\n" and masked[start : m.start()].rstrip().endswith(("|", "|&")):
+            continue
+        segments.append((start, m.start()))
         start = m.end()
-    segments.append(command[start:])
-    return [seg.strip() for seg in segments if seg.strip()]
+    segments.append((start, len(command)))
+    return [command[begin:end].strip() for begin, end in segments if masked[begin:end].strip()]
 
 
 def _mask_quoted(command: str) -> str:
-    """Return ``command`` with quoted, escaped and commented characters replaced by ``_``.
+    """Mask quoted and escaped characters with underscores and comments with spaces.
 
     The result has the same length, so match positions map back onto ``command``.
     Shell operators inside quotes (``sed -n '/x >/p' foo.py``), after a backslash, or
@@ -960,7 +1008,7 @@ def _mask_quoted(command: str) -> str:
         elif char == "#" and word_start:
             # Comment to end of line; the newline itself stays visible.
             while i < n and command[i] != "\n":
-                out[i] = "_"
+                out[i] = " "
                 i += 1
             word_start = True
             continue
@@ -970,7 +1018,7 @@ def _mask_quoted(command: str) -> str:
     return "".join(out)
 
 
-def _segment_is_read(c: str) -> bool:
+def _segment_is_read(c: str, *, git_tree_operand: str | None = None) -> bool:
     """:func:`_is_read_command` for ONE command (no ``;``/``&&``/``||`` chaining)."""
     # A redirect or `tee` in THIS segment means the segment writes a file rather than
     # reading one (`cat a.py > copy.py`, `cat a.py | tee copy.py`). Checked on the whole
@@ -982,8 +1030,10 @@ def _segment_is_read(c: str) -> bool:
         return False
     pipe = masked.find("|")
     if pipe != -1:
+        if git_tree_operand is not None:
+            return False
         c = c[:pipe]
-    c = c.strip()
+    c = _join_shell_line_continuations(c).strip()
     if not c:
         return False
     # Parse the real program with the SAME structural parser the search-fold uses
@@ -994,10 +1044,18 @@ def _segment_is_read(c: str) -> bool:
     if not prog:
         return False
     if prog in {"sh", "bash", "zsh", "dash"} and rest:
-        # `bash -lc "cat …"` (Codex): the real command is the -c argument.
-        for j, tok in enumerate(rest):
-            if tok in {"-c", "-lc", "-lic", "-ic"} and j + 1 < len(rest):
-                return _is_read_command(" ".join(rest[j + 1 :]).strip("'\""))
+        # Parse the actual -c argument so newlines inside the script stay intact.
+        _, shell_args = _bash_program(c, preserve_quoted_args=True)
+        for j, tok in enumerate(shell_args[:-1]):
+            if tok in {"-c", "-lc", "-lic", "-ic"}:
+                script = shell_args[j + 1]
+                if _shell_reads_positional_lockfile(c, script, shell_args[j + 2 :]):
+                    return False
+                return _is_read_command(script, git_tree_operand=git_tree_operand)
+        return False
+    if prog == "git":
+        return _git_show_reads_file(rest, git_tree_operand=git_tree_operand)
+    if git_tree_operand is not None:
         return False
     is_read = prog in _READ_VERBS or (
         # Quiet mode prints selected file contents; bare sed is a stream editor.
@@ -1007,6 +1065,61 @@ def _segment_is_read(c: str) -> bool:
         return False
     # Lockfiles are tool-regenerated, not byte-patched — never protect (keep compressible).
     return not _LOCKFILE_RE.search(c)
+
+
+def _shell_reads_positional_lockfile(command: str, script: str, positional_args: list[str]) -> bool:
+    """Recognize a quoted file read with statically ordered ``sh -c`` arguments."""
+    if len(positional_args) < 2:
+        return False
+    # shlex removes quotes without interpreting outer-shell expansions. Use the
+    # original command to require a literal script and individually static args.
+    shell_call = re.fullmatch(
+        r"(?P<wrappers>(?:[\w./=+-]+\s+)*)(?:[\w./-]*/)?(?:sh|bash|zsh|dash)"
+        r"(?:\s+--[\w-]+)*\s+-(?:c|lc|lic|ic)\s+'(?P<script>[^']*)'"
+        r"""(?:\s+(?:[\w./-]+|'[^']*'|"[^"$`\\]*"))+\s*""",
+        _strip_shell_comment(command),
+    )
+    if shell_call is None or shell_call["script"] != script:
+        return False
+    wrappers = shell_call["wrappers"]
+    if _bash_program(wrappers)[0]:
+        return False
+    if any(word.rsplit("/", 1)[-1].lower() == "xargs" for word in wrappers.split()):
+        # xargs may substitute its input for an otherwise literal argument.
+        return False
+    # Match a standalone expansion only. A literal '$1' or a script that reads
+    # another file as well must retain the byte-exact default.
+    match = re.fullmatch(r'\s*([a-z]+)\s+(?:--\s+)?"\$(?:([1-9])|\{([1-9])\})"\s*', script)
+    if match is None or match[1] not in _READ_VERBS:
+        return False
+    position = int(match[2] or match[3])
+    if position >= len(positional_args):
+        return False
+    return _LOCKFILE_RE.fullmatch(positional_args[position].rsplit("/", 1)[-1]) is not None
+
+
+def _git_show_reads_file(rest: list[str], *, git_tree_operand: str | None = None) -> bool:
+    """Recognize a blob read without qualifying commit or path-filtered diffs."""
+    try:
+        args = shlex.split(_strip_shell_comment(" ".join(rest)))
+    except ValueError:
+        return False
+    if args and args[0] == "--no-pager":
+        args = args[1:]
+    if not args or args[0] != "show":
+        return False
+    show_args = args[1:]
+    if show_args and show_args[-1] == "--":
+        show_args.pop()
+    blob_args = [arg for arg in show_args if arg not in {"--no-color", "--color=never"}]
+    if len(blob_args) != 1 or blob_args[0].startswith("-"):
+        return False
+    if git_tree_operand is not None and blob_args[0] != git_tree_operand:
+        return False
+    # Index entries can have an explicit stage and reflog selectors can contain
+    # a timestamp. Neither is part of the path.
+    blob = re.fullmatch(r"(?:[^:]*@\{[^}]+\}:|:[0-3]:|[^:]*:)(.+)", blob_args[0])
+    return bool(blob and not _LOCKFILE_RE.search(blob[1]))
 
 
 def _strip_shell_comment(command: str) -> str:
@@ -1032,6 +1145,24 @@ def _strip_shell_comment(command: str) -> str:
         else:
             word_start = char.isspace()
     return command
+
+
+def _join_shell_line_continuations(command: str) -> str:
+    """Remove the backslash-newline pairs a shell joins before tokenizing."""
+    if "\\\n" not in command:
+        return command
+    masked = _mask_quoted(command)
+    parts: list[str] = []
+    start = 0
+    for continuation in re.finditer(r"\\\n", command):
+        begin, end = continuation.span()
+        # The lexer replaces continuations with two spaces. Escaped
+        # backslashes and literal pairs inside single quotes are left alone here.
+        if masked[begin:end] == "  ":
+            parts.append(command[start:begin])
+            start = end
+    parts.append(command[start:])
+    return "".join(parts)
 
 
 def _sed_is_quiet_read(rest: list[str]) -> bool:
@@ -1097,15 +1228,21 @@ _SHELL_WRAPPERS = frozenset(
 )
 
 
-def _bash_program(command: str) -> tuple[str, list[str]]:
+def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[str, list[str]]:
     """Return ``(program_basename_lower, trailing_tokens)`` for a shell command.
 
     Peels leading wrappers (``rtk grep`` -> ``grep``, ``timeout 30 rg`` -> ``rg``)
     and env assignments (``FOO=1 grep`` -> ``grep``). Empty program when it can't
-    be determined. Whitespace-split is deliberately simple — the reversibility
-    guard downstream makes a parse miss harmless.
+    be determined. Use the simple whitespace split unless the caller needs the
+    contents of a quoted argument.
     """
-    toks = command.strip().split()
+    if preserve_quoted_args:
+        try:
+            toks = shlex.split(_strip_shell_comment(_join_shell_line_continuations(command)))
+        except ValueError:
+            return "", []
+    else:
+        toks = command.strip().split()
     i = 0
     while i < len(toks):
         tok = toks[i]
@@ -1145,6 +1282,264 @@ def _bash_command_is_search(command: str, search_commands: frozenset[str]) -> bo
     if prog == "git" and rest and rest[0].lower() == "grep":
         return True
     return prog in search_commands
+
+
+# Options that take a value, so what follows them is not a flag: every short one,
+# and the long ones whose value may start with "-" (a pattern, glob, file name,
+# separator or command; a number, enum or type name cannot).
+_VALUE_FLAGS = {
+    "rg": (
+        "ABCEMdefgjmrtT",
+        {
+            "--regexp",
+            "--file",
+            "--replace",
+            "--glob",
+            "--iglob",
+            "--ignore-file",
+            "--pre",
+            "--pre-glob",
+            "--context-separator",
+            "--field-context-separator",
+            "--field-match-separator",
+            "--path-separator",
+        },
+    ),
+    "grep": (
+        "ABCDdefm",
+        {
+            "--regexp",
+            "--file",
+            "--label",
+            "--group-separator",
+            "--include",
+            "--exclude",
+            "--exclude-dir",
+            "--exclude-from",
+        },
+    ),
+}
+# Pipeline stages that pass the listing's rows through, with the only options that keep
+# them reading stdin and printing rows, as getopt specs. Any other option (`sort
+# --files0-from=list`, `uniq -c`) or an operand (`head -n 120 123` prints the file 123)
+# and the stage prints something else.
+_HEAD_TAIL = ("n:c:qvz", ["lines=", "bytes=", "quiet", "silent", "verbose", "zero-terminated"])
+_ROW_FILTERS = {
+    "head": _HEAD_TAIL,
+    "tail": _HEAD_TAIL,
+    "sort": (
+        "bdfghiMnRrsuVk:t:S:",
+        [
+            "ignore-leading-blanks",
+            "dictionary-order",
+            "ignore-case",
+            "general-numeric-sort",
+            "human-numeric-sort",
+            "ignore-nonprinting",
+            "month-sort",
+            "numeric-sort",
+            "random-sort",
+            "reverse",
+            "version-sort",
+            "stable",
+            "unique",
+            "key=",
+            "field-separator=",
+            "buffer-size=",
+            "parallel=",
+        ],
+    ),
+    "uniq": (
+        "dDuif:s:w:",
+        [
+            "repeated",
+            "all-repeated",
+            "unique",
+            "ignore-case",
+            "skip-fields=",
+            "skip-chars=",
+            "check-chars=",
+        ],
+    ),
+}
+# PowerShell's row filters, with the parameters that pick or order rows by count or
+# text: switches, then parameters that take a value. Not -InputObject, nor the property
+# parameters: Select-Object prints the properties, and a Sort-Object key may be code.
+_PS_ROW_FILTERS = {
+    "sort-object": (
+        {"descending", "unique", "casesensitive", "stable"},
+        {"top", "bottom", "culture"},
+    ),
+    "select-object": (
+        {"unique", "caseinsensitive", "wait"},
+        {"first", "last", "skip", "skiplast", "index", "skipindex"},
+    ),
+}
+# Commands only PowerShell runs. In a pipeline with one, `sort` is Sort-Object where
+# PowerShell aliases it (Windows) and GNU sort where it does not (Linux, macOS).
+# `select` is Select-Object in any PowerShell, and in Bash a syntax error.
+_POWERSHELL_COMMANDS = {
+    "get-childitem",
+    "gci",
+    "resolve-path",
+    "sort-object",
+    "select-object",
+    "select",
+}
+# Everything in a masked command but the characters that split it into commands.
+_NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
+# The space after a pipe, line breaks included.
+_AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
+
+
+def _mask_pipeline(command: str) -> str:
+    """:func:`_mask_quoted`, with a line break right after a ``|`` as spaces: Bash and
+    PowerShell both read on to the next stage there (``rg --files |<newline>sort``)."""
+    return _AFTER_PIPE_RE.sub(lambda m: " " * len(m[0]), _mask_quoted(command))
+
+
+def _shell_words(text: str) -> list[list[str]]:
+    """``text`` split into words as Bash splits it, with "\\" an escape, and as
+    PowerShell does, with "\\" a character. A reading that leaves a quote open is left
+    out: that shell runs nothing."""
+    # Bash keeps a backslash that ends the script as it is; shlex wants it escaped.
+    bash = text + "\\" * ((len(text) - len(text.rstrip("\\"))) % 2)
+    readings = []
+    for source, escape in ((bash, "\\"), (text, "")):
+        lexer = shlex.shlex(source, posix=True)
+        lexer.whitespace_split, lexer.escape, lexer.commenters = True, escape, ""
+        try:
+            readings.append(list(lexer))
+        except ValueError:
+            pass
+    return readings
+
+
+def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
+    """True when ``command`` prints file paths, one per row: ``rg --files``,
+    ``rg -l``/``grep -l``, ``fd``, PowerShell's ``Get-ChildItem -Name`` or
+    ``Resolve-Path -Relative`` (on its own or after a pipe). One command, piped at
+    most through stages that only pick or order rows, so what it prints is the
+    listing. ``powershell`` when PowerShell runs it (``pwsh -c``).
+    """
+    command = _strip_cd_prefix(command)
+    segments = _command_segments(command)
+    if len(segments) != 1:
+        return False
+    masked = _mask_pipeline(segments[0])
+    if "\n" in masked:
+        return False
+    # The shell is not known. Bash reads "\" as an escape (`\"`, `\|`, a line
+    # continuation) and PowerShell as a character, so judge the command only where
+    # both readings find the same pipes, separators and line breaks.
+    as_character = _mask_pipeline(segments[0].replace("\\", "/"))
+    if _NOT_SHELL_SYNTAX_RE.sub("_", masked) != _NOT_SHELL_SYNTAX_RE.sub("_", as_character):
+        return False
+    # A comment is no argument: `rg foo # -l` is not a listing.
+    segment = _strip_shell_comment(segments[0])
+    ends = [i for i, char in enumerate(masked) if char == "|"] + [len(masked)]
+    starts = [0] + [i + 1 for i in ends[:-1]]
+    stages = [segment[start:end] for start, end in zip(starts, ends)]
+    prog, rest = _bash_program(stages[0])
+    prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
+    # Each later stage in the words of each shell (`sort -t ' ' -k 2`), judged by its
+    # own first word: `| xargs head` runs head on the files.
+    filters = []
+    for stage in stages[1:]:
+        readings = _shell_words(stage)
+        if not readings:
+            return False
+        filters += [words or [""] for words in readings]
+    powershell = powershell or any(
+        words[0].lower() in _POWERSHELL_COMMANDS for words in [[prog], *filters]
+    )
+    relative = False
+    for name, *args in filters:
+        name = name.lower()
+        if name == "resolve-path":
+            relative = any(arg.lower() == "-relative" for arg in args)
+        elif not _passes_rows(name, args, powershell):
+            return False
+    if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"}:
+        # The script is the text after -c as written: rejoining its words would drop
+        # its line breaks (`bash -c 'rg --files<newline>cat rules.txt'`).
+        script = re.search(r"(?<!\S)-(?:c|lc|lic|ic|command)\s+(.+)", stages[0], re.I | re.S)
+        return script is not None and _bash_command_lists_files(
+            script[1].strip().strip("'\""), prog in {"pwsh", "powershell"}
+        )
+    if prog in {"get-childitem", "gci"}:
+        return relative or any(arg.lower() == "-name" for arg in rest)
+    if prog == "resolve-path":
+        return any(arg.lower() == "-relative" for arg in rest)
+    if prog in {"fd", "fdfind"}:
+        return not any(re.match(r"--exec|-[A-Za-z]*[xX]", arg) for arg in rest)
+    if prog in {"rg", "ripgrep", "grep"}:
+        # _bash_program keeps shell quotes: `rg 'a -l b'` is one pattern, and so is
+        # Bash's `rg foo\ -l`. A Windows path may end in "\": `rg --files .\`.
+        names = {"--files-with-matches", "--files-without-match"}
+        flags = ("grep", "lL", names) if prog == "grep" else ("rg", "l", names | {"--files"})
+        readings = _shell_words(" ".join(rest))
+        return bool(readings) and all(_has_flag(args, *flags) for args in readings)
+    return False
+
+
+def _passes_rows(prog: str, args: list[str], powershell: bool = False) -> bool:
+    """True when the stage ``prog args`` reads its rows from stdin and prints them: a
+    row filter with only the options in ``_ROW_FILTERS`` or ``_PS_ROW_FILTERS``, and
+    no operand. Where ``powershell`` runs it, ``sort`` may be Sort-Object or GNU sort,
+    and the platform is not known: it passes only as both (`sort -Top rules.txt` is
+    Sort-Object's top rows, and GNU sort's -T op reading the file rules.txt)."""
+    prog = "select-object" if prog == "select" else prog
+    if prog == "sort" and powershell:
+        return _passes_rows("sort-object", args) and _passes_rows("sort", args)
+    if prog in _PS_ROW_FILTERS:
+        # As PowerShell binds them: any case, a unique prefix (`-Desc`), and a value
+        # after a space or a colon (`-First 5`, `-First:5`, `-First: 5`).
+        switches, valued = _PS_ROW_FILTERS[prog]
+        names = switches | valued
+        i = 0
+        while i < len(args):
+            name, colon, value = args[i].lower().partition(":")
+            name = name[1:] if name.startswith("-") else ""
+            found = {name} & names or {n for n in names if name and n.startswith(name)}
+            if len(found) != 1:
+                return False
+            # A switch takes a value only after a colon: `-Descending: $false`.
+            i += 2 if (colon and not value) or (not colon and found <= valued) else 1
+        return i == len(args)
+    if prog not in _ROW_FILTERS:
+        return False
+    if prog in ("head", "tail"):  # the old count form: `tail -20`
+        args = [f"-n{arg[1:]}" if re.fullmatch(r"-\d+", arg) else arg for arg in args]
+    try:
+        _, operands = getopt.gnu_getopt(args, *_ROW_FILTERS[prog])
+    except getopt.GetoptError:
+        return False
+    return not operands
+
+
+def _has_flag(args: list[str], tool: str, letters: str, names: set[str]) -> bool:
+    """True when ``args`` hold one of the short ``letters`` or long ``names``."""
+    short_values, long_values = _VALUE_FLAGS[tool]
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg == "--":
+            return False
+        if arg in names:
+            return True
+        if arg in long_values:
+            skip = True
+        elif arg.startswith("-") and not arg.startswith("--"):
+            for pos, char in enumerate(arg[1:], 1):
+                if char in letters:
+                    return True
+                if char in short_values:
+                    skip = pos == len(arg) - 1
+                    break
+    return False
 
 
 def _router_debug_enabled() -> bool:
@@ -1588,7 +1983,7 @@ def _codex_exec_envelope_outputs(text: str) -> list[str] | None:
     return outputs if outputs and len(outputs) == len(envelopes) else None
 
 
-def _read_output_should_be_protected(text: Any) -> bool:
+def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """Finalize read-protection by CONTENT — protect by default, release only DATA.
 
     ``_is_read_command`` says "this came from a cat/sed/head file read (and isn't a
@@ -1603,9 +1998,18 @@ def _read_output_should_be_protected(text: Any) -> bool:
     """
     if not isinstance(text, str) or not text:
         return False
+    tree = re.match(
+        r"(?:Chunk ID: [^\r\n]+\r?\nWall time: [^\r\n]+\r?\n"
+        r"Process exited with code 0\r?\nOriginal token count: \d+\r?\nOutput:\r?\n)?"
+        r"tree ([^\r\n]*:[^\r\n]*)\r?\n\r?\n",
+        text,
+    )
+    if tree and _is_read_command(command, git_tree_operand=tree[1]):
+        # A git tree listing echoes the exact operand in its header.
+        return False
     outputs = _codex_exec_envelope_outputs(text)
     if outputs is not None:
-        return any(_read_output_should_be_protected(output) for output in outputs)
+        return any(_read_output_should_be_protected(output, command=command) for output in outputs)
     try:
         detection = _detect_content(text)
     except Exception:
@@ -1823,7 +2227,8 @@ def content_cache_key(
 # version and config, so the disk tier starts a fresh namespace instead of
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
-_ROUTING_POLICY_REVISION = "code-never-kompress"
+# "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks"
 
 
 def _config_namespace(config: Any) -> str:
@@ -1943,13 +2348,17 @@ class CompressionCache:
         # new. Order: _disk_read_lock, then _lock, then the store's lock.
         self._disk_read_lock = threading.Lock()
 
-    def get(self, key: str) -> tuple[str, float, str] | None:
+    def get(self, key: str, compression_store: Any = None) -> tuple[str, float, str] | None:
         """Get cached compression result.  Thread-safe.
 
         Returns (compressed_text, ratio, strategy) or None if not found/expired.
         Use is_skipped() first to check if content is known non-compressible.
+
+        ``compression_store`` is the effective store for this request: markers
+        are checked against it, not against the process default.
         """
         t0 = time.perf_counter_ns()
+        self._drop_if_a_marker_died(key, compression_store)
         with self._lock:
             hit = self._memory_hit_locked(key, t0)
             if hit is not None:
@@ -1989,6 +2398,33 @@ class CompressionCache:
                 self._misses += 1
             self._record_lookup(t0)
         return found
+
+    def _drop_if_a_marker_died(self, key: str, compression_store: Any = None) -> None:
+        """Forget a result whose CCR originals are gone (#4796).
+
+        The CCR entry behind a marker can disappear long before this result
+        does: the store evicts by capacity and expires by its own TTL, while a
+        re-compression of the same content hashes to the SAME key. So the
+        marker it hands back can never point at a live entry again, and only a
+        miss here restores that original. Serving it would answer the model
+        with a pointer that 404s on retrieve.
+
+        Runs outside ``_lock`` on purpose: the store can be remote (Redis).
+        Losing the race is harmless — the entry is re-read under the lock and a
+        stale one would have been expired by its marker ttl anyway.
+        """
+        with self._lock:
+            probed_entry = self._results.get(key)
+            if probed_entry is None or not probed_entry[5]:
+                return
+            compressed = probed_entry[0]
+        if _ccr_markers_live(compressed, compression_store):
+            return
+        with self._lock:
+            if self._results.get(key) is not probed_entry:
+                return  # replaced meanwhile, even if the text is identical
+            self._drop_locked(key)
+            self._evictions += 1
 
     def _memory_hit_locked(self, key: str, t0: int) -> tuple[str, float, str] | None:
         """Serve ``key`` from memory if present and unexpired; drop it if expired.
@@ -2759,7 +3195,7 @@ class _PerRequestRuntimeState:
     # blast radius is a genuine file read losing its protection rather than
     # a compression-policy misapplication.
     protect_read_tool_ids: set[str] = field(default_factory=set)
-    protect_read_msg_indices: set[int] = field(default_factory=set)
+    protect_read_msg_indices: dict[int, str] = field(default_factory=dict)
     # ``time.perf_counter()`` origin shared by every kompress call this
     # request makes. ``HEADROOM_COMPRESSION_DEADLINE_MS`` is a deadline on
     # kompress inference, but each ``compress()`` call started its own clock,
@@ -3185,11 +3621,11 @@ class ContentRouter(Transform):
         self._get_local_runtime_state().protect_read_tool_ids = value
 
     @property
-    def _protect_read_msg_indices(self) -> set[int]:
+    def _protect_read_msg_indices(self) -> dict[int, str]:
         return self._runtime_state_var.get().protect_read_msg_indices
 
     @_protect_read_msg_indices.setter
-    def _protect_read_msg_indices(self, value: set[int]) -> None:
+    def _protect_read_msg_indices(self, value: dict[int, str]) -> None:
         self._get_local_runtime_state().protect_read_msg_indices = value
 
     def _record_freeze_pin(self, content: str, cached_ratio: float) -> None:
@@ -4727,7 +5163,14 @@ class ContentRouter(Transform):
                             if compressed == content:
                                 from headroom._core import minify_json
 
-                                minified = minify_json(content)
+                                try:
+                                    minified = minify_json(content)
+                                except ValueError as exc:
+                                    # JSON-shaped but unparseable (truncated tool
+                                    # output, trailing text): nothing to minify.
+                                    # The zero-savings fallback below still runs.
+                                    logger.debug("JSON minify skipped: %s", exc)
+                                    minified = None
                                 if minified is not None:
                                     compressed = minified
                                     compressed_tokens = _estimate_tokens(minified)
@@ -6407,6 +6850,28 @@ class ContentRouter(Transform):
         Returns:
             TransformResult with routed and compressed messages.
         """
+        # Bind the request's effective CCR store for the whole call (#4796):
+        # the writers below resolve the store through get_compression_store()
+        # (dense elision, external-compressor mirroring, the Rust log/search/
+        # diff persist), and each must land in the same store this request's
+        # reads check — an explicit ``compression_store`` kwarg otherwise
+        # recompresses into the process default, leaving the request's own
+        # marker unredeemable. The helper restores the previous value, so the
+        # binding never outlives this call on a reused thread.
+        explicit_store = kwargs.get("compression_store")
+        if explicit_store is not None:
+            from ..cache.compression_store import request_compression_store
+
+            with request_compression_store(explicit_store):
+                return self._apply(messages, tokenizer, **kwargs)
+        return self._apply(messages, tokenizer, **kwargs)
+
+    def _apply(
+        self,
+        messages: list[dict[str, Any]],
+        tokenizer: Tokenizer,
+        **kwargs: Any,
+    ) -> TransformResult:
         # #3486: bind a brand-new, request-exclusive `_PerRequestRuntimeState`
         # as this call's ContextVar value BEFORE anything else runs. This
         # `ContentRouter` is a shared singleton dispatched onto a
@@ -6611,7 +7076,7 @@ class ContentRouter(Transform):
         # mark the observation's message index so it is passed verbatim — so
         # cat/sed/head code reads are protected on ANY model/harness, not just
         # those that emit tool-call/tool_result blocks.
-        self._protect_read_msg_indices: set[int] = set()
+        self._protect_read_msg_indices = {}
         if read_protection_enabled():
             for _idx, _m in enumerate(messages):
                 if _m.get("role") != "user":
@@ -6625,7 +7090,7 @@ class ContentRouter(Transform):
                     if _rj == "user":
                         break
                 if _cmd and _is_read_command(_cmd):
-                    self._protect_read_msg_indices.add(_idx)
+                    self._protect_read_msg_indices[_idx] = _cmd
 
         # --- Adaptive parameters based on context pressure ---
         num_messages = len(messages)
@@ -7021,13 +7486,14 @@ class ContentRouter(Transform):
                 # output. Fold it instead of the lossy strategy path.
                 bash_folded = self._bash_search_fold(tool_name, tool_call_id, content)
                 if bash_folded is not None:
-                    result_slots[i] = {**message, "content": bash_folded}
-                    transforms_applied.append("router:bash:lossless_search")
-                    route_counts["bash_lossless_search"] = (
-                        route_counts.get("bash_lossless_search", 0) + 1
+                    folded, kind = bash_folded
+                    result_slots[i] = {**message, "content": folded}
+                    transforms_applied.append(f"router:bash:lossless_{kind}")
+                    route_counts[f"bash_lossless_{kind}"] = (
+                        route_counts.get(f"bash_lossless_{kind}", 0) + 1
                     )
                     if collect_diagnostics:
-                        _diag[i] = "compressed:bash_lossless_search"
+                        _diag[i] = f"compressed:bash_lossless_{kind}"
                     continue
 
                 # Small shell results stay verbatim (#3590). A short `ls`,
@@ -7068,16 +7534,15 @@ class ContentRouter(Transform):
             # `role:user` string), so we key off the OUTCOME — "a read command
             # produced code output" — not the role. Link via the observation's
             # tool_call_id/tool_use_id (tool-based) OR the preceding fenced
-            # command's message index (text-based); a given harness populates
-            # exactly one, so ORing them is shape-agnostic and collision-free.
+            # command's message index (text-based).
             # (Anthropic tool_result BLOCKS carry list content and are protected
             # in the block path; this covers STRING-content observations.)
             if role in ("user", "tool", "function"):
                 _tcid = message.get("tool_call_id") or message.get("tool_use_id") or ""
-                _is_read_obs = _tcid in getattr(self, "_protect_read_tool_ids", ()) or i in getattr(
-                    self, "_protect_read_msg_indices", ()
-                )
-                if _is_read_obs and _read_output_should_be_protected(content):
+                _read_cmd = getattr(self, "_protect_read_msg_indices", {}).get(i, "")
+                if _tcid in getattr(self, "_protect_read_tool_ids", ()):
+                    _read_cmd = getattr(self, "_tool_call_commands", {}).get(_tcid, "")
+                if _read_cmd and _read_output_should_be_protected(content, command=_read_cmd):
                     _exp = self._experimental_compress_read(content, context)
                     if _exp is not None:
                         result_slots[i] = {**message, "content": _exp}
@@ -7216,7 +7681,7 @@ class ContentRouter(Transform):
                 continue
 
             # Tier 2: result cache — reuse compressed output
-            cached = self._cache.get(content_key)
+            cached = self._cache.get(content_key, kwargs.get("compression_store"))
             if cached is not None and not self._cached_markers_retrievable(
                 content_key,
                 compression_store=kwargs.get("compression_store"),
@@ -7768,7 +8233,9 @@ class ContentRouter(Transform):
         minified = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
         return minified if len(minified) < len(content) else None
 
-    def _bash_search_fold(self, tool_name: str, tool_id: str, content: Any) -> str | None:
+    def _bash_search_fold(
+        self, tool_name: str, tool_id: str, content: Any
+    ) -> tuple[str, str] | None:
         """Byte-lossless fold for a read-only search run through a shell tool.
 
         ``bash`` is not excluded, so its output normally takes the lossy strategy
@@ -7780,22 +8247,33 @@ class ContentRouter(Transform):
         gated command (``grep -l`` path-lists, ``grep -c`` counts) simply falls
         through to the normal path with no accuracy risk.
 
-        Returns the folded text (smaller, recoverable) or ``None`` to fall through.
+        A file listing with Windows paths is folded here too, because only the
+        command tells it from other text with backslashes (a list of regexes).
+
+        Returns the folded text (smaller, recoverable) and the kind of fold, or
+        ``None`` to fall through.
         """
         if not isinstance(content, str) or len(content) < 200:
             return None
         if tool_name.lower() not in self.config.bash_tool_names:
             return None
         command = self._tool_call_commands.get(tool_id, "")
-        if not command or not _bash_command_is_search(command, self.config.bash_search_commands):
+        if not command:
             return None
         try:
             from .lossless_compaction import compact_lossless
 
-            folded = compact_lossless(content, "search")
+            if _bash_command_is_search(command, self.config.bash_search_commands):
+                folded = compact_lossless(content, "search")
+                if len(folded) < len(content):
+                    return folded, "search"
+            if "\\" in content and _bash_command_lists_files(command):
+                folded = compact_lossless(content, "paths", listing=True)
+                if len(folded) < len(content):
+                    return folded, "paths"
         except Exception:  # noqa: BLE001
             return None
-        return folded if len(folded) < len(content) else None
+        return None
 
     def _content_cache_key(
         self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
@@ -8020,7 +8498,14 @@ class ContentRouter(Transform):
         if not marker_hashes:
             return True
         store = cls._resolve_ccr_store(compression_store)
-        exists_fn = getattr(store, "exists", None) if store is not None else None
+        if store is None:
+            return True
+        all_live = getattr(store, "all_live", None)
+        if all_live is not None:
+            # Unknown means the store could not answer; preserve the cached
+            # result just as CompressionCache.get() does.
+            return all_live(marker_hashes) is not False
+        exists_fn = getattr(store, "exists", None)
         if exists_fn is None:
             return True
         return all(bool(exists_fn(hash_key)) for hash_key in marker_hashes)
@@ -8215,7 +8700,9 @@ class ContentRouter(Transform):
                 # re-reads of the same file are losslessly de-duplicated either way.
                 if tool_use_id in getattr(
                     self, "_protect_read_tool_ids", ()
-                ) and _read_output_should_be_protected(_tr_text):
+                ) and _read_output_should_be_protected(
+                    _tr_text, command=getattr(self, "_tool_call_commands", {}).get(tool_use_id, "")
+                ):
                     _exp = self._experimental_compress_read(_tr_text, context or "")
                     if _exp is not None:
                         new_blocks.append({**block, "content": _exp})
@@ -8326,20 +8813,19 @@ class ContentRouter(Transform):
                 # instead of taking the lossy strategy path.
                 bash_folded = self._bash_search_fold(tool_name, tool_use_id, tool_text)
                 if bash_folded is not None:
+                    folded, kind = bash_folded
                     new_blocks.append(
                         {
                             **block,
                             "content": (
-                                [{"type": "text", "text": bash_folded}]
-                                if _tr_list_form
-                                else bash_folded
+                                [{"type": "text", "text": folded}] if _tr_list_form else folded
                             ),
                         }
                     )
-                    transforms_applied.append("router:bash:lossless_search")
+                    transforms_applied.append(f"router:bash:lossless_{kind}")
                     if route_counts is not None:
-                        route_counts["bash_lossless_search"] = (
-                            route_counts.get("bash_lossless_search", 0) + 1
+                        route_counts[f"bash_lossless_{kind}"] = (
+                            route_counts.get(f"bash_lossless_{kind}", 0) + 1
                         )
                     any_compressed = True
                     continue
@@ -8603,7 +9089,7 @@ class ContentRouter(Transform):
             return None, False
 
         # Tier 2: result cache — reuse compressed output
-        cached = self._cache.get(content_key)
+        cached = self._cache.get(content_key, compression_store)
         if cached is not None and not self._cached_markers_retrievable(
             content_key,
             compression_store=compression_store,

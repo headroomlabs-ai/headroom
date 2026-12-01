@@ -91,7 +91,13 @@ from headroom.config import (
 )
 from headroom.dashboard import get_dashboard_html
 from headroom.exceptions import ConfigurationError
-from headroom.log_safety import describe_exception, safe_id
+from headroom.log_safety import (
+    LOG_FORMAT,
+    SingleLineFormatter,
+    describe_exception,
+    redact_url,
+    safe_id,
+)
 from headroom.observability import (
     LangfuseTracingConfig,
     OTelMetricsConfig,
@@ -505,13 +511,27 @@ def _build_agent_usage_summary(
 # PyTorch is optional in headroom; the warning is not actionable for operators.
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+# One record per line on stderr too (container logs): a line break in a
+# request-derived value must not start a forged record. basicConfig is a no-op
+# when the host process configured the root logger already.
+_stderr_handler = logging.StreamHandler()
+_stderr_handler.setFormatter(SingleLineFormatter(LOG_FORMAT))
+logging.basicConfig(level=logging.INFO, handlers=[_stderr_handler])
 logger = logging.getLogger("headroom.proxy")
 
 # Liveness/readiness probe routes: auth-exempt, and logged at DEBUG.
 _HEALTH_PROBE_PATHS = frozenset({"/health", "/livez", "/readyz"})
+_in_readiness_probe: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "headroom_readiness_probe", default=False
+)
+
+
+def _filter_httpx_probe_log(record: logging.LogRecord) -> bool:
+    # Use the probe's sanitized diagnostics in place of HTTPX request logs.
+    return record.levelno != logging.INFO or not _in_readiness_probe.get()
+
+
+logging.getLogger("httpx").addFilter(_filter_httpx_probe_log)
 
 
 def _output_reduction_payload(shaper_active: bool, est: Any = None) -> dict[str, Any]:
@@ -4324,9 +4344,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     def _upstream_target_url() -> str:
         """Return the primary upstream base URL to probe."""
-        # Use the resolved API target from the provider runtime so we respect
-        # any overrides set by ProxyConfig.anthropic_api_url / env vars.
-        return proxy.provider_runtime.api_targets.anthropic
+        overrides = config.provider_api_overrides
+        targets = proxy.provider_runtime.api_targets
+        # An OpenAI-compatible gateway may be the only configured upstream.
+        if overrides.openai and not overrides.anthropic:
+            return targets.openai
+        return targets.anthropic
 
     async def _check_upstream() -> None:
         """Probe the upstream API endpoint and update the cached result.
@@ -4352,13 +4375,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             if time.monotonic() < _upstream_check_cache["expires_at"]:
                 return
             url = _upstream_target_url()
-            _upstream_check_cache["url"] = url
+            _upstream_check_cache["url"] = redact_url(url, allow_content=False)
             client = proxy.http_client
             if client is None:
                 _upstream_check_cache["ok"] = False
                 _upstream_check_cache["error"] = "proxy client not initialised"
                 _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
                 return
+            probe_token = _in_readiness_probe.set(True)
             try:
                 resp = await client.head(url, timeout=5.0)
                 # Any HTTP response (even 4xx/5xx) means TLS+TCP worked.
@@ -4367,7 +4391,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _upstream_check_cache["error"] = None
             except Exception as exc:  # noqa: BLE001
                 _upstream_check_cache["ok"] = False
-                _upstream_check_cache["error"] = str(exc)
+                _upstream_check_cache["error"] = type(exc).__name__
+            finally:
+                _in_readiness_probe.reset(probe_token)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     # CORS: scoped to localhost by default. The old wildcard origin combined
@@ -4576,6 +4602,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     from headroom.proxy.bind_policy import enforce_bind_policy
 
     _bind_decision = enforce_bind_policy(getattr(config, "host", None), _proxy_token)
+    # Whether a caller from the container bridge gateway may be taken for the
+    # host on the loopback-or-gateway routes (/debug/memory, /v1/compress,
+    # /v1/usage). The gateway address alone cannot tell the host from a peer
+    # container (#4794): trust it only when the gate makes every non-loopback
+    # caller present the token, or the operator acknowledged the open bind,
+    # which is documented to mean a publication on host loopback only.
+    app.state.container_gateway_vouched = bool(_proxy_token) or _bind_decision.acknowledged
 
     def _apply_security_headers(response) -> None:
         # setdefault: never clobber a header an upstream/handler already set.
@@ -6123,8 +6156,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         Returns empty list if log_full_messages is disabled (messages are not stored).
         """
-        if limit > 100:
-            limit = 100
+        # Clamp both ends: limit<=0 would otherwise slice the whole log.
+        limit = max(1, min(limit, 100))
 
         transformations = []
         log_full_messages = proxy.config.log_full_messages if proxy else False
@@ -7294,10 +7327,15 @@ def _run_uvicorn(
     uvicorn_kwargs: dict[str, Any],
 ) -> None:
     """Hand off to uvicorn. Split out so the bind target stays testable."""
+    from headroom.proxy.uvicorn_logging import uvicorn_log_config
+
     uvicorn.run(
         app_target,
         **bind_kwargs,
         log_level=log_level,
+        # uvicorn's own loggers do not propagate to the proxy's handlers, so
+        # they get the same one-record-per-line formatting here.
+        log_config=uvicorn_log_config(),
         workers=workers if workers > 1 else None,  # None = single process (default)
         limit_concurrency=limit_concurrency,
         # Defense-in-depth: the loopback guard for /debug/* endpoints trusts

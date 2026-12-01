@@ -233,3 +233,95 @@ def test_overflowing_passthrough_names_add_no_dollars():
         "passthrough:gpt-4o", tokens_saved=0, tokens_sent=100_000, uncached_tokens=100_000
     )
     assert tracker.stats()["total_input_cost_usd"] == 0.0
+
+
+def test_overflow_override_pricing_keeps_replayed_savings():
+    """A folded override-priced request keeps the fresh/replayed split.
+
+    JerrettDavis review 2026-12-01 (#3825): merging main's replayed/fresh
+    savings distinction with the branch's selected-price resolution must
+    carry fresh_saved, replayed_saved, savings_long_context and
+    selected_pricing through the combined folded path. Fails before the
+    fix if the folded path re-resolves the catalog (stats $0.51-style) or
+    prices the replayed share at catalog rates instead of the selected
+    override (cache-aware savings disagree with the tracked control).
+    """
+    kwargs = {
+        "tokens_saved": 5_000,
+        "replayed_saved": 2_000,
+        "tokens_sent": 200_000,
+        "cache_read_tokens": 120_000,
+        "cache_write_tokens": 10_000,
+        "uncached_tokens": 70_000,
+        "output_tokens": 1_000,
+        "pricing": (100.0, 200.0),
+        "pricing_override": True,
+    }
+    control = CostTracker()
+    control.record_tokens("gpt-4o", **kwargs)
+    tracker = CostTracker()
+    _saturate_with_unpriced_names(tracker)
+    tracker.record_tokens("gpt-4o", **kwargs)
+
+    assert tracker.period_cost_breakdown()["total_usd"] == 14.20
+    assert tracker.totals() == (200_000, 14.0)
+    want, got = control.stats(), tracker.stats()
+    for field in (
+        "total_input_cost_usd",
+        "output_cost_usd",
+        "total_cost_usd",
+        "savings_usd",
+        "cache_aware_savings_usd",
+    ):
+        assert got[field] == want[field], field
+    assert tracker.totals() == control.totals()
+    # The replayed share prices as cached-prefix content, not live zone:
+    # the same request with no replayed share saves more.
+    fresh_only = CostTracker()
+    _saturate_with_unpriced_names(fresh_only)
+    fresh_only.record_tokens("gpt-4o", **{**kwargs, "replayed_saved": 0})
+    assert got["cache_aware_savings_usd"] < fresh_only.stats()["cache_aware_savings_usd"]
+
+
+def test_overflow_fallback_pricing_keeps_replayed_savings():
+    """A folded unknown-model request keeps the fresh/replayed split.
+
+    JerrettDavis review 2026-12-01 (#3825): same combined folded path as
+    the override case, for the unknown-model fallback price ($3.00/$10 per
+    1M). Fails before the fix if the folded replayed share is valued at
+    catalog rates (none exist for an unknown model, so it would book $0)
+    instead of the selected fallback.
+    """
+    kwargs = {
+        "tokens_saved": 5_000,
+        "replayed_saved": 2_000,
+        "tokens_sent": 1_000_000,
+        "cache_read_tokens": 800_000,
+        "cache_write_tokens": 0,
+        "uncached_tokens": 200_000,
+        "output_tokens": 1_000,
+    }
+    control = CostTracker()
+    control.record_tokens("made-up-model-zzz", **kwargs)
+    tracker = CostTracker()
+    _saturate_with_unpriced_names(tracker)
+    tracker.record_tokens("made-up-model-zzz", **kwargs)
+
+    assert tracker.period_cost_breakdown()["total_usd"] == 1.81
+    assert tracker.totals() == (1_000_000, 1.8)
+    assert tracker.stats()["total_input_cost_usd"] == 1.8
+    want, got = control.stats(), tracker.stats()
+    for field in (
+        "total_input_cost_usd",
+        "output_cost_usd",
+        "total_cost_usd",
+        "savings_usd",
+        "cache_aware_savings_usd",
+    ):
+        assert got[field] == want[field], field
+    assert tracker.totals() == control.totals()
+    assert got["cache_aware_savings_usd"] > 0
+    fresh_only = CostTracker()
+    _saturate_with_unpriced_names(fresh_only)
+    fresh_only.record_tokens("made-up-model-zzz", **{**kwargs, "replayed_saved": 0})
+    assert got["cache_aware_savings_usd"] < fresh_only.stats()["cache_aware_savings_usd"]
