@@ -783,3 +783,212 @@ def test_direct_callers_keep_trying_a_busy_slot(monkeypatch) -> None:
         assert out == text
 
     assert busy.calls == 2
+
+
+def test_a_finished_request_does_not_leave_its_busy_slot_to_direct_callers(
+    monkeypatch,
+) -> None:
+    """``apply()`` leaves its state bound in the Context; a later direct call in
+    that Context must not inherit the request's busy-slot verdict."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    busy = _BusyKompress(wait_s=0.0)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    monkeypatch.setattr(router, "_get_kompress", lambda: busy)
+    _apply(router)
+    assert busy.calls == 1
+
+    text = _prose(2_000, seed=99)
+    router._try_ml_compressor(text, context="")
+
+    assert busy.calls == 2, "a direct call after apply() skipped Kompress"
+
+
+class _DeadlineRecordingKompress(_SlowKompress):
+    """Records the request-scoped kwargs each call received, and the router
+    state the call ran under."""
+
+    shares_request_deadline = True
+
+    def __init__(self, router: cr.ContentRouter) -> None:
+        super().__init__(per_call_s=0.0)
+        self.router = router
+        self.seen: list[dict[str, object]] = []
+        self.states: list[object] = []
+
+    def compress(self, text: str, **kwargs: object) -> _StubResult:
+        self.seen.append(
+            {k: kwargs.get(k) for k in ("_deadline_started_at", "_time_budget_cap_seconds")}
+        )
+        self.states.append(self.router._runtime_state_var.get())
+        return super().compress(text, **kwargs)
+
+
+def test_a_finished_request_does_not_leave_its_ml_run_state_to_direct_callers(
+    monkeypatch,
+) -> None:
+    """A direct call after ``apply()`` in the same Context runs unbudgeted and
+    without the finished request's deadline origin."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "60")
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    kompress = _DeadlineRecordingKompress(router)
+    monkeypatch.setattr(router, "_get_kompress", lambda: kompress)
+    _apply(router)
+    assert kompress.seen, "apply() never reached Kompress"
+    assert kompress.seen[0]["_deadline_started_at"] is not None
+    request_state = kompress.states[0]
+
+    kompress.seen.clear()
+    router._try_ml_compressor(_prose(2_000, seed=98), context="")
+
+    assert kompress.seen == [{"_deadline_started_at": None, "_time_budget_cap_seconds": None}]
+    state = router._runtime_state_var.get()
+    assert state.ml_budget_active is False
+    assert state.ml_elapsed == 0.0
+    # The request's own state is left alone: a Pass 2 worker the watchdog
+    # stopped waiting for may still be running against it.
+    assert state is not request_state
+    assert request_state.ml_budget_active is True
+    assert request_state.kompress_deadline_started_at is not None
+
+
+def _flat_tool_messages(n: int, seed: int) -> list[dict]:
+    """``n`` flat-string tool results: Pass 2 compresses these on worker threads."""
+    ids = [f"call_{seed}_{i}" for i in range(n)]
+    return [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": i, "type": "function", "function": {"name": "Bash", "arguments": "{}"}}
+                for i in ids
+            ],
+        },
+        *(
+            {"role": "tool", "tool_call_id": i, "content": _prose(6_000, seed=seed * 100 + k)}
+            for k, i in enumerate(ids)
+        ),
+    ]
+
+
+def _apply_flat(router: cr.ContentRouter, messages: list[dict]) -> None:
+    router.apply(messages, _Tokenizer(), force_kompress=True, min_tokens_to_compress=1)
+
+
+class _CountingKompress(_SlowKompress):
+    """Thread-safe call count, and how many calls ran at the same time."""
+
+    def __init__(self, per_call_s: float) -> None:
+        super().__init__(per_call_s)
+        self._lock = threading.Lock()
+        self._active = 0
+        self.max_active = 0
+
+    def compress(self, text: str, **kwargs: object) -> _StubResult:
+        with self._lock:
+            self._active += 1
+            self.max_active = max(self.max_active, self._active)
+        try:
+            return super().compress(text, **kwargs)
+        finally:
+            with self._lock:
+                self._active -= 1
+
+
+class _LockedBusyKompress(_BusyKompress):
+    def __init__(self, wait_s: float) -> None:
+        super().__init__(wait_s)
+        self._lock = threading.Lock()
+
+    def compress(self, text: str, **kwargs: object) -> _BusyResult:
+        with self._lock:
+            self.calls += 1
+        time.sleep(self.wait_s)
+        return _BusyResult(
+            compressed=text, compressed_tokens=cr._estimate_tokens(text), saturated=True
+        )
+
+
+def test_parallel_tool_outputs_wait_for_a_busy_slot_once(monkeypatch) -> None:
+    """Pass 2 workers must not each start their own slot wait before the first
+    one has reported the slot busy."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    free = _CountingKompress(per_call_s=0.0)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    monkeypatch.setattr(router, "_get_kompress", lambda: free)
+    _apply_flat(router, _flat_tool_messages(4, seed=1))
+    assert free.calls == 4, f"payload no longer reaches Kompress once per message: {free.calls}"
+
+    busy = _LockedBusyKompress(wait_s=0.2)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    monkeypatch.setattr(router, "_get_kompress", lambda: busy)
+    _apply_flat(router, _flat_tool_messages(4, seed=2))
+
+    assert busy.calls == 1, f"{busy.calls} parallel workers each waited for the busy slot"
+
+
+def test_a_free_slot_keeps_parallel_workers_concurrent(monkeypatch) -> None:
+    """Only the first call is serialized; once the slot answered, siblings overlap."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    free = _CountingKompress(per_call_s=0.1)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    monkeypatch.setattr(router, "_get_kompress", lambda: free)
+    _apply_flat(router, _flat_tool_messages(5, seed=3))
+
+    assert free.calls == 5
+    assert free.max_active > 1, "Kompress calls were serialized after a successful probe"
+
+
+def test_a_busy_slot_is_not_cached_as_a_skip(monkeypatch) -> None:
+    """Blocks passed through for a busy slot are re-evaluated on the next turn."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    messages = _flat_tool_messages(3, seed=4)
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+
+    busy = _LockedBusyKompress(wait_s=0.0)
+    monkeypatch.setattr(router, "_get_kompress", lambda: busy)
+    _apply_flat(router, messages)
+    assert busy.calls == 1
+
+    free = _CountingKompress(per_call_s=0.0)
+    monkeypatch.setattr(router, "_get_kompress", lambda: free)
+    _apply_flat(router, messages)
+
+    assert free.calls == 3, f"only {free.calls} of 3 blocks were retried once the slot freed up"
+
+
+def test_a_busy_slot_is_not_cached_as_a_skip_for_content_blocks(monkeypatch) -> None:
+    """Same for the content-block path. Pure prose, so the busy-slot result is
+    the block unchanged (the case the skip cache records)."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": _prose(40_000, seed=5)}
+            ],
+        },
+    ]
+
+    def _run() -> None:
+        router.apply(messages, _Tokenizer(), frozen_message_count=1, min_tokens_to_compress=1)
+
+    busy = _BusyKompress(wait_s=0.0)
+    monkeypatch.setattr(router, "_get_kompress", lambda: busy)
+    _run()
+    assert busy.calls == 1
+
+    free = _CountingKompress(per_call_s=0.0)
+    monkeypatch.setattr(router, "_get_kompress", lambda: free)
+    _run()
+
+    assert free.calls > 0, "a block passed through for a busy slot was cached as a skip"
