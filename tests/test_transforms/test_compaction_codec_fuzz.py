@@ -2,7 +2,7 @@
 
 For generated arrays rendered by the native compactor, and for random edits
 of those renders, ``expand_compacted`` must give exactly the Rust decoder's
-answer (``_core.compaction_decode``), ``None`` included, must never raise,
+answer (``_core._compaction_decode``), ``None`` included, must never raise,
 and must never return a value for text holding a removal marker.
 
 Example counts: ``HEADROOM_CODEC_FUZZ_EXAMPLES`` (default 200 per test).
@@ -153,7 +153,7 @@ def edited(draw: Any, text: str) -> str:
 
 
 def _agree(text: str) -> Any:
-    rust = _core.compaction_decode(text)
+    rust = _core._compaction_decode(text)
     python = expand_compacted(text)
     if rust is None:
         assert python is None, text
@@ -168,7 +168,7 @@ def _agree(text: str) -> Any:
 @FUZZ
 @given(arrays())
 def test_python_and_rust_agree_on_native_renders(items_text: str) -> None:
-    render, exact = _core.compaction_render(items_text)
+    render, exact = _core._compaction_render(items_text)
     decoded = _agree(render)
     if exact:
         assert decoded is not None
@@ -178,7 +178,7 @@ def test_python_and_rust_agree_on_native_renders(items_text: str) -> None:
 @FUZZ
 @given(st.data())
 def test_python_and_rust_agree_on_edited_renders(data: Any) -> None:
-    render, _ = _core.compaction_render(data.draw(arrays()))
+    render, _ = _core._compaction_render(data.draw(arrays()))
     _agree(data.draw(edited(render)))
 
 

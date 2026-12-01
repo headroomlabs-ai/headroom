@@ -10,7 +10,7 @@ every ``render`` and must reproduce ``expected`` exactly, ``null`` included.
 Cases come from every producer of csv-schema text, over synthetic adversarial
 inputs (no real data):
 
-- ``render``: the default compaction + formatter (``_core.compaction_render``)
+- ``render``: the default compaction + formatter (``_core._compaction_render``)
 - ``crusher``: ``SmartCrusher.crush_array_json`` with the savings gate off
 - ``walker``: ``SmartCrusher.compact_document_json`` on ``{"v": <input>}``
 - ``factor_values``: Python value factoring of the ``render`` output
@@ -309,7 +309,7 @@ def _produce(inputs: dict[str, str]) -> list[dict[str, Any]]:
     crusher = _crusher()
     out = []
     for name, text in inputs.items():
-        render, exact = _core.compaction_render(text)
+        render, exact = _core._compaction_render(text)
         out.append({"name": f"render/{name}", "input": text, "render": render, "lossless": exact})
         factored = factor_values(render)
         if factored != render:
@@ -347,7 +347,7 @@ def _with_expected(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from headroom import _core
 
     for case in cases:
-        case["expected"] = _core.compaction_decode(case["render"])
+        case["expected"] = _core._compaction_decode(case["render"])
     return cases
 
 

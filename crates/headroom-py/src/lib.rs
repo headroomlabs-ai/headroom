@@ -67,7 +67,8 @@ fn minify_json(py: Python<'_>, content: PyBackedStr) -> PyResult<Option<String>>
 /// The Rust csv-schema decoder, for cross-language checks: the array
 /// `text` decodes to, serialized as JSON (number tokens as written), or
 /// `None`. Must agree with `headroom.transforms.compaction_codec`.
-#[pyfunction]
+/// Test-only: exposed as `_core._compaction_decode`.
+#[pyfunction(name = "_compaction_decode")]
 fn compaction_decode(py: Python<'_>, text: &str) -> Option<String> {
     let text = text.to_string();
     py.detach(move || {
@@ -79,7 +80,8 @@ fn compaction_decode(py: Python<'_>, text: &str) -> Option<String> {
 /// The csv-schema render of a JSON array of objects under the default
 /// compaction config (no CCR markers), and whether the text alone decodes
 /// back to exactly that array. For cross-language checks and fuzzing.
-#[pyfunction]
+/// Test-only: exposed as `_core._compaction_render`.
+#[pyfunction(name = "_compaction_render")]
 fn compaction_render(py: Python<'_>, items_json: &str) -> PyResult<(String, bool)> {
     use headroom_core::transforms::smart_crusher::compaction::{
         compact, decodes_to, CompactConfig, CsvSchemaFormatter, Formatter,
