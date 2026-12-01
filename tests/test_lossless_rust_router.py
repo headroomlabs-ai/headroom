@@ -182,3 +182,24 @@ def test_short_fold_keeps_a_nested_cache_breakpoint(tokenizer) -> None:
     assert result.messages[2]["content"][0]["content"] == [
         {"type": "text", "text": VISIBLE, "cache_control": {"type": "ephemeral"}}
     ]
+
+
+def test_legacy_function_read_is_not_folded_under_read_protection(
+    tokenizer, monkeypatch
+) -> None:
+    # A legacy role:function result has no call id to tie it to its command,
+    # so with read protection on it may be a file read and stays byte-exact.
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    messages = [
+        {"role": "user", "content": "show the file"},
+        {
+            "role": "assistant",
+            "content": None,
+            "function_call": {"name": "bash", "arguments": '{"command": "cat build.log"}'},
+        },
+        {"role": "function", "name": "bash", "content": COLOURED},
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    assert result.messages[2]["content"] == COLOURED

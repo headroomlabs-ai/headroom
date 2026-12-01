@@ -4712,13 +4712,18 @@ class ContentRouter(Transform):
         ``\\r`` redraw overwrote) only runs on output of a known command that
         does not quote file bytes: a search hit, a read or a diff can hold a
         literal ``\\r`` from the file. Error output stays verbatim (see
-        :meth:`_is_protected_error`). ``None`` leaves the result as it is.
+        :meth:`_is_protected_error`). With read protection on, a result whose
+        command is unknown (a legacy ``role: function`` result has no call id)
+        may be a read, so it stays verbatim too. ``None`` leaves the result
+        as it is.
         """
-        if self._is_read_observation(tool_id, msg_index) or self._is_protected_error(
-            content, is_error=is_error
+        command = self._observation_command(tool_id)
+        if (
+            self._is_read_observation(tool_id, msg_index)
+            or (not command and read_protection_enabled())
+            or self._is_protected_error(content, is_error=is_error)
         ):
             return None
-        command = self._observation_command(tool_id)
         terminal = (
             bool(command)
             and not _bash_command_is_search(command, self.config.bash_search_commands)
