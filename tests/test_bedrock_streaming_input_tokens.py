@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -43,7 +44,7 @@ def _make_bedrock_backend(events: list[StreamEvent]) -> MagicMock:
 
     async def fake_stream(body: dict, headers: dict) -> AsyncIterator[StreamEvent]:
         for evt in events:
-            yield evt
+            yield deepcopy(evt)
 
     mock = MagicMock()
     mock.name = "bedrock"
@@ -153,7 +154,9 @@ def test_bedrock_streaming_preserves_nonzero_upstream_input_tokens() -> None:
     assert _message_start_input_tokens(body) == upstream_input_tokens
 
 
-def _post_stream_stats(backend: MagicMock, section: str = "tokens") -> dict:
+def _post_stream_stats(
+    backend: MagicMock, section: str = "tokens", *, stream_bodies: list[str] | None = None
+) -> dict:
     """Run one streamed turn and return the requested /stats section."""
     config = ProxyConfig(
         optimize=False,
@@ -176,6 +179,8 @@ def _post_stream_stats(backend: MagicMock, section: str = "tokens") -> dict:
                 headers={"x-api-key": "sk-ant-test", "anthropic-version": "2023-06-01"},
             )
             assert resp.status_code == 200, resp.text[:200]
+            if stream_bodies is not None:
+                stream_bodies.append(resp.text)
             return client.get("/stats").json()[section]
 
 
@@ -201,12 +206,13 @@ def test_bedrock_stream_prices_reported_uncached_input(
         events = _bedrock_events(input_tokens=uncached_tokens, cache_read_input_tokens=4000)
     backend = _make_bedrock_backend(events)
 
-    cost = _post_stream_stats(backend, section="cost")
+    stream_bodies: list[str] = []
+    cost = _post_stream_stats(backend, section="cost", stream_bodies=stream_bodies)
 
     assert cost["total_input_tokens"] == 4000 + uncached_tokens
     assert cost["total_input_cost_usd"] == round(0.0012 + uncached_tokens * 3e-6, 4)
     if usage_event == "message_delta":
-        opening_estimate = events[0].data["message"]["usage"]["input_tokens"]
+        opening_estimate = _message_start_input_tokens(stream_bodies[0])
         assert opening_estimate > 0
         assert opening_estimate != uncached_tokens
 
