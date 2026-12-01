@@ -112,9 +112,9 @@ def is_compacted(text: str) -> bool:
     """Return True if ``text`` looks like a densified block.
 
     A cheap structural gate for :func:`expand_compacted`, not a validation:
-    the first non-empty line must open with ``[<digits>]{`` (and close the
-    brace on that line) or with ``__buckets:``. Accepts a JSON-string-wrapped
-    block.
+    the first non-empty line must open with ``[<digits>]{`` or ``[<digits>+]{``
+    (and close the brace on that line) or with ``__buckets:``. Accepts a
+    JSON-string-wrapped block.
     """
     if not text:
         return False
@@ -124,7 +124,8 @@ def is_compacted(text: str) -> bool:
     if not first.startswith("["):
         return False
     rbracket = first.find("]")
-    if rbracket < 2 or not first[1:rbracket].isdigit():
+    count = first[1:rbracket].removesuffix("+")  # `+`: a `table` column
+    if rbracket < 2 or not count.isdigit():
         return False
     return first[rbracket + 1 : rbracket + 2] == "{" and "}" in first[rbracket:]
 
