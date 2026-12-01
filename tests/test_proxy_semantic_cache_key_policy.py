@@ -69,6 +69,25 @@ def test_semantic_cache_key_keeps_literal_types_in_tool_defaults() -> None:
     assert key({"properties": {"a": 1, "b": 2}}) == key({"properties": {"b": 2, "a": 1}})
 
 
+@pytest.mark.parametrize("named_map", ["$defs", "definitions", "patternProperties"])
+@pytest.mark.parametrize("name", ["default", "enum", "address"])
+def test_semantic_cache_key_walks_named_subschemas_by_value(named_map: str, name: str) -> None:
+    def response_format(*names: str) -> dict:
+        subschema = {"type": "object", "properties": {n: {"type": "string"} for n in names}}
+        schema = {"type": "object", named_map: {name: subschema}}
+        return {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+
+    def key(*names: str) -> str:
+        return compute_semantic_cache_key(
+            MESSAGES, MODEL, partition="p_test", response_format=response_format(*names)
+        )
+
+    # A subschema's name is chosen by the application, even when it matches a
+    # data keyword, so its property order still counts.
+    assert key("a", "b") != key("b", "a")
+    assert key("a", "b") == key("a", "b")
+
+
 def test_semantic_cache_key_without_schema_properties_is_unchanged() -> None:
     fields = {"system": "Be brief.", "temperature": 0.5, "tools": [{"name": "noop"}]}
     expected = json.dumps(
