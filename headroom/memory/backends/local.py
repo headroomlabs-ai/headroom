@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from headroom.memory.adapters.graph_models import Entity, Relationship, Subgraph
+from headroom.memory.adapters.sqlite import SQLiteMemoryStore
 from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
 from headroom.memory.models import Memory, normalize_entity_refs
 from headroom.memory.ports import MemorySearchResult
@@ -300,7 +301,8 @@ class LocalBackend:
                 if name and name not in all_entity_names:
                     all_entity_names.append(name)
                 if name:
-                    entity_types[name.lower()] = ent.get("entity_type", "unknown")
+                    entity_type = ent.get("entity_type")
+                    entity_types[name.lower()] = "unknown" if entity_type is None else entity_type
 
         # Merge relationships from both formats
         all_relationships: list[dict[str, Any]] = list(relationships) if relationships else []
@@ -363,25 +365,25 @@ class LocalBackend:
             entity_id_map: dict[str, str] = {}
 
             for entity_name in all_entity_names:
-                # Check if entity already exists
-                existing = await self._graph.get_entity_by_name(user_id, entity_name)
-                if existing:
-                    entity_id_map[entity_name.lower()] = existing.id
+                name_lower = entity_name.lower()
+                if not isinstance(self._graph, SQLiteGraphStore):
+                    existing = await self._graph.get_entity_by_name(user_id, entity_name)
+                    if existing is not None:
+                        entity_id_map[name_lower] = existing.id
+                        continue
+
+                entity = Entity(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    name=entity_name,
+                    entity_type=entity_types.get(name_lower, "unknown"),
+                    metadata={"source_memory_id": primary_memory.id},
+                )
+                if isinstance(self._graph, SQLiteGraphStore):
+                    entity = await self._graph.get_or_add_entity(entity)
                 else:
-                    # Create new entity with type if available
-                    entity_type = entity_types.get(entity_name.lower(), "unknown")
-                    entity = Entity(
-                        id=str(uuid.uuid4()),
-                        user_id=user_id,
-                        name=entity_name,
-                        entity_type=entity_type,
-                        metadata={"source_memory_id": primary_memory.id},
-                    )
-                    if isinstance(self._graph, SQLiteGraphStore):
-                        entity = await self._graph.get_or_add_entity(entity)
-                    else:
-                        await self._graph.add_entity(entity)
-                    entity_id_map[entity_name.lower()] = entity.id
+                    await self._graph.add_entity(entity)
+                entity_id_map[name_lower] = entity.id
 
             # Add relationships to graph
             if all_relationships:
@@ -656,12 +658,16 @@ class LocalBackend:
         deleted = await self._hierarchical_memory.delete(memory_id)
 
         if deleted:
-            # Clean up graph references
-            # Find and delete entities that were created from this memory
-            user_entities = await self._graph.get_entities_for_user(memory.user_id)
-            for entity in user_entities:
-                if entity.metadata.get("source_memory_id") == memory_id:
-                    await self._graph.delete_entity(entity.id)
+            store = self._hierarchical_memory.store
+            if isinstance(self._graph, SQLiteGraphStore) and isinstance(store, SQLiteMemoryStore):
+                await self._graph.remove_memory_references(
+                    memory.user_id, memory_id, store.find_entity_reference_sources
+                )
+            else:
+                user_entities = await self._graph.get_entities_for_user(memory.user_id)
+                for entity in user_entities:
+                    if entity.metadata.get("source_memory_id") == memory_id:
+                        await self._graph.delete_entity(entity.id)
 
         return deleted
 

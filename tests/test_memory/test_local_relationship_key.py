@@ -9,13 +9,20 @@ See https://github.com/headroomlabs-ai/headroom/issues/4362 (item 7).
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from threading import Barrier, get_ident
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 
+from headroom.memory.adapters.fts5 import FTS5TextIndex
+from headroom.memory.adapters.sqlite import SQLiteMemoryStore
 from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
 from headroom.memory.backends.local import LocalBackend
+from headroom.memory.config import MemoryConfig
+from headroom.memory.core import HierarchicalMemory
 from headroom.memory.models import Memory
 from headroom.memory.tools import MEMORY_TOOLS
 
@@ -45,51 +52,128 @@ def _backend() -> tuple[LocalBackend, AsyncMock]:
     return backend, add_relationship
 
 
+def _persistent_backend(path):
+    db_path = path / "memory.db"
+    backend = LocalBackend()
+    backend._hierarchical_memory = HierarchicalMemory(
+        SQLiteMemoryStore(db_path),
+        SimpleNamespace(dimension=3, index=AsyncMock(), remove=AsyncMock()),
+        FTS5TextIndex(db_path),
+        SimpleNamespace(embed=AsyncMock(return_value=np.array([1, 0, 0], dtype=np.float32))),
+        config=MemoryConfig(auto_bubble=False, vector_dimension=3),
+    )
+    backend._graph = SQLiteGraphStore(path / "graph.db")
+    backend._initialized = True
+    return backend
+
+
 @pytest.mark.asyncio
-async def test_concurrent_saves_share_the_same_graph_entity(tmp_path, monkeypatch):
-    first, _ = _backend()
-    second, _ = _backend()
-    db_path = tmp_path / "graph.db"
-    stores = [SQLiteGraphStore(db_path), SQLiteGraphStore(db_path)]
-    first._graph, second._graph = stores
-    both_missed = asyncio.Event()
-    misses = 0
+async def test_concurrent_saves_keep_shared_graph_links_after_delete(tmp_path, monkeypatch):
+    first, second = (_persistent_backend(tmp_path) for _ in range(2))
+    graph = await first.get_graph()
+    simultaneous_writers = Barrier(2, timeout=10)
+    writers = []
 
-    def pause_after_miss(lookup):
-        async def find(user_id, name):
-            nonlocal misses
-            entity = await lookup(user_id, name)
-            if name.lower() == "release" and entity is None:
-                misses += 1
-                if misses == 2:
-                    both_missed.set()
-                await asyncio.wait_for(both_missed.wait(), timeout=5)
-            return entity
+    def synchronize_first_write(open_connection):
+        pending = True
 
-        return find
+        @contextmanager
+        def connect():
+            with open_connection() as connection:
 
-    for store in stores:
-        monkeypatch.setattr(store, "get_entity_by_name", pause_after_miss(store.get_entity_by_name))
+                def trace(sql):
+                    nonlocal pending
+                    if pending and sql == "BEGIN IMMEDIATE":
+                        pending = False
+                        writers.append((get_ident(), connection))
+                        simultaneous_writers.wait()
 
-    await asyncio.gather(
-        first.save_memory(
-            content="Release uses Blue",
-            user_id="dev",
-            entities=["Release", "Blue"],
-            relationships=[{"source": "Release", "relation": "uses", "target": "Blue"}],
-        ),
-        second.save_memory(
-            content="release uses Green",
-            user_id="dev",
-            entities=["release", "Green"],
-            relationships=[{"source": "release", "relation": "uses", "target": "Green"}],
-        ),
+                connection.set_trace_callback(trace)
+                yield connection
+
+        return connect
+
+    for backend in (first, second):
+        store = await backend.get_graph()
+        monkeypatch.setattr(store, "_get_conn", synchronize_first_write(store._get_conn))
+
+    def save(backend, source, target):
+        return asyncio.run(
+            backend.save_memory(
+                content=f"{source} uses {target}",
+                user_id="dev",
+                entities=[source, target],
+                relationships=[{"source": source, "relation": "uses", "target": target}],
+            )
+        )
+
+    blue, green = await asyncio.gather(
+        asyncio.to_thread(save, first, "Release", "Blue"),
+        asyncio.to_thread(save, second, "release", "Green"),
     )
 
-    subgraph = await first.query_subgraph(["Release"], "dev", max_hops=1)
-    assert {entity.name.lower() for entity in subgraph.entities} == {"release", "blue", "green"}
-    entities = await stores[0].get_entities_for_user("dev")
+    assert not simultaneous_writers.broken
+    assert len({thread for thread, _ in writers}) == 2
+    assert len({connection for _, connection in writers}) == 2
+    assert blue.id != green.id
+    entities = await graph.get_entities_for_user("dev")
     assert sorted(entity.name.lower() for entity in entities) == ["blue", "green", "release"]
+    release = await graph.get_entity_by_name("dev", "Release")
+    assert release is not None
+    creator = release.metadata["source_memory_id"]
+    survivor, target = (green, "green") if creator == blue.id else (blue, "blue")
+
+    assert await first.delete_memory(creator)
+    assert await first.get_memory(survivor.id) is not None
+    remaining = await first.query_subgraph(["Release"], "dev", max_hops=1)
+    assert {entity.name.lower() for entity in remaining.entities} == {"release", target}
+    assert [edge.metadata["source_memory_id"] for edge in remaining.relationships] == [survivor.id]
+
+    # Two notes can also contribute distinct edges between the same nodes.
+    duplicate = await first.save_memory(
+        content="Write down the same relationship again",
+        user_id="dev",
+        entities=["Release", target],
+        relationships=[{"source": "Release", "relation": "uses", "target": target}],
+    )
+    assert await first.delete_memory(duplicate.id)
+    remaining = await first.query_subgraph(["Release"], "dev", max_hops=1)
+    assert [edge.metadata["source_memory_id"] for edge in remaining.relationships] == [survivor.id]
+
+    assert await first.delete_memory(survivor.id)
+    assert await graph.get_entities_for_user("dev") == []
+
+
+@pytest.mark.asyncio
+async def test_delete_keeps_entity_referenced_by_another_note_without_an_edge(tmp_path):
+    backend = _persistent_backend(tmp_path)
+    first = await backend.save_memory("First sighting", user_id="dev", entities=['München "Ops"'])
+    second = await backend.save_memory("Second sighting", user_id="dev", entities=['MÜNCHEN "OPS"'])
+    graph = await backend.get_graph()
+
+    assert await backend.delete_memory(first.id)
+    entity = await graph.get_entity_by_name("dev", 'München "Ops"')
+    assert entity is not None
+    assert entity.metadata["source_memory_id"] == second.id
+
+    assert await backend.delete_memory(second.id)
+    assert await graph.get_entities_for_user("dev") == []
+
+
+@pytest.mark.asyncio
+async def test_save_with_explicit_null_entity_type_uses_the_default(tmp_path):
+    backend = _persistent_backend(tmp_path)
+    saved = await backend.save_memory(
+        "Release uses the blue pool",
+        user_id="dev",
+        extracted_entities=[{"entity": "Release", "entity_type": None}],
+    )
+
+    assert await backend.get_memory(saved.id) is not None
+    graph = await backend.get_graph()
+    entity = await graph.get_entity_by_name("dev", "Release")
+    assert entity is not None
+    assert entity.entity_type == "unknown"
 
 
 def test_schema_names_the_key_relation() -> None:

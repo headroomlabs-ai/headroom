@@ -27,7 +27,7 @@ from ...fileperms import connect_private_sqlite
 from .graph_models import Entity, Relationship, RelationshipDirection, Subgraph
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from ..tracker import ComponentStats
 
@@ -362,6 +362,63 @@ class SQLiteGraphStore:
                 self._entity_to_row(entity),
             )
             return entity
+
+    async def remove_memory_references(
+        self,
+        user_id: str,
+        memory_id: str,
+        find_sources: Callable[[str, set[str]], dict[str, str]],
+    ) -> None:
+        """Remove a memory's edges and retain entities still referenced elsewhere."""
+        with self._lock, self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            entities = conn.execute(
+                """
+                SELECT id, name_lower FROM entities WHERE user_id = ?
+                AND CASE WHEN json_valid(metadata)
+                         THEN json_extract(metadata, '$.source_memory_id') END = ?
+                """,
+                (user_id, memory_id),
+            ).fetchall()
+            # Saves persist their notes before taking the same graph write lock.
+            sources = find_sources(user_id, {entity["name_lower"] for entity in entities})
+            conn.execute(
+                """
+                DELETE FROM relationships WHERE user_id = ?
+                AND CASE WHEN json_valid(metadata)
+                         THEN json_extract(metadata, '$.source_memory_id') END = ?
+                """,
+                (user_id, memory_id),
+            )
+            for entity in entities:
+                entity_id = entity["id"]
+                source = sources.get(entity["name_lower"])
+                if source is None:
+                    edge = conn.execute(
+                        """
+                        SELECT CASE WHEN json_valid(metadata)
+                                    THEN json_extract(metadata, '$.source_memory_id') END AS source
+                        FROM relationships WHERE source_id = ? OR target_id = ?
+                        ORDER BY source IS NULL LIMIT 1
+                        """,
+                        (entity_id, entity_id),
+                    ).fetchone()
+                    if edge is None:
+                        conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
+                        continue
+                    source = edge["source"]
+                if isinstance(source, str):
+                    conn.execute(
+                        """UPDATE entities SET metadata = json_set(metadata, '$.source_memory_id', ?)
+                        WHERE id = ?""",
+                        (source, entity_id),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE entities SET metadata = json_remove(metadata, '$.source_memory_id')
+                        WHERE id = ?""",
+                        (entity_id,),
+                    )
 
     async def delete_entity(self, entity_id: str) -> bool:
         """Delete an entity and all its relationships.
