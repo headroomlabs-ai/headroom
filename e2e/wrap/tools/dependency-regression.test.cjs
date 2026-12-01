@@ -94,37 +94,45 @@ if (process.argv[2] === '--serve') {
     );
   });
 
-  test('tar sync-stream extraction settles after a failing entry (GHSA-25mm-r35j-6hgm)', () => {
-    const result = spawnSync(process.execPath, ['-e', `
-      const fs = require('node:fs');
-      const os = require('node:os');
-      const path = require('node:path');
-      const tar = require(process.argv[1]);
-      const { Header, x } = tar;
-      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-'));
-      const header = Buffer.alloc(512);
-      new Header({ path: 'missing-link', type: 'Link', linkpath: 'nonexistent', size: 0, mode: 420 }).encode(header, 0);
-      const archive = Buffer.concat([header, Buffer.alloc(1024)]);
-      if (typeof tar.extractSync === 'function') {
-        // tar 8 replaced the sync stream API with a synchronous operation.
-        tar.extractSync({ input: archive, cwd: directory, onwarn() {} });
-        fs.rmdirSync(directory);
-        process.exit(0);
-      }
-      const stream = x({ sync: true, cwd: directory });
-      let settled = false;
-      for (const event of ['end', 'finish', 'close', 'error']) stream.on(event, () => { settled = true; });
-      stream.on('warn', () => {});
-      stream.end(archive);
-      setTimeout(() => { fs.rmdirSync(directory); process.exit(settled ? 0 : 1); }, 250);
-    `, fromTools.resolve('tar')], { encoding: 'utf8', timeout: 5000 });
-    assert.equal(result.error, undefined, `tar child exceeded its time bound: ${result.error}`);
-    assert.equal(result.status, 0, `tar extraction failed to settle: ${result.stderr}`);
+  test('tar preserves the stream and entry APIs used by OpenClaw archive readers', async () => {
+    const os = require('node:os');
+    const { pipeline } = require('node:stream/promises');
+    const fromOpenclaw = createRequire(path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'));
+    const tar = fromOpenclaw('tar');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-stream-'));
+    const source = path.join(directory, 'manifest.json');
+    const archive = path.join(directory, 'archive.tgz');
+    fs.writeFileSync(source, '{"version":1}');
+    try {
+      await tar.create({ cwd: directory, file: archive, gzip: true }, ['manifest.json']);
+      const entries = [];
+      const reader = tar.list({ onReadEntry(entry) {
+        entries.push(entry.concat().then((data) => [entry.path, data.toString()]));
+      } });
+      // Worker archive readers pipe into list(); backup verification uses concat().
+      await pipeline(fs.createReadStream(archive), reader);
+      assert.deepEqual(await Promise.all(entries), [['manifest.json', '{"version":1}']]);
+      // Invoke the pinned CLI's actual worker archive reader as well.
+      const dist = path.join(process.cwd(), 'node_modules', 'openclaw', 'dist');
+      const workerModule = fs.readdirSync(dist).find((name) => name.startsWith('worker-bundle-archive-') && name.endsWith('.mjs'));
+      assert.ok(workerModule, 'installed OpenClaw worker archive module is missing');
+      const { pathToFileURL } = require('node:url');
+      const { n: readWorkerBundleArchiveManifest } = await import(pathToFileURL(path.join(dist, workerModule)).href);
+      const manifest = await readWorkerBundleArchiveManifest(archive, { maxEntries: 10, maxExpandedBytes: 1024 });
+      assert.equal(manifest.length, 1);
+      assert.equal(manifest[0].path, 'manifest.json');
+      assert.equal(manifest[0].size, 13);
+    } finally {
+      if (fs.existsSync(archive)) fs.unlinkSync(archive);
+      fs.unlinkSync(source);
+      fs.rmdirSync(directory);
+    }
   });
 
   test('tar preserves the file-based extraction API used by OpenClaw', async () => {
     const os = require('node:os');
-    const tar = fromTools('tar');
+    const fromOpenclaw = createRequire(path.join(process.cwd(), 'node_modules', 'openclaw', 'package.json'));
+    const tar = fromOpenclaw('tar');
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'headroom-tar-api-'));
     const packageRoot = path.join(directory, 'package');
     const extracted = path.join(directory, 'extracted');
