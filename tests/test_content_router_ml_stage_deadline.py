@@ -17,6 +17,7 @@ slow stage is entered, not how slow it is.
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import json
 import random
 import threading
@@ -686,6 +687,7 @@ class _BusyResult:
     compressed: str
     compressed_tokens: int
     saturated: bool
+    slot_acquired: bool = False
 
 
 class _BusyKompress:
@@ -695,6 +697,8 @@ class _BusyKompress:
     as the real compressor does on ``semaphore is None``. ``saturated=False``
     models a compressor that does not report the reason.
     """
+
+    uses_execution_slot = True
 
     def __init__(self, wait_s: float, *, saturated: bool = True) -> None:
         self.wait_s = wait_s
@@ -928,11 +932,26 @@ def test_parallel_tool_outputs_wait_for_a_busy_slot_once(monkeypatch) -> None:
     assert busy.calls == 1, f"{busy.calls} parallel workers each waited for the busy slot"
 
 
+class _FreeSlotKompress(_CountingKompress):
+    """A free execution slot: every call holds it and says so."""
+
+    uses_execution_slot = True
+
+    def compress(self, text: str, **kwargs: object) -> _BusyResult:
+        out = super().compress(text, **kwargs)
+        return _BusyResult(
+            compressed=out.compressed,
+            compressed_tokens=out.compressed_tokens,
+            saturated=False,
+            slot_acquired=True,
+        )
+
+
 def test_a_free_slot_keeps_parallel_workers_concurrent(monkeypatch) -> None:
     """Only the first call is serialized; once the slot answered, siblings overlap."""
     monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
     monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
-    free = _CountingKompress(per_call_s=0.1)
+    free = _FreeSlotKompress(per_call_s=0.1)
     router = cr.ContentRouter(cr.ContentRouterConfig())
     monkeypatch.setattr(router, "_get_kompress", lambda: free)
     _apply_flat(router, _flat_tool_messages(5, seed=3))
@@ -992,3 +1011,85 @@ def test_a_busy_slot_is_not_cached_as_a_skip_for_content_blocks(monkeypatch) -> 
     _run()
 
     assert free.calls > 0, "a block passed through for a busy slot was cached as a skip"
+
+
+class _HeldSlotKompress:
+    """Kompress whose execution slot another request is holding.
+
+    Like the real compressor, a block under the word floor passes through
+    before asking for the slot (neither ``saturated`` nor ``slot_acquired``);
+    an eligible block waits ``wait_s`` for the slot and comes back saturated.
+    """
+
+    uses_execution_slot = True
+
+    def __init__(self, wait_s: float, min_words: int = 50) -> None:
+        self.wait_s = wait_s
+        self.min_words = min_words
+        self._lock = threading.Lock()
+        self.short_calls = 0
+        self.slot_waits = 0
+        self._waiting = 0
+        self.max_waiting = 0
+
+    def is_ready(self) -> bool:
+        return True
+
+    def ensure_background_load(self) -> None:  # pragma: no cover - never reached
+        raise AssertionError("stub is always ready")
+
+    def compress(self, text: str, **_kwargs: object) -> _BusyResult:
+        tokens = cr._estimate_tokens(text)
+        if len(text.split()) < self.min_words:
+            with self._lock:
+                self.short_calls += 1
+            return _BusyResult(compressed=text, compressed_tokens=tokens, saturated=False)
+        with self._lock:
+            self.slot_waits += 1
+            self._waiting += 1
+            self.max_waiting = max(self.max_waiting, self._waiting)
+        try:
+            time.sleep(self.wait_s)
+        finally:
+            with self._lock:
+                self._waiting -= 1
+        return _BusyResult(compressed=text, compressed_tokens=tokens, saturated=True)
+
+
+def test_an_early_short_passthrough_does_not_lift_the_probe(monkeypatch) -> None:
+    """#5105 review: a short block passes through before Kompress asks for the
+    slot, so it says nothing about whether the slot is free. Eligible blocks
+    that arrive afterwards, while the slot is held, must still wait for it
+    once, not each start their own wait."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    held = _HeldSlotKompress(wait_s=0.2)
+    monkeypatch.setattr(router, "_get_kompress", lambda: held)
+
+    state = cr._PerRequestRuntimeState(ml_budget_active=True)
+    ctx = contextvars.copy_context()
+    ctx.run(router._runtime_state_var.set, state)
+
+    short = " ".join(_prose(2_000, seed=11).split()[:40])
+    out, _tokens = ctx.run(router._try_ml_compressor, short, "")
+    assert out == short
+    assert held.short_calls == 1
+    assert state.kompress_slot_confirmed is False, "a short passthrough confirmed the slot"
+
+    start = threading.Barrier(3)
+
+    def _eligible(seed: int) -> None:
+        text = " ".join(_prose(4_000, seed=seed).split()[:100])
+        start.wait()
+        ctx.copy().run(router._try_ml_compressor, text, "")
+
+    threads = [threading.Thread(target=_eligible, args=(20 + i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
+
+    assert held.slot_waits == 1, f"{held.slot_waits} eligible blocks waited for the held slot"
+    assert held.max_waiting == 1
+    assert state.kompress_saturated is True

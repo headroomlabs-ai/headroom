@@ -3211,8 +3211,10 @@ class _PerRequestRuntimeState:
     # ``apply()`` call owns (``ml_budget_active``); the next request tries
     # again.
     kompress_saturated: bool = False
-    # Set once a Kompress call of THIS request came back without finding the
-    # slot busy. Until then, Pass 2's parallel workers take turns through
+    # Set once a Kompress call of THIS request actually held the execution
+    # slot (``KompressResult.slot_acquired``). A passthrough that returned
+    # before asking for the slot (a short block, say) does not count: it says
+    # nothing about whether the slot is free. Until then, Pass 2's parallel workers take turns through
     # ``kompress_probe_lock``: one makes the timed slot wait and the rest see
     # its outcome, instead of each starting its own wait before the first
     # one has set ``kompress_saturated``. Reentrant so a nested ML call on
@@ -5715,7 +5717,11 @@ class ContentRouter(Transform):
         ):
             return self._try_ml_compressor_once(content, context, question, target_ratio)
         compressor = self._get_kompress()
-        if not compressor or not compressor.is_ready():
+        if (
+            not compressor
+            or not getattr(compressor, "uses_execution_slot", False)
+            or not compressor.is_ready()
+        ):
             return self._try_ml_compressor_once(content, context, question, target_ratio)
         # #5105: until this request knows whether the execution slot is free,
         # let one worker at a time find out. A parallel sibling that arrived
@@ -5987,7 +5993,10 @@ class ContentRouter(Transform):
                                 "Kompress execution slot busy; passing this request's "
                                 "remaining blocks through without waiting for it again"
                             )
-                        elif _ml_state.ml_budget_active and not getattr(result, "saturated", False):
+                        elif _ml_state.ml_budget_active and getattr(result, "slot_acquired", False):
+                            # Only a call that held the slot proves it free; an
+                            # early passthrough (short input, degraded model)
+                            # never asked, so the next sibling keeps probing.
                             _ml_state.kompress_slot_confirmed = True
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
