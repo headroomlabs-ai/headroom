@@ -67,19 +67,38 @@ impl StagedCcrWrites {
     /// back to JSON stages blobs the render does not use. Checks the
     /// whole set before writing anything: false when one was never
     /// staged or the store cannot hold them all at once. Writes in sorted
-    /// order, so the outcome does not depend on iteration order, then
-    /// false when any is not retrievable (a re-stored hash keeps its old
-    /// place in the eviction order). On false the render must not ship.
+    /// order, so the outcome does not depend on iteration order.
+    ///
+    /// A re-stored hash keeps its old place in a FIFO store's eviction
+    /// order, so this batch's new blobs can evict an older one it needs.
+    /// Each pass re-stores what went missing, now as a fresh entry; once
+    /// every needed blob is fresh, evictions only take older, unneeded
+    /// entries, so a set that fits is in place after at most
+    /// `wanted.len()` extra passes. Still missing then (a concurrent
+    /// writer, say): false, and the render must not ship.
     fn commit(&self, store: &dyn CcrStore, wanted: &BTreeSet<&str>) -> bool {
         let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
         let fits = !store.capacity().is_some_and(|cap| wanted.len() > cap);
         if !fits || !wanted.iter().all(|hash| writes.contains_key(*hash)) {
             return false;
         }
-        for hash in wanted {
-            store.put(hash, &writes[*hash]);
+        let mut missing: Vec<&str> = wanted.iter().copied().collect();
+        for _ in 0..=wanted.len() {
+            for hash in &missing {
+                store.put(hash, &writes[*hash]);
+            }
+            // Re-check the whole set: this pass's writes may have evicted
+            // blobs an earlier pass already confirmed.
+            missing = wanted
+                .iter()
+                .copied()
+                .filter(|hash| store.get(hash).is_none())
+                .collect();
+            if missing.is_empty() {
+                return true;
+            }
         }
-        wanted.iter().all(|hash| store.get(hash).is_some())
+        false
     }
 }
 
@@ -2616,23 +2635,27 @@ mod tests {
     }
 
     #[test]
-    fn admission_does_not_depend_on_write_order() {
-        // A store of two holding a (oldest) and b; a render needs a and
-        // c. Whether both survive must not depend on hash-set iteration
-        // order, which differs per set.
+    fn a_render_that_fits_is_admitted_whatever_the_store_holds() {
+        // FIFO stores of capacity n, already full with the blobs a render
+        // needs at the oldest end: re-storing them does not move them, so
+        // the render's new blobs evict them unless commit puts them back.
         use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
-        let outcomes: std::collections::HashSet<bool> = (0..32)
-            .map(|_| {
-                let store = InMemoryCcrStore::with_capacity_and_ttl(2, DEFAULT_TTL);
-                store.put("a1", "A");
-                store.put("b1", "B");
-                let staged = StagedCcrWrites::default();
-                staged.put("a1", "A");
-                staged.put("c1", "C");
-                staged.commit(&store, &BTreeSet::from(["a1", "c1"]))
-            })
-            .collect();
-        assert_eq!(outcomes.len(), 1, "admission varied with write order");
+        let cases: [(usize, &[&str], &[&str]); 3] = [
+            (2, &["a1", "b1"], &["a1", "c1"]),
+            (3, &["a1", "b1", "f1"], &["a1", "b1", "c1"]),
+            (3, &["f1", "a1", "b1"], &["a1", "c1", "d1"]),
+        ];
+        for (capacity, held, wanted) in cases {
+            let store = InMemoryCcrStore::with_capacity_and_ttl(capacity, DEFAULT_TTL);
+            held.iter().for_each(|h| store.put(h, "old"));
+            let staged = StagedCcrWrites::default();
+            wanted.iter().for_each(|h| staged.put(h, "new"));
+            assert!(
+                staged.commit(&store, &wanted.iter().copied().collect()),
+                "{held:?} + {wanted:?} at capacity {capacity}"
+            );
+            assert!(wanted.iter().all(|h| store.get(h).is_some()));
+        }
     }
 
     #[test]
