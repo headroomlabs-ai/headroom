@@ -5,15 +5,14 @@ a new ``table`` column would come back as its nested render text: a wrong
 value. New renders that need the new grammar are written so the old decoder
 returns ``None``; every other render decodes the same in both.
 
-The old decoder is loaded from git history (``557de2dfb``, the last commit
-before the grammar); the test skips when that commit is not available, e.g.
-in a shallow clone.
+The old decoder is ``headroom/transforms/compaction_codec.py`` as of
+``557de2dfb``, the last commit before the grammar, kept verbatim as a fixture
+(``old_decoder_557de2dfb.py.txt``) so the test runs in shallow checkouts too.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
 import types
 from pathlib import Path
 from typing import Any
@@ -22,26 +21,14 @@ import pytest
 
 from headroom.transforms.smart_crusher import SmartCrusher
 
-OLD_COMMIT = "557de2dfb"
-REPO = Path(__file__).parents[2]
-CASES = json.loads(
-    (REPO / "tests/parity/fixtures/compaction_codec/cases.json").read_text(encoding="utf-8")
-)
+FIXTURES = Path(__file__).parents[1] / "parity/fixtures/compaction_codec"
+CASES = json.loads((FIXTURES / "cases.json").read_text(encoding="utf-8"))
 PRODUCERS = ("render/", "crusher/", "walker/", "factor_values/")
 
 
 @pytest.fixture(scope="module")
 def old_codec() -> types.ModuleType:
-    try:
-        source = subprocess.run(
-            ["git", "show", f"{OLD_COMMIT}:headroom/transforms/compaction_codec.py"],
-            cwd=REPO,
-            capture_output=True,
-            encoding="utf-8",
-            check=True,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError):
-        pytest.skip(f"commit {OLD_COMMIT} is not in this checkout")
+    source = (FIXTURES / "old_decoder_557de2dfb.py.txt").read_text(encoding="utf-8")
     module = types.ModuleType("old_compaction_codec")
     exec(compile(source, "old_compaction_codec.py", "exec"), module.__dict__)  # noqa: S102
     return module
