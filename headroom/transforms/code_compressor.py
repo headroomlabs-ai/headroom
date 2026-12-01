@@ -2623,21 +2623,32 @@ class CodeAwareCompressor(Transform):
                     # inside the class node (`class C {...} // note`). It is
                     # the class's own text, so nothing else emits it.
                     closing_text = closing_line[: _char_col(closing_line, node.end_point[1])]
-                # A comment that starts there and ends on a later row
-                # (`} /* note` / `continued */`) is inside the class node
-                # too: keep its rows, cut at the node's end.
+                # A comment (`} /* note` / `continued */`) or a C++ attribute
+                # (`} __attribute__((` / `aligned(32)))`) that starts there
+                # and ends on a later row is inside the class node too: keep
+                # its rows, cut at the node's end.
                 tail_rows: list[str] = []
-                if (
-                    semicolon is None
-                    and node.end_byte > body_node.end_byte
-                    and node.end_point[0] > body_end_line
-                ):
+                if node.end_byte > body_node.end_byte and node.end_point[0] > body_end_line:
                     closing_text = closing_line
                     end_row = node.end_point[0]
                     tail_rows = code_lines[body_end_line + 1 : end_row]
                     last_row = code_lines[end_row]
-                    tail_rows.append(last_row[: _char_col(last_row, node.end_point[1])])
-                if semicolon is not None:
+                    last_text = last_row[: _char_col(last_row, node.end_point[1])]
+                    if semicolon is not None:
+                        # The `;` sits on the node's last row, so the
+                        # terminator rules below apply to that row.
+                        if _is_top_level(node):
+                            last_text += ";"
+                        else:
+                            last_text = last_row[
+                                : _trailing_comment_end(
+                                    semicolon,
+                                    last_row,
+                                    _char_col(last_row, semicolon.end_point[1]),
+                                )
+                            ]
+                    tail_rows.append(last_text)
+                elif semicolon is not None:
                     if _is_top_level(node):
                         # A comment before the `;` is emitted on its own.
                         closing_text += ";"

@@ -2591,13 +2591,12 @@ impl<'a> Ctx<'a> {
                         .take(char_col(closing_line, node.end_position().column))
                         .collect();
                 }
-                // A comment that starts there and ends on a later row
-                // (`} /* note` / `continued */`) is inside the class node
-                // too: keep its rows, cut at the node's end.
+                // A comment (`} /* note` / `continued */`) or a C++ attribute
+                // (`} __attribute__((` / `aligned(32)))`) that starts there
+                // and ends on a later row is inside the class node too: keep
+                // its rows, cut at the node's end.
                 let mut tail_rows: Vec<String> = Vec::new();
-                if semicolon.is_none()
-                    && node.end_byte() > body_node.end_byte()
-                    && node.end_position().row > body_end_line
+                if node.end_byte() > body_node.end_byte() && node.end_position().row > body_end_line
                 {
                     closing_text = closing_line.to_string();
                     let end_row = node.end_position().row;
@@ -2607,14 +2606,26 @@ impl<'a> Ctx<'a> {
                             .map(|s| s.to_string()),
                     );
                     let last_row = self.code_lines[end_row];
-                    tail_rows.push(
-                        last_row
-                            .chars()
-                            .take(char_col(last_row, node.end_position().column))
-                            .collect(),
-                    );
-                }
-                if let Some(semicolon) = semicolon {
+                    let mut last_text: String = last_row
+                        .chars()
+                        .take(char_col(last_row, node.end_position().column))
+                        .collect();
+                    if let Some(semicolon) = semicolon {
+                        // The `;` sits on the node's last row, so the
+                        // terminator rules below apply to that row.
+                        if is_top_level(node) {
+                            last_text.push(';');
+                        } else {
+                            let end_col = trailing_comment_end(
+                                semicolon,
+                                last_row,
+                                char_col(last_row, semicolon.end_position().column),
+                            );
+                            last_text = last_row.chars().take(end_col).collect();
+                        }
+                    }
+                    tail_rows.push(last_text);
+                } else if let Some(semicolon) = semicolon {
                     if is_top_level(node) {
                         // A comment before the `;` is emitted on its own.
                         closing_text.push(';');
@@ -4313,6 +4324,32 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(!out.contains("step(30)"), "{out}");
             assert!(out.lines().any(|l| l == closing), "{out}");
             assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_class_multiline_attribute_after_the_body_is_kept`:
+    /// an attribute that spans rows after the `}` keeps all its rows, once,
+    /// with the `;`, at the top level and in a namespace.
+    #[test]
+    fn cpp_class_multiline_attribute_after_the_body_is_kept() {
+        let method = format!(
+            "  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n",
+            body("    t += step({i});", 40)
+        );
+        let closing = "} __attribute__((\n    aligned(32)));";
+        for code in [
+            format!("class S {{\n{method}{closing}\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{\n{method}{closing}\n}}\n\n{}",
+                cpp_work()
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.contains(closing), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert_eq!(out.matches("aligned(32)").count(), 1, "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }

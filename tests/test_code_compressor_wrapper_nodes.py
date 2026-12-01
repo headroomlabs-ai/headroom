@@ -903,3 +903,27 @@ def test_cpp_class_attribute_after_the_body_is_kept(wrap):
     assert closing in out.split("\n"), out
     assert out.count("__attribute__") == 1, out
     assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_class_multiline_attribute_after_the_body_is_kept(wrap):
+    # An attribute that spans rows is still part of the class node. The
+    # closing renderer used to apply the `;` rules to the `}` row only: at
+    # the top level it wrote `};` and dropped the attribute (as `main` does),
+    # in a body it cut the attribute after its first row and the output did
+    # not parse, so the file came back uncompressed.
+    closing = "} __attribute__((\n    aligned(32)));"
+    cls = "class S {\n  int a() {\n    int t = 0;\n" + _body("    t += step({i});", 40)
+    cls += "\n    return t;\n  }\n" + closing + "\n"
+    code = ("namespace n {\n" + cls + "}\n" if wrap else cls) + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert "step(30)" not in out, out
+    assert closing in out, out
+    assert out.count("__attribute__") == 1, out
+    assert out.count("aligned(32)") == 1, out
+    assert _valid(out, "cpp"), out
