@@ -1648,9 +1648,12 @@ class KompressResult:
     cache_key: str | None = None
     model_used: str = HF_MODEL_ID
     # True when the content passed through because no execution slot freed up
-    # in time, so no inference ran. That says the model is busy, not anything
-    # about this content, so the router stops sending the rest of the same
-    # request here instead of making each block wait for the slot again.
+    # in time for one of its chunks. The content comes back unchanged, but an
+    # earlier chunk of the same text may already have run inference (its
+    # scores are discarded); ``slot_acquired`` reports that, so both flags can
+    # be True together. That says the model is busy, not anything about this
+    # content, so the router stops sending the rest of the same request here
+    # instead of making each block wait for the slot again.
     saturated: bool = False
     # True when this call held an execution slot, i.e. the slot was free when
     # it asked. False on every passthrough that returned before asking (short

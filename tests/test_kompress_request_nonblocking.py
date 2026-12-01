@@ -299,15 +299,28 @@ def test_batch_budget_bailout_keeps_per_text_slot_history(monkeypatch):
     """A time-budget bailout after text 0 ran a chunk still reports that text 0
     held the slot; an untouched text does not (#5105)."""
 
+    # The budget is read off a fake monotonic clock that only the model call
+    # advances, so a slow runner can't spend the budget before the first
+    # batch starts.
+    clock = [0.0]
+
+    class _Clock:
+        def monotonic(self) -> float:
+            return clock[0]
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
     class _SlowModel:
         def get_scores(self, input_ids, attention_mask):
-            time.sleep(0.1)
+            clock[0] += 10.0
             return [[0.0] * len(row) for row in input_ids]
 
+    monkeypatch.setattr(kc, "time", _Clock())
     monkeypatch.setattr(kc, "_execution_semaphore", lambda *_a, **_k: threading.BoundedSemaphore(1))
     comp, texts = _mixed_batch_compressor(monkeypatch, _SlowModel())
 
-    results = comp.compress_batch(texts, batch_size=1, _time_budget_cap_seconds=0.05)
+    results = comp.compress_batch(texts, batch_size=1, _time_budget_cap_seconds=1.0)
 
     assert [r.compressed for r in results] == texts
     assert [r.saturated for r in results] == [False, False]
