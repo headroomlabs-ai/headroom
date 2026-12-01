@@ -42,7 +42,7 @@ __all__ = [
     "diff_strip_index",
     "compact_lossless",
     "rust_lossless_pass",
-    "terminal_text",
+    "terminal_cleanup",
     "has_clock",
 ]
 
@@ -51,8 +51,8 @@ from ..log_safety import describe_exception, safe_id
 
 logger = logging.getLogger(__name__)
 
-# ANSI CSI SGR (color/style) escape sequences: ESC [ ... m. Color is
-# non-semantic, so stripping it is a safe (one-way) lossless-of-meaning op.
+# ANSI CSI SGR (color/style) escape sequences: ESC [ ... m. Stripping them is
+# one-way, so no fold in this module does it (see ``terminal_cleanup``).
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 # syslog-style run-collapse marker. The count is captured for exact inversion.
@@ -587,8 +587,8 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
 def rust_lossless_pass(content: str, content_type: str) -> tuple[str, str | None]:
     """The Rust live zone's lossless pass for ``content_type``.
 
-    Terminal normalisation, then the exact folds chained (or, for a JSON
-    array, the verified csv-schema table). Returns ``(text, strategy)``, or
+    The exact folds chained (or, for a JSON array, the verified csv-schema
+    table); no terminal cleanup. Returns ``(text, strategy)``, or
     ``(content, None)`` when nothing applies or
     ``HEADROOM_LOSSLESS_COMPACTION`` is off.
     """
@@ -600,15 +600,20 @@ def rust_lossless_pass(content: str, content_type: str) -> tuple[str, str | None
     return cast(str, out), cast("str | None", strategy)
 
 
-def terminal_text(content: str) -> str | None:
-    """The terminal-visible text of ``content`` (colour, titles and ``\\r``
-    redraws gone), or ``None`` when that is unchanged, unmodelled, or
-    ``HEADROOM_LOSSLESS_COMPACTION`` is off. Runs in Rust."""
+def terminal_cleanup(content: str) -> str | None:
+    """``content`` without the colour codes, titles and cursor toggles a
+    terminal never shows, or ``None`` when nothing changes, the input holds
+    an effect the cleanup does not model (a bare ``\\r``, backspace, cursor
+    movement), or ``HEADROOM_LOSSLESS_COMPACTION`` is off. Runs in Rust.
+
+    Not lossless: the removed bytes cannot be restored. Callers run it only
+    on the output of a known shell command that is not a read, search or
+    diff, and never in byte-exact mode (``HEADROOM_LOSSLESS``)."""
     if not content or not _lossless_compaction_enabled():
         return None
-    from headroom._core import lossless_terminal_text
+    from headroom._core import terminal_cleanup as _rust_terminal_cleanup
 
-    return cast("str | None", lossless_terminal_text(content))
+    return cast("str | None", _rust_terminal_cleanup(content))
 
 
 def _smaller(candidate: str, original: str) -> bool:
@@ -632,10 +637,9 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     """Dispatch format-native lossless compaction by ``kind``.
 
     ``kind`` in {'log', 'search', 'diff', 'text', 'config'}. For reversible kinds the
-    round-trip is verified internally (modulo the intentionally-dropped
-    non-semantic bits, e.g. ANSI color for logs); if verification fails or the
-    result is not smaller, the original content is returned unchanged. Never
-    raises; unknown kinds pass through.
+    round-trip is verified internally; if verification fails or the result is
+    not smaller, the original content is returned unchanged. Never raises;
+    unknown kinds pass through.
 
     ``listing=True`` says the content is known to be a file listing (the command
     printed one), which lets the ``paths`` fold read ``\\`` as a separator.
@@ -651,11 +655,10 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
         return content
     try:
         if kind == "log":
-            # ANSI is non-semantic and dropped one-way; run-collapse must be
-            # exactly reversible against the de-ANSI'd baseline.
-            baseline = strip_ansi(content)
-            candidate = collapse_runs(baseline)
-            if expand_runs(candidate, len(baseline)) != baseline:
+            # Exact run-collapse only: colour codes stay (a log read from a
+            # file may hold them as content; see ``terminal_cleanup``).
+            candidate = collapse_runs(content)
+            if expand_runs(candidate, len(content)) != content:
                 return content
             return candidate if _smaller(candidate, content) else content
 

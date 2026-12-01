@@ -7,9 +7,15 @@ import pytest
 core = pytest.importorskip("headroom._core")
 
 
-def test_compact_lossless_strips_terminal_bytes_from_build_output() -> None:
+def test_compact_lossless_keeps_colour_codes() -> None:
     text = "\x1b[32mok\x1b[0m test_a\n\x1b[31mFAILED\x1b[0m test_b\n"
-    assert core.compact_lossless(text, "build") == ("ok test_a\nFAILED test_b\n", "terminal_text")
+    assert core.compact_lossless(text, "build") == (text, None)
+
+
+def test_terminal_cleanup_is_a_separate_step() -> None:
+    text = "\x1b[32mok\x1b[0m test_a\n\x1b[31mFAILED\x1b[0m test_b\n"
+    assert core.terminal_cleanup(text) == "ok test_a\nFAILED test_b\n"
+    assert core.terminal_cleanup("plain\n") is None
 
 
 def test_compact_lossless_returns_input_when_nothing_applies() -> None:

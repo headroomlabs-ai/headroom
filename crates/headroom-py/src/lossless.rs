@@ -5,7 +5,8 @@
 //! collapse and the grep directory heading (and their exact inverses),
 //! byte-identical to the Python bodies they replaced (for ASCII digits and
 //! whitespace).
-//! `compact_lossless` runs the whole pass the Rust live zone runs.
+//! `compact_lossless` runs the lossless pass the Rust live zone runs;
+//! `terminal_cleanup` is the separate, not lossless, colour-code removal.
 
 use headroom_core::transforms::pipeline::reformats::{
     csv_schema_table, line_runs, lossless_pass, search_heading as search, TerminalCleanup,
@@ -20,7 +21,7 @@ use pyo3::pybacked::PyBackedStr;
 /// parses, e.g. `"build"` or `"build_output"`). Returns `(text, strategy)`:
 /// the smallest verified rewrite and the strategy of its last step, or the
 /// input and `None` when nothing applies. A JSON array gets the verified
-/// csv-schema table instead.
+/// csv-schema table instead. Never removes colour codes.
 #[pyfunction]
 fn compact_lossless(
     py: Python<'_>,
@@ -44,10 +45,12 @@ fn compact_lossless(
     }))
 }
 
-/// The terminal-visible text, or `None` when it equals the input or holds
-/// an effect `TerminalCleanup` does not model.
+/// `text` without what a terminal never shows (colour, titles, cursor
+/// toggles), or `None` when that equals the input or the input holds an
+/// effect `TerminalCleanup` does not model. Not lossless: for command
+/// output only.
 #[pyfunction]
-fn lossless_terminal_text(py: Python<'_>, text: PyBackedStr) -> Option<String> {
+fn terminal_cleanup(py: Python<'_>, text: PyBackedStr) -> Option<String> {
     py.detach(|| TerminalCleanup.normalize(&text))
 }
 
@@ -77,7 +80,7 @@ fn lossless_search_dir_unheading(py: Python<'_>, text: PyBackedStr, backslash: b
 /// Register every function above on the `_core` module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compact_lossless, m)?)?;
-    m.add_function(wrap_pyfunction!(lossless_terminal_text, m)?)?;
+    m.add_function(wrap_pyfunction!(terminal_cleanup, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_collapse_runs, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_expand_runs, m)?)?;
     m.add_function(wrap_pyfunction!(lossless_search_dir_heading, m)?)?;

@@ -1,4 +1,5 @@
-"""The router runs the Rust lossless pass on tool output of any size."""
+"""The router runs the Rust lossless pass on tool output of any size, and
+terminal cleanup only on the output of a known non-read shell command."""
 
 from __future__ import annotations
 
@@ -8,16 +9,21 @@ from headroom.providers import OpenAIProvider
 from headroom.tokenizer import Tokenizer
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
-# A short coloured build with a redrawn progress line: far below every lossy
-# size floor, and no error text (error output is protected separately).
+# A short coloured build: far below every lossy size floor, and no error text
+# (error output is protected separately).
 COLOURED = (
     "\x1b[1m\x1b[32m   Compiling\x1b[0m tokenizer_lite v0.3.0\n"
-    "  10% fetching index\r  55% fetching index\r 100% fetching index\n"
+    "\x1b[1m\x1b[32m   Compiling\x1b[0m wordpiece v0.1.4\n"
     "\x1b[1m\x1b[32m    Finished\x1b[0m dev profile in 0.41s\n"
 )
 VISIBLE = (
-    "   Compiling tokenizer_lite v0.3.0\n 100% fetching index\n    Finished dev profile in 0.41s\n"
+    "   Compiling tokenizer_lite v0.3.0\n"
+    "   Compiling wordpiece v0.1.4\n"
+    "    Finished dev profile in 0.41s\n"
 )
+# A coloured log that repeats: above the small-result floor, and the exact run
+# fold alone reaches the target ratio.
+COLOURED_LOG = "\x1b[33mWARN\x1b[0m retrying connection to the package index\n" * 200
 
 
 @pytest.fixture
@@ -27,7 +33,11 @@ def tokenizer():
 
 
 def _apply(
-    content: str, tokenizer, command: str = "pytest", **result: object
+    content: str,
+    tokenizer,
+    command: str = "pytest",
+    config: ContentRouterConfig | None = None,
+    **result: object,
 ) -> tuple[str, list[str]]:
     messages = [
         {
@@ -41,17 +51,52 @@ def _apply(
             "content": [{"type": "tool_result", "tool_use_id": "t1", "content": content, **result}],
         },
     ]
-    result = ContentRouter(ContentRouterConfig()).apply(
+    result = ContentRouter(config or ContentRouterConfig()).apply(
         messages, tokenizer, compress_user_messages=True
     )
     return result.messages[1]["content"][0]["content"], result.transforms_applied
 
 
-def test_small_terminal_output_keeps_only_what_a_terminal_shows(tokenizer):
-    out, transforms = _apply(COLOURED, tokenizer)
+@pytest.mark.parametrize("command", ["cargo build", "cd /repo && pytest -q"])
+def test_small_build_output_gets_terminal_cleanup(tokenizer, command: str) -> None:
+    out, transforms = _apply(COLOURED, tokenizer, command=command)
     assert out == VISIBLE
-    assert any("lossless_terminal_text" in t for t in transforms), transforms
+    assert "router:shell_small_result:terminal_cleanup" in transforms, transforms
+    assert not any("lossless_terminal" in t for t in transforms), transforms
     assert "<<ccr:" not in out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat build.log",
+        "cd /repo && sed -n '1,40p' build.log",
+        "tail -n 20 build.log",
+        "git show HEAD:build.log",
+        "git diff build.log",
+        "grep -n Compiling build.log",
+    ],
+)
+def test_a_file_read_keeps_its_colour_codes(tokenizer, command: str) -> None:
+    # The escape bytes belong to the file: small and large results reach the
+    # provider byte for byte (the large one may be folded, exactly).
+    from headroom.transforms.lossless_compaction import expand_runs
+
+    out, transforms = _apply(COLOURED, tokenizer, command=command)
+    assert out == COLOURED, transforms
+    out, transforms = _apply(COLOURED_LOG, tokenizer, command=command)
+    assert expand_runs(out, len(COLOURED_LOG)) == COLOURED_LOG, transforms
+    assert not any("terminal_cleanup" in t for t in transforms), transforms
+
+
+def test_large_coloured_log_fold_is_exact(tokenizer) -> None:
+    # Above the small-result floor no step strips colour: the log fold is an
+    # exact run collapse.
+    from headroom.transforms.lossless_compaction import expand_runs
+
+    out, transforms = _apply(COLOURED_LOG, tokenizer, command="cargo build")
+    assert "\x1b[33mWARN\x1b[0m" in out
+    assert expand_runs(out, len(COLOURED_LOG)) == COLOURED_LOG, transforms
 
 
 def test_kill_switch_leaves_it_alone(tokenizer, monkeypatch):
@@ -60,18 +105,12 @@ def test_kill_switch_leaves_it_alone(tokenizer, monkeypatch):
     assert out == COLOURED
 
 
-def test_lossless_only_mode_keeps_redrawn_progress_bytes() -> None:
-    # HEADROOM_LOSSLESS is byte-exact: terminal normalisation (which drops
-    # text a later \r redraw overwrote) must not run there.
-    from headroom.transforms.content_router import CompressionStrategy
-
-    block = "  10% fetching index\r 100% fetching index\n" * 3 + "done\n"
-    router = ContentRouter(ContentRouterConfig(lossless=True))
-    out, _, chain, reversible = router._apply_strategy_to_content(
-        block, CompressionStrategy.LOG, ""
+def test_byte_exact_mode_runs_no_terminal_cleanup(tokenizer) -> None:
+    out, transforms = _apply(
+        COLOURED, tokenizer, command="cargo build", config=ContentRouterConfig(lossless=True)
     )
-    assert "10% fetching index" in out
-    assert all("terminal_text" not in c for c in chain)
+    assert out == COLOURED
+    assert not any("terminal_cleanup" in t for t in transforms), transforms
 
 
 def test_openai_tool_message_small_result_is_folded(tokenizer) -> None:
@@ -221,7 +260,7 @@ def test_small_shell_output_in_top_level_text_blocks_is_folded(tokenizer) -> Non
         messages, tokenizer, compress_user_messages=True
     )
     assert result.messages[2]["content"] == [{"type": "text", "text": VISIBLE}]
-    assert "router:shell_small_result:lossless_terminal_text" in result.transforms_applied
+    assert "router:shell_small_result:terminal_cleanup" in result.transforms_applied
 
 
 def test_short_error_output_in_top_level_text_blocks_stays_verbatim(tokenizer) -> None:
@@ -346,7 +385,7 @@ DIFF_WITH_CR = (
 
 
 def _router_spying_on_lossy(monkeypatch, ccr: bool) -> tuple[ContentRouter, list[str]]:
-    """A router that records STAGE 0's lossy re-entry and terminal normalisation."""
+    """A router that records STAGE 0's lossy re-entry and terminal cleanup."""
     import headroom.transforms.content_router as content_router_module
 
     config = ContentRouterConfig()
@@ -354,7 +393,7 @@ def _router_spying_on_lossy(monkeypatch, ccr: bool) -> tuple[ContentRouter, list
     router = ContentRouter(config)
     calls: list[str] = []
     monkeypatch.setattr(
-        content_router_module, "terminal_text", lambda text: calls.append("terminal_text")
+        content_router_module, "terminal_cleanup", lambda text: calls.append("terminal_cleanup")
     )
     apply_strategy = router._apply_strategy_to_content
 
@@ -370,7 +409,7 @@ def _router_spying_on_lossy(monkeypatch, ccr: bool) -> tuple[ContentRouter, list
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 def test_weak_diff_fold_ships_as_it_is(monkeypatch, ccr: bool) -> None:
     # A diff quotes file bytes: its weak index-strip fold ships unchanged, with
-    # no lossy pass and no terminal normalisation of the quoted \r.
+    # no lossy pass and no terminal cleanup of the quoted \r.
     from headroom.transforms.content_router import CompressionStrategy
 
     router, calls = _router_spying_on_lossy(monkeypatch, ccr)
@@ -404,9 +443,8 @@ MISLABELLED_DIFF = (
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 def test_structural_diff_keeps_its_bytes_under_a_non_diff_strategy(monkeypatch, ccr: bool) -> None:
     # Only `_looks_like_diff` protects it: the strategy is TEXT and the fold is
-    # not a `lossless_diff`. The terminal-capable Rust pass would "redraw" the
-    # deletion line and alter the file bytes, and the weak fold must ship
-    # without a lossy pass or terminal normalisation.
+    # not a `lossless_diff`. The weak fold must ship without a lossy pass or
+    # terminal cleanup, with the deletion line's \r intact.
     from headroom.transforms.content_router import CompressionStrategy
 
     router, calls = _router_spying_on_lossy(monkeypatch, ccr)

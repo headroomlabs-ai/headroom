@@ -93,7 +93,7 @@ from .content_detector import (
 from .content_detector import detect_content_type as _regex_detect_content_type
 from .dense_line_elider import elide_dense_lines
 from .error_detection import content_has_strong_error_indicators
-from .lossless_compaction import has_clock, terminal_text
+from .lossless_compaction import has_clock, terminal_cleanup
 from .lossless_provider import (
     get_lossless_generation,
     get_lossless_provider,
@@ -1262,6 +1262,15 @@ def _bash_program(command: str, *, preserve_quoted_args: bool = False) -> tuple[
             continue
         return base, toks[i + 1 :]
     return "", []
+
+
+def _is_diff_command(command: str) -> bool:
+    """True when ``command`` prints a diff or a commit (``diff``, ``git diff``,
+    ``git show``, ``git log``, ...): its lines quote file bytes."""
+    prog, rest = _bash_program(_strip_cd_prefix(command))
+    if prog == "git":
+        return bool(rest) and rest[0].lower() in {"diff", "show", "log", "blame", "format-patch"}
+    return prog in {"diff", "colordiff", "delta"}
 
 
 def _bash_command_is_search(command: str, search_commands: frozenset[str]) -> bool:
@@ -3109,7 +3118,7 @@ class ContentRouterConfig:
 
     # Excluded tools are protected only from *lossy* compression. Their output
     # is still given information-preserving compaction by detected shape (grep
-    # -> ripgrep --heading fold; logs -> ANSI strip + run-collapse; JSON ->
+    # -> ripgrep --heading fold; logs -> run-collapse; JSON ->
     # whitespace-minify, data-lossless), in every path — see
     # ``_lossless_compact_excluded``. Always recoverable, so no config gate.
 
@@ -3430,7 +3439,7 @@ class ContentRouter(Transform):
         # clear (no LRU bookkeeping — this is a within-request hit, not a
         # long-lived cache; `_cache` is the cross-request one).
         self._lossless_first_memo: dict[
-            tuple[int, int, CompressionStrategy, bool, int], tuple[str, str | None]
+            tuple[int, int, CompressionStrategy, int], tuple[str, str | None]
         ] = {}
         # Companion memo for the third-party half of STAGE 0, keyed by content
         # (plus the provider generation) but NOT by strategy — the provider
@@ -4464,19 +4473,19 @@ class ContentRouter(Transform):
         )
 
     def _lossless_first(
-        self, content: str, strategy: CompressionStrategy, *, terminal: bool = True
+        self, content: str, strategy: CompressionStrategy
     ) -> tuple[str, str | None]:
         """Byte/data-lossless first pass (intended design: always runs, pre-lossy).
 
         Maps the (content-detected) strategy to its format-native lossless fold —
-        SEARCH -> ripgrep --heading form, LOG -> run-collapse + ANSI strip, DIFF
+        SEARCH -> ripgrep --heading form, LOG -> run-collapse, DIFF
         -> drop ``index`` bookkeeping — and gives every other content type a
         trivial blank-run collapse. ``compact_lossless`` is self-verifying (exact
         inverse or unchanged) and returns the input when it cannot safely shrink,
         so this never loses information and is a strict no-op when nothing folds.
 
-        ``terminal=False`` leaves out the Rust pass, whose terminal
-        normalisation drops text a ``\\r`` redraw overwrote.
+        Colour codes are kept: removing them is :meth:`_terminal_cleanup`, which
+        is not lossless.
 
         Returns ``(folded, "lossless_<kind>")`` when a real byte shrink happened,
         else ``(content, None)``.
@@ -4501,7 +4510,7 @@ class ContentRouter(Transform):
         # that DEPENDS on the registered provider, so a provider registered (or
         # cleared) after a block was first folded must not be served the old
         # answer forever.
-        memo_key = (hash(content), len(content), strategy, terminal, get_lossless_generation())
+        memo_key = (hash(content), len(content), strategy, get_lossless_generation())
         memoized = memo.get(memo_key)
         if memoized is not None:
             return memoized
@@ -4543,22 +4552,12 @@ class ContentRouter(Transform):
             if len(cand) < len(best):
                 best, best_label = cand, f"lossless_{kind}"
 
-        # The Rust pass the live zone runs (terminal normalisation, then the
-        # exact folds, chained) competes too: it can stack a fold on top of
-        # stripped colour and collapsed progress redraws, which no single
-        # kind above does. Diffs (by structure too), code and explicit
-        # passthrough are not offered (file bytes, see `_keeps_file_bytes`).
-        # Not in lossless-only mode: terminal normalisation drops redrawn
-        # (``\r``-overwritten) text, which HEADROOM_LOSSLESS's byte-exact
-        # contract does not allow. `getattr`: bare-instance tests have no config.
+        # The Rust pass the live zone runs (the exact folds, chained) competes
+        # too: it can stack one fold on top of another, which no single kind
+        # above does. Diffs (by structure too), code and explicit passthrough
+        # are not offered (file bytes, see `_keeps_file_bytes`).
         rust_type = _RUST_LOSSLESS_TYPE.get(strategy, "text")
-        config = getattr(self, "config", None)
-        if (
-            terminal
-            and rust_type is not None
-            and not (config is not None and config.lossless)
-            and not self._keeps_file_bytes(content, strategy)
-        ):
+        if rust_type is not None and not self._keeps_file_bytes(content, strategy):
             cand, step = rust_lossless_pass(content, rust_type)
             if step is not None and len(cand) < len(best):
                 best, best_label = cand, f"lossless_{step}"
@@ -4713,7 +4712,7 @@ class ContentRouter(Transform):
         """Whether ``content`` must keep its bytes through every fold.
 
         Diffs (by strategy or by structure, whatever the label), code and
-        explicit passthrough: no terminal normalisation and no lossy pass.
+        explicit passthrough: no terminal cleanup and no lossy pass.
         """
         return strategy in {
             CompressionStrategy.DIFF,
@@ -4753,19 +4752,18 @@ class ContentRouter(Transform):
         msg_index: int | None,
         is_error: bool = False,
     ) -> tuple[str, str] | None:
-        """The lossless fold of a small shell result kept off the lossy path.
+        """The fold of a small shell result kept off the lossy path.
 
         The small-result floor (#3590) guards against lossy compression;
         a lossless fold has no size floor, so it still applies, but only
         when it is strictly smaller in tokens. File reads stay verbatim
-        (exact bytes to patch). Terminal normalisation (which drops text a
-        ``\\r`` redraw overwrote) only runs on output of a known command that
-        does not quote file bytes: a search hit, a read or a diff can hold a
-        literal ``\\r`` from the file. Error output stays verbatim (see
-        :meth:`_is_protected_error`). With read protection on, a result whose
-        command is unknown (a legacy ``role: function`` result has no call id)
-        may be a read, so it stays verbatim too. ``None`` leaves the result
-        as it is.
+        (exact bytes to patch). :meth:`_terminal_cleanup` runs first when
+        the command allows it; its label is ``terminal_cleanup``, never
+        ``lossless_*``, even when a fold ran after it. Error output stays
+        verbatim (see :meth:`_is_protected_error`). With read protection on,
+        a result whose command is unknown (a legacy ``role: function`` result
+        has no call id) may be a read, so it stays verbatim too. ``None``
+        leaves the result as it is.
         """
         command = self._observation_command(tool_id)
         if (
@@ -4774,15 +4772,32 @@ class ContentRouter(Transform):
             or self._is_protected_error(content, is_error=is_error)
         ):
             return None
-        terminal = (
-            bool(command)
-            and not _bash_command_is_search(command, self.config.bash_search_commands)
-            and not _is_read_command(command)
-        )
-        folded, label = self._lossless_first(content, CompressionStrategy.TEXT, terminal=terminal)
+        cleaned = self._terminal_cleanup(content, command)
+        folded, label = self._lossless_first(cleaned or content, CompressionStrategy.TEXT)
+        if cleaned is not None:
+            label = "terminal_cleanup"
         if label is None or _estimate_tokens(folded) >= _estimate_tokens(content):
             return None
         return folded, label
+
+    def _terminal_cleanup(self, content: str, command: str) -> str | None:
+        """``content`` without colour codes, or ``None`` to keep its bytes.
+
+        Terminal cleanup is not lossless, so it runs only on the output of a
+        known shell command that is not a read, search or diff (whose lines
+        quote file bytes, where an escape byte may be content), and never in
+        byte-exact mode (``HEADROOM_LOSSLESS``).
+        """
+        if (
+            not command
+            or self.config.lossless
+            or _is_read_command(command)
+            or _is_diff_command(command)
+            or _bash_command_is_search(command, self.config.bash_search_commands)
+            or self._keeps_file_bytes(content, CompressionStrategy.TEXT)
+        ):
+            return None
+        return terminal_cleanup(content)
 
     def _has_lossless_fold(self, content: str) -> bool:
         """True if a byte/data-lossless fold shrinks ``content`` (any format).
@@ -5249,13 +5264,10 @@ class ContentRouter(Transform):
             # Same order as the Rust live zone: a fold at or below the target
             # ratio of the input is enough on its own (Kompress may still layer
             # on top, below). A weaker fold competes with the lossy compressor
-            # run on the terminal-normalised text (never on the folded text,
-            # whose headers a line-dropping compressor could separate from
-            # their rows). With retrieval markers on, it runs on the input
-            # itself: a compressor stores the text it was given as the marker's
-            # original, which must be the bytes the caller sent. The lossy
-            # result needs the same margin over the fold as Kompress-after-fold,
-            # since it gives up reversibility.
+            # run on the input (never on the folded text, whose headers a
+            # line-dropping compressor could separate from their rows). The
+            # lossy result needs the same margin over the fold as
+            # Kompress-after-fold, since it gives up reversibility.
             # Except a search fold of rows with clocks (git blame, Java logs,
             # `ts=14:10:10`): it is what keeps those records out of the search
             # and log compressors, which drop them, so it ships however weak
@@ -5270,9 +5282,8 @@ class ContentRouter(Transform):
                 and not clock_rows
                 and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content)
             ):
-                normalised = None if self.config.ccr_inject_marker else terminal_text(content)
                 lossy = self._apply_strategy_to_content(
-                    normalised or content,
+                    content,
                     strategy,
                     context,
                     language,
@@ -5301,8 +5312,7 @@ class ContentRouter(Transform):
                         language=language,
                         context=context,
                     )
-                    chain = (["lossless_terminal_text"] if normalised else []) + lossy[2]
-                    return lossy[0], lossy[1], chain, lossy[3]
+                    return lossy
                 return fold_result
             if _lossy_after_fold:
                 try:
@@ -8433,8 +8443,8 @@ class ContentRouter(Transform):
           Byte-recoverable (``search_unheading`` reproduces the original). Gated
           on the dedicated ``_try_detect_search`` — the general classifier calls
           grep-over-code SOURCE_CODE and would wrongly reject it.
-        * LOG (build/test/app logs) -> ANSI strip + run-collapse. Recoverable
-          modulo non-semantic ANSI color (``expand_runs`` restores the lines).
+        * LOG (build/test/app logs) -> run-collapse. Byte-exact
+          (``expand_runs`` restores the lines, colour codes included).
         * JSON -> whitespace-minify. **Data-lossless** (``json.loads`` equals the
           original object) — same information, fewer tokens. NOT byte-exact.
 
