@@ -450,8 +450,7 @@ fn cell(text: &str) -> Option<(Cell, &str)> {
     // A CCR marker holds commas; it runs to its closing `>>`, on the same
     // line. (Only `decode_with_ccr` gets this far with one.)
     let end = if text.starts_with(CCR_PREFIX) {
-        let line = &text[..text.find('\n').unwrap_or(text.len())];
-        line.find(">>")? + 2
+        ccr_marker_end(text)?
     } else {
         text.find([',', '\n']).unwrap_or(text.len())
     };
@@ -466,6 +465,24 @@ fn cell(text: &str) -> Option<(Cell, &str)> {
         },
         &text[end..],
     ))
+}
+
+/// Index just past the first `>>` in `text`, or `None` when an LF (or
+/// the end) comes first. Scans only the marker itself, so a line of many
+/// markers stays linear.
+fn ccr_marker_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    loop {
+        i += text[i..].find(['>', '\n'])?;
+        if bytes[i] == b'\n' {
+            return None;
+        }
+        if bytes.get(i + 1) == Some(&b'>') {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
 }
 
 /// `index ["*" count] ("," index ["*" count])*`, expanded to one bucket
@@ -875,6 +892,19 @@ mod tests {
             decode_with_ccr(text, &resolve),
             Some(vec![json!({"id": 1, "blob": "PAYLOAD"})])
         );
+    }
+
+    #[test]
+    fn many_ccr_cells_on_one_line_are_linear() {
+        let n = 60_000;
+        let cols: Vec<String> = (0..n).map(|i| format!("c{i}:string")).collect();
+        let cells = vec!["<<ccr:ab,x,1B>>"; n].join(",");
+        let text = format!("[1]{{{}}}\n{cells}\n", cols.join(","));
+        let resolve = |h: &str| (h == "ab").then(|| "v".to_string());
+        let start = std::time::Instant::now();
+        let rows = decode_with_ccr(&text, &resolve).expect("decodes");
+        assert_eq!(rows[0]["c7"], json!("v"));
+        assert!(start.elapsed().as_secs_f64() < 0.5, "{:?}", start.elapsed());
     }
 
     #[test]
