@@ -905,9 +905,11 @@ fn has_php_open_tag(sample: &str) -> bool {
         .is_match(sample)
 }
 
-/// A recognized language without a linked grammar whose marker settles the
-/// question: a real `<?php` open tag, a C# `using X;` directive or
-/// auto-property (`get; set;`), or a bash/sh/zsh shebang.
+/// A recognized language without a linked grammar whose own marker is
+/// present: a real `<?php` open tag, a C# `using X;` directive or
+/// auto-property (`get; set;`), or a bash/sh/zsh shebang opening the input.
+/// The caller lets it win only when no linked grammar parses the sample
+/// cleanly, so a marker quoted inside well-formed code does not count.
 fn unambiguous_unlinked_language(
     sample: &str,
     candidates: &[(CodeLanguage, i64)],
@@ -929,7 +931,15 @@ fn unambiguous_unlinked_language(
     {
         return Some(CodeLanguage::Csharp);
     }
-    if has(CodeLanguage::Bash) && pattern(CodeLanguage::Bash, 0).is_match(sample) {
+    let first_line = sample
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap_or("");
+    if has(CodeLanguage::Bash)
+        && first_line.starts_with("#!")
+        && pattern(CodeLanguage::Bash, 0).is_match(first_line)
+    {
         return Some(CodeLanguage::Bash);
     }
     None
@@ -1009,13 +1019,8 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
     }
 
-    // C#, PHP and Bash have no linked grammar, so the parse phase below
-    // cannot weigh them and a competing grammar would win instead (PHP read
-    // as JavaScript, C# as Java). Where their own marker is unambiguous they
-    // win outright, as they do in the reference, whose grammars parse them.
-    if let Some(lang) = unambiguous_unlinked_language(&sample, &candidates) {
-        return (lang, 1.0);
-    }
+    // Checked against the parse phase below (see the marker check there).
+    let marker = unambiguous_unlinked_language(&sample, &candidates);
 
     // Phase 2: tree-sitter, fewest errors then most top-level children.
     // The remaining grammar-less candidates are skipped, as the reference
@@ -1043,6 +1048,16 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
             min_errors = error_count;
             best_lang = *lang;
             best_node_count = node_count;
+        }
+    }
+
+    // C#, PHP and Bash have no linked grammar, so the race above cannot
+    // weigh them and a competing grammar would win (PHP read as JavaScript,
+    // C# as Java). Their marker wins unless a linked grammar parses the
+    // sample cleanly, as it does when the marker is only quoted text.
+    if let Some(lang) = marker {
+        if best_lang == CodeLanguage::Unknown || min_errors > 0 {
+            return (lang, 1.0);
         }
     }
 
@@ -3281,6 +3296,35 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             let r = eager().compress(code);
             assert_eq!((r.language, r.compressed.as_str()), (lang, code));
         }
+    }
+
+    #[test]
+    fn markers_inside_well_parsed_code_do_not_override_its_grammar() {
+        // A PHP tag, shell shebang or C# accessor quoted inside a file that a
+        // linked grammar parses cleanly must not label it PHP/Bash/C# (which
+        // would pass the whole file through uncompressed).
+        let funcs: String = (0..4)
+            .map(|i| long_python_fn(&format!("render{i}")))
+            .collect();
+        for (embedded, label) in [
+            ("<?php\necho 'hi';\n", "php tag"),
+            ("#!/bin/bash\nset -e\necho ok\n", "shebang"),
+            ("public int Value { get; set; }\n", "c# accessor"),
+            ("using System;\nnamespace Example {\n}\n", "c# using"),
+        ] {
+            let py = format!("\"\"\"Template:\n{embedded}\"\"\"\n\n{funcs}");
+            assert_eq!(detect_language(&py).0, CodeLanguage::Python, "{label}");
+            let r = eager().compress(&py);
+            assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+        }
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        let js = format!("const tag = `\n<?php echo 1; ?>\n`;\n\n{js_fns}");
+        assert_eq!(detect_language(&js).0, CodeLanguage::Javascript);
+        // A shebang only counts at the very start of the input.
+        let sh = "#!/bin/bash\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n";
+        assert_eq!(detect_language(sh), (CodeLanguage::Bash, 1.0));
     }
 
     #[test]
