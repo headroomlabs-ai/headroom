@@ -218,3 +218,38 @@ def test_the_conversation_the_proxy_names_wins_over_the_outcomes_key():
     )
 
     assert sum(payload["turns"]["gap"]["hits"]) == 1
+
+
+def test_a_response_cache_hit_does_not_restart_the_prompt_caches_idle_clock():
+    """The proxy answered it without calling the provider, so the provider's
+    cache has been idle since the turn before."""
+    payload = emit(
+        turn_outcome(TurnObservation()),
+        turn_outcome(None, skipped=True, from_response_cache=True),
+        turn_outcome(TurnObservation(), cache_read_tokens=10),
+        step=20.0,
+    )
+
+    assert payload["turns"]["gap"]["hits"] == [0, 1, 0, 0, 0, 0, 0]  # 40 s, not 20
+
+
+def test_the_worker_accepts_exactly_the_names_the_client_can_send():
+    """The Worker drops a name it does not list, silently. Each of its lists
+    is held equal to the client's, and its row layout to the client's fields."""
+    import re
+    from pathlib import Path
+
+    worker = (Path(__file__).resolve().parents[1] / "deploy/beacon/worker.js").read_text()
+
+    def names(constant: str) -> set[str]:
+        match = re.search(rf"const {constant} =\s*/\^\(\?:([a-z_|]+)\)\$/;", worker)
+        assert match, f"{constant} not found in worker.js"
+        return set(match.group(1).split("|"))
+
+    assert names("TURN_TOOL") == set(T.TOOL_CATEGORIES)
+    assert names("TURN_FOLD") == set(T.FOLD_CLASSES)
+    assert names("TURN_MISS") == set(T.CACHE_MISS_REASONS)
+    assert names("TURN_STOP") == set(T.STOP_REASONS)
+    layouts = re.search(r"const TURN_ROW_LAYOUTS = \[(.*?)\n\];", worker, re.S)
+    assert layouts, "TURN_ROW_LAYOUTS not found in worker.js"
+    assert "".join(re.findall(r"'([a-z_.]+)'", layouts.group(1))) == ".".join(T.ROW_FIELDS)

@@ -470,7 +470,7 @@ class TurnStats:
             "dropped": self.dropped,
             # Turns the proxy did not set out to describe: nothing went
             # upstream through its HTTP forwarder (a response-cache hit, a
-            # translated backend), or the body was past the size it reads.
+            # translated backend).
             "skipped": self.skipped,
             # Estimated tokens over every turn, by what they were. Shares of
             # the context, not bills: the estimator is characters-per-token.
@@ -557,14 +557,21 @@ class TurnStats:
 
 
 def skip_turn(
-    stats: TurnStats, *, conversation: str | None, now: float, by_design: bool = False
+    stats: TurnStats,
+    *,
+    conversation: str | None,
+    now: float,
+    by_design: bool = False,
+    kind: str = "",
 ) -> None:
     """Account for a captured turn that produced no observation.
 
     `by_design` tells a turn the proxy never set out to describe from one it
-    failed to. Either way the turn happened, so the conversation's clock and
-    turn count move: otherwise the next retrieval's lag would be measured one
-    turn short.
+    failed to. Either way the turn happened, so the conversation's turn count
+    moves: otherwise the next retrieval's lag would be measured one turn
+    short. Its idle clock moves too, unless `kind` says the proxy answered
+    from its own response cache: the provider was not called, so its prompt
+    cache has been idle since the turn before.
     """
     if by_design:
         stats.skipped += 1
@@ -572,7 +579,8 @@ def skip_turn(
         stats.dropped += 1
     state = _conversation(conversation)
     state.turn += 1
-    state.last_seen = now
+    if kind != TURN_KINDS[0]:
+        state.last_seen = now
 
 
 def fold_turn(

@@ -834,19 +834,12 @@ impl Walk {
         };
         // The last model turn is the last run of model items, and the outputs
         // after it are new, whether or not a user message follows them. A
-        // request that carries no model item (it continues a stored response)
-        // ends with the new outputs.
-        let outputs_start = match items.iter().rposition(is_model_item) {
-            Some(last) => last + 1,
-            None => {
-                items.len()
-                    - items
-                        .iter()
-                        .rev()
-                        .take_while(|item| is_output(item))
-                        .count()
-            }
-        };
+        // request that carries no model item continues a stored response:
+        // everything in it is new.
+        let outputs_start = items
+            .iter()
+            .rposition(is_model_item)
+            .map_or(0, |last| last + 1);
         let turn_start = outputs_start
             - items[..outputs_start]
                 .iter()
@@ -1214,6 +1207,20 @@ mod tests {
 
         assert_eq!(found.tool_calls, 0);
         assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.assistant_index, None);
+    }
+
+    #[test]
+    fn a_stored_response_continuation_counts_outputs_sent_before_user_text() {
+        let found = features(
+            json!({"previous_response_id": "resp_1", "input": [
+                {"type": "function_call_output", "call_id": "c1", "output": "a"},
+                {"role": "user", "content": "and also check the logs"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.new_results, 1);
         assert_eq!(found.assistant_index, None);
     }
 
