@@ -57,8 +57,8 @@
 //!   original is recoverable only through CCR when an offload runs
 //!   after the reformat.
 //! - [`reformats::TerminalText`] — drops what a terminal never shows
-//!   (colour, titles, `\r` progress redraws); contract: the
-//!   terminal-visible text is identical.
+//!   (colour, titles, cursor toggles); a bare `\r` declines; contract:
+//!   the terminal-visible text is identical.
 //! - [`reformats::LineRuns`], [`reformats::SearchHeading`], [`reformats::PathHeading`] — exact,
 //!   self-verified lossless folds.
 //!
