@@ -3285,3 +3285,39 @@ def test_legacy_function_html_result_is_gated_like_a_tool_result(
 
     assert seen, "extractor never ran: routing did not reach the HTML strategy"
     assert result.messages[0]["content"] in (_WEAK_FOLD_HTML, folded)
+
+
+@pytest.mark.parametrize(
+    ("deadline_ms", "results"),
+    [("20000", 1), ("0", 1), ("20000", 2)],
+    ids=["watchdog-thread", "inline", "thread-pool"],
+)
+def test_string_tool_results_are_gated_in_every_compress_worker(
+    monkeypatch: pytest.MonkeyPatch, deadline_ms: str, results: int
+) -> None:
+    """The gate reaches compress() however the string path runs it.
+
+    One cache miss runs on a watchdog thread (or inline without a deadline);
+    several run on a thread pool. Each copies the request context separately,
+    and STAGE 0 must see the gate there to keep the fold over the extraction.
+    """
+    monkeypatch.setenv("HEADROOM_COMPRESSION_DEADLINE_MS", deadline_ms)
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    router, _, _ = _weak_fold_router(monkeypatch)
+    calls: list[tuple[bool, list[str]]] = []
+    compress = router.compress
+
+    def recording_compress(*args: object, **kwargs: object) -> RouterCompressionResult:
+        result = compress(*args, **kwargs)  # type: ignore[arg-type]
+        calls.append((content_router_module._REVERSIBILITY_GATED.get(), result.strategy_chain))
+        return result
+
+    monkeypatch.setattr(router, "compress", recording_compress)
+    messages = [
+        {"role": "tool", "tool_call_id": f"call_{n}", "content": f"{_WEAK_FOLD_HTML}<!-- {n} -->\n"}
+        for n in range(results)
+    ]
+
+    router.apply(messages, _ChurnTokenizer(), protect_recent=0, protect_analysis_context=False)
+
+    assert calls == [(True, ["lossless_log"])] * results
