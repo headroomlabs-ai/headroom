@@ -1287,6 +1287,9 @@ fn compress_words(
 
     let mut kept_ids: BTreeSet<usize> = BTreeSet::new();
     let mut chunk_count = 0usize;
+    // Whether any chunk ran inference successfully. A call the deadline
+    // cut off before its first score is no evidence the model works.
+    let mut inference_landed = false;
     // The model reads at most MAX_SEQ_LEN tokens per chunk. A chunk of URLs,
     // code or citation markers tokenizes past that, and a word beyond the
     // cut would get no keep decision at all. Advance by the words the
@@ -1357,6 +1360,7 @@ fn compress_words(
                 return passthrough(config, content, n_words);
             }
         };
+        inference_landed = true;
         // A word past `scored` is a prefix the cut left behind: it is
         // rescored with the next chunk and must not take a slot here.
         let word_scores = max_score_per_word(&word_ids, &scores, scored);
@@ -1379,9 +1383,11 @@ fn compress_words(
         return passthrough(config, content, n_words);
     }
 
-    // The call completed without a failure: only consecutive failures reach
-    // the latch.
-    guards.failures.store(0, Ordering::Relaxed);
+    // A real inference landed: clear the count, so only consecutive failures
+    // reach the latch (as Python's `_inference_failures = 0`).
+    if inference_landed {
+        guards.failures.store(0, Ordering::Relaxed);
+    }
     let compressed_tokens = kept_ids.len();
     KompressResult {
         compressed: join_kept_words_by_line(&words, &line_ids, &kept_ids),
@@ -2720,6 +2726,35 @@ mod tests {
             "{reason}"
         );
         assert!(run_five(&keeper(), &guards, CompressOptions::default()).is_passthrough());
+    }
+
+    #[test]
+    fn a_call_past_the_deadline_does_not_clear_inference_failures() {
+        let _guard = crate::test_support::env_lock();
+        safety_env(&[(REQUEST_DEADLINE_ENV, "1000")]);
+        let failing = FakeScorer {
+            fail: true,
+            ..keeper()
+        };
+        // A later block of a request whose deadline has passed: it scores
+        // nothing, so it is no evidence the model works.
+        let expired = CompressOptions {
+            deadline_started_at: Some(Instant::now() - Duration::from_millis(1500)),
+            ..CompressOptions::default()
+        };
+        let guards = Guards::default();
+        for _ in 0..3 {
+            run_five(&failing, &guards, CompressOptions::default());
+            run_five(&keeper(), &guards, expired);
+        }
+        let reason = guards.degraded.get().expect(
+            "three inference failures, separated only by calls that ran no inference, \
+             must latch Kompress off",
+        );
+        assert!(
+            reason.starts_with("3 consecutive inference failures"),
+            "{reason}"
+        );
     }
 
     #[test]

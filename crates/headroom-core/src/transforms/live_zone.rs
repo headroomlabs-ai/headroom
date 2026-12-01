@@ -985,7 +985,24 @@ pub fn compress_anthropic_live_zone_with_ccr(
     model: &str,
     ccr_store: Option<&dyn CcrStore>,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
-    let request_started = Instant::now();
+    compress_anthropic_live_zone_since(
+        body_raw,
+        frozen_message_count,
+        model,
+        ccr_store,
+        Instant::now(),
+    )
+}
+
+/// [`compress_anthropic_live_zone_with_ccr`] for a request that began at
+/// `request_started`: every block shares that one Kompress deadline origin.
+fn compress_anthropic_live_zone_since(
+    body_raw: &[u8],
+    frozen_message_count: usize,
+    model: &str,
+    ccr_store: Option<&dyn CcrStore>,
+    request_started: Instant,
+) -> Result<LiveZoneOutcome, LiveZoneError> {
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -1865,6 +1882,64 @@ mod tests {
             LiveZoneOutcome::Modified { manifest, .. } => manifest,
         };
         manifest.block_outcomes.iter().map(|b| &b.action).collect()
+    }
+
+    /// Every block of a request shares the request's Kompress deadline: with
+    /// the request started an hour ago, no block may start a fresh deadline
+    /// and compress. Deterministic: no real deadline is still open after an
+    /// hour, whatever the inference speed. Needs the model; a host without
+    /// it (or whose model failed its canary) has nothing to check.
+    #[cfg(feature = "ml")]
+    #[test]
+    fn blocks_of_an_expired_request_are_not_compressed() {
+        let _guard = crate::test_support::env_lock();
+        if !warm_live_zone_compressors() {
+            eprintln!("NOTE: Kompress not loaded on this host; nothing to check.");
+            return;
+        }
+        let prose = |round: usize| {
+            (0..60)
+                .map(|i| {
+                    format!(
+                        "City officials announced today that the downtown project will \
+                         proceed despite concerns raised during round {round}.{i}."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let b = body(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": prose(1)},
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": prose(2)},
+                ],
+            }],
+        }));
+        let compressed = |o: &LiveZoneOutcome| {
+            outcome_block_actions(o)
+                .iter()
+                .filter(|a| matches!(a, BlockAction::Compressed { .. }))
+                .count()
+        };
+
+        // Control: the same request, started now, compresses both blocks, so
+        // the assertion below is not vacuous.
+        let fresh =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, Instant::now()).unwrap();
+        assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
+
+        let hour_ago = Instant::now() - std::time::Duration::from_secs(3600);
+        let expired =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, hour_ago).unwrap();
+        assert_eq!(
+            compressed(&expired),
+            0,
+            "blocks must share the request's expired deadline, not start their own: {:?}",
+            outcome_block_actions(&expired)
+        );
     }
 
     #[test]
