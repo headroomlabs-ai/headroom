@@ -99,6 +99,7 @@
 //! parameter in the signature now means later PRs are pure
 //! implementation swaps, not signature redesigns.
 
+use std::time::Instant;
 use std::{collections::HashSet, sync::OnceLock};
 
 #[cfg(feature = "ml")]
@@ -113,7 +114,7 @@ use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
 use super::content_detector::{detect_content_type, ContentType};
 use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
-use super::kompress::{Kompress, KompressConfig};
+use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
 use super::pipeline::JsonMinifier;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
@@ -712,10 +713,24 @@ fn kompress_cached() -> Option<&'static Kompress> {
 /// otherwise fall back to a deterministic no-op. Only the `PlainText`
 /// arm calls it: source code that the code compressor declines is
 /// deliberately not routed here (Kompress drops keywords from code).
+///
+/// `request_started` is when the live-zone request began: every block of
+/// one request shares one `HEADROOM_COMPRESSION_DEADLINE_MS` deadline, as
+/// Python's `ContentRouter.share_request_deadline` does.
 #[cfg(feature = "ml")]
-fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     if let Some(k) = kompress_cached() {
-        let result = k.compress(text);
+        let result = k.compress_with(
+            text,
+            CompressOptions {
+                deadline_started_at: Some(request_started),
+                ..CompressOptions::default()
+            },
+        );
         if !result.is_passthrough() && result.compressed != text {
             return DispatchResult::Compressed {
                 strategy: STRATEGY_KOMPRESS,
@@ -732,7 +747,11 @@ fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
 /// deterministic no-op. Separate definition rather than a lint-silenced
 /// unused parameter, so the no-ml build has no dead argument to explain.
 #[cfg(not(feature = "ml"))]
-fn kompress_or_noop(_text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    _text: &str,
+    content_type: ContentType,
+    _request_started: Instant,
+) -> DispatchResult {
     DispatchResult::NoOp {
         content_type: content_type.as_str(),
     }
@@ -956,6 +975,7 @@ pub fn compress_anthropic_live_zone_with_ccr(
     model: &str,
     ccr_store: Option<&dyn CcrStore>,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -1046,6 +1066,7 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    request_started,
                 );
                 outcome
             }
@@ -1064,6 +1085,7 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    request_started,
                 )
             }
         };
@@ -1138,6 +1160,7 @@ fn compress_one_block(
     tokenizer: &dyn crate::tokenizer::Tokenizer,
     replacements: &mut Vec<Replacement>,
     ccr_store: Option<&dyn CcrStore>,
+    request_started: Instant,
 ) -> BlockOutcome {
     // 1. Byte-threshold gate. Empty content always falls through to
     //    `dispatch_compressor` (which short-circuits on empty), so
@@ -1156,7 +1179,7 @@ fn compress_one_block(
         };
     }
 
-    match dispatch_compressor(content_text, content_type) {
+    match dispatch_compressor(content_text, content_type, request_started) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
             block_index,
@@ -1644,7 +1667,11 @@ enum DispatchResult {
 /// Any arm whose content type is named in
 /// `HEADROOM_LIVE_ZONE_DISABLE_ARMS` short-circuits to a no-op before
 /// the table below is consulted.
-fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult {
+fn dispatch_compressor(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     if text.is_empty() {
         return DispatchResult::NoOp {
             content_type: content_type.as_str(),
@@ -1757,7 +1784,7 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
             content_type: content_type.as_str(),
         },
 
-        ContentType::PlainText => kompress_or_noop(text, content_type),
+        ContentType::PlainText => kompress_or_noop(text, content_type, request_started),
         // No HTML compressor on the Rust side; pages are handled by
         // upstream extractors, not the proxy.
         ContentType::Html => DispatchResult::NoOp {
@@ -2236,6 +2263,7 @@ pub fn compress_openai_chat_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -2313,6 +2341,7 @@ pub fn compress_openai_chat_live_zone(
             tokenizer.as_ref(),
             &mut replacements,
             None, // PR-C2: no CCR store yet on the OpenAI path.
+            request_started,
         );
         block_outcomes.push(outcome);
     }
@@ -2693,6 +2722,7 @@ pub fn compress_openai_responses_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
 
     // Responses uses `input`. We accept both `input` and `messages`
@@ -2823,6 +2853,7 @@ pub fn compress_openai_responses_live_zone(
             tokenizer.as_ref(),
             &mut replacements,
             None, // PR-C3: no CCR store on the Responses path yet.
+            request_started,
         );
         block_outcomes.push(outcome);
     }
