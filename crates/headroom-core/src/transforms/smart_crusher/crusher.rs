@@ -945,16 +945,26 @@ impl SmartCrusher {
                     0.0
                 };
                 // The ratio first: it is cheap, the decode is not.
-                if savings_ratio >= self.config.lossless_min_savings_ratio
-                    && stage.round_trips(&rendered, items)
-                {
+                // "lossless" means the text alone decodes to `items`. A
+                // render whose opaque cells are CCR markers decodes only
+                // with the store; it ships too, labelled `ccr_backed`.
+                let label = if savings_ratio < self.config.lossless_min_savings_ratio {
+                    None
+                } else if stage.round_trips(&rendered, items) {
+                    Some("lossless")
+                } else {
+                    let resolve = |hash: &str| staged.as_ref().and_then(|s| s.get(hash));
+                    (staged.is_some() && stage.round_trips_with_ccr(&rendered, items, &resolve))
+                        .then_some("ccr_backed")
+                };
+                if let Some(label) = label {
                     if let (Some(staged), Some(store)) = (&staged, &self.ccr_store) {
                         staged.commit(store.as_ref());
                     }
                     let kind = compaction_kind_str(&c);
                     return CrushArrayResult {
                         items: items.to_vec(), // nothing dropped
-                        strategy_info: format!("lossless:{kind}"),
+                        strategy_info: format!("{label}:{kind}"),
                         ccr_hash: None,
                         dropped_summary: String::new(),
                         compacted: Some(rendered),
@@ -2344,10 +2354,10 @@ mod tests {
     }
 
     #[test]
-    fn a_render_that_regroups_rows_is_not_shipped_as_lossless() {
-        // Interleaved kinds bucket by `kind`, which regroups the rows: the
-        // render no longer decodes to the input order, so it must not go
-        // out under a "lossless" strategy.
+    fn interleaved_rows_ship_as_lossless_buckets_that_keep_their_order() {
+        // Interleaved kinds bucket by `kind`. The render records each row's
+        // bucket in `__order:`, so it decodes back to the input order and
+        // may go out as lossless.
         let c = crusher();
         let items: Vec<Value> = (0..40)
             .map(|i| {
@@ -2359,12 +2369,13 @@ mod tests {
             })
             .collect();
         let result = c.crush_array(&items, "", 1.0);
-        assert!(
-            !result.strategy_info.starts_with("lossless:"),
-            "got: {}",
-            result.strategy_info
-        );
-        assert!(result.compacted.is_none());
+        assert_eq!(result.strategy_info, "lossless:buckets");
+        let text = result.compacted.expect("buckets ship");
+        let decoded = super::super::compaction::decode(&text).expect("decodes");
+        assert!(decoded
+            .iter()
+            .zip(&items)
+            .all(|(a, b)| super::super::compaction::same_json(a, b)));
     }
 
     #[test]

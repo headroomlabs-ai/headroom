@@ -140,15 +140,14 @@ def test_non_compacted_text_is_ignored() -> None:
     assert factor_values("just some prose") == "just some prose"
 
 
-def test_crlf_line_endings_round_trip() -> None:
-    # A harness that round-trips the block through a Windows text-mode file (or
-    # otherwise normalizes line endings) must still decode. The format is
-    # LF-internal; the decoder tolerates CRLF defensively.
-    records = [{"id": i, "name": f"n{i % 4}", "v": f"val {i}"} for i in range(30)]
+def test_crlf_line_endings_are_rejected() -> None:
+    # The format is LF-only outside quoted cells. Tolerating CRLF was
+    # unsound: a converter that rewrites every LF also rewrites the LFs
+    # inside quoted cells, so a multi-line value would come back changed.
+    records = [{"id": i, "note": "two\nlines" if i == 3 else f"n{i}"} for i in range(30)]
     bare = _crush(records)
-    crlf = bare.replace("\n", "\r\n")
-    assert expand_compacted(crlf) == records
-    assert expand_compacted(crlf) == expand_compacted(bare)
+    assert expand_compacted(bare) == records
+    assert expand_compacted(bare.replace("\n", "\r\n")) is None
 
 
 def test_value_factoring_handles_comma_and_quote_values() -> None:
@@ -169,10 +168,10 @@ def test_single_column_missing_row_is_not_dropped() -> None:
     assert expand_compacted(block) == [{"k": ""}, {"k": None}, {"k": "null"}, {}]
 
 
-def test_trailing_newline_beyond_declared_count_is_trimmed() -> None:
-    # A blank line BEYOND the declared row count is the trailing-newline
-    # artifact and must be dropped (not decoded as a spurious extra null row).
-    assert expand_compacted("[2]{k:string?}\na\nb\n\n") == [{"k": "a"}, {"k": "b"}]
+def test_text_after_the_declared_rows_is_rejected() -> None:
+    # A render ends with its last record; anything after it is not part of
+    # the encoded array and makes the text undecodable.
+    assert expand_compacted("[2]{k:string?}\na\nb\n\n") is None
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -266,43 +265,29 @@ def test_container_shaped_string_cells_round_trip() -> None:
 
 
 def _json_cell_block(cells: list[object]) -> str:
-    """A csv-schema block with one quoted ``json`` column, as the native
-    formatter writes a nested render."""
+    """A csv-schema block with one quoted ``json`` column."""
     rows = "".join(
         '"' + json.dumps(c, separators=(",", ":")).replace('"', '""') + '"\n' for c in cells
     )
     return f"[{len(cells)}]{{rec:json}}\n{rows}"
 
 
-def test_nested_tables_and_buckets_decode_like_the_rust_verifier() -> None:
-    # A json cell can hold the native compactor's nested table or buckets
-    # render of an array. The Rust verifier ships such text as lossless only
-    # when it decodes back in order, so the public decoder restores the same
-    # array: bucket rows in the order written.
-    schema_a = [{"name": "kind"}, {"name": "id"}, {"name": "alpha"}]
-    schema_b = [{"name": "kind"}, {"name": "id"}, {"name": "meta.beta"}]
-    buckets = {
-        "_compaction": "buckets",
-        "_discriminator": "kind",
-        "_total": 3,
-        "_buckets": [
-            {"_key": "a", "_schema": schema_a, "_rows": [["a", 0, 0], ["a", 1, 1]]},
-            {"_key": "b", "_schema": schema_b, "_rows": [["b", 2, "x"]]},
-        ],
-    }
-    table = {"_compaction": "table", "_schema": schema_a, "_rows": [["a", 5, None]]}
-    decoded = expand_compacted(_json_cell_block([buckets, table, {"_compaction": "other"}]))
-    assert decoded == [
-        {
-            "rec": [
-                {"kind": "a", "id": 0, "alpha": 0},
-                {"kind": "a", "id": 1, "alpha": 1},
-                {"kind": "b", "id": 2, "meta": {"beta": "x"}},
-            ]
-        },
-        {"rec": [{"kind": "a", "id": 5, "alpha": None}]},
-        {"rec": {"_compaction": "other"}},
-    ]
+def test_legacy_nested_envelopes_in_json_cells_decode_to_none() -> None:
+    # Before ``table`` columns, a nested render sat in a ``json`` cell as a
+    # ``{"_compaction": ...}`` object, indistinguishable from data shaped the
+    # same way. Such text is not decoded at all: neither reading is safe.
+    table = {"_compaction": "table", "_schema": [{"name": "x"}], "_rows": [[5]]}
+    assert expand_compacted(_json_cell_block([table])) is None
+    assert expand_compacted(_json_cell_block([{"_compaction": "other"}])) is None
+    # The same shape one level down is plain data.
+    assert expand_compacted(_json_cell_block([[table]])) == [{"rec": [table]}]
+
+
+def test_nested_arrays_of_objects_round_trip_through_table_columns() -> None:
+    records = [{"id": i, "rec": [{"x": j, "y": f"v{j}"} for j in range(3)]} for i in range(30)]
+    comp = _crush(records)
+    assert ":table}" in comp.split("\n", 1)[0], comp[:80]
+    assert expand_compacted(comp) == records
 
 
 def test_top_level_buckets_decode_in_the_order_written() -> None:

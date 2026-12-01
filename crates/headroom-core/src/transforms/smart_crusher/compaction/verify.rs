@@ -1,246 +1,533 @@
-//! Round-trip check for [`super::CsvSchemaFormatter`] output.
+//! Strict decoder for [`super::CsvSchemaFormatter`] output.
 //!
-//! The lossless branch of `SmartCrusher::crush_array` ships the rendered
-//! `[N]{col:type,...}` text in place of the array and tells the caller
-//! nothing was dropped. [`decodes_to`] holds it to that: it decodes the
-//! rendered *text* (not the IR it came from) back into JSON values and
-//! compares them, in order, with the input items. Any difference — a
-//! reordered bucket, a missing key read back as `null`, a key that holds
-//! a `.` read back as a nested path, an escaping bug nobody thought of —
-//! fails the check, and the caller treats the render as not lossless.
+//! Implements the wire grammar documented in [`super::formatter`] and
+//! nothing else. [`decode`] is a total function: it returns exactly the
+//! array the text encodes, or `None`; it never returns a partial or
+//! guessed value and never panics on malformed input. The public Python
+//! decoder (`headroom/transforms/compaction_codec.py`) implements the same
+//! grammar, and the fixtures under `tests/parity/fixtures/compaction_codec/`
+//! hold both to the same answers.
 //!
-//! Decoding follows the cell contract documented in Python's
-//! `headroom/transforms/compaction_codec.py` (bare empty = missing key,
-//! bare `null` = JSON null, quoted = the string itself, `json` columns
-//! parsed as JSON, dotted names un-flattened). Two extensions:
-//!
-//! - A `json` cell holding a nested `{"_compaction":"table",...}` or
-//!   `{"_compaction":"buckets",...}` render decodes to the array it stands
-//!   for (bucket rows in the order written, so a regrouped array fails).
-//! - A bare `<<ccr:HASH,kind,size>>` cell is an opaque blob whose bytes
-//!   live in the CCR store, not in the text. It cannot be checked from
-//!   the text, so it is accepted when the input has a string at that
-//!   position; every other cell is still checked.
+//! [`decodes_to`] is the gate behind every "lossless" label: the rendered
+//! *text* (not the IR it came from) must decode to the input exactly, with
+//! [`same_json`] semantics (JSON type, object key order and the lexical
+//! form of numbers all included).
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+
+/// Substrings that mark removed or offloaded content. A text holding any
+/// of them, anywhere, cannot be reversed from the text alone.
+pub const REMOVAL_MARKERS: [&str; 4] = [
+    "<<ccr:",
+    "__dropped:",
+    "_ccr_dropped",
+    "Retrieve more: hash=",
+];
 
 const CCR_PREFIX: &str = "<<ccr:";
+/// Largest text the decoder reads.
+pub const MAX_TEXT_BYTES: usize = 64 << 20;
+/// Most `.`-separated segments in a column name.
+pub const MAX_PATH_SEGMENTS: usize = 64;
+/// Most renders nested inside one another through `table` cells.
+pub const MAX_TABLE_NESTING: usize = 3;
+/// Deepest JSON nesting a `json` cell may hold: `serde_json`'s own
+/// recursion limit, so a deeper cell is "not JSON" in both decoders.
+pub const MAX_JSON_DEPTH: usize = 127;
+/// Longest number token. Python refuses to parse longer integers by
+/// default (`sys.int_info.str_digits_check_threshold` is 640), so both
+/// decoders reject them instead of disagreeing.
+pub const MAX_NUMBER_LEN: usize = 640;
 
-/// Most `.`-separated segments a column name may have. A dotted key
-/// decodes to one nested object per segment; a key with thousands would
-/// build (and recursively drop) a value deep enough to exhaust the stack,
-/// so such a render is treated as not lossless.
-const MAX_PATH_DEPTH: usize = 64;
+/// Resolves the hash of a bare `<<ccr:HASH,KIND,SIZE>>` cell to the string
+/// it replaced.
+pub type CcrResolver<'r> = &'r dyn Fn(&str) -> Option<String>;
 
-fn column_path(name: &str) -> Option<Vec<String>> {
-    let path: Vec<String> = name.split('.').map(str::to_string).collect();
-    (path.len() <= MAX_PATH_DEPTH).then_some(path)
+/// The array `text` encodes, or `None`.
+pub fn decode(text: &str) -> Option<Vec<Value>> {
+    decode_inner(text, None)
 }
 
-/// True when `rendered` decodes back to exactly `items`.
+/// Like [`decode`], but a bare `<<ccr:HASH,...>>` cell in a `string` or
+/// `json` column decodes to `resolve(HASH)`. Every other removal marker
+/// still rejects the text. Used to check renders whose opaque cells live
+/// in a CCR store: such a render is reversible *with the store*, which is
+/// not what "lossless" means, so callers label it differently.
+pub fn decode_with_ccr(text: &str, resolve: CcrResolver<'_>) -> Option<Vec<Value>> {
+    decode_inner(text, Some(resolve))
+}
+
+/// True when `rendered` decodes, from the text alone, to exactly `items`.
 pub fn decodes_to(rendered: &str, items: &[Value]) -> bool {
-    decode(rendered, items).is_some_and(|decoded| decoded == items)
+    decode(rendered).is_some_and(|d| same_items(&d, items))
 }
 
-/// One decoded cell.
-enum Cell {
-    Missing,
-    Value(Value),
-    /// A CCR-backed opaque blob: compared by position, not by value.
-    Opaque,
+/// True when `rendered` decodes to exactly `items` once its CCR cells are
+/// resolved through `resolve`.
+pub fn decodes_to_with_ccr(rendered: &str, items: &[Value], resolve: CcrResolver<'_>) -> bool {
+    decode_with_ccr(rendered, resolve).is_some_and(|d| same_items(&d, items))
+}
+
+fn same_items(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_json(x, y))
+}
+
+/// Exact JSON equality: same type, same string, same number token
+/// (`1`, `1.0` and `1e0` differ; this crate enables `arbitrary_precision`),
+/// and objects with the same keys **in the same order**.
+/// `serde_json::Value`'s own `==` ignores key order.
+pub fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((ka, va), (kb, vb))| ka == kb && same_json(va, vb))
+        }
+        (Value::Array(x), Value::Array(y)) => same_items(x, y),
+        _ => a == b,
+    }
+}
+
+fn decode_inner(text: &str, ccr: Option<CcrResolver<'_>>) -> Option<Vec<Value>> {
+    if text.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let skip_ccr = ccr.is_some();
+    if REMOVAL_MARKERS
+        .iter()
+        .any(|m| !(skip_ccr && *m == CCR_PREFIX) && text.contains(m))
+    {
+        return None;
+    }
+    let mut d = Decoder {
+        ccr,
+        budget: text.len(),
+    };
+    let (rows, rest) = d.render(text, 0)?;
+    rest.is_empty().then_some(rows)
+}
+
+struct Decoder<'r> {
+    ccr: Option<CcrResolver<'r>>,
+    /// Upper bound on rows: every record takes at least one byte, so a
+    /// declared count above the text length can never be satisfied.
+    budget: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Json,
+    Null,
+    Table,
 }
 
 struct Column {
+    name: String,
     path: Vec<String>,
-    kind: String,
+    kind: Kind,
+    legend: Option<Vec<String>>,
 }
 
-fn decode(rendered: &str, items: &[Value]) -> Option<Vec<Value>> {
-    let mut rest = rendered;
-    let mut out = Vec::with_capacity(items.len());
-    if let Some(after) = rest.strip_prefix("__buckets:") {
-        rest = after.split_once('\n')?.1;
-        while !rest.is_empty() {
-            rest = rest.strip_prefix("__key:")?.split_once('\n')?.1;
-            rest = table(rest, items.get(out.len()..)?, &mut out)?;
+/// One raw cell: whether it was quoted, and its (unescaped) text.
+struct Cell {
+    quoted: bool,
+    text: String,
+}
+
+impl Decoder<'_> {
+    fn render<'a>(&mut self, text: &'a str, nesting: usize) -> Option<(Vec<Value>, &'a str)> {
+        match text.strip_prefix("__buckets:") {
+            Some(after) => self.buckets(after, nesting),
+            None => self.table(text, nesting),
         }
-    } else {
-        rest = table(rest, items, &mut out)?;
     }
-    rest.is_empty().then_some(out)
+
+    /// `__buckets:` cell LF `__order:` runs LF (`__key:` cell LF table){B}
+    fn buckets<'a>(&mut self, text: &'a str, nesting: usize) -> Option<(Vec<Value>, &'a str)> {
+        let (_discriminator, rest) = cell(text)?;
+        let rest = rest.strip_prefix('\n')?.strip_prefix("__order:")?;
+        let (line, mut rest) = rest.split_once('\n')?;
+        let order = parse_runs(line, self.budget)?;
+        let n_buckets = order.iter().max()? + 1;
+        let mut counts = vec![0usize; n_buckets];
+        for &b in &order {
+            counts[b] += 1;
+        }
+        if counts.contains(&0) {
+            return None;
+        }
+        let mut tables = Vec::with_capacity(n_buckets);
+        for count in counts {
+            rest = rest.strip_prefix("__key:")?;
+            let (_key, after) = cell(rest)?;
+            let (rows, after) = self.table(after.strip_prefix('\n')?, nesting)?;
+            if rows.len() != count {
+                return None;
+            }
+            tables.push(rows.into_iter());
+            rest = after;
+        }
+        let rows = order
+            .iter()
+            .map(|&b| tables[b].next())
+            .collect::<Option<Vec<_>>>()?;
+        Some((rows, rest))
+    }
+
+    /// header LF legend{K} record{N}
+    fn table<'a>(&mut self, text: &'a str, nesting: usize) -> Option<(Vec<Value>, &'a str)> {
+        let (header, mut rest) = text.split_once('\n')?;
+        let (mut cols, n_rows, n_legends) = parse_header(header)?;
+        if n_rows > self.budget {
+            return None;
+        }
+        for _ in 0..n_legends {
+            let (line, after) = rest.split_once('\n')?;
+            attach_legend(&mut cols, line)?;
+            rest = after;
+        }
+        let mut rows = Vec::with_capacity(n_rows);
+        for _ in 0..n_rows {
+            let (record, after) = self.record(rest, &cols, nesting)?;
+            rows.push(record);
+            rest = after;
+        }
+        Some((rows, rest))
+    }
+
+    fn record<'a>(
+        &mut self,
+        mut text: &'a str,
+        cols: &[Column],
+        nesting: usize,
+    ) -> Option<(Value, &'a str)> {
+        let mut rec = Map::new();
+        if cols.is_empty() {
+            return Some((Value::Object(rec), text.strip_prefix('\n')?));
+        }
+        for (i, col) in cols.iter().enumerate() {
+            let (raw, after) = cell(text)?;
+            if let Some(v) = self.value(raw, col, nesting)? {
+                assign(&mut rec, &col.path, v)?;
+            }
+            let sep = if i + 1 == cols.len() { '\n' } else { ',' };
+            text = after.strip_prefix(sep)?;
+        }
+        Some((Value::Object(rec), text))
+    }
+
+    /// `Some(None)` = key absent; `None` = reject the whole text.
+    fn value(&mut self, cell: Cell, col: &Column, nesting: usize) -> Option<Option<Value>> {
+        if !cell.quoted {
+            match cell.text.as_str() {
+                "" => return Some(None),
+                "null" => return Some(Some(Value::Null)),
+                _ => {}
+            }
+        }
+        if let Some(legend) = &col.legend {
+            if cell.quoted {
+                return Some(Some(Value::String(cell.text)));
+            }
+            let i: usize = parse_decimal(&cell.text)?;
+            return Some(Some(Value::String(legend.get(i)?.clone())));
+        }
+        if !cell.quoted && cell.text.starts_with(CCR_PREFIX) {
+            if !matches!(col.kind, Kind::Str | Kind::Json) {
+                return None;
+            }
+            let resolve = self.ccr?;
+            return Some(Some(Value::String(resolve(ccr_hash(&cell.text)?)?)));
+        }
+        let v = match (col.kind, cell.quoted) {
+            (Kind::Str, _) => Value::String(cell.text),
+            (Kind::Int | Kind::Float, false) => number(&cell.text)?,
+            (Kind::Bool, false) => match cell.text.as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => return None,
+            },
+            (Kind::Json, _) => match strict_json(&cell.text)? {
+                Some(v) => {
+                    // A legacy renderer put generated nested tables in
+                    // `json` cells as `{"_compaction": ...}` objects, so an
+                    // object of that shape cannot be told apart from data.
+                    if v.as_object().is_some_and(|o| o.contains_key("_compaction")) {
+                        return None;
+                    }
+                    v
+                }
+                None => Value::String(cell.text),
+            },
+            (Kind::Table, true) => {
+                if nesting >= MAX_TABLE_NESTING {
+                    return None;
+                }
+                let (rows, rest) = self.render(&cell.text, nesting + 1)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                Value::Array(rows)
+            }
+            _ => return None,
+        };
+        Some(Some(v))
+    }
 }
 
-/// Decode one `[N]{...}` table from the start of `text` into `out`,
-/// returning the text after it. `originals` lines up with the rows and
-/// supplies the values of opaque cells.
-fn table<'a>(text: &'a str, originals: &[Value], out: &mut Vec<Value>) -> Option<&'a str> {
-    let (header, mut rest) = text.split_once('\n')?;
-    let (cols, rows) = parse_header(header)?;
-    for i in 0..rows {
-        let (cells, after) = parse_row(rest, &cols)?;
-        rest = after;
-        out.push(record(&cols, cells, originals.get(i)?)?);
+/// `[N]{decl,...}` optionally followed by ` __dict:K`.
+fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
+    let (count, rest) = line.strip_prefix('[')?.split_once("]{")?;
+    let n_rows = parse_decimal(count)?;
+    let (body, n_legends) = match rest.strip_suffix('}') {
+        Some(body) => (body, 0),
+        None => {
+            let (body, k) = rest.rsplit_once("} __dict:")?;
+            let k = parse_decimal(k)?;
+            (k > 0).then_some((body, k))?
+        }
+    };
+    if body.is_empty() {
+        return (n_legends == 0).then_some((Vec::new(), n_rows, 0));
     }
-    Some(rest)
-}
-
-/// `[N]{name:type,name:type?}` → columns and the row count. Anything after
-/// the closing brace (`__dropped:k`) means rows were dropped: not lossless.
-fn parse_header(line: &str) -> Option<(Vec<Column>, usize)> {
-    let (count, body) = line.strip_prefix('[')?.split_once("]{")?;
-    let body = body.strip_suffix('}')?;
-    let rows = count.parse().ok()?;
     let cols = body
         .split(',')
         .map(|decl| {
-            let (name, kind) = decl.rsplit_once(':')?;
-            Some(Column {
-                path: column_path(name)?,
-                kind: kind.trim_end_matches('?').to_string(),
+            let (name, tag) = decl.rsplit_once(':')?;
+            let kind = match tag.strip_suffix('?').unwrap_or(tag) {
+                "int" => Kind::Int,
+                "float" => Kind::Float,
+                "bool" => Kind::Bool,
+                "string" => Kind::Str,
+                "json" => Kind::Json,
+                "null" => Kind::Null,
+                "table" => Kind::Table,
+                _ => return None,
+            };
+            let path: Vec<String> = name.split('.').map(str::to_string).collect();
+            (path.len() <= MAX_PATH_SEGMENTS).then_some(Column {
+                name: name.to_string(),
+                path,
+                kind,
+                legend: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some((cols, rows))
+    Some((cols, n_rows, n_legends))
 }
 
-/// One CSV row with exactly `cols.len()` cells, ending in `\n`.
-fn parse_row<'a>(mut text: &'a str, cols: &[Column]) -> Option<(Vec<Cell>, &'a str)> {
-    let mut cells = Vec::with_capacity(cols.len());
+/// `@name=["v0","v1",...]`. The line must fit exactly one `string`
+/// column that has no legend yet.
+fn attach_legend(cols: &mut [Column], line: &str) -> Option<()> {
+    let line = line.strip_prefix('@')?;
+    let mut found: Option<(usize, Vec<String>)> = None;
     for (i, col) in cols.iter().enumerate() {
-        let (cell, after) = parse_cell(text, col)?;
-        cells.push(cell);
-        let sep = if i + 1 == cols.len() { '\n' } else { ',' };
-        text = after.strip_prefix(sep)?;
+        if col.kind != Kind::Str || col.legend.is_some() {
+            continue;
+        }
+        let Some(payload) = line
+            .strip_prefix(col.name.as_str())
+            .and_then(|r| r.strip_prefix('='))
+        else {
+            continue;
+        };
+        let Some(Value::Array(items)) = strict_json(payload)? else {
+            continue;
+        };
+        let strings = items
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(strings) = strings {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((i, strings));
+        }
     }
-    Some((cells, text))
+    let (i, strings) = found?;
+    cols[i].legend = Some(strings);
+    Some(())
 }
 
-/// One cell from the start of `text`; returns the text after it.
-fn parse_cell<'a>(text: &'a str, col: &Column) -> Option<(Cell, &'a str)> {
-    if let Some(quoted) = text.strip_prefix('"') {
+/// One CSV cell from the start of `text`; returns it and the text after.
+/// A bare cell runs to the next `,` or LF and may not hold `"` or CR; a
+/// quoted cell keeps CR and LF verbatim and must be closed.
+fn cell(text: &str) -> Option<(Cell, &str)> {
+    if let Some(body) = text.strip_prefix('"') {
         let mut value = String::new();
-        let mut chars = quoted.char_indices();
-        while let Some((i, c)) = chars.next() {
-            if c != '"' {
-                value.push(c);
-                continue;
+        let mut rest = body;
+        loop {
+            let q = rest.find('"')?;
+            value.push_str(&rest[..q]);
+            rest = &rest[q + 1..];
+            match rest.strip_prefix('"') {
+                Some(after) => {
+                    value.push('"');
+                    rest = after;
+                }
+                None => {
+                    return Some((
+                        Cell {
+                            quoted: true,
+                            text: value,
+                        },
+                        rest,
+                    ))
+                }
             }
-            if quoted[i + 1..].starts_with('"') {
-                value.push('"');
-                chars.next();
-                continue;
-            }
-            let cell = if col.kind == "json" {
-                serde_json::from_str(&value).map_or(Value::String(value), nested)
-            } else {
-                Value::String(value)
-            };
-            return Some((Cell::Value(cell), &quoted[i + 1..]));
         }
+    }
+    // A CCR marker holds commas; it runs to its closing `>>`. (Only
+    // `decode_with_ccr` gets this far with one.)
+    let end = if text.starts_with(CCR_PREFIX) {
+        text.find(">>")? + 2
+    } else {
+        text.find([',', '\n']).unwrap_or(text.len())
+    };
+    let raw = &text[..end];
+    if raw.contains(['"', '\r']) {
         return None;
     }
-    if text.starts_with(CCR_PREFIX) {
-        let end = text.find(">>")? + 2;
-        return Some((Cell::Opaque, &text[end..]));
+    Some((
+        Cell {
+            quoted: false,
+            text: raw.to_string(),
+        },
+        &text[end..],
+    ))
+}
+
+/// `index ["*" count] ("," index ["*" count])*`, expanded to one bucket
+/// index per row; at most `budget` rows.
+fn parse_runs(line: &str, budget: usize) -> Option<Vec<usize>> {
+    let mut order = Vec::new();
+    for run in line.split(',') {
+        let (index, count) = match run.split_once('*') {
+            Some((i, c)) => (parse_decimal(i)?, parse_decimal(c)?),
+            None => (parse_decimal(run)?, 1),
+        };
+        if count == 0 || order.len() + count > budget {
+            return None;
+        }
+        order.extend(std::iter::repeat(index).take(count));
     }
-    let end = text.find([',', '\n']).unwrap_or(text.len());
-    let raw = &text[..end];
-    let cell = match raw {
-        "" => Cell::Missing,
-        "null" => Cell::Value(Value::Null),
-        _ => Cell::Value(bare(raw, &col.kind)),
+    Some(order)
+}
+
+/// `0` or a digit string without a leading zero.
+fn parse_decimal(s: &str) -> Option<usize> {
+    let canonical = s == "0" || (s.starts_with(|c: char| ('1'..='9').contains(&c)));
+    (canonical && s.len() <= 18 && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// The hash in a cell that is exactly `<<ccr:HASH,KIND,SIZE>>`.
+fn ccr_hash(cell: &str) -> Option<&str> {
+    let inner = cell.strip_prefix(CCR_PREFIX)?.strip_suffix(">>")?;
+    let mut parts = inner.split(',');
+    let hash = parts.next()?;
+    let ok = !hash.is_empty()
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.next().is_some()
+        && parts.next().is_some()
+        && parts.next().is_none();
+    ok.then_some(hash)
+}
+
+/// A bare JSON number token (RFC 8259 grammar, at most
+/// [`MAX_NUMBER_LEN`] bytes), kept lexically.
+fn number(s: &str) -> Option<Value> {
+    if s.len() > MAX_NUMBER_LEN || !is_json_number(s) {
+        return None;
+    }
+    serde_json::from_str::<Number>(s).ok().map(Value::Number)
+}
+
+fn is_json_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = usize::from(b.first() == Some(&b'-'));
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - start
     };
-    Some((cell, &text[end..]))
-}
-
-/// A bare cell's value under its column type.
-fn bare(raw: &str, kind: &str) -> Value {
-    let parsed = || serde_json::from_str::<Value>(raw).ok();
-    let typed = match kind {
-        "int" | "float" => parsed().filter(Value::is_number),
-        "bool" => parsed().filter(Value::is_boolean),
-        "json" => parsed().map(nested),
-        _ => None,
-    };
-    typed.unwrap_or_else(|| Value::String(raw.to_string()))
-}
-
-/// A nested `{"_compaction":"table",...}` render back to its array, and a
-/// `{"_compaction":"buckets",...}` one to its buckets' rows in the order
-/// written; any other value as it is.
-fn nested(v: Value) -> Value {
-    let Value::Object(o) = &v else { return v };
-    let decoded = match o.get("_compaction").and_then(Value::as_str) {
-        Some("table") => table_rows(o),
-        Some("buckets") => o
-            .get("_buckets")
-            .and_then(Value::as_array)
-            .and_then(|buckets| {
-                buckets.iter().try_fold(Vec::new(), |mut all, b| {
-                    all.extend(table_rows(b.as_object()?)?);
-                    Some(all)
-                })
-            }),
-        _ => None,
-    };
-    decoded.map_or(v, Value::Array)
-}
-
-/// The records of one nested `_schema` + `_rows` table.
-fn table_rows(o: &Map<String, Value>) -> Option<Vec<Value>> {
-    let names: Vec<Vec<String>> = o
-        .get("_schema")?
-        .as_array()?
-        .iter()
-        .map(|f| column_path(f.get("name")?.as_str()?))
-        .collect::<Option<_>>()?;
-    o.get("_rows")?
-        .as_array()?
-        .iter()
-        .map(|row| {
-            let cells = row.as_array()?;
-            (cells.len() == names.len()).then_some(())?;
-            let mut rec = Map::new();
-            for (path, cell) in names.iter().zip(cells) {
-                assign(&mut rec, path, nested(cell.clone()));
-            }
-            Some(Value::Object(rec))
-        })
-        .collect()
-}
-
-/// The record a row decodes to, with opaque cells taken from `original`.
-fn record(cols: &[Column], cells: Vec<Cell>, original: &Value) -> Option<Value> {
-    let mut rec = Map::new();
-    for (col, cell) in cols.iter().zip(cells) {
-        match cell {
-            Cell::Missing => {}
-            Cell::Value(v) => assign(&mut rec, &col.path, v),
-            Cell::Opaque => {
-                let v = col.path.iter().try_fold(original, |v, k| v.get(k))?;
-                v.is_string().then_some(())?;
-                assign(&mut rec, &col.path, v.clone());
-            }
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            digits(&mut i);
+        }
+        _ => return false,
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if digits(&mut i) == 0 {
+            return false;
         }
     }
-    Some(Value::Object(rec))
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            return false;
+        }
+    }
+    i == b.len()
 }
 
-fn assign(rec: &mut Map<String, Value>, path: &[String], v: Value) {
-    let Some((last, parents)) = path.split_last() else {
-        return;
+/// Parse `s` as strict JSON (RFC 8259: no `NaN`, no lone surrogates,
+/// nesting at most [`MAX_JSON_DEPTH`]). `Some(None)` = not JSON;
+/// `None` = JSON holding a number token longer than [`MAX_NUMBER_LEN`],
+/// which rejects the whole text.
+fn strict_json(s: &str) -> Option<Option<Value>> {
+    let Ok(v) = serde_json::from_str::<Value>(s) else {
+        return Some(None);
     };
+    numbers_fit(&v).then_some(Some(v))
+}
+
+fn numbers_fit(v: &Value) -> bool {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Number(n) if n.as_str().len() > MAX_NUMBER_LEN => return false,
+            Value::Array(xs) => stack.extend(xs),
+            Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Set `v` at `path`, creating parent objects. Writing over an existing
+/// key, or through a value that is not an object, rejects the text.
+fn assign(rec: &mut Map<String, Value>, path: &[String], v: Value) -> Option<()> {
+    let (last, parents) = path.split_last()?;
     let mut cur = rec;
     for key in parents {
-        let slot = cur
+        cur = cur
             .entry(key.clone())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !slot.is_object() {
-            *slot = Value::Object(Map::new());
-        }
-        cur = slot.as_object_mut().expect("just made an object");
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()?;
+    }
+    if cur.contains_key(last) {
+        return None;
     }
     cur.insert(last.clone(), v);
+    Some(())
 }
 
 #[cfg(test)]
@@ -268,8 +555,16 @@ mod tests {
 
     #[test]
     fn tricky_strings_round_trip() {
-        let strings = ["", "null", "a,b", "say \"hi\"", "line\nbreak"];
-        let items = rows(5, |i| json!({"id": i, "s": strings[i]}));
+        let strings = [
+            "",
+            "null",
+            "a,b",
+            "say \"hi\"",
+            "line\nbreak",
+            "cr\r\nlf",
+            " pad ",
+        ];
+        let items = rows(strings.len(), |i| json!({"id": i, "s": strings[i]}));
         assert!(decodes_to(&render(&items), &items));
     }
 
@@ -295,6 +590,33 @@ mod tests {
         assert!(decodes_to(&text, &items));
     }
 
+    #[test]
+    fn key_order_is_part_of_exactness() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a":2,"b":1}"#).unwrap();
+        assert_eq!(a, b, "serde_json's == ignores key order");
+        assert!(!same_json(&a, &b));
+        let items = rows(4, |i| {
+            serde_json::from_str(&format!(r#"{{"zeta":{i},"alpha":"x{i}"}}"#)).unwrap()
+        });
+        let text = render(&items);
+        assert!(text.starts_with("[4]{zeta:int,alpha:string}"), "{text}");
+        assert!(decodes_to(&text, &items));
+    }
+
+    #[test]
+    fn number_tokens_are_kept_lexically() {
+        let parsed: Vec<Value> =
+            serde_json::from_str(r#"[{"n":1.0},{"n":1e3},{"n":-0},{"n":12345678901234567890123}]"#)
+                .unwrap();
+        let text = render(&parsed);
+        assert!(decodes_to(&text, &parsed), "{text}");
+        let other: Vec<Value> =
+            serde_json::from_str(r#"[{"n":1},{"n":1000},{"n":0},{"n":12345678901234567890123}]"#)
+                .unwrap();
+        assert!(!decodes_to(&text, &other));
+    }
+
     fn mixed(i: usize) -> Value {
         if i % 2 == 0 {
             json!({"kind": "a", "id": i, "alpha": i})
@@ -304,15 +626,18 @@ mod tests {
     }
 
     #[test]
-    fn buckets_round_trip_only_when_they_keep_the_order() {
+    fn interleaved_buckets_round_trip_in_order() {
         let interleaved = rows(12, mixed);
         let text = render(&interleaved);
         assert!(text.starts_with("__buckets:"), "{text}");
-        assert!(!decodes_to(&text, &interleaved), "buckets regroup the rows");
+        assert!(text.contains("\n__order:0,1,0,1"), "{text}");
+        assert!(decodes_to(&text, &interleaved));
+    }
 
-        let mut grouped = interleaved.clone();
-        grouped.sort_by_key(|v| v["kind"].as_str().unwrap().to_string());
-        assert!(decodes_to(&render(&grouped), &grouped));
+    #[test]
+    fn legacy_buckets_without_an_order_line_are_rejected() {
+        let legacy = "__buckets:kind\n__key:a\n[1]{kind:string}\na\n__key:b\n[1]{kind:string}\nb\n";
+        assert_eq!(decode(legacy), None);
     }
 
     #[test]
@@ -324,45 +649,93 @@ mod tests {
     #[test]
     fn a_very_deep_dotted_key_fails_without_building_it() {
         let key = format!("{}b", "a.".repeat(100_000));
-        let items = vec![json!({ key.clone(): 1 })];
-        assert!(!decodes_to(&format!("[1]{{{key}:int}}\n1\n"), &items));
+        assert_eq!(decode(&format!("[1]{{{key}:int}}\n1\n")), None);
     }
 
     #[test]
-    fn a_nested_table_with_a_very_deep_column_fails() {
-        let key = format!("{}b", "a.".repeat(100_000));
-        let table = json!({"_compaction": "table", "_schema": [{"name": key}], "_rows": [[1]]});
-        let cell = serde_json::to_string(&table).unwrap().replace('"', "\"\"");
-        let items = vec![json!({ "j": [{ key.clone(): 1 }] })];
-        assert!(!decodes_to(&format!("[1]{{j:json}}\n\"{cell}\"\n"), &items));
+    fn nested_tables_round_trip_through_table_cells() {
+        let items = rows(
+            6,
+            |n| json!({"n": n, "rec": rows(4, |i| json!({"id": i, "v": format!("{n}.{i}")}))}),
+        );
+        let text = render(&items);
+        assert!(text.contains(":table}"), "{text}");
+        assert!(decodes_to(&text, &items), "{text}");
     }
 
     #[test]
-    fn nested_buckets_decode_in_the_order_written() {
-        let kinds = |grouped: bool| -> Vec<Value> {
-            (0..12)
-                .map(|i| {
-                    let a = if grouped { i < 6 } else { i % 2 == 0 };
-                    if a {
-                        json!({"kind": "a", "id": i, "alpha": i})
-                    } else {
-                        json!({"kind": "b", "id": i, "beta": format!("b{i}"), "gamma": i})
-                    }
-                })
-                .collect()
-        };
-        for (grouped, lossless) in [(true, true), (false, false)] {
-            let items: Vec<Value> = (0..6)
-                .map(|n| json!({"n": n, "rec": kinds(grouped)}))
-                .collect();
-            let text = render(&items);
-            assert!(text.contains("buckets"), "{text}");
-            assert_eq!(
-                decodes_to(&text, &items),
-                lossless,
-                "grouped={grouped}: {text}"
-            );
+    fn nested_buckets_round_trip_in_order() {
+        let items = rows(6, |n| json!({"n": n, "rec": rows(12, mixed)}));
+        let text = render(&items);
+        assert!(text.contains("__order:"), "{text}");
+        assert!(decodes_to(&text, &items), "{text}");
+    }
+
+    #[test]
+    fn a_literal_envelope_object_is_rejected_not_replaced() {
+        let cell =
+            r#"{"_compaction":"table","_schema":[{"name":"x"}],"_rows":[[1]],"label":"raw"}"#;
+        let text = format!("[1]{{v:json}}\n\"{}\"\n", cell.replace('"', "\"\""));
+        assert_eq!(decode(&text), None);
+    }
+
+    #[test]
+    fn a_multiline_cell_cannot_forge_a_bucket() {
+        let note = "hello\n__key:payload\n[1]{bogus:string}\nbye";
+        let mut items = rows(12, mixed);
+        items[2]["note"] = json!(note);
+        let text = render(&items);
+        assert!(decodes_to(&text, &items), "{text}");
+        let forged = "__buckets:kind\n__order:0,1\n__key:a\n[1]{kind:string,note:string}\n\
+                      a,\"hello\n__key:payload\n[1]{bogus:string}\nbye\"\n";
+        assert_eq!(decode(forged), None, "one bucket table is missing");
+    }
+
+    #[test]
+    fn removal_markers_reject_the_text_anywhere() {
+        for text in [
+            "[1]{a:int} __dropped:2\n1\n",
+            "__buckets:k __dropped:1\n__order:0\n__key:a\n[1]{k:string}\na\n",
+            "__buckets:k\n__order:0\n__key:<<ccr:abc,string,1B>>\n[1]{k:string}\na\n",
+            "[1]{a:string}\n\"quoted <<ccr:abc,string,1B>>\"\n",
+            "[1]{a:json}\n\"{\"\"_ccr_dropped\"\":1}\"\n",
+        ] {
+            assert_eq!(decode(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn malformed_text_is_rejected() {
+        for text in [
+            "[1]{a:string}\n\"open\n",
+            "[1]{a:string}\nx\nextra\n",
+            "[1]{a:string}\nx",
+            "[1]{a:string}\nx\r\n",
+            "[2]{a:string}\nx\n",
+            "[1]{a:string}\na\"b\n",
+            "[1]{a:bool}\nyes\n",
+            "[1]{a:int}\n1_000\n",
+            "[1]{a:int}\n\"1\"\n",
+            "[1]{a:wat}\nx\n",
+            "[1]{a}\nx\n",
+            "[01]{a:int}\n1\n",
+            "[1]{a:int,a:int}\n1,2\n",
+            "[1]{a:int,a.b:int}\n1,2\n",
+            "[1]{t:table}\n\"[1]{x:int}\n1\nextra\"\n",
+        ] {
+            assert_eq!(decode(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn ccr_cells_resolve_only_through_a_resolver() {
+        let text = "[1]{id:int,blob:string}\n1,<<ccr:abc123,base64,2.0KB>>\n";
+        assert_eq!(decode(text), None);
+        let resolve = |h: &str| (h == "abc123").then(|| "PAYLOAD".to_string());
+        assert_eq!(
+            decode_with_ccr(text, &resolve),
+            Some(vec![json!({"id": 1, "blob": "PAYLOAD"})])
+        );
     }
 
     #[test]
@@ -371,12 +744,5 @@ mod tests {
         let mut other = items.clone();
         other[2] = json!({"id": 99});
         assert!(!decodes_to(&render(&items), &other));
-    }
-
-    #[test]
-    fn dropped_rows_fail() {
-        let items = rows(5, |i| json!({"id": i}));
-        let text = render(&items).replacen("[5]", "[4]", 1);
-        assert!(!decodes_to(&text, &items));
     }
 }

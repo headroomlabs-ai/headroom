@@ -1,54 +1,88 @@
 """Inverse decoder for SmartCrusher's ``csv-schema`` densification format.
 
 SmartCrusher (the Rust ``compaction`` module) renders a JSON array of objects
-into a compact ``[N]{schema}`` header followed by CSV rows. That direction is
-*encode-only* in the engine — the original is recoverable only by CCR retrieval
-of the stashed blob by hash. For a **live agent** that never wants removal/CCR,
-the densified text must instead be programmatically reversible so callers can:
+as a ``[N]{name:type,...}`` header followed by CSV records, or as a
+``__buckets:`` block of such tables. For a **live agent** that never wants
+removal/CCR, that text must be programmatically reversible so callers can:
 
-  1. **Verify losslessness** — round-trip the densified text and compare it to
+  1. **Verify losslessness** — decode the densified text and compare it to
      the original (the guarantee behind ``compress(mode="agent")``).
   2. **Re-expand on demand** — a consumer expecting the original ``[{...}]``
      shape can call :func:`expand_compacted` instead of parsing the dense form.
 
-This module is pure-Python (stdlib only) and deliberately mirrors the wire
-format emitted by ``crates/headroom-core/.../compaction/formatter.rs`` so the two
-stay in lockstep. The cell-encoding contract (post null/empty fix) is:
+The wire grammar is specified once, in the module doc of
+``crates/headroom-core/src/transforms/smart_crusher/compaction/formatter.rs``
+("csv-schema wire grammar"). This module implements exactly that grammar, as
+does the Rust decoder (``compaction/verify.rs``); the shared fixtures in
+``tests/parity/fixtures/compaction_codec/`` hold both to the same answers,
+``None`` included.
+
+:func:`expand_compacted` is total: it returns exactly the array the text
+encodes — JSON types and object key order included, numbers as
+``json.loads`` reads them — or ``None``. It never returns a partial or
+guessed value and never raises on malformed input. Text holding a removal
+marker (``<<ccr:``, ``__dropped:``, ``_ccr_dropped``,
+``Retrieve more: hash=``) anywhere decodes to ``None``.
+
+Cell contract, by example (bare = unquoted CSV cell):
 
 ==================  ==========================  ============================
 Original value      Rendered cell               Decoded back to
 ==================  ==========================  ============================
-missing key         empty cell                  key omitted from the dict
-JSON ``null``       ``null`` (bare)             ``None``
+missing key         bare empty cell             key omitted from the dict
+JSON ``null``       bare ``null``               ``None``
 ``""`` (empty str)  ``""`` (quoted empty)       ``""``
 literal ``"null"``  ``"null"`` (quoted)         ``"null"``
 string w/ ``,"``\\n  CSV-quoted                  the string
 other string        bare                        the string
-number / bool       bare                        ``int``/``float``/``bool``
-nested / array      CSV-quoted compact JSON      the nested object/array
-opaque blob         ``<<ccr:hash,kind,size>>``   NOT reversible from text
+number / bool       bare token                  ``int``/``float``/``bool``
+array / object      CSV-quoted JSON (``json``)  the value
+array of objects    quoted render (``table``)   the array
 ==================  ==========================  ============================
 
-Schemas declare one column per field as ``name:type`` (or ``name:type?`` when the
-column contains nulls/missing). ``name`` may be dotted (``meta.owner``) when the
-engine flattened a uniform nested object one level; :func:`expand_compacted`
-un-flattens those back into nested dicts.
+Compatibility with renders written before this grammar: tables decode as
+before; bucket blocks without an ``__order:`` line, and ``json`` cells holding
+the old ``{"_compaction": ...}`` nested form, decode to ``None`` (their order or
+meaning cannot be established), never to a different value.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # Bare cells the native formatter emits for an absent key and for JSON null.
 # The strings "" and "null" are always CSV-quoted, so neither is ambiguous.
-# Kept in one place so the encoder (Rust) and this decoder agree.
 MISSING_CELL = ""
 NULL_TOKEN = "null"
 
-# Scalar type tags the schema header can declare. ``json`` covers nested
-# objects/arrays and mixed-type columns.
-_SCALAR_TYPES = frozenset({"int", "float", "bool", "string", "json", "null"})
+#: Substrings that mark removed or offloaded content (see the grammar).
+REMOVAL_MARKERS = ("<<ccr:", "__dropped:", "_ccr_dropped", "Retrieve more: hash=")
+
+# Resource bounds, equal to the Rust decoder's (``verify.rs``).
+MAX_TEXT_BYTES = 64 << 20
+MAX_PATH_SEGMENTS = 64
+MAX_TABLE_NESTING = 3
+#: serde_json's recursion limit: a deeper ``json`` cell is "not JSON" in both.
+MAX_JSON_DEPTH = 127
+#: Python's smallest allowed int-digit limit; longer number tokens reject.
+MAX_NUMBER_LEN = 640
+
+_TYPES = frozenset({"int", "float", "bool", "string", "json", "null", "table"})
+_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_DECIMAL = re.compile(r"0|[1-9][0-9]{0,17}")
+_BARE_END = re.compile(r"[,\n]")
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_NOT_JSON = object()
+
+
+class _Reject(Exception):
+    """Internal: the text is not a valid render. Never escapes this module."""
+
+
+class _TooLong(ValueError):
+    """Internal: a JSON number token exceeds ``MAX_NUMBER_LEN``."""
 
 
 def _peel(text: str) -> str:
@@ -57,7 +91,8 @@ def _peel(text: str) -> str:
     When ContentRouter densifies a tool result whose content was a JSON array,
     it re-serializes the compacted block as a JSON string, so the stored content
     is ``"[N]{...}\\n..."`` (leading quote, escaped newlines) rather than the
-    bare block. Peel that wrapper so the same codec handles both forms.
+    bare block. A render never starts with ``"``, so peeling is unambiguous;
+    it is a convenience outside the grammar.
     """
     if text[:1] == '"':
         try:
@@ -70,15 +105,18 @@ def _peel(text: str) -> str:
 
 
 def is_compacted(text: str) -> bool:
-    """Return True if ``text`` looks like a ``[N]{schema}`` densified block.
+    """Return True if ``text`` looks like a densified block.
 
-    Structural check (not a heuristic): the first non-empty line must open with
-    ``[<digits>]{`` and the brace section must close on that line. Accepts a
-    JSON-string-wrapped block. Cheap enough to gate ``expand_compacted``.
+    A cheap structural gate for :func:`expand_compacted`, not a validation:
+    the first non-empty line must open with ``[<digits>]{`` (and close the
+    brace on that line) or with ``__buckets:``. Accepts a JSON-string-wrapped
+    block.
     """
     if not text:
         return False
     first = _peel(text).lstrip().split("\n", 1)[0]
+    if first.startswith("__buckets:"):
+        return True
     if not first.startswith("["):
         return False
     rbracket = first.find("]")
@@ -88,218 +126,373 @@ def is_compacted(text: str) -> bool:
 
 
 def contains_removal_marker(text: str) -> bool:
-    """True if the densified text removed content (CCR marker or dropped rows).
+    """True if ``text`` carries a removal marker (CCR, dropped rows, ...).
 
-    Either signal means the text alone cannot reconstruct the original — the
-    compression was lossy/removal-based, not pure densification.
+    Any such signal means the text alone cannot reconstruct the original —
+    the compression removed content rather than densifying it.
     """
-    return "<<ccr:" in text or "__dropped:" in text
+    return any(marker in text for marker in REMOVAL_MARKERS)
+
+
+def same_json(a: Any, b: Any) -> bool:
+    """Exact equality of two ``json.loads`` results.
+
+    Unlike ``==`` it keeps ``True``, ``1`` and ``1.0`` apart, tells ``0.0``
+    from ``-0.0``, and compares object keys in order.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return repr(a) == repr(b)
+    return bool(a == b)
+
+
+# ─────────────────────────────── decoder ───────────────────────────────
 
 
 class _Column:
-    __slots__ = ("name", "type", "nullable", "path")
+    __slots__ = ("name", "path", "kind", "legend")
 
-    def __init__(self, decl: str) -> None:
-        # Split on the final ':' so dotted names (meta.owner) survive.
-        name, _, type_tag = decl.rpartition(":")
-        if not name:
-            name, type_tag = type_tag, "string"
-        self.nullable = type_tag.endswith("?")
-        self.type = type_tag[:-1] if self.nullable else type_tag
-        if self.type not in _SCALAR_TYPES:
-            # Unknown tag → treat as opaque string; keeps the decoder total.
-            self.type = "string"
+    def __init__(self, name: str, kind: str) -> None:
         self.name = name
         self.path = name.split(".")
+        self.kind = kind
+        self.legend: list[str] | None = None
 
 
-def _parse_header(line: str) -> tuple[list[_Column], int, int] | None:
-    """Parse the header line.
+def _decimal(text: str) -> int:
+    if not _DECIMAL.fullmatch(text):
+        raise _Reject
+    return int(text)
 
-    Form: ``[N]{c:t,c:t?}`` optionally followed by ``__dict:K`` (K value-factor
-    legend lines follow the header) and/or ``__dropped:k``. Returns
-    ``(cols, declared_rows, dict_count)``.
-    """
+
+def _line(s: str, i: int) -> tuple[str, int]:
+    """The text from ``i`` to the next LF, and the index after that LF."""
+    end = s.find("\n", i)
+    if end < 0:
+        raise _Reject
+    return s[i:end], end + 1
+
+
+def _cell(s: str, i: int) -> tuple[bool, str, int]:
+    """One CSV cell at ``s[i:]``: ``(quoted, text, index after it)``."""
+    if s.startswith('"', i):
+        parts: list[str] = []
+        j = i + 1
+        while True:
+            q = s.find('"', j)
+            if q < 0:
+                raise _Reject  # unterminated quote
+            parts.append(s[j:q])
+            if s.startswith('"', q + 1):
+                parts.append('"')
+                j = q + 2
+                continue
+            return True, "".join(parts), q + 1
+    m = _BARE_END.search(s, i)
+    end = m.start() if m else len(s)
+    raw = s[i:end]
+    if '"' in raw or "\r" in raw:
+        raise _Reject
+    return False, raw, end
+
+
+def _parse_int(token: str) -> int:
+    if len(token) > MAX_NUMBER_LEN:
+        raise _TooLong
+    return int(token)
+
+
+def _parse_float(token: str) -> float:
+    if len(token) > MAX_NUMBER_LEN:
+        raise _TooLong
+    return float(token)
+
+
+def _no_constant(token: str) -> Any:
+    raise ValueError(f"not JSON: {token}")
+
+
+def _strict_json(text: str) -> Any:
+    """``text`` as strict JSON, or ``_NOT_JSON``. Matches serde_json: no
+    NaN/Infinity, no lone surrogates, nesting at most ``MAX_JSON_DEPTH``."""
+    try:
+        value = json.loads(
+            text, parse_int=_parse_int, parse_float=_parse_float, parse_constant=_no_constant
+        )
+    except _TooLong:
+        raise _Reject from None
+    except (ValueError, RecursionError):
+        return _NOT_JSON
+    return value if _json_fits(value) else _NOT_JSON
+
+
+def _json_fits(value: Any) -> bool:
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        if isinstance(v, str):
+            if _SURROGATE.search(v):
+                return False
+        elif isinstance(v, (list, dict)):
+            if depth + 1 > MAX_JSON_DEPTH:
+                return False
+            if isinstance(v, dict):
+                if any(_SURROGATE.search(k) for k in v):
+                    return False
+                stack.extend((x, depth + 1) for x in v.values())
+            else:
+                stack.extend((x, depth + 1) for x in v)
+    return True
+
+
+def _assign(record: dict[str, Any], path: list[str], value: Any) -> None:
+    cur = record
+    for key in path[:-1]:
+        nxt = cur.setdefault(key, {})
+        if not isinstance(nxt, dict):
+            raise _Reject
+        cur = nxt
+    if path[-1] in cur:
+        raise _Reject
+    cur[path[-1]] = value
+
+
+def _parse_header(line: str) -> tuple[list[_Column], int, int]:
     if not line.startswith("["):
+        raise _Reject
+    rb = line.find("]{")
+    if rb < 0:
+        raise _Reject
+    n_rows = _decimal(line[1:rb])
+    rest = line[rb + 2 :]
+    if rest.endswith("}"):
+        body, n_legends = rest[:-1], 0
+    else:
+        body, sep, k = rest.rpartition("} __dict:")
+        if not sep:
+            raise _Reject
+        n_legends = _decimal(k)
+        if n_legends == 0:
+            raise _Reject
+    if not body:
+        if n_legends:
+            raise _Reject
+        return [], n_rows, 0
+    cols = []
+    for decl in body.split(","):
+        name, sep, tag = decl.rpartition(":")
+        kind = tag[:-1] if tag.endswith("?") else tag
+        if not sep or kind not in _TYPES or name.count(".") >= MAX_PATH_SEGMENTS:
+            raise _Reject
+        cols.append(_Column(name, kind))
+    return cols, n_rows, n_legends
+
+
+def _attach_legend(cols: list[_Column], line: str) -> None:
+    """``@name=["v0",...]`` must fit exactly one legend-less string column."""
+    if not line.startswith("@"):
+        raise _Reject
+    line = line[1:]
+    found: tuple[_Column, list[str]] | None = None
+    for col in cols:
+        if col.kind != "string" or col.legend is not None:
+            continue
+        if not line.startswith(col.name + "="):
+            continue
+        payload = _strict_json(line[len(col.name) + 1 :])
+        if not isinstance(payload, list) or not all(isinstance(v, str) for v in payload):
+            continue
+        if found is not None:
+            raise _Reject
+        found = (col, payload)
+    if found is None:
+        raise _Reject
+    found[0].legend = found[1]
+
+
+class _Decoder:
+    def __init__(self, budget: int) -> None:
+        # Every record takes at least one byte of text.
+        self.budget = budget
+
+    def render(self, s: str, i: int, nesting: int) -> tuple[list[dict[str, Any]], int]:
+        if s.startswith("__buckets:", i):
+            return self.buckets(s, i + len("__buckets:"), nesting)
+        return self.table(s, i, nesting)
+
+    def buckets(self, s: str, i: int, nesting: int) -> tuple[list[dict[str, Any]], int]:
+        _, _, i = _cell(s, i)
+        if not s.startswith("\n__order:", i):
+            raise _Reject
+        line, i = _line(s, i + len("\n__order:"))
+        order: list[int] = []
+        for run in line.split(","):
+            index, star, repeat = run.partition("*")
+            n = _decimal(repeat) if star else 1
+            if n == 0 or len(order) + n > self.budget:
+                raise _Reject
+            order.extend([_decimal(index)] * n)
+        counts = [0] * (max(order) + 1)
+        for b in order:
+            counts[b] += 1
+        if 0 in counts:
+            raise _Reject
+        tables = []
+        for count in counts:
+            if not s.startswith("__key:", i):
+                raise _Reject
+            _, _, i = _cell(s, i + len("__key:"))
+            if not s.startswith("\n", i):
+                raise _Reject
+            rows, i = self.table(s, i + 1, nesting)
+            if len(rows) != count:
+                raise _Reject
+            tables.append(iter(rows))
+        return [next(tables[b]) for b in order], i
+
+    def table(self, s: str, i: int, nesting: int) -> tuple[list[dict[str, Any]], int]:
+        header, i = _line(s, i)
+        cols, n_rows, n_legends = _parse_header(header)
+        if n_rows > self.budget:
+            raise _Reject
+        for _ in range(n_legends):
+            line, i = _line(s, i)
+            _attach_legend(cols, line)
+        rows = []
+        for _ in range(n_rows):
+            record, i = self.record(s, i, cols, nesting)
+            rows.append(record)
+        return rows, i
+
+    def record(
+        self, s: str, i: int, cols: list[_Column], nesting: int
+    ) -> tuple[dict[str, Any], int]:
+        record: dict[str, Any] = {}
+        if not cols:
+            if not s.startswith("\n", i):
+                raise _Reject
+            return record, i + 1
+        last = len(cols) - 1
+        for n, col in enumerate(cols):
+            quoted, text, i = _cell(s, i)
+            present, value = self.value(quoted, text, col, nesting)
+            if present:
+                _assign(record, col.path, value)
+            if not s.startswith("\n" if n == last else ",", i):
+                raise _Reject
+            i += 1
+        return record, i
+
+    def value(self, quoted: bool, text: str, col: _Column, nesting: int) -> tuple[bool, Any]:
+        """``(present, value)``; ``present=False`` is an absent key."""
+        if not quoted:
+            if text == MISSING_CELL:
+                return False, None
+            if text == NULL_TOKEN:
+                return True, None
+        if col.legend is not None:
+            if quoted:
+                return True, text
+            index = _decimal(text)
+            if index >= len(col.legend):
+                raise _Reject
+            return True, col.legend[index]
+        kind = col.kind
+        if kind == "string":
+            return True, text
+        if kind in ("int", "float") and not quoted:
+            if len(text) > MAX_NUMBER_LEN or not _NUMBER.fullmatch(text):
+                raise _Reject
+            return True, json.loads(text)
+        if kind == "bool" and not quoted:
+            if text == "true":
+                return True, True
+            if text == "false":
+                return True, False
+            raise _Reject
+        if kind == "json":
+            value = _strict_json(text)
+            if value is _NOT_JSON:
+                return True, text
+            # Older renderers wrote generated nested tables as
+            # ``{"_compaction": ...}`` objects in json cells; such an object
+            # cannot be told apart from data, so it is not decoded at all.
+            if isinstance(value, dict) and "_compaction" in value:
+                raise _Reject
+            return True, value
+        if kind == "table" and quoted:
+            if nesting >= MAX_TABLE_NESTING:
+                raise _Reject
+            rows, end = self.render(text, 0, nesting + 1)
+            if end != len(text):
+                raise _Reject
+            return True, rows
+        raise _Reject
+
+
+def _decode(text: str) -> list[dict[str, Any]] | None:
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:  # lone surrogates: not text a render can hold
         return None
-    rb = line.find("]")
-    open_brace = line.find("{", rb)
-    close_brace = line.find("}", open_brace)
-    if rb < 0 or open_brace < 0 or close_brace < open_brace:
+    if size > MAX_TEXT_BYTES or contains_removal_marker(text):
         return None
     try:
-        declared_rows = int(line[1:rb])
-    except ValueError:
+        rows, end = _Decoder(size).render(text, 0, 0)
+    except _Reject:
         return None
-    body = line[open_brace + 1 : close_brace]
-    cols = [_Column(d) for d in body.split(",")] if body else []
-    dict_count = 0
-    for token in line[close_brace + 1 :].split():
-        if token.startswith("__dict:"):
-            try:
-                dict_count = int(token[len("__dict:") :])
-            except ValueError:
-                dict_count = 0
-    return cols, declared_rows, dict_count
+    return rows if end == len(text) else None
 
 
-def _iter_rows(blob: str) -> list[list[tuple[bool, str]]]:
-    """Split CSV ``blob`` into rows of ``(was_quoted, value)`` cells.
+def expand_compacted(text: str) -> list[dict[str, Any]] | None:
+    """Reconstruct the original array of objects from densified ``text``.
 
-    Hand-rolled rather than the ``csv`` module because we must preserve the
-    quoted-vs-bare distinction (``"null"`` is a string; bare ``null`` is JSON
-    null) — ``csv.reader`` does not report which cells were quoted.
-    Quotes inside quoted fields are escaped by doubling, matching the Rust
-    ``csv_quote``; newlines inside quotes are honored.
+    Returns exactly the array ``text`` encodes, or ``None`` when ``text`` is
+    not a complete, well-formed render, holds a removal marker, or is a
+    form whose meaning cannot be established (see the module doc). A
+    JSON-string-wrapped render is accepted. Never raises.
     """
-    rows: list[list[tuple[bool, str]]] = []
-    row: list[tuple[bool, str]] = []
-    i, n = 0, len(blob)
-    while i < n:
-        if blob[i] == '"':  # quoted cell
-            i += 1
-            buf: list[str] = []
-            while i < n:
-                if blob[i] == '"':
-                    if i + 1 < n and blob[i + 1] == '"':
-                        buf.append('"')
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                buf.append(blob[i])
-                i += 1
-            row.append((True, "".join(buf)))
-            if i < n and blob[i] == "\r":  # tolerate CRLF row endings
-                i += 1
-            if i < n and blob[i] == ",":
-                i += 1
-            elif i < n and blob[i] == "\n":
-                rows.append(row)
-                row = []
-                i += 1
-        else:  # bare cell up to ',' or newline
-            j = i
-            while j < n and blob[j] not in ",\n":
-                j += 1
-            cell = blob[i:j]
-            # A bare cell never legitimately holds '\r' (the formatter quotes
-            # any value containing it), so a trailing '\r' is a CRLF artifact.
-            if cell.endswith("\r"):
-                cell = cell[:-1]
-            row.append((False, cell))
-            if j < n and blob[j] == "\n":
-                rows.append(row)
-                row = []
-            i = j + 1
-    if row:
-        rows.append(row)
-    return rows
-
-
-def _split_data_rows(blob: str, declared: int) -> list[list[tuple[bool, str]]]:
-    """Return the CSV body's data rows, dropping only a trailing-newline artifact.
-
-    The formatter newline-terminates every row, so a single-column row with a
-    missing key renders as a bare empty line — a legitimate ``[(False, "")]``
-    row, NOT an artifact. Only a lone empty cell that EXCEEDS the declared row
-    count is the trailing-newline artifact and is
-    dropped; rows with no cells at all are always dropped.
-    """
-    rows = [r for r in _iter_rows(blob) if r]
-    if declared >= 0 and len(rows) == declared + 1 and rows[-1] == [(False, "")]:
-        rows.pop()
-    return rows
-
-
-def _decode_cell(was_quoted: bool, value: str, col: _Column) -> tuple[bool, Any]:
-    """Return ``(present, decoded)``. ``present=False`` means the key was absent."""
-    if was_quoted:
-        if col.type == "json":
-            try:
-                return True, _nested(json.loads(value))
-            except (ValueError, TypeError):
-                return True, value
-        return True, value  # quoted "" -> "", quoted "null" -> "null", etc.
-    if value == MISSING_CELL:
-        return False, None
-    if value == NULL_TOKEN:
-        return True, None
-    if col.type == "int":
-        try:
-            return True, int(value)
-        except ValueError:
-            return True, value
-    if col.type == "float":
-        try:
-            return True, float(value)
-        except ValueError:
-            return True, value
-    if col.type == "bool":
-        return True, value == "true"
-    if col.type == "json":
-        try:
-            return True, _nested(json.loads(value))
-        except (ValueError, TypeError):
-            return True, value
-    return True, value  # string / null / unknown
-
-
-#: Most ``.``-separated segments a nested column name may have; a deeper
-#: name is left undecoded (as the Rust csv-schema verifier does).
-_MAX_PATH_DEPTH = 64
-
-
-def _nested(value: Any) -> Any:
-    """A nested ``{"_compaction": "table" | "buckets", ...}`` render (a ``json``
-    cell holding an array the native compactor compacted) back to that array,
-    bucket rows in the order written; any other value as it is. Mirrors
-    ``smart_crusher::compaction::verify`` in Rust, so what it accepts as
-    lossless is what this decoder restores."""
-    if not isinstance(value, dict):
-        return value
-    kind = value.get("_compaction")
-    if kind == "table":
-        rows = _table_rows(value)
-    elif kind == "buckets" and isinstance(value.get("_buckets"), list):
-        rows = []
-        for bucket in value["_buckets"]:
-            part = _table_rows(bucket) if isinstance(bucket, dict) else None
-            if part is None:
-                return value
-            rows.extend(part)
-    else:
-        return value
-    return value if rows is None else rows
-
-
-def _table_rows(table: dict[str, Any]) -> list[dict[str, Any]] | None:
-    """The records of one nested ``_schema`` + ``_rows`` table, or ``None``."""
-    schema, rows = table.get("_schema"), table.get("_rows")
-    if not isinstance(schema, list) or not isinstance(rows, list):
+    if not isinstance(text, str):
         return None
-    paths: list[list[str]] = []
-    for field in schema:
-        name = field.get("name") if isinstance(field, dict) else None
-        if not isinstance(name, str) or name.count(".") >= _MAX_PATH_DEPTH:
-            return None
-        paths.append(name.split("."))
-    records: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, list) or len(row) != len(paths):
-            return None
-        record: dict[str, Any] = {}
-        for path, cell in zip(paths, row):
-            _assign(record, path, _nested(cell))
-        records.append(record)
-    return records
+    return _decode(_peel(text))
 
 
-def _render_raw(was_quoted: bool, value: str) -> str:
-    """Reconstruct a cell's exact on-wire text from a parsed ``(quoted, value)``."""
-    if was_quoted:
+# ─────────────────────────── value factoring ───────────────────────────
+
+
+def _render_raw(quoted: bool, value: str) -> str:
+    """A cell's exact wire text from its parsed ``(quoted, text)``."""
+    if quoted:
         return '"' + value.replace('"', '""') + '"'
     return value
+
+
+def _raw_table(text: str) -> tuple[str, list[_Column], list[list[tuple[bool, str]]]] | None:
+    """Header line, columns and raw cells of a legend-free top-level table
+    that spans all of ``text``; ``None`` for anything else."""
+    try:
+        header, i = _line(text, 0)
+        cols, n_rows, n_legends = _parse_header(header)
+        if n_legends or not cols:
+            return None
+        rows = []
+        for _ in range(n_rows):
+            cells = []
+            for n, _col in enumerate(cols):
+                quoted, value, i = _cell(text, i)
+                cells.append((quoted, value))
+                if not text.startswith("\n" if n == len(cols) - 1 else ",", i):
+                    return None
+                i += 1
+            rows.append(cells)
+    except _Reject:
+        return None
+    return (header, cols, rows) if i == len(text) else None
 
 
 def factor_values(text: str) -> str:
@@ -312,49 +505,37 @@ def factor_values(text: str) -> str:
     each distinct value out of the row body. A column is encoded only when it
     *strictly* saves bytes (legend + indices < the repeated cells) — no
     cardinality threshold, the byte math decides. :func:`expand_compacted`
-    reverses it. Returns ``text`` unchanged when nothing benefits or the input
-    is already factored / not densified.
+    reverses it; the result is kept only if it decodes to exactly what
+    ``text`` decodes to. Returns ``text`` unchanged when nothing benefits, the
+    input is already factored, or it is not a decodable top-level table.
 
     Preserves a JSON-string wrapper if present (agent tool results are wrapped).
     """
     wrapped = text[:1] == '"'
     inner = _peel(text)
-    if not is_compacted(inner) or contains_removal_marker(inner):
-        return text
-    head, _, rest = inner.partition("\n")
-    parsed = _parse_header(head.strip())
+    before = _decode(inner)
+    parsed = _raw_table(inner) if before is not None else None
     if parsed is None:
         return text
-    cols, declared, existing_dict = parsed
-    if existing_dict:  # already value-factored — idempotent
-        return text
+    head, cols, rows = parsed
 
-    rows = _split_data_rows(rest, declared)
-    if not rows:
-        return text
-
-    legends: dict[int, list[Any]] = {}  # col index -> distinct values (ordered)
+    legends: dict[int, list[str]] = {}  # col index -> distinct values (ordered)
     for j, col in enumerate(cols):
-        if col.type != "string":
+        if col.kind != "string":
             continue
-        order: list[Any] = []
-        seen: dict[Any, int] = {}
+        order: list[str] = []
+        seen: dict[str, int] = {}
         raw_bytes = 0
         index_bytes = 0
         for cells in rows:
-            if j >= len(cells):
-                continue
-            was_quoted, value = cells[j]
-            if not was_quoted and value in (NULL_TOKEN, MISSING_CELL):
+            quoted, value = cells[j]
+            if not quoted and value in (NULL_TOKEN, MISSING_CELL):
                 continue  # null / missing stay inline
-            # _iter_rows already unescaped quoted cells, so the logical string
-            # value is `value` whether or not it was quoted on the wire.
-            decoded = value
-            raw_bytes += len(_render_raw(was_quoted, value))
-            if decoded not in seen:
-                seen[decoded] = len(order)
-                order.append(decoded)
-            index_bytes += len(str(seen[decoded]))
+            raw_bytes += len(_render_raw(quoted, value))
+            if value not in seen:
+                seen[value] = len(order)
+                order.append(value)
+            index_bytes += len(str(seen[value]))
         if not order:
             continue
         legend_json = json.dumps(order, ensure_ascii=False, separators=(",", ":"))
@@ -365,141 +546,30 @@ def factor_values(text: str) -> str:
     if not legends:
         return text
 
-    # Rebuild: header + __dict:K, then K legend lines, then re-rendered rows.
-    close = head.find("}", head.find("{"))
-    prefix, trailing = head[: close + 1], head[close + 1 :]
-    new_head = f"{prefix} __dict:{len(legends)}{trailing}"
-
     legend_lines = []
-    index_maps: dict[int, dict[Any, int]] = {}
+    index_maps: dict[int, dict[str, int]] = {}
     for j in sorted(legends):
-        order = legends[j]
-        index_maps[j] = {v: i for i, v in enumerate(order)}
-        legend_lines.append(
-            f"@{cols[j].name}=" + json.dumps(order, ensure_ascii=False, separators=(",", ":"))
-        )
+        index_maps[j] = {v: i for i, v in enumerate(legends[j])}
+        legend_json = json.dumps(legends[j], ensure_ascii=False, separators=(",", ":"))
+        legend_lines.append(f"@{cols[j].name}={legend_json}")
 
     out_rows = []
     for cells in rows:
         rendered = []
-        for j in range(len(cols)):
-            if j >= len(cells):
-                break
-            was_quoted, value = cells[j]
-            if j in index_maps and not (not was_quoted and value in (NULL_TOKEN, MISSING_CELL)):
+        for j, (quoted, value) in enumerate(cells):
+            inline = not quoted and value in (NULL_TOKEN, MISSING_CELL)
+            if j in index_maps and not inline:
                 rendered.append(str(index_maps[j][value]))
             else:
-                rendered.append(_render_raw(was_quoted, value))
-        out_rows.append(",".join(rendered))
+                rendered.append(_render_raw(quoted, value))
+        out_rows.append(",".join(rendered) + "\n")
 
-    factored = "\n".join([new_head, *legend_lines, *out_rows]) + "\n"
+    factored = (
+        f"{head} __dict:{len(legends)}\n"
+        + "".join(line + "\n" for line in legend_lines)
+        + "".join(out_rows)
+    )
+    after = _decode(factored)
+    if after is None or not same_json(after, before):
+        return text
     return json.dumps(factored, ensure_ascii=False) if wrapped else factored
-
-
-def _assign(obj: dict[str, Any], path: list[str], val: Any) -> None:
-    """Set ``val`` at a possibly-dotted ``path``, building nested dicts."""
-    cur = obj
-    for key in path[:-1]:
-        nxt = cur.get(key)
-        if not isinstance(nxt, dict):
-            nxt = {}
-            cur[key] = nxt
-        cur = nxt
-    cur[path[-1]] = val
-
-
-def _bucket_tables(text: str) -> list[str] | None:
-    """The tables of a top-level ``__buckets:`` block (one ``__key:`` line
-    before each ``[N]{...}`` table, in the order written), or ``None`` when
-    ``text`` is not one. Each table is decoded on its own; a wrong split
-    fails its row count, so it cannot decode to something else."""
-    if not text.startswith("__buckets:"):
-        return None
-    tables: list[list[str]] = []
-    for line in text.split("\n")[1:]:
-        if line.startswith("__key:"):
-            tables.append([])
-        elif tables:
-            tables[-1].append(line)
-        elif line:
-            return None
-    if not tables:
-        return None
-    return ["\n".join(t) for t in tables]
-
-
-def expand_compacted(text: str) -> list[dict[str, Any]] | None:
-    """Reconstruct the original array of objects from densified ``text``.
-
-    Returns the list of dicts, or ``None`` if ``text`` is not a parseable
-    densified block, its row count differs from the header, or it carries an
-    irreversible removal marker (CCR / dropped rows). Callers treat ``None``
-    as "cannot losslessly reverse".
-    """
-    buckets = _bucket_tables(_peel(text))
-    if buckets is not None:
-        out_all: list[dict[str, Any]] = []
-        for table in buckets:
-            part = expand_compacted(table)
-            if part is None:
-                return None
-            out_all.extend(part)
-        return out_all
-    if not is_compacted(text) or contains_removal_marker(text):
-        return None
-    text = _peel(text)
-    head, _, rest = text.partition("\n")
-    parsed = _parse_header(head.strip())
-    if parsed is None:
-        return None
-    cols, declared, dict_count = parsed
-
-    # Value-factor legends: ``__dict:K`` declares K ``@col=[...]`` lines that
-    # map a low-cardinality column's cells (integer indices) back to values.
-    legends: dict[str, list[Any]] = {}
-    for _ in range(dict_count):
-        legend_line, _, rest = rest.partition("\n")
-        name, eq, payload = legend_line.partition("=")
-        if not eq or not name.startswith("@"):
-            return None
-        try:
-            result = json.loads(payload)
-        except (ValueError, TypeError):
-            return None
-        if not isinstance(result, list):
-            return None
-        legends[name[1:]] = result
-
-    rows = _split_data_rows(rest, declared)
-    if len(rows) != declared:
-        return None
-
-    out: list[dict[str, Any]] = []
-    for cells in rows:
-        if not cells:
-            continue
-        record: dict[str, Any] = {}
-        for idx, col in enumerate(cols):
-            if idx >= len(cells):
-                break
-            was_quoted, value = cells[idx]
-            if col.name in legends and not was_quoted:
-                # Dict-encoded cell: null -> None, empty -> missing, else index.
-                if value == MISSING_CELL:
-                    continue
-                if value == NULL_TOKEN:
-                    _assign(record, col.path, None)
-                    continue
-                try:
-                    idx_val = int(value)
-                    if idx_val < 0:
-                        return None
-                    _assign(record, col.path, legends[col.name][idx_val])
-                except (ValueError, IndexError):
-                    return None
-                continue
-            present, decoded = _decode_cell(was_quoted, value, col)
-            if present:
-                _assign(record, col.path, decoded)
-        out.append(record)
-    return out
