@@ -2350,12 +2350,18 @@ impl<'a> Ctx<'a> {
         // C++ `class S {};`: the `;` is a sibling of the class node, and the
         // extractor marks it captured with the class, so it must be emitted
         // here or the output loses it and fails validation.
+        // A body that opens and closes on the class's first row has nothing
+        // to compress either, even when the node runs on past it (C++
+        // `class S {} __attribute__((` / `aligned(32)));`): the rebuild below
+        // would emit that row as header and again as closing row.
         let semicolon = if owns_terminator {
             same_line_trailing_semicolon(node)
         } else {
             None
         };
-        let Some(body_node) = body_node.filter(|_| start_row != node.end_position().row) else {
+        let Some(body_node) = body_node.filter(|body| {
+            start_row != node.end_position().row && body.end_position().row != start_row
+        }) else {
             if let Some(semicolon) = semicolon.filter(|_| !is_top_level(node)) {
                 // In a body the comments stay with the class, on both sides
                 // of the `;`: `class S {} /* note */; ///< docs`.
@@ -4259,6 +4265,26 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(out.contains(closing), "{out}");
             assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
             assert_eq!(out.matches("aligned(32)").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_one_row_class_multiline_attribute_is_kept`: a class
+    /// whose body opens and closes on its first row, with an attribute that
+    /// runs onto the next row, is kept as written, and the rest of the file
+    /// still compresses.
+    #[test]
+    fn cpp_one_row_class_multiline_attribute_is_kept() {
+        let cls = "class S {} __attribute__((\n    aligned(32)));";
+        for code in [
+            format!("{cls}\n\n{}", cpp_work()),
+            format!("namespace n {{\n{cls}\n}}\n\n{}", cpp_work()),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains(cls), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert_eq!(out.matches("aligned(32)").count(), 1, "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }

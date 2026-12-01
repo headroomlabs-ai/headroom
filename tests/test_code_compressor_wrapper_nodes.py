@@ -927,3 +927,24 @@ def test_cpp_class_multiline_attribute_after_the_body_is_kept(wrap):
     assert out.count("__attribute__") == 1, out
     assert out.count("aligned(32)") == 1, out
     assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_one_row_class_multiline_attribute_is_kept(wrap):
+    # The body opens and closes on the class's first row, and the attribute
+    # runs onto the next row, so the class node ends past its body. The
+    # rebuild emitted the first row as header and again as closing row, the
+    # candidate did not parse, and the whole file came back uncompressed.
+    cls = "class S {} __attribute__((\n    aligned(32)));"
+    code = ("namespace n {\n" + cls + "\n}\n" if wrap else cls + "\n") + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert cls in out, out
+    assert out.count("__attribute__") == 1, out
+    assert out.count("aligned(32)") == 1, out
+    assert "step(30)" not in out, out
+    assert _valid(out, "cpp"), out
