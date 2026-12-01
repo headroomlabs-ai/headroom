@@ -180,8 +180,9 @@ def _post_stream_stats(backend: MagicMock, section: str = "tokens") -> dict:
 
 
 @pytest.mark.parametrize("uncached_tokens", [0, 1000])
+@pytest.mark.parametrize("usage_event", ["message_start", "message_delta"])
 def test_bedrock_stream_prices_reported_uncached_input(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uncached_tokens: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uncached_tokens: int, usage_event: str
 ) -> None:
     from headroom.proxy.cost import CostTracker
 
@@ -190,14 +191,24 @@ def test_bedrock_stream_prices_reported_uncached_input(
     monkeypatch.setattr(
         CostTracker, "_get_cache_prices", lambda *a, **k: (0.3e-6, 3.75e-6, 6e-6, 3e-6)
     )
-    backend = _make_bedrock_backend(
-        _bedrock_events(input_tokens=uncached_tokens, cache_read_input_tokens=4000)
-    )
+    if usage_event == "message_delta":
+        # LiteLLM opens with a zero placeholder, which the proxy backfills for
+        # the client. Terminal measured usage must replace that estimate.
+        events = _bedrock_events(input_tokens=0)
+        terminal = next(event for event in events if event.event_type == "message_delta")
+        terminal.data["usage"].update(input_tokens=uncached_tokens, cache_read_input_tokens=4000)
+    else:
+        events = _bedrock_events(input_tokens=uncached_tokens, cache_read_input_tokens=4000)
+    backend = _make_bedrock_backend(events)
 
     cost = _post_stream_stats(backend, section="cost")
 
     assert cost["total_input_tokens"] == 4000 + uncached_tokens
     assert cost["total_input_cost_usd"] == round(0.0012 + uncached_tokens * 3e-6, 4)
+    if usage_event == "message_delta":
+        opening_estimate = events[0].data["message"]["usage"]["input_tokens"]
+        assert opening_estimate > 0
+        assert opening_estimate != uncached_tokens
 
 
 def test_bedrock_backfilled_input_is_reported_as_estimated() -> None:
