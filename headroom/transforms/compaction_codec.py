@@ -408,6 +408,26 @@ def _assign(obj: dict[str, Any], path: list[str], val: Any) -> None:
     cur[path[-1]] = val
 
 
+def _bucket_tables(text: str) -> list[str] | None:
+    """The tables of a top-level ``__buckets:`` block (one ``__key:`` line
+    before each ``[N]{...}`` table, in the order written), or ``None`` when
+    ``text`` is not one. Each table is decoded on its own; a wrong split
+    fails its row count, so it cannot decode to something else."""
+    if not text.startswith("__buckets:"):
+        return None
+    tables: list[list[str]] = []
+    for line in text.split("\n")[1:]:
+        if line.startswith("__key:"):
+            tables.append([])
+        elif tables:
+            tables[-1].append(line)
+        elif line:
+            return None
+    if not tables:
+        return None
+    return ["\n".join(t) for t in tables]
+
+
 def expand_compacted(text: str) -> list[dict[str, Any]] | None:
     """Reconstruct the original array of objects from densified ``text``.
 
@@ -416,6 +436,15 @@ def expand_compacted(text: str) -> list[dict[str, Any]] | None:
     irreversible removal marker (CCR / dropped rows). Callers treat ``None``
     as "cannot losslessly reverse".
     """
+    buckets = _bucket_tables(_peel(text))
+    if buckets is not None:
+        out_all: list[dict[str, Any]] = []
+        for table in buckets:
+            part = expand_compacted(table)
+            if part is None:
+                return None
+            out_all.extend(part)
+        return out_all
     if not is_compacted(text) or contains_removal_marker(text):
         return None
     text = _peel(text)
