@@ -101,6 +101,8 @@ foreach (var scenario in scenarios)
         if ((result.Code == 0) != scenario.Allowed) throw new Exception(scenario.Name + ": " + result.Output);
         if (scenario.Allowed)
         {
+            var lastDay = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 15));
+            if (lastDay.Code != 0) throw new Exception(scenario.Name + " was denied on the last approved day: " + lastDay.Output);
             var expired = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 16));
             if (expired.Code == 0) throw new Exception(scenario.Name + " remained allowed after expiry");
         }
