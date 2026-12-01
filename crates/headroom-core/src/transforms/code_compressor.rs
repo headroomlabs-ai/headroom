@@ -1146,23 +1146,53 @@ mod syntax_breaker {
         !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
     }
 
-    /// The process-wide breaker. Under `cargo test` each test thread gets
-    /// its own, so a test that trips a language cannot pause it for the
-    /// tests running beside it (the live-zone route runs on the caller's
-    /// thread).
+    /// The process-wide breaker shared by every proxy worker thread.
+    fn with_process_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
+        let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Breaker::default))
+    }
+
+    #[cfg(not(test))]
     fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
-        #[cfg(not(test))]
-        {
-            static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
-            let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
-            f(guard.get_or_insert_with(Breaker::default))
+        with_process_breaker(f)
+    }
+
+    // Under `cargo test` each test thread gets its own breaker, so a test
+    // that trips a language cannot pause it for the tests beside it (the
+    // live-zone route runs on the caller's thread). A thread holding a
+    // `ProcessBreaker` guard uses the release-build process-wide one.
+    #[cfg(test)]
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
+        static USE_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        if USE_PROCESS.with(std::cell::Cell::get) {
+            with_process_breaker(f)
+        } else {
+            LOCAL.with(|b| f(&mut b.borrow_mut()))
         }
-        #[cfg(test)]
-        {
-            thread_local! {
-                static BREAKER: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
-            }
-            BREAKER.with(|b| f(&mut b.borrow_mut()))
+    }
+
+    /// While the returned guard lives, this thread uses the process-wide
+    /// breaker that release builds use.
+    #[cfg(test)]
+    #[must_use = "the thread reverts to its own breaker when the guard is dropped"]
+    pub(super) fn use_process_breaker() -> ProcessBreaker {
+        USE_PROCESS.with(|u| u.set(true));
+        ProcessBreaker
+    }
+
+    #[cfg(test)]
+    pub(super) struct ProcessBreaker;
+
+    #[cfg(test)]
+    impl Drop for ProcessBreaker {
+        fn drop(&mut self) {
+            USE_PROCESS.with(|u| u.set(false));
         }
     }
 
@@ -3443,6 +3473,46 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // (c) The opt-out restores compression for the paused language.
         let _opt_out = ScopedEnv::set("HEADROOM_CODE_SYNTAX_BREAKER", "0");
         assert!(live_zone_rewrites(&ts));
+    }
+
+    #[test]
+    fn a_trip_on_one_worker_thread_pauses_the_language_on_another() {
+        // Release builds share one breaker across the proxy's worker
+        // threads. Worker A trips TypeScript through the live-zone route;
+        // worker B, a different thread, then sees TypeScript paused while
+        // Python still compresses. A thread on its own (test-local) breaker
+        // is unaffected. No other test uses the process-wide breaker.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(live_zone_rewrites(&ts), "TypeScript must be compressible");
+                    let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+                    for _ in 0..10 {
+                        assert!(!live_zone_rewrites(&ts));
+                    }
+                })
+                .join()
+                .expect("worker A");
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(!live_zone_rewrites(&ts), "paused on another worker");
+                    assert!(live_zone_rewrites(&py), "other languages still compress");
+                })
+                .join()
+                .expect("worker B");
+            scope
+                .spawn(|| assert!(live_zone_rewrites(&ts)))
+                .join()
+                .expect("test-local thread");
+        });
     }
 
     /// Sets or clears an env var for a scope and restores its previous
