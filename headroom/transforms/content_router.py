@@ -48,8 +48,9 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -3241,6 +3242,23 @@ class _PerRequestRuntimeState:
     kompress_deadline_started_at: float | None = None
 
 
+#: True while ``compress()`` runs for tool output whose caller rejects an
+#: unmarked lossy result (#1307); STAGE 0 then keeps its fold over such a
+#: result. Other callers (system-prompt compaction, assistant text) keep the
+#: smaller result. Set with :func:`_reversibility_gated`.
+_REVERSIBILITY_GATED: ContextVar[bool] = ContextVar("headroom_reversibility_gated", default=False)
+
+
+@contextmanager
+def _reversibility_gated(gated: bool) -> Iterator[None]:
+    """Mark the ``compress()`` calls (and context copies) inside as gated."""
+    token = _REVERSIBILITY_GATED.set(gated)
+    try:
+        yield
+    finally:
+        _REVERSIBILITY_GATED.reset(token)
+
+
 # Monotonic counter so each ContentRouter instance gets a uniquely named
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
@@ -5238,7 +5256,8 @@ class ContentRouter(Transform):
                 # With markers on, tool output rejects an unmarked lossy result
                 # of these strategies (#1307), so it must not displace the fold.
                 unrecoverable = (
-                    self.config.ccr_inject_marker
+                    _REVERSIBILITY_GATED.get()
+                    and self.config.ccr_inject_marker
                     and strategy in self.LOSSY_UNMARKED_STRATEGIES
                     and not CCR_RETRIEVAL_MARKER_RE.search(lossy[0])
                 )
@@ -7988,7 +8007,15 @@ class ContentRouter(Transform):
             if max_workers <= 1 or len(pending_tasks) == 1:
                 # Single task or parallelism disabled — compress inline
                 task_results = []
-                for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
+                for (
+                    _,
+                    task_content,
+                    task_ctx,
+                    task_bias,
+                    _,
+                    task_gated,
+                    task_detection,
+                ) in pending_tasks:
                     t0 = time.perf_counter()
                     deadline_s = _compression_deadline_seconds() if len(pending_tasks) == 1 else 0.0
                     if deadline_s:
@@ -8022,7 +8049,8 @@ class ContentRouter(Transform):
                         # context now and run `_run` inside it on the worker
                         # thread so it observes exactly what the calling thread
                         # would have.
-                        _watchdog_ctx = copy_context()
+                        with _reversibility_gated(task_gated):
+                            _watchdog_ctx = copy_context()
                         worker = threading.Thread(
                             target=_watchdog_ctx.run,
                             args=(_run,),
@@ -8047,12 +8075,13 @@ class ContentRouter(Transform):
                         else:
                             r = box["result"]
                     else:
-                        r = self.compress(
-                            task_content,
-                            context=task_ctx,
-                            bias=task_bias,
-                            precomputed_detection=task_detection,
-                        )
+                        with _reversibility_gated(task_gated):
+                            r = self.compress(
+                                task_content,
+                                context=task_ctx,
+                                bias=task_bias,
+                                precomputed_detection=task_detection,
+                            )
                     compress_ms = (time.perf_counter() - t0) * 1000
                     task_results.append((r, compress_ms))
             else:
@@ -8068,8 +8097,17 @@ class ContentRouter(Transform):
                 # `_timed_compress` inside it on the worker thread.
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
-                    for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
-                        _task_ctx_snapshot = copy_context()
+                    for (
+                        _,
+                        task_content,
+                        task_ctx,
+                        task_bias,
+                        _,
+                        task_gated,
+                        task_detection,
+                    ) in pending_tasks:
+                        with _reversibility_gated(task_gated):
+                            _task_ctx_snapshot = copy_context()
                         futures.append(
                             executor.submit(
                                 _task_ctx_snapshot.run,
@@ -9371,7 +9409,8 @@ class ContentRouter(Transform):
             getattr(_blk_ccr_store, "write_seq", None) if _blk_ccr_store is not None else None
         )
         t0 = time.perf_counter()
-        result = self.compress(content, context=context, bias=bias)
+        with _reversibility_gated(enforce_reversibility):
+            result = self.compress(content, context=context, bias=bias)
         _blk_store_wrote = (
             _blk_write_seq_before is not None
             and _blk_ccr_store is not None

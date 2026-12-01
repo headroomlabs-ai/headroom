@@ -3232,3 +3232,24 @@ def test_unmarked_html_extraction_does_not_displace_the_fold(
 
     assert seen, "extractor never ran: routing did not reach the HTML strategy"
     assert result.messages[1]["content"][0]["content"] == folded
+
+
+def test_ungated_compress_keeps_the_smaller_html_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fold-over-unmarked rule is for gated tool output only.
+
+    System-prompt compaction calls ``compress()`` without the tool-output
+    gate, so the smaller extraction still wins there.
+    """
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    prose = "Release guide. Stages one to twelve."
+    extractor, _ = _stub_html_extractor(prose)
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+
+    assert router.compress(_WEAK_FOLD_HTML).compressed == prose
