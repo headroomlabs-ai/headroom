@@ -1399,8 +1399,7 @@ def _varied_kompress_inputs() -> list[str]:
             for i in range(8)
         ),
         "first paragraph of the release notes describes the new cache layer\r\n"
-        "\r\n"
-        + "second paragraph explains how the cache is warmed on startup and "
+        "\r\n" + "second paragraph explains how the cache is warmed on startup and "
         "evicted under memory pressure without blocking requests\x1f again\n" * 4,
         # tabular: rows of a fixed-width listing are kept whole
         "The directory listing below was produced by the build step.\n"
@@ -1421,7 +1420,8 @@ def _varied_kompress_inputs() -> list[str]:
             f"https://svc{i}.example.internal/v2/items/{i * 7919:08x}?trace=a{i:04d}b"
             for i in range(120)
         )
-        + " " + engineer * 6,
+        + " "
+        + engineer * 6,
         # a single word longer than the whole 512-token window
         engineer * 2 + "x9f3k2" * 700 + " " + engineer * 2,
     ]
