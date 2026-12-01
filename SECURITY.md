@@ -120,6 +120,48 @@ host, and what the local admin surface does and does not allow. The summary:
   or paths are included. Disable with `HEADROOM_BEACON=off`, `DO_NOT_TRACK=1`, or
   `HEADROOM_OFFLINE=1`. This is separate from `HEADROOM_TELEMETRY`, which is opt-in and
   stays on the machine.
+
+  A session that proxied requests also sends a `turns` section describing its model calls
+  (one call is one turn). The same three switches turn it off, and it goes to the same
+  endpoint. Every value in it is a count, an estimated token total, or a name from a list
+  fixed in `headroom/telemetry/turns.py`:
+  - `layout`, `n`, `dropped`, `compared`: the row layout version, turns described, turns
+    that could not be read, and turns whose forwarded body was compared with the client's.
+  - `context`: estimated tokens by part of the request (`system`, `tool_defs`, `text`,
+    `tool_use`, `tool_result`, `thinking`, `opaque`), and `media_blocks`, a count.
+  - `hist.tool_calls`, `hist.new_results`: tool calls answered and tool results received
+    per turn, as histograms (`edges`, `counts`).
+  - `tools`: tool calls by category. A tool is reported as `read`, `bash`, `grep`, `glob`,
+    `edit`, `write`, `web_fetch`, `web_search`, `task`, `todo` or `retrieve` (Headroom's
+    own), and anything else as `mcp` or `other`. A tool's own name is never sent.
+  - `folds`: new tool results by what the proxy did to them (`passthrough`, `lossless`,
+    `terminal_cleanup`, `lossy_retrievable`, `ccr_backed`, `lossy`, `rewritten`,
+    `unknown`), with `n` and estimated `tokens_in` and `tokens_out`; `markers_emitted`,
+    the retrieval markers written.
+  - `retrieval`: retrievals of folded content (`n`, `client`, `server`) and, per fold
+    class in `by`, `n`, `rode_along`, `lag_unknown` and `lag`, a histogram over
+    `lag_edges` of the turns between the fold and its retrieval.
+  - `gap` (`edges_s`, `hits`, `misses`): prompt-cache hits and misses by bucketed idle
+    time. `miss`: misses by cause (`ttl_expiry`, `prefix_change`, `unknown`). `stop`:
+    turns by stop reason, from a fixed list.
+  - `rows` (`fields`, `seen`, `data`, `retrieval_seen`, `retrieval_data`, `truncated`): a
+    capped, unordered sample of at most 48 turns. Each is a string of dot-separated small
+    integers: counts, power-of-two size buckets of token and millisecond figures, and
+    positions in the fixed lists. `fields` names them in order: `family`, `harness`, `stop`,
+    `kind`, `gap`, `miss`, `uncached`, `cache_read`, `cache_write`, `output`, `system`,
+    `tool_defs`, `text`, `tool_use`, `tool_result`, `thinking`, `opaque`, `msgs`,
+    `tool_calls`, `tool`, `new_results`, `results_in`, `results_out`, `lossy_folds`,
+    `markers`, `retrievals`, `others`, `lag`, `fold`, `overhead`, `ttfb`, `total`,
+    `flags`. `harness` is a position in the same fixed list of harness names that
+    `client_usage` uses. A row carries no identifier and no timestamp, and the rows are sent sorted,
+    not in the order the turns happened.
+
+  Message text, tool inputs and outputs, tool names, file paths, URLs, commands, request
+  and message ids, API keys, `metadata.user_id` and retrieval-marker hashes are never part
+  of it. `tests/test_turn_telemetry.py` sends requests carrying a canary string in each of
+  those places and fails if one reaches the wire, and the receiver
+  (`deploy/beacon/worker.js`) stores a row only if it is digits and dots and a tool only
+  if it is on the list above. `docs/metrics-technical-guide.md` describes each field.
 - **Passthrough mode**: Sensitive content passes through unchanged by default.
 - **Operational logs are written unconditionally.** `~/.headroom/logs/proxy.log`
   (10 MB × 5 rotations) is always on and also carries the admin audit stream. The

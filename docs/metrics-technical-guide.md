@@ -284,3 +284,71 @@ litellm's pricing-table refresh is refused by setting `LITELLM_LOCAL_MODEL_COST_
 OTLP export is refused loudly: with `HEADROOM_OFFLINE=1` set, `HEADROOM_OTEL_METRICS_ENABLED=1` plus the default `otlp_http` exporter makes the proxy exit 78 at startup with an explanation, rather than quietly dropping metrics. There is no exemption for a collector that looks local — an in-cluster address is not reliably distinguishable from an internet one. For metrics under an air-gap, either scrape `localhost:8787/metrics` or set `HEADROOM_OTEL_METRICS_EXPORTER=console`, both of which stay on-box. `HEADROOM_KOMPRESS_ENDPOINT` and `HEADROOM_LANGFUSE_ENABLED` are refused the same way, for the same reason.
 
 ---
+
+## The anonymous beacon: per-turn fields
+
+Not a dashboard metric: this is what the opt-out usage beacon reports about individual model calls, listed here so every field has one place it is defined. `headroom telemetry --show` prints a real example, and `HEADROOM_BEACON=off`, `DO_NOT_TRACK=1` or `HEADROOM_OFFLINE=1` turns it off along with the rest of the beacon.
+
+A **turn** is one model API call through the proxy. A session event carries a `turns` section when the proxy captured at least one, which it does for Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and OpenAI `/v1/responses` over HTTP. WebSocket, Gemini, batch and MCP traffic counts in `session.turns` and not here.
+
+The section is read from the request body the client sent and the body the proxy forwarded, after the forwarded bytes are chosen and off the request path. Token figures are estimates (characters per token), good for shares of a context and for before/after ratios, not for billing. Idle time and retrieval lag are measured per conversation, in memory; no conversation identifier is sent.
+
+### Aggregates, over every turn
+
+| Field | Meaning |
+|---|---|
+| `layout` | Version of the row layout below. |
+| `n` | Turns described. |
+| `dropped` | Turns captured but not described: the body was not read before the response finished, could not be parsed, was over 16 MB or 100,000 elements, or did not go upstream through the HTTP forwarder (a translated backend). |
+| `compared` | Turns whose forwarded body was compared with the client's. `folds` covers these. |
+| `context.system` · `.tool_defs` · `.text` · `.tool_use` · `.tool_result` · `.thinking` · `.opaque` | Estimated tokens in the forwarded request, by what they are: system prompt, tool definitions, user and assistant prose, tool call names and arguments, tool output, visible thinking, and opaque payloads the client must send back (thinking signatures, encrypted reasoning). |
+| `context.media_blocks` | Images, documents and other parts with no text to estimate. A count. |
+| `hist.tool_calls` | Histogram (`edges`, `counts`) of tool calls in the assistant turn each request answers. Bucket 0 is a turn that answers none: a new prompt. More than one is the agent calling tools in parallel. |
+| `hist.new_results` | Histogram of tool results that arrived with each request. |
+| `tools[]` `{tool, n}` | Those tool calls by category: `read`, `bash`, `grep`, `glob`, `edit`, `write`, `web_fetch`, `web_search`, `task`, `todo`, `retrieve` (Headroom's own retrieval tool), `mcp` (any tool whose name starts with `mcp_`) or `other`. A tool's own name is never sent. |
+| `folds[]` `{class, n, tokens_in, tokens_out}` | New tool results by what the proxy did to them, with estimated tokens as received and as forwarded. Classes below. Covers the first 256 new results of a turn. |
+| `markers_emitted` | Retrieval markers the proxy wrote into new tool results. |
+| `retrieval.n` · `.client` · `.server` | Retrievals of folded content: all, those the client ran (seen in the assistant turn it sent back), and those the proxy served inside one request. At most 64 are read from one turn. |
+| `retrieval.lag_edges` | Bucket edges for `lag`, in turns. |
+| `retrieval.by[]` `{class, n, rode_along, lag_unknown, lag}` | Retrievals by the class of the fold they reversed. `rode_along`: those that shared their assistant turn with other tool calls. `lag_unknown`: those whose marker this process did not see written (an earlier run, another conversation). `lag`: the rest, as a histogram of turns between the request that carried the marker and the response that asked for the retrieval. |
+| `gap` `{edges_s, hits, misses}` | Prompt-cache hits and misses by idle time since the conversation's previous turn. |
+| `miss[]` `{reason, n}` | Cache misses by cause: `ttl_expiry`, `prefix_change`, `unknown`. |
+| `stop[]` `{reason, n}` | Turns by stop reason: `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `pause_turn`, `refusal`, `other`, `unknown`. The OpenAI paths report `unknown`. |
+
+**Fold classes.** `passthrough`: forwarded as it arrived. `lossless`: reformatted, recoverable from the forwarded text. `terminal_cleanup`: control codes removed. `lossy_retrievable`: cut, with a marker to retrieve the original. `ccr_backed`: reformatted, with the remainder held for retrieval. `lossy`: cut, no marker. `rewritten`: changed, and the strategy labels do not say which of these it was. `unknown`: a retrieval whose fold could not be identified. A class is read from the prefix of the strategy's label, so a strategy named for its class is counted correctly without a change here.
+
+### Rows, a capped sample
+
+`rows.data` holds a uniform sample of at most 32 turns and `rows.retrieval_data` at most 16 turns that carried a retrieval, drawn from `rows.seen` and `rows.retrieval_seen` turns. They are what make joint questions answerable (retrieval lag by context size by model family, or tool calls per turn by harness). If an event is too large to send, the rows are dropped first and `rows.truncated` is set; the aggregates are kept.
+
+A row is a string of dot-separated integers, in the order named by `rows.fields`. It has no identifier and no timestamp, and the rows are sent sorted, so their order says nothing about when a turn happened. **Bucket** means the bit length of the value: 0 for zero, otherwise *k* for a value in [2^(k-1), 2^k).
+
+| Field | Value |
+|---|---|
+| `family` | Model family: 0 other, 1 opus, 2 sonnet, 3 haiku, 4 fable, 5 mythos, 6 gpt, 7 gemini. |
+| `harness` | The harness that sent the turn, from the same fixed list `client_usage` uses: 0 one outside the list, 1 none identified, then 2 aider, 3 anthropic_cli, 4 antigravity, 5 claude, 6 claude_code, 7 claude_vscode, 8 codex, 9 copilot, 10 cursor, 11 droid, 12 grok_build, 13 omp, 14 openclaw, 15 opencode, 16 strands, 17 zed. |
+| `stop` | Stop reason: 0 unknown, 1 end_turn, 2 tool_use, 3 max_tokens, 4 stop_sequence, 5 pause_turn, 6 refusal, 7 other. |
+| `kind` | 0 served from the response cache, 1 upstream 5xx, 2 4xx, 3 passed through, 4 compression saved nothing, 5 compression saved tokens, 6 nothing to compress. |
+| `gap` | 0 for a conversation's first turn, else 1 + the `gap.edges_s` bucket of the idle time before it. |
+| `miss` | Cache miss cause: 0 none, 1 ttl_expiry, 2 prefix_change, 3 unknown. |
+| `uncached` · `cache_read` · `cache_write` · `output` | Buckets of the provider-reported token counts. |
+| `system` · `tool_defs` · `text` · `tool_use` · `tool_result` · `thinking` · `opaque` | Buckets of the estimated context tokens, as in `context`. |
+| `msgs` | Bucket of the number of messages in the request. |
+| `tool_calls` | Tool calls in the assistant turn this request answers, at most 31. |
+| `tool` | Their category when they share one (0 other, 1 mcp, 2 retrieve, 3 read, 4 bash, 5 grep, 6 glob, 7 edit, 8 write, 9 web_fetch, 10 web_search, 11 task, 12 todo), 13 when mixed. |
+| `new_results` | Tool results that arrived with this request, at most 31. |
+| `results_in` · `results_out` | Buckets of their estimated tokens as received and as forwarded. |
+| `lossy_folds` | New results that were cut, at most 31. |
+| `markers` | Retrieval markers written on this turn, at most 31. |
+| `retrievals` | Retrievals seen on this turn, at most 15. |
+| `others` | Tool calls that rode along with the first retrieval, at most 31. |
+| `lag` | Turns between the first retrieval and its marker, at most 62. Meaningful when `flags` has 4. |
+| `fold` | Class of the fold the first retrieval reversed: 0 unknown, 1 passthrough, 2 lossless, 3 terminal_cleanup, 4 lossy_retrievable, 5 ccr_backed, 6 lossy, 7 rewritten. |
+| `overhead` · `ttfb` · `total` | Buckets of compression, time-to-first-upstream-byte and total milliseconds. `ttfb` is 0 when it was not measured. |
+| `flags` | Sum of: 1 the forwarded body was compared, 2 a retrieval was served by the proxy, 4 `lag` is known. |
+
+### What is never in it
+
+Message text, tool inputs and outputs, tool names, file paths, URLs, commands, request and message ids, API keys, `metadata.user_id` and the retrieval-marker hashes used to match a retrieval to its fold. `tests/test_turn_telemetry.py` sends requests with a canary string in each of those places and fails if one reaches the wire. The receiver (`deploy/beacon/worker.js`) applies its own allowlist: an unknown field is dropped, a row is stored only if it is digits and dots, and a tool only if it is one of the categories above.
+
+---
