@@ -60,7 +60,10 @@
 //!
 //! - **Text.** A render starts at its first byte and ends with the LF of
 //!   its last record: no leading or trailing text, no CR outside quotes.
-//!   Quoted cells keep CR, LF and CRLF verbatim. At most 64 MiB.
+//!   Quoted cells keep CR, LF and CRLF verbatim. At most 64 MiB, and at
+//!   most 64 characters of output per character of text: each present
+//!   cell costs its column path plus its value text (the legend string
+//!   for a legend cell).
 //! - **Removal.** A text containing `<<ccr:`, `__dropped:`,
 //!   `_ccr_dropped` or `Retrieve more: hash=` *anywhere* (quoted or not)
 //!   is not reversible from the text and decodes to nothing. The opt-in

@@ -36,6 +36,12 @@ pub const MAX_TABLE_NESTING: usize = 3;
 /// Deepest JSON nesting a `json` cell may hold: `serde_json`'s own
 /// recursion limit, so a deeper cell is "not JSON" in both decoders.
 pub const MAX_JSON_DEPTH: usize = 127;
+/// Most decoded output per character of text: every present cell is
+/// charged its column path plus its value text (the legend string for a
+/// legend cell), in characters, and decoding stops past this multiple of
+/// the text's length. A long name or legend value repeated on every row
+/// cannot blow the output up.
+pub const MAX_EXPANSION: usize = 64;
 /// Longest number token. Python refuses to parse longer integers by
 /// default (`sys.int_info.str_digits_check_threshold` is 640), so both
 /// decoders reject them instead of disagreeing.
@@ -110,6 +116,8 @@ fn decode_inner(text: &str, ccr: Option<CcrResolver<'_>>) -> Option<Vec<Value>> 
     let mut d = Decoder {
         ccr,
         budget: text.len(),
+        spent: 0,
+        cap: MAX_EXPANSION.saturating_mul(text.chars().count()),
     };
     let (rows, rest) = d.render(text, 0)?;
     rest.is_empty().then_some(rows)
@@ -120,6 +128,9 @@ struct Decoder<'r> {
     /// Upper bound on rows: every record takes at least one byte, so a
     /// declared count above the text length can never be satisfied.
     budget: usize,
+    /// Output charged so far, and its cap (see [`MAX_EXPANSION`]).
+    spent: usize,
+    cap: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +147,8 @@ enum Kind {
 struct Column {
     name: String,
     path: Vec<String>,
+    /// Characters in the path's segments: what a cell is charged for it.
+    path_chars: usize,
     kind: Kind,
     legend: Option<Vec<String>>,
 }
@@ -248,19 +261,22 @@ impl Decoder<'_> {
 
     /// `Some(None)` = key absent; `None` = reject the whole text.
     fn value(&mut self, cell: Cell, col: &Column, nesting: usize) -> Option<Option<Value>> {
-        if !cell.quoted {
-            match cell.text.as_str() {
-                "" => return Some(None),
-                "null" => return Some(Some(Value::Null)),
-                _ => {}
-            }
+        if !cell.quoted && cell.text.is_empty() {
+            return Some(None);
         }
         if let Some(legend) = &col.legend {
-            if cell.quoted {
-                return Some(Some(Value::String(cell.text)));
+            if !cell.quoted && cell.text != "null" {
+                let s = legend.get(parse_decimal(&cell.text)?)?;
+                self.charge(col.path_chars + s.chars().count())?;
+                return Some(Some(Value::String(s.clone())));
             }
-            let i: usize = parse_decimal(&cell.text)?;
-            return Some(Some(Value::String(legend.get(i)?.clone())));
+        }
+        self.charge(col.path_chars + cell.text.chars().count())?;
+        if !cell.quoted && cell.text == "null" {
+            return Some(Some(Value::Null));
+        }
+        if col.legend.is_some() {
+            return Some(Some(Value::String(cell.text)));
         }
         if !cell.quoted && cell.text.starts_with(CCR_PREFIX) {
             if !matches!(col.kind, Kind::Str | Kind::Json) {
@@ -305,6 +321,14 @@ impl Decoder<'_> {
     }
 }
 
+impl Decoder<'_> {
+    /// Charge `n` characters of output; `None` once past the cap.
+    fn charge(&mut self, n: usize) -> Option<()> {
+        self.spent = self.spent.saturating_add(n);
+        (self.spent <= self.cap).then_some(())
+    }
+}
+
 /// `[N]{decl,...}` optionally followed by ` __dict:K`.
 fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     let (count, rest) = line.strip_prefix('[')?.split_once("]{")?;
@@ -337,6 +361,7 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
             let path: Vec<String> = name.split('.').map(str::to_string).collect();
             (path.len() <= MAX_PATH_SEGMENTS).then_some(Column {
                 name: name.to_string(),
+                path_chars: path.iter().map(|s| s.chars().count()).sum(),
                 path,
                 kind,
                 legend: None,
@@ -761,6 +786,13 @@ mod tests {
         ] {
             assert_eq!(decode(&format!("[1]{{v:json}}\n\"{cell}\"\n")), None);
         }
+    }
+
+    #[test]
+    fn decoded_output_is_bounded_by_the_text() {
+        let name = "k".repeat(20_000);
+        let text = format!("[5000]{{{name}:string}}\n{}", "x\n".repeat(5000));
+        assert_eq!(decode(&text), None);
     }
 
     #[test]

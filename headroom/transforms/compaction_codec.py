@@ -70,6 +70,10 @@ MAX_PATH_SEGMENTS = 64
 MAX_TABLE_NESTING = 3
 #: serde_json's recursion limit: a deeper ``json`` cell is "not JSON" in both.
 MAX_JSON_DEPTH = 127
+#: Most decoded output per character of text: each present cell is charged
+#: its column path plus its value text (the legend string for a legend cell),
+#: in characters; decoding stops past this multiple of the text's length.
+MAX_EXPANSION = 64
 #: Python's smallest allowed int-digit limit; longer number tokens reject.
 MAX_NUMBER_LEN = 640
 
@@ -155,11 +159,12 @@ def same_json(a: Any, b: Any) -> bool:
 
 
 class _Column:
-    __slots__ = ("name", "path", "kind", "legend")
+    __slots__ = ("name", "path", "path_chars", "kind", "legend")
 
     def __init__(self, name: str, kind: str) -> None:
         self.name = name
         self.path = name.split(".")
+        self.path_chars = sum(len(segment) for segment in self.path)
         self.kind = kind
         self.legend: list[str] | None = None
 
@@ -317,9 +322,17 @@ def _parse_legend(open_cols: dict[str, _Column], line: str) -> tuple[_Column, li
 
 
 class _Decoder:
-    def __init__(self, budget: int) -> None:
+    def __init__(self, budget: int, cap: int) -> None:
         # Every record takes at least one byte of text.
         self.budget = budget
+        # Output charged so far, and its cap (see ``MAX_EXPANSION``).
+        self.spent = 0
+        self.cap = cap
+
+    def charge(self, n: int) -> None:
+        self.spent += n
+        if self.spent > self.cap:
+            raise _Reject
 
     def render(self, s: str, i: int, nesting: int) -> tuple[list[dict[str, Any]], int]:
         if s.startswith("__buckets:", i):
@@ -399,18 +412,19 @@ class _Decoder:
 
     def value(self, quoted: bool, text: str, col: _Column, nesting: int) -> tuple[bool, Any]:
         """``(present, value)``; ``present=False`` is an absent key."""
-        if not quoted:
-            if text == MISSING_CELL:
-                return False, None
-            if text == NULL_TOKEN:
-                return True, None
-        if col.legend is not None:
-            if quoted:
-                return True, text
+        if not quoted and text == MISSING_CELL:
+            return False, None
+        if col.legend is not None and not quoted and text != NULL_TOKEN:
             index = _decimal(text)
             if index >= len(col.legend):
                 raise _Reject
+            self.charge(col.path_chars + len(col.legend[index]))
             return True, col.legend[index]
+        self.charge(col.path_chars + len(text))
+        if not quoted and text == NULL_TOKEN:
+            return True, None
+        if col.legend is not None:
+            return True, text
         kind = col.kind
         if kind == "string":
             return True, text
@@ -452,7 +466,7 @@ def _decode(text: str) -> list[dict[str, Any]] | None:
     if size > MAX_TEXT_BYTES or contains_removal_marker(text) or SERDE_PRIVATE_PREFIX in text:
         return None
     try:
-        rows, end = _Decoder(size).render(text, 0, 0)
+        rows, end = _Decoder(size, MAX_EXPANSION * len(text)).render(text, 0, 0)
     except _Reject:
         return None
     return rows if end == len(text) else None

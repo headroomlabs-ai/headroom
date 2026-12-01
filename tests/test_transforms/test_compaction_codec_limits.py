@@ -48,3 +48,13 @@ def test_input_with_serde_private_keys_is_not_labelled_lossless() -> None:
     records = [{"id": i, "v": {"$serde_json::private::Number": "1"}} for i in range(40)]
     result = SmartCrusher().crush_array_json(json.dumps(records))
     assert not (result.get("strategy_info") or "").startswith("lossless:")
+
+
+def test_decoded_output_is_bounded_by_the_text() -> None:
+    # A long column name assigned on every row decodes to far more than the
+    # text; past a fixed multiple of the text the decoder gives up.
+    name = "k" * 20_000
+    text = f"[5000]{{{name}:string}}\n" + "x\n" * 5000
+    start = time.perf_counter()
+    assert expand_compacted(text) is None
+    assert time.perf_counter() - start < 2.0
