@@ -58,3 +58,8 @@ def test_decoded_output_is_bounded_by_the_text() -> None:
     start = time.perf_counter()
     assert expand_compacted(text) is None
     assert time.perf_counter() - start < 2.0
+
+
+def test_header_and_legend_lines_hold_no_cr() -> None:
+    assert expand_compacted('[1]{p:string} __dict:1\n@p=["x"]\r\n0\n') is None
+    assert expand_compacted("[1]{a\rb:int}\n1\n") is None

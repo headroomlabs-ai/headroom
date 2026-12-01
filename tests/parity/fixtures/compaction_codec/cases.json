@@ -1029,6 +1029,20 @@
   "expected": "[{\"x\":7}]"
  },
  {
+  "name": "handwritten/legend_line_cr",
+  "input": null,
+  "render": "[1]{p:string} __dict:1\n@p=[\"x\"]\r\n0\n",
+  "lossless": null,
+  "expected": null
+ },
+ {
+  "name": "handwritten/header_name_cr",
+  "input": null,
+  "render": "[1]{a\rb:int}\n1\n",
+  "lossless": null,
+  "expected": null
+ },
+ {
   "name": "handwritten/json_string_wrapped_twice",
   "input": null,
   "render": "\"\\\"[1]{x:int}\\\\n7\\\\n\\\"\"",

@@ -274,7 +274,7 @@ def _assign(record: dict[str, Any], path: list[str], value: Any) -> None:
 
 
 def _parse_header(line: str) -> tuple[list[_Column], int, int]:
-    if not line.startswith("["):
+    if not line.startswith("[") or "\r" in line:
         raise _Reject
     rb = line.find("]{")
     if rb < 0:
@@ -318,7 +318,8 @@ def _parse_legend(open_cols: dict[str, _Column], line: str) -> tuple[_Column, li
     legend."""
     name, eq, payload = line[1:].partition("=")
     col = open_cols.get(name)
-    if not line.startswith("@") or not eq or col is None:
+    # No CR: JSON would take a trailing CR as whitespace.
+    if not line.startswith("@") or "\r" in line or not eq or col is None:
         raise _Reject
     value = _strict_json(payload)
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):

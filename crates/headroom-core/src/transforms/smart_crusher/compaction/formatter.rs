@@ -48,6 +48,7 @@
 //! column   = name ":" type ["?"]                 ; split at the LAST ':'
 //! type     = "int" / "float" / "bool" / "string" / "json" / "null" / "table"
 //! legend   = "@" name "=" json-array-of-strings LF   ; split at the FIRST '='
+//!                                     ; header and legend lines hold no CR
 //! record   = LF                                  ; a table with no columns
 //!          / cell *("," cell) LF                 ; one cell per column
 //! cell     = quoted / bare

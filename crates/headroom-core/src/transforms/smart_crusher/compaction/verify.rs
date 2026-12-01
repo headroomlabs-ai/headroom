@@ -342,6 +342,9 @@ impl Decoder<'_> {
 
 /// `[N]{decl,...}` optionally followed by ` __dict:K`.
 fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
+    if line.contains('\r') {
+        return None;
+    }
     let (count, rest) = line.strip_prefix('[')?.split_once("]{")?;
     let (count, marked) = match count.strip_suffix('+') {
         Some(count) => (count, true),
@@ -398,6 +401,9 @@ fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
 /// column in `open` (string columns without a legend yet) and the rest a
 /// JSON array of strings. A column whose name holds `=` has no legend.
 fn parse_legend(open: &HashMap<String, usize>, line: &str) -> Option<(usize, Vec<String>)> {
+    if line.contains('\r') {
+        return None; // JSON would take a trailing CR as whitespace
+    }
     let (name, payload) = line.strip_prefix('@')?.split_once('=')?;
     let &i = open.get(name)?;
     let Some(Value::Array(items)) = strict_json(payload)? else {
@@ -840,6 +846,12 @@ mod tests {
         assert_eq!(decode(r#""[1]{x:string}\n\u003c<ccr:abc>>\n""#), None);
         let twice = serde_json::to_string(&wrapped).unwrap();
         assert_eq!(decode(&twice), None);
+    }
+
+    #[test]
+    fn header_and_legend_lines_hold_no_cr() {
+        assert_eq!(decode("[1]{p:string} __dict:1\n@p=[\"x\"]\r\n0\n"), None);
+        assert_eq!(decode("[1]{a\rb:int}\n1\n"), None);
     }
 
     #[test]
