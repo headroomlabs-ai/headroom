@@ -290,3 +290,44 @@ def test_unc_client_metadata_is_lexical_on_windows(
     assert identities[0] is not None
     assert identities[0][1] == "repo"
     assert identities[0] == identities[1]
+
+
+@pytest.mark.parametrize("source", ["header", "prompt"])
+@pytest.mark.parametrize(
+    "cwd", [r"\\server\share", r"\\server\share" + "\\", "//server/share", "//server/share/"]
+)
+def test_windows_share_root_metadata_uses_native_override_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, cwd: str
+) -> None:
+    probes = []
+
+    def native_realpath(path: str) -> str:
+        probes.append(path)
+        return ntpath.normpath(path)
+
+    native_path = SimpleNamespace(realpath=native_realpath, basename=ntpath.basename)
+    monkeypatch.setattr(
+        storage_router, "os", SimpleNamespace(name="nt", sep="\\", path=native_path)
+    )
+    router = BackendRouter(
+        BackendRouterConfig(
+            mode=MemoryStorageMode.PROJECT,
+            root_dir=tmp_path / "memory",
+            global_db_path=tmp_path / "global.db",
+        )
+    )
+    expected = router.scope_for(_context(project_root_override=r"\\server\share"))
+    assert expected.display_name == "root"
+    assert expected.project_key is not None
+    assert probes == [r"\\server\share"]
+    probes.clear()
+    context = (
+        _context(headers={"x-headroom-cwd": cwd})
+        if source == "header"
+        else RequestContext(headers={}, system_prompt=f"cwd: {cwd}", base_user_id="test")
+    )
+    actual = router.scope_for(context)
+    assert actual.project_key == expected.project_key
+    assert actual.db_path == expected.db_path
+    assert actual.display_name == expected.display_name
+    assert probes == []

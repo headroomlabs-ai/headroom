@@ -352,9 +352,11 @@ class ProjectResolver:
                 normalised += "/"
             elif not normalised:
                 normalised = cwd
-            basename = posixpath.basename(normalised) or "root"
             if os.name == "nt":
                 normalised = normalised.replace("/", "\\")
+                basename = ntpath.basename(normalised) or "root"
+            else:
+                basename = posixpath.basename(normalised) or "root"
         elif foreign_posix:
             normalised = posixpath.normpath(cwd)
             basename = posixpath.basename(normalised) or "root"
