@@ -6139,6 +6139,7 @@ class OpenAIHandlerMixin:
                 # Memory: handle memory tool calls in OpenAI Chat Completions response.
                 # After executing tools, send a continuation request so the model
                 # can produce a final user-facing response (not just tool_calls).
+                _memory_continued = False
                 if (
                     self.memory_handler
                     and memory_user_id
@@ -6173,6 +6174,7 @@ class OpenAIHandlerMixin:
                             if cont_response.status_code == 200:
                                 resp_json = cont_response.json()
                                 response = cont_response
+                                _memory_continued = True
 
                             logger.info(
                                 f"[{request_id}] Memory: Handled {len(tool_results)} "
@@ -6192,6 +6194,7 @@ class OpenAIHandlerMixin:
                 )
                 _ccr_unresolved = bool(
                     self.ccr_response_handler is not None
+                    and isinstance(resp_json, dict)
                     and resp_json
                     and self.ccr_response_handler.has_ccr_tool_calls(resp_json, "openai")
                 )
@@ -6210,6 +6213,9 @@ class OpenAIHandlerMixin:
                     and cache_partition is not None
                     and response.status_code == 200
                     and not _ccr_unresolved
+                    # A memory continuation replaced `response` after CCR resolved the
+                    # reply: the client got the CCR body, so no stored body matches it.
+                    and not (_memory_continued and _ccr_final_json is not None)
                 ):
                     await self.cache.set(
                         cache_lookup_messages,
