@@ -111,6 +111,10 @@ network callers. That covers every copy: `savings.by_dimension` and
 `/stats-history` carries `by_dimension` too, behind its own operator-only access.
 Downgrading to a release without attribution resets these lifetime label totals; the
 per-event labels stay in the savings ledger for its retention window.
+Before this release, a `/p/<name>` project whose name holds a literal `%XX` was decoded
+twice, so its savings were booked under the decoded name (`release%41` under `releaseA`).
+Those totals stay where they are and new savings go under the real name: the stored data
+cannot tell them apart from a project genuinely called `releaseA`, so nothing is moved.
 
 ## OpenTelemetry
 
