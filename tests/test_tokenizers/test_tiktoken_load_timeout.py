@@ -20,9 +20,11 @@ and excluded from the default run (``pyproject.toml``:
 the warm-memory, warm-disk, payload and accuracy warm-cache cases, the two
 recovery cases, ``test_online_corrupt_cache_repairs`` and
 ``test_disk_load_miss_retryable_offline``. Cases that need the real vocabulary
-copy it out of a pre-populated cache first (``_warm_cl100k_cache``) and mutate
-only that scratch copy, so the seeded cache is never modified. The rest of this
-module stubs the worker and needs no network.
+copy it out of a pre-populated cache first (``_warm_cl100k_cache``, verifying
+each candidate's SHA-256 so a corrupt root cannot shadow a valid one) and mutate
+only that scratch copy, so the seeded cache is never modified. The default run
+still covers a successful warm-disk load: the real worker builds a deterministic
+local vocabulary fixture (one token per byte), no CDN.
 
 Seed the cache once on a machine with egress, then run the network cases with
 the CDN unreachable:
@@ -30,16 +32,17 @@ the CDN unreachable:
     # Seed once:
     TIKTOKEN_CACHE_DIR=$HOME/.cache/tiktoken python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
-    # Network cases against that cache:
-    TIKTOKEN_CACHE_DIR=$HOME/.cache/tiktoken pytest tests/test_tokenizers/test_tiktoken_load_timeout.py -m network
+    # Network cases against that cache (the repair case needs a real download):
+    TIKTOKEN_CACHE_DIR=$HOME/.cache/tiktoken pytest tests/test_tokenizers/test_tiktoken_load_timeout.py -m network -k "not online_corrupt_cache_repairs"
 
 Observed on Python 3.13.5 / tiktoken 0.12.0, CDN reachable:
-    8 passed                    # -m network
-    21 passed, 8 deselected     # default marker set
-Observed with the cache seeded and the CDN unreachable (``Session.request``
-raising ``requests.ConnectionError`` in the parent and in every worker child):
-    7 passed, 1 failed          # -m network: test_online_corrupt_cache_repairs
-    21 passed, 8 deselected     # default set; no CDN touched
+    8 passed                    # -m network, seeded cache
+    23 passed, 8 deselected     # default marker set
+Observed with the cache seeded and every egress failing (``HTTPS_PROXY``
+pointed at a dead port, so a download attempt in the parent or any worker child
+errors out):
+    7 passed                    # -m network -k "not online_corrupt_cache_repairs"
+    23 passed, 8 deselected     # default set, also under HEADROOM_OFFLINE=1
 Exclusion: ``test_online_corrupt_cache_repairs`` cannot be satisfied from a
 pre-populated cache, because repairing a corrupt entry means downloading a fresh
 copy. It is the one network case that needs real egress.
@@ -58,7 +61,7 @@ from unittest.mock import patch
 import pytest
 
 from headroom.tokenizers import tiktoken_counter as tc
-from headroom.tokenizers._tiktoken_worker import _encoding_payload
+from headroom.tokenizers._tiktoken_worker import _ENCODING_HASHES, _encoding_payload
 from headroom.tokenizers.estimator import EstimatingTokenCounter
 from headroom.tokenizers.registry import TokenizerRegistry
 
@@ -124,6 +127,35 @@ def _stub_worker_exiting(monkeypatch: pytest.MonkeyPatch, code: int = 3) -> None
     )
 
 
+def _real_worker_with_vocab_hash(monkeypatch: pytest.MonkeyPatch, digest: str) -> None:
+    """Run the real worker, expecting ``digest`` for cl100k_base instead of the CDN file's.
+
+    Lets a fixture vocabulary live on disk so the worker's hash check, disk read and
+    rebuild all run for real, with no network.
+    """
+    script = (
+        "import sys;"
+        "from headroom.tokenizers import _tiktoken_worker as w;"
+        f"w._ENCODING_HASHES['cl100k_base'] = {digest!r};"
+        "sys.exit(w.main(['cache', 'cl100k_base', sys.argv[1]]))"
+    )
+    monkeypatch.setattr(
+        tc, "_worker_cmd", lambda mode, name, out: [sys.executable, "-c", script, out]
+    )
+
+
+_CL100K_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+
+
+def _tiny_cl100k_vocab() -> bytes:
+    """A valid .tiktoken file: one token per byte, so "hello world" is its 11 bytes."""
+    import base64
+
+    return b"".join(
+        base64.b64encode(bytes([b])) + b" " + str(b).encode() + b"\n" for b in range(256)
+    )
+
+
 def _warm_cl100k_cache(cache_dir, monkeypatch: pytest.MonkeyPatch):
     """Seed ``cache_dir`` with a real cl100k_base vocab for a recovery test.
 
@@ -134,12 +166,11 @@ def _warm_cl100k_cache(cache_dir, monkeypatch: pytest.MonkeyPatch):
     its own copy, never the real cache. Returns ``(cache_path, saved_bytes)``.
     """
     import hashlib
-    import shutil
 
     import tiktoken
 
-    url = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
-    key = hashlib.sha1(url.encode()).hexdigest()
+    key = hashlib.sha1(_CL100K_URL.encode()).hexdigest()
+    expected = _ENCODING_HASHES["cl100k_base"]
     cache_dir = pathlib.Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / key
@@ -153,9 +184,14 @@ def _warm_cl100k_cache(cache_dir, monkeypatch: pytest.MonkeyPatch):
 
     for root in roots:
         src = root / key
-        if src.is_file():
-            shutil.copyfile(src, cache_path)
-            break
+        if not src.is_file():
+            continue
+        data = src.read_bytes()
+        # A corrupt entry in an earlier root must not shadow a valid one later.
+        if hashlib.sha256(data).hexdigest() != expected:
+            continue
+        cache_path.write_bytes(data)
+        break
     else:
         # No pre-populated copy: download the real vocab into the scratch dir.
         monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
@@ -163,6 +199,33 @@ def _warm_cl100k_cache(cache_dir, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
     return cache_path, cache_path.read_bytes()
+
+
+def test_warm_cache_skips_a_corrupt_root_for_a_valid_one(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corrupt entry in an earlier cache root must not shadow a valid one later."""
+    import hashlib
+
+    import tiktoken
+
+    vocab = _tiny_cl100k_vocab()
+    monkeypatch.setitem(_ENCODING_HASHES, "cl100k_base", hashlib.sha256(vocab).hexdigest())
+    key = hashlib.sha1(_CL100K_URL.encode()).hexdigest()
+
+    corrupt, valid = tmp_path / "corrupt", tmp_path / "valid"
+    for root, data in ((corrupt, b"corrupt"), (valid, vocab)):
+        root.mkdir()
+        (root / key).write_bytes(data)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(corrupt))
+    monkeypatch.setenv("DATA_GYM_CACHE_DIR", str(valid))
+    # Reaching the download fallback would need the CDN; fail loudly instead.
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda name: pytest.fail("downloaded"))
+
+    cache_path, saved = _warm_cl100k_cache(tmp_path / "scratch", monkeypatch)
+
+    assert saved == vocab
+    assert cache_path.read_bytes() == vocab
 
 
 def test_load_encoding_is_bounded_on_stall(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -542,6 +605,32 @@ def test_offline_warm_disk_cache_works_without_network(
     counter = TokenizerRegistry()._create_tiktoken("gpt-4")
     assert not isinstance(counter, EstimatingTokenCounter)
     assert counter.encoding.encode("hello world") == [15339, 1917]
+
+
+def test_real_worker_loads_disk_cache_without_network(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default-suite warm-disk coverage: the real worker builds a local vocabulary.
+
+    The fixture is a tiny valid .tiktoken file (one token per byte); the child's
+    expected hash is set to that file so the worker's hash check, disk read,
+    rebuild and payload transfer all run for real, with no CDN.
+    """
+    import hashlib
+
+    vocab = _tiny_cl100k_vocab()
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / hashlib.sha1(_CL100K_URL.encode()).hexdigest()).write_bytes(vocab)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")  # any egress attempt fails the test
+    _real_worker_with_vocab_hash(monkeypatch, hashlib.sha256(vocab).hexdigest())
+
+    counter = TokenizerRegistry()._create_tiktoken("gpt-4")
+
+    assert not isinstance(counter, EstimatingTokenCounter)
+    # One token per byte, so the IDs are the 11 byte values of "hello world".
+    assert counter.encoding.encode("hello world") == list(b"hello world")
 
 
 def test_offline_cold_cache_refuses_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
