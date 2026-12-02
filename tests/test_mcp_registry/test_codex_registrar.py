@@ -684,3 +684,36 @@ def test_refresh_fails_closed_when_an_option_cannot_be_rewritten(tmp_path):
 
     assert result.status == RegisterStatus.FAILED
     assert registrar._config_file.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+@pytest.mark.parametrize("new_port", [8787, 9999], ids=["same-port", "changed-port"])
+def test_refresh_leaves_option_tables_outside_the_block_alone(tmp_path, kind, new_port):
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    config = registrar._config_file
+    outside = '\n[mcp_servers.headroom.tools.x]\napproval_mode = "approve"\n'
+    config.write_text(config.read_text(encoding="utf-8") + outside, encoding="utf-8", newline="\n")
+
+    result = _refresh(registrar, new_port)
+
+    assert result.ok
+    text = config.read_text(encoding="utf-8")
+    assert text.count("[mcp_servers.headroom.tools.x]") == 1
+    data = tomllib.loads(text)  # a duplicate table would not parse
+    assert data["mcp_servers"]["headroom"]["tools"] == {"x": {"approval_mode": "approve"}}
+    kept = registrar.get_server("headroom")
+    assert kept.command == "/usr/bin/python"
+    assert kept.env == {"HEADROOM_PROXY_URL": f"http://127.0.0.1:{new_port}"}
+    # A later wrap still recognizes the Headroom block.
+    assert _refresh(registrar, new_port).ok
+
+
+def test_failed_rewrite_never_deletes_the_launch_command(tmp_path):
+    registrar = _toml_registrar("codex", tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    _edit_headroom_table(registrar, "since = 2026-01-01")
+    before = registrar._config_file.read_text(encoding="utf-8")
+    assert _refresh(registrar, 9999).status == RegisterStatus.FAILED
+    assert registrar._config_file.read_text(encoding="utf-8") == before
+    assert registrar.get_server("headroom").command == "/usr/bin/python"

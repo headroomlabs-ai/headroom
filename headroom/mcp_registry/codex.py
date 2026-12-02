@@ -207,18 +207,8 @@ class _TomlMarkerRegistrar(MCPRegistrar):
                     f"{spec.name}] entry outside Headroom markers; "
                     f"{_diff_specs(existing, spec)}",
                 )
-            # Render first: a value that cannot be written back must fail
-            # before the existing block is removed.
-            try:
-                _render_block(spec)
-            except ValueError as exc:
-                return RegisterResult(
-                    RegisterStatus.FAILED,
-                    f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
-                    "edit the entry by hand or remove it, then re-run.",
-                )
-            # Drop any prior Headroom block before re-writing.
-            self.unregister_server(spec.name)
+            # No removal here: _write_block replaces the marked block in place, so a
+            # failed rewrite leaves the existing launch command untouched.
 
         # `existing is None` here can also mean the file is present but
         # unparseable, or defines mcp_servers[.<name>] as a non-table.
@@ -326,19 +316,19 @@ class _TomlMarkerRegistrar(MCPRegistrar):
 
     def _write_block(self, spec: ServerSpec) -> RegisterResult:
         try:
-            block = _render_block(spec)
-        except ValueError as exc:
-            return RegisterResult(
-                RegisterStatus.FAILED,
-                f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
-                "edit the entry by hand or remove it, then re-run.",
-            )
-        try:
             self._config_dir.mkdir(parents=True, exist_ok=True)
             marker_start = _marker_start(spec.name)
             marker_end = _marker_end(spec.name)
             original = self._read_text()
             content = _evict_foreign_tables(original, spec.name, marker_start, marker_end)
+            try:
+                block = _render_block(_without_outside_options(spec, content))
+            except ValueError as exc:
+                return RegisterResult(
+                    RegisterStatus.FAILED,
+                    f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
+                    "edit the entry by hand or remove it, then re-run.",
+                )
             if marker_start in content and marker_end in content:
                 start = content.index(marker_start)
                 end = content.index(marker_end) + len(marker_end)
@@ -424,6 +414,27 @@ def _toml_value(value: Any) -> str:
         items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
         return "{ " + items + " }" if items else "{}"
     raise ValueError(f"unsupported TOML value type {type(value).__name__}")
+
+
+def _without_outside_options(spec: ServerSpec, content: str) -> ServerSpec:
+    """Drop options the user keeps in tables outside the Headroom block.
+
+    ``get_server`` merges every ``[mcp_servers.<name>...]`` table in the file,
+    so a table after the end marker shows up in ``spec.extra``. Writing it
+    into the block as well would define the table twice, and the file would
+    no longer parse. Those tables stay where the user put them.
+    """
+    start, end = _marker_start(spec.name), _marker_end(spec.name)
+    if start in content and end in content:
+        i, j = content.index(start), content.index(end) + len(end)
+        content = content[:i] + content[j:]
+    try:
+        outside = loads_codex_config(content).get("mcp_servers", {}).get(spec.name, {})
+    except tomllib.TOMLDecodeError:
+        return spec
+    if not isinstance(outside, dict):
+        return spec
+    return replace(spec, extra={k: v for k, v in spec.extra.items() if k not in outside})
 
 
 def _render_block(spec: ServerSpec) -> str:
