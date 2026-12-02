@@ -408,10 +408,18 @@ class TestConvertMessagesToolBlocks:
                 f"after assistant tool_calls with no intervening messages"
             )
 
-    def test_tool_result_with_text_does_not_insert_user_message(self):
-        """Text alongside tool_result should NOT produce a separate user message.
+    PNG_B64 = "iVBORw0KGgo="
+    IMAGE = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG_B64},
+    }
+    IMAGE_URL = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_B64}"}}
 
-        Bedrock rejects any message between assistant tool_calls and tool results.
+    def test_text_beside_tool_result_follows_the_tool_message(self):
+        """Text in a tool_result turn is kept, after the tool message (#5142).
+
+        Bedrock rejects any message between assistant tool_calls and the tool
+        results (#70), so the text may only come after them.
         """
         backend = self._make_backend()
         messages = [
@@ -425,11 +433,88 @@ class TestConvertMessagesToolBlocks:
         ]
         converted = backend._convert_messages_for_litellm(messages)
 
-        # Should only have the tool message, no user text message
-        assert len(converted) == 1
-        assert converted[0]["role"] == "tool"
-        assert converted[0]["tool_call_id"] == "toolu_01"
-        assert converted[0]["content"] == "42"
+        assert converted == [
+            {"role": "tool", "tool_call_id": "toolu_01", "content": "42"},
+            {"role": "user", "content": "Here are the results:"},
+        ]
+
+    def test_image_beside_tool_result_is_kept(self):
+        backend = self._make_backend()
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": "42"},
+                    self.IMAGE,
+                ],
+            },
+        ]
+        converted = backend._convert_messages_for_litellm(messages)
+
+        assert converted == [
+            {"role": "tool", "tool_call_id": "toolu_01", "content": "42"},
+            {"role": "user", "content": [self.IMAGE_URL]},
+        ]
+
+    def test_image_inside_tool_result_follows_all_tool_messages(self):
+        """An image in a tool_result is kept and no tool message is split off.
+
+        The request litellm builds for Bedrock is one user turn: both
+        toolResults first, then the image and the text.
+        """
+        from litellm.litellm_core_utils.prompt_templates.factory import (
+            _bedrock_converse_messages_pt,
+        )
+
+        backend = self._make_backend()
+        messages = [
+            {"role": "user", "content": "Take a screenshot and list the files."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_01", "name": "screenshot", "input": {}},
+                    {"type": "tool_use", "id": "toolu_02", "name": "ls", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01",
+                        "content": [{"type": "text", "text": "captured"}, self.IMAGE],
+                    },
+                    {"type": "text", "text": "Tool loaded."},
+                    {"type": "tool_result", "tool_use_id": "toolu_02", "content": "a.py"},
+                ],
+            },
+        ]
+        converted = backend._convert_messages_for_litellm(messages)
+
+        assert converted[2:] == [
+            {"role": "tool", "tool_call_id": "toolu_01", "content": "captured"},
+            {"role": "tool", "tool_call_id": "toolu_02", "content": "a.py"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "[Image from the result of tool call toolu_01]"},
+                    self.IMAGE_URL,
+                    {"type": "text", "text": "Tool loaded."},
+                ],
+            },
+        ]
+
+        bedrock = _bedrock_converse_messages_pt(
+            converted, "anthropic.claude-sonnet-4-5", "bedrock_converse"
+        )
+        assert [m["role"] for m in bedrock] == ["user", "assistant", "user"]
+        assert [next(iter(block)) for block in bedrock[2]["content"]] == [
+            "toolResult",
+            "toolResult",
+            "text",
+            "image",
+            "text",
+        ]
 
 
 class TestConvertMessagesImageBlocks:

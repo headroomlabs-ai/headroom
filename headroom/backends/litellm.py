@@ -1266,11 +1266,14 @@ class LiteLLMBackend(Backend):
 
                 # tool_result blocks → OpenAI "tool" role messages
                 if tool_result_blocks:
-                    # Do NOT insert a separate user text message here — Bedrock
-                    # requires tool role messages to appear immediately after the
-                    # assistant tool_calls message with no intervening messages.
-                    # Any text alongside tool_result is discarded (Claude Code
-                    # doesn't send text with tool_result blocks in practice).
+                    # Bedrock requires the tool role messages to follow the
+                    # assistant tool_calls message with nothing in between, so
+                    # every tool message of the turn is emitted first. What an
+                    # OpenAI tool message cannot carry (sibling text and image
+                    # blocks, images inside a tool_result) follows in one user
+                    # message, which litellm folds into the same Bedrock or
+                    # Anthropic user turn, after the tool results.
+                    lifted_images: list[dict[str, Any]] = []
                     for tr in tool_result_blocks:
                         tr_content = tr.get("content", "")
                         if isinstance(tr_content, list):
@@ -1278,14 +1281,32 @@ class LiteLLMBackend(Backend):
                             # ``{"type":"text",...}`` blocks, but a client may put
                             # a bare string in the list. ``b.get`` on a str raised
                             # AttributeError and 500'd the whole request; accept
-                            # bare strings and skip non-text/other blocks.
+                            # bare strings and skip other blocks.
                             text_pieces: list[str] = []
                             for b in tr_content:
                                 if isinstance(b, str):
                                     text_pieces.append(b)
                                 elif isinstance(b, dict) and b.get("type") == "text":
                                     text_pieces.append(b.get("text", ""))
+                                elif isinstance(b, dict) and b.get("type") == "image":
+                                    image_part = _anthropic_image_to_openai(b)
+                                    if image_part:
+                                        lifted_images.append(
+                                            {
+                                                "type": "text",
+                                                "text": "[Image from the result of tool call "
+                                                f"{tr['tool_use_id']}]",
+                                            }
+                                        )
+                                        lifted_images.append(image_part)
                             tr_content = "\n".join(text_pieces)
+                        if tr.get("is_error"):
+                            # An OpenAI tool message has no error field and litellm
+                            # sets none for Anthropic or Bedrock, so the flag stops
+                            # here; the result text itself is still sent.
+                            logger.debug(
+                                "LiteLLM backend: is_error on a tool_result is not forwarded"
+                            )
                         tool_msg: dict[str, Any] = {
                             "role": "tool",
                             "tool_call_id": tr["tool_use_id"],
@@ -1300,7 +1321,11 @@ class LiteLLMBackend(Backend):
                         if "cache_control" in tr:
                             tool_msg["cache_control"] = tr["cache_control"]
                         converted.append(tool_msg)
-                    continue
+                    # Blank text alone is not worth a message: providers reject it.
+                    if not (lifted_images or has_image or any(t.strip() for t in text_parts)):
+                        continue
+                    parts = lifted_images + parts
+                    has_image = has_image or bool(lifted_images)
 
                 # tool_use blocks → OpenAI assistant message with tool_calls
                 if tool_use_blocks:
@@ -1329,7 +1354,8 @@ class LiteLLMBackend(Backend):
                     converted.append(assistant_msg)
                     continue
 
-                # Simple text only (or a thinking-only assistant turn)
+                # Simple text only (or a thinking-only assistant turn), or what
+                # was left of a tool_result turn
                 simple_msg: dict[str, Any] = {
                     "role": role,
                     "content": "\n".join(text_parts) if text_parts else "",
