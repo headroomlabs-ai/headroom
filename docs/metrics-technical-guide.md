@@ -334,7 +334,7 @@ A row is a string of dot-separated integers, in the order named by `rows.fields`
 
 | Field | Value |
 |---|---|
-| `family` | Model family: 0 other, 1 opus, 2 sonnet, 3 haiku, 4 fable, 5 mythos, 6 gpt, 7 gemini. |
+| `family` | Model family, of the model the proxy forwarded (a router may send another than was asked for): 0 other, 1 opus, 2 sonnet, 3 haiku, 4 fable, 5 mythos, 6 gpt, 7 gemini. |
 | `harness` | The harness that sent the turn, from the same fixed list `client_usage` uses: 0 one outside the list, 1 none identified, then 2 aider, 3 anthropic_cli, 4 antigravity, 5 claude, 6 claude_code, 7 claude_vscode, 8 codex, 9 copilot, 10 cursor, 11 droid, 12 grok_build, 13 omp, 14 openclaw, 15 opencode, 16 strands, 17 zed. |
 | `stop` | Stop reason: 0 unknown, 1 end_turn, 2 tool_use, 3 max_tokens, 4 stop_sequence, 5 pause_turn, 6 refusal, 7 other. |
 | `kind` | 0 served from the response cache (never sampled: those turns are in `skipped`), 1 upstream 5xx, 2 4xx, 3 passed through, 4 compression saved nothing, 5 compression saved tokens, 6 nothing to compress. |
