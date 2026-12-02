@@ -86,6 +86,12 @@ updates:
     ignore:
       - dependency-name: "typescript"
         versions: [">=7.0.0 <8.0.0"]
+      # tar 8 breaks pacote extraction (OpenCode dev tree) and OpenClaw's
+      # tar.list stream reader (wrap E2E). Tar 7.5.22 stays pinned under the
+      # time-boxed audit exceptions in npm-audit-exceptions.json; this also
+      # stops security-update PRs that would move it. Recheck by 2026-12-15.
+      - dependency-name: "tar"
+        versions: [">=8.0.0"]
     groups:
       npm-minor-patch:
         update-types:
@@ -101,6 +107,13 @@ updates:
     commit-message:
       prefix: "deps"
     open-pull-requests-limit: 5
+    ignore:
+      # tar 8 breaks pacote extraction (OpenCode dev tree) and OpenClaw's
+      # tar.list stream reader (wrap E2E). Tar 7.5.22 stays pinned under the
+      # time-boxed audit exceptions in npm-audit-exceptions.json; this also
+      # stops security-update PRs that would move it. Recheck by 2026-12-15.
+      - dependency-name: "tar"
+        versions: [">=8.0.0"]
     groups:
       npm-minor-patch:
         update-types:

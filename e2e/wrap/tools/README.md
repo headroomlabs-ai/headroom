@@ -81,7 +81,18 @@ clean. The inspected consumers use asynchronous extraction, outside the
 affected synchronous-stream API. This is a scoped exposure assessment and
 temporary risk acceptance, not a patched tar claim.
 
-From the repository root, run the existing CI checker against its 17 boundary
+On 2026-12-02 the maintainer widened that approval to every tar advisory:
+all tar advisories published that day are fixed only in tar 8 (one also in
+7.5.24, which the rest still affect), and tar 8.0.5 still fails this harness's
+OpenClaw `tar.list` stream test and pacote extraction. The `tooling_tar` entry
+in `npm-audit-exceptions.json` therefore accepts any advisory on the package
+named tar, but only at exactly 7.5.22, only at this harness's `node_modules/tar`
+and npm's bundled `node_modules/npm/node_modules/tar` (and OpenCode's dev-only
+`node_modules/tar`), and only until the same hard 2026-12-15 cutoff. Dependabot
+ignores tar 8 for these directories so that security updates cannot open PRs
+that break those consumers.
+
+From the repository root, run the existing CI checker against its 22 boundary
 fixtures with .NET 10 and Python (no NuGet packages):
 
 ```sh
