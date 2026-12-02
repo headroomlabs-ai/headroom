@@ -5,8 +5,10 @@ import logging
 import os
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+import click
 import pytest
 
 from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
@@ -50,6 +52,22 @@ def test_save_and_load_manifest_round_trip(monkeypatch, tmp_path: Path) -> None:
     assert loaded.profile == "default"
     assert loaded.mutations[0].kind == "shell-block"
     assert loaded.artifacts[0].kind == "script"
+
+
+def test_save_manifest_rejects_trailing_dot_profile_that_aliases_another(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_manifest(_manifest())
+
+    # On Windows "default." is the "default" directory, so saving it would overwrite
+    # the existing manifest (including base_env); the name must be refused up front.
+    with pytest.raises(click.ClickException, match="Invalid profile name"):
+        save_manifest(replace(_manifest(), profile="default.", port=1))
+
+    kept = load_manifest("default")
+    assert kept is not None
+    assert kept.port == 8787
 
 
 def test_load_manifest_raises_manifest_error_on_corrupt_payload(

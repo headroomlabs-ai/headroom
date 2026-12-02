@@ -16,6 +16,16 @@ def test_validate_profile_name_accepts_and_rejects_values() -> None:
             install_paths.validate_profile_name(value)
 
 
+def test_validate_profile_name_rejects_trailing_dot() -> None:
+    # Windows strips a trailing dot, so "demo." and "demo.." name the "demo" directory.
+    for value in ("demo.", "demo..", "a.b."):
+        with pytest.raises(click.ClickException, match="Invalid profile name"):
+            install_paths.validate_profile_name(value)
+
+    for value in (".hidden", "a.b", "demo-1_2"):
+        assert install_paths.validate_profile_name(value) == value
+
+
 def test_profile_and_artifact_paths(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("headroom.install.paths._paths.deploy_root", lambda: tmp_path / "deploy")
 

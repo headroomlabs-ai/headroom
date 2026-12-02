@@ -15,7 +15,8 @@ from headroom import paths as _paths
 
 logger = logging.getLogger(__name__)
 
-_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# No trailing dot: Windows drops it, so "demo." would address the "demo" directory.
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]*[A-Za-z0-9_-]$")
 
 # A deployment profile directory holds secrets. `headroom install --env
 # KEY=VALUE` is the supported way to give a supervised proxy a provider API key
@@ -99,7 +100,7 @@ def chmod_owner_only(path: Path, mode: int) -> bool:
 def validate_profile_name(profile: str) -> str:
     """Validate and normalize a deployment profile name."""
 
-    if profile in {".", ".."} or not _PROFILE_RE.fullmatch(profile):
+    if not _PROFILE_RE.fullmatch(profile):
         raise click.ClickException(f"Invalid profile name '{profile}'")
     return profile
 
