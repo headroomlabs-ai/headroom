@@ -165,7 +165,9 @@ ENDPOINTS = ("other", "anthropic", "bedrock", "vertex", "openai", "azure")
 # order: response cache, upstream 5xx, upstream 4xx, passthrough, compressed
 # to no effect, compressed, none of these.
 TURN_KINDS = "cfepzso"
-_FAILED_KINDS = TURN_KINDS[1:3]
+# The kinds of a request the provider refused or failed. A tuple, not a
+# slice of the string: an unknown kind is "", which is `in` any string.
+_FAILED_KINDS = tuple(TURN_KINDS[1:3])
 _RETRIEVE = TOOL_CATEGORIES.index("retrieve")
 # `tool` row value for a turn whose calls span more than one category. Fixed,
 # and out of the list's reach: the list can grow without changing its meaning.

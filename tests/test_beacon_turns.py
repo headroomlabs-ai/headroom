@@ -584,3 +584,68 @@ def test_conversations_that_open_with_the_same_prompt_keep_their_own_histories()
 
     emit(*(turn((1, 50 + index, 60 + index), 1) for index in range(3 * T.MAX_BRANCHES)))
     assert len(T._conversation("c1").tails) == T.MAX_BRANCHES
+
+
+# ---------------------------------------------------------------------------
+# sequences driven straight through the module
+# ---------------------------------------------------------------------------
+
+
+def _sequence(*steps):
+    """Run `steps` against one conversation and return its statistics."""
+    T.reset_conversations()
+    stats = T.TurnStats()
+    for step in steps:
+        step(stats)
+    return stats
+
+
+def _fold(now, **observed):
+    outcome = {"cache_read_tokens": 0, "total_latency_ms": 0.0}
+
+    def step(stats):
+        T.fold_turn(
+            stats,
+            TurnObservation(**observed),
+            conversation="c",
+            now=now,
+            kind="p",
+            harness="",
+            get=lambda name, default=None: outcome.get(name, default),
+        )
+
+    return step
+
+
+def _skip(now, **how):
+    return lambda stats: T.skip_turn(stats, conversation="c", now=now, **how)
+
+
+def test_a_first_turn_answered_from_the_response_cache_gives_the_next_no_gap():
+    """The provider has not seen the conversation yet, so there is nothing to
+    time the next turn from: no gap, no gap ratio, no shared gap."""
+    stats = _sequence(
+        _skip(10_000.0, by_design=True, kind="c"),
+        _fold(10_020.0, ttl="5m", model="a", system_digest=1),
+    )
+
+    assert sum(stats.gap_hits) + sum(stats.gap_misses) == 0
+    assert stats.gap_ratio == [[0] * 6, [0] * 6, [0] * 6]
+    assert sum(stats.shared_hits) + sum(stats.shared_misses) == 0
+    assert stats.cold[T.COLD_EVENTS.index("first_turn")] == 1
+    assert stats.payload()["rows"]["data"][0].split(".")[T.ROW_FIELDS.index("gap")] == "0"
+
+
+def test_a_model_switch_after_a_dropped_capture_is_not_an_early_eviction():
+    """What the dropped turn was sent with is not known, so the turn after it
+    reports no cold event, and its miss is not an early eviction either."""
+    stats = _sequence(
+        _fold(10_000.0, ttl="5m", model="a"),
+        _skip(10_010.0),
+        _fold(10_020.0, ttl="5m", model="b"),
+    )
+
+    assert stats.dropped == 1
+    assert stats.gap_ratio[1] == [1, 0, 0, 0, 0, 0], "the miss is still counted"
+    assert stats.gap_ratio[2] == [0] * 6, "but not as early"
+    assert stats.cold == [1, 1, 0, 0, 0, 0, 0], "first_turn, then no event"
