@@ -823,6 +823,113 @@ def test_literal_percent_prefix_projects_stay_apart_from_request_to_ledger(tmp_p
     assert [event["dims"]["project"] for event in events] == names
 
 
+def test_replayed_and_novel_savings_book_under_the_request_labels(tmp_path, monkeypatch):
+    """A later turn's removal is part new, part replayed from an earlier turn.
+
+    Both shares book under the request's labels (bound and late-discovered),
+    the replayed share reaches the metrics while those labels are booked, and
+    the booking scope is gone once the outcome is recorded.
+    """
+    import headroom.observability.metrics as otel_metrics
+    from headroom.proxy import attribution
+    from headroom.proxy.attribution import get_current_attribution
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+    from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
+
+    monkeypatch.setenv("HEADROOM_ATTRIBUTION_DIMENSIONS", "default,host")
+    registered = []
+    monkeypatch.setattr(
+        otel_metrics, "register_otel_metric_attribute_provider", lambda p: registered.append(p) or p
+    )
+    monkeypatch.setattr(
+        otel_metrics, "unregister_otel_metric_attribute_provider", lambda p: registered.remove(p)
+    )
+    reset_conversation_savings()
+
+    def turn(index: int, removed: int) -> RequestOutcome:
+        # The client re-sends the whole conversation, so each turn reports the
+        # running total removed so far; the warm cache read the earlier turns.
+        return RequestOutcome(
+            request_id=f"turn-{index}",
+            provider="openai",
+            model="gpt-4o",
+            original_tokens=10_000,
+            optimized_tokens=10_000 - removed,
+            output_tokens=20,
+            tokens_saved=removed,
+            attempted_input_tokens=10_000,
+            provider_input_tokens=10_000 - removed,
+            cache_read_tokens=6_000,
+            uncached_input_tokens=10_000 - removed - 6_000,
+            project="late",
+            conversation_key="conv",
+            conversation_tokens_saved=removed,
+        )
+
+    try:
+        with _proxy_client(tmp_path, monkeypatch) as client:
+            # After startup, which installs the export the environment selects.
+            attribution.install_otel_attribution({"HEADROOM_OTEL_ATTRIBUTION": "host,project"})
+            proxy = client.app.state.proxy
+            record_request = proxy.metrics.record_request
+            seen = []
+
+            async def spy(**kwargs):
+                seen.append(
+                    (
+                        kwargs["tokens_saved"],
+                        kwargs["replayed_tokens_saved"],
+                        dict(kwargs["attribution"]),
+                        registered[0](),
+                    )
+                )
+                await record_request(**kwargs)
+
+            monkeypatch.setattr(proxy.metrics, "record_request", spy)
+            after = []
+
+            async def request_task():
+                set_current_attribution({"host": "studio"})
+                await emit_request_outcome(proxy, turn(1, 2_800))
+                await emit_request_outcome(proxy, turn(2, 3_000))
+                # Inside the same task: asyncio.run copies the context, so a
+                # leaked booking would not be visible outside it.
+                after.append(registered[0]())
+                after.append(dict(get_current_attribution()))
+
+            asyncio.run(request_task())
+            by_dim = client.get("/stats").json()["savings"]["by_dimension"]
+    finally:
+        attribution.install_otel_attribution({})
+        reset_conversation_savings()
+
+    labels = {"host": "studio", "project": "late"}
+    otel = {"headroom.attribution.host": "studio", "headroom.attribution.project": "late"}
+    # Turn 2 removed 3,000 tokens; 2,800 of them turn 1 had already removed.
+    assert seen == [(2_800, 0, labels, otel), (3_000, 2_800, labels, otel)]
+    assert after == [{"headroom.attribution.host": "studio"}, {"host": "studio"}]
+
+    # Every removed token books under each label, replayed ones included.
+    for dimension, label in labels.items():
+        assert by_dim[dimension][label]["requests"] == 2
+        assert by_dim[dimension][label]["tokens_saved"] == 5_800
+
+    events = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [event.get("saved_replayed", 0) for event in events] == [0, 2_800]
+    assert all(event["dims"] == labels for event in events)
+
+    report = savings_ledger.aggregate_savings(tmp_path / "events.jsonl", group_by=["host"])
+    (row,) = report.by_dimension["host"]
+    assert row["host"] == "studio"
+    assert row["tokens_saved"] == 5_800
+    # The replayed share is priced as the cache read it would have been, under
+    # the label exactly as in the total, and is not counted as new input.
+    assert row["cost_effective_usd"] == report.lifetime["cost_effective_usd"]
+    assert row["cost_effective_usd"] < row["cost_usd"]
+    assert row["new_input_savings_percent"] == report.lifetime["new_input_savings_percent"]
+    assert row["new_input_savings_percent"] == round(3_000 / (2_200 + 3_000) * 100, 1)
+
+
 def test_prefix_only_websocket_sessions_keep_the_resolved_project():
     """A prefix-only WS session keeps the project the middleware resolved.
 
