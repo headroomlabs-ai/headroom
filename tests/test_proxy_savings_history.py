@@ -102,6 +102,9 @@ def test_savings_tracker_helpers_normalize_inputs_and_paths(tmp_path, monkeypatc
         "cache_savings_usd": 0.0,
         "total_input_tokens": 0,
         "total_input_cost_usd": 0.0,
+        # Absent from the legacy tuple shape: 0 means "tier unknown".
+        "request_input_tokens": 0,
+        "request_cache_read_tokens": 0,
         "output_tokens_saved": 0,
         "output_tokens": 0,
         "output_savings_usd": 0.0,
@@ -188,6 +191,8 @@ def test_savings_tracker_sanitizes_legacy_state_and_applies_retention(tmp_path):
             "cache_savings_usd": 0.0,
             "total_input_tokens": 0,
             "total_input_cost_usd": 0.0,
+            "request_input_tokens": 0,
+            "request_cache_read_tokens": 0,
             "output_tokens_saved": 0,
             "output_tokens": 0,
             "output_savings_usd": 0.0,
