@@ -1886,12 +1886,16 @@ mod tests {
 
     /// Every block of a request shares the request's Kompress deadline: with
     /// a request that started longer ago than the deadline, no block may
-    /// start a fresh deadline and compress. Deterministic: the request start
-    /// is derived from the deadline the loaded instance actually enforces
-    /// (read once per process, so the test cannot pin it), not from
-    /// inference speed. Skips, saying why, where the check cannot run: no
-    /// model, a failed canary, the deadline disabled or too short for the
-    /// control, or the plain-text arm switched off.
+    /// start a fresh deadline and compress. Deterministic, whatever the
+    /// inference speed and ambient config:
+    /// - the expired start is derived from the deadline the loaded instance
+    ///   enforces (read once per process, so the test cannot pin it);
+    /// - the control starts an hour in the future, so its deadline cannot
+    ///   run out (`Instant::elapsed` saturates at zero), and the per-call
+    ///   time budget and slot waits, read on every call, are pinned off.
+    ///
+    /// Skips, saying why, where the check cannot run: no model, a failed
+    /// canary, the deadline disabled, or the plain-text arm switched off.
     #[cfg(feature = "ml")]
     #[test]
     fn blocks_of_an_expired_request_are_not_compressed() {
@@ -1906,14 +1910,27 @@ mod tests {
         let Some(deadline) = kompress_cached().and_then(Kompress::request_deadline) else {
             return skip("HEADROOM_COMPRESSION_DEADLINE_MS disables the request deadline");
         };
-        if deadline < std::time::Duration::from_secs(5) {
-            return skip("the request deadline is too short for the fresh-request control");
-        }
-        let Some(expired_start) =
-            Instant::now().checked_sub(deadline + std::time::Duration::from_secs(1))
-        else {
-            return skip("the request deadline reaches back before this process's clock");
+        let hour = std::time::Duration::from_secs(3600);
+        let (Some(expired_start), Some(unexpiring_start)) = (
+            Instant::now().checked_sub(deadline + std::time::Duration::from_secs(1)),
+            Instant::now().checked_add(hour),
+        ) else {
+            return skip("the request start falls outside this platform's clock range");
         };
+        // Per-call bounds: no time budget, no acquire timeout, and a slot wait
+        // far longer than any inference, so only the deadline decides.
+        let pinned = [
+            ("HEADROOM_KOMPRESS_TIME_BUDGET_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_ACQUIRE_TIMEOUT_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS", Some("3600000")),
+            ("HEADROOM_KOMPRESS_MUST_KEEP", None),
+        ];
+        for (name, value) in pinned {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
         let prose = |round: usize| {
             (0..60)
                 .map(|i| {
@@ -1942,14 +1959,17 @@ mod tests {
                 .count()
         };
 
-        // Control: the same request, started now, compresses both blocks, so
-        // the assertion below is not vacuous.
+        // Control: the same request with a deadline that cannot run out
+        // compresses both blocks, so the assertion below is not vacuous.
         let fresh =
-            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, Instant::now()).unwrap();
-        assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
-
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, unexpiring_start)
+                .unwrap();
         let expired =
             compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, expired_start).unwrap();
+        for (name, _) in pinned {
+            std::env::remove_var(name);
+        }
+        assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
         assert_eq!(
             compressed(&expired),
             0,
