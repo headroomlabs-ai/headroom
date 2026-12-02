@@ -441,6 +441,22 @@ if (dir) {
   full.routing = { decisions: 3, by_model: [{ model: 'claude-haiku-4-5', n: 3 }], min_prefix: 1024 };
   full.turns.miss = [{ reason: 'ttl_expiry', n: 1 }];
   full.turns.skipped = 3;
+  // The prompt-cache fields, until the client's sample carries them.
+  const layout = full.turns.rows.fields;
+  full.turns.rows.fields = layout.includes('pred_bucket') ? layout
+    : `${layout}.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size.pred_bucket`;
+  Object.assign(full.turns.hist, {
+    breakpoints: { edges: [1, 2, 3, 4], counts: [1, 0, 0, 0, 2] },
+    prefix_size: { edges: [1024, 4096], counts: [1, 0, 2] },
+  });
+  full.turns.ttl = [{ ttl: '5m', n: 2 }, { ttl: '1h', n: 1 }, { ttl: 'implicit', n: 1 }];
+  full.turns.gap_ratio = { edges: [0.5, 0.9, 1, 1.1, 2], hits: [1, 0, 0, 0, 0, 0],
+    misses: [0, 0, 0, 0, 0, 1], early: [0, 1, 0, 0, 0, 0] };
+  full.turns.shared_gap = { hits: [1, 0], misses: [0, 1] };
+  full.turns.read_ratio = { edges: [0.5, 0.95], counts: [1, 0, 0, 2] };
+  full.turns.cold = [{ event: 'first_turn', n: 1 }, { event: 'endpoint_changed', n: 1 }];
+  full.turns.endpoint = [{ endpoint: 'anthropic', n: 2 }, { endpoint: 'bedrock', n: 1 }];
+  full.turns.hour = [0, 1, 2, 0];
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
   const store = async (body, resource = resourceAttrs) => {
@@ -500,6 +516,11 @@ if (dir) {
   injected.turns.retrieval.by.push({ class: 'acme_customer_x', n: 1 });
   injected.turns.miss.push({ reason: 'acme_customer_x', n: 1 });
   injected.turns.stop.push({ reason: 'acme_customer_x', n: 1 });
+  injected.turns.ttl.push({ ttl: 'acme_customer_x', n: 1 });
+  injected.turns.cold.push({ event: 'acme_customer_x', n: 1 });
+  injected.turns.endpoint.push({ endpoint: 'acme.internal', n: 1 }, { endpoint: 'acme_gateway', n: 1 });
+  injected.turns.shared_gap.segment = '0f0f0f0f0f0f0f0f';           // a digest must not be stored
+  injected.turns.hour.push('2026-12-01T10:00:00Z');                // nor a timestamp
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
@@ -517,6 +538,9 @@ if (dir) {
   expected.turns.retrieval.by.push({ n: 1 });
   expected.turns.miss.push({ n: 1 });
   expected.turns.stop.push({ n: 1 });
+  expected.turns.ttl.push({ n: 1 });
+  expected.turns.cold.push({ n: 1 });
+  expected.turns.endpoint.push({ n: 1 }, { n: 1 });
   delete expected.turns.rows.fields;
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');
   assert.equal(badResource['headroom.stack'], undefined, 'non-scalar resource value stored');
