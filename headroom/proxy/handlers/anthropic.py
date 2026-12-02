@@ -1715,10 +1715,11 @@ class AnthropicHandlerMixin:
                 dialect="anthropic",
                 inbound=original_body_bytes,
                 model=model,
-                # Called by the read job, not here. The tenant is read now:
-                # it belongs to this request's context.
+                # Called by the read job, not here, on the client's bytes:
+                # trimming and injection below change `body`. The tenant is
+                # read now: it belongs to this request's context.
                 conversation=functools.partial(
-                    first_message_conversation, body, get_current_tenant_key()
+                    first_message_conversation, tenant=get_current_tenant_key()
                 ),
             )
             body_model = body.get("model")

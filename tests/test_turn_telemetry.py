@@ -941,9 +941,9 @@ def test_the_request_hook_never_names_the_conversation(beacon, monkeypatch):
     raw = json.dumps(body).encode()
     calls: list[str] = []
 
-    def name() -> str:
+    def name(arrived: Any) -> str:
         calls.append(threading.current_thread().name)
-        return turn_telemetry.first_message_conversation(body, "tenant")
+        return turn_telemetry.first_message_conversation(arrived, "tenant")
 
     def begin() -> dict[str, Any]:
         tags: dict[str, Any] = {}
@@ -1004,6 +1004,37 @@ def test_the_proxy_names_a_conversation_only_on_the_telemetry_thread(beacon, mon
     assert thread != threading.current_thread().name and "telemetry" in thread
     assert named == real({"messages": [first]}, "global")
     assert session_event()["turns"]["n"] == 1
+
+
+def test_a_conversation_keeps_its_name_when_the_proxy_trims_its_opening_message(
+    beacon, monkeypatch
+):
+    """The name comes from what the client sent, so a turn whose opening
+    message the proxy trimmed before forwarding is still the same
+    conversation."""
+    names: list[str] = []
+    real = turn_telemetry.first_message_conversation
+
+    def recording(body: Any, tenant: str) -> str:
+        names.append(real(body, tenant))
+        return names[-1]
+
+    monkeypatch.setattr(turn_telemetry, "first_message_conversation", recording)
+    provider = Provider()
+    client = proxy(provider)
+    headers = {**ANTHROPIC, "x-headroom-keep-last-turns": "1"}
+    messages: list[dict[str, Any]] = []
+    for turn in range(3):
+        if messages:
+            messages.append({"role": "assistant", "content": f"answer {turn}"})
+        messages.append({"role": "user", "content": f"question {turn}"})
+        body = {"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": messages}
+        assert client.post("/v1/messages", headers=headers, json=body).status_code == 200
+        turn_telemetry.drain()
+
+    # The proxy did trim the opening message from what it forwarded.
+    assert provider.sent[-1]["messages"][0] != messages[0]
+    assert len(names) == 3 and len(set(names)) == 1
 
 
 # ---------------------------------------------------------------------------

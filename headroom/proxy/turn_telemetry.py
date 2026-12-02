@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import itertools
+import json
 import logging
 import threading
 from collections.abc import Callable, Iterable, MutableMapping
@@ -175,11 +176,12 @@ class TurnCapture:
         inbound: bytes,
         family: str,
         model: str = "",
-        conversation: Callable[[], str | None] | None = None,
+        conversation: Callable[[Any], str | None] | None = None,
     ) -> None:
-        # Names the conversation this request belongs to, when the handler
-        # knows it apart from the key its outcome books savings under. Not
-        # called here: the read job calls it, off the request path.
+        # Names the conversation this request belongs to, from the client's
+        # body as it arrived, when the handler knows it apart from the key its
+        # outcome books savings under. Not called here: the read job calls
+        # it, off the request path.
         self._name = conversation
         # True until a body the reader takes is forwarded: the beacon counts
         # such a request as skipped, not as one it failed to describe.
@@ -320,10 +322,11 @@ def _read_request(
     inbound: bytes,
     outbound: bytes,
     dialect: str,
-    name: Callable[[], str | None] | None = None,
+    name: Callable[[Any], str | None] | None = None,
 ) -> dict[str, Any]:
     """Read both bodies, look up the strategy behind each marker, and name
-    the conversation with `name`.
+    the conversation with `name`, from the client's bytes: what the proxy
+    trimmed or injected before forwarding does not change the name.
 
     Runs on the telemetry thread. Raises ``ValueError`` for a body that cannot
     be read; the capture reports that as a turn it could not describe.
@@ -344,12 +347,8 @@ def _read_request(
             if cls != "unknown":
                 stored[marker] = cls
     raw["stored_classes"] = stored
-    try:
-        raw["conversation"] = name() if name is not None else None
-    except RuntimeError:
-        # The handler changed the body while it was being read here.
-        logger.debug("turn telemetry: conversation not named, body changed under the reader")
-        raw["conversation"] = None
+    # `turn_features` has parsed these bytes already, so they are JSON.
+    raw["conversation"] = name(json.loads(inbound)) if name is not None else None
     return raw
 
 
@@ -423,14 +422,15 @@ def begin_turn(
     dialect: str,
     inbound: bytes | None,
     model: Any,
-    conversation: Callable[[], str | None] | None = None,
+    conversation: Callable[[Any], str | None] | None = None,
 ) -> None:
     """Start capturing this request for the beacon. No-op when it is off.
 
     `dialect` is the wire format of the body: ``anthropic``, ``openai_chat`` or
     ``openai_responses``. `tags` is the request's tag dict, which carries the
     capture to the outcome funnel. `conversation` names the request's
-    conversation when the outcome's own key would not. It is not called here
+    conversation from `inbound`, parsed, when the outcome's own key would
+    not. It is not called here
     but by the job that reads the request, on the telemetry thread: this hook
     reads no message content, and a request that is never read is never named.
     """

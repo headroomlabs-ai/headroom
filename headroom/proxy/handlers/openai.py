@@ -6540,9 +6540,10 @@ class OpenAIHandlerMixin:
             inbound=original_body_bytes,
             model=model,
             # The outcome carries a conversation key only for a turn whose
-            # savings are booked against one.
+            # savings are booked against one. Called by the read job on the
+            # client's bytes.
             conversation=functools.partial(
-                turn_conversation_key, body, session_id=_responses_session_header(request.headers)
+                turn_conversation_key, session_id=_responses_session_header(request.headers)
             ),
         )
         client = classify_client(headers)
