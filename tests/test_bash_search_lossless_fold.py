@@ -215,26 +215,43 @@ def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, toke
     assert [c for c in clocks if c not in out] == []
 
 
-@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
-@pytest.mark.parametrize("command", ["grep record app.log", "cat app.log"])
-@pytest.mark.parametrize("row", _PREFIXED_CLOCKS.values(), ids=_PREFIXED_CLOCKS)
-def test_a_ready_kompress_that_keeps_every_word_does_not_displace_the_fold(
-    row, command, ccr, tokenizer, monkeypatch
-):
-    # With Kompress loaded, the relevance split sends the low-relevance records
-    # through it. A Kompress pass that keeps every word (here it drops only the
-    # final newline) saves less than the search fold, so the fold must ship.
-    from headroom.transforms import kompress_compressor as kc
+class _KeepEveryWordKompress:
+    """A loaded Kompress whose pass keeps every word: it drops only the final
+    newline of what it is given."""
 
-    def keep_every_word(self, content, *args, **kwargs):
+    def is_ready(self) -> bool:
+        return True
+
+    def is_loading(self) -> bool:
+        return False
+
+    def compress(self, content, *args, **kwargs):
+        from headroom.transforms.kompress_compressor import KompressResult
+
         kept = content.rstrip("\n")
-        return kc.KompressResult(kept, content, len(content), len(kept), 1.0)
+        return KompressResult(kept, content, len(content), len(kept), 1.0)
 
-    monkeypatch.setattr(kc.KompressCompressor, "is_ready", lambda self: True)
-    monkeypatch.setattr(kc.KompressCompressor, "compress", keep_every_word)
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_a_relevance_split_weaker_than_the_fold_does_not_displace_it(ccr, tokenizer, monkeypatch):
+    # `cat` output goes through the strategy dispatch, where the relevance
+    # split sends the low-relevance records to Kompress. For these logfmt rows
+    # its candidate beats `compact_lossless` of the block, which does not fold
+    # them, but saves less than the search fold, so the fold must ship.
+    row = _PREFIXED_CLOCKS["logfmt-iso"]
+    candidates: list[str | None] = []
+    split = ContentRouter._relevance_split_compress
+
+    def spy(self, content, kind, query):
+        candidates.append(split(self, content, kind, query))
+        return candidates[-1]
+
+    monkeypatch.setattr(ContentRouter, "_get_kompress", lambda self: _KeepEveryWordKompress())
+    monkeypatch.setattr(ContentRouter, "_relevance_split_compress", spy)
     clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
     text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
-    out, transforms = _route(command, text, ccr, tokenizer)
+    out, transforms = _route("cat app.log", text, ccr, tokenizer)
+    assert [c for c in candidates if c is not None], "no split candidate was made"
     assert any(t.endswith(":lossless_search") for t in transforms), transforms
     assert search_unheading(out, clocks=True) == text
 
