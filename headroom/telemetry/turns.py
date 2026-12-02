@@ -145,6 +145,22 @@ FOLD_CLASSES = (
     "rewritten",
 )
 CACHE_MISS_REASONS = ("none", "ttl_expiry", "prefix_change", "unknown")
+# How long a request asked the provider to keep its prompt cache: by the last
+# `cache_control` breakpoint, or `implicit` where the provider caches without
+# being asked.
+TTL_CLASSES = ("none", "5m", "1h", "other", "implicit")
+# Why a turn could not have found a warm cache, most decisive first.
+COLD_EVENTS = (
+    "none",
+    "first_turn",
+    "model_switch",
+    "tools_changed",
+    "system_changed",
+    "history_rewritten",
+    "endpoint_changed",
+)
+# The kind of provider endpoint a request was forwarded to.
+ENDPOINTS = ("other", "anthropic", "bedrock", "vertex", "openai", "azure")
 # Turn kinds, as `_turn_kind` in session.py assigns them and in its priority
 # order: response cache, upstream 5xx, upstream 4xx, passthrough, compressed
 # to no effect, compressed, none of these.
@@ -184,7 +200,7 @@ ROW_FIELDS = (
     "harness",  # e: HARNESSES
     "stop",  # e: STOP_REASONS
     "kind",  # e: TURN_KINDS
-    "gap",  # 0 first turn of the conversation, else 1 + index into GAP_EDGES_S
+    "gap",  # 0 first turn of the conversation, else 1 + index into TURN_GAP_EDGES_S
     "miss",  # e: CACHE_MISS_REASONS
     "uncached",  # b: provider-reported uncached input tokens
     "cache_read",  # b
@@ -213,6 +229,14 @@ ROW_FIELDS = (
     "ttfb",  # b: milliseconds to the first upstream byte, 0 when unmeasured
     "total",  # b: total request milliseconds
     "flags",  # 1 forwarded body compared, 2 retrieval served by the proxy, 4 lag known
+    "ttl",  # e: TTL_CLASSES
+    "gap_ratio",  # 0 unknown, else 1 + index into GAP_RATIO_EDGES of gap / cache lifetime
+    "shared_gap",  # 0 none, else 1 + index into TURN_GAP_EDGES_S, see `shared_gap`
+    "read_ratio",  # 0 nothing expected, 1 none read, else 2 + index into READ_RATIO_EDGES
+    "cold_event",  # e: COLD_EVENTS
+    "endpoint",  # e: ENDPOINTS
+    "prefix_size",  # b: tokens the proxy expected the provider to have cached
+    "pred_bucket",  # reserved for a predicted cache state; always 0
 )
 FLAG_COMPARED = 1
 FLAG_SERVER_RETRIEVAL = 2
@@ -224,6 +248,16 @@ FLAG_LAG_KNOWN = 4
 # measurement. Edges bracket the two published Anthropic TTLs (5m, 1h). The
 # session reports it over all its turns, this module per conversation.
 GAP_EDGES_S: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0, 600.0, 1_800.0)
+# The same for turns, with edges either side of the one-hour lifetime, where
+# the session-level histogram has a single open bucket.
+TURN_GAP_EDGES_S: tuple[float, ...] = (*GAP_EDGES_S, 3_300.0, 3_900.0, 7_200.0)
+# Idle gap over the cache lifetime the request asked for. Under 1 the cache
+# should still be warm; the edges are tight around 1, where it is decided.
+GAP_RATIO_EDGES: tuple[float, ...] = (0.5, 0.9, 1.0, 1.1, 2.0)
+# Cached tokens read over the tokens the proxy expected to be cached. Tells a
+# partial hit (the system prompt warm, the history cold) from a full miss.
+READ_RATIO_EDGES: tuple[float, ...] = (0.5, 0.95)
+_TTL_SECONDS = {"5m": 300, "1h": 3_600}
 _COUNT_EDGES: tuple[float, ...] = (1, 2, 3, 4, 6, 8, 16)
 _HIST_EDGES: dict[str, tuple[float, ...]] = {
     # Tool calls in the assistant turn a request answers. Bucket 0 is the turns
@@ -231,6 +265,10 @@ _HIST_EDGES: dict[str, tuple[float, ...]] = {
     "tool_calls": _COUNT_EDGES,
     # Tool results that arrived with the request.
     "new_results": _COUNT_EDGES,
+    # `cache_control` breakpoints in the forwarded request.
+    "breakpoints": (1, 2, 3, 4),
+    # Tokens the proxy expected to be cached, over the turns it expected any.
+    "prefix_size": (1_024, 4_096, 16_384, 65_536, 262_144),
 }
 # Turns between a marker and its retrieval. Bucket 0 is a retrieval asked for
 # by the response to the very request that carried the marker.
@@ -244,6 +282,7 @@ MAX_RETRIEVAL_ROWS = 16
 MAX_CONVERSATIONS = 256
 MAX_MARKERS = 512
 MAX_COUNTED_RETRIEVALS = 64
+MAX_SEGMENTS = 512
 
 _BITS_CAP = 40
 _LAG_CAP = 62
@@ -337,6 +376,23 @@ class TurnObservation:
     # alongside) per retrieval the proxy served while answering this request.
     server_retrievals: list[tuple[str, str, int]] = field(default_factory=list)
     cache_miss: str = "none"
+    # `cache_control` breakpoints in the forwarded request, and TTL_CLASSES.
+    breakpoints: int = 0
+    ttl: str = "none"
+    # ENDPOINTS.
+    endpoint: str = "other"
+    # Tokens the proxy expected the provider to have cached, and the cache
+    # lifetime in seconds it assumed; None and 0 when it had no expectation.
+    expected_cached: int | None = None
+    cache_ttl_s: int = 0
+    # The forwarded history no longer extends what the last turn sent.
+    history_rewritten: bool = False
+    # The model, and digests of the system prompt and of the tool definitions
+    # (0 for none). They tell one turn's segment from another's: match on
+    # them, never export them.
+    model: str = ""
+    system_digest: int = 0
+    tools_digest: int = 0
 
 
 @dataclass
@@ -348,17 +404,56 @@ class _Conversation:
     # (assistant position, marker hash) of retrievals already counted, so a
     # request the client sends twice does not count its retrieval twice.
     counted: dict[tuple[int, str], None] = field(default_factory=dict)
+    # What the last described turn was sent with, to tell what changed.
+    model: str = ""
+    endpoint: str = ""
+    system_digest: int = 0
+    tools_digest: int = 0
 
 
 # Conversation key -> state, least recently used first.
 _conversations: dict[str, _Conversation] = {}
+# (model, system digest, tools digest) -> when a request last carried that
+# segment, in any conversation. Least recently used first. In memory only.
+_segments: dict[tuple[str, int, int], float] = {}
 _conversations_lock = threading.Lock()
 
 
 def reset_conversations() -> None:
-    """Forget every conversation. For tests."""
+    """Forget every conversation and segment. For tests."""
     with _conversations_lock:
         _conversations.clear()
+        _segments.clear()
+
+
+def _touch_segment(observation: TurnObservation, arrived: float, now: float) -> float | None:
+    """Seconds this turn's segment sat idle before it, or None when unseen.
+
+    The segment is the system prompt and tools under one model, whichever
+    conversation sent them: a provider's cache is shared the same way.
+    """
+    if not (observation.system_digest or observation.tools_digest):
+        return None
+    key = (observation.model, observation.system_digest, observation.tools_digest)
+    with _conversations_lock:
+        last = _segments.get(key)
+        remember_bounded(_segments, key, now, MAX_SEGMENTS)
+    return None if last is None else max(arrived - last, 0.0)
+
+
+def _cold_event(state: _Conversation, observation: TurnObservation) -> str:
+    """Why this turn could not have found the conversation's cache warm."""
+    if state.turn == 0:
+        return "first_turn"
+    if observation.endpoint != state.endpoint:
+        return "endpoint_changed"
+    if observation.model != state.model:
+        return "model_switch"
+    if observation.tools_digest != state.tools_digest:
+        return "tools_changed"
+    if observation.system_digest != state.system_digest:
+        return "system_changed"
+    return "history_rewritten" if observation.history_rewritten else "none"
 
 
 def _conversation(key: str | None) -> _Conversation:
@@ -446,8 +541,20 @@ class TurnStats:
     server_retrievals: int = 0
     # FOLD_CLASSES index -> [retrievals, rode along, lag unknown, *lag buckets]
     retrieved: dict[int, list[int]] = field(default_factory=dict)
-    gap_hits: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
-    gap_misses: list[int] = field(default_factory=lambda: [0] * (len(GAP_EDGES_S) + 1))
+    gap_hits: list[int] = field(default_factory=lambda: [0] * (len(TURN_GAP_EDGES_S) + 1))
+    gap_misses: list[int] = field(default_factory=lambda: [0] * (len(TURN_GAP_EDGES_S) + 1))
+    shared_hits: list[int] = field(default_factory=lambda: [0] * (len(TURN_GAP_EDGES_S) + 1))
+    shared_misses: list[int] = field(default_factory=lambda: [0] * (len(TURN_GAP_EDGES_S) + 1))
+    # By GAP_RATIO_EDGES bucket: [hits, misses, early evictions].
+    gap_ratio: list[list[int]] = field(
+        default_factory=lambda: [[0] * (len(GAP_RATIO_EDGES) + 1) for _ in range(3)]
+    )
+    # [none read, then by READ_RATIO_EDGES bucket]
+    read_ratio: list[int] = field(default_factory=lambda: [0] * (len(READ_RATIO_EDGES) + 2))
+    ttl: list[int] = field(default_factory=lambda: [0] * len(TTL_CLASSES))
+    cold: list[int] = field(default_factory=lambda: [0] * len(COLD_EVENTS))
+    endpoint: list[int] = field(default_factory=lambda: [0] * len(ENDPOINTS))
+    hour: list[int] = field(default_factory=lambda: [0] * 4)
     miss: list[int] = field(default_factory=lambda: [0] * len(CACHE_MISS_REASONS))
     stop: list[int] = field(default_factory=lambda: [0] * len(STOP_REASONS))
     rows: _Reservoir = field(default_factory=lambda: _Reservoir(MAX_ROWS))
@@ -527,10 +634,44 @@ class TurnStats:
             # but per conversation: a session interleaves conversations, so
             # its gaps are shorter than any one conversation's.
             "gap": {
-                "edges_s": list(GAP_EDGES_S),
+                "edges_s": list(TURN_GAP_EDGES_S),
                 "hits": list(self.gap_hits),
                 "misses": list(self.gap_misses),
             },
+            # What follows is for estimating whether a provider's prompt cache
+            # is still warm. Turns by the cache lifetime the request asked for.
+            "ttl": [
+                {"ttl": TTL_CLASSES[index], "n": count}
+                for index, count in enumerate(self.ttl)
+                if count
+            ],
+            # Idle gap over that lifetime. `early` is the misses the proxy
+            # could not explain: a stable prefix, inside the lifetime.
+            "gap_ratio": {
+                "edges": list(GAP_RATIO_EDGES),
+                "hits": list(self.gap_ratio[0]),
+                "misses": list(self.gap_ratio[1]),
+                "early": list(self.gap_ratio[2]),
+            },
+            # Like `gap`, over the same edges, but since ANY conversation
+            # through this proxy last sent the same system prompt and tools.
+            "shared_gap": {"hits": list(self.shared_hits), "misses": list(self.shared_misses)},
+            # Cached tokens read over the tokens expected to be cached, for
+            # turns with an expectation: none, then by `edges`.
+            "read_ratio": {"edges": list(READ_RATIO_EDGES), "counts": list(self.read_ratio)},
+            "cold": [
+                {"event": COLD_EVENTS[index], "n": count}
+                for index, count in enumerate(self.cold)
+                if count and index
+            ],
+            "endpoint": [
+                {"endpoint": ENDPOINTS[index], "n": count}
+                for index, count in enumerate(self.endpoint)
+                if count
+            ],
+            # Turns by quarter of the UTC day (00-06, 06-12, 12-18, 18-24),
+            # for load-related eviction. The only clock reading in the section.
+            "hour": list(self.hour),
             "miss": [
                 {"reason": CACHE_MISS_REASONS[index], "n": count}
                 for index, count in enumerate(self.miss)
@@ -605,14 +746,18 @@ def fold_turn(
     # request arrived, so the request's own duration is not part of the gap.
     took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
     gap = max(now - took - state.last_seen, 0.0) if state.turn else None
+    cold = _index(COLD_EVENTS, _cold_event(state, observation))
+    shared = _touch_segment(observation, now - took, now)
     state.turn = turn
     state.last_seen = now
+    state.model, state.endpoint = observation.model, observation.endpoint
+    state.system_digest, state.tools_digest = observation.system_digest, observation.tools_digest
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):
         stats.context[index] += max(int(tokens), 0)
-    stats.hists["tool_calls"][bucket(_COUNT_EDGES, observation.tool_calls)] += 1
-    stats.hists["new_results"][bucket(_COUNT_EDGES, observation.new_results)] += 1
+    stats.hists["tool_calls"][bucket(_HIST_EDGES["tool_calls"], observation.tool_calls)] += 1
+    stats.hists["new_results"][bucket(_HIST_EDGES["new_results"], observation.new_results)] += 1
     used = [
         (index, count)
         for index, count in enumerate(observation.tool_categories[: len(TOOL_CATEGORIES)])
@@ -679,12 +824,35 @@ def fold_turn(
 
     # -- cache and stop -----------------------------------------------------
     cache_read = int(get("cache_read_tokens") or 0)
+    hit = cache_read > 0
     if gap is not None:
-        idle = bucket(GAP_EDGES_S, gap)
-        if cache_read > 0:
-            stats.gap_hits[idle] += 1
-        else:
-            stats.gap_misses[idle] += 1
+        idle = bucket(TURN_GAP_EDGES_S, gap)
+        (stats.gap_hits if hit else stats.gap_misses)[idle] += 1
+    if shared is not None:
+        idle = bucket(TURN_GAP_EDGES_S, shared)
+        (stats.shared_hits if hit else stats.shared_misses)[idle] += 1
+    ttl = _index(TTL_CLASSES, observation.ttl)
+    stats.ttl[ttl] += 1
+    stats.hists["breakpoints"][bucket(_HIST_EDGES["breakpoints"], observation.breakpoints)] += 1
+    # The lifetime the request asked for; where the provider decides, the one
+    # the proxy's own tracker assumes.
+    lifetime = _TTL_SECONDS.get(observation.ttl) or max(observation.cache_ttl_s, 0)
+    gap_ratio = 0
+    if gap is not None and lifetime:
+        gap_ratio = 1 + bucket(GAP_RATIO_EDGES, gap / lifetime)
+        stats.gap_ratio[0 if hit else 1][gap_ratio - 1] += 1
+        if not hit and observation.cache_miss == "unknown":
+            stats.gap_ratio[2][gap_ratio - 1] += 1
+    expected = max(observation.expected_cached or 0, 0)
+    read_ratio = 0
+    if expected:
+        read_ratio = 2 + bucket(READ_RATIO_EDGES, cache_read / expected) if hit else 1
+        stats.read_ratio[read_ratio - 1] += 1
+        stats.hists["prefix_size"][bucket(_HIST_EDGES["prefix_size"], expected)] += 1
+    stats.cold[cold] += 1
+    endpoint = _index(ENDPOINTS, observation.endpoint)
+    stats.endpoint[endpoint] += 1
+    stats.hour[int(now // 3_600) % 24 // 6] += 1
     miss = _index(CACHE_MISS_REASONS, observation.cache_miss)
     stats.miss[miss] += 1
     stop = _index(STOP_REASONS, _stop_slug(get("stop_reason", None)))
@@ -705,7 +873,7 @@ def fold_turn(
             _index(HARNESSES, harness),
             stop,
             _index(TURN_KINDS, kind),
-            0 if gap is None else 1 + bucket(GAP_EDGES_S, gap),
+            0 if gap is None else 1 + bucket(TURN_GAP_EDGES_S, gap),
             miss,
             _bits(get("uncached_input_tokens")),
             _bits(cache_read),
@@ -728,6 +896,14 @@ def fold_turn(
             _bits(get("ttfb_ms", 0.0)),
             _bits(get("total_latency_ms", 0.0)),
             flags,
+            ttl,
+            gap_ratio,
+            0 if shared is None else 1 + bucket(TURN_GAP_EDGES_S, shared),
+            read_ratio,
+            cold,
+            endpoint,
+            _bits(expected),
+            0,
         )
     )
     stats.rows.offer(row)

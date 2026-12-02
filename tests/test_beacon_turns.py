@@ -130,6 +130,12 @@ def test_the_closed_lists_keep_their_order():
         "unknown", "passthrough", "lossless", "terminal_cleanup", "lossy_retrievable",
         "ccr_backed", "lossy", "rewritten",
     )  # fmt: skip
+    assert T.TTL_CLASSES[:5] == ("none", "5m", "1h", "other", "implicit")
+    assert T.COLD_EVENTS[:7] == (
+        "none", "first_turn", "model_switch", "tools_changed", "system_changed",
+        "history_rewritten", "endpoint_changed",
+    )  # fmt: skip
+    assert T.ENDPOINTS[:6] == ("other", "anthropic", "bedrock", "vertex", "openai", "azure")
     assert T.MODEL_FAMILIES[:8] == (
         "other", "opus", "sonnet", "haiku", "fable", "mythos", "gpt", "gemini",
     )  # fmt: skip
@@ -203,7 +209,7 @@ def test_the_idle_gap_does_not_include_the_request_that_ended_it():
         step=65.0,
     )
 
-    assert payload["turns"]["gap"]["hits"] == [1, 0, 0, 0, 0, 0, 0]
+    assert payload["turns"]["gap"]["hits"] == [1, *[0] * 9]
 
 
 def test_the_conversation_the_proxy_names_wins_over_the_outcomes_key():
@@ -230,7 +236,7 @@ def test_a_response_cache_hit_does_not_restart_the_prompt_caches_idle_clock():
         step=20.0,
     )
 
-    assert payload["turns"]["gap"]["hits"] == [0, 1, 0, 0, 0, 0, 0]  # 40 s, not 20
+    assert payload["turns"]["gap"]["hits"] == [0, 1, *[0] * 8]  # 40 s, not 20
 
 
 def test_the_worker_accepts_exactly_the_names_the_client_can_send():
@@ -250,6 +256,167 @@ def test_the_worker_accepts_exactly_the_names_the_client_can_send():
     assert names("TURN_FOLD") == set(T.FOLD_CLASSES)
     assert names("TURN_MISS") == set(T.CACHE_MISS_REASONS)
     assert names("TURN_STOP") == set(T.STOP_REASONS)
+    assert set(
+        re.search(r"const TURN_TTL = /\^\(\?:([a-z0-9_|]+)\)\$/;", worker).group(1).split("|")
+    ) == set(T.TTL_CLASSES)
+    assert names("TURN_COLD") == set(T.COLD_EVENTS)
+    assert names("TURN_ENDPOINT") == set(T.ENDPOINTS)
     layouts = re.search(r"const TURN_ROW_LAYOUTS = \[(.*?)\n\];", worker, re.S)
     assert layouts, "TURN_ROW_LAYOUTS not found in worker.js"
     assert "".join(re.findall(r"'([a-z_.]+)'", layouts.group(1))) == ".".join(T.ROW_FIELDS)
+
+
+# ---------------------------------------------------------------------------
+# what a prompt-cache estimator needs
+# ---------------------------------------------------------------------------
+
+
+def _rows(payload, name):
+    rows = payload["turns"]["rows"]
+    position = rows["fields"].split(".").index(name)
+    return sorted(int(row.split(".")[position]) for row in rows["data"])
+
+
+def test_turns_are_counted_by_the_cache_lifetime_and_breakpoints_they_asked_for():
+    payload = emit(
+        turn_outcome(TurnObservation(ttl="5m", breakpoints=2)),
+        turn_outcome(TurnObservation(ttl="1h", breakpoints=4)),
+        turn_outcome(TurnObservation(ttl="implicit")),
+        turn_outcome(TurnObservation(ttl="forever")),
+    )
+    turns = payload["turns"]
+
+    assert turns["ttl"] == [
+        {"ttl": "none", "n": 1},
+        {"ttl": "5m", "n": 1},
+        {"ttl": "1h", "n": 1},
+        {"ttl": "implicit", "n": 1},
+    ]
+    assert turns["hist"]["breakpoints"] == {"edges": [1, 2, 3, 4], "counts": [2, 0, 1, 0, 1]}
+    assert _rows(payload, "ttl") == [0, 1, 2, 4]
+
+
+def test_the_idle_gap_is_reported_against_the_cache_lifetime_with_early_evictions():
+    """300 idle seconds are a whole five-minute lifetime and a twelfth of a
+    one-hour one. A miss the proxy cannot explain is an early eviction."""
+
+    def third_turn(ttl, cache_read_tokens=0, **observed):
+        quiet = {"total_latency_ms": 0.0, "cache_read_tokens": cache_read_tokens}
+        T.reset_conversations()
+        return emit(
+            turn_outcome(TurnObservation(ttl=ttl)),
+            turn_outcome(TurnObservation(ttl="5m"), conversation="other"),
+            turn_outcome(TurnObservation(ttl=ttl, **observed), **quiet),
+            step=150.0,
+        )
+
+    hour = third_turn("1h", cache_read_tokens=9)
+    five = third_turn("5m")
+    early = third_turn("1h", cache_miss="unknown")
+    implicit = third_turn("implicit", cache_ttl_s=600)
+    unknown = third_turn("none")
+
+    assert hour["turns"]["gap_ratio"]["edges"] == [0.5, 0.9, 1.0, 1.1, 2.0]
+    assert hour["turns"]["gap_ratio"]["hits"] == [1, 0, 0, 0, 0, 0]
+    assert five["turns"]["gap_ratio"]["misses"] == [0, 0, 0, 1, 0, 0]
+    assert early["turns"]["gap_ratio"]["early"] == [1, 0, 0, 0, 0, 0]
+    assert five["turns"]["gap_ratio"]["early"] == [0] * 6
+    assert implicit["turns"]["gap_ratio"]["misses"] == [0, 1, 0, 0, 0, 0]
+    assert sum(sum(unknown["turns"]["gap_ratio"][key]) for key in ("hits", "misses")) == 0
+    assert (_rows(hour, "gap_ratio"), _rows(five, "gap_ratio")) == ([0, 0, 1], [0, 0, 4])
+
+
+def test_the_gap_has_edges_either_side_of_the_one_hour_lifetime():
+    """An hour and a few minutes idle is past a one-hour cache; just under an
+    hour is not. One open bucket above 30 minutes could not tell them apart."""
+
+    def idle(seconds):
+        quiet = {"total_latency_ms": 0.0, "cache_read_tokens": 0}
+        T.reset_conversations()
+        return emit(
+            turn_outcome(TurnObservation()),
+            turn_outcome(TurnObservation(), **quiet),
+            step=seconds,
+        )["turns"]["gap"]
+
+    assert idle(3_500.0)["edges_s"][-3:] == [3_300.0, 3_900.0, 7_200.0]
+    assert idle(3_200.0)["misses"].index(1) == 6
+    assert idle(3_500.0)["misses"].index(1) == 7
+    assert idle(4_000.0)["misses"].index(1) == 8
+    assert idle(9_000.0)["misses"].index(1) == 9
+
+
+def test_the_shared_gap_runs_from_any_conversation_that_sent_the_same_segment():
+    """Two conversations with the same model, system prompt and tools share
+    the provider's cache of them. A different system prompt does not."""
+    same = {"model": "m", "system_digest": 11, "tools_digest": 22}
+    payload = emit(
+        turn_outcome(TurnObservation(**same), conversation="a"),
+        turn_outcome(
+            TurnObservation(**same), conversation="b", cache_read_tokens=5, total_latency_ms=0.0
+        ),
+        turn_outcome(TurnObservation(**{**same, "system_digest": 12}), conversation="c"),
+        turn_outcome(TurnObservation(), conversation="d"),
+        step=45.0,
+    )
+    shared = payload["turns"]["shared_gap"]
+
+    assert shared["hits"] == [0, 1, *[0] * 8]
+    assert sum(shared["misses"]) == 0
+    assert _rows(payload, "shared_gap") == [0, 0, 0, 2]
+
+
+def test_a_partial_cache_read_is_told_from_a_full_one_and_from_none():
+    def read(tokens):
+        return turn_outcome(TurnObservation(expected_cached=10_000), cache_read_tokens=tokens)
+
+    payload = emit(read(0), read(2_000), read(8_000), read(9_900), turn_outcome(TurnObservation()))
+    turns = payload["turns"]
+
+    assert turns["read_ratio"] == {"edges": [0.5, 0.95], "counts": [1, 1, 1, 1]}
+    assert _rows(payload, "read_ratio") == [0, 1, 2, 3, 4]
+    assert turns["hist"]["prefix_size"]["counts"] == [0, 0, 4, 0, 0, 0]
+    assert _rows(payload, "prefix_size") == [0, 14, 14, 14, 14]
+
+
+def test_a_cold_turn_names_the_first_thing_that_changed():
+    base = {"model": "m", "endpoint": "anthropic", "system_digest": 1, "tools_digest": 2}
+
+    def turn(**changed):
+        return turn_outcome(TurnObservation(**{**base, **changed}))
+
+    payload = emit(
+        turn(),
+        turn(),
+        turn(endpoint="bedrock"),
+        turn(model="n"),
+        turn(tools_digest=3),
+        turn(system_digest=4),
+        turn(history_rewritten=True),
+    )
+    # Each change is measured against the turn before it, so undoing one is
+    # itself a change: the events after the first are of the kind just undone.
+    assert _rows(payload, "cold_event") == [0, 1, 2, 3, 4, 6, 6]
+    events = {row["event"]: row["n"] for row in payload["turns"]["cold"]}
+    assert events["first_turn"] == 1 and events["endpoint_changed"] == 2
+    assert "none" not in events
+
+
+def test_turns_are_counted_by_endpoint_kind_and_quarter_of_the_utc_day():
+    payload = emit(
+        turn_outcome(TurnObservation(endpoint="anthropic")),
+        turn_outcome(TurnObservation(endpoint="bedrock")),
+        turn_outcome(TurnObservation(endpoint="acme.internal")),
+        start=7 * 3_600.0,
+    )
+    turns = payload["turns"]
+
+    assert turns["endpoint"] == [
+        {"endpoint": "other", "n": 1},
+        {"endpoint": "anthropic", "n": 1},
+        {"endpoint": "bedrock", "n": 1},
+    ]
+    assert turns["hour"] == [0, 3, 0, 0]
+    assert emit(turn_outcome(TurnObservation()), start=23 * 3_600.0)["turns"]["hour"][3] == 1
+    assert _rows(payload, "endpoint") == [0, 1, 2]
+    assert _rows(payload, "pred_bucket") == [0, 0, 0]
