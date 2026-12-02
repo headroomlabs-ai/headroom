@@ -13,6 +13,7 @@ same marker-block logic.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -157,6 +158,24 @@ class _TomlMarkerRegistrar(MCPRegistrar):
             return None
         return _toml_entry_to_spec(server_name, entry)
 
+    def prepare_refresh(self, spec: ServerSpec) -> ServerSpec:
+        """Keep the user's enablement and options across an automatic refresh.
+
+        Only connection settings (command, args, env) are Headroom's to
+        change; ``enabled`` and any other option on the entry are carried
+        forward, so rewrapping neither re-enables a disabled server nor drops
+        a custom timeout. Options in ``spec`` win. Explicit forced installs do
+        not call this and still replace the block.
+        """
+        existing = self.get_server(spec.name)
+        if existing is None:
+            return spec
+        return replace(
+            spec,
+            enabled=existing.enabled and spec.enabled,
+            extra={**existing.extra, **spec.extra},
+        )
+
     def register_server(self, spec: ServerSpec, *, force: bool = False) -> RegisterResult:
         existing = self.get_server(spec.name)
 
@@ -187,6 +206,16 @@ class _TomlMarkerRegistrar(MCPRegistrar):
                     "user-managed [mcp_servers."
                     f"{spec.name}] entry outside Headroom markers; "
                     f"{_diff_specs(existing, spec)}",
+                )
+            # Render first: a value that cannot be written back must fail
+            # before the existing block is removed.
+            try:
+                _render_block(spec)
+            except ValueError as exc:
+                return RegisterResult(
+                    RegisterStatus.FAILED,
+                    f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
+                    "edit the entry by hand or remove it, then re-run.",
                 )
             # Drop any prior Headroom block before re-writing.
             self.unregister_server(spec.name)
@@ -296,7 +325,14 @@ class _TomlMarkerRegistrar(MCPRegistrar):
         return fsutil.read_text(self._config_file, default="")
 
     def _write_block(self, spec: ServerSpec) -> RegisterResult:
-        block = _render_block(spec)
+        try:
+            block = _render_block(spec)
+        except ValueError as exc:
+            return RegisterResult(
+                RegisterStatus.FAILED,
+                f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
+                "edit the entry by hand or remove it, then re-run.",
+            )
         try:
             self._config_dir.mkdir(parents=True, exist_ok=True)
             marker_start = _marker_start(spec.name)
@@ -367,8 +403,35 @@ def _toml_entry_to_spec(name: str, entry: dict[str, Any]) -> ServerSpec:
     )
 
 
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(key: str) -> str:
+    return key if _BARE_KEY.match(key) else _toml_str(key)
+
+
+def _toml_value(value: Any) -> str:
+    """Render a scalar, array or inline table; refuse anything else."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{ " + items + " }" if items else "{}"
+    raise ValueError(f"unsupported TOML value type {type(value).__name__}")
+
+
 def _render_block(spec: ServerSpec) -> str:
-    """Render a Headroom-marked TOML block for ``spec``."""
+    """Render a Headroom-marked TOML block for ``spec``.
+
+    Raises ``ValueError`` for an option value that cannot be written back, so
+    a rewrite fails closed instead of silently dropping a user's setting.
+    """
     lines: list[str] = [
         _marker_start(spec.name),
         f"[mcp_servers.{spec.name}]",
@@ -379,11 +442,20 @@ def _render_block(spec: ServerSpec) -> str:
         lines.append(f"args = [{items}]")
     if not spec.enabled:
         lines.append("enabled = false")
+    tables = {k: v for k, v in spec.extra.items() if isinstance(v, dict) and v}
+    for key, value in spec.extra.items():
+        if key not in tables:
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
     if spec.env:
         lines.append("")
         lines.append(f"[mcp_servers.{spec.name}.env]")
         for k, v in spec.env.items():
             lines.append(f"{k} = {_toml_str(v)}")
+    for key, table in tables.items():
+        lines.append("")
+        lines.append(f"[mcp_servers.{spec.name}.{_toml_key(key)}]")
+        for k, v in table.items():
+            lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
     lines.append(_marker_end(spec.name))
     return "\n".join(lines)
 

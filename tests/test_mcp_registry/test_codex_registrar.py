@@ -580,3 +580,107 @@ def test_register_escapes_control_chars_in_env_value(tmp_path: Path) -> None:
     parsed = tomllib.loads(_config_path(tmp_path).read_text())
     assert parsed["mcp_servers"]["headroom"]["env"]["PEM"] == pem
     assert reg.get_server("headroom").env["PEM"] == pem
+
+
+# ----------------------------------------------------------------------
+# Automatic retrieval refresh keeps the user's enablement and options.
+# ----------------------------------------------------------------------
+
+
+def _toml_registrar(kind: str, tmp_path: Path):
+    from headroom.mcp_registry.grok import GrokRegistrar
+
+    return (CodexRegistrar if kind == "codex" else GrokRegistrar)(home_dir=tmp_path)
+
+
+def _retrieval(port: int) -> ServerSpec:
+    return ServerSpec(
+        name="headroom",
+        command="/usr/bin/python",
+        args=_RESOLVED_ARGS,
+        env={"HEADROOM_PROXY_URL": f"http://127.0.0.1:{port}"},
+    )
+
+
+def _refresh(registrar, port: int):
+    """What the wrap path does: prepare_refresh, then a forced register."""
+    return registrar.register_server(registrar.prepare_refresh(_retrieval(port)), force=True)
+
+
+def _edit_headroom_table(registrar, line: str) -> None:
+    config = registrar._config_file
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace("[mcp_servers.headroom]\n", f"[mcp_servers.headroom]\n{line}\n", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+@pytest.mark.parametrize("edit", ["startup_timeout_sec = 30", "enabled = false"])
+@pytest.mark.parametrize("new_port", [8787, 9999], ids=["same-port", "changed-port"])
+def test_retrieval_refresh_keeps_user_options(tmp_path, kind, edit, new_port):
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    _edit_headroom_table(registrar, edit)
+
+    result = _refresh(registrar, new_port)
+
+    assert result.ok
+    kept = registrar.get_server("headroom")
+    if edit == "enabled = false":
+        assert kept.enabled is False
+        assert "startup_timeout_sec" not in kept.extra
+    else:
+        assert kept.enabled is True
+        assert kept.extra == {"startup_timeout_sec": 30}
+    assert kept.env == {"HEADROOM_PROXY_URL": f"http://127.0.0.1:{new_port}"}
+    if new_port == 8787:
+        assert result.status == RegisterStatus.ALREADY
+    # Still valid TOML with exactly one headroom table.
+    data = tomllib.loads(registrar._config_file.read_text(encoding="utf-8"))
+    assert list(data["mcp_servers"]) == ["headroom"]
+
+
+def test_retrieval_refresh_keeps_nested_option_tables(tmp_path):
+    registrar = _toml_registrar("codex", tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    from headroom.mcp_registry.codex import _marker_end
+
+    config = registrar._config_file
+    text = config.read_text(encoding="utf-8")
+    end = _marker_end("headroom")
+    assert end in text
+    config.write_text(
+        text.replace(end, '[mcp_servers.headroom.tools.x]\napproval_mode = "approve"\n' + end, 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert _refresh(registrar, 9999).ok
+    kept = registrar.get_server("headroom")
+    assert kept.extra["tools"] == {"x": {"approval_mode": "approve"}}
+
+
+def test_explicit_forced_install_still_replaces_user_options(tmp_path):
+    registrar = _toml_registrar("codex", tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    _edit_headroom_table(registrar, "enabled = false")
+    # `headroom mcp install --force` does not call prepare_refresh.
+    assert registrar.register_server(_retrieval(8787), force=True).ok
+    assert registrar.get_server("headroom").enabled is True
+
+
+def test_refresh_fails_closed_when_an_option_cannot_be_rewritten(tmp_path):
+    import datetime
+
+    registrar = _toml_registrar("codex", tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    _edit_headroom_table(registrar, "since = 2026-01-01")
+    before = registrar._config_file.read_text(encoding="utf-8")
+    assert isinstance(registrar.get_server("headroom").extra["since"], datetime.date)
+
+    result = _refresh(registrar, 9999)
+
+    assert result.status == RegisterStatus.FAILED
+    assert registrar._config_file.read_text(encoding="utf-8") == before
