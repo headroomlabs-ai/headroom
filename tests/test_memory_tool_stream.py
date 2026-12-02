@@ -18,6 +18,7 @@ import pytest
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    format_receipt,
 )
 from headroom.proxy.server import HeadroomProxy
 
@@ -1508,3 +1509,107 @@ class TestStreamingRetainedByteLimit:
         proxy.memory_handler.handle_memory_tool_calls.assert_awaited_once()
         assert events[-1]["type"] == "error"
         assert self.SECRET not in json.dumps(events)
+
+
+def _handler(tmp_path: Any) -> Any:
+    from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
+
+    return MemoryHandler(MemoryConfig(db_path=str(tmp_path / "memory.db")))
+
+
+@pytest.mark.asyncio
+async def test_overview_backend_failure_reaches_the_receipt_as_error(tmp_path: Any) -> None:
+    """`view /memories` itself failing must not read as an empty store.
+
+    The overview helper answers with help text even when its backend query
+    raises, so the receipt said ``memory view ok`` -- identical to the control
+    where the store is simply empty -- and the exception stayed invisible to the
+    client. This runs the real dispatch, not the helper.
+    """
+    handler = _handler(tmp_path)
+    backend = MagicMock()
+    backend.search_memories = AsyncMock(side_effect=RuntimeError("internal-backend-marker"))
+    handler._ensure_initialized = AsyncMock()  # type: ignore[method-assign]
+    handler._resolve_for_request = lambda user_id, ctx: (backend, "user", user_id)  # type: ignore[method-assign]
+
+    content = await handler._execute_native_memory_tool(
+        {"command": "view", "path": "/memories/"}, "user-1"
+    )
+
+    assert "internal-backend-marker" not in content
+    receipt = format_receipt([NATIVE_VIEW], [_native_result(content)])
+    assert receipt == "[headroom memory] memory view error"
+
+
+@pytest.mark.asyncio
+async def test_empty_overview_receipt_still_reads_ok(tmp_path: Any) -> None:
+    """The control for the failure case: an empty store is not an error."""
+    handler = _handler(tmp_path)
+    backend = MagicMock()
+    backend.search_memories = AsyncMock(return_value=[])
+    handler._ensure_initialized = AsyncMock()  # type: ignore[method-assign]
+    handler._resolve_for_request = lambda user_id, ctx: (backend, "user", user_id)  # type: ignore[method-assign]
+
+    content = await handler._execute_native_memory_tool(
+        {"command": "view", "path": "/memories/"}, "user-1"
+    )
+
+    receipt = format_receipt([NATIVE_VIEW], [_native_result(content)])
+    assert receipt == "[headroom memory] memory view ok"
+
+
+def _receipt_block_indices(raw: bytes) -> set[int]:
+    indices: set[int] = set()
+    for frame in raw.split(b"\n\n"):
+        data = frame.partition(b"data: ")[2]
+        if b"[headroom memory]" not in data:
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        index = payload.get("index")
+        if isinstance(index, int):
+            indices.add(index)
+    return indices
+
+
+def _drop_blocks(raw: bytes, indices: set[int]) -> bytes:
+    kept: list[bytes] = []
+    for frame in raw.split(b"\n\n"):
+        data = frame.partition(b"data: ")[2]
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            kept.append(frame)
+            continue
+        if payload.get("index") in indices:
+            continue
+        kept.append(frame)
+    return b"\n\n".join(kept)
+
+
+@pytest.mark.asyncio
+async def test_receipts_off_is_byte_identical_to_a_stream_without_the_receipt() -> None:
+    """The whole SSE byte stream, not just the extracted texts.
+
+    Receipts off must add nothing: dropping the receipt block from the
+    receipts-on stream has to reproduce the receipts-off stream byte for byte,
+    so no stray delta, stop or stop_reason rewrite depends on the receipt.
+    """
+    script = [
+        _sse([TEXT, SAVE], "tool_use"),
+        _sse([{"type": "text", "text": "Saved."}], "end_turn"),
+    ]
+    off_proxy = _proxy(script, SAVE_RESULT)
+    off_proxy._config.memory_tool_receipts = "off"
+    off_raw = await _client_raw(off_proxy, server_memory_tool_names=MEMORY_TOOLS)
+
+    on_proxy = _proxy(script, SAVE_RESULT)
+    on_proxy._config.memory_tool_receipts = "text"
+    on_raw = await _client_raw(on_proxy, server_memory_tool_names=MEMORY_TOOLS)
+
+    assert b"[headroom memory]" not in off_raw
+    receipt_indices = _receipt_block_indices(on_raw)
+    assert receipt_indices, "the receipts-on stream carried no receipt block"
+    assert _drop_blocks(on_raw, receipt_indices) == off_raw
