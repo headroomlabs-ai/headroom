@@ -5044,8 +5044,9 @@ class ContentRouter(Transform):
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
             split = self._relevance_split_compress(content, kind, context)
-            split_tokens = _estimate_tokens(split) if split is not None else None
-            if split_tokens is not None and split_tokens < _estimate_tokens(_ll_content):
+            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
+                _ll_content
+            ):
                 return (
                     split,
                     split_tokens,
