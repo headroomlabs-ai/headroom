@@ -527,8 +527,17 @@ impl SmartCrusher {
             return (content.to_string(), false, String::new());
         };
 
-        let (crushed, info) =
-            self.process_value_with_hook(&parsed, 0, query_context, bias, prose_hook);
+        // The hook's markers point into its caller's store, not ours.
+        let hook_refs = std::cell::RefCell::new(BTreeSet::new());
+        let recording = |s: &str, q: &str| {
+            let out = prose_hook?(s, q)?;
+            hook_refs
+                .borrow_mut()
+                .extend(ccr_references(&out.0).map(str::to_string));
+            Some(out)
+        };
+        let hook = prose_hook.map(|_| &recording as &ProseHook<'_>);
+        let (crushed, info) = self.process_value_with_hook(&parsed, 0, query_context, bias, hook);
 
         // An unchanged value is passthrough, regardless of container type
         // or whitespace. Preserve its bytes, escapes, and numeric forms
@@ -544,6 +553,12 @@ impl SmartCrusher {
             return (content.to_string(), false, String::new());
         }
 
+        // Each array commits its own blobs, so a later sibling's commit
+        // can evict an earlier one's: check the document as it ships.
+        if !self.new_references_resolve(&crushed, content, &hook_refs.borrow()) {
+            return (content.to_string(), false, String::new());
+        }
+
         // Re-serialize with Python `safe_json_dumps` formatting:
         // compact `(",", ":")` separators + `ensure_ascii=False`,
         // preserving object-key insertion order. Matches the Python
@@ -552,6 +567,36 @@ impl SmartCrusher {
         let result = crate::transforms::anchor_selector::python_safe_json_dumps(&crushed);
         let was_modified = result != content.trim();
         (result, was_modified, info)
+    }
+
+    /// True when every CCR reference in `crushed` that neither `content`
+    /// already held nor the prose hook wrote (`external`) resolves in the
+    /// store. Without a store nothing here writes one: nothing to check.
+    fn new_references_resolve(
+        &self,
+        crushed: &Value,
+        content: &str,
+        external: &BTreeSet<String>,
+    ) -> bool {
+        let Some(store) = &self.ccr_store else {
+            return true;
+        };
+        let mut stack = vec![crushed];
+        while let Some(v) = stack.pop() {
+            match v {
+                Value::String(s)
+                    if ccr_references(s).any(|h| {
+                        !content.contains(h) && !external.contains(h) && store.get(h).is_none()
+                    }) =>
+                {
+                    return false;
+                }
+                Value::Array(xs) => stack.extend(xs),
+                Value::Object(o) => stack.extend(o.values()),
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Maximum recursion depth for nested JSON. Mirrors Python's
@@ -1322,6 +1367,23 @@ impl SmartCrusher {
 }
 
 // ---------- helpers ----------
+
+/// The CCR hashes `text` points at: `<<ccr:HASH...>>` markers (opaque
+/// blobs, dropped rows and items) and the json formatter's
+/// `{"_ccr":"HASH"}` cells.
+fn ccr_references(text: &str) -> impl Iterator<Item = &str> {
+    let markers = text.split("<<ccr:").skip(1);
+    let cells = text.split(r#""_ccr":""#).skip(1);
+    markers
+        .chain(cells)
+        .map(hex_prefix)
+        .filter(|h| !h.is_empty())
+}
+
+fn hex_prefix(s: &str) -> &str {
+    let end = s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len());
+    &s[..end]
+}
 
 /// Group key that mirrors Python's `_crush_mixed_array` switch on
 /// `isinstance`. Note the bool-before-number ordering: in Python, bool
@@ -2596,10 +2658,7 @@ mod tests {
     /// Blob hashes a render references, as `<<ccr:HASH,...>>` text
     /// markers or as structured `{"_ccr": HASH}` cells (json formatter).
     fn referenced_hashes(text: &str) -> Vec<String> {
-        let upto = |rest: &str, end: char| rest.split(end).next().unwrap_or("").to_string();
-        let markers = text.split("<<ccr:").skip(1).map(|r| upto(r, ','));
-        let cells = text.split(r#""_ccr":""#).skip(1).map(|r| upto(r, '"'));
-        markers.chain(cells).collect()
+        ccr_references(text).map(str::to_string).collect()
     }
 
     #[test]
@@ -2675,6 +2734,37 @@ mod tests {
                 "{held:?} + {wanted:?} at capacity {capacity}"
             );
             assert!(wanted.iter().all(|h| store.get(h).is_some()));
+        }
+    }
+
+    #[test]
+    fn sibling_tables_never_ship_markers_their_combined_blobs_evicted() {
+        // Each field's ten blobs fit the fifteen-entry store, but not both:
+        // the second table's commit evicts five of the first one's.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let field = |name: &str| -> Vec<Value> {
+            (0..10)
+                .map(|i| json!({"line": i, "blob": format!("{name}{i}{}", "x".repeat(300))}))
+                .collect()
+        };
+        let mut crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(15, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+
+        let one = json!({"before": field("before")}).to_string();
+        assert!(crusher.crush(&one, "", 1.0).was_modified, "one table ships");
+
+        let both = json!({"before": field("b"), "after": field("a")}).to_string();
+        let result = crusher.crush(&both, "", 1.0);
+        let out: Value = serde_json::from_str(&result.compressed).unwrap();
+        for table in out.as_object().unwrap().values().filter_map(Value::as_str) {
+            for hash in referenced_hashes(table) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash}");
+            }
         }
     }
 
