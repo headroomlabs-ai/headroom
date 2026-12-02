@@ -1294,6 +1294,45 @@ def _listen(path: Path) -> socket.socket:
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_connect_unix_is_bounded_when_the_accept_queue_is_full(
+    monkeypatch, short_socket_dir: Path
+) -> None:
+    """A listener that never accepts must not stall the probe forever.
+
+    ``connect`` on a Unix socket whose accept queue is full blocks until the
+    listener drains it, so the bound on the probe is only real if it survives a
+    full queue. Fill the queue, then assert the probe gives up quickly instead
+    of hanging before the readiness timeout even starts.
+    """
+    from headroom.install import runtime
+
+    server = _listen(short_socket_dir / "saturated")
+    monkeypatch.setattr(runtime, "_BUS_PROBE_TIMEOUT_SECONDS", 0.25)
+    pending: list[socket.socket] = []
+    try:
+        # A backlog of 1, so two queued connects saturate it: the first may
+        # complete, the second fills the queue and any further one blocks.
+        for _ in range(8):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(0.25)
+            try:
+                client.connect(str(short_socket_dir / "saturated"))
+            except OSError:
+                client.close()
+                break
+            pending.append(client)
+
+        started = time.monotonic()
+        with pytest.raises(OSError):
+            runtime._connect_unix(str(short_socket_dir / "saturated"))
+        assert time.monotonic() - started < 2.0
+    finally:
+        for client in pending:
+            client.close()
+        server.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
 def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, short_socket_dir: Path) -> None:
     """Only a socket we can contact counts as a reachable user manager."""
     from headroom.install.runtime import _user_bus_reachable
