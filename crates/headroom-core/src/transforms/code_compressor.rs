@@ -938,36 +938,127 @@ fn unlinked_language_marker(
     None
 }
 
-/// The interpreter a shebang opening `sample` names: the basename of the
-/// program, or for `env` (with `-S`, other options and `VAR=value`
-/// assignments) the program it runs. `#!/usr/bin/env -S deno run
-/// --allow-run=sh` names `deno`, not `sh`.
-fn shebang_interpreter(sample: &str) -> Option<&str> {
-    let first_line = sample.trim_start_matches('\u{feff}').lines().next()?;
-    let mut words = first_line.strip_prefix("#!")?.split_whitespace();
-    let base = |w: &str| w.rfind('/').map_or(0, |i| i + 1);
-    let program = words.next()?;
-    let program = &program[base(program)..];
-    if program != "env" {
-        return Some(program);
-    }
-    while let Some(word) = words.next() {
-        if word == "-u" || word == "--unset" {
-            words.next();
-        } else if !word.starts_with('-') && !word.contains('=') {
-            return Some(&word[base(word)..]);
-        }
-    }
-    None
+/// What a shebang opening the input says about its interpreter.
+#[derive(Debug, PartialEq, Eq)]
+enum Shebang {
+    /// No `#!` line.
+    Absent,
+    /// The basename of the program it runs (`bash`, `deno`, `python3`).
+    Program(String),
+    /// A form whose program cannot be read with confidence: it may neither
+    /// label the input nor let another grammar rewrite it.
+    Ambiguous,
 }
 
-/// True when a shebang opening the input runs a POSIX-family shell: an
-/// explicit interpreter declaration, decisive whatever else parses the body.
-fn opens_with_shell_shebang(sample: &str) -> bool {
-    matches!(
-        shebang_interpreter(sample),
-        Some("bash" | "sh" | "zsh" | "dash" | "ksh")
-    )
+/// Split an `env -S` string as GNU env does, conservatively: whitespace
+/// separates, `'...'` and `"..."` quote. Escapes, `$` expansion, `#`
+/// comments and unbalanced quotes are not modelled, so they yield `None`.
+fn split_env_string(s: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\' | '$') => return None,
+            (Some(_), c) => word.get_or_insert_with(String::new).push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+            }
+            (None, '\\' | '$') => return None,
+            (None, '#') if word.is_none() => return None,
+            (None, c) if c == ' ' || c == '\t' => words.extend(word.take()),
+            (None, c) => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// Read the shebang opening `sample`. A direct interpreter path names its
+/// basename. For `env`, options are parsed as GNU env does: `-S` /
+/// `--split-string` splits the rest with quotes, `-i`/`-0`/`-v` flags are
+/// skipped, `-u NAME`, `-C DIR`, `--unset=NAME` and `--chdir=DIR` take a
+/// value, and `VAR=value` assignments precede the program. Anything else
+/// makes the shebang ambiguous.
+fn read_shebang(sample: &str) -> Shebang {
+    let Some(rest) = sample
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("#!"))
+    else {
+        return Shebang::Absent;
+    };
+    let rest = rest.trim();
+    let (path, args) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
+    let unquoted = |w: &str| !w.contains(['\'', '"', '\\', '$']);
+    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
+    if path.is_empty() || !unquoted(path) {
+        return Shebang::Ambiguous;
+    }
+    if base(path) != "env" {
+        return Shebang::Program(base(path));
+    }
+    // Tokens before `-S` are plain words; `-S` splits everything after it.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut remaining = args.trim_start();
+    while !remaining.is_empty() {
+        let (word, tail) = remaining.split_once([' ', '\t']).unwrap_or((remaining, ""));
+        let split = word
+            .strip_prefix("--split-string=")
+            .or_else(|| (word == "--split-string").then_some(""))
+            .or_else(|| word.strip_prefix("-S"));
+        if let Some(attached) = split {
+            let Some(words) = split_env_string(&format!("{attached} {tail}")) else {
+                return Shebang::Ambiguous;
+            };
+            tokens.extend(words);
+            break;
+        }
+        if !unquoted(word) {
+            return Shebang::Ambiguous;
+        }
+        tokens.push(word.to_string());
+        remaining = tail.trim_start();
+    }
+    let mut tokens = tokens.into_iter();
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                if tokens.next().is_none() {
+                    return Shebang::Ambiguous;
+                }
+            }
+            t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
+            t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
+            t if t.starts_with('-') => return Shebang::Ambiguous,
+            t if t.contains('=') => {}
+            t if t.is_empty() || t.contains([' ', '\t']) => return Shebang::Ambiguous,
+            t => return Shebang::Program(base(t)),
+        }
+    }
+    Shebang::Ambiguous
+}
+
+fn is_shell(program: &str) -> bool {
+    matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
+}
+
+/// True when the shebang forbids rewriting `code` as `language`: it is
+/// ambiguous, or it names a shell and `language` is not Bash. Shell bytes
+/// rewritten by another grammar lose commands.
+fn shebang_blocks_rewrite(code: &str, language: CodeLanguage) -> bool {
+    match read_shebang(code) {
+        Shebang::Absent => false,
+        Shebang::Ambiguous => true,
+        Shebang::Program(p) => is_shell(&p) && language != CodeLanguage::Bash,
+    }
 }
 
 /// True when `code` holds a PHP open tag anywhere: `<?php` followed by an
@@ -1084,8 +1175,11 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     // Bash has no linked grammar; a shebang naming it decides, even when
     // the body also parses as another language (bare commands are valid
     // JavaScript statements).
-    if opens_with_shell_shebang(&sample) {
-        return (CodeLanguage::Bash, 1.0);
+    match read_shebang(&sample) {
+        Shebang::Program(p) if is_shell(&p) => return (CodeLanguage::Bash, 1.0),
+        // The label cannot come from it, and nothing may rewrite it.
+        Shebang::Ambiguous => return (CodeLanguage::Unknown, 0.0),
+        _ => {}
     }
     // Checked against the parse phase below (see the marker check there).
     let marker = unlinked_language_marker(&sample, &candidates);
@@ -1442,8 +1536,10 @@ impl CodeAwareCompressor {
         // does not understand. PHP processes its tags before any other
         // language sees the text (inside that language's strings too), so
         // with a PHP tag present no other grammar may rewrite the input,
-        // whatever the hint or detection says.
-        if contains_php_tag(code) {
+        // whatever the hint or detection says. Likewise a shebang naming a
+        // shell (when the grammar is not Bash) or one that cannot be read
+        // with confidence: when signals conflict, pass through.
+        if contains_php_tag(code) || shebang_blocks_rewrite(code, detected_lang) {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
@@ -3841,6 +3937,75 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         // (U+00A0) does not.
         assert!(!contains_php_tag("const t = `<?php\u{a0}x`;"));
         assert!(contains_php_tag("const t = `<?php\rx`;"));
+    }
+
+    /// Shell functions of bare commands: valid JavaScript too, so a wrong
+    /// label would let the JavaScript compressor drop commands and insert a
+    /// `//` marker Bash does not treat as a comment.
+    fn js_parseable_shell_body() -> String {
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        format!(
+            "function diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        )
+    }
+
+    #[test]
+    fn env_shebangs_are_split_like_gnu_env() {
+        let body = js_parseable_shell_body();
+        // Without a shebang the body really is rewritten as JavaScript.
+        assert_ne!(
+            eager()
+                .compress_with(&body, Some("javascript"), "")
+                .compressed,
+            body
+        );
+        for shebang in [
+            "#!/usr/bin/env -S \"bash\"",
+            "#!/usr/bin/env -S 'bash' -e",
+            "#!/usr/bin/env -S -C /tmp bash",
+            "#!/usr/bin/env -S --chdir=/tmp bash",
+            "#!/usr/bin/env -S -u X bash",
+            "#!/usr/bin/env -S -i FOO=\"a b\" bash",
+        ] {
+            let sh = format!("{shebang}\n{body}");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+            assert_eq!(eager().compress(&sh).compressed, sh, "{shebang}");
+        }
+        // Quoted arguments after the program do not change it.
+        let deno = format!(
+            "#!/usr/bin/env -S \"deno\" run --allow-run=\"sh\"\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+    }
+
+    #[test]
+    fn an_ambiguous_shebang_passes_the_input_through() {
+        // Forms whose interpreter cannot be read with confidence: an
+        // unknown env option, an unbalanced quote, a variable, a program
+        // name with a space (`-S "deno run"` looks for a program called
+        // `deno run`). None may label the input, and no grammar rewrites
+        // it, even with a hint.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env --frobnicate bash",
+            "#!/usr/bin/env -S \"bash",
+            "#!/usr/bin/env -S ${SHELL}",
+            "#!/usr/bin/env -S \"deno run\"",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang} {hint:?}"
+                );
+            }
+        }
     }
 
     #[test]
