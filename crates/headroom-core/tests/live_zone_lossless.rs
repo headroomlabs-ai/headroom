@@ -195,8 +195,14 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     let (shared_out, _) = dispatch(&shared_id, 2, &InMemoryCcrStore::new());
     assert_eq!(shared_out.as_deref().unwrap_or(small), small);
 
-    //    A filter stage that reads a file, or an unlisted subcommand: no cleanup.
-    for command in ["cargo build | grep x a.py", "cargo run", "make show"] {
+    //    A filter stage that reads a file, an unlisted subcommand, or a
+    //    Make variable definition (it can select another recipe): no cleanup.
+    for command in [
+        "cargo build | grep x a.py",
+        "cargo run",
+        "make show",
+        "make -DSHOW_LOG test",
+    ] {
         let (out, _) = run_command(command, small);
         assert_eq!(out.as_deref().unwrap_or(small), small, "{command}");
     }

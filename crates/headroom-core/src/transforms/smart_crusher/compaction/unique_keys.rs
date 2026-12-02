@@ -1,9 +1,11 @@
-//! Whether JSON text has an object with the same key twice.
+//! Whether parsing JSON text into a `serde_json::Value` loses something.
 //!
-//! `serde_json::Value` keeps the last value of a repeated key, so any
-//! rewrite that goes through parsed values (SmartCrusher, the csv-schema
-//! table) would drop the earlier ones, and a round-trip check against the
-//! parsed values cannot see it. Callers decline such input instead.
+//! `serde_json::Value` keeps the last value of a repeated key, and reads
+//! an object keyed `$serde_json::private::*` as a number or raw value, so
+//! any rewrite that goes through parsed values (SmartCrusher, the
+//! csv-schema table) would drop what the text said, and a round-trip check
+//! against the parsed values cannot see it. Callers decline such input
+//! instead. Keys are checked decoded, so escapes cannot hide either case.
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use std::collections::HashSet;
@@ -16,9 +18,60 @@ pub const SERDE_PRIVATE_PREFIX: &str = "$serde_json::private::";
 
 /// True when parsing `json` into a `serde_json::Value` keeps everything it
 /// says: valid JSON, no repeated key, and no key `serde_json` reads as
-/// something other than an object key ([`SERDE_PRIVATE_PREFIX`]).
+/// something other than an object key ([`has_serde_private_key`]).
 pub fn parses_faithfully(json: &str) -> bool {
-    !json.contains(SERDE_PRIVATE_PREFIX) && keys_are_unique(json)
+    !has_serde_private_key(json) && keys_are_unique(json)
+}
+
+/// True when `json` holds [`SERDE_PRIVATE_PREFIX`] literally anywhere, or
+/// is valid JSON with an object key that starts with it once its escapes
+/// are decoded (`"\u0024serde_json::private::Number"`). An escaped
+/// spelling counts only in a key: in a string value it is ordinary data.
+///
+/// Keys are read from the text, not through a `Deserializer`: with
+/// `arbitrary_precision`, serde_json hands every float to a visitor as an
+/// object under that very key, so a visitor cannot tell the two apart.
+pub fn has_serde_private_key(json: &str) -> bool {
+    if json.contains(SERDE_PRIVATE_PREFIX) {
+        return true;
+    }
+    // Only a `\u` escape spells a prefix character other than literally.
+    json.contains("\\u")
+        && escaped_keys(json).any(|k| k.starts_with(SERDE_PRIVATE_PREFIX))
+        && serde_json::from_str::<de::IgnoredAny>(json).is_ok()
+}
+
+/// The decoded object keys of `json` that hold an escape. A string literal
+/// is a key exactly when the next non-space byte is `:`.
+fn escaped_keys(json: &str) -> impl Iterator<Item = String> + '_ {
+    let b = json.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < b.len() {
+            if b[i] != b'"' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut escaped = false;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                escaped |= b[i] == b'\\';
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+            let literal = json.get(start..i.min(b.len()))?;
+            let next = b[i.min(b.len())..]
+                .iter()
+                .find(|c| !c.is_ascii_whitespace());
+            if escaped && next == Some(&b':') {
+                if let Ok(key) = serde_json::from_str::<String>(literal) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    })
 }
 
 /// True when `json` is valid JSON in which no object repeats a key, at
@@ -90,7 +143,7 @@ impl<'de> Visitor<'de> for Unique {
 
 #[cfg(test)]
 mod tests {
-    use super::keys_are_unique;
+    use super::{has_serde_private_key, keys_are_unique};
 
     #[test]
     fn a_repeated_key_at_any_depth_is_found() {
@@ -100,5 +153,28 @@ mod tests {
         assert!(!keys_are_unique(r#"{"a":1,"a":2}"#));
         assert!(keys_are_unique(r#"[{"a":1},{"a":2}]"#));
         assert!(!keys_are_unique("[1,"));
+    }
+
+    #[test]
+    fn a_private_key_spelled_with_escapes_is_found_but_a_value_is_not() {
+        assert!(has_serde_private_key(
+            r#"{"$serde_json::private::Number":"1"}"#
+        ));
+        assert!(has_serde_private_key(
+            r#"[{"a":{"\u0024serde_json::private::Number":"1"}}]"#
+        ));
+        assert!(has_serde_private_key(
+            r#"{"$serde\u005fjson::private::RawValue":"[1]"}"#
+        ));
+        assert!(!has_serde_private_key(
+            r#"{"k":"\u0024serde_json::private::Number"}"#
+        ));
+        assert!(!has_serde_private_key(
+            r#"{"\u0024other":1.5,"s":"\u0000"}"#
+        ));
+        assert!(!has_serde_private_key(r#"[1.50,"nul\u0000"]"#));
+        assert!(!has_serde_private_key(
+            r#"{"\u0024serde_json::private::Number":"1""#
+        ));
     }
 }

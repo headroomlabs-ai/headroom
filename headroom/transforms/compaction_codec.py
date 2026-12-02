@@ -216,7 +216,8 @@ def _strict_json(text: str) -> Any:
     NaN/Infinity, no lone surrogates, nesting at most ``MAX_JSON_DEPTH``.
     Valid JSON holding a number token over ``MAX_NUMBER_LEN`` (measured as
     serde_json writes it: an unsigned exponent gains a ``+``) rejects the
-    whole text; invalid JSON is just not JSON, whatever it holds."""
+    whole text, as does an object key starting with ``SERDE_PRIVATE_PREFIX``
+    (escaped or not); invalid JSON is just not JSON, whatever it holds."""
     too_long: list[str] = []
 
     def number(parse: Any) -> Any:
@@ -239,11 +240,28 @@ def _strict_json(text: str) -> Any:
         )
     except (ValueError, RecursionError):
         return _NOT_JSON
+    if _has_serde_private_key(value):
+        raise _Reject
     if not _json_fits(value):
         return _NOT_JSON
     if too_long:
         raise _Reject
     return value
+
+
+def _has_serde_private_key(value: Any) -> bool:
+    """Whether an object in ``value`` has a key serde_json reads as a number
+    or raw value; ``json.loads`` has already decoded any escapes in it."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            if any(k.startswith(SERDE_PRIVATE_PREFIX) for k in v):
+                return True
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
 
 
 def _json_fits(value: Any) -> bool:
