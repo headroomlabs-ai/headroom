@@ -11,8 +11,6 @@ from unittest import mock
 
 import pytest
 
-import pytest
-
 from headroom.learn.loops import detect_loops
 from headroom.learn.models import ProjectInfo, Recommendation, RecommendationTarget
 from headroom.learn.scanner import GeminiScanner
