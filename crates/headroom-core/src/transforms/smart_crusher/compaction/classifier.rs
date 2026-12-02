@@ -118,7 +118,7 @@ fn classify_string(s: &str, cfg: &ClassifyConfig) -> CellClass {
     let trimmed = s.trim_start();
     // A `$serde_json::private::` key would not parse to what the text says.
     if matches!(trimmed.chars().next(), Some('{') | Some('['))
-        && !s.contains(super::unique_keys::SERDE_PRIVATE_PREFIX)
+        && !super::unique_keys::has_serde_private_key(s)
     {
         if let Ok(parsed) = serde_json::from_str::<Value>(s) {
             if matches!(parsed, Value::Object(_) | Value::Array(_)) {

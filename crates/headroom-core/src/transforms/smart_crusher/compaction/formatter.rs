@@ -70,10 +70,11 @@
 //!   `_ccr_dropped` or `Retrieve more: hash=` *anywhere* (quoted or not)
 //!   is not reversible from the text and decodes to nothing. The opt-in
 //!   drop summaries write `__dropped:k` after a header. So does a text
-//!   containing `$serde_json::private::`: serde_json (with
-//!   `arbitrary_precision`) reads such object keys as numbers or raw
-//!   values, so the two decoders could not agree; producers leave input
-//!   containing it uncompacted.
+//!   containing `$serde_json::private::`, or a `json` cell with an object
+//!   key that starts with it once decoded (`\u0024serde_json::...`):
+//!   serde_json (with `arbitrary_precision`) reads such object keys as
+//!   numbers or raw values, so the two decoders could not agree; producers
+//!   leave input containing it uncompacted.
 //! - **Names.** A column name is split on `.` into a path (at most 64
 //!   segments) and its cells are assigned along it, creating objects.
 //!   Assigning over an existing key, or through a non-object, rejects the

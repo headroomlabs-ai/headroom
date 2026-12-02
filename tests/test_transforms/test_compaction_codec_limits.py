@@ -40,6 +40,8 @@ def test_serde_private_keys_are_rejected() -> None:
     assert expand_compacted(f'[1]{{v:json}}\n"{SERDE_NUMBER}"\n') is None
     raw = '{""$serde_json::private::RawValue"":""[1]""}'
     assert expand_compacted(f'[1]{{v:json}}\n"{raw}"\n') is None
+    escaped = SERDE_NUMBER.replace("$", "\\u0024")
+    assert expand_compacted(f'[1]{{v:json}}\n"{escaped}"\n') is None
 
 
 def test_input_with_serde_private_keys_is_not_labelled_lossless() -> None:
