@@ -90,8 +90,11 @@ def _volume_is_case_insensitive(parent: Path) -> bool | None:
                 continue  # spelling has no ASCII case to compare
             if variant_name in names:
                 # Both spellings are listed, so they are two directory
-                # entries: the volume does not fold case.
-                result = False
+                # entries: the volume does not fold case. Answer read-only --
+                # falling through to the write probe would both waste the
+                # evidence and fail on a readable-but-unwritable directory.
+                _case_insensitive_volumes[key] = False
+                return False
             else:
                 # One spelling listed. It is the same entry on an insensitive
                 # volume exactly when the other spelling resolves.

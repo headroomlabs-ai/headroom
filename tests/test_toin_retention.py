@@ -1021,6 +1021,28 @@ def test_two_listed_case_spellings_are_distinct_entries(tmp_path, monkeypatch) -
     assert _volume_is_case_insensitive(tmp_path) is False
 
 
+def test_two_listed_case_spellings_answer_without_a_write(tmp_path, monkeypatch) -> None:
+    """Both spellings listed is proof, so the probe file must not be created.
+
+    That evidence lives in a read-only branch: falling through to the write
+    probe would fail on a readable-but-unwritable directory (None instead of
+    False) and write the probe a read-only path forbids.
+    """
+    (tmp_path / "store.json").write_text("{}", encoding="utf-8", newline="\n")
+    (tmp_path / "probe_case").write_text("x", encoding="utf-8", newline="\n")
+    if (tmp_path / "PROBE_CASE").exists():
+        pytest.skip("case-insensitive volume: both spellings are one entry by design")
+    (tmp_path / "Store.json").write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(fs_backend_module, "_case_insensitive_volumes", {})
+
+    def no_write(*args, **kwargs):
+        pytest.fail("probe file created although the listing already answered")
+
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", no_write)
+
+    assert _volume_is_case_insensitive(tmp_path) is False
+
+
 @pytest.mark.windows_newline
 def test_case_classification_from_existing_entries_writes_nothing(tmp_path, monkeypatch) -> None:
     """An existing entry classifies the volume without any write.
