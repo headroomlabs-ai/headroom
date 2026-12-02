@@ -38,6 +38,7 @@ from headroom import fsutil
 
 from .base import (
     MCPRegistrar,
+    MCPUnregisterError,
     RegisterResult,
     RegisterStatus,
     ServerSpec,
@@ -154,6 +155,11 @@ class AntigravityRegistrar(MCPRegistrar):
         return RegisterResult(RegisterStatus.REGISTERED, f"{verb} {spec.name} in {config_path}")
 
     def unregister_server(self, server_name: str) -> bool:
+        """Remove the server from every config and delete its caches.
+
+        Raises :class:`MCPUnregisterError` when a cache directory cannot be
+        deleted. Calling again retries the deletion.
+        """
         removed = False
         remaining: list[Path] = []
         for config_path in _config_candidates(self._home):
@@ -177,25 +183,34 @@ class AntigravityRegistrar(MCPRegistrar):
                 remaining.append(config_path)
                 continue
             removed = True
-        if not removed:
-            return False
         # Antigravity caches each MCP server under ~/.gemini/<surface>/mcp/;
         # a removed entry keeps loading from cache until that directory goes.
-        # Clear it whenever at least one config entry was removed, even if a
-        # failed write means this still reports False below.
+        # Clear it on every call, so that a retry can delete a cache left
+        # behind by an attempt that had already removed the config entry.
+        cache_errors: list[str] = []
         for cache_dir in _mcp_cache_dirs(self._home, server_name):
             try:
                 shutil.rmtree(cache_dir)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                cache_errors.append(f"{cache_dir}: {exc}")
+            else:
+                removed = True
         if remaining:
             logger.warning(
                 "could not remove %r from %s; the server stays registered there",
                 server_name,
                 ", ".join(str(path) for path in remaining),
             )
-            return False
-        return True
+        if cache_errors:
+            raise MCPUnregisterError(
+                f"could not delete the MCP cache for {server_name!r}: "
+                f"{'; '.join(cache_errors)}. Antigravity keeps loading a removed server "
+                "from this cache; fix its permissions or delete the directory, then run "
+                "the uninstall again."
+            )
+        return removed and not remaining
 
     def _load_config(self, config_path: Path | None = None) -> dict[str, Any] | None:
         """Load a config file, defaulting to the resolved one.

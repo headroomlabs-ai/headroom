@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
 from headroom import fsutil
 from headroom.mcp_registry.antigravity import AntigravityRegistrar
-from headroom.mcp_registry.base import RegisterStatus, ServerSpec
+from headroom.mcp_registry.base import MCPUnregisterError, RegisterStatus, ServerSpec
 from headroom.mcp_registry.install import get_all_registrars, install_everywhere
 
 
@@ -253,6 +254,36 @@ def test_unregister_reports_failure_when_a_write_fails(
     assert registrar.unregister_server("headroom") is False
     assert "headroom" in json.loads(current.read_text())["mcpServers"]
     assert "headroom" not in json.loads(legacy.read_text())["mcpServers"]
+
+
+def test_unregister_raises_when_a_cache_dir_cannot_be_deleted_and_retry_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #5129: the failed deletion used to be swallowed and reported as a
+    # removal, and no later call would touch the cache again.
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    cache_dir = tmp_path / ".gemini" / "antigravity-ide" / "mcp" / "headroom"
+    cache_dir.mkdir(parents=True)
+
+    def deny(path: Path) -> None:
+        if not path.exists():
+            raise FileNotFoundError(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(shutil, "rmtree", deny)
+        with pytest.raises(MCPUnregisterError, match="could not delete the MCP cache") as raised:
+            registrar.unregister_server("headroom")
+
+    assert str(cache_dir) in str(raised.value)
+    assert registrar.get_server("headroom") is None
+    assert cache_dir.exists()
+
+    # The config entry is already gone; the retry still clears the cache.
+    assert registrar.unregister_server("headroom") is True
+    assert not cache_dir.exists()
+    assert registrar.unregister_server("headroom") is False
 
 
 def test_registrar_name_and_display_name() -> None:
