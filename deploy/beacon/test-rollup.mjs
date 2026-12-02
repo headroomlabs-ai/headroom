@@ -494,7 +494,6 @@ if (dir) {
   injected.turns.rows.data.push('2.2.see_attached.1', 'src/app.py', '1.2e3', '1.-2', '');
   injected.turns.rows.retrieval_data.push('customer 4411');
   // Slug-shaped, so a shape check would store each of these.
-  injected.turns.rows.fields = 'family.acme_payroll_migration.harness';
   injected.turns.folds.push({ class: 'acme_customer_x', n: 1, tokens_in: 2, tokens_out: 1 });
   injected.turns.retrieval.by.push({ class: 'acme_customer_x', n: 1 });
   injected.turns.miss.push({ reason: 'acme_customer_x', n: 1 });
@@ -524,9 +523,21 @@ if (dir) {
   expected.turns.ttl.push({ n: 1 });
   expected.turns.cold.push({ n: 1 });
   expected.turns.endpoint.push({ n: 1 }, { n: 1 });
-  delete expected.turns.rows.fields;
   assert.deepEqual(dropped, expected, 'a nested field outside the allowlist was stored');
   assert.equal(badResource['headroom.stack'], undefined, 'non-scalar resource value stored');
+
+  // Rows are numbers named by `fields`. A layout this Worker does not know,
+  // or none, takes the rows with it: unnamed numbers say nothing.
+  for (const fields of ['family.acme_payroll_migration.harness',
+    full.turns.rows.fields.replace('.prefix_size', ''), undefined]) {
+    const unnamed = structuredClone(full);
+    if (fields) unnamed.turns.rows.fields = fields; else delete unnamed.turns.rows.fields;
+    const stored = await store(unnamed);
+    assert.equal(stored.turns.rows, undefined, `rows stored under layout ${fields}`);
+    assert.equal(stored.turns.n, full.turns.n, 'the aggregates are kept');
+  }
+  assert.ok(full.turns.rows.data.length && full.turns.rows.fields.endsWith('.prefix_size'),
+    'the bundled sample carries rows in the current layout');
 
   console.log('nested allowlist: client fields kept, unknown nested keys and free text dropped');
 }

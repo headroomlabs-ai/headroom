@@ -1901,6 +1901,7 @@ fn turn_features<'py>(
     result.set_item("system_digest", forwarded.system_digest)?;
     result.set_item("tools_digest", forwarded.tools_digest)?;
     result.set_item("history_digests", history)?;
+    result.set_item("model", forwarded.model)?;
     Ok(result)
 }
 
