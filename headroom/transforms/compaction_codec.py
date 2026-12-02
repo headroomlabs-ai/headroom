@@ -232,52 +232,70 @@ def _strict_json(text: str) -> Any:
         return hook
 
     try:
-        value = json.loads(
+        # Objects stay as their full member lists until checked: serde_json
+        # reads every member, including those a repeated key overwrites.
+        tree = json.loads(
             text,
             parse_int=number(int),
             parse_float=number(float),
             parse_constant=_no_constant,
+            object_pairs_hook=_Members,
         )
     except (ValueError, RecursionError):
         return _NOT_JSON
-    if _has_serde_private_key(value):
+    if _has_serde_private_key(tree):
         raise _Reject
-    if not _json_fits(value):
+    if not _json_fits(tree):
         return _NOT_JSON
     if too_long:
         raise _Reject
-    return value
+    return _collapse(tree)
 
 
-def _has_serde_private_key(value: Any) -> bool:
-    """Whether an object in ``value`` has a key serde_json reads as a number
+class _Members(list[tuple[str, Any]]):
+    """A parsed JSON object as all its ``(key, value)`` members, repeats
+    included."""
+
+
+def _collapse(tree: Any) -> Any:
+    """``tree`` as ``json.loads`` returns it: each object a dict holding
+    the last value of a repeated key at its first position."""
+    if isinstance(tree, _Members):
+        return {k: _collapse(v) for k, v in tree}
+    if isinstance(tree, list):
+        return [_collapse(v) for v in tree]
+    return tree
+
+
+def _has_serde_private_key(tree: Any) -> bool:
+    """Whether an object in ``tree`` has a key serde_json reads as a number
     or raw value; ``json.loads`` has already decoded any escapes in it."""
-    stack = [value]
+    stack = [tree]
     while stack:
         v = stack.pop()
-        if isinstance(v, dict):
-            if any(k.startswith(SERDE_PRIVATE_PREFIX) for k in v):
+        if isinstance(v, _Members):
+            if any(k.startswith(SERDE_PRIVATE_PREFIX) for k, _ in v):
                 return True
-            stack.extend(v.values())
+            stack.extend(x for _, x in v)
         elif isinstance(v, list):
             stack.extend(v)
     return False
 
 
-def _json_fits(value: Any) -> bool:
-    stack: list[tuple[Any, int]] = [(value, 0)]
+def _json_fits(tree: Any) -> bool:
+    stack: list[tuple[Any, int]] = [(tree, 0)]
     while stack:
         v, depth = stack.pop()
         if isinstance(v, str):
             if _SURROGATE.search(v):
                 return False
-        elif isinstance(v, (list, dict)):
+        elif isinstance(v, list):
             if depth + 1 > MAX_JSON_DEPTH:
                 return False
-            if isinstance(v, dict):
-                if any(_SURROGATE.search(k) for k in v):
+            if isinstance(v, _Members):
+                if any(_SURROGATE.search(k) for k, _ in v):
                     return False
-                stack.extend((x, depth + 1) for x in v.values())
+                stack.extend((x, depth + 1) for _, x in v)
             else:
                 stack.extend((x, depth + 1) for x in v)
     return True
