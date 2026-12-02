@@ -534,3 +534,40 @@ def test_a_legacy_checkpoint_without_per_request_input_is_not_promoted_to_the_lo
 
     assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.03)
     assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.015)
+
+
+def test_per_request_counters_survive_a_restart(catalog_pricing, tmp_path) -> None:
+    """A saved checkpoint keeps its own tier counters, so /stats-history agrees.
+
+    ``_normalize_history_entry`` shapes every entry on load; dropping the
+    per-request counters there made a restarted proxy price long-context reads
+    at the base rate, contradicting what the request itself recorded.
+    """
+    catalog_pricing(
+        {
+            "reader-model": {
+                "input_cost_per_token": 1e-6,
+                "input_cost_per_token_above_200k_tokens": 2e-6,
+                "cache_read_input_token_cost": 1e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 2e-7,
+            }
+        }
+    )
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=path, save_flush_every=1)
+    tracker.record_request(
+        model="reader-model",
+        input_tokens=250_000,
+        tokens_saved=0,
+        cache_read_tokens=250_000,
+        uncached_input_tokens=0,
+        output_tokens=0,
+    )
+    tracker.flush()
+    before = tracker._build_rollup(tracker._state["history"], "hour")[0]
+
+    restarted = SavingsTracker(path=path, save_flush_every=1)
+    after = restarted._build_rollup(restarted._state["history"], "hour")[0]
+
+    assert before["cache_read_cost_usd_delta"] == pytest.approx(0.05)
+    assert after["cache_read_cost_usd_delta"] == pytest.approx(0.05)

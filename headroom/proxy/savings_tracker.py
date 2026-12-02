@@ -774,6 +774,11 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
     cache_savings_usd = 0.0
     total_input_tokens = 0
     total_input_cost_usd = 0.0
+    # Per-request counters, so a restarted proxy still knows which context tier
+    # each checkpoint was billed at. 0 means "written before this field", which
+    # the rollup reads as an unknown tier rather than guessing a premium one.
+    request_input_tokens = 0
+    request_cache_read_tokens = 0
     output_tokens_saved = 0
     output_tokens = 0
     output_savings_usd = 0.0
@@ -795,6 +800,8 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
         cache_savings_usd = _coerce_float(entry.get("cache_savings_usd"))
         total_input_tokens = _coerce_int(entry.get("total_input_tokens"))
         total_input_cost_usd = _coerce_float(entry.get("total_input_cost_usd"))
+        request_input_tokens = _coerce_int(entry.get("request_input_tokens"))
+        request_cache_read_tokens = _coerce_int(entry.get("request_cache_read_tokens"))
         output_tokens_saved = _coerce_int(entry.get("output_tokens_saved"))
         output_tokens = _coerce_int(entry.get("output_tokens"))
         output_savings_usd = _coerce_float(entry.get("output_savings_usd"))
@@ -830,6 +837,8 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
         "cache_savings_usd": round(cache_savings_usd, 6),
         "total_input_tokens": total_input_tokens,
         "total_input_cost_usd": round(total_input_cost_usd, 6),
+        "request_input_tokens": request_input_tokens,
+        "request_cache_read_tokens": request_cache_read_tokens,
         "output_tokens_saved": output_tokens_saved,
         "output_tokens": output_tokens,
         "output_savings_usd": round(output_savings_usd, 6),
