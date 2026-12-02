@@ -2822,11 +2822,13 @@ _PERMITTED_CATEGORIES = frozenset(
 
 _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
     "proxy/server.py": (
-        2,
+        1,
         "user-traffic: the proxy forwarding the caller's request to the "
         "upstream they configured. Blocking this would break every air-gapped "
         "deployment that points Headroom at an on-prem model endpoint, which "
-        "is the main reason such a deployment exists.",
+        "is the main reason such a deployment exists. The one site is "
+        "_new_upstream_client, which builds both shared upstream clients "
+        "(HTTP/2 and HTTP/1.1) and their watchdog replacements.",
     ),
     "backends/litellm.py": (
         4,
