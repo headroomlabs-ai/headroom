@@ -950,9 +950,14 @@ enum Shebang {
     Ambiguous,
 }
 
-/// Split an `env -S` string as GNU env does, conservatively: whitespace
-/// separates, `'...'` and `"..."` quote. Escapes, `$` expansion, `#`
-/// comments and unbalanced quotes are not modelled, so they yield `None`.
+/// The bytes GNU env `-S` splits on (coreutils `env.c`): space, tab,
+/// newline, vertical tab, form feed and carriage return.
+const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// Split an `env -S` string as GNU env does, conservatively: the
+/// [`ENV_SPLIT_SEPARATORS`] separate, `'...'` and `"..."` quote. Escapes,
+/// `$` expansion, `#` comments and unbalanced quotes are not modelled, so
+/// they yield `None`.
 fn split_env_string(s: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
@@ -968,7 +973,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
             }
             (None, '\\' | '$') => return None,
             (None, '#') if word.is_none() => return None,
-            (None, c) if c == ' ' || c == '\t' => words.extend(word.take()),
+            (None, c) if ENV_SPLIT_SEPARATORS.contains(&c) => words.extend(word.take()),
             (None, c) => word.get_or_insert_with(String::new).push(c),
         }
     }
@@ -996,7 +1001,11 @@ fn read_shebang(sample: &str) -> Shebang {
     };
     let rest = rest.trim();
     let (path, args) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
-    let unquoted = |w: &str| !w.contains(['\'', '"', '\\', '$']);
+    // A word outside `-S` holding a quote, escape, `$` or a byte only `-S`
+    // would split on (vertical tab, form feed, carriage return) cannot be
+    // read with confidence.
+    let unquoted =
+        |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
     let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
     if path.is_empty() || !unquoted(path) {
         return Shebang::Ambiguous;
@@ -1039,7 +1048,7 @@ fn read_shebang(sample: &str) -> Shebang {
             t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
             t if t.starts_with('-') => return Shebang::Ambiguous,
             t if t.contains('=') => {}
-            t if t.is_empty() || t.contains([' ', '\t']) => return Shebang::Ambiguous,
+            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
             t => return Shebang::Program(base(t)),
         }
     }
@@ -3798,6 +3807,37 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
         assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
         assert_ne!(eager().compress(&deno).compressed, deno);
+    }
+
+    #[test]
+    fn env_split_string_separators_match_gnu_env() {
+        // GNU env -S also splits on vertical tab, form feed and carriage
+        // return: `bash<VT>-e` runs bash with -e. Such a shell script passes
+        // through byte for byte, with no hint or a JavaScript hint. A word
+        // outside -S holding one of those bytes cannot be read and is
+        // ambiguous, so it passes through too.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env -S bash\u{b}-e",
+            "#!/usr/bin/env -S bash\u{c}-e",
+            "#!/usr/bin/env -S bash\r-e",
+            "#!/usr/bin/env -S\u{b}bash",
+            "#!/usr/bin/env bash\u{b}-e",
+            "#!/bin/bash\u{b}-e",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang:?} {hint:?}"
+                );
+            }
+        }
+        assert_eq!(
+            detect_language(&format!("#!/usr/bin/env -S bash\u{b}-e\n{body}")),
+            (CodeLanguage::Bash, 1.0)
+        );
     }
 
     #[test]
