@@ -374,6 +374,12 @@ class TestProviderFactoryFunctions:
         assert cost == pytest.approx(1000 / 1_000_000 * 0.147 + 2000 / 1_000_000 * 0.441)
         assert provider.estimate_cost(100, 100, "Qwen/unknown") is None
 
+    def test_create_runcrate_provider_api_key_precedence(self, monkeypatch):
+        """Explicit key wins over the environment, env is the fallback."""
+        monkeypatch.setenv("RUNCRATE_API_KEY", "env-key")
+        assert create_runcrate_provider().api_key == "env-key"
+        assert create_runcrate_provider("explicit-key").api_key == "explicit-key"
+
     def test_create_groq_provider(self):
         """Test creating Groq provider."""
         provider = create_groq_provider()
