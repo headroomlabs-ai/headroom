@@ -170,6 +170,16 @@ def test_rust_steps_pass_lone_surrogates_through() -> None:
         assert step(text) == text, step.__name__
 
 
+def test_run_decoder_keeps_its_limit_on_text_rust_cannot_read() -> None:
+    from headroom.exceptions import CompressionError
+    from headroom.transforms import lossless_compaction as lc
+
+    text = f"Compiling a{LONE_SURROGATE}\n" * 6
+    assert lc.expand_runs(text, len(text)) == text
+    with pytest.raises(CompressionError):
+        lc.expand_runs(text, len(text) - 1)
+
+
 @pytest.mark.parametrize("lossless", [False, True], ids=["default", "byte-exact"])
 def test_lone_surrogates_reach_the_provider_unchanged(tokenizer, lossless: bool) -> None:
     content = COLOURED + LONE_SURROGATE + "\n"

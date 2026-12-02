@@ -251,9 +251,14 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     Only ASCII-digit counts that fit a machine word are markers; any other
     ``... (repeated N times)`` line is ordinary text and kept as is.
     Text Rust cannot read (see :func:`_crosses_into_rust`) was never folded
-    and is returned as is.
+    and is returned as is, within the same ``max_chars`` limit.
     """
     if not _crosses_into_rust(text):
+        if max_chars is not None and len(text) > max_chars:
+            raise _ExpansionLimitExceeded(
+                "Lossless inverse would exceed its size limit",
+                details={"max_chars": max_chars, "requested": len(text)},
+            )
         return text
     from headroom._core import lossless_expand_runs
 
