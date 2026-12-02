@@ -201,6 +201,11 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
         assert_eq!(out.as_deref().unwrap_or(small), small, "{command}");
     }
 
+    //    An option value read as the subcommand: `test` is npm's prefix
+    //    directory here, and npm runs the unlisted `show` script.
+    let (prefixed, _) = run_command("npm --prefix test --silent run show", small);
+    assert_eq!(prefixed.as_deref().unwrap_or(small), small);
+
     //    Byte-exact mode: no terminal cleanup, even for a build command.
     std::env::set_var("HEADROOM_LOSSLESS", "1");
     let (exact_small, _) = run_command("cargo test", small);

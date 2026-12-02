@@ -98,50 +98,155 @@ pub fn command_allows_cleanup(command: &str) -> bool {
     ran_build
 }
 
-/// The allowlisted (program, subcommand) pairs. The subcommand is the
-/// first argument that is not a flag (`-x`) or a toolchain (`+nightly`).
+/// The allowlisted (program, subcommand) pairs.
+///
+/// An option that takes a value can make the value look like the
+/// subcommand: in `npm --prefix test run show` the operand `test` is the
+/// prefix directory and npm runs the `show` script. So before the
+/// subcommand only options known to take no value are accepted; any other
+/// option declines, since its arity is unknown here. After the subcommand
+/// the options belong to it and cannot change which subcommand runs. Tools
+/// that run every goal they are given (`make`, `mvn`, `gradle`) are checked
+/// goal by goal instead, see [`goals_run`].
 fn build_run(program: &str, args: &[&str]) -> bool {
-    let mut operands = args
-        .iter()
-        .copied()
-        .filter(|a| !a.starts_with('-') && !a.starts_with('+'));
-    let sub = operands.next();
-    let one_of = |allowed: &[&str]| sub.is_some_and(|s| allowed.contains(&s));
+    let sub = |globals: &[&str]| subcommand(args, globals);
+    let one_of = |allowed: &[&str], globals: &[&str]| {
+        sub(globals).is_some_and(|(s, _)| allowed.contains(&s))
+    };
     match program {
-        "cargo" => one_of(&["build", "test", "check", "clippy", "fmt", "bench", "doc"]),
-        "npm" | "pnpm" | "yarn" => one_of(&["install", "ci", "test", "build"]),
-        "bun" => one_of(&["install", "test"]),
-        "go" => one_of(&["build", "test", "vet"]),
-        "ruff" => one_of(&["check", "format"]),
-        "pip" | "pip3" | "poetry" => one_of(&["install"]),
-        "uv" => sub == Some("sync") || (sub == Some("pip") && operands.next() == Some("install")),
-        "make" => make_run(args),
-        "gradle" | "gradlew" => one_of(&["build", "test", "check", "assemble"]),
-        "mvn" => one_of(&["compile", "test", "package", "verify", "install"]),
-        "dotnet" => one_of(&["build", "test", "restore"]),
-        "swift" => one_of(&["build", "test"]),
+        "cargo" => {
+            // A leading `+toolchain` picks the toolchain and takes no value.
+            let args = match args.first() {
+                Some(t) if t.starts_with('+') => &args[1..],
+                _ => args,
+            };
+            subcommand(args, CARGO_GLOBALS).is_some_and(|(s, _)| {
+                ["build", "test", "check", "clippy", "fmt", "bench", "doc"].contains(&s)
+            })
+        }
+        "npm" | "pnpm" | "yarn" => one_of(&["install", "ci", "test", "build"], QUIET_GLOBALS),
+        "bun" => one_of(&["install", "test"], &[]),
+        "go" => one_of(&["build", "test", "vet"], &[]),
+        "ruff" => one_of(&["check", "format"], QUIET_GLOBALS),
+        "pip" | "pip3" | "poetry" => one_of(&["install"], QUIET_GLOBALS),
+        "uv" => match sub(QUIET_GLOBALS) {
+            Some(("sync", _)) => true,
+            // `install` must follow `pip` directly: an option between them
+            // could take it as its value.
+            Some(("pip", rest)) => rest.first() == Some(&"install"),
+            _ => false,
+        },
+        "make" => goals_run(
+            args,
+            &["build", "all", "test", "check", "lint"],
+            MAKE_FLAGS,
+            true,
+        ),
+        "gradle" | "gradlew" => goals_run(
+            args,
+            &["build", "test", "check", "assemble"],
+            GRADLE_FLAGS,
+            false,
+        ),
+        "mvn" => goals_run(
+            args,
+            &["compile", "test", "package", "verify", "install"],
+            MVN_FLAGS,
+            false,
+        ),
+        "dotnet" => one_of(&["build", "test", "restore"], &[]),
+        "swift" => one_of(&["build", "test"], &[]),
+        // No subcommand: every operand is a path or test selector, so an
+        // option's value cannot change what runs.
         "pytest" | "jest" | "vitest" | "mocha" | "tsc" | "eslint" | "mypy" | "pyright" | "tox"
         | "nox" => true,
         _ => false,
     }
 }
 
-/// `make` with no goal or only known build goals, and only flags that take
-/// no separate argument. Make runs every goal it is given, so one recipe
-/// like `show` in `make test show` could print a file; and a flag such as
-/// `-f other.mk` or `-C dir` changes which recipes run, so it declines.
-fn make_run(args: &[&str]) -> bool {
-    const GOALS: [&str; 5] = ["build", "all", "test", "check", "lint"];
-    args.iter().all(|a| match a.strip_prefix('-') {
-        Some(flag) => {
-            matches!(flag, "k" | "s" | "B" | "-keep-going" | "-silent")
-                || flag
-                    .strip_prefix('j')
-                    .is_some_and(|n| n.is_empty() || is_count(n))
-                || flag.strip_prefix("-jobs=").is_some_and(is_count)
+/// Options that take no value, accepted before a cargo subcommand.
+const CARGO_GLOBALS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--locked",
+    "--offline",
+    "--frozen",
+];
+
+/// Options that take no value, accepted before an npm / pnpm / yarn / ruff /
+/// pip / poetry / uv subcommand.
+const QUIET_GLOBALS: &[&str] = &["-q", "--quiet", "-s", "--silent", "-v", "--verbose"];
+
+/// Make options that take no value. `-jN` and `--jobs=N` carry theirs.
+const MAKE_FLAGS: &[&str] = &["-k", "-s", "-B", "--keep-going", "--silent"];
+
+/// Gradle options that take no value.
+const GRADLE_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "--offline",
+    "--info",
+    "--stacktrace",
+    "--no-daemon",
+    "--parallel",
+    "--build-cache",
+];
+
+/// Maven options that take no value. `-Dname=value` carries its own.
+const MVN_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-B",
+    "--batch-mode",
+    "-o",
+    "--offline",
+    "-e",
+    "-U",
+];
+
+/// The subcommand of `args` and the arguments after it, when every option
+/// before it is one of `globals`. `None` for an unknown option there (its
+/// value could be the word taken for the subcommand) or no subcommand.
+fn subcommand<'a, 'w>(args: &'w [&'a str], globals: &[&str]) -> Option<(&'a str, &'w [&'a str])> {
+    for (i, arg) in args.iter().enumerate() {
+        if !arg.starts_with('-') {
+            return Some((arg, &args[i + 1..]));
         }
-        None => GOALS.contains(a),
-    })
+        if !globals.contains(arg) {
+            return None;
+        }
+    }
+    None
+}
+
+/// A tool that runs every goal it is given (`make test show` runs `show`
+/// too): every operand must be a listed goal and every option must take no
+/// value, so no value is mistaken for a goal and no option changes which
+/// recipes run (`-f other.mk`, `-C dir`). `none_ok` allows no goal at all
+/// (plain `make` runs the default goal, a build).
+fn goals_run(args: &[&str], goals: &[&str], flags: &[&str], none_ok: bool) -> bool {
+    let mut saw_goal = false;
+    let all_known = args.iter().all(|a| {
+        if a.starts_with('-') {
+            flags.contains(a) || value_attached(a)
+        } else {
+            saw_goal = true;
+            goals.contains(a)
+        }
+    });
+    all_known && (saw_goal || none_ok)
+}
+
+/// An option that carries its value in the same word: `-j8`, `-j`,
+/// `--jobs=8` (make) or `-DskipTests=true` / `-DskipTests` (maven).
+fn value_attached(arg: &str) -> bool {
+    arg.strip_prefix("-j")
+        .is_some_and(|n| n.is_empty() || is_count(n))
+        || arg.strip_prefix("--jobs=").is_some_and(is_count)
+        || arg.strip_prefix("-D").is_some_and(|d| !d.is_empty())
 }
 
 /// A later pipeline stage that reads only its stdin: `head` / `tail`
