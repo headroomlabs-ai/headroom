@@ -970,8 +970,9 @@ fn opens_with_shell_shebang(sample: &str) -> bool {
     )
 }
 
-/// True when `code` holds a PHP open tag anywhere: `<?php` followed by
-/// whitespace or the end of the input, or the echo tag `<?=` (always on
+/// True when `code` holds a PHP open tag anywhere: `<?php` followed by an
+/// ASCII space, tab, CR or LF (the only separators PHP's lexer accepts; a
+/// no-break space is not one) or the end of the input, or the echo tag `<?=` (always on
 /// since PHP 5.4). PHP processes these before any other language sees the
 /// text, even inside that language's strings. `<?php-stylesheet` is an XML
 /// processing instruction, not a tag: PHP's lexer requires the whitespace,
@@ -983,7 +984,7 @@ fn contains_php_tag(code: &str) -> bool {
             code[i + tag.len()..]
                 .chars()
                 .next()
-                .map_or(true, char::is_whitespace)
+                .map_or(true, |c| matches!(c, ' ' | '\t' | '\r' | '\n'))
         })
 }
 
@@ -3271,6 +3272,10 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
         let at_end = format!("{}const t = `\n<?php", long_js_helpers());
         assert!(contains_php_tag(&at_end));
+        // Only ASCII space, tab, CR and LF end the tag; a no-break space
+        // (U+00A0) does not.
+        assert!(!contains_php_tag("const t = `<?php\u{a0}x`;"));
+        assert!(contains_php_tag("const t = `<?php\rx`;"));
     }
 
     #[test]
