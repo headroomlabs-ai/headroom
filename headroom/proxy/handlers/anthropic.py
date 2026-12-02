@@ -6298,6 +6298,7 @@ class AnthropicHandlerMixin:
 
         if (capability_error := self._anthropic_batch_capability_error()) is not None:
             return capability_error
+        self._refuse_if_over_budget()
 
         from headroom.ccr import CCRToolInjector
         from headroom.proxy.helpers import (

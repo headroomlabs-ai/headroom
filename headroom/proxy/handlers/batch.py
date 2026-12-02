@@ -63,6 +63,7 @@ class BatchHandlerMixin:
         from headroom.utils import extract_user_query
 
         start_time = time.time()
+        self._refuse_if_over_budget()
         request_id = await self._next_request_id()
 
         # Check request body size
@@ -854,6 +855,7 @@ class BatchHandlerMixin:
         from headroom.proxy.helpers import _read_request_json
 
         start_time = time.time()
+        self._refuse_if_over_budget()
         request_id = await self._next_request_id()
 
         # Parse request

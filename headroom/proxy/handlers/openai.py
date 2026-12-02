@@ -152,6 +152,20 @@ from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog
 
 logger = logging.getLogger("headroom.proxy")
 
+# POST sub-paths a passthrough forwards that the provider bills; GET and
+# metadata calls are not listed, so they keep working once the budget is spent.
+_BILLABLE_PASSTHROUGH_SUFFIXES = (
+    "/completions",
+    "/embeddings",
+    "/images/generations",
+    "/images/edits",
+    "/images/variations",
+    "/audio/speech",
+    "/audio/transcriptions",
+    "/audio/translations",
+    ":embedContent",
+    ":batchEmbedContents",
+)
 _OPENAI_RESPONSES_UNIT_CACHE_MAX_ENTRIES = 10_000
 _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT = 512
 _OPENAI_RESPONSES_UNIT_CACHE_VERSION = "openai_responses_unit_v1"
@@ -12615,6 +12629,16 @@ class OpenAIHandlerMixin:
         )
         return JSONResponse(content=payload, status_code=status_code, headers=response_headers)
 
+    def _refuse_if_over_budget(self) -> None:
+        """Raise 429 when the spend budget is exhausted (as the generation routes do)."""
+        from fastapi import HTTPException
+
+        cost_tracker = self.cost_tracker
+        if cost_tracker:
+            allowed, _ = cost_tracker.check_budget()
+            if not allowed:
+                raise HTTPException(status_code=429, detail=cost_tracker.budget_denial_detail())
+
     async def handle_passthrough(
         self,
         request: Request,
@@ -12653,6 +12677,8 @@ class OpenAIHandlerMixin:
 
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
+        if request.method == "POST" and path.endswith(_BILLABLE_PASSTHROUGH_SUFFIXES):
+            self._refuse_if_over_budget()
         if provider == "anthropic" and endpoint_name == "models" and path.startswith("/v1/models/"):
             from headroom.providers.anthropic import sanitize_anthropic_model_id
 
