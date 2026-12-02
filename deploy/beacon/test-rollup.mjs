@@ -443,8 +443,8 @@ if (dir) {
   full.turns.skipped = 3;
   // The prompt-cache fields, until the client's sample carries them.
   const layout = full.turns.rows.fields;
-  full.turns.rows.fields = layout.includes('pred_bucket') ? layout
-    : `${layout}.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size.pred_bucket`;
+  full.turns.rows.fields = layout.includes('prefix_size') ? layout
+    : `${layout}.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size`;
   Object.assign(full.turns.hist, {
     breakpoints: { edges: [1, 2, 3, 4], counts: [1, 0, 0, 0, 2] },
     prefix_size: { edges: [1024, 4096], counts: [1, 0, 2] },
@@ -456,7 +456,6 @@ if (dir) {
   full.turns.read_ratio = { edges: [0.5, 0.95], counts: [1, 0, 0, 2] };
   full.turns.cold = [{ event: 'first_turn', n: 1 }, { event: 'endpoint_changed', n: 1 }];
   full.turns.endpoint = [{ endpoint: 'anthropic', n: 2 }, { endpoint: 'bedrock', n: 1 }];
-  full.turns.hour = [0, 1, 2, 0];
 
   /** One OTLP record through fetch(); returns what would be written to R2. */
   const store = async (body, resource = resourceAttrs) => {
@@ -520,7 +519,7 @@ if (dir) {
   injected.turns.cold.push({ event: 'acme_customer_x', n: 1 });
   injected.turns.endpoint.push({ endpoint: 'acme.internal', n: 1 }, { endpoint: 'acme_gateway', n: 1 });
   injected.turns.shared_gap.segment = '0f0f0f0f0f0f0f0f';           // a digest must not be stored
-  injected.turns.hour.push('2026-12-01T10:00:00Z');                // nor a timestamp
+  injected.turns.hour = [0, 1, 2, 0];                              // nor a time of day
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
