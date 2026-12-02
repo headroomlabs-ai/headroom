@@ -188,7 +188,7 @@ const TURN_ROW_LAYOUTS = [
   'family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs'
     + '.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in'
     + '.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags'
-    + '.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size.pred_bucket',
+    + '.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size',
 ];
 const TURN_ROW_FIELDS = new RegExp(
   `^(?:${TURN_ROW_LAYOUTS.map((layout) => layout.replaceAll('.', '\\.')).join('|')})$`
@@ -286,7 +286,6 @@ const NESTED = {
     cold: [{ event: TURN_COLD, n: 'num' }],
     endpoint: [{ endpoint: TURN_ENDPOINT, n: 'num' }],
     // Turns by quarter of the UTC day. Optional: a client may leave it out.
-    hour: ['num'],
     miss: [{ reason: TURN_MISS, n: 'num' }],
     stop: [{ reason: TURN_STOP, n: 'num' }],
     rows: {
