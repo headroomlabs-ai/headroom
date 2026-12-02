@@ -145,9 +145,9 @@ FOLD_CLASSES = (
     "rewritten",
 )
 CACHE_MISS_REASONS = ("none", "ttl_expiry", "prefix_change", "unknown")
-# How long a request asked the provider to keep its prompt cache: by the last
-# `cache_control` breakpoint, or `implicit` where the provider caches without
-# being asked.
+# How long a request asked the provider to keep its prompt cache: the longest
+# lifetime on any `cache_control` breakpoint, or `implicit` where the provider
+# caches without being asked.
 TTL_CLASSES = ("none", "5m", "1h", "other", "implicit")
 # Why a turn could not have found a warm cache, most decisive first.
 COLD_EVENTS = (
