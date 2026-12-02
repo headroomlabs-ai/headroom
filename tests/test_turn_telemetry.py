@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import threading
+import time
 from http.server import HTTPServer
 from pathlib import Path
 from typing import Any
@@ -704,7 +705,6 @@ def test_the_capture_keeps_the_numbers_of_a_cache_attribution(beacon):
             reason=MISS_UNKNOWN,
             cache_ttl_seconds=300,
             expected_cached_tokens=9_000,
-            prefix_changed=True,
         )
     )
     capture.note_forwarded_body(b'{"messages": []}')
@@ -712,7 +712,6 @@ def test_the_capture_keeps_the_numbers_of_a_cache_attribution(beacon):
     seen = capture.observation(())
 
     assert (seen.cache_miss, seen.expected_cached, seen.cache_ttl_s) == ("unknown", 9_000, 300)
-    assert seen.history_rewritten is True
 
 
 def test_a_conversation_reports_its_cache_lifetimes_and_what_was_read(beacon):
@@ -726,7 +725,7 @@ def test_a_conversation_reports_its_cache_lifetimes_and_what_was_read(beacon):
         messages: list[dict[str, Any]] = []
         for index in range(turns):
             messages.append(
-                {"role": "user", "content": [{"type": "text", "text": f"question {index}"}]}
+                {"role": "user", "content": [{"type": "text", "text": f"question {ttl} {index}"}]}
             )
             body = {
                 "model": "claude-sonnet-4-6",
@@ -756,6 +755,71 @@ def test_a_conversation_reports_its_cache_lifetimes_and_what_was_read(beacon):
     assert sum(turns["shared_gap"]["hits"]) == 3
     assert sum(turns["read_ratio"]["counts"]) >= 1, "no turn had an expected cache"
     assert len(turns["endpoint"]) == 1
+
+
+def test_an_early_eviction_and_an_expiry_are_told_apart_through_the_proxy(beacon, monkeypatch):
+    """Ten idle minutes, then a turn that reads nothing from the cache. For a
+    conversation that asked for a one-hour cache that is an early eviction;
+    for one that asked for five minutes it is the lifetime running out."""
+    provider = Provider()
+    client = proxy(provider)
+    clock = time.time
+    ahead = [0.0]
+    monkeypatch.setattr(time, "time", lambda: clock() + ahead[0])
+
+    def conversation(ttl: str) -> Any:
+        control = {"type": "ephemeral", "ttl": ttl}
+        system = [{"type": "text", "text": f"rules {ttl} " * 400, "cache_control": control}]
+        messages: list[dict[str, Any]] = []
+
+        def ask() -> None:
+            messages.append({"role": "user", "content": [{"type": "text", "text": f"and {ttl}?"}]})
+            body = {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "system": system,
+                "messages": messages,
+            }
+            response = client.post("/v1/messages", headers=ANTHROPIC, json=body)
+            assert response.status_code == 200, response.text
+            messages.append({"role": "assistant", "content": response.json()["content"]})
+
+        return ask
+
+    hour, five = conversation("1h"), conversation("5m")
+    hour(), hour(), five(), five()
+    ahead[0] = 600.0
+    provider.cache_read = 0
+    hour(), five()
+    turns = session_event()["turns"]
+    ratio = turns["gap_ratio"]
+
+    assert turns["n"] == 6
+    # 600 s is a sixth of an hour and twice five minutes.
+    assert ratio["misses"] == [1, 0, 0, 0, 0, 1]
+    assert ratio["early"] == [1, 0, 0, 0, 0, 0], "only the one-hour request was evicted early"
+    assert ratio["hits"] == [2, 0, 0, 0, 0, 0]
+    assert sum(turns["gap"]["misses"]) == 2
+
+
+def test_a_conversation_that_switches_model_is_still_the_same_conversation(beacon):
+    """The proxy keeps its cache tracker per model and system prompt. The turn
+    after a switch must read as a switch, not as a new conversation."""
+    client = proxy(Provider())
+    messages: list[dict[str, Any]] = []
+    for model in ("claude-sonnet-4-6", "claude-sonnet-4-6", "claude-opus-4-6"):
+        messages.append({"role": "user", "content": [{"type": "text", "text": "next"}]})
+        body = {"model": model, "max_tokens": 64, "system": "rules", "messages": messages}
+        response = client.post("/v1/messages", headers=ANTHROPIC, json=body)
+        assert response.status_code == 200, response.text
+        messages.append({"role": "assistant", "content": response.json()["content"]})
+    turns = session_event()["turns"]
+
+    assert {row["event"]: row["n"] for row in turns["cold"]} == {
+        "first_turn": 1,
+        "model_switch": 1,
+    }
+    assert sum(turns["gap"]["hits"]) == 2
 
 
 # ---------------------------------------------------------------------------

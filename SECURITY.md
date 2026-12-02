@@ -155,7 +155,7 @@ host, and what the local admin surface does and does not allow. The summary:
     expected; `cold`, turns by what changed before them (`first_turn`, `model_switch`,
     `tools_changed`, `system_changed`, `history_rewritten`, `endpoint_changed`);
     `endpoint`, turns by kind of provider endpoint (`anthropic`, `bedrock`, `vertex`,
-    `openai`, `azure`, `other`), never its host name. No time of day is sent. The system prompt and tools are compared through digests held in memory;
+    `openai`, `azure`, `other`), never its host name. No time of day is sent. The system prompt, tools and message history are compared through digests held in memory;
     no digest and nothing derived from one but a bucket is sent.
   - `rows` (`fields`, `seen`, `data`, `retrieval_seen`, `retrieval_data`, `truncated`): a
     capped, unordered sample of at most 48 turns. Each is a string of dot-separated small

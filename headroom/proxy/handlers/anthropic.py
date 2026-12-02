@@ -1706,9 +1706,21 @@ class AnthropicHandlerMixin:
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
             )
+            from headroom.proxy.output_savings_policy import conversation_key_from_body
             from headroom.proxy.turn_telemetry import begin_turn
 
-            begin_turn(tags, dialect="anthropic", inbound=original_body_bytes, model=model)
+            # Named by its first user message alone. The prefix tracker's own
+            # key would do, but a tracker is per model and system prompt and
+            # is dropped after some idle minutes: a conversation that changed
+            # either, or sat idle past a cache lifetime, would look new just
+            # when what happened to its cache is the question.
+            begin_turn(
+                tags,
+                dialect="anthropic",
+                inbound=original_body_bytes,
+                model=model,
+                conversation="anthropic:" + conversation_key_from_body({**body, "model": ""}),
+            )
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
             # preserves the rawPredict wire format, where the model only exists in the URL.

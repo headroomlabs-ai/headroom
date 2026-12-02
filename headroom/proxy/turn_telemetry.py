@@ -158,7 +158,6 @@ class TurnCapture:
         "_endpoint",
         "_expected_cached",
         "_family",
-        "_history_rewritten",
         "_model",
         "_future",
         "_inbound",
@@ -197,7 +196,6 @@ class TurnCapture:
         self._endpoint = "other"
         self._expected_cached: int | None = None
         self._cache_ttl_s = 0
-        self._history_rewritten = False
 
     def note_forwarded_body(self, outbound: bytes, url: str = "") -> None:
         """Start reading the request, now that the forwarded bytes are known.
@@ -231,7 +229,6 @@ class TurnCapture:
             self._cache_miss = reason if reason in CACHE_MISS_REASONS else "unknown"
         self._expected_cached = int(attribution.expected_cached_tokens)
         self._cache_ttl_s = int(attribution.cache_ttl_seconds)
-        self._history_rewritten = bool(attribution.prefix_changed)
 
     def observation(self, transforms_applied: Iterable[Any] | None) -> TurnObservation | None:
         """What this turn's request looked like, or None when it is not known.
@@ -290,7 +287,7 @@ class TurnCapture:
             endpoint=self._endpoint,
             expected_cached=self._expected_cached,
             cache_ttl_s=self._cache_ttl_s,
-            history_rewritten=self._history_rewritten,
+            history=raw["history_digests"],
             model=self._model,
             tenant=self._tenant,
             system_digest=raw["system_digest"],
