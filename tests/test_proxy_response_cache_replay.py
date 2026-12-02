@@ -322,6 +322,128 @@ def test_buffered_ccr_turn_does_not_write_the_response_cache():
 
 
 # --------------------------------------------------------------------------
+# 3b. A resolved CCR reply is cached resolved; an unresolved one is not cached
+# --------------------------------------------------------------------------
+
+
+_OPENAI_CCR_ORIGINAL = "row 1: the original uncompressed rows\nrow 2: more of them"
+
+
+def _openai_completion(message: dict, finish_reason: str) -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+
+
+def _openai_retrieve_reply(hash_key: str) -> dict:
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "headroom_retrieve", "arguments": json.dumps({"hash": hash_key})},
+    }
+    return _openai_completion(
+        {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+    )
+
+
+def _openai_final_reply() -> dict:
+    return _openai_completion({"role": "assistant", "content": "there are 2 rows"}, "stop")
+
+
+def _post_openai_ccr_twice(upstream: list, hash_key: str) -> tuple[list, int]:
+    """POST the same non-streaming chat request twice; return both replies and the upstream call count."""
+    reset_compression_store()
+    remaining = list(upstream)
+    sent: list[dict] = []
+
+    async def _retry(method, url, headers, body, *args, **kwargs):  # noqa: ANN001
+        sent.append(json.loads(json.dumps(body)))
+        status, payload = remaining.pop(0)
+        return httpx.Response(status, json=payload, headers={"content-type": "application/json"})
+
+    request = {
+        "model": "gpt-4o",
+        "messages": [
+            {
+                "role": "user",
+                "content": f"how many rows? [2 items compressed to 0. Retrieve more: hash={hash_key}]",
+            }
+        ],
+    }
+    replies = []
+    with patch("headroom.proxy.server.AnyLLMBackend"):
+        app = create_app(_ccr_cache_config())
+        with TestClient(app) as client:
+            client.app.state.proxy._retry_request = _retry
+            for _ in range(2):
+                resp = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer test-key"},
+                    json=request,
+                )
+                assert resp.status_code == 200, resp.text
+                replies.append(resp.json()["choices"][0]["message"])
+    return replies, len(sent)
+
+
+def _store_openai_ccr_original() -> str:
+    reset_compression_store()
+    return get_compression_store(backend=InMemoryBackend()).store(
+        original=_OPENAI_CCR_ORIGINAL,
+        compressed="[2 items compressed to 0]",
+        original_item_count=2,
+        compressed_item_count=0,
+    )
+
+
+def test_openai_cache_replays_the_ccr_resolved_reply():
+    """The first caller got the answer after retrieval; so must the second.
+
+    The cache used to keep the upstream body from before retrieval ran, so an
+    identical request was answered with a bare ``headroom_retrieve`` tool call
+    the client never declared, and no upstream call.
+    """
+    hash_key = _store_openai_ccr_original()
+    try:
+        # Request 1 takes two upstream calls (tool call, then the continuation).
+        replies, upstream_calls = _post_openai_ccr_twice(
+            [(200, _openai_retrieve_reply(hash_key)), (200, _openai_final_reply())], hash_key
+        )
+    finally:
+        reset_compression_store()
+
+    assert upstream_calls == 2, "request 2 should be a cache hit"
+    assert replies[0]["content"] == "there are 2 rows"
+    assert replies[1] == replies[0]
+    assert not replies[1].get("tool_calls")
+
+
+def test_openai_cache_does_not_store_a_reply_still_asking_for_retrieval():
+    """A failed continuation forwards the model's own reply; it must not be pinned in the cache."""
+    hash_key = _store_openai_ccr_original()
+    try:
+        replies, upstream_calls = _post_openai_ccr_twice(
+            [
+                (200, _openai_retrieve_reply(hash_key)),
+                (500, {"error": {"message": "boom"}}),  # request 1: continuation fails
+                (200, _openai_retrieve_reply(hash_key)),
+                (200, _openai_final_reply()),  # request 2: goes upstream and resolves
+            ],
+            hash_key,
+        )
+    finally:
+        reset_compression_store()
+
+    assert upstream_calls == 4, "request 2 must reach the upstream, not the cache"
+    assert replies[1]["content"] == "there are 2 rows"
+
+
+# --------------------------------------------------------------------------
 # 4. The PERF line marks a cache-served turn
 # --------------------------------------------------------------------------
 
