@@ -239,12 +239,27 @@ def build_install_env(*, port: int, backend: str) -> dict[str, str]:
     return {}
 
 
+def _managed_config_path(manifest: DeploymentManifest) -> Path:
+    """The config file this deployment manages: the recorded path wins.
+
+    ``opencode_config_path()`` honours ``OPENCODE_CONFIG``, and a restart does
+    not necessarily inherit the shell that first applied the deployment -- a
+    watchdog recovery or a supervised start resolves the default path instead.
+    Re-resolving it there manages a different file than the mutations recorded,
+    so the saved models reappear in the wrong config.
+    """
+    for mutation in getattr(manifest, "mutations", []):
+        if mutation.target == ToolTarget.OPENCODE.value and mutation.path:
+            return Path(mutation.path)
+    return opencode_config_path()
+
+
 def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None:
     """Apply OpenCode provider-scope configuration when requested."""
     if manifest.scope != ConfigScope.PROVIDER.value:
         return None
 
-    config_file = opencode_config_path()
+    config_file = _managed_config_path(manifest)
     config_file.parent.mkdir(parents=True, exist_ok=True)
     backup_file = config_file.with_name(config_file.name + ".headroom-backup")
     migrate_legacy_opencode_jsonc_backup(config_file, backup_file)

@@ -201,7 +201,7 @@ def report(step: str, ok: bool, detail: str) -> None:
         raise SystemExit(1)
 
 
-def main() -> None:
+def _run_proof(teardown: list) -> None:
     opener = subprocess.run(
         [find_opencode(), "--version"], capture_output=True, text=True, timeout=120
     ).stdout.strip()
@@ -212,6 +212,7 @@ def main() -> None:
     upstream = ThreadingHTTPServer(("127.0.0.1", UPSTREAM_PORT), MockUpstream)
     upstream.daemon_threads = True
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    teardown.append(lambda: (upstream.shutdown(), upstream.server_close()))
 
     proxy_env = dict(os.environ)
     proxy_env.update(
@@ -245,6 +246,7 @@ def main() -> None:
         stdout=proxy_log,
         stderr=subprocess.STDOUT,
     )
+    teardown.append(lambda: _stop_proxy(proxy, proxy_log))
     for _ in range(90):
         if proxy.poll() is not None:
             proxy_log.close()
@@ -327,6 +329,18 @@ def main() -> None:
             bool(auth) and API_KEY in auth,
             f"authorization={'present' if auth else 'MISSING'}",
         )
+        # Delivery is not success: a run that reached the proxy and then failed
+        # must not pass. Check the exit status and the model's answer.
+        report(
+            f"{label}: OpenCode finished the turn",
+            proc.returncode == 0,
+            f"exit={proc.returncode} stderr={proc.stderr.strip()[-400:]}",
+        )
+        report(
+            f"{label}: the model answered through the proxy",
+            "PROOF_OK" in proc.stdout,
+            f"stdout={proc.stdout.strip()[-400:]}",
+        )
 
     mutation = apply_provider_scope(m)
     assert mutation is not None
@@ -366,16 +380,31 @@ def main() -> None:
     )
     live_turn("after re-apply")
 
+    print(f"\nPASS: real OpenCode {opener} selected and authenticated headroom/{CUSTOM_MODEL}")
+
+
+def _stop_proxy(proxy: subprocess.Popen, proxy_log: object) -> None:
     proxy_log.close()
     proxy.terminate()
     try:
         proxy.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proxy.kill()
-    upstream.shutdown()
-    upstream.server_close()
 
-    print(f"\nPASS: real OpenCode {opener} selected and authenticated headroom/{CUSTOM_MODEL}")
+
+def main() -> None:
+    """Run the proof, always tearing down the proxy and the fixture server.
+
+    ``report`` exits on the first failed check, so the teardown cannot live on
+    the success path only: a failed run would leave the proxy holding the fixed
+    port and the next run would fail to start.
+    """
+    teardown: list = []
+    try:
+        _run_proof(teardown)
+    finally:
+        while teardown:
+            teardown.pop()()
 
 
 if __name__ == "__main__":

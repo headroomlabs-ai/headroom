@@ -9,7 +9,7 @@ from typing import Any
 import click
 import pytest
 
-from headroom.install.models import ConfigScope, DeploymentManifest
+from headroom.install.models import ConfigScope, DeploymentManifest, ManagedMutation
 from headroom.providers.opencode.config import HEADROOM_OPENCODE_MODELS
 from headroom.providers.opencode.install import (
     _binding_matches,
@@ -1735,3 +1735,32 @@ def test_apply_provider_scope_leaves_unparseable_config_untouched(
         apply_provider_scope(_manifest())
 
     assert config_file.read_text(encoding="utf-8") == original
+
+
+def test_apply_provider_scope_keeps_the_recorded_config_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-apply without OPENCODE_CONFIG must not switch to the default file.
+
+    The first apply recorded the file it managed. A watchdog recovery (or any
+    supervised start) does not inherit the shell that exported OPENCODE_CONFIG,
+    so re-resolving the path would write the saved models into the default
+    config while deactivation keeps using the recorded one.
+    """
+    home = str(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("OPENCODE_HOME", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+
+    recorded = tmp_path / "custom" / "opencode.json"
+    recorded.parent.mkdir(parents=True)
+    manifest = _manifest(port=8787)
+    manifest.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(recorded))]
+
+    mutation = apply_provider_scope(manifest)
+
+    assert mutation is not None
+    assert mutation.path == str(recorded)
+    assert json.loads(recorded.read_text(encoding="utf-8"))["provider"]["headroom"]
+    assert not (tmp_path / ".config" / "opencode" / "opencode.json").exists()
