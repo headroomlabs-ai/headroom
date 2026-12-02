@@ -25,7 +25,6 @@ import logging
 import os
 import re
 import time
-import uuid
 from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1251,6 +1250,11 @@ class PrefixCacheTracker:
         self._last_activity: float = time.time()
         self._last_original_messages: list[dict[str, Any]] = []
         self._last_forwarded_messages: list[dict[str, Any]] = []
+        # Identity of this conversation lineage for savings accounting (see
+        # ``headroom.proxy.conversation_savings``). Random per tracker, so a
+        # restored or re-created tracker counts its transcript once more
+        # rather than aliasing another conversation.
+        self.savings_key: str = os.urandom(8).hex()
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads
@@ -1294,30 +1298,26 @@ class PrefixCacheTracker:
         # non-kept turns to keep dropped on subsequent warm turns.
         self.reasoning_drop_upto: int = 0
 
-        # Identity of this tracker for the novel-savings ledger
-        # (headroom.proxy.conversation_savings). A tracker rebuilt after a
-        # restart gets a new key and re-counts its prefix once.
-        self.savings_key: str = uuid.uuid4().hex
         # For each recent turn resolved by lineage, the turn whose history it
-        # extends (None for a lineage's first turn). See ``savings_identity``.
+        # extends (None for a lineage's first turn). See ``savings_turn``.
         self._turn_parents: dict[int, int | None] = {}
 
-    def savings_identity(self) -> tuple[str | None, tuple[int, int | None] | None]:
-        """``(conversation_key, (turn, parent_turn))`` for the current request.
+    def savings_turn(self) -> tuple[int, int | None] | None:
+        """``(turn, parent_turn)`` for the current request, if lineage names it.
 
         Reusing a tracker does not make two requests one conversation: with
         freezing disabled, over the lineage cap, or without a usable history,
-        unrelated requests share one. Those get ``(None, None)``. A request
-        resolved by lineage names its own turn and the turn it continues, so
-        forks of one turn are each measured from that turn, not from each
-        other. The parent is None on a lineage's first turn and
-        ``_UNKNOWN_PARENT_TURN`` when a later turn continues none by name.
+        unrelated requests share one. Those get ``None``. A request resolved by
+        lineage names its own turn and the turn it continues, so forks of one
+        turn are each measured from that turn, not from each other. The parent
+        is None on a lineage's first turn and ``_UNKNOWN_PARENT_TURN`` when a
+        later turn continues none by name.
         """
         resolved = _resolved_turn.get()
         if resolved is None or resolved[0] is not self or resolved[1] not in self._turn_parents:
-            return None, None
+            return None
         turn = resolved[1]
-        return f"{self.provider}:{self.savings_key}", (turn, self._turn_parents[turn])
+        return turn, self._turn_parents[turn]
 
     def get_frozen_message_count(self) -> int:
         """How many leading messages to skip compression on the next turn.

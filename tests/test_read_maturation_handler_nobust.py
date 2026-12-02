@@ -237,6 +237,7 @@ def _drive_session(
     cache_hits: bool = True,
     tools: list[dict] | None = None,
     totals_out: list[int] | None = None,
+    novel_out: list[int] | None = None,
 ) -> list[list[dict]]:
     """Drive ``n_turns`` cumulative turns of ``convo`` through the real handler
     with a mocked upstream; return the forwarded message arrays per turn. When
@@ -244,7 +245,8 @@ def _drive_session(
     appended to it. The upstream caches up to the handler's breakpoint, or
     reports no cache at all when ``cache_hits`` is False. When ``totals_out`` is
     given, the funnel's running ``tokens_saved_total`` is appended after each
-    turn."""
+    turn, and ``novel_out`` likewise gets its running novel
+    (``new_input_saved_tokens_total``) figure."""
     app = create_app(config)
     forwarded: list[list[dict]] = []
     with TestClient(app) as client:
@@ -303,6 +305,8 @@ def _drive_session(
                     saved_out.append(int(r.headers.get("x-headroom-tokens-saved", 0)))
                 if totals_out is not None:
                     totals_out.append(int(proxy.metrics.tokens_saved_total))
+                if novel_out is not None:
+                    novel_out.append(int(proxy.metrics.new_input_saved_tokens_total))
         finally:
             proxy._retry_request = original_retry
     return forwarded
@@ -708,6 +712,7 @@ def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
     )
     saved: list[int] = []
     totals: list[int] = []
+    novel: list[int] = []
     forwarded = _drive_session(
         config,
         n_turns=6,
@@ -716,14 +721,17 @@ def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
         convo=_two_reads_convo,
         cache_hits=False,
         totals_out=totals,
+        novel_out=novel,
     )
 
+    # Request totals are each request's own saving.
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
     first = _matured_turn(forwarded, READ_ID)
     second = _matured_turn(forwarded, READ2_ID)
     assert first is not None and second is not None, (first, second, saved)
     assert second == first + 1, f"setup: Reads must mature back to back ({first}, {second})"
 
-    booked = [b - a for a, b in zip([0, *totals], totals, strict=False)]
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
     assert booked[first] > 0, f"first maturation booked nothing: {booked}"
     # The two Reads are the same size, so each maturation books about as much.
     assert booked[second] > booked[first] * 0.5, (
@@ -763,6 +771,7 @@ def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch
     )
     saved: list[int] = []
     totals: list[int] = []
+    novel: list[int] = []
     forwarded = _drive_session(
         config,
         n_turns=3,
@@ -771,14 +780,17 @@ def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch
         convo=lambda n: _convo(3 if n < 2 else 4),
         cache_hits=cache_hits,
         totals_out=totals,
+        novel_out=novel,
     )
 
     assert _matured_turn(forwarded, READ_ID) == 0, "setup: the Read must mature at once"
     assert _matured_turn(forwarded[1:], READ_ID) == 0, "setup: the resend must replay it"
     assert saved[0] > 0 and totals[0] == saved[0], (saved, totals)
     assert saved[1] < saved[0] * 0.2, f"setup: the resend removes nothing new: {saved}"
-    assert totals[1] - totals[0] == saved[1], f"resend re-booked the Read: {totals}"
-    assert totals[2] == totals[1], f"the continuation re-booked the prefix: {totals}"
+    assert [totals[0], totals[1] - totals[0], totals[2] - totals[1]] == saved, (saved, totals)
+    assert novel[0] == saved[0], (saved, novel)
+    assert novel[1] - novel[0] <= saved[1], f"resend counted the Read as new: {novel}"
+    assert novel[2] == novel[1], f"the continuation counted the prefix as new: {novel}"
 
 
 def _bulk_then_read_convo(nquiet: int) -> list[dict]:
@@ -840,6 +852,7 @@ def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, con
     )
     saved: list[int] = []
     totals: list[int] = []
+    novel: list[int] = []
     forwarded = _drive_session(
         config,
         n_turns=len(requests),
@@ -848,14 +861,19 @@ def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, con
         convo=lambda n: convo(requests[n]),
         cache_hits=False,
         totals_out=totals,
+        novel_out=novel,
     )
 
+    # The resend keeps its own request total; only the split says it is replay.
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
     resend = next(i for i in range(1, len(requests)) if requests[i] == requests[i - 1])
     matured = resend - 1
     newest = READ2_ID if convo is _two_reads_convo else READ_ID
     assert _matured_turn(forwarded, newest) == matured, ("setup", saved, totals)
-    booked = [b - a for a, b in zip([0, *totals], totals, strict=False)]
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
     assert booked[matured] > 0, f"the maturation booked nothing: {booked}"
     if convo is _bulk_then_read_convo:
-        assert totals[matured - 1] > booked[matured], f"setup: parent holds too little: {totals}"
-    assert booked[resend:] == [0] * (len(requests) - resend), f"re-booked the Read: {totals}"
+        assert novel[matured - 1] > booked[matured], f"setup: parent holds too little: {totals}"
+    assert booked[resend:] == [0] * (len(requests) - resend), (
+        f"counted the Read as new again: {novel}"
+    )

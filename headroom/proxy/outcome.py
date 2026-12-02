@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
-from headroom.proxy.conversation_savings import get_conversation_savings
+from headroom.proxy.conversation_savings import TurnLineage, get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
     headline_tokens_saved,
@@ -194,33 +194,33 @@ class RequestOutcome:
     # conversation_key: stable across every turn of one conversation, from
     #     ``conversation_key_from_body``. Paired with
     #     ``conversation_tokens_saved`` it lets the funnel tell a first-time
-    #     removal from a re-run of one already counted. Set on OpenAI's
-    #     ``/v1/responses`` and on Anthropic ``/v1/messages`` (keyed by the
-    #     prefix tracker, whose replayed prefix keeps earlier compression);
-    #     ``None`` on paths whose ``tokens_saved`` is already novel-only, and
-    #     on Anthropic requests that share a tracker without naming a
-    #     conversation. See ``conversation_savings``.
-    # conversation_turn: ``(turn, parent_turn)`` on Anthropic, so the total is
-    #     measured from the turn this request extends. ``None`` where the
-    #     conversation is one running series (``/v1/responses``).
+    #     removal from a re-run of one already counted. Both stay ``None`` on
+    #     paths whose ``tokens_saved`` is already novel-only. Set by every
+    #     handler that receives the whole transcript each turn. See
+    #     ``conversation_savings``.
     # conversation_tokens_saved: the conversation's RUNNING removed-token
-    #     total as of this request, which on ``/v1/responses`` is what the
-    #     compressor reports every turn because it recompresses the whole
+    #     total as of this request, which is what those two paths measure
+    #     every turn because the client re-sends the whole raw
     #     transcript. Not the same quantity as ``tokens_saved`` on the WS
     #     path, where the outcome carries a per-turn delta.
-    # conversation_matured: ``(tool_use_id, tokens)`` for the matured Reads in
-    #     that total on Anthropic, so what the conversation has already booked
-    #     for one is not booked again.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
-    conversation_matured: tuple[tuple[str, int], ...] = ()
-    conversation_turn: tuple[int, int | None] | None = None
+    # conversation_lineage: the turn this request is and the turn it extends
+    #     (Anthropic), so the novel/replayed split is measured from that parent.
+    #     It does not change the request's token total.
+    conversation_lineage: TurnLineage | None = None
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
     #     do not measure items yet.
     savings_measure: ItemMeasure | None = None
     transforms_applied: tuple[str, ...] = ()
+    # shaped_output_tokens: the output the output-savings ledger observes for
+    #     this outcome, when it differs from the billed ``output_tokens``. A
+    #     WebSocket memory continuation is one logical turn billed as several
+    #     upstream requests; its final outcome carries the whole turn's output
+    #     here so the ledger sees one observation. None = use output_tokens.
+    shaped_output_tokens: int | None = None
     waste_signals: dict[str, int] | None = None
     num_messages: int = 0
     turn_id: str | None = None
@@ -354,10 +354,9 @@ class RequestOutcome:
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
-        conversation_matured: tuple[tuple[str, int], ...] = (),
+        conversation_lineage: TurnLineage | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
-        conversation_turn: tuple[int, int | None] | None = None,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -433,8 +432,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
-            conversation_matured=conversation_matured,
-            conversation_turn=conversation_turn,
+            conversation_lineage=conversation_lineage,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             status_code=status_code,
@@ -611,9 +609,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
 
             _rec = get_recorder()
 
+            shaped_output = (
+                outcome.output_tokens
+                if outcome.shaped_output_tokens is None
+                else outcome.shaped_output_tokens
+            )
+
             def _record_and_estimate() -> tuple[int, int]:
-                _rec.record_from_labels(outcome.transforms_applied, outcome.output_tokens)
-                return _rec.request_savings_range(outcome.transforms_applied, outcome.output_tokens)
+                _rec.record_from_labels(outcome.transforms_applied, shaped_output)
+                return _rec.request_savings_range(outcome.transforms_applied, shaped_output)
 
             # Both calls take the recorder lock, and the every-Nth record also
             # does a full read-modify-write of the ledger file — run them
@@ -632,21 +636,46 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
 
-    # Savings that are new to this conversation. Per-request descriptions
-    # below keep ``outcome.tokens_saved`` -- the wire truth for THIS request --
-    # while everything that accumulates across turns uses this, so a removed
-    # token is counted once per conversation instead of once per turn. Falls
-    # back to ``tokens_saved`` on paths that do not distinguish, which is
-    # already the novel figure there. See ``conversation_savings``.
+    # Savings that are new to this conversation: the part of this request's
+    # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
+    # that do not distinguish. See ``conversation_savings``.
     novel_tokens_saved = get_conversation_savings().novel(
-        outcome.conversation_key,
-        outcome.conversation_tokens_saved,
-        outcome.conversation_turn,
-        matured=outcome.conversation_matured,
-        tokens_saved=outcome.tokens_saved,
+        outcome.conversation_key, outcome.conversation_tokens_saved
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved
+    # The part of this request's removal that an earlier turn already made.
+    # The request really is that much smaller, so it stays in the token
+    # totals; but it would have sat in the cached prefix, so it is PRICED
+    # there (a cache read while the cache is warm) instead of as fresh input.
+    # Measured from ``tokens_saved``, the wire figure for this request, so a
+    # session-end residual that removed nothing books nothing; capped at the
+    # running total, so a turn that carries a deferred frame's savings (the
+    # Responses WebSocket) cannot book the standing removal twice.
+    replayed_tokens_saved = 0
+    if outcome.conversation_key and outcome.conversation_tokens_saved is not None:
+        standing = min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))
+        replayed_tokens_saved = max(0, standing - novel_tokens_saved)
+    booked_tokens_saved = novel_tokens_saved + replayed_tokens_saved
+    # Where the request names its parent turn, the split (not the total above)
+    # is measured from that turn instead of the previous request.
+    if (
+        outcome.conversation_key
+        and outcome.conversation_tokens_saved is not None
+        and outcome.conversation_lineage is not None
+    ):
+        from_parent = get_conversation_savings().novel_from_parent(
+            outcome.conversation_key,
+            outcome.conversation_lineage,
+            limit=booked_tokens_saved,
+            otherwise=novel_tokens_saved,
+        )
+        if from_parent is not None:
+            replayed_tokens_saved = min(
+                booked_tokens_saved - from_parent,
+                max(0, min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))),
+            )
+            novel_tokens_saved = booked_tokens_saved - replayed_tokens_saved
 
     # Outcome stage: hand the meter's reading to any pipeline extension that
     # adapts to it — a ceiling that was hit, an effort setting that did or did
@@ -738,7 +767,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         model=outcome.model,
         input_tokens=billed_input_tokens,
         output_tokens=outcome.output_tokens,
-        tokens_saved=novel_tokens_saved,
+        tokens_saved=booked_tokens_saved,
+        replayed_tokens_saved=replayed_tokens_saved,
         latency_ms=outcome.total_latency_ms,
         cached=outcome.cache_hit,
         overhead_ms=outcome.overhead_ms,
@@ -772,7 +802,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if cost_tracker is not None:
         cost_tracker.record_tokens(
             outcome.model,
-            novel_tokens_saved,
+            booked_tokens_saved,
             billed_input_tokens,
             cache_read_tokens=outcome.cache_read_tokens,
             cache_write_tokens=outcome.cache_write_tokens,
@@ -785,6 +815,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # cost tracker feeds the dashboard's per-model table, which read
             # compression only while its own headline counted both layers.
             tool_schema_saved=tool_search_saved,
+            replayed_saved=replayed_tokens_saved,
             provider_reported=input_provider_reported,
         )
 

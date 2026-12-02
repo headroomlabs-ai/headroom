@@ -3,50 +3,39 @@
 Providers disagree about what a request's ``tokens_saved`` means, and the
 disagreement only shows up once something sums it.
 
-Anthropic's cached prefix is frozen -- the router leaves it alone so the
-provider's prefix cache keeps hitting -- but it is frozen in its COMPRESSED
-form: every turn replays the bytes forwarded last turn, while ``tok_before``
-counts the client's original bytes. A turn's ``tokens_saved`` therefore
-includes every earlier turn's removal again, and a noop turn of a long session
-repeats the last figure (#5069). The handler names each request's turn and the
-turn whose history it extends (``PrefixCacheTracker.savings_identity``), and the
-ledger books the growth over that parent turn, and a first turn's whole total.
-The total does not subtract the proactive expansion text a request sends, so a
-booking can exceed its ``tokens_saved``. A turn can be measured from a total
-that holds none of a matured Read's removal, or only part of it: a resend or
-sibling of the turn that matured it, or a turn whose parent's added text offset
-the removal. The ledger takes what the conversation has already booked for the
-rest of that Read off the growth, after leaving room for the Reads the parent did
-not list, and credits a Read only with what is booked. A credit lasts while a
-remembered turn lists its Read.
-A request on a shared tracker, or whose parent turn is unknown, keeps ordinary
-per-request accounting.
+A path whose request carries only the turn's new content reports a
+``tokens_saved`` that is new to the conversation. Summing across turns counts
+each removed token once.
 
-OpenAI's ``/v1/responses`` carries the whole transcript in every request and
-the router recompresses all of it, so a turn's ``tokens_saved`` is the running
-total of everything removed from that conversation so far. Summing across
-turns counts the same removed token once per remaining turn: roughly twenty
-times on a twenty-turn conversation.
+OpenAI's ``/v1/responses`` and Anthropic's ``/v1/messages`` carry the whole raw
+transcript in every request. The router recompresses it (Responses) or replays
+the compressed form of its frozen prefix (Messages), so a turn's
+``tokens_saved`` is the running total of everything removed from that
+conversation so far. Summing across turns counts the same removed token once
+per remaining turn: roughly twenty times on a twenty-turn conversation.
 
-Measured 2026-09-08 across one machine's retained proxy logs: gpt/codex models
-reported 8.10M tokens saved against 3.90M tokens of new input (2.1x, which no
-share of new content can be), where Claude reported 4.18M against 43.3M. Two
-requests from the same machine and the same minute::
+So do OpenAI chat completions and Gemini. Those handlers and the Anthropic one
+key their total on the conversation's prefix-tracker lineage
+(``PrefixCacheTracker.savings_key``), because a Claude Code session and its
+subagents share one session id.
 
-    gpt-6-astra   tok_before=156260 tok_after=80240 tok_saved=76020 cache_read=66304
-    claude-opus-5 tok_before=114024 tok_after=113566 tok_saved=458   cache_read=98503
+Every one of those requests really is that much smaller, so the token totals
+keep the per-request figure. What changes is the price: the funnel splits each
+request's removal into the part new to the conversation, priced as fresh
+input, and the part an earlier turn already removed
+(``replayed_tokens_saved``), priced as cached prefix against the request's own
+cache mix (a read while warm, a re-write when cold). Rates against new input
+count the novel part only.
 
-Every cumulative consumer inherits the inflation: lifetime savings totals, the
-per-model savings percent, the dollar figure (repeat removals priced at the
-full uncached input rate when the alternative was a cache read at ~0.1x), and
-any rate dividing savings by new input, which then has no 100% ceiling.
-
-This module converts the cumulative series into the incremental one. Per
-request descriptions keep the wire truth -- ``tok_before``/``tok_after``, the
-request log and the transformations feed all still say what left this process
--- because those tokens really were removed from this request's payload. Only
-the running totals switch to the novel figure, so a removed token is counted
-once per conversation instead of once per turn.
+On Anthropic, growth over the previous request is not enough to draw that line:
+a retry or an edited message continues an earlier turn, not the last one, and a
+matured Read can reach a request whose parent never held it. Where the handler
+can name the turn a request extends (``PrefixCacheTracker.savings_turn``),
+``ConversationSavings.novel_from_parent`` measures the novel part from that
+parent and credits each matured Read once. It only moves tokens between the
+novel and replayed parts; a request's token total is the same either way. A
+request on a shared tracker, or whose parent turn is unknown, keeps the split
+described above.
 """
 
 from __future__ import annotations
@@ -54,6 +43,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import Counter, OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from headroom.proxy.output_savings_policy import _unwrap_response_create_body
@@ -108,8 +98,8 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        the payload is this turn's increment, so ``tokens_saved`` is already
        per-request and must not be differenced.
 
-    Chat-completions bodies (no ``input``) return ``None``: their handlers
-    freeze the cached prefix, so their ``tokens_saved`` is novel-only already.
+    Chat-completions bodies (no ``input``) return ``None``: that handler keys
+    its running total on the prefix-tracker lineage instead.
     """
     if not isinstance(body, dict):
         return None
@@ -170,12 +160,28 @@ def turn_conversation_key(body: Any, *, session_id: str | None = None) -> str | 
 # transcript once, so the cap trades a bounded, one-off overcount for bounded
 # memory. 512 is far above the number of conversations one client keeps warm.
 DEFAULT_MAX_CONVERSATIONS = 512
-# Turn totals kept for paths that name a parent turn, apart from the running
-# series above so they cannot push those out. A forgotten parent falls back to
-# per-request accounting. A matured Read's credit goes with the last remembered
+# Turn totals kept for requests that name a parent turn, apart from the running
+# series above so they cannot push those out. A forgotten parent leaves the
+# series' split in place. A matured Read's credit goes with the last remembered
 # turn listing it, so this bounds the credits too; a later turn that lists the
-# Read again, measured from a parent without it, books it once more.
+# Read again, measured from a parent without it, counts it as novel once more.
 DEFAULT_MAX_TURNS = 4096
+
+
+@dataclass(frozen=True)
+class TurnLineage:
+    """Where one request sits in its conversation, for ``novel_from_parent``.
+
+    ``total`` is the removal the lineage's replayed prefix holds as of this
+    request, including what proactive expansion text (sent once, never kept)
+    offsets on the wire. ``matured`` lists ``(read_id, tokens)`` for the
+    matured Reads in it.
+    """
+
+    turn: int
+    parent_turn: int | None
+    total: int
+    matured: tuple[tuple[str, int], ...] = ()
 
 
 class ConversationSavings:
@@ -192,100 +198,25 @@ class ConversationSavings:
         # (conversation, turn) -> (total, {matured Read: tokens of its removal
         # that total holds})
         self._turns: OrderedDict[tuple[str, int], tuple[int, dict[str, int]]] = OrderedDict()
-        # (conversation, matured Read) -> tokens of its removal booked so far,
-        # and how many of the turns above list it
+        # (conversation, matured Read) -> tokens of its removal counted novel so
+        # far, and how many of the turns above list it
         self._credits: dict[tuple[str, str], int] = {}
         self._listings: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
 
-    def novel(
-        self,
-        conversation_key: str | None,
-        cumulative: int | None,
-        turn: tuple[int, int | None] | None = None,
-        matured: tuple[tuple[str, int], ...] = (),
-        tokens_saved: int = 0,
-    ) -> int | None:
+    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
         ``cumulative`` is the conversation's running removed-token total as of
         this request. Returns ``None`` when the caller cannot supply both a
         conversation key and a total, which means "this path does not
-        distinguish" -- the funnel then falls back to ``tokens_saved``, the
-        ordinary per-request figure.
-
-        Without ``turn`` the conversation is one running series. With
-        ``turn=(this_turn, parent_turn)`` the total is remembered for this turn
-        and measured from the parent's. A turn with no parent
-        (``parent_turn=None``: a first turn, or a resend of one) is measured
-        from zero. ``None`` is also returned when the parent's total was never
-        recorded (unknown parent, in flight, failed, forgotten), because
-        continuity is then not established.
-
-        ``matured`` lists ``(read_id, tokens)`` for the matured Reads in this
-        turn's total. Growth over the parent is taken to be the part of a
-        Read's removal the parent's total does not hold, before anything else:
-        what is already booked for that part comes off, and what this call
-        books is credited to the Read, up to its ``tokens``. Reads the parent
-        did not list go first, and their removal no turn has booked is not
-        taken for an older Read's part coming back. ``tokens_saved`` is what
-        the request books when the answer is ``None``. The total is remembered
-        whole either way.
+        distinguish" -- the funnel then falls back to ``tokens_saved``, which
+        is already novel-only on providers that freeze their cached prefix.
         """
         if not conversation_key or cumulative is None:
             return None
 
         total = max(0, int(cumulative))
-        if turn is not None:
-            current, parent = turn
-            with self._lock:
-                base: tuple[int, dict[str, int]] | None = (0, {})
-                if parent is not None:
-                    base = self._turns.get((conversation_key, parent))
-                    if base is not None:
-                        self._turns.move_to_end((conversation_key, parent))
-                base_total, base_holds = base if base is not None else (0, {})
-                reads = sorted(matured, key=lambda read: read[0] in base_holds)
-                growth = max(0, total - base_total)
-                # Removal nobody has booked, in Reads the parent did not list. It
-                # explains growth before an older Read's booked part coming back.
-                unbooked_new = sum(
-                    max(0, n - self._credits.get((conversation_key, read_id), 0))
-                    for read_id, n in reads
-                    if read_id not in base_holds
-                )
-                covered: dict[str, int] = {}
-                for read_id, n in reads:
-                    booked = self._credits.get((conversation_key, read_id), 0)
-                    owed = min(n, booked) - base_holds.get(read_id, 0)
-                    reserved = unbooked_new if read_id in base_holds else 0
-                    covered[read_id] = max(0, min(owed, growth - reserved))
-                    growth -= covered[read_id]
-                novel = None if base is None else growth
-                # A net booking can fall short of the removals in it (text added
-                # to the same request offsets them), so a Read is credited, and
-                # this turn's total holds, only what is accounted for here.
-                unallocated = max(0, tokens_saved) if novel is None else novel
-                room = total
-                holds: dict[str, int] = {}
-                for read_id, n in reads:
-                    booked = self._credits.get((conversation_key, read_id), 0)
-                    share = max(0, min(n - booked, unallocated))
-                    self._credits[(conversation_key, read_id)] = booked + share
-                    unallocated -= share
-                    held = base_holds.get(read_id, 0) + covered[read_id] + share
-                    holds[read_id] = min(n, held, room)
-                    room -= holds[read_id]
-                self._listings.update((conversation_key, read_id) for read_id in holds)
-                replaced = self._turns.get((conversation_key, current))
-                self._turns[(conversation_key, current)] = (total, holds)
-                if replaced is not None:
-                    self._release(conversation_key, replaced[1])
-                while len(self._turns) > self._max_turns:
-                    (evicted, _), (_, evicted_holds) = self._turns.popitem(last=False)
-                    self._release(evicted, evicted_holds)
-            return novel
-
         with self._lock:
             previous = self._seen.get(conversation_key, 0)
             self._seen[conversation_key] = total
@@ -298,6 +229,80 @@ class ConversationSavings:
         # for the first time, and the next turn counts from the lower base
         # rather than waiting for the old high-water mark to be re-reached.
         return max(0, total - previous)
+
+    def novel_from_parent(
+        self,
+        conversation_key: str,
+        lineage: TurnLineage,
+        *,
+        limit: int,
+        otherwise: int,
+    ) -> int | None:
+        """The part of this request's removal that is new since its parent turn.
+
+        The total is remembered for this turn and measured from the parent's. A
+        turn with no parent (a first turn, or a resend of one) is measured from
+        zero. ``None`` means the parent's total was never recorded (unknown
+        parent, in flight, failed, forgotten), so continuity is not
+        established and the caller keeps ``otherwise`` as the novel figure.
+        The answer never exceeds ``limit``, the request's token total.
+
+        Growth over the parent is taken to be the part of a matured Read's
+        removal the parent's total does not hold, before anything else: what is
+        already counted novel for that part comes off, and what this call
+        counts is credited to the Read, up to its tokens. Reads the parent did
+        not list go first, and their removal no turn has counted is not taken
+        for an older Read's part coming back.
+        """
+        total = max(0, int(lineage.total))
+        parent = lineage.parent_turn
+        with self._lock:
+            base: tuple[int, dict[str, int]] | None = (0, {})
+            if parent is not None:
+                base = self._turns.get((conversation_key, parent))
+                if base is not None:
+                    self._turns.move_to_end((conversation_key, parent))
+            base_total, base_holds = base if base is not None else (0, {})
+            reads = sorted(lineage.matured, key=lambda read: read[0] in base_holds)
+            growth = max(0, total - base_total)
+            # Removal nobody has counted, in Reads the parent did not list. It
+            # explains growth before an older Read's counted part coming back.
+            unbooked_new = sum(
+                max(0, n - self._credits.get((conversation_key, read_id), 0))
+                for read_id, n in reads
+                if read_id not in base_holds
+            )
+            covered: dict[str, int] = {}
+            for read_id, n in reads:
+                booked = self._credits.get((conversation_key, read_id), 0)
+                owed = min(n, booked) - base_holds.get(read_id, 0)
+                reserved = unbooked_new if read_id in base_holds else 0
+                covered[read_id] = max(0, min(owed, growth - reserved))
+                growth -= covered[read_id]
+            novel = None if base is None else min(growth, max(0, limit))
+            # A net figure can fall short of the removals in it (text added to
+            # the same request offsets them), so a Read is credited, and this
+            # turn's total holds, only what is accounted for here.
+            unallocated = max(0, otherwise) if novel is None else novel
+            room = total
+            holds: dict[str, int] = {}
+            for read_id, n in reads:
+                booked = self._credits.get((conversation_key, read_id), 0)
+                share = max(0, min(n - booked, unallocated))
+                self._credits[(conversation_key, read_id)] = booked + share
+                unallocated -= share
+                held = base_holds.get(read_id, 0) + covered[read_id] + share
+                holds[read_id] = min(n, held, room)
+                room -= holds[read_id]
+            self._listings.update((conversation_key, read_id) for read_id in holds)
+            replaced = self._turns.get((conversation_key, lineage.turn))
+            self._turns[(conversation_key, lineage.turn)] = (total, holds)
+            if replaced is not None:
+                self._release(conversation_key, replaced[1])
+            while len(self._turns) > self._max_turns:
+                (evicted, _), (_, evicted_holds) = self._turns.popitem(last=False)
+                self._release(evicted, evicted_holds)
+        return novel
 
     def _release(self, conversation_key: str, holds: dict[str, int]) -> None:
         """Drop a forgotten turn's listings, and any credit left unlisted."""
