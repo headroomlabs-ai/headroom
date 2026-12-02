@@ -8335,11 +8335,27 @@ class ContentRouter(Transform):
             locs: list[tuple[int, int | None, int | None]] = []
             dblocks: list[DedupBlock] = []
             tool_name_map = self._build_tool_name_map(messages)
+            # File reads (``Read``, ``read_file``, …) are protected with the
+            # verbatim tools: the pointer names Headroom's message index, which
+            # no client shows the model, so a folded read is unreadable to it
+            # even though the earlier copy is still in the window (#5064).
             verbatim_tool_ids = {
                 tool_id
                 for tool_id, name in tool_name_map.items()
                 if is_tool_excluded(name, DEFAULT_VERBATIM_EXCLUDE_TOOLS)
+                or is_tool_excluded(name, DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS)
             }
+            read_command_tool_ids = self._protect_read_tool_ids
+            read_commands = self._tool_call_commands
+
+            def _is_protected_read(tool_id: Any, text: str) -> bool:
+                # Same outcome as the per-block ``read_protected`` guard
+                # (HEADROOM_PROTECT_READS): a shell file read whose output is
+                # not confidently DATA keeps its exact bytes. Mirrors the
+                # Responses path's ``read_protected_call_ids``.
+                return tool_id in read_command_tool_ids and _read_output_should_be_protected(
+                    text, command=read_commands.get(tool_id, "")
+                )
 
             def _is_user_read_observation(idx: int) -> bool:
                 # A file read can land in a plain ``role:user`` STRING (text
@@ -8366,18 +8382,25 @@ class ContentRouter(Transform):
                         if not isinstance(block, dict) or block.get("type") != "tool_result":
                             continue
                         tc = block.get("content")
+                        tool_use_id = block.get("tool_use_id")
                         protected = (
                             frozen
                             or _carries_cache_control(block)
-                            or block.get("tool_use_id") in verbatim_tool_ids
+                            or tool_use_id in verbatim_tool_ids
                         )
                         if isinstance(tc, str) and tc:
                             locs.append((i, bidx, None))
-                            dblocks.append(DedupBlock(text=tc, turn=i, protected=protected))
+                            dblocks.append(
+                                DedupBlock(
+                                    text=tc,
+                                    turn=i,
+                                    protected=protected or _is_protected_read(tool_use_id, tc),
+                                )
+                            )
                         elif isinstance(tc, list):
                             # Anthropic tool_result carries LIST content (a `text`
-                            # sub-block holds the bash/read output). The string-only
-                            # path above skipped these entirely, so reads never
+                            # sub-block holds the tool output). The string-only
+                            # path above skipped these entirely, so nothing
                             # deduped on Anthropic models. Dedup the single text
                             # sub-block (the common form); leave multi-text/mixed
                             # blocks verbatim to stay trivially lossless.
@@ -8393,7 +8416,12 @@ class ContentRouter(Transform):
                                 si, sub = text_subs[0]
                                 locs.append((i, bidx, si))
                                 dblocks.append(
-                                    DedupBlock(text=sub["text"], turn=i, protected=protected)
+                                    DedupBlock(
+                                        text=sub["text"],
+                                        turn=i,
+                                        protected=protected
+                                        or _is_protected_read(tool_use_id, sub["text"]),
+                                    )
                                 )
                 elif isinstance(content, str) and content:
                     # Tool output as a STRING under any harness label: OpenAI/Kimi
@@ -8404,10 +8432,12 @@ class ContentRouter(Transform):
                     if role in ("tool", "function") or (
                         role == "user" and _is_user_read_observation(i)
                     ):
+                        tool_call_id = msg.get("tool_call_id")
                         protected = (
                             frozen
                             or ("cache_control" in msg)
-                            or msg.get("tool_call_id") in verbatim_tool_ids
+                            or tool_call_id in verbatim_tool_ids
+                            or _is_protected_read(tool_call_id, content)
                         )
                         locs.append((i, None, None))
                         dblocks.append(DedupBlock(text=content, turn=i, protected=protected))
@@ -8696,8 +8726,8 @@ class ContentRouter(Transform):
                 # read (cat/sed/head/...) whose content is SOURCE CODE — pass it verbatim
                 # so the agent keeps exact bytes to edit from. A read of DATA (json/csv/
                 # log/lockfile/text) is not byte-patched, so it falls through to its
-                # content-specific compressor. Cross-turn dedup still runs later, so
-                # re-reads of the same file are losslessly de-duplicated either way.
+                # content-specific compressor. Cross-turn dedup leaves a protected
+                # read alone too (see ``_cross_turn_dedup_messages``).
                 if tool_use_id in getattr(
                     self, "_protect_read_tool_ids", ()
                 ) and _read_output_should_be_protected(
