@@ -160,11 +160,11 @@ class TurnCapture:
         "_expected_cached",
         "_family",
         "_model",
+        "_name",
         "_future",
         "_inbound",
         "_server_retrievals",
         "_tenant",
-        "conversation",
         "skipped",
     )
 
@@ -175,11 +175,12 @@ class TurnCapture:
         inbound: bytes,
         family: str,
         model: str = "",
-        conversation: str | None = None,
+        conversation: Callable[[], str | None] | None = None,
     ) -> None:
-        # The conversation this request belongs to, when the handler knows it
-        # apart from the key its outcome books savings under. In memory only.
-        self.conversation = conversation
+        # Names the conversation this request belongs to, when the handler
+        # knows it apart from the key its outcome books savings under. Not
+        # called here: the read job calls it, off the request path.
+        self._name = conversation
         # True until a body the reader takes is forwarded: the beacon counts
         # such a request as skipped, not as one it failed to describe.
         self.skipped = True
@@ -217,7 +218,21 @@ class TurnCapture:
         self.skipped = False
         dialect = self._dialect
         size = len(inbound) + (0 if outbound is inbound else len(outbound))
-        self._future = _submit(lambda: _read_request(inbound, outbound, dialect), size)
+        name, self._name = self._name, None
+        self._future = _submit(lambda: _read_request(inbound, outbound, dialect, name), size)
+
+    @property
+    def conversation(self) -> str | None:
+        """The conversation's name, once the read job has worked it out.
+
+        None for a request that was not read: skipped, dropped, or still in
+        the queue. The beacon then falls back to the outcome's own key.
+        """
+        future = self._future
+        if future is None or not future.done() or future.exception() is not None:
+            return None
+        named: str | None = future.result()["conversation"]
+        return named
 
     def note_server_retrieval(self, marker: str, client_calls: int) -> None:
         if len(self._server_retrievals) < MAX_SERVER_RETRIEVALS:
@@ -301,8 +316,14 @@ class TurnCapture:
         )
 
 
-def _read_request(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, Any]:
-    """Read both bodies and look up the strategy behind each marker.
+def _read_request(
+    inbound: bytes,
+    outbound: bytes,
+    dialect: str,
+    name: Callable[[], str | None] | None = None,
+) -> dict[str, Any]:
+    """Read both bodies, look up the strategy behind each marker, and name
+    the conversation with `name`.
 
     Runs on the telemetry thread. Raises ``ValueError`` for a body that cannot
     be read; the capture reports that as a turn it could not describe.
@@ -323,11 +344,17 @@ def _read_request(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, An
             if cls != "unknown":
                 stored[marker] = cls
     raw["stored_classes"] = stored
+    try:
+        raw["conversation"] = name() if name is not None else None
+    except RuntimeError:
+        # The handler changed the body while it was being read here.
+        logger.debug("turn telemetry: conversation not named, body changed under the reader")
+        raw["conversation"] = None
     return raw
 
 
-def first_message_conversation(body: Any) -> str:
-    """Name an Anthropic conversation by the tenant and its first user message.
+def first_message_conversation(body: Any, tenant: str) -> str:
+    """Name an Anthropic conversation by `tenant` and its first user message.
 
     The prefix tracker's own key would do, but a tracker is per model and
     system prompt and is dropped after some idle minutes: a conversation that
@@ -338,11 +365,11 @@ def first_message_conversation(body: Any) -> str:
     conversations that open with different attachments and no text do not
     share a name. Cache breakpoints do not: they move.
 
-    This runs on the request path, so what it reads is bounded: of a long
-    string, its length and its two ends. An attachment of megabytes costs
-    what a paragraph does.
+    It runs in the read job, on the telemetry thread, never on the request
+    path. What it reads is bounded all the same, so that one large attachment
+    does not hold that thread: of a long string, its length and its two ends.
     """
-    digest = hashlib.sha256(get_current_tenant_key().encode("utf-8", "replace"))
+    digest = hashlib.sha256(tenant.encode("utf-8", "replace"))
     messages = body.get("messages") if isinstance(body, dict) else None
     for message in messages if isinstance(messages, list) else ():
         if isinstance(message, dict) and message.get("role") == "user":
@@ -403,8 +430,9 @@ def begin_turn(
     `dialect` is the wire format of the body: ``anthropic``, ``openai_chat`` or
     ``openai_responses``. `tags` is the request's tag dict, which carries the
     capture to the outcome funnel. `conversation` names the request's
-    conversation when the outcome's own key would not; it is called only when
-    the beacon is on, so a proxy with telemetry off hashes nothing for it.
+    conversation when the outcome's own key would not. It is not called here
+    but by the job that reads the request, on the telemetry thread: this hook
+    reads no message content, and a request that is never read is never named.
     """
     from headroom.proxy.output_savings_policy import model_family
     from headroom.telemetry.beacon import is_beacon_enabled
@@ -416,7 +444,7 @@ def begin_turn(
         inbound=inbound,
         family=model_family(str(model or "")),
         model=str(model or ""),
-        conversation=conversation() if conversation is not None else None,
+        conversation=conversation,
     )
     tags[TURN_TAG] = capture
     _current.set(capture)

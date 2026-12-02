@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -6540,8 +6541,8 @@ class OpenAIHandlerMixin:
             model=model,
             # The outcome carries a conversation key only for a turn whose
             # savings are booked against one.
-            conversation=lambda: turn_conversation_key(
-                body, session_id=_responses_session_header(request.headers)
+            conversation=functools.partial(
+                turn_conversation_key, body, session_id=_responses_session_header(request.headers)
             ),
         )
         client = classify_client(headers)

@@ -871,12 +871,13 @@ def test_a_buffered_openai_chat_turn_gets_its_cache_attribution(beacon, monkeypa
 
 
 def test_a_conversation_is_named_by_tenant_and_every_block_of_its_first_message():
-    from headroom.proxy.tenant_key import set_request_tenant_key
+    from headroom.proxy.tenant_key import get_current_tenant_key, set_request_tenant_key
 
     def named(*blocks: Any) -> str:
         first = {"role": "user", "content": list(blocks)}
         later = {"role": "user", "content": "more"}
-        return turn_telemetry.first_message_conversation({"messages": [first, later]})
+        tenant = get_current_tenant_key()
+        return turn_telemetry.first_message_conversation({"messages": [first, later]}, tenant)
 
     def image(data: str) -> dict[str, Any]:
         return {"type": "image", "source": {"type": "base64", "data": data}}
@@ -895,8 +896,8 @@ def test_a_conversation_is_named_by_tenant_and_every_block_of_its_first_message(
 
 
 def test_naming_a_conversation_reads_a_bounded_part_of_a_large_attachment(monkeypatch):
-    """It runs on the request path, for every turn of the conversation: an
-    eight-megabyte attachment must cost what a paragraph does."""
+    """It runs for every turn of the conversation, on the one telemetry
+    thread: an eight-megabyte attachment must cost what a paragraph does."""
     import hashlib
 
     fed: list[int] = []
@@ -919,7 +920,7 @@ def test_naming_a_conversation_reads_a_bounded_part_of_a_large_attachment(monkey
     def named(data: str, blocks: int = 1) -> str:
         image = {"type": "image", "source": {"type": "base64", "data": data}}
         first = {"role": "user", "content": [image] * blocks}
-        return turn_telemetry.first_message_conversation({"messages": [first]})
+        return turn_telemetry.first_message_conversation({"messages": [first]}, "global")
 
     megabytes = "A" * (8 * 1024 * 1024)
     name = named(megabytes)
@@ -932,16 +933,77 @@ def test_naming_a_conversation_reads_a_bounded_part_of_a_large_attachment(monkey
     assert sum(fed) < 512 * 1024, f"{sum(fed):,} bytes hashed for 5,000 attachments"
 
 
-def test_nothing_is_hashed_for_the_conversation_when_the_beacon_is_off(monkeypatch):
+def test_the_request_hook_never_names_the_conversation(beacon, monkeypatch):
+    """Naming reads message content, so it belongs to the read job. The hooks
+    a request runs through must not call it: not when the beacon is off, not
+    when the capture is skipped, not when the reader's queue is full."""
+    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}
+    raw = json.dumps(body).encode()
+    calls: list[str] = []
+
+    def name() -> str:
+        calls.append(threading.current_thread().name)
+        return turn_telemetry.first_message_conversation(body, "tenant")
+
+    def begin() -> dict[str, Any]:
+        tags: dict[str, Any] = {}
+        turn_telemetry.begin_turn(
+            tags, dialect="anthropic", inbound=raw, model="m", conversation=name
+        )
+        return tags
+
+    # The beacon is off: no capture at all.
     monkeypatch.setenv("HEADROOM_BEACON", "off")
-    called: list[int] = []
-    tags: dict[str, Any] = {}
+    assert T.TURN_TAG not in begin()
+    monkeypatch.setenv("HEADROOM_BEACON", "on")
 
-    turn_telemetry.begin_turn(
-        tags, dialect="anthropic", inbound=b"{}", model="m", conversation=lambda: called.append(1)
-    )
+    # The capture is skipped: no body is ever forwarded for it.
+    skipped = begin()[T.TURN_TAG]
+    turn_telemetry.drain()
+    assert skipped.skipped and skipped.conversation is None
 
-    assert not called and T.TURN_TAG not in tags
+    # The reader's queue is full: the request is not read, so not named.
+    monkeypatch.setattr(turn_telemetry, "MAX_PENDING", 0)
+    unread = begin()[T.TURN_TAG]
+    unread.note_forwarded_body(raw)
+    turn_telemetry.drain()
+    assert unread.observation(()) is None and unread.conversation is None
+    monkeypatch.undo()
+    assert calls == [], "the conversation was named for a request that was never read"
+
+    # Read: named once, by the job, with the name the function gives.
+    monkeypatch.setenv("HEADROOM_BEACON", "on")
+    capture = begin()[T.TURN_TAG]
+    assert calls == [], "begin_turn named the conversation on the request path"
+    capture.note_forwarded_body(raw)
+    turn_telemetry.drain()
+    assert len(calls) == 1 and calls[0] != threading.current_thread().name
+    assert capture.conversation == turn_telemetry.first_message_conversation(body, "tenant")
+
+
+def test_the_proxy_names_a_conversation_only_on_the_telemetry_thread(beacon, monkeypatch):
+    """Through the real handler: the name is worked out off the request path,
+    and is the one the tenant and the first message give."""
+    seen: list[tuple[str, str]] = []
+    real = turn_telemetry.first_message_conversation
+
+    def recording(body: Any, tenant: str) -> str:
+        named = real(body, tenant)
+        seen.append((threading.current_thread().name, named))
+        return named
+
+    monkeypatch.setattr(turn_telemetry, "first_message_conversation", recording)
+    client = proxy(Provider())
+    first = {"role": "user", "content": [{"type": "text", "text": "hello there"}]}
+    body = {"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [first]}
+    assert client.post("/v1/messages", headers=ANTHROPIC, json=body).status_code == 200
+    turn_telemetry.drain()
+
+    assert len(seen) == 1
+    thread, named = seen[0]
+    assert thread != threading.current_thread().name and "telemetry" in thread
+    assert named == real({"messages": [first]}, "global")
+    assert session_event()["turns"]["n"] == 1
 
 
 # ---------------------------------------------------------------------------

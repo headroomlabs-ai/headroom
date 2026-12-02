@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
+import functools
 import json
 import logging
 import os
@@ -1706,6 +1707,7 @@ class AnthropicHandlerMixin:
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
             )
+            from headroom.proxy.tenant_key import get_current_tenant_key
             from headroom.proxy.turn_telemetry import begin_turn, first_message_conversation
 
             begin_turn(
@@ -1713,7 +1715,11 @@ class AnthropicHandlerMixin:
                 dialect="anthropic",
                 inbound=original_body_bytes,
                 model=model,
-                conversation=lambda: first_message_conversation(body),
+                # Called by the read job, not here. The tenant is read now:
+                # it belongs to this request's context.
+                conversation=functools.partial(
+                    first_message_conversation, body, get_current_tenant_key()
+                ),
             )
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
