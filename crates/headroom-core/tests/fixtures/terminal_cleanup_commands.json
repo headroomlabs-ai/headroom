@@ -430,5 +430,113 @@
  {
   "command": "pytest tests/test_*.py",
   "allow": false
+ },
+ {
+  "command": "npm --prefix test --silent run show",
+  "allow": false
+ },
+ {
+  "command": "npm --prefix test run show",
+  "allow": false
+ },
+ {
+  "command": "npm -C test run show",
+  "allow": false
+ },
+ {
+  "command": "npm --workspace test run show",
+  "allow": false
+ },
+ {
+  "command": "npm -w test run show",
+  "allow": false
+ },
+ {
+  "command": "pnpm --filter test run show",
+  "allow": false
+ },
+ {
+  "command": "pnpm -C test run show",
+  "allow": false
+ },
+ {
+  "command": "yarn --cwd test run show",
+  "allow": false
+ },
+ {
+  "command": "cargo --manifest-path test run",
+  "allow": false
+ },
+ {
+  "command": "cargo --config test run",
+  "allow": false
+ },
+ {
+  "command": "cargo -Z test run",
+  "allow": false
+ },
+ {
+  "command": "cargo --color always build",
+  "allow": false
+ },
+ {
+  "command": "go -C test run ./show",
+  "allow": false
+ },
+ {
+  "command": "ruff --config test format x",
+  "allow": false
+ },
+ {
+  "command": "pip --log test show pkg",
+  "allow": false
+ },
+ {
+  "command": "uv --directory test run show",
+  "allow": false
+ },
+ {
+  "command": "uv pip --directory install list",
+  "allow": false
+ },
+ {
+  "command": "mvn test exec:java",
+  "allow": false
+ },
+ {
+  "command": "mvn -f other.xml test",
+  "allow": false
+ },
+ {
+  "command": "mvn -pl test exec:java",
+  "allow": false
+ },
+ {
+  "command": "gradle test showConfig",
+  "allow": false
+ },
+ {
+  "command": "gradle -p test run",
+  "allow": false
+ },
+ {
+  "command": "npm --silent test",
+  "allow": true
+ },
+ {
+  "command": "cargo -q build --release",
+  "allow": true
+ },
+ {
+  "command": "cargo test -p headroom-core --features x",
+  "allow": true
+ },
+ {
+  "command": "mvn -B -DskipTests package",
+  "allow": true
+ },
+ {
+  "command": "gradle --offline test check",
+  "allow": true
  }
 ]
