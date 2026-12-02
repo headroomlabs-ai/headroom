@@ -189,6 +189,15 @@ def busy_turn(index: int) -> TurnObservation:
         ],
         server_retrievals=[("f" * 24, T.FOLD_CLASSES[index % len(T.FOLD_CLASSES)], index % 3)],
         cache_miss=T.CACHE_MISS_REASONS[index % len(T.CACHE_MISS_REASONS)],
+        breakpoints=index % 5,
+        ttl=T.TTL_CLASSES[index % len(T.TTL_CLASSES)],
+        endpoint=T.ENDPOINTS[index % len(T.ENDPOINTS)],
+        expected_cached=900_000,
+        cache_ttl_s=300,
+        history_rewritten=index % 2 == 0,
+        model=f"model{index % 3}",
+        system_digest=1 + index % 2,
+        tools_digest=1 + index % 3,
     )
 
 
@@ -723,6 +732,8 @@ def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
     assert len(turns["rows"]["data"]) == T.MAX_ROWS
     assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS
     assert len(turns["folds"]) == len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
+    assert len(turns["ttl"]) == len(T.TTL_CLASSES) and len(turns["endpoint"]) == len(T.ENDPOINTS)
+    assert len(turns["cold"]) == 2 and turns["gap_ratio"]["hits"][0]
     payload["turns"] = nine_digits(turns)
     body = json.dumps(
         S.build_otlp_logs(payload, S.resource_attributes()), separators=(",", ":")
