@@ -1845,7 +1845,7 @@ fn turn_features<'py>(
             "unknown turn dialect {dialect:?}; expected anthropic, openai_chat or openai_responses"
         ))
     })?;
-    let (client, forwarded) = py
+    let (client, forwarded, history) = py
         .detach(move || {
             let client = rust_extract_turn_features(&inbound, dialect)?;
             // The same bytes object: forwarded untouched, read it once.
@@ -1854,7 +1854,8 @@ fn turn_features<'py>(
             } else {
                 rust_extract_turn_features(&outbound, dialect)?
             };
-            Ok::<_, headroom_core::turn_features::TurnFeaturesError>((client, forwarded))
+            let history = headroom_core::turn_features::history_digests(&outbound);
+            Ok::<_, headroom_core::turn_features::TurnFeaturesError>((client, forwarded, history))
         })
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
@@ -1899,6 +1900,7 @@ fn turn_features<'py>(
     result.set_item("cache_ttl", forwarded.cache_ttl as u8)?;
     result.set_item("system_digest", forwarded.system_digest)?;
     result.set_item("tools_digest", forwarded.tools_digest)?;
+    result.set_item("history_digests", history)?;
     Ok(result)
 }
 
