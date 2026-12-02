@@ -970,11 +970,21 @@ fn opens_with_shell_shebang(sample: &str) -> bool {
     )
 }
 
-/// True when `code` holds a PHP open tag (`<?php` or the short echo tag
-/// `<?=`) anywhere. PHP processes these before any other language sees the
-/// text, even inside that language's strings.
+/// True when `code` holds a PHP open tag anywhere: `<?php` followed by
+/// whitespace or the end of the input, or the echo tag `<?=` (always on
+/// since PHP 5.4). PHP processes these before any other language sees the
+/// text, even inside that language's strings. `<?php-stylesheet` is an XML
+/// processing instruction, not a tag: PHP's lexer requires the whitespace,
+/// and with `short_open_tag` off (the recommended php.ini setting) `<?`
+/// alone opens nothing.
 fn contains_php_tag(code: &str) -> bool {
-    code.contains("<?php") || code.contains("<?=")
+    code.contains("<?=")
+        || code.match_indices("<?php").any(|(i, tag)| {
+            code[i + tag.len()..]
+                .chars()
+                .next()
+                .map_or(true, char::is_whitespace)
+        })
 }
 
 /// True when byte `pos` lies in literal text of `root`'s parse: a string,
@@ -3805,10 +3815,27 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                 "{hint:?}"
             );
         }
-        // A quoted tag in plain JavaScript is passed through as well: the
-        // detector cannot tell it from a PHP-served file.
+        // `"<?php"` is not a tag (PHP needs whitespace after it), so plain
+        // JavaScript quoting it still compresses, as in the reference.
         let quoted = format!("const tag = \"<?php\";\n\n{}", long_js_helpers());
-        assert_eq!(eager().compress(&quoted).compressed, quoted);
+        assert_ne!(eager().compress(&quoted).compressed, quoted);
+    }
+
+    #[test]
+    fn only_real_php_open_tags_block_a_rewrite() {
+        // `<?php` opens a tag only when followed by whitespace or the end of
+        // the input; `<?php-stylesheet` is an XML processing instruction.
+        let pi = format!(
+            "const header = `<?php-stylesheet href=\"a.css\"?>`;\n\n{}",
+            long_js_helpers()
+        );
+        assert_ne!(eager().compress(&pi).compressed, pi);
+        for tag in ["<?php ", "<?php\n", "<?php\t", "<?= "] {
+            let js = format!("const t = `{tag}x`;\n\n{}", long_js_helpers());
+            assert_eq!(eager().compress(&js).compressed, js, "{tag:?}");
+        }
+        let at_end = format!("{}const t = `\n<?php", long_js_helpers());
+        assert!(contains_php_tag(&at_end));
     }
 
     #[test]
