@@ -376,9 +376,9 @@ def test_rollup_prices_long_context_reads_at_the_checkpoint_tier(catalog_pricing
     $0.10/M base cache reads, $0.20/M above 200k. A checkpoint carrying 250,000
     cache reads billed $0.05; a fixed one-token probe reported the base rate and
     showed $0.025 — half of what the request cost, with no way to reconcile it
-    against ``total_input_cost_usd``. The tier is re-derived from the
-    checkpoint's own chargeable tokens, so no schema change is needed and
-    existing history prices correctly too.
+    against ``total_input_cost_usd``. The tier is read from the checkpoint's own
+    ``request_input_tokens``: the ``total_input_tokens`` beside it is a lifetime
+    counter, so deriving the tier from a delta prices a trimmed history wrong.
     """
     catalog_pricing(
         {
@@ -409,6 +409,8 @@ def test_rollup_prices_long_context_reads_at_the_checkpoint_tier(catalog_pricing
             "total_tokens_saved": 0,
             "cache_read_tokens": 250_000,
             "total_input_tokens": 250_000,
+            "request_input_tokens": 250_000,
+            "request_cache_read_tokens": 250_000,
         },
     ]
 
@@ -456,18 +458,21 @@ def _record_reads(catalog_pricing, steps, *, keep_last: int | None = None):
 
 
 def test_replayed_reads_are_not_double_priced_after_history_retention(catalog_pricing) -> None:
-    """Two 150k read requests: read cost must equal the spend it explains.
+    """Two 150k read requests: each read is priced once, at the rate it billed.
 
-    With history retention keeping only the newest checkpoint, the bucket still
-    has to report $0.06 of reads against $0.06 of input spend — not $0.06 of
-    reads against $0.03 of spend, which is what pricing each read twice, or
-    losing the earlier request's spend while keeping its reads, produces.
+    Whole history: $0.06 of reads against $0.06 of spend. Retained to the newest
+    checkpoint alone, the bucket must report that checkpoint's own 150k reads
+    ($0.03) — not the 300k lifetime counter, which would charge the dropped
+    request's reads a second time.
     """
-    bucket = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)], keep_last=1)[0]
+    whole = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)])[0]
+    assert whole["cache_read_tokens_delta"] == 300_000
+    assert whole["cache_read_cost_usd_delta"] == pytest.approx(0.06)
+    assert whole["total_input_cost_usd_delta"] == pytest.approx(0.06)
 
-    assert bucket["cache_read_tokens_delta"] == 300_000
-    assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.06)
-    assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.06)
+    retained = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)], keep_last=1)[0]
+    assert retained["cache_read_tokens_delta"] == 300_000
+    assert retained["cache_read_cost_usd_delta"] == pytest.approx(0.03)
 
 
 def test_uncached_then_reads_prices_the_reads_at_the_read_rate(catalog_pricing) -> None:
@@ -480,3 +485,52 @@ def test_uncached_then_reads_prices_the_reads_at_the_read_rate(catalog_pricing) 
 
     assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.03)
     assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.18)
+
+
+def test_a_legacy_checkpoint_without_per_request_input_is_not_promoted_to_the_long_tier(
+    catalog_pricing, tmp_path
+) -> None:
+    """No ``request_input_tokens`` means the tier is unknown, so price the base one.
+
+    A row written before per-request counters existed only carries lifetime
+    totals. Reading the tier off its delta promotes a 150k base-rate request to
+    the long tier as soon as the lifetime crosses 200k — $0.03 of reads against
+    $0.03 of spend, double what the reads cost. Unknown tier prices at the base
+    rate those rows were billed: $0.015.
+    """
+    catalog_pricing(
+        {
+            "reader-model": {
+                "input_cost_per_token": 1e-6,
+                "input_cost_per_token_above_200k_tokens": 2e-6,
+                "cache_read_input_token_cost": 1e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 2e-7,
+            }
+        }
+    )
+    tracker = SavingsTracker(path=tmp_path / "savings.json", save_flush_every=1)
+    history = [
+        {
+            "timestamp": "2026-03-27T09:00:00Z",
+            "provider": "anthropic",
+            "model": "reader-model",
+            "total_tokens_saved": 0,
+            "cache_read_tokens": 0,
+            "total_input_tokens": 150_000,
+            "total_input_cost_usd": 0.15,
+        },
+        {
+            "timestamp": "2026-03-27T10:30:00Z",
+            "provider": "anthropic",
+            "model": "reader-model",
+            "total_tokens_saved": 0,
+            "cache_read_tokens": 150_000,
+            "total_input_tokens": 300_000,
+            "total_input_cost_usd": 0.18,
+        },
+    ]
+
+    bucket = tracker._build_rollup(history, "hour")[1]
+
+    assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.03)
+    assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.015)

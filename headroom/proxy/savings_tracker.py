@@ -1520,6 +1520,16 @@ class SavingsTracker:
                         "cache_savings_usd": lifetime["cache_savings_usd"],
                         "total_input_tokens": lifetime["total_input_tokens"],
                         "total_input_cost_usd": lifetime["total_input_cost_usd"],
+                        # This request's own chargeable input and reads. The
+                        # lifetime counters above are cumulative, so deriving
+                        # the context tier from a checkpoint's DELTA prices a
+                        # base-rate request at long-context rates once earlier
+                        # checkpoints are trimmed away and the delta becomes a
+                        # lifetime. Written per request, so the tier is read,
+                        # not inferred; rows from before this field fall back
+                        # to the base rate rather than guess a premium.
+                        "request_input_tokens": delta_input_tokens,
+                        "request_cache_read_tokens": delta_cache_read_tokens,
                         "output_tokens_saved": lifetime.get("output_tokens_saved", 0),
                         "output_tokens": lifetime.get("output_tokens", 0),
                         "output_savings_usd": lifetime.get("output_savings_usd", 0.0),
@@ -2425,7 +2435,7 @@ class SavingsTracker:
         # request's own pricing and the cost tracker.
         read_cost_per_token: dict[tuple[str, bool], float] = {}
 
-        def _read_cost(model: str, reads: int, chargeable: int) -> float | None:
+        def _read_cost(model: str, reads: int, chargeable: int | None) -> float | None:
             if reads <= 0:
                 return 0.0
             # Checkpoints written before per-model attribution carry no model,
@@ -2435,7 +2445,10 @@ class SavingsTracker:
                 return None
             from headroom.pricing.counterfactual import long_context_threshold
 
-            long_context = chargeable > long_context_threshold(model)
+            # ``None`` means the checkpoint predates per-request input, so its
+            # tier is unknown: price at the base rate (what those rows were
+            # billed at) instead of promoting a cumulative count to a premium.
+            long_context = chargeable is not None and chargeable > long_context_threshold(model)
             key = (model, long_context)
             if key not in read_cost_per_token:
                 # Probe with enough READ tokens to land on the tier itself:
@@ -2500,9 +2513,17 @@ class SavingsTracker:
             prev_cache_read_tokens = total_cache_read_tokens
             prev_cache_savings_usd = total_cache_savings_usd
             model = _normalize_model(point.get("model"))
-            delta_cache_read_cost_usd = _read_cost(
-                model, delta_cache_read_tokens, delta_input_tokens
+            request_input_tokens = _coerce_int(point.get("request_input_tokens"))
+            request_cache_read_tokens = _coerce_int(point.get("request_cache_read_tokens"))
+            # Price this request's own reads, not the trimmed delta, which on
+            # the first retained checkpoint is the whole lifetime.
+            chargeable = request_input_tokens if request_input_tokens > 0 else None
+            costed_reads = (
+                request_cache_read_tokens
+                if request_cache_read_tokens > 0
+                else delta_cache_read_tokens
             )
+            delta_cache_read_cost_usd = _read_cost(model, costed_reads, chargeable)
 
             prev_total_tokens = total_tokens_saved
             prev_total_usd = total_usd
