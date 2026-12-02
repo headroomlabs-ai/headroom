@@ -1923,11 +1923,22 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
             return raw
         # The turn rows go first. They are a sample, and every total they were
         # drawn from stays in the `turns` aggregates.
+        # Only as many as it takes, spread evenly over the sorted sample so
+        # what is left is still a sample. The retrieval rows stay: there are
+        # few of them and each is a rare event.
         rows = (payload.get("turns") or {}).get("rows")
-        if isinstance(rows, dict) and (rows.get("data") or rows.get("retrieval_data")):
-            rows["data"] = []
-            rows["retrieval_data"] = []
+        if isinstance(rows, dict) and rows.get("data"):
+            data = list(rows["data"])
             rows["truncated"] = True
+            lo, hi = 0, len(data) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                rows["data"] = [data[index * len(data) // mid] for index in range(mid)]
+                if encode(payload)[1] <= _MAX_WIRE_BYTES:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            rows["data"] = [data[index * len(data) // lo] for index in range(lo)]
             raw, wire = encode(payload)
             if wire <= _MAX_WIRE_BYTES:
                 return raw

@@ -165,6 +165,7 @@ ENDPOINTS = ("other", "anthropic", "bedrock", "vertex", "openai", "azure")
 # order: response cache, upstream 5xx, upstream 4xx, passthrough, compressed
 # to no effect, compressed, none of these.
 TURN_KINDS = "cfepzso"
+_FAILED_KINDS = TURN_KINDS[1:3]
 _RETRIEVE = TOOL_CATEGORIES.index("retrieve")
 # `tool` row value for a turn whose calls span more than one category. Fixed,
 # and out of the list's reach: the list can grow without changing its meaning.
@@ -236,7 +237,6 @@ ROW_FIELDS = (
     "cold_event",  # e: COLD_EVENTS
     "endpoint",  # e: ENDPOINTS
     "prefix_size",  # b: tokens the proxy expected the provider to have cached
-    "pred_bucket",  # reserved for a predicted cache state; always 0
 )
 FLAG_COMPARED = 1
 FLAG_SERVER_RETRIEVAL = 2
@@ -389,8 +389,11 @@ class TurnObservation:
     history_rewritten: bool = False
     # The model, and digests of the system prompt and of the tool definitions
     # (0 for none). They tell one turn's segment from another's: match on
-    # them, never export them.
+    # them, never export them. `tenant` is the proxy's own name for whose
+    # credentials the request ran under, when it has one: a provider's cache
+    # is not shared between organisations.
     model: str = ""
+    tenant: str = ""
     system_digest: int = 0
     tools_digest: int = 0
 
@@ -404,7 +407,9 @@ class _Conversation:
     # (assistant position, marker hash) of retrievals already counted, so a
     # request the client sends twice does not count its retrieval twice.
     counted: dict[tuple[int, str], None] = field(default_factory=dict)
-    # What the last described turn was sent with, to tell what changed.
+    # What the last turn was sent with, to tell what changed. `described` is
+    # False when that turn was skipped and so nothing about it is known.
+    described: bool = False
     model: str = ""
     endpoint: str = ""
     system_digest: int = 0
@@ -413,9 +418,10 @@ class _Conversation:
 
 # Conversation key -> state, least recently used first.
 _conversations: dict[str, _Conversation] = {}
-# (model, system digest, tools digest) -> when a request last carried that
-# segment, in any conversation. Least recently used first. In memory only.
-_segments: dict[tuple[str, int, int], float] = {}
+# (endpoint, tenant, model, system digest, tools digest) -> when a request
+# last carried that segment, in any conversation. Least recently used first.
+# In memory only.
+_segments: dict[tuple[str, str, str, int, int], float] = {}
 _conversations_lock = threading.Lock()
 
 
@@ -430,11 +436,18 @@ def _touch_segment(observation: TurnObservation, arrived: float, now: float) -> 
     """Seconds this turn's segment sat idle before it, or None when unseen.
 
     The segment is the system prompt and tools under one model, whichever
-    conversation sent them: a provider's cache is shared the same way.
+    conversation sent them: a provider's cache is shared the same way, within
+    one organisation on one endpoint.
     """
     if not (observation.system_digest or observation.tools_digest):
         return None
-    key = (observation.model, observation.system_digest, observation.tools_digest)
+    key = (
+        observation.endpoint,
+        observation.tenant,
+        observation.model,
+        observation.system_digest,
+        observation.tools_digest,
+    )
     with _conversations_lock:
         last = _segments.get(key)
         remember_bounded(_segments, key, now, MAX_SEGMENTS)
@@ -445,6 +458,10 @@ def _cold_event(state: _Conversation, observation: TurnObservation) -> str:
     """Why this turn could not have found the conversation's cache warm."""
     if state.turn == 0:
         return "first_turn"
+    if not state.described:
+        # The turn before was skipped: what it was sent with is not known, so
+        # nothing is known to have changed.
+        return "none"
     if observation.endpoint != state.endpoint:
         return "endpoint_changed"
     if observation.model != state.model:
@@ -554,7 +571,6 @@ class TurnStats:
     ttl: list[int] = field(default_factory=lambda: [0] * len(TTL_CLASSES))
     cold: list[int] = field(default_factory=lambda: [0] * len(COLD_EVENTS))
     endpoint: list[int] = field(default_factory=lambda: [0] * len(ENDPOINTS))
-    hour: list[int] = field(default_factory=lambda: [0] * 4)
     miss: list[int] = field(default_factory=lambda: [0] * len(CACHE_MISS_REASONS))
     stop: list[int] = field(default_factory=lambda: [0] * len(STOP_REASONS))
     rows: _Reservoir = field(default_factory=lambda: _Reservoir(MAX_ROWS))
@@ -645,8 +661,8 @@ class TurnStats:
                 for index, count in enumerate(self.ttl)
                 if count
             ],
-            # Idle gap over that lifetime. `early` is the misses the proxy
-            # could not explain: a stable prefix, inside the lifetime.
+            # Idle gap over that lifetime. `early` is the misses with nothing
+            # changed and the request's own lifetime not yet over.
             "gap_ratio": {
                 "edges": list(GAP_RATIO_EDGES),
                 "hits": list(self.gap_ratio[0]),
@@ -669,9 +685,6 @@ class TurnStats:
                 for index, count in enumerate(self.endpoint)
                 if count
             ],
-            # Turns by quarter of the UTC day (00-06, 06-12, 12-18, 18-24),
-            # for load-related eviction. The only clock reading in the section.
-            "hour": list(self.hour),
             "miss": [
                 {"reason": CACHE_MISS_REASONS[index], "n": count}
                 for index, count in enumerate(self.miss)
@@ -720,6 +733,7 @@ def skip_turn(
         stats.dropped += 1
     state = _conversation(conversation)
     state.turn += 1
+    state.described = False
     if kind != TURN_KINDS[0]:
         state.last_seen = now
 
@@ -747,9 +761,12 @@ def fold_turn(
     took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
     gap = max(now - took - state.last_seen, 0.0) if state.turn else None
     cold = _index(COLD_EVENTS, _cold_event(state, observation))
-    shared = _touch_segment(observation, now - took, now)
+    # A request the provider refused or failed read and wrote no cache.
+    failed = kind in _FAILED_KINDS
+    shared = None if failed else _touch_segment(observation, now - took, now)
     state.turn = turn
     state.last_seen = now
+    state.described = True
     state.model, state.endpoint = observation.model, observation.endpoint
     state.system_digest, state.tools_digest = observation.system_digest, observation.tools_digest
 
@@ -835,13 +852,20 @@ def fold_turn(
     stats.ttl[ttl] += 1
     stats.hists["breakpoints"][bucket(_HIST_EDGES["breakpoints"], observation.breakpoints)] += 1
     # The lifetime the request asked for; where the provider decides, the one
-    # the proxy's own tracker assumes.
-    lifetime = _TTL_SECONDS.get(observation.ttl) or max(observation.cache_ttl_s, 0)
+    # the proxy's own tracker assumes. A request that asked for no cache has
+    # none.
+    if observation.ttl == "none":
+        lifetime = 0
+    else:
+        lifetime = _TTL_SECONDS.get(observation.ttl) or max(observation.cache_ttl_s, 0)
     gap_ratio = 0
     if gap is not None and lifetime:
         gap_ratio = 1 + bucket(GAP_RATIO_EDGES, gap / lifetime)
         stats.gap_ratio[0 if hit else 1][gap_ratio - 1] += 1
-        if not hit and observation.cache_miss == "unknown":
+        # An early eviction: nothing read, nothing changed, and the request's
+        # OWN lifetime not yet over. Decided here and not from `cache_miss`,
+        # whose tracker times every request against one configured lifetime.
+        if not hit and gap < lifetime and COLD_EVENTS[cold] == "none":
             stats.gap_ratio[2][gap_ratio - 1] += 1
     expected = max(observation.expected_cached or 0, 0)
     read_ratio = 0
@@ -852,7 +876,6 @@ def fold_turn(
     stats.cold[cold] += 1
     endpoint = _index(ENDPOINTS, observation.endpoint)
     stats.endpoint[endpoint] += 1
-    stats.hour[int(now // 3_600) % 24 // 6] += 1
     miss = _index(CACHE_MISS_REASONS, observation.cache_miss)
     stats.miss[miss] += 1
     stop = _index(STOP_REASONS, _stop_slug(get("stop_reason", None)))
@@ -903,7 +926,6 @@ def fold_turn(
             cold,
             endpoint,
             _bits(expected),
-            0,
         )
     )
     stats.rows.offer(row)

@@ -1028,9 +1028,34 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
     assert payload["tokens"]["saved"] == saved, "trimming cost a v1 counter"
     turns = payload["turns"]
     assert turns["n"] == 987_654_321 and len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
-    assert (turns["rows"]["data"], turns["rows"]["retrieval_data"]) == ([], [])
-    assert turns["rows"]["truncated"] is True
+    assert turns["rows"]["data"] == [] and turns["rows"]["truncated"] is True
+    assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS, "retrieval rows are kept"
     assert payload["shapes"]["by_content"], "the turn section crowded out every shape row"
+
+
+def test_a_body_just_over_the_budget_loses_only_the_turn_rows_it_must(beacon_on, monkeypatch):
+    """Rows are trimmed one at a time, evenly across the sorted sample, and
+    the retrieval rows and every shape row stay."""
+    S.record_content_shape("content", "strategy", 9000, 3000)
+    payload = emit(*(turn_outcome(busy_turn(index)) for index in range(60)))
+    rows = payload["turns"]["rows"]
+    data, retrievals = list(rows["data"]), list(rows["retrieval_data"])
+    assert len(data) == T.MAX_ROWS and retrievals and rows["truncated"] is False
+    whole = len(S._fit_to_wire(payload, S.resource_attributes(), compress=False))
+    budget = whole - 10 * len(json.dumps({"stringValue": data[0]}))
+    monkeypatch.setattr(S, "_MAX_WIRE_BYTES", budget)
+
+    sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+    kept = rows["data"]
+
+    assert len(sent) <= budget
+    assert 0 < len(kept) < len(data) and len(data) - len(kept) <= 12
+    assert kept == sorted(kept) and set(kept) <= set(data) and kept[0] == data[0]
+    assert rows["retrieval_data"] == retrievals and rows["truncated"] is True
+    assert payload["shapes"]["by_content"] and not payload["shapes"].get("truncated")
+
+    S._fit_to_wire(payload, S.resource_attributes(), compress=False)
+    assert rows["data"] == kept, "a body that fits is not trimmed again"
 
 
 # ---------------------------------------------------------------------------
