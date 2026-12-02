@@ -285,7 +285,6 @@ const NESTED = {
     read_ratio: { edges: ['num'], counts: ['num'] },
     cold: [{ event: TURN_COLD, n: 'num' }],
     endpoint: [{ endpoint: TURN_ENDPOINT, n: 'num' }],
-    // Turns by quarter of the UTC day. Optional: a client may leave it out.
     miss: [{ reason: TURN_MISS, n: 'num' }],
     stop: [{ reason: TURN_STOP, n: 'num' }],
     rows: {
