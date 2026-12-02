@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,7 @@ class _TomlMarkerRegistrar(MCPRegistrar):
         entry = servers.get(server_name)
         if not isinstance(entry, dict):
             return None
-        return _entry_to_spec(server_name, entry)
+        return _toml_entry_to_spec(server_name, entry)
 
     def register_server(self, spec: ServerSpec, *, force: bool = False) -> RegisterResult:
         existing = self.get_server(spec.name)
@@ -351,6 +352,21 @@ class CodexRegistrar(_TomlMarkerRegistrar):
 # ----------------------------------------------------------------------
 
 
+def _toml_entry_to_spec(name: str, entry: dict[str, Any]) -> ServerSpec:
+    """Parse a Codex table, keeping ``enabled`` and options Headroom did not write.
+
+    The shared parser drops both, so a user's ``enabled = false`` or extra
+    option would compare equal to Headroom's spec and keep the ownership
+    fingerprint matching, letting cleanup delete a user-edited entry.
+    """
+    base = _entry_to_spec(name, entry)
+    return replace(
+        base,
+        enabled=entry.get("enabled") is not False,
+        extra={k: v for k, v in entry.items() if k not in {"command", "args", "env", "enabled"}},
+    )
+
+
 def _render_block(spec: ServerSpec) -> str:
     """Render a Headroom-marked TOML block for ``spec``."""
     lines: list[str] = [
@@ -361,6 +377,8 @@ def _render_block(spec: ServerSpec) -> str:
     if spec.args:
         items = ", ".join(_toml_str(a) for a in spec.args)
         lines.append(f"args = [{items}]")
+    if not spec.enabled:
+        lines.append("enabled = false")
     if spec.env:
         lines.append("")
         lines.append(f"[mcp_servers.{spec.name}.env]")

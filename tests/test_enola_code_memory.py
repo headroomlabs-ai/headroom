@@ -182,6 +182,56 @@ def test_disabled_opencode_enola_does_not_replace_serena(project, tmp_path, was_
     assert not headroom_installed_matching(registrar.name, registrar.get_server("enola"))
 
 
+def _codex_with_enola(tmp_path, *, edit):
+    from headroom.mcp_registry import CodexRegistrar
+
+    registrar = CodexRegistrar(home_dir=tmp_path)
+    spec = enola.build_enola_spec()
+    assert registrar.register_server(spec).ok
+    record_install(registrar.name, spec)
+    config = tmp_path / ".codex" / "config.toml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace("[mcp_servers.enola]\n", f"[mcp_servers.enola]\n{edit}\n", 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return registrar, config
+
+
+@pytest.mark.parametrize("edit", ["enabled = false", "startup_timeout_sec = 30"])
+def test_codex_user_edited_enola_is_not_owned_or_removed(project, tmp_path, edit):
+    registrar, config = _codex_with_enola(tmp_path, edit=edit)
+    entry = registrar.get_server("enola")
+    assert entry != enola.build_enola_spec()
+    assert not headroom_installed_matching(registrar.name, entry)
+    assert registrar.register_server(enola.build_enola_spec()).status.value == "mismatch"
+    before = config.read_text(encoding="utf-8")
+    assert wrap._disable_enola_mcp(registrar) == "not_headroom_owned"
+    assert config.read_text(encoding="utf-8") == before
+    assert registrar.get_server("enola") is not None
+
+
+def test_codex_disabled_enola_does_not_replace_serena(project, tmp_path):
+    registrar, _ = _codex_with_enola(tmp_path, edit="enabled = false")
+    serena = build_serena_spec("codex")
+    assert registrar.register_server(serena).ok
+    record_install(registrar.name, serena)
+    wrap._setup_coding_compressor(registrar, serena_context="codex", force=True)
+    assert registrar.get_server("serena") == serena
+    assert registrar.get_server("enola").enabled is False
+
+
+def test_codex_disabled_spec_round_trips(tmp_path):
+    from headroom.mcp_registry import CodexRegistrar
+
+    registrar = CodexRegistrar(home_dir=tmp_path)
+    spec = ServerSpec("enola", "/bin/enola", enabled=False)
+    assert registrar.register_server(spec).ok
+    assert registrar.get_server("enola") == spec
+    assert registrar.register_server(spec).status.value == "already"
+
+
 def test_enabled_specs_keep_legacy_ledger_fingerprints():
     spec = ServerSpec("enola", "/bin/enola", env={"SETTING": "value"})
     legacy = {"name": spec.name, "command": spec.command, "args": [], "env": spec.env}
