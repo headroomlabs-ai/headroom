@@ -511,7 +511,7 @@ DIFF_REDRAW_LINE = "-10% fetching\r20% fetching\n"
 MISLABELLED_DIFF = (
     "--- a/progress.txt\n"
     "+++ b/progress.txt\n"
-    "@@ -1,8 +1,8 @@\n"
+    "@@ -1,7 +1,7 @@\n"
     " header line of the progress file\n"
     + " unchanged context line of the progress file\n" * 5
     + DIFF_REDRAW_LINE
@@ -525,6 +525,13 @@ def test_structural_diff_keeps_its_bytes_under_a_non_diff_strategy(monkeypatch, 
     # not a `lossless_diff`. The weak fold must ship without a lossy pass or
     # terminal cleanup, with the deletion line's \r intact.
     from headroom.transforms.content_router import CompressionStrategy
+
+    # The fixture is a patch `git apply` accepts: the hunk header counts its
+    # old (context and `-`) and new (context and `+`) lines.
+    body = MISLABELLED_DIFF.split("\n")[3:-1]
+    old = sum(line[0] in " -" for line in body)
+    new = sum(line[0] in " +" for line in body)
+    assert MISLABELLED_DIFF.split("\n")[2] == f"@@ -1,{old} +1,{new} @@"
 
     router, calls = _router_spying_on_lossy(monkeypatch, ccr)
     folded, label = router._lossless_first(MISLABELLED_DIFF, CompressionStrategy.TEXT)
