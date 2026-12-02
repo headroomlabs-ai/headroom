@@ -757,8 +757,10 @@ def test_bash_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
 @pytest.mark.parametrize("value", ["1", "true"])
 def test_powershell_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
     """#5128: a host that only sets DO_NOT_TRACK must keep the opt-out in the container."""
+    # Skip before the availability assertion: on Linux without pwsh the assert
+    # would fail instead of skipping. A decorator cannot be used because
+    # _powershell_executable is defined further down the module.
     powershell = _powershell_executable()
-    assert powershell is not None
     if os.name != "nt" or powershell is None:
         pytest.skip("Windows PowerShell coverage runs on Windows hosts only")
 
