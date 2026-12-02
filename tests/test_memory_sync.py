@@ -675,6 +675,18 @@ class TestCodexAdapter:
         assert (await adapter.read_memories()).__len__() == 3
 
     @pytest.mark.asyncio
+    async def test_export_keeps_memory_whose_first_line_is_blank(self, agents_md):
+        """The padded row represents the pair in the batch; it must still be written."""
+        backend = FakeBackend()
+        backend.add_memory("\nUse tabs")
+        backend.add_memory("Use tabs")
+        adapter = CodexAdapter(agents_md)
+
+        assert await sync_export(backend, adapter, "tcms") == 1
+        assert [m.content for m in await adapter.read_memories()] == ["Use tabs"]
+        assert await sync_export(backend, adapter, "tcms") == 0
+
+    @pytest.mark.asyncio
     async def test_read_empty_agents_md(self, agents_md):
         agents_md.write_text("# No memory section\n")
         adapter = CodexAdapter(agents_md)
