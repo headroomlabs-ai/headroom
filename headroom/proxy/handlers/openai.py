@@ -37,6 +37,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     jitter_delay_ms,
+    refuse_if_over_budget,
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
@@ -12629,16 +12630,6 @@ class OpenAIHandlerMixin:
         )
         return JSONResponse(content=payload, status_code=status_code, headers=response_headers)
 
-    def _refuse_if_over_budget(self) -> None:
-        """Raise 429 when the spend budget is exhausted (as the generation routes do)."""
-        from fastapi import HTTPException
-
-        cost_tracker = self.cost_tracker
-        if cost_tracker:
-            allowed, _ = cost_tracker.check_budget()
-            if not allowed:
-                raise HTTPException(status_code=429, detail=cost_tracker.budget_denial_detail())
-
     async def handle_passthrough(
         self,
         request: Request,
@@ -12678,7 +12669,7 @@ class OpenAIHandlerMixin:
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
         if request.method == "POST" and path.endswith(_BILLABLE_PASSTHROUGH_SUFFIXES):
-            self._refuse_if_over_budget()
+            refuse_if_over_budget(self.cost_tracker)
         if provider == "anthropic" and endpoint_name == "models" and path.startswith("/v1/models/"):
             from headroom.providers.anthropic import sanitize_anthropic_model_id
 
