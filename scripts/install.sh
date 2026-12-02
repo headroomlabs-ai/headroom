@@ -533,14 +533,35 @@ start_persistent_docker_install() {
   write_persistent_manifest "${profile}" "${image}" "${port}" "${backend}" "${anyllm}" "${region}" "${proxy_mode}" "${memory_enabled}" "${telemetry_enabled}" proxy_args
 }
 
+# Stop and delete a persistent container. A container that is already gone
+# counts as removed; any other failure (daemon down, permission denied) exits
+# non-zero so no caller reports success or deletes the profile.
+remove_persistent_container() {
+  local profile="$1"
+  local container_name="$2"
+  local output
+  local names
+
+  # Graceful shutdown first; a failure here shows up in the rm below.
+  docker stop "${container_name}" >/dev/null 2>&1 || true
+  if output="$(docker rm -f "${container_name}" 2>&1)"; then
+    return 0
+  fi
+  # Trust "already gone" only when the daemon answers and does not list it.
+  if names="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" &&
+    ! grep -Fxq "${container_name}" <<<"${names}"; then
+    return 0
+  fi
+  die "Could not remove container '${container_name}' for profile '${profile}'; the profile was left in place. Check that Docker is running and that you may use it, then run the same command again. Docker reported: ${output:-no output}"
+}
+
 stop_persistent_docker_install() {
   local profile="$1"
   local container_name
 
   load_persistent_state "${profile}"
   container_name="${CONTAINER_NAME}"
-  docker stop "${container_name}" >/dev/null 2>&1 || true
-  docker rm -f "${container_name}" >/dev/null 2>&1 || true
+  remove_persistent_container "${profile}" "${container_name}"
 }
 
 status_persistent_docker_install() {
@@ -575,8 +596,8 @@ remove_persistent_docker_install() {
   local root
 
   load_persistent_state "${profile}"
-  docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  # Exits on failure, before the profile a retry needs is deleted.
+  remove_persistent_container "${profile}" "${CONTAINER_NAME}"
   root="$(persistent_profile_root "${profile}")"
   rm -rf "${root}"
 }
