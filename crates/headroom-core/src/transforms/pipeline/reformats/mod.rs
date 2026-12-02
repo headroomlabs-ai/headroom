@@ -50,17 +50,21 @@ pub const STRATEGY_CSV_SCHEMA: &str = "csv_schema";
 /// decodes back to exactly the parsed items and is shorter than `text`.
 /// Opaque-blob markers are off (nothing may need retrieval), and a number
 /// with 16 or more digits declines the whole input: it may not survive
-/// the f64 parse the comparison rests on. So does an object that repeats
-/// a key: the parse keeps only its last value.
+/// the f64 parse the comparison rests on. So does any input the parse
+/// would not keep whole ([`parses_faithfully`]): an object that repeats a
+/// key, or one keyed `$serde_json::private::*`, which serde_json reads as
+/// a number or raw value.
+///
+/// [`parses_faithfully`]: crate::transforms::smart_crusher::compaction::parses_faithfully
 pub fn csv_schema_table(text: &str) -> Option<String> {
     use crate::transforms::smart_crusher::compaction::{
-        keys_are_unique, ClassifyConfig, CompactConfig, CompactionStage,
+        parses_faithfully, ClassifyConfig, CompactConfig, CompactionStage,
     };
     let long_number = text
         .as_bytes()
         .split(|b| !b.is_ascii_digit())
         .any(|run| run.len() >= 16);
-    if long_number || !keys_are_unique(text) {
+    if long_number || !parses_faithfully(text) {
         return None;
     }
     let items: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;

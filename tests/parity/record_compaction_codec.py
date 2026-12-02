@@ -287,6 +287,12 @@ HANDWRITTEN = {
     "__key:b\n[1]{k:string,i:int}\nb,2\n",
     "quoted_discriminator": '__buckets:"a,b"\n__order:0\n__key:"x\ny"\n[1]{k:string}\nv\n',
     "buckets_trailing": "__buckets:k\n__order:0\n__key:a\n[1]{k:string}\na\nextra\n",
+    # A repeated key's earlier value is checked too: serde_json reads it.
+    "json_overwritten_private_key": '[1]{v:json}\n"{""a"":{""\\u0024serde_json::private::Number""'
+    ':""1""},""a"":2}"\n',
+    "json_overwritten_long_number": '[1]{v:json}\n"{""a"":' + "1" * 641 + ',""a"":2}"\n',
+    "json_overwritten_surrogate": '[1]{v:json}\n"{""a"":""\\ud800"",""a"":2}"\n',
+    "json_overwritten_too_deep": '[1]{v:json}\n"{""a"":' + "[" * 127 + "]" * 127 + ',""a"":2}"\n',
 }
 
 

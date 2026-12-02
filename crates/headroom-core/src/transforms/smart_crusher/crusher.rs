@@ -555,7 +555,7 @@ impl SmartCrusher {
 
         // Each array commits its own blobs, so a later sibling's commit
         // can evict an earlier one's: check the document as it ships.
-        if !self.new_references_resolve(&crushed, content, &hook_refs.borrow()) {
+        if !self.new_references_resolve(&crushed, &parsed, &hook_refs.borrow()) {
             return (content.to_string(), false, String::new());
         }
 
@@ -569,34 +569,23 @@ impl SmartCrusher {
         (result, was_modified, info)
     }
 
-    /// True when every CCR reference in `crushed` that neither `content`
-    /// already held nor the prose hook wrote (`external`) resolves in the
-    /// store. Without a store nothing here writes one: nothing to check.
+    /// True when every CCR reference in `crushed` that neither the input
+    /// (`parsed`) already held nor the prose hook wrote (`external`)
+    /// resolves in the store. Without a store nothing here writes one:
+    /// nothing to check. Each document is walked once.
     fn new_references_resolve(
         &self,
         crushed: &Value,
-        content: &str,
+        parsed: &Value,
         external: &BTreeSet<String>,
     ) -> bool {
         let Some(store) = &self.ccr_store else {
             return true;
         };
-        let mut stack = vec![crushed];
-        while let Some(v) = stack.pop() {
-            match v {
-                Value::String(s)
-                    if ccr_references(s).any(|h| {
-                        !content.contains(h) && !external.contains(h) && store.get(h).is_none()
-                    }) =>
-                {
-                    return false;
-                }
-                Value::Array(xs) => stack.extend(xs),
-                Value::Object(o) => stack.extend(o.values()),
-                _ => {}
-            }
-        }
-        true
+        let existing = value_references(parsed);
+        value_references(crushed)
+            .into_iter()
+            .all(|h| existing.contains(h) || external.contains(h) || store.get(h).is_some())
     }
 
     /// Maximum recursion depth for nested JSON. Mirrors Python's
@@ -1378,6 +1367,24 @@ fn ccr_references(text: &str) -> impl Iterator<Item = &str> {
         .chain(cells)
         .map(hex_prefix)
         .filter(|h| !h.is_empty())
+}
+
+/// Every CCR reference in the strings and keys of `value`, once each.
+fn value_references(value: &Value) -> BTreeSet<&str> {
+    let mut refs = BTreeSet::new();
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => refs.extend(ccr_references(s)),
+            Value::Array(xs) => stack.extend(xs),
+            Value::Object(o) => {
+                refs.extend(o.keys().flat_map(|k| ccr_references(k)));
+                stack.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+    refs
 }
 
 fn hex_prefix(s: &str) -> &str {
@@ -2762,6 +2769,42 @@ mod tests {
         let result = crusher.crush(&both, "", 1.0);
         let out: Value = serde_json::from_str(&result.compressed).unwrap();
         for table in out.as_object().unwrap().values().filter_map(Value::as_str) {
+            for hash in referenced_hashes(table) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hash_quoted_as_plain_text_does_not_vouch_for_an_evicted_marker() {
+        // Same eviction as above, but the input also quotes every blob
+        // hash as ordinary text: that is not a reference the input held,
+        // so the evicted markers must still be caught.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let field = |name: &str| -> Vec<Value> {
+            (0..10)
+                .map(|i| json!({"line": i, "blob": format!("{name}{i}{}", "x".repeat(300))}))
+                .collect()
+        };
+        let both = json!({"before": field("b"), "after": field("a")});
+        let config = || SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        };
+        let roomy = SmartCrusher::new(config());
+        let learned = roomy.crush(&both.to_string(), "", 1.0).compressed;
+        let hashes = referenced_hashes(&learned);
+        assert_eq!(hashes.len(), 20, "{learned}");
+
+        let mut crusher = SmartCrusher::new(config());
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(15, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+        let mut input = both;
+        input["note"] = json!(hashes.join(" "));
+        let result = crusher.crush(&input.to_string(), "", 1.0);
+        let out: Value = serde_json::from_str(&result.compressed).unwrap();
+        for table in ["before", "after"].iter().filter_map(|k| out[k].as_str()) {
             for hash in referenced_hashes(table) {
                 assert!(store.get(&hash).is_some(), "dead marker {hash}");
             }

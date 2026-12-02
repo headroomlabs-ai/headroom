@@ -128,3 +128,38 @@ fn above_threshold_compression_attempted() {
         ),
     }
 }
+
+#[test]
+fn a_json_array_with_a_serde_private_key_is_forwarded_byte_for_byte() {
+    // serde_json reads an object keyed `$serde_json::private::Number` as a
+    // number, so any table made from the parsed rows would flatten each
+    // such object into a scalar. The block must pass through unchanged,
+    // whether the key is written literally or with an escape, below and
+    // above the JSON-array byte threshold.
+    use headroom_core::transforms::live_zone::threshold_for;
+    use headroom_core::transforms::{detect_content_type, ContentType};
+    let threshold = threshold_for(ContentType::JsonArray);
+    for key in [
+        r"$serde_json::private::Number",
+        r"$serde_json::private::Number",
+    ] {
+        for rows in [5, 8] {
+            let row = format!(
+                r#"{{"measurement_status":{{"{key}":"1"}},"environment_name":"production"}}"#
+            );
+            let payload = format!("[{}]", vec![row; rows].join(","));
+            assert_eq!(rows > 5, payload.len() >= threshold, "{}", payload.len());
+            assert_eq!(
+                detect_content_type(&payload).content_type,
+                ContentType::JsonArray
+            );
+            let body = body_with_tool_result(&payload);
+            let out = dispatch(&body);
+            assert!(
+                matches!(out, LiveZoneOutcome::NoChange { .. }),
+                "{key} x{rows}: {:?}",
+                first_tool_result_action(&out)
+            );
+        }
+    }
+}
