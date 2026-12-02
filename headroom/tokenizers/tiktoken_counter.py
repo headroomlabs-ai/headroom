@@ -222,6 +222,10 @@ def _get_encoding(encoding_name: str):
     now = time.monotonic()
     with _slots_lock:
         slot = _slots.setdefault(encoding_name, _LoadSlot())
+        if slot.worker is not None and not slot.worker.is_alive():
+            # A background attempt finished since the last call: take its
+            # outcome now, so its cooldown counts from when it failed.
+            _settle(slot)
         if slot.enc is not None:
             return slot.enc
         worker = slot.worker
@@ -257,15 +261,7 @@ def _get_encoding(encoding_name: str):
         if warn:
             slot.warned = True
         if not alive and slot.worker is worker:
-            slot.worker = None
-            err = box.get("err")
-            slot.last_error = err
-            slot.refused = isinstance(err, OfflineEgressBlocked)
-            if err is None:
-                slot.enc, slot.retry_at = box["enc"], 0.0
-            else:
-                cooldown = _OFFLINE_RETRY_SECONDS if slot.refused else _RETRY_COOLDOWN_SECONDS
-                slot.retry_at = time.monotonic() + cooldown
+            _settle(slot)
         if alive:
             unavailable = _unavailable(encoding_name, slot, "a load is still running")
     if alive:
@@ -279,6 +275,25 @@ def _get_encoding(encoding_name: str):
             )
         raise unavailable
     return _loaded_encoding(encoding_name, box)
+
+
+def _settle(slot: _LoadSlot) -> None:
+    """Record a finished worker's outcome on its slot. Called with ``_slots_lock`` held.
+
+    The retry cooldown counts from when the attempt failed, not from when a
+    caller noticed: a background attempt that failed long ago is retried on
+    the next call.
+    """
+    box = slot.box
+    slot.worker = None
+    err = box.get("err")
+    slot.last_error = err
+    slot.refused = isinstance(err, OfflineEgressBlocked)
+    if err is None:
+        slot.enc, slot.retry_at = box["enc"], 0.0
+    else:
+        cooldown = _OFFLINE_RETRY_SECONDS if slot.refused else _RETRY_COOLDOWN_SECONDS
+        slot.retry_at = box.get("finished_at", time.monotonic()) + cooldown
 
 
 def _unavailable(encoding_name: str, slot: _LoadSlot, state: str) -> TiktokenLoadError:
@@ -315,6 +330,7 @@ def _load(encoding_name: str, box: dict[str, Any]) -> None:
         box["err"] = exc
     finally:
         _headroom_load.encoding = None
+        box["finished_at"] = time.monotonic()
 
 
 def _loaded_encoding(encoding_name: str, box: dict[str, Any]) -> Any:

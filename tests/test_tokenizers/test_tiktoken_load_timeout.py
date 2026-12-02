@@ -429,3 +429,36 @@ def test_a_worker_whose_import_fails_records_the_error(monkeypatch: pytest.Monke
         tc._loaded_encoding("cl100k_base", box)
     assert isinstance(raised.value.__cause__, ImportError)
 
+
+def test_a_late_failure_older_than_the_cooldown_is_retried_on_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cooldown counts from when a background attempt failed. After an idle
+    period longer than the cooldown, the next call starts a new attempt instead
+    of opening a fresh cooldown for a failure nobody had looked at yet."""
+    tiktoken = pytest.importorskip("tiktoken")
+    release = threading.Event()
+    attempts: list[str] = []
+
+    def _late_fail(name: str) -> object:
+        attempts.append(name)
+        release.wait(5.0)
+        raise ConnectionError("vocab host unreachable")
+
+    monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.1")
+    monkeypatch.setattr(tiktoken, "get_encoding", _late_fail)
+    monkeypatch.setattr(tc, "_RETRY_COOLDOWN_SECONDS", 0.3)
+    try:
+        with pytest.raises(tc.TiktokenLoadError):
+            tc.load_encoding("late-fail-enc")
+        worker = tc._slots["late-fail-enc"].worker
+        release.set()
+        worker.join(5.0)
+        assert not worker.is_alive()
+        time.sleep(0.5)  # idle for longer than the cooldown
+
+        with pytest.raises(tc.TiktokenLoadError):
+            tc.load_encoding("late-fail-enc")
+        assert attempts == ["late-fail-enc", "late-fail-enc"]
+    finally:
+        release.set()
