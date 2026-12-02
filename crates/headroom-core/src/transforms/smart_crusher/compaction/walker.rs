@@ -167,7 +167,7 @@ fn walk_string(s: String, ctx: &DocumentCompactor) -> Value {
 /// or `[`) AND parses cleanly to Object/Array. Returns None otherwise —
 /// we don't recurse on bare scalars even if they parse.
 pub fn try_parse_json_container(s: &str) -> Option<Value> {
-    if s.contains(super::unique_keys::SERDE_PRIVATE_PREFIX) {
+    if super::unique_keys::has_serde_private_key(s) {
         return None; // serde_json would not parse it to what it says
     }
     let trimmed = s.trim_start();

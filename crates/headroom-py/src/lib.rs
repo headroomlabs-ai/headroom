@@ -20,7 +20,7 @@ use headroom_core::signals::{
 };
 use headroom_core::transforms::pipeline::JsonMinifier;
 use headroom_core::transforms::smart_crusher::compaction::{
-    ClassifyConfig, CompactConfig, DocumentCompactor, SERDE_PRIVATE_PREFIX,
+    has_serde_private_key, ClassifyConfig, CompactConfig, DocumentCompactor,
 };
 use headroom_core::transforms::smart_crusher::{
     CrushResult as RustCrushResult, SmartCrusher as RustSmartCrusher,
@@ -866,7 +866,7 @@ impl PySmartCrusher {
             .detach(|| {
                 // serde_json reads `$serde_json::private::*` keys as numbers
                 // or raw values; leave such input as it is.
-                if items_json.contains(SERDE_PRIVATE_PREFIX) {
+                if has_serde_private_key(&items_json) {
                     return (
                         items_json.clone(),
                         None,
@@ -923,7 +923,7 @@ impl PySmartCrusher {
         // re-serialize. None of it touches Python; release the GIL.
         let doc_json = doc_json.to_string();
         py.detach(|| {
-            if doc_json.contains(SERDE_PRIVATE_PREFIX) {
+            if has_serde_private_key(&doc_json) {
                 return doc_json; // parsing would not keep what it says
             }
             let parsed: serde_json::Value = serde_json::from_str(&doc_json)

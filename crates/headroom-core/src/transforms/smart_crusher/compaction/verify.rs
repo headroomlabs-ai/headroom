@@ -570,9 +570,14 @@ fn is_json_number(s: &str) -> bool {
 /// Parse `s` as strict JSON (RFC 8259: no `NaN`, no lone surrogates,
 /// nesting at most [`MAX_JSON_DEPTH`]). `Some(None)` = not JSON;
 /// `None` = JSON holding a number token longer than [`MAX_NUMBER_LEN`] as
-/// serde_json writes it (`1e5` becomes `1e+5`; Python measures the same),
-/// which rejects the whole text.
+/// serde_json writes it (`1e5` becomes `1e+5`; Python measures the same)
+/// or a `$serde_json::private::` object key, which rejects the whole text.
 fn strict_json(s: &str) -> Option<Option<Value>> {
+    // Python reads such a key as a key, serde_json as a number or raw
+    // value: the decoders could not agree, so the whole text is rejected.
+    if super::unique_keys::has_serde_private_key(s) {
+        return None;
+    }
     let Ok(v) = serde_json::from_str::<Value>(s) else {
         return Some(None);
     };
@@ -826,6 +831,7 @@ mod tests {
         for cell in [
             r#"{""$serde_json::private::Number"":""1""}"#,
             r#"{""$serde_json::private::RawValue"":""[1]""}"#,
+            r#"{""\u0024serde_json::private::Number"":""1""}"#,
         ] {
             assert_eq!(decode(&format!("[1]{{v:json}}\n\"{cell}\"\n")), None);
         }

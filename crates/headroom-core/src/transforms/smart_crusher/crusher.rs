@@ -520,7 +520,7 @@ impl SmartCrusher {
     ) -> (String, bool, String) {
         // serde_json reads `$serde_json::private::*` keys as numbers or raw
         // values, so the parsed value would not be the text: leave it alone.
-        if content.contains(super::compaction::SERDE_PRIVATE_PREFIX) {
+        if super::compaction::has_serde_private_key(content) {
             return (content.to_string(), false, String::new());
         }
         let Ok(parsed) = serde_json::from_str::<Value>(content) else {
@@ -2429,6 +2429,24 @@ mod tests {
         // 1, so any rewrite of the parsed value would drop the object.
         let rows: Vec<String> = (0..50)
             .map(|i| format!(r#"{{"id":{i},"v":{{"$serde_json::private::Number":"1"}}}}"#))
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
+    }
+
+    #[test]
+    fn json_with_an_escaped_serde_private_key_is_left_alone() {
+        // `\u0024` is `$`: the parser decodes the key before serde_json
+        // sees it, so this object, too, would become the number 1.
+        let rows: Vec<String> = (0..50)
+            .map(|i| {
+                let kind = if i % 2 == 0 { "a" } else { "b" };
+                format!(
+                    r#"{{"id":{i},"kind":"{kind}","v":{{"\u0024serde_json::private::Number":"1"}}}}"#
+                )
+            })
             .collect();
         let text = format!("[{}]", rows.join(","));
         let result = crusher().crush(&text, "", 1.0);
