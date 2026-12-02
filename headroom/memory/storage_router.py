@@ -95,6 +95,19 @@ def _git_common_dir_cache_info() -> dict[str, int | float]:
         }
 
 
+# Git's own metadata files are one line. Reading without a bound lets a caller
+# who controls the checkout point ``.git``/``commondir`` at a huge or special
+# file; the walk runs synchronously on the request path, so that stalls other
+# requests and can exhaust proxy memory.
+_GIT_METADATA_READ_LIMIT = 4096
+
+
+def _read_metadata(path: Path) -> str:
+    """Read at most ``_GIT_METADATA_READ_LIMIT`` bytes of a git metadata file."""
+    with open(path, "rb") as handle:
+        return handle.read(_GIT_METADATA_READ_LIMIT).decode("utf-8", errors="replace")
+
+
 def _walk_git_common_dir(resolved_dir: str) -> str | None:
     """Walk ``resolved_dir``'s ancestors for the repository's common git dir.
 
@@ -111,14 +124,14 @@ def _walk_git_common_dir(resolved_dir: str) -> str | None:
                 # gitdir); absence means this IS the common dir.
                 commondir_file = dot_git / "commondir"
                 if commondir_file.is_file():
-                    text = commondir_file.read_text(encoding="utf-8", errors="replace")
+                    text = _read_metadata(commondir_file)
                     target = text.strip()
                     if target:
                         return str((dot_git / target).resolve())
                 return str(dot_git.resolve())
             if dot_git.is_file():
                 # ``gitdir: <path>`` — absolute, or relative to this work tree.
-                text = dot_git.read_text(encoding="utf-8", errors="replace")
+                text = _read_metadata(dot_git)
                 line = next(
                     (ln.strip() for ln in text.splitlines() if ln.strip().startswith("gitdir:")),
                     "",
@@ -131,7 +144,7 @@ def _walk_git_common_dir(resolved_dir: str) -> str | None:
                     return None
                 commondir_file = gitdir / "commondir"
                 if commondir_file.is_file():
-                    text = commondir_file.read_text(encoding="utf-8", errors="replace")
+                    text = _read_metadata(commondir_file)
                     inner = text.strip()
                     if inner:
                         return str((gitdir / inner).resolve())

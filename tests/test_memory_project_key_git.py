@@ -411,3 +411,40 @@ class TestGitCommonDirCache:
         info = _git_common_dir_cache_info()
         assert info["currsize"] == 0
         assert info["hits"] == 0 and info["misses"] == 0
+
+
+def test_git_key_mode_uses_one_storage_root_across_launches(tmp_path, monkeypatch) -> None:
+    """One repository key must land in one directory on this host.
+
+    The default storage root is derived from the proxy's start directory, so two
+    launches from different worktrees put a shared git key under two different
+    roots and neither session can retrieve the other's memories. Git keying
+    therefore defaults to a host-wide root; the cwd strategy keeps the
+    launch-local one, which is what its key already models.
+    """
+    from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    configs = [
+        MemoryConfig(
+            db_path=str(tmp_path / launch / "headroom_memory.db"),
+            project_key_strategy=ProjectKeyStrategy(mode="git"),
+        )
+        for launch in ("worktree-a", "worktree-b")
+    ]
+
+    roots = {MemoryHandler(config)._router._config.root_dir for config in configs}
+
+    assert roots == {tmp_path / "home" / ".headroom" / "memory"}
+
+    cwd_config = MemoryConfig(db_path=str(tmp_path / "worktree-a" / "headroom_memory.db"))
+    assert MemoryHandler(cwd_config)._router._config.root_dir == (
+        tmp_path / "worktree-a" / "memories"
+    )
+
+    explicit = MemoryConfig(
+        db_path=str(tmp_path / "worktree-a" / "headroom_memory.db"),
+        storage_root=str(tmp_path / "chosen"),
+        project_key_strategy=ProjectKeyStrategy(mode="git"),
+    )
+    assert MemoryHandler(explicit)._router._config.root_dir == tmp_path / "chosen"

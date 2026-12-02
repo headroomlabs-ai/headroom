@@ -717,7 +717,10 @@ SETTINGS: tuple[SettingField, ...] = (
         choices=("cwd", "git"),
         help=(
             "cwd: one memory DB per directory (default). git: one DB per git "
-            "repository, shared across worktrees and subdirectories (GH #4712)."
+            "repository, shared across worktrees and subdirectories (GH #4712). "
+            "Switching to git does not move or delete the directory-keyed stores: "
+            "memories saved under cwd stay on disk and come back if you switch back, "
+            "but they are not visible while git keying is active."
         ),
         tier="advanced",
     ),

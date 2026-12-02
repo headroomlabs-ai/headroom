@@ -760,3 +760,13 @@ def test_extract_system_prompt_user_cwd_cannot_override_system_field_cwd() -> No
     assert "spoofed" not in prompt
     assert resolved is not None
     assert resolved[1] == "project"
+
+
+def test_git_metadata_reads_are_bounded(tmp_path) -> None:
+    """A caller-controlled checkout cannot make the walk read a huge file."""
+    from headroom.memory.storage_router import _GIT_METADATA_READ_LIMIT, _read_metadata
+
+    blob = tmp_path / "gitdir"
+    blob.write_text("gitdir: " + "x" * (_GIT_METADATA_READ_LIMIT * 4), encoding="utf-8")
+
+    assert len(_read_metadata(blob)) == _GIT_METADATA_READ_LIMIT

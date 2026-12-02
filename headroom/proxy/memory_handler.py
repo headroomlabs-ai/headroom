@@ -170,6 +170,20 @@ class MemoryConfig:
     bridge_export_path: str = ""
 
 
+def _default_storage_root(config: MemoryConfig) -> Path:
+    """Root for the per-project stores when the operator named none.
+
+    The git strategy keys a project by its repository, so its files have to live
+    where every launch on this host agrees: a launch-local root would put one
+    repository's key under two different directories and two sessions in
+    different worktrees would not see each other's memories. The cwd strategy
+    keeps the launch-local layout, which is what its key already models.
+    """
+    if config.project_key_strategy.mode == "git":
+        return Path.home() / ".headroom" / "memory"
+    return Path(config.db_path).resolve().parent / "memories"
+
+
 class MemoryHandler:
     """Unified handler for memory operations in the proxy.
 
@@ -192,9 +206,7 @@ class MemoryHandler:
         self.agent_type = agent_type
         self._backend: LocalBackend | Any = None
         storage_root = (
-            Path(config.storage_root)
-            if config.storage_root
-            else (Path(config.db_path).resolve().parent / "memories")
+            Path(config.storage_root) if config.storage_root else _default_storage_root(config)
         )
         self._router = BackendRouter(
             BackendRouterConfig(

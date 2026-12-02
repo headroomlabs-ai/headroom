@@ -998,7 +998,9 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "directories of one repo get different DBs. git: key on the repository's "
         "common git dir, so the main checkout, linked worktrees, and subdirectories "
         "share one DB per repo; non-git and non-local paths fall back to the cwd key. "
-        "Shows a Git user per-worktree memory for a repo they have been working in."
+        "In git mode per-project stores live under ~/.headroom/memory unless "
+        "--memory-storage-root names a directory, so every launch from any "
+        "worktree reaches the same store."
         "Env: HEADROOM_MEMORY_PROJECT_KEY."
     ),
 )
