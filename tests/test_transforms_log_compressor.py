@@ -220,3 +220,25 @@ def test_non_severity_omissions_keep_count_notice_on_native_path(prefix: str) ->
     assert error in result.compressed.splitlines()
     assert result.stats["errors"] == 1
     assert result.stats["total"] == 101
+
+
+@pytest.mark.parametrize(
+    "needles",
+    [
+        ["Killed"],
+        ["Segmentation fault (core dumped)"],
+        ["npm ERR! code ELIFECYCLE", "npm ERR! errno 1"],
+        ["permission denied: /var/lib/postgres/data"],
+        ["    Reason:       OOMKilled", "    Exit Code:    137"],
+    ],
+)
+def test_unclassified_failure_lines_survive_on_native_path(needles: list[str]) -> None:
+    """A failure line without an ERROR/WARN/FAIL keyword must not be compressed away."""
+    lines = [f"2026-11-30T10:00:{i % 60:02d}Z INFO worker-{i % 7} step {i} ok" for i in range(400)]
+    lines[200:200] = needles
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    kept = result.compressed.splitlines()
+    for needle in needles:
+        assert needle in kept
+    assert result.compressed_line_count < result.original_line_count // 10

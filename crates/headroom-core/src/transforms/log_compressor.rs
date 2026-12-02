@@ -1392,6 +1392,17 @@ impl LogCompressor {
             }
         }
 
+        // Nothing above matched: no ERROR/FAIL/WARN line, trace or summary.
+        // Selecting nothing would compress the whole log away, including a
+        // failure reported in words the level classifier does not know
+        // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
+        // "permission denied"). Keep the unclassified lines that stand out.
+        if selected.is_empty() {
+            for line in self.select_unclassified_outliers(log_lines) {
+                selected.insert(line);
+            }
+        }
+
         // Add context lines around every selected entry.
         let selected_indices: BTreeSet<usize> = selected.iter().map(|l| l.line_number).collect();
         let mut context_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1460,6 +1471,35 @@ impl LogCompressor {
             ordered.sort_by_key(|l| l.line_number);
         }
         ordered
+    }
+
+    /// Unclassified lines whose shape occurs once in the log, latest first,
+    /// capped at `max_errors` and returned in line order.
+    ///
+    /// The shape ignores digits, so the repeated lines of a progress or
+    /// request log share one shape and only lines that differ in their
+    /// words qualify. When every line is distinct, the cap keeps the end of
+    /// the output, where a command reports how it finished.
+    fn select_unclassified_outliers(&self, log_lines: &[LogLine]) -> Vec<LogLine> {
+        let shapes: Vec<String> = log_lines.iter().map(|l| line_shape(&l.content)).collect();
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for shape in &shapes {
+            *counts.entry(shape.as_str()).or_insert(0) += 1;
+        }
+        let mut outliers: Vec<LogLine> = log_lines
+            .iter()
+            .zip(&shapes)
+            .filter(|(line, shape)| {
+                line.level == LogLevel::Unknown
+                    && !shape.is_empty()
+                    && counts.get(shape.as_str()) == Some(&1)
+            })
+            .map(|(line, _)| line.clone())
+            .collect();
+        outliers.sort_by_key(|l| std::cmp::Reverse(l.line_number));
+        outliers.truncate(self.config.max_errors);
+        outliers.sort_by_key(|l| l.line_number);
+        outliers
     }
 
     pub fn select_with_first_last(&self, lines: &[LogLine], max_count: usize) -> Vec<LogLine> {
@@ -1600,6 +1640,26 @@ impl LogCompressor {
         }
         (output.join("\n"), stats)
     }
+}
+
+/// A line with every run of ASCII digits replaced by `0` and surrounding
+/// whitespace trimmed, so lines that differ only in counters, timestamps or
+/// ids share a shape.
+fn line_shape(content: &str) -> String {
+    let mut shape = String::with_capacity(content.len());
+    let mut in_digits = false;
+    for ch in content.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                shape.push('0');
+            }
+            in_digits = true;
+        } else {
+            shape.push(ch);
+            in_digits = false;
+        }
+    }
+    shape
 }
 
 fn count_level(lines: &[LogLine], level: LogLevel) -> u64 {
@@ -2765,5 +2825,94 @@ mod tests {
         let (result, stats) = c.compress(&content, 1.0);
         assert_eq!(stats.runtime_frames_collapsed, 0);
         assert!(!result.compressed.contains("frames collapsed]"));
+    }
+
+    fn info_noise_with(needles: &[&str]) -> String {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| {
+                format!(
+                    "2026-11-30T10:00:{:02}Z INFO worker-{} step {i} ok",
+                    i % 60,
+                    i % 7
+                )
+            })
+            .collect();
+        for (j, needle) in needles.iter().enumerate() {
+            lines.insert(200 + j, (*needle).to_string());
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn unclassified_failure_lines_survive_when_nothing_else_is_selected() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        for needles in [
+            &["Killed"][..],
+            &["Segmentation fault (core dumped)"][..],
+            &["npm ERR! code ELIFECYCLE", "npm ERR! errno 1"][..],
+            &["permission denied: /var/lib/postgres/data"][..],
+            &["    Reason:       OOMKilled", "    Exit Code:    137"][..],
+        ] {
+            let (result, _) = c.compress(&info_noise_with(needles), 1.0);
+            assert!(
+                result.compressed_line_count > 0,
+                "{needles:?}: kept nothing"
+            );
+            for needle in needles {
+                assert!(
+                    result.compressed.lines().any(|line| line == *needle),
+                    "{needle:?} dropped:\n{}",
+                    result.compressed
+                );
+            }
+            assert!(result.compressed_line_count < result.original_line_count / 10);
+        }
+    }
+
+    #[test]
+    fn unclassified_lines_differing_only_in_digits_are_not_outliers() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let content = (0..400)
+            .map(|i| format!("progress step {i} of 400"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (result, _) = c.compress(&content, 1.0);
+        assert_eq!(result.compressed_line_count, 0, "{}", result.compressed);
+    }
+
+    #[test]
+    fn unclassified_outliers_keep_the_latest_lines_when_all_are_distinct() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+        let expected: Vec<&str> = lines[50..].iter().map(String::as_str).collect();
+        assert_eq!(kept, expected);
     }
 }
