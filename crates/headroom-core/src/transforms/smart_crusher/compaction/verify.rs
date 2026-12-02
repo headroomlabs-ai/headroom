@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::de;
 use serde_json::{Map, Number, Value};
 
 /// Substrings that mark removed or offloaded content. A text holding any
@@ -581,20 +582,84 @@ fn strict_json(s: &str) -> Option<Option<Value>> {
     let Ok(v) = serde_json::from_str::<Value>(s) else {
         return Some(None);
     };
-    numbers_fit(&v).then_some(Some(v))
+    // Read from the text, not `v`: a repeated key's earlier value is gone
+    // from `v`, but Python sees its number tokens too.
+    numbers_fit(s).then_some(Some(v))
 }
 
-fn numbers_fit(v: &Value) -> bool {
-    let mut stack = vec![v];
-    while let Some(v) = stack.pop() {
-        match v {
-            Value::Number(n) if n.as_str().len() > MAX_NUMBER_LEN => return false,
-            Value::Array(xs) => stack.extend(xs),
-            Value::Object(o) => stack.extend(o.values()),
-            _ => {}
-        }
+/// True when every number token in valid JSON `s`, including those of
+/// members a repeated key overwrites, is at most [`MAX_NUMBER_LEN`] bytes
+/// as serde_json holds it.
+fn numbers_fit(s: &str) -> bool {
+    let mut de = serde_json::Deserializer::from_str(s);
+    de::DeserializeSeed::deserialize(NumbersFit, &mut de).is_ok()
+}
+
+/// With `arbitrary_precision`, serde_json hands each number to a visitor
+/// as a one-entry map under this key, its value the number's text.
+/// [`strict_json`] has already rejected text holding the key itself.
+const SERDE_NUMBER_KEY: &str = "$serde_json::private::Number";
+
+#[derive(Clone, Copy)]
+struct NumbersFit;
+
+impl<'de> de::DeserializeSeed<'de> for NumbersFit {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
     }
-    true
+}
+
+impl<'de> de::Visitor<'de> for NumbersFit {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NumbersFit)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == SERDE_NUMBER_KEY {
+                let number: String = map.next_value()?;
+                if number.len() > MAX_NUMBER_LEN {
+                    return Err(de::Error::custom("number token too long"));
+                }
+            } else {
+                map.next_value_seed(NumbersFit)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Set `v` at `path`, creating parent objects. Writing over an existing
