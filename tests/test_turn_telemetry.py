@@ -894,6 +894,44 @@ def test_a_conversation_is_named_by_tenant_and_every_block_of_its_first_message(
         set_request_tenant_key(None)
 
 
+def test_naming_a_conversation_reads_a_bounded_part_of_a_large_attachment(monkeypatch):
+    """It runs on the request path, for every turn of the conversation: an
+    eight-megabyte attachment must cost what a paragraph does."""
+    import hashlib
+
+    fed: list[int] = []
+    real = hashlib.sha256
+
+    class Counting:
+        def __init__(self, data: bytes = b"") -> None:
+            self._digest = real(data)
+            fed.append(len(data))
+
+        def update(self, data: bytes) -> None:
+            fed.append(len(data))
+            self._digest.update(data)
+
+        def hexdigest(self) -> str:
+            return self._digest.hexdigest()
+
+    monkeypatch.setattr(turn_telemetry.hashlib, "sha256", Counting)
+
+    def named(data: str, blocks: int = 1) -> str:
+        image = {"type": "image", "source": {"type": "base64", "data": data}}
+        first = {"role": "user", "content": [image] * blocks}
+        return turn_telemetry.first_message_conversation({"messages": [first]})
+
+    megabytes = "A" * (8 * 1024 * 1024)
+    name = named(megabytes)
+
+    assert sum(fed) < 16 * 1024, f"{sum(fed):,} bytes hashed for one attachment"
+    assert name != named(megabytes + "A"), "a different length is a different attachment"
+    assert name != named("B" + megabytes[1:]) and name != named(megabytes[:-1] + "B")
+    fed.clear()
+    named(megabytes, blocks=5_000)
+    assert sum(fed) < 512 * 1024, f"{sum(fed):,} bytes hashed for 5,000 attachments"
+
+
 def test_nothing_is_hashed_for_the_conversation_when_the_beacon_is_off(monkeypatch):
     monkeypatch.setenv("HEADROOM_BEACON", "off")
     called: list[int] = []

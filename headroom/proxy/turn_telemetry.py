@@ -29,7 +29,6 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import itertools
-import json
 import logging
 import threading
 from collections.abc import Callable, Iterable, MutableMapping
@@ -338,19 +337,57 @@ def first_message_conversation(body: Any) -> str:
     Every block of the message counts, images and documents too, so two
     conversations that open with different attachments and no text do not
     share a name. Cache breakpoints do not: they move.
+
+    This runs on the request path, so what it reads is bounded: of a long
+    string, its length and its two ends. An attachment of megabytes costs
+    what a paragraph does.
     """
     digest = hashlib.sha256(get_current_tenant_key().encode("utf-8", "replace"))
     messages = body.get("messages") if isinstance(body, dict) else None
     for message in messages if isinstance(messages, list) else ():
         if isinstance(message, dict) and message.get("role") == "user":
             content = message.get("content")
-            for block in content if isinstance(content, list) else [content]:
-                if isinstance(block, dict):
-                    block = {key: value for key, value in block.items() if key != "cache_control"}
-                digest.update(json.dumps(block, sort_keys=True, default=str).encode())
-                digest.update(b"\0")
+            blocks = content if isinstance(content, list) else [content]
+            for block in blocks[:_NAMED_ITEMS]:
+                _absorb(digest, block, 0)
+            digest.update(b"%d\0" % len(blocks))
             break
     return "anthropic:" + digest.hexdigest()[:32]
+
+
+# How much of a first message goes into its conversation's name: this many
+# characters from each end of a string, this many members of a list or an
+# object, to this depth.
+_NAMED_CHARS = 2_048
+_NAMED_ITEMS = 32
+_NAMED_DEPTH = 4
+
+
+def _absorb(digest: Any, value: Any, depth: int) -> None:
+    """Feed a bounded summary of a JSON `value` to `digest`."""
+    if isinstance(value, str):
+        ends = (
+            value
+            if len(value) <= 2 * _NAMED_CHARS
+            else value[:_NAMED_CHARS] + value[-_NAMED_CHARS:]
+        )
+        digest.update(b"s%d:" % len(value))
+        digest.update(ends.encode("utf-8", "replace"))
+    elif isinstance(value, dict) and depth < _NAMED_DEPTH:
+        keys = sorted(key for key in value if isinstance(key, str) and key != "cache_control")
+        digest.update(b"{%d:" % len(keys))
+        for key in keys[:_NAMED_ITEMS]:
+            digest.update(key[:_NAMED_CHARS].encode("utf-8", "replace") + b"=")
+            _absorb(digest, value[key], depth + 1)
+    elif isinstance(value, list) and depth < _NAMED_DEPTH:
+        digest.update(b"[%d:" % len(value))
+        for item in value[:_NAMED_ITEMS]:
+            _absorb(digest, item, depth + 1)
+    else:
+        # A number, a boolean, null, or anything nested deeper: its type.
+        scalar = value if isinstance(value, (bool, int, float, type(None))) else None
+        digest.update(f"{type(value).__name__}:{scalar}".encode())
+    digest.update(b"\0")
 
 
 def begin_turn(
