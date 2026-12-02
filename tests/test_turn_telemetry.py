@@ -855,6 +855,42 @@ def test_a_buffered_openai_chat_turn_gets_its_cache_attribution(beacon, monkeypa
     assert session_event()["turns"]["n"] == 2
 
 
+def test_a_conversation_is_named_by_tenant_and_every_block_of_its_first_message():
+    from headroom.proxy.tenant_key import set_request_tenant_key
+
+    def named(*blocks: Any) -> str:
+        first = {"role": "user", "content": list(blocks)}
+        later = {"role": "user", "content": "more"}
+        return turn_telemetry.first_message_conversation({"messages": [first, later]})
+
+    def image(data: str) -> dict[str, Any]:
+        return {"type": "image", "source": {"type": "base64", "data": data}}
+
+    text = {"type": "text", "text": "hi"}
+    assert named(image("aaaa")) != named(image("bbbb")), "attachments tell conversations apart"
+    assert named(text) == named({**text, "cache_control": {"type": "ephemeral"}})
+    assert named(text) == named({"text": "hi", "type": "text"})
+    assert CANARY not in named({"type": "text", "text": CANARY})
+    plain = named(text)
+    set_request_tenant_key("another-tenant")
+    try:
+        assert named(text) != plain, "the same prompt under another tenant is another conversation"
+    finally:
+        set_request_tenant_key(None)
+
+
+def test_nothing_is_hashed_for_the_conversation_when_the_beacon_is_off(monkeypatch):
+    monkeypatch.setenv("HEADROOM_BEACON", "off")
+    called: list[int] = []
+    tags: dict[str, Any] = {}
+
+    turn_telemetry.begin_turn(
+        tags, dialect="anthropic", inbound=b"{}", model="m", conversation=lambda: called.append(1)
+    )
+
+    assert not called and T.TURN_TAG not in tags
+
+
 # ---------------------------------------------------------------------------
 # the Worker's fixture
 # ---------------------------------------------------------------------------

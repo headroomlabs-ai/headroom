@@ -27,10 +27,12 @@ Every entry point is a no-op when the beacon is off.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import itertools
+import json
 import logging
 import threading
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Callable, Iterable, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
@@ -322,20 +324,47 @@ def _read_request(inbound: bytes, outbound: bytes, dialect: str) -> dict[str, An
     return raw
 
 
+def first_message_conversation(body: Any) -> str:
+    """Name an Anthropic conversation by the tenant and its first user message.
+
+    The prefix tracker's own key would do, but a tracker is per model and
+    system prompt and is dropped after some idle minutes: a conversation that
+    changed either, or sat idle past a cache lifetime, would look new just
+    when what happened to its cache is the question.
+
+    Every block of the message counts, images and documents too, so two
+    conversations that open with different attachments and no text do not
+    share a name. Cache breakpoints do not: they move.
+    """
+    digest = hashlib.sha256(get_current_tenant_key().encode("utf-8", "replace"))
+    messages = body.get("messages") if isinstance(body, dict) else None
+    for message in messages if isinstance(messages, list) else ():
+        if isinstance(message, dict) and message.get("role") == "user":
+            content = message.get("content")
+            for block in content if isinstance(content, list) else [content]:
+                if isinstance(block, dict):
+                    block = {key: value for key, value in block.items() if key != "cache_control"}
+                digest.update(json.dumps(block, sort_keys=True, default=str).encode())
+                digest.update(b"\0")
+            break
+    return "anthropic:" + digest.hexdigest()[:32]
+
+
 def begin_turn(
     tags: MutableMapping[str, Any],
     *,
     dialect: str,
     inbound: bytes | None,
     model: Any,
-    conversation: str | None = None,
+    conversation: Callable[[], str | None] | None = None,
 ) -> None:
     """Start capturing this request for the beacon. No-op when it is off.
 
     `dialect` is the wire format of the body: ``anthropic``, ``openai_chat`` or
     ``openai_responses``. `tags` is the request's tag dict, which carries the
     capture to the outcome funnel. `conversation` names the request's
-    conversation when the outcome's own key would not.
+    conversation when the outcome's own key would not; it is called only when
+    the beacon is on, so a proxy with telemetry off hashes nothing for it.
     """
     from headroom.proxy.output_savings_policy import model_family
     from headroom.telemetry.beacon import is_beacon_enabled
@@ -347,7 +376,7 @@ def begin_turn(
         inbound=inbound,
         family=model_family(str(model or "")),
         model=str(model or ""),
-        conversation=conversation,
+        conversation=conversation() if conversation is not None else None,
     )
     tags[TURN_TAG] = capture
     _current.set(capture)

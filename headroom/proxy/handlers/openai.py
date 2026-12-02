@@ -6540,7 +6540,7 @@ class OpenAIHandlerMixin:
             model=model,
             # The outcome carries a conversation key only for a turn whose
             # savings are booked against one.
-            conversation=turn_conversation_key(
+            conversation=lambda: turn_conversation_key(
                 body, session_id=_responses_session_header(request.headers)
             ),
         )
