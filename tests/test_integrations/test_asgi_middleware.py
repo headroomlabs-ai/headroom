@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 
 import httpx
 import pytest
@@ -179,3 +180,27 @@ def test_offline_refusal_is_not_swallowed(monkeypatch):
 
     with pytest.raises(OfflineEgressBlocked):
         asyncio.run(middleware(scope, receive, send))
+
+
+@pytest.mark.parametrize("exc_type", [ValueError, AttributeError, RuntimeError])
+def test_failed_compression_logs_no_payload_text(monkeypatch, caplog, exc_type):
+    # The fail-open handlers log metadata only, even at DEBUG: neither the exception text
+    # (which can quote the body) nor the request body may reach a log record.
+    canary = "sk-canary-0123456789"
+
+    def boom(*args):
+        raise exc_type(f"cannot compress {canary}")
+
+    monkeypatch.setattr(CompressionMiddleware, "_local_compress", boom)
+    body = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": canary}]})
+    middleware = CompressionMiddleware(_echo_app())
+
+    with caplog.at_level(logging.DEBUG, logger="headroom"):
+        assert _post(middleware, body.encode()) == 200
+
+    records = [r for r in caplog.records if r.name == "headroom.integrations.asgi"]
+    assert records, "the fail-open handler should still log that it forwarded the request"
+    for record in records:
+        assert canary not in record.getMessage()
+        assert canary not in repr(record.args)
+        assert record.exc_info is None

@@ -167,7 +167,10 @@ class CompressionMiddleware(CompressBackend):
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             # ValueError covers bad JSON and non-UTF-8 bytes; AttributeError covers a body or
             # cloud reply that is valid JSON but not an object.
-            logger.debug("Headroom middleware: skipping request that is not a chat body: %s", e)
+            logger.debug(
+                "Headroom middleware: skipping request that is not a chat body: %s",
+                type(e).__name__,
+            )
         except Exception as e:
             # Fail open: a Headroom Cloud outage must not turn a request the wrapped app would
             # answer into a 500. OfflineEgressBlocked is a BaseException, so the air-gap refusal
