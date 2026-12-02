@@ -992,7 +992,9 @@ impl SmartCrusher {
                 // "lossless" means the text alone decodes to `items`. A
                 // render whose opaque cells are CCR markers decodes only
                 // with the store; it ships too, labelled `ccr_backed`.
-                let label = if savings_ratio < self.config.lossless_min_savings_ratio {
+                // A NaN minimum compares false both ways: read it as unmet.
+                let min_ratio = self.config.lossless_min_savings_ratio;
+                let label = if min_ratio.is_nan() || savings_ratio < min_ratio {
                     None
                 } else if stage.round_trips(&rendered, items) {
                     Some("lossless")
@@ -2674,6 +2676,19 @@ mod tests {
             );
             assert!(wanted.iter().all(|h| store.get(h).is_some()));
         }
+    }
+
+    #[test]
+    fn a_nan_minimum_savings_ratio_never_admits_a_render() {
+        let rows: Vec<Value> = (0..50)
+            .map(|i| json!({"id": i, "status": "ok", "level": "info"}))
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: f64::NAN,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(result.compacted.is_none(), "{}", result.strategy_info);
     }
 
     #[test]
