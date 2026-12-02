@@ -687,6 +687,11 @@ def test_non_launchd_foreground_and_detached_helpers(monkeypatch, tmp_path: Path
     assert nt_calls[0][1]["creationflags"] == 4 | 2
 
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    # No scope manager: this leg asserts the direct spawn, and a real probe
+    # here would shell out to whatever systemd the test host happens to have.
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: False
+    )
     fake_proc_posix = FakeProc()
     monkeypatch.setattr(
         "headroom.install.runtime.subprocess.Popen", lambda command, **kwargs: fake_proc_posix
@@ -1388,6 +1393,9 @@ def test_start_detached_agent_closes_parent_log_fd(monkeypatch, tmp_path: Path) 
         return FakeProc()
 
     monkeypatch.setattr("headroom.install.runtime.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: False
+    )
 
     start_detached_agent("demo")
 

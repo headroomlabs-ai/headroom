@@ -87,9 +87,10 @@ def test_runner_outlives_the_oneshot_caller_scope(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Keep the session bus environment: the caller must reach the same user
+    # manager the probe just accepted.
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)
-    env.pop("XDG_RUNTIME_DIR", None)
 
     caller = subprocess.run(
         [
