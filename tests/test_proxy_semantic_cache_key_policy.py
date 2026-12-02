@@ -88,6 +88,34 @@ def test_semantic_cache_key_walks_named_subschemas_by_value(named_map: str, name
     assert key("a", "b") == key("a", "b")
 
 
+@pytest.mark.parametrize(
+    "named_map",
+    ["$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties"],
+)
+def test_semantic_cache_key_named_subschema_called_properties(named_map: str) -> None:
+    def subschema(*names: str, keywords_first: bool = False) -> dict:
+        properties = {n: {"type": "string"} for n in names}
+        if keywords_first:
+            return {"required": sorted(names), "type": "object", "properties": properties}
+        return {"type": "object", "properties": properties, "required": sorted(names)}
+
+    def key(definition: dict) -> str:
+        schema = {"type": "object", named_map: {"properties": definition}}
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {"name": "reply", "schema": schema},
+        }
+        return compute_semantic_cache_key(
+            MESSAGES, MODEL, partition="p_test", response_format=response_format
+        )
+
+    # A subschema named "properties" is a schema, not a property map: the order
+    # of its keywords is ignored and the order of its own properties counts.
+    assert key(subschema("a", "b")) == key(subschema("a", "b", keywords_first=True))
+    assert key(subschema("a", "b")) != key(subschema("b", "a"))
+    assert key(subschema("a", "b")) == key(subschema("a", "b"))
+
+
 def test_semantic_cache_key_without_schema_properties_is_unchanged() -> None:
     fields = {"system": "Be brief.", "temperature": 0.5, "tools": [{"name": "noop"}]}
     expected = json.dumps(
