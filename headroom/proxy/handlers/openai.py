@@ -62,7 +62,7 @@ from headroom.proxy.tool_schema_savings_policy import (
     without_deferral_flags,
 )
 from headroom.proxy.turn_hooks import conversation_from, run_responses_create_hooks
-from headroom.proxy.turn_telemetry import begin_turn, note_cache_attribution
+from headroom.proxy.turn_telemetry import begin_turn, capturing_turn, note_cache_attribution
 from headroom.proxy.upstream_guard import (
     guarded_pin,
     is_safe_upstream_url,
@@ -5564,9 +5564,9 @@ class OpenAIHandlerMixin:
                             record_cache_observation,
                         )
 
-                        # Only run the extra attribution when learning is enabled —
-                        # otherwise this path adds nothing over the base proxy.
-                        if observations_enabled() and hasattr(
+                        # Only run the extra attribution when something reads
+                        # it: the TTL learner, or this turn's telemetry.
+                        if (observations_enabled() or capturing_turn()) and hasattr(
                             openai_prefix_tracker, "classify_cache_miss"
                         ):
                             record_cache_observation(
@@ -6107,7 +6107,7 @@ class OpenAIHandlerMixin:
                         record_cache_observation,
                     )
 
-                    if observations_enabled() and hasattr(
+                    if (observations_enabled() or capturing_turn()) and hasattr(
                         openai_prefix_tracker, "classify_cache_miss"
                     ):
                         record_cache_observation(

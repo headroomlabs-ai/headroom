@@ -822,6 +822,39 @@ def test_a_conversation_that_switches_model_is_still_the_same_conversation(beaco
     assert sum(turns["gap"]["hits"]) == 2
 
 
+def test_cache_state_is_keyed_by_the_model_that_was_forwarded(beacon):
+    """A router may send another model than the client asked for."""
+    tags: dict[str, Any] = {}
+    asked = json.dumps({"model": "asked", "messages": []}).encode()
+    sent = json.dumps({"model": "sent", "messages": []}).encode()
+    turn_telemetry.begin_turn(tags, dialect="anthropic", inbound=asked, model="asked")
+    tags[T.TURN_TAG].note_forwarded_body(sent)
+    turn_telemetry.drain()
+
+    assert tags[T.TURN_TAG].observation(()).model == "sent"
+
+
+def test_a_buffered_openai_chat_turn_gets_its_cache_attribution(beacon, monkeypatch):
+    """The attribution used to run only for the TTL learner, off by default,
+    so an OpenAI turn never knew how much cache to expect."""
+    monkeypatch.delenv("HEADROOM_CACHE_TTL_LEARN", raising=False)
+    seen: list[Any] = []
+    note = turn_telemetry.TurnCapture.note_cache_attribution
+    monkeypatch.setattr(
+        turn_telemetry.TurnCapture,
+        "note_cache_attribution",
+        lambda self, attribution: (seen.append(attribution), note(self, attribution))[1],
+    )
+    client = proxy(Provider())
+    body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+    for _ in range(2):
+        response = client.post("/v1/chat/completions", headers=OPENAI, json=body)
+        assert response.status_code == 200, response.text
+
+    assert len(seen) == 2
+    assert session_event()["turns"]["n"] == 2
+
+
 # ---------------------------------------------------------------------------
 # the Worker's fixture
 # ---------------------------------------------------------------------------

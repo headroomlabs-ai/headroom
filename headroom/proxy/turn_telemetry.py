@@ -288,7 +288,9 @@ class TurnCapture:
             expected_cached=self._expected_cached,
             cache_ttl_s=self._cache_ttl_s,
             history=raw["history_digests"],
-            model=self._model,
+            # The model that was sent: a router may forward another than the
+            # client asked for, and a provider's cache is per model.
+            model=raw["model"] or self._model,
             tenant=self._tenant,
             system_digest=raw["system_digest"],
             tools_digest=raw["tools_digest"],
@@ -366,6 +368,11 @@ def note_server_retrieval(marker: str, client_calls: int = 0) -> None:
     capture = _current.get()
     if capture is not None:
         capture.note_server_retrieval(marker, client_calls)
+
+
+def capturing_turn() -> bool:
+    """Whether this request is being described for the beacon."""
+    return _current.get() is not None
 
 
 def note_cache_attribution(attribution: Any) -> Any:
