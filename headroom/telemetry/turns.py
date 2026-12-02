@@ -910,7 +910,9 @@ def fold_turn(
     # -- cache and stop -----------------------------------------------------
     cache_read = int(get("cache_read_tokens") or 0)
     hit = cache_read > 0
-    if gap is not None:
+    # A failed request read no cache because none was looked up, not because
+    # it had expired: it is no evidence either way of what survived the gap.
+    if gap is not None and kind not in _FAILED_KINDS:
         idle = bucket(TURN_GAP_EDGES_S, gap)
         (stats.gap_hits if hit else stats.gap_misses)[idle] += 1
     if shared is not None:
@@ -927,7 +929,7 @@ def fold_turn(
     else:
         lifetime = _TTL_SECONDS.get(observation.ttl) or max(observation.cache_ttl_s, 0)
     gap_ratio = 0
-    if gap is not None and lifetime:
+    if gap is not None and lifetime and kind not in _FAILED_KINDS:
         gap_ratio = 1 + bucket(GAP_RATIO_EDGES, gap / lifetime)
         stats.gap_ratio[0 if hit else 1][gap_ratio - 1] += 1
         # An early eviction: nothing read, nothing changed since a turn the

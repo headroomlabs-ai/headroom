@@ -535,6 +535,31 @@ def test_a_failed_turn_leaves_the_clock_and_the_conversation_as_they_were():
     assert [row["event"] for row in undescribed["cold"]] == ["first_turn"]
 
 
+def test_a_failed_request_is_not_counted_as_a_cache_miss_or_an_early_eviction():
+    """The provider refused or failed it, so it read and wrote no cache: it
+    says nothing about whether the cache survived the gap before it."""
+    sent = {"ttl": "5m", "model": "m", "endpoint": "anthropic", "system_digest": 1}
+    quiet = {"total_latency_ms": 0.0, "cache_read_tokens": 0}
+
+    def second(status_code):
+        T.reset_conversations()
+        return emit(
+            turn_outcome(TurnObservation(**sent), **quiet),
+            turn_outcome(TurnObservation(**sent), status_code=status_code, **quiet),
+            step=10.0,
+        )["turns"]
+
+    succeeded = second(200)
+    assert succeeded["gap_ratio"]["misses"][0] == 1
+    assert succeeded["gap_ratio"]["early"][0] == 1
+    assert sum(succeeded["gap"]["misses"]) == 1
+    for status_code in (403, 503):
+        turns = second(status_code)
+        assert turns["gap_ratio"]["misses"] == [0] * 6, status_code
+        assert turns["gap_ratio"]["early"] == [0] * 6, status_code
+        assert sum(turns["gap"]["misses"]) == 0, status_code
+
+
 def test_a_miss_after_a_skipped_turn_is_not_called_an_early_eviction():
     """Nothing is known of what the skipped turn sent, so nothing can be said
     to be unchanged."""
