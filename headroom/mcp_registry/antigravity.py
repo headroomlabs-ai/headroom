@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,28 @@ def _mcp_cache_dirs(home: Path, server_name: str) -> list[Path]:
         gemini_dir / "antigravity" / "mcp" / server_name,
         gemini_dir / "antigravity-cli" / "mcp" / server_name,
     ]
+
+
+def _remove_cache_dir(cache_dir: Path) -> bool:
+    """Delete a cache directory; return whether there was one to delete.
+
+    Success is the directory being gone, not the kind of error ``rmtree``
+    raised: before Python 3.13 an entry that vanishes mid-delete stops it with
+    ``FileNotFoundError`` while the directory itself is still there. A second
+    pass clears such a race; if the directory survives that too, the last
+    error is raised.
+    """
+    if not os.path.lexists(cache_dir):
+        return False
+    error: OSError = OSError(f"{cache_dir} is still present after deletion")
+    for _attempt in range(2):
+        try:
+            shutil.rmtree(cache_dir)
+        except OSError as exc:
+            error = exc
+        if not os.path.lexists(cache_dir):
+            return True
+    raise error
 
 
 class AntigravityRegistrar(MCPRegistrar):
@@ -190,13 +213,9 @@ class AntigravityRegistrar(MCPRegistrar):
         cache_errors: list[str] = []
         for cache_dir in _mcp_cache_dirs(self._home, server_name):
             try:
-                shutil.rmtree(cache_dir)
-            except FileNotFoundError:
-                continue
+                removed = _remove_cache_dir(cache_dir) or removed
             except OSError as exc:
                 cache_errors.append(f"{cache_dir}: {exc}")
-            else:
-                removed = True
         if remaining:
             logger.warning(
                 "could not remove %r from %s; the server stays registered there",
