@@ -986,10 +986,22 @@ def test_hardlink_at_case_variant_spelling_is_not_insensitive_evidence(
     except OSError:
         pytest.skip("hardlinks unavailable on this filesystem/volume")
 
+    # Watch the probe itself: it unlinks its file, so leftover-file checks pass
+    # whether or not it ran.
+    probes: list[str] = []
+    real_mkstemp = fs_backend_module.tempfile.mkstemp
+
+    def recording_mkstemp(*args, **kwargs):
+        probes.append("probe")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", recording_mkstemp)
+
     result = _volume_is_case_insensitive(tmp_path)
 
     # Classified from the listed names: False, with no probe written.
     assert result is False
+    assert probes == [], "classification wrote a probe instead of reading the listing"
     assert list(tmp_path.glob(".headroom_case_probe*")) == []
 
     first = FileSystemTOINBackend(str(target))
@@ -1274,3 +1286,54 @@ def test_toin_size_rejection_preserves_store_and_dirty_state(
     assert list(tmp_path.glob(".toin_*.tmp")) == []
     [warning] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
     assert warning.error_type == "ValueError"
+
+
+def test_a_stale_case_observation_is_not_cached(tmp_path, monkeypatch) -> None:
+    """One lookup that misses a concurrent create must not pin the verdict.
+
+    If an entry is created (or renamed) between the directory listing and the
+    case-variant check, the variant does not resolve and the directory looks
+    case-sensitive. Caching that observation makes the proxy reject its own
+    mixed-case store on the next load and block new learning until a restart,
+    so the classification is corroborated with a second listing and falls back
+    to the write probe when the directory moved.
+    """
+    store = tmp_path / "store.json"
+    store.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(fs_backend_module, "_case_insensitive_volumes", {})
+
+    real_iterdir = Path.iterdir
+    listings: list[int] = []
+
+    def racy_iterdir(self):
+        entries = list(real_iterdir(self))
+        listings.append(len(entries))
+        if len(listings) == 1:
+            return iter(entries)
+        # The concurrent create lands between the two observations.
+        return iter([*entries, tmp_path / "Store.json"])
+
+    real_lexists = fs_backend_module.os.path.lexists
+    probes: list[str] = []
+
+    def stale_lexists(path):
+        # The racing caller's view: the variant spelling does not resolve yet.
+        if str(path) == str(tmp_path / "STORE.JSON") or getattr(path, "name", "").lower() in {
+            "store.json"
+        }:
+            return False
+        return real_lexists(path)
+
+    real_mkstemp = fs_backend_module.tempfile.mkstemp
+
+    def recording_mkstemp(*args, **kwargs):
+        probes.append("probe")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", racy_iterdir)
+    monkeypatch.setattr(fs_backend_module.os.path, "lexists", stale_lexists)
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", recording_mkstemp)
+
+    _volume_is_case_insensitive(tmp_path)
+
+    assert probes, "the stale single-spelling observation was cached without a probe"

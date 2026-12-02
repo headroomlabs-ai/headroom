@@ -95,9 +95,23 @@ def _volume_is_case_insensitive(parent: Path) -> bool | None:
             else:
                 # One spelling listed. It is the same entry on an insensitive
                 # volume exactly when the other spelling resolves.
-                result = os.path.lexists(parent / variant_name)
-            _case_insensitive_volumes[key] = result
-            return result
+                if os.path.lexists(parent / variant_name):
+                    _case_insensitive_volumes[key] = True
+                    return True
+                # It did not resolve. One stale observation must not be cached:
+                # an entry created (or renamed) between the listing and this
+                # check leaves a case-insensitive directory looking sensitive,
+                # and the cached verdict outlives the change -- the proxy then
+                # rejects its own mixed-case store on load and cannot save new
+                # learning until the process restarts. Re-list to corroborate,
+                # and fall through to the write probe when the directory moved.
+                try:
+                    if {child.name for child in parent.iterdir()} != names:
+                        break
+                except OSError:
+                    return None
+                _case_insensitive_volumes[key] = False
+                return False
     try:
         parent.mkdir(parents=True, exist_ok=True)
         fd, probe_name = tempfile.mkstemp(dir=parent, prefix=".headroom_case_probe_")
