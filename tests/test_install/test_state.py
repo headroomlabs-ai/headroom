@@ -11,6 +11,7 @@ from pathlib import Path
 import click
 import pytest
 
+from headroom.install import paths as install_paths
 from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
 from headroom.install.paths import manifest_path, profile_root
 from headroom.install.state import (
@@ -20,6 +21,7 @@ from headroom.install.state import (
     list_manifests,
     load_manifest,
     save_manifest,
+    save_manifest_strict,
     save_recovery_manifest,
 )
 
@@ -54,20 +56,90 @@ def test_save_and_load_manifest_round_trip(monkeypatch, tmp_path: Path) -> None:
     assert loaded.artifacts[0].kind == "script"
 
 
-def test_save_manifest_rejects_trailing_dot_profile_that_aliases_another(
-    monkeypatch, tmp_path: Path
-) -> None:
+@pytest.fixture
+def windows_dot_dropping(monkeypatch, tmp_path: Path) -> Path:
+    """Make profile directories behave as on Windows, which drops a trailing dot."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    def root(profile: str) -> Path:
+        name = install_paths.validate_profile_name(profile)
+        return install_paths.deploy_root() / name.rstrip(".")
+
+    monkeypatch.setattr(install_paths, "profile_root", root)
+    monkeypatch.setattr("headroom.install.state.profile_root", root)
+    return install_paths.deploy_root()
+
+
+def test_save_manifest_rejects_trailing_dot_profile_that_aliases_another(
+    windows_dot_dropping: Path,
+) -> None:
     save_manifest(_manifest())
 
-    # On Windows "default." is the "default" directory, so saving it would overwrite
-    # the existing manifest (including base_env); the name must be refused up front.
+    # "default." is the "default" directory, so saving it would overwrite the existing
+    # manifest (including base_env); the name must be refused up front.
     with pytest.raises(click.ClickException, match="Invalid profile name"):
         save_manifest(replace(_manifest(), profile="default.", port=1))
+    with pytest.raises(click.ClickException, match="Invalid profile name"):
+        save_manifest_strict(replace(_manifest(), profile="default.", port=1))
 
     kept = load_manifest("default")
     assert kept is not None
     assert kept.port == 8787
+    # The dotted spelling never resolves to the dotless profile's manifest either,
+    # and cannot delete its directory.
+    assert load_manifest("default.") is None
+    with pytest.raises(click.ClickException, match="Invalid profile name"):
+        delete_manifest("default.")
+    assert load_manifest("default") is not None
+
+
+def test_legacy_trailing_dot_profile_stays_loadable_savable_and_removable(
+    windows_dot_dropping: Path,
+) -> None:
+    # Written by a release that accepted "demo.": directory "demo", manifest.profile "demo.".
+    legacy = replace(_manifest(), profile="demo.")
+    save_manifest(legacy)
+    assert [p.name for p in windows_dot_dropping.iterdir()] == ["demo"]
+
+    # Supervisor scripts pass the dotted name; `install remove --profile demo` the dotless one.
+    for name in ("demo.", "demo"):
+        loaded = load_manifest(name)
+        assert loaded is not None
+        assert loaded.profile == "demo."
+
+    save_manifest(replace(legacy, port=9999))
+    loaded = load_manifest("demo.")
+    assert loaded is not None
+    assert loaded.port == 9999
+
+    # Removal goes by the stored name, which must still resolve to the same directory.
+    delete_manifest(loaded.profile)
+    assert not (windows_dot_dropping / "demo").exists()
+
+
+def test_legacy_trailing_dot_profile_is_restartable_and_removable_through_the_cli(
+    windows_dot_dropping: Path, monkeypatch
+) -> None:
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+
+    save_manifest(replace(_manifest(), profile="demo.", mutations=[]))
+    monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "running")
+    monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
+    monkeypatch.setattr("headroom.cli.install.stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr("headroom.cli.install.stop_runtime", lambda manifest: None)
+    monkeypatch.setattr("headroom.cli.install.wait_stopped", lambda manifest: True)
+    monkeypatch.setattr("headroom.cli.install.remove_supervisor", lambda manifest: None)
+
+    # What the generated Windows runner scripts and agents run.
+    ensured = CliRunner().invoke(main, ["install", "agent", "ensure", "--profile", "demo."])
+    assert ensured.exit_code == 0, ensured.output
+    assert "already healthy" in ensured.output
+
+    removed = CliRunner().invoke(main, ["install", "remove", "--profile", "demo"])
+    assert removed.exit_code == 0, removed.output
+    assert not (windows_dot_dropping / "demo").exists()
 
 
 def test_load_manifest_raises_manifest_error_on_corrupt_payload(
