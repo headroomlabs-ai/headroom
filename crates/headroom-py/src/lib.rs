@@ -1826,9 +1826,11 @@ impl PyTextCrusher {
 /// - `folds`: one `(tokens_in, tokens_out, kind, new_marker_hashes)` per new
 ///   tool result, for at most the first 256, or `None` when the two bodies
 ///   cannot be paired.
+/// - `breakpoints`, `cache_ttl` (0 none, 1 five minutes, 2 one hour, 3 other),
+///   `system_digest`, `tools_digest`: of the forwarded body.
 ///
-/// `retrievals` and the marker hashes are for matching in memory and must not
-/// be exported. Raises `ValueError` for an unknown dialect or a body that
+/// `retrievals`, the marker hashes and the two digests are for matching in
+/// memory and must not be exported. Raises `ValueError` for an unknown dialect or a body that
 /// cannot be read; the message says where the parser stopped and quotes none
 /// of the body. Releases the GIL while it reads the bodies.
 #[pyfunction]
@@ -1892,6 +1894,11 @@ fn turn_features<'py>(
     result.set_item("retrievals", client.retrievals)?;
     result.set_item("new_results", client.new_results)?;
     result.set_item("folds", folds)?;
+    // The forwarded body is what the provider caches.
+    result.set_item("breakpoints", forwarded.breakpoints)?;
+    result.set_item("cache_ttl", forwarded.cache_ttl as u8)?;
+    result.set_item("system_digest", forwarded.system_digest)?;
+    result.set_item("tools_digest", forwarded.tools_digest)?;
     Ok(result)
 }
 
