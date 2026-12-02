@@ -1214,13 +1214,20 @@ class LiteLLMBackend(Backend):
         are dropped: litellm would otherwise ship the unknown field to a
         non-Anthropic provider, which rejects it.
         """
-        converted = []
+        converted: list[dict[str, Any]] = []
+        # User messages built from what tool_result turns could not put in a
+        # tool message. Held until the next message that has no tool_result:
+        # a client may send parallel results as consecutive user messages, and
+        # every tool message of that run has to come before any of this.
+        after_tool_results: list[dict[str, Any]] = []
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
             # Handle string content directly
             if isinstance(content, str):
+                converted.extend(after_tool_results)
+                after_tool_results = []
                 converted.append({"role": role, "content": content})
                 continue
 
@@ -1264,6 +1271,10 @@ class LiteLLMBackend(Backend):
                         if block.get("signature"):
                             thinking_blocks.append(block)
 
+                if not tool_result_blocks:
+                    converted.extend(after_tool_results)
+                    after_tool_results = []
+
                 # tool_result blocks → OpenAI "tool" role messages
                 if tool_result_blocks:
                     # Bedrock requires the tool role messages to follow the
@@ -1272,7 +1283,8 @@ class LiteLLMBackend(Backend):
                     # OpenAI tool message cannot carry (sibling text and image
                     # blocks, images inside a tool_result) follows in one user
                     # message, which litellm folds into the same Bedrock or
-                    # Anthropic user turn, after the tool results.
+                    # Anthropic user turn, after the tool results. That message
+                    # waits in after_tool_results for the run to end.
                     lifted_images: list[dict[str, Any]] = []
                     for tr in tool_result_blocks:
                         tr_content = tr.get("content", "")
@@ -1326,6 +1338,8 @@ class LiteLLMBackend(Backend):
                         continue
                     parts = lifted_images + parts
                     has_image = has_image or bool(lifted_images)
+                    # A tool_result turn never becomes an assistant message.
+                    tool_use_blocks = []
 
                 # tool_use blocks → OpenAI assistant message with tool_calls
                 if tool_use_blocks:
@@ -1371,8 +1385,12 @@ class LiteLLMBackend(Backend):
                     simple_msg["content"] = [p for p in parts if p["type"] == "text"]
                 if preserve_thinking and thinking_blocks and role == "assistant":
                     simple_msg["thinking_blocks"] = thinking_blocks
-                converted.append(simple_msg)
+                if tool_result_blocks:
+                    after_tool_results.append(simple_msg)
+                else:
+                    converted.append(simple_msg)
 
+        converted.extend(after_tool_results)
         return converted
 
     def _system_field_to_message(self, system: Any) -> dict[str, Any]:

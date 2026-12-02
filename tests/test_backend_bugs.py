@@ -516,6 +516,77 @@ class TestConvertMessagesToolBlocks:
             "text",
         ]
 
+    def test_results_in_consecutive_user_messages_stay_ahead_of_lifted_content(self):
+        """Parallel results sent as separate user messages are not split.
+
+        Anthropic and Bedrock merge consecutive user messages into one turn and
+        need every tool result first, so content lifted from the first message
+        waits until the run of tool_result messages ends.
+        """
+        from litellm.litellm_core_utils.prompt_templates.factory import (
+            _bedrock_converse_messages_pt,
+            anthropic_messages_pt,
+        )
+
+        backend = self._make_backend()
+        messages = [
+            {"role": "user", "content": "Take a screenshot and list the files."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_01", "name": "screenshot", "input": {}},
+                    {"type": "tool_use", "id": "toolu_02", "name": "ls", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01",
+                        "content": [{"type": "text", "text": "captured"}, self.IMAGE],
+                    },
+                    {"type": "text", "text": "Tool loaded."},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_02", "content": "a.py"},
+                ],
+            },
+            {"role": "user", "content": "Now compare them."},
+        ]
+        converted = backend._convert_messages_for_litellm(messages)
+
+        assert [m["role"] for m in converted[2:]] == ["tool", "tool", "user", "user"]
+        assert [m["tool_call_id"] for m in converted[2:4]] == ["toolu_01", "toolu_02"]
+        assert converted[4]["content"][-1] == {"type": "text", "text": "Tool loaded."}
+        assert converted[5] == {"role": "user", "content": "Now compare them."}
+
+        bedrock = _bedrock_converse_messages_pt(
+            [dict(m) for m in converted], "anthropic.claude-sonnet-4-5", "bedrock_converse"
+        )
+        assert [next(iter(block)) for block in bedrock[2]["content"]] == [
+            "toolResult",
+            "toolResult",
+            "text",
+            "image",
+            "text",
+            "text",
+        ]
+        anthropic = anthropic_messages_pt(
+            [dict(m) for m in converted], "claude-sonnet-4-5", "anthropic"
+        )
+        assert [block["type"] for block in anthropic[2]["content"]] == [
+            "tool_result",
+            "tool_result",
+            "text",
+            "image",
+            "text",
+            "text",
+        ]
+
 
 class TestConvertMessagesImageBlocks:
     """Anthropic image blocks must survive _convert_messages_for_litellm."""
