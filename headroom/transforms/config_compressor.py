@@ -59,6 +59,17 @@ _COMMENT_RES = {
 _YAML_BLOCK_SCALAR_RE = re.compile(
     r"(?:^|[ \t:])[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE
 )
+# A quoted scalar that stays open at the end of its line: its continuation
+# lines are string data even when they start with '#'. Every quote that sits
+# where a scalar can begin (line start, after whitespace or a flow indicator,
+# or right after a quoted/flow key's ':') is tried as an opener on its own, so
+# an apostrophe or quote earlier on the line can never pair with a real opener
+# and hide it. A closing quote that itself follows whitespace (`", "`) reads as
+# a possible opener: a false "unsafe" that only costs the elision.
+_YAML_OPEN_QUOTE_RE = re.compile(
+    r"""(?:^|[\s\[{,]|(?<=["'\]}]):)(?:"(?:[^"\\\n]|\\.)*\\?|'(?:[^'\n]|'')*)$""",
+    re.MULTILINE,
+)
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 
 
@@ -243,7 +254,12 @@ class ConfigCompressor:
     def _elision_safe(content: str, flavor: str) -> bool:
         """False when a '#' line could be data (block scalars, multi-line strings)."""
         if flavor == "yaml":
-            return not _YAML_BLOCK_SCALAR_RE.search(content)
+            if _YAML_BLOCK_SCALAR_RE.search(content):
+                return False
+            # Real comment lines cannot open a scalar, and their prose is full
+            # of stray quotes, so look for open quotes on the other lines only.
+            uncommented, _ = ConfigCompressor._strip_comment_lines(content, flavor)
+            return not _YAML_OPEN_QUOTE_RE.search(uncommented)
         if flavor == "toml":
             return not _TOML_MULTILINE_RE.search(content)
         return True

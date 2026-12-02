@@ -43,3 +43,55 @@ def test_yaml_scalar_hash_lines_survive_compression(header: str, newline: str) -
 def test_plain_yaml_comments_remain_eligible_for_elision() -> None:
     content = "metadata:\n  name: demo\n  value: plain\n# ordinary comment\n"
     assert ConfigCompressor._elision_safe(content, "yaml")
+
+
+_HASH_LINES = "".join(
+    f"    # step {i}: this line is part of the quoted string\n" for i in range(12)
+)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "opener",
+    [
+        '  script: "first',
+        "  script: 'first",
+        '  script: "say \\"hi\\" then',
+        "  script: 'it''s first",
+        '  script: "first\\',
+        "  script: !!str 'first",
+        '  - "first',
+        "  args: [rock 'n, 'first",
+        '  args: ["one", "first',
+        "  env: {'a':'first",
+    ],
+)
+def test_yaml_multiline_quoted_hash_lines_survive_compression(opener: str, newline: str) -> None:
+    closer = '    last"\n' if '"first' in opener or "then" in opener else "    last'\n"
+    content = "version: 2\nname: demo\njob:\n" + opener + "\n" + _HASH_LINES + closer + "tail: 1\n"
+    content = content.replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 0
+    assert result.ccr_hash is None
+    assert result.compressed == content
+
+
+def test_yaml_single_line_quoted_values_still_get_comments_elided() -> None:
+    values = (
+        '  script: "first # not a comment" # trailing comment\n'
+        "  single: 'it''s # fine'\n"
+        "  plain: it's fine, don't worry\n"
+        "  run: echo \"hello\" && sh -c 'echo hi'\n"
+        '  args: ["a", \'b\', "c \\" d"]\n'
+        "  env: {\"a\":\"b\", 'c': ''}\n"
+        '  empty: ""\n'
+    )
+    comments = "".join(f"# don't drop the 'value {i}, only this comment\n" for i in range(12))
+    content = "version: 2\nname: demo\njob:\n" + values + comments + "tail: 1\n"
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 12
+    assert result.ccr_hash is not None
+    assert values in result.compressed
+    assert "only this comment" not in result.compressed
