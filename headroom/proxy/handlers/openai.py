@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
-from headroom.log_safety import describe_exception, safe_id
+from headroom.log_safety import describe_exception, redact_url, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
@@ -550,7 +550,7 @@ def _reject_unsafe_openai_override(raw_base_url: str) -> NoReturn:
     """
     from fastapi import HTTPException
 
-    logger.warning("rejecting unsafe x-headroom-base-url: %r", raw_base_url)
+    logger.warning("rejecting unsafe x-headroom-base-url: %s", redact_url(raw_base_url))
     raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
 
 

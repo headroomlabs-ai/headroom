@@ -1218,6 +1218,28 @@ def test_openai_routes_refuse_an_unusable_override_instead_of_using_the_default(
     assert configured.hits == [], "the request went to the configured upstream instead"
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["htp://user:secret@gateway.example/v1?key=tok", "https://user:secret@127.0.0.1/v1?key=tok"],
+)
+def test_openai_override_rejection_log_has_no_credentials(
+    value: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The rejection warning names the host, never the userinfo, path or query."""
+    from fastapi import HTTPException
+
+    from headroom.proxy.handlers.openai import _resolve_openai_upstream_base
+
+    with caplog.at_level("WARNING"), pytest.raises(HTTPException) as exc:
+        _resolve_openai_upstream_base({"x-headroom-base-url": value})
+
+    assert exc.value.status_code == 400
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "rejecting unsafe x-headroom-base-url" in logged
+    for secret in ("secret", "user", "tok", "/v1"):
+        assert secret not in logged
+
+
 # ---------------------------------------------------------------------------
 # A non-ASCII host is checked and pinned under the name httpcore connects with
 # ---------------------------------------------------------------------------
