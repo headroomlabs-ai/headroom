@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -314,14 +315,13 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         counter: EstimatingCounter::new(dialect.chars_per_token()),
         features: TurnFeatures::default(),
         system: None,
+        system_open: true,
     };
     if let Some(tools) = body.tools.map(RawValue::get) {
-        // Sized and hashed as text: the definitions are not deserialized,
-        // unless one of them carries a cache breakpoint to count.
+        // Sized as text: the definitions are not deserialized, unless one of
+        // them carries a cache breakpoint to count.
         walk.features.context.tool_defs = walk.estimate(tools);
-        let mut hasher = std::hash::DefaultHasher::new();
-        tools.hash(&mut hasher);
-        walk.features.tools_digest = hasher.finish().max(1);
+        walk.features.tools_digest = tools_digest(tools);
         if tools.contains("\"cache_control\"") {
             if let Ok(Content::Nodes(definitions)) = serde_json::from_str::<Content<'_>>(tools) {
                 definitions.iter().for_each(|tool| walk.breakpoint(tool));
@@ -699,6 +699,32 @@ struct Walk {
     features: TurnFeatures,
     /// Running digest of the system prompt, once any of it has been seen.
     system: Option<std::hash::DefaultHasher>,
+    /// No message other than a system one has been seen yet. Only the
+    /// system messages that lead the conversation are its system prompt: a
+    /// reminder injected later is history, and must not read as a new prompt.
+    system_open: bool,
+}
+
+/// Digest of the tool definitions, the same wherever a cache breakpoint sits
+/// on them: each definition is hashed member by member, `cache_control` left
+/// out. Anything that is not a list of objects is hashed as its text.
+fn tools_digest(tools: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    match serde_json::from_str::<Vec<BTreeMap<String, &RawValue>>>(tools) {
+        Ok(definitions) => {
+            for definition in &definitions {
+                0u8.hash(&mut hasher);
+                for (key, value) in definition {
+                    if key != "cache_control" {
+                        key.hash(&mut hasher);
+                        value.get().hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        Err(_) => tools.hash(&mut hasher),
+    }
+    hasher.finish().max(1)
 }
 
 impl Walk {
@@ -733,7 +759,7 @@ impl Walk {
                     .collect()
             }
         };
-        if !texts.is_empty() {
+        if self.system_open && !texts.is_empty() {
             let hasher = self
                 .system
                 .get_or_insert_with(std::hash::DefaultHasher::new);
@@ -885,7 +911,9 @@ impl Walk {
         for (index, message) in messages.iter().enumerate() {
             let in_last_turn = Some(index) == last_assistant;
             let after_last_turn = last_assistant.is_some_and(|last| index > last);
-            match message.role.as_deref().unwrap_or_default() {
+            let role = message.role.as_deref().unwrap_or_default();
+            self.system_open &= matches!(role, "system" | "developer");
+            match role {
                 "system" | "developer" => self.system_prompt(&message.content),
                 "tool" | "function" => self.tool_result(&message.content, after_last_turn),
                 _ => {
@@ -951,6 +979,7 @@ impl Walk {
         }
         for (index, item) in items.iter().enumerate() {
             let kind = item.kind.as_deref().unwrap_or("message");
+            self.system_open &= matches!(item.role.as_deref(), Some("system" | "developer"));
             if is_output(item) {
                 self.tool_result(&item.output, index >= outputs_start);
             } else if kind.ends_with("_call") {
@@ -1402,6 +1431,78 @@ mod tests {
     }
 
     #[test]
+    fn a_system_message_in_the_middle_of_the_history_is_not_the_system_prompt() {
+        let reminder = json!({"role": "system", "content": "reminder: be brief"});
+        let digest = |dialect: Dialect, key: &str, later: &[serde_json::Value]| {
+            let mut messages = vec![
+                json!({"role": "system", "content": "rules"}),
+                json!({"role": "developer", "content": "more rules"}),
+                json!({"role": "user", "content": "hi"}),
+            ];
+            messages.extend_from_slice(later);
+            features(json!({ key: messages }), dialect).system_digest
+        };
+        for (dialect, key) in [
+            (Dialect::OpenAiChat, "messages"),
+            (Dialect::OpenAiResponses, "input"),
+        ] {
+            let plain = digest(dialect, key, &[]);
+            assert_ne!(plain, 0);
+            assert_eq!(plain, digest(dialect, key, std::slice::from_ref(&reminder)));
+        }
+        let lead = features(
+            json!({"messages": [{"role": "system", "content": "rules"}, reminder,
+                                {"role": "user", "content": "hi"}]}),
+            Dialect::OpenAiChat,
+        );
+        assert_ne!(
+            lead.system_digest,
+            digest(Dialect::OpenAiChat, "messages", &[])
+        );
+        assert!(lead.context.system > 0);
+    }
+
+    #[test]
+    fn moving_a_cache_breakpoint_does_not_change_the_tools_digest() {
+        let tools = |first: serde_json::Value, second: serde_json::Value| {
+            features(
+                json!({"tools": [first, second], "messages": []}),
+                Dialect::AnthropicMessages,
+            )
+            .tools_digest
+        };
+        let control = json!({"type": "ephemeral"});
+        let plain = tools(json!({"name": "Read"}), json!({"name": "Bash"}));
+
+        assert_eq!(
+            plain,
+            tools(
+                json!({"name": "Read", "cache_control": control}),
+                json!({"name": "Bash"})
+            )
+        );
+        assert_eq!(
+            plain,
+            tools(
+                json!({"name": "Read"}),
+                json!({"name": "Bash", "cache_control": control})
+            )
+        );
+        assert_ne!(
+            plain,
+            tools(json!({"name": "Read"}), json!({"name": "Grep"}))
+        );
+        // A parameter that happens to be called `cache_control` is a definition.
+        assert_ne!(
+            tools(
+                json!({"name": "Read", "input_schema": {"cache_control": 1}}),
+                json!({})
+            ),
+            tools(json!({"name": "Read", "input_schema": {}}), json!({}))
+        );
+    }
+
+    #[test]
     fn keys_of_an_unexpected_type_read_as_absent() {
         let found = features(
             json!({
@@ -1431,6 +1532,7 @@ mod tests {
             counter: EstimatingCounter::new(3.5),
             features: TurnFeatures::default(),
             system: None,
+            system_open: true,
         };
 
         for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {
