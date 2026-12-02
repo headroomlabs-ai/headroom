@@ -196,9 +196,36 @@ pub struct NewToolResult {
     pub markers: Vec<String>,
 }
 
+/// How long the request asks the provider to keep its prompt cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CacheTtl {
+    /// The request marks no cache breakpoint.
+    #[default]
+    None = 0,
+    /// `5m`, which is also what a breakpoint without a `ttl` means.
+    FiveMinutes = 1,
+    /// `1h`.
+    OneHour = 2,
+    /// A value this version does not know.
+    Other = 3,
+}
+
 /// Features of one request body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnFeatures {
+    /// `cache_control` markers in the request.
+    pub breakpoints: u32,
+    /// The lifetime the last of them asks for, in the order a provider builds
+    /// the prefix (tools, system, messages): the one the history is cached
+    /// under.
+    pub cache_ttl: CacheTtl,
+    /// Digest of the system prompt's text, 0 when there is none. Tells
+    /// whether two requests share it. In-memory matching only; never export.
+    pub system_digest: u64,
+    /// Digest of the tool definitions, 0 when there are none. In-memory
+    /// matching only; never export.
+    pub tools_digest: u64,
     pub messages: u32,
     pub context: ContextTokens,
     /// Position of the last assistant turn in the message list, if any.
@@ -285,21 +312,39 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
     let mut walk = Walk {
         counter: EstimatingCounter::new(dialect.chars_per_token()),
         features: TurnFeatures::default(),
+        system: None,
     };
-    if let Some(tools) = body.tools {
-        // Sized as text: the definitions themselves are never deserialized.
-        walk.features.context.tool_defs = walk.estimate(tools.get());
+    if let Some(tools) = body.tools.map(RawValue::get) {
+        // Sized and hashed as text: the definitions are not deserialized,
+        // unless one of them carries a cache breakpoint to count.
+        walk.features.context.tool_defs = walk.estimate(tools);
+        let mut hasher = std::hash::DefaultHasher::new();
+        tools.hash(&mut hasher);
+        walk.features.tools_digest = hasher.finish().max(1);
+        if tools.contains("\"cache_control\"") {
+            if let Ok(Content::Nodes(definitions)) = serde_json::from_str::<Content<'_>>(tools) {
+                definitions.iter().for_each(|tool| walk.breakpoint(tool));
+            }
+        }
     }
     match dialect {
         Dialect::AnthropicMessages => {
-            walk.features.context.system = walk.content_text_tokens(&body.system);
+            walk.system_prompt(&body.system);
             walk.anthropic(&body.messages);
         }
         Dialect::OpenAiChat => walk.openai_chat(&body.messages),
         Dialect::OpenAiResponses => {
-            walk.features.context.system = walk.content_text_tokens(&body.instructions);
+            walk.system_prompt(&body.instructions);
             walk.openai_responses(&body.input);
         }
+    }
+    // Set on the request itself, the provider places the breakpoint on the
+    // last block: it comes after every other one.
+    if let Some(automatic) = body.cache_control.as_deref() {
+        walk.cache_control(automatic);
+    }
+    if let Some(hasher) = walk.system.take() {
+        walk.features.system_digest = hasher.finish().max(1);
     }
     Ok(walk.features)
 }
@@ -342,6 +387,8 @@ struct Body<'a> {
     messages: Content<'a>,
     #[serde(borrow, default)]
     input: Content<'a>,
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    cache_control: Option<Box<Node<'a>>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -363,6 +410,12 @@ struct Node<'a> {
     data: Option<Cow<'a, str>>,
     #[serde(borrow, default, deserialize_with = "lenient_str")]
     encrypted_content: Option<Cow<'a, str>>,
+    /// A cache breakpoint on this block, tool or message.
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    cache_control: Option<Box<Node<'a>>>,
+    /// Inside `cache_control`: how long to keep the cache.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    ttl: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     content: Content<'a>,
     /// Responses tool output.
@@ -643,9 +696,49 @@ const RESPONSES_CLIENT_CALLS: [&str; 6] = [
 struct Walk {
     counter: EstimatingCounter,
     features: TurnFeatures,
+    /// Running digest of the system prompt, once any of it has been seen.
+    system: Option<std::hash::DefaultHasher>,
 }
 
 impl Walk {
+    /// Count the cache breakpoint on `node`, if it carries one.
+    fn breakpoint(&mut self, node: &Node<'_>) {
+        if let Some(control) = node.cache_control.as_deref() {
+            self.cache_control(control);
+        }
+    }
+
+    fn cache_control(&mut self, control: &Node<'_>) {
+        self.features.breakpoints += 1;
+        self.features.cache_ttl = match control.ttl.as_deref() {
+            None | Some("5m") => CacheTtl::FiveMinutes,
+            Some("1h") => CacheTtl::OneHour,
+            Some(_) => CacheTtl::Other,
+        };
+    }
+
+    /// Record system-prompt content: its tokens, its digest, its breakpoints.
+    fn system_prompt(&mut self, content: &Content<'_>) {
+        self.features.context.system += self.content_text_tokens(content);
+        let texts: Vec<&str> = match content {
+            Content::Empty => Vec::new(),
+            Content::Text(text) => vec![text],
+            Content::Nodes(nodes) => {
+                nodes.iter().for_each(|node| self.breakpoint(node));
+                nodes
+                    .iter()
+                    .filter_map(|node| node.text.as_deref())
+                    .collect()
+            }
+        };
+        if !texts.is_empty() {
+            let hasher = self
+                .system
+                .get_or_insert_with(std::hash::DefaultHasher::new);
+            texts.iter().for_each(|text| text.hash(hasher));
+        }
+    }
+
     fn estimate(&self, text: &str) -> u64 {
         if text.is_empty() {
             return 0;
@@ -754,6 +847,7 @@ impl Walk {
                 }
             };
             for block in blocks {
+                self.breakpoint(block);
                 match block.kind.as_deref().unwrap_or_default() {
                     "tool_use" => {
                         self.tool_call(block.name.as_deref(), block.input, in_last_turn);
@@ -790,11 +884,15 @@ impl Walk {
             let in_last_turn = Some(index) == last_assistant;
             let after_last_turn = last_assistant.is_some_and(|last| index > last);
             match message.role.as_deref().unwrap_or_default() {
-                "system" | "developer" => {
-                    self.features.context.system += self.content_text_tokens(&message.content);
-                }
+                "system" | "developer" => self.system_prompt(&message.content),
                 "tool" | "function" => self.tool_result(&message.content, after_last_turn),
                 _ => {
+                    // Gateways that speak Chat Completions to a caching
+                    // provider carry its breakpoints on messages and parts.
+                    self.breakpoint(message);
+                    for part in message.content.nodes() {
+                        self.breakpoint(part);
+                    }
                     self.features.context.text += self.content_text_tokens(&message.content);
                     self.count_media(&message.content);
                     let calls = message.tool_calls.nodes().iter();
@@ -873,7 +971,7 @@ impl Walk {
                 self.features.context.thinking += self.content_text_tokens(&item.summary);
                 self.features.context.opaque += self.estimate_opt(&item.encrypted_content);
             } else if matches!(item.role.as_deref(), Some("system" | "developer")) {
-                self.features.context.system += self.content_text_tokens(&item.content);
+                self.system_prompt(&item.content);
             } else {
                 self.features.context.text += self.content_text_tokens(&item.content);
                 self.count_media(&item.content);
@@ -1225,6 +1323,83 @@ mod tests {
     }
 
     #[test]
+    fn cache_breakpoints_are_counted_and_the_last_one_sets_the_lifetime() {
+        let body = |history_ttl: serde_json::Value| {
+            json!({
+                "tools": [{"name": "Read"}, {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": history_ttl},
+                ]}],
+            })
+        };
+        let hour = features(
+            body(json!({"type": "ephemeral", "ttl": "1h"})),
+            Dialect::AnthropicMessages,
+        );
+        let default = features(
+            body(json!({"type": "ephemeral"})),
+            Dialect::AnthropicMessages,
+        );
+        let unknown = features(
+            body(json!({"type": "ephemeral", "ttl": "6h"})),
+            Dialect::AnthropicMessages,
+        );
+        let none = features(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+        let automatic = features(
+            json!({"cache_control": {"type": "ephemeral", "ttl": "1h"},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!((hour.breakpoints, hour.cache_ttl), (3, CacheTtl::OneHour));
+        assert_eq!(default.cache_ttl, CacheTtl::FiveMinutes);
+        assert_eq!(unknown.cache_ttl, CacheTtl::Other);
+        assert_eq!((none.breakpoints, none.cache_ttl), (0, CacheTtl::None));
+        assert_eq!(
+            (automatic.breakpoints, automatic.cache_ttl),
+            (1, CacheTtl::OneHour)
+        );
+    }
+
+    #[test]
+    fn the_system_and_tools_digests_say_which_part_two_requests_share() {
+        let request = |system: &str, tool: &str, prompt: &str| {
+            features(
+                json!({"system": system, "tools": [{"name": tool}],
+                       "messages": [{"role": "user", "content": prompt}]}),
+                Dialect::AnthropicMessages,
+            )
+        };
+        let first = request("rules", "Read", "one");
+        let other_prompt = request("rules", "Read", "two");
+        let other_system = request("other rules", "Read", "one");
+        let other_tools = request("rules", "Bash", "one");
+        let bare = features(json!({"messages": []}), Dialect::AnthropicMessages);
+
+        assert_eq!(first.system_digest, other_prompt.system_digest);
+        assert_eq!(first.tools_digest, other_prompt.tools_digest);
+        assert_ne!(first.system_digest, other_system.system_digest);
+        assert_eq!(first.tools_digest, other_system.tools_digest);
+        assert_ne!(first.tools_digest, other_tools.tools_digest);
+        assert_eq!((bare.system_digest, bare.tools_digest), (0, 0));
+
+        let chat = |system: &str| {
+            features(
+                json!({"messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": "hi"}]}),
+                Dialect::OpenAiChat,
+            )
+            .system_digest
+        };
+        assert_eq!(chat("rules"), chat("rules"));
+        assert_ne!(chat("rules"), chat("other rules"));
+    }
+
+    #[test]
     fn keys_of_an_unexpected_type_read_as_absent() {
         let found = features(
             json!({
@@ -1253,6 +1428,7 @@ mod tests {
         let walk = Walk {
             counter: EstimatingCounter::new(3.5),
             features: TurnFeatures::default(),
+            system: None,
         };
 
         for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {

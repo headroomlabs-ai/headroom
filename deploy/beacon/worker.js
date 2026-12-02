@@ -175,12 +175,20 @@ const TURN_FOLD =
 const TURN_MISS = /^(?:none|ttl_expiry|prefix_change|unknown)$/;
 const TURN_STOP =
   /^(?:unknown|end_turn|tool_use|max_tokens|stop_sequence|pause_turn|refusal|other)$/;
+// TTL_CLASSES, COLD_EVENTS and ENDPOINTS: what the prompt cache was asked to
+// keep and for how long, what made a turn start cold, and the kind of
+// provider endpoint it went to.
+const TURN_TTL = /^(?:none|5m|1h|other|implicit)$/;
+const TURN_COLD =
+  /^(?:none|first_turn|model_switch|tools_changed|system_changed|history_rewritten|endpoint_changed)$/;
+const TURN_ENDPOINT = /^(?:other|anthropic|bedrock|vertex|openai|azure)$/;
 // Every row layout a client has shipped: ROW_FIELDS in turns.py, joined. A new
 // layout is added here, never matched by shape.
 const TURN_ROW_LAYOUTS = [
   'family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs'
     + '.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in'
-    + '.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags',
+    + '.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags'
+    + '.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size.pred_bucket',
 ];
 const TURN_ROW_FIELDS = new RegExp(
   `^(?:${TURN_ROW_LAYOUTS.map((layout) => layout.replaceAll('.', '\\.')).join('|')})$`
@@ -255,7 +263,10 @@ const NESTED = {
       'system', 'tool_defs', 'text', 'tool_use', 'tool_result', 'thinking', 'opaque',
       'media_blocks'
     ),
-    hist: { tool_calls: HISTOGRAM, new_results: HISTOGRAM },
+    hist: {
+      tool_calls: HISTOGRAM, new_results: HISTOGRAM, breakpoints: HISTOGRAM,
+      prefix_size: HISTOGRAM,
+    },
     tools: [{ tool: TURN_TOOL, n: 'num' }],
     folds: [{ class: TURN_FOLD, ...nums('n', 'tokens_in', 'tokens_out') }],
     retrieval: {
@@ -264,6 +275,18 @@ const NESTED = {
       by: [{ class: TURN_FOLD, ...nums('n', 'rode_along', 'lag_unknown'), lag: ['num'] }],
     },
     gap: { edges_s: ['num'], hits: ['num'], misses: ['num'] },
+    // For a prompt-cache estimator. Idle time over the cache lifetime asked
+    // for, with the misses that had a stable prefix inside it (`early`); idle
+    // time since any conversation last sent the same system prompt and tools;
+    // the share of the expected cached tokens that was read.
+    ttl: [{ ttl: TURN_TTL, n: 'num' }],
+    gap_ratio: { edges: ['num'], hits: ['num'], misses: ['num'], early: ['num'] },
+    shared_gap: { hits: ['num'], misses: ['num'] },
+    read_ratio: { edges: ['num'], counts: ['num'] },
+    cold: [{ event: TURN_COLD, n: 'num' }],
+    endpoint: [{ endpoint: TURN_ENDPOINT, n: 'num' }],
+    // Turns by quarter of the UTC day. Optional: a client may leave it out.
+    hour: ['num'],
     miss: [{ reason: TURN_MISS, n: 'num' }],
     stop: [{ reason: TURN_STOP, n: 'num' }],
     rows: {
