@@ -194,7 +194,7 @@ def busy_turn(index: int) -> TurnObservation:
         endpoint=T.ENDPOINTS[index % len(T.ENDPOINTS)],
         expected_cached=900_000,
         cache_ttl_s=300,
-        history_rewritten=index % 2 == 0,
+        history=(index,),
         model=f"model{index % 3}",
         system_digest=1 + index % 2,
         tools_digest=1 + index % 3,

@@ -56,7 +56,7 @@ from __future__ import annotations
 
 import random
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -385,8 +385,11 @@ class TurnObservation:
     # lifetime in seconds it assumed; None and 0 when it had no expectation.
     expected_cached: int | None = None
     cache_ttl_s: int = 0
-    # The forwarded history no longer extends what the last turn sent.
-    history_rewritten: bool = False
+    # A running digest of the forwarded history after each of its messages,
+    # cache breakpoints left out; empty when the request carried no history.
+    # Compared with the turn before to tell a rewritten history from one that
+    # only grew. Never exported.
+    history: Sequence[int] = ()
     # The model, and digests of the system prompt and of the tool definitions
     # (0 for none). They tell one turn's segment from another's: match on
     # them, never export them. `tenant` is the proxy's own name for whose
@@ -414,6 +417,9 @@ class _Conversation:
     endpoint: str = ""
     system_digest: int = 0
     tools_digest: int = 0
+    # How many messages the last turn's history had, and its digest.
+    history_count: int = 0
+    history_digest: int = 0
 
 
 # Conversation key -> state, least recently used first.
@@ -470,7 +476,15 @@ def _cold_event(state: _Conversation, observation: TurnObservation) -> str:
         return "tools_changed"
     if observation.system_digest != state.system_digest:
         return "system_changed"
-    return "history_rewritten" if observation.history_rewritten else "none"
+    return "history_rewritten" if _history_rewritten(state, observation) else "none"
+
+
+def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bool:
+    """The request no longer starts with the history the last one carried."""
+    history, count = observation.history, state.history_count
+    if not history or not count:
+        return False  # nothing to compare, so not known to have changed
+    return len(history) < count or history[count - 1] != state.history_digest
 
 
 def _conversation(key: str | None) -> _Conversation:
@@ -769,6 +783,8 @@ def fold_turn(
     state.described = True
     state.model, state.endpoint = observation.model, observation.endpoint
     state.system_digest, state.tools_digest = observation.system_digest, observation.tools_digest
+    state.history_count = len(observation.history)
+    state.history_digest = observation.history[-1] if observation.history else 0
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):

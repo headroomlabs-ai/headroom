@@ -306,16 +306,16 @@ def test_the_idle_gap_is_reported_against_the_cache_lifetime_with_early_eviction
         quiet = {"total_latency_ms": 0.0, "cache_read_tokens": cache_read_tokens}
         T.reset_conversations()
         return emit(
-            turn_outcome(TurnObservation(ttl=ttl)),
+            turn_outcome(TurnObservation(ttl=ttl, history=(1, 2))),
             turn_outcome(TurnObservation(ttl="5m"), conversation="other"),
-            turn_outcome(TurnObservation(ttl=ttl, **observed), **quiet),
+            turn_outcome(TurnObservation(ttl=ttl, **{"history": (1, 2, 3), **observed}), **quiet),
             step=150.0,
         )
 
     hour = third_turn("1h", cache_read_tokens=9)
     five = third_turn("5m")
     early = third_turn("1h", cache_miss="ttl_expiry", cache_ttl_s=300)
-    rewritten = third_turn("1h", cache_miss="ttl_expiry", history_rewritten=True)
+    rewritten = third_turn("1h", cache_miss="ttl_expiry", history=(1, 9, 8))
     implicit = third_turn("implicit", cache_ttl_s=600)
     unknown = third_turn("none", cache_ttl_s=300)
 
@@ -397,7 +397,13 @@ def test_a_partial_cache_read_is_told_from_a_full_one_and_from_none():
 
 
 def test_a_cold_turn_names_the_first_thing_that_changed():
-    base = {"model": "m", "endpoint": "anthropic", "system_digest": 1, "tools_digest": 2}
+    base = {
+        "model": "m",
+        "endpoint": "anthropic",
+        "system_digest": 1,
+        "tools_digest": 2,
+        "history": (1, 2),
+    }
 
     def turn(**changed):
         return turn_outcome(TurnObservation(**{**base, **changed}))
@@ -409,11 +415,17 @@ def test_a_cold_turn_names_the_first_thing_that_changed():
         turn(model="n"),
         turn(tools_digest=3),
         turn(system_digest=4),
-        turn(history_rewritten=True),
+        turn(history=(1, 2, 3)),
+        turn(history=(1, 9, 8, 7)),
+        turn(history=(1,)),
+        turn(history=()),
+        turn(history=(5,)),
     )
     # Each change is measured against the turn before it, so undoing one is
     # itself a change: the events after the first are of the kind just undone.
-    assert _rows(payload, "cold_event") == [0, 1, 2, 3, 4, 6, 6]
+    # A history that grew is not a change; one that no longer starts the same,
+    # or got shorter, is. With no history on either side nothing is known.
+    assert _rows(payload, "cold_event") == [0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 6]
     events = {row["event"]: row["n"] for row in payload["turns"]["cold"]}
     assert events["first_turn"] == 1 and events["endpoint_changed"] == 2
     assert "none" not in events
