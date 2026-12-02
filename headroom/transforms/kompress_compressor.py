@@ -469,8 +469,12 @@ def _import_bounded(
         _report_load_busy(model_id, 0.0, stage="import")
         raise KompressModelBusy(model_id)
     if not cache:
+        # Only drop our own worker: a concurrent caller may already have
+        # replaced a dead entry with a fresh one, and removing that would lose
+        # the probe other callers are about to join.
         with _inflight_imports_guard:
-            _inflight_imports.pop(key, None)
+            if _inflight_imports.get(key, (None, {}))[0] is worker:
+                _inflight_imports.pop(key, None)
     error = box.get("error")
     if error is not None:
         raise error
@@ -893,7 +897,13 @@ def _probe_within(model_id: str, deadline: float, key: str, probe: Callable[[], 
     ``cache=False``: the probe memoises itself, so this registry must not hold a
     second, independently-aged copy of the verdict.
     """
-    return _import_bounded(model_id, deadline, key, probe, cache=False)
+    # A verdict already in the probe's own cache costs one dict lookup, so answer
+    # it inline: spawning a worker for it would report contention on a zero wait
+    # budget while the answer was available all along.
+    cache_info = getattr(probe, "cache_info", None)
+    if cache_info is not None and cache_info().currsize:
+        return bool(probe())
+    return bool(_import_bounded(model_id, deadline, key, probe, cache=False))
 
 
 def is_kompress_available() -> bool:

@@ -391,6 +391,9 @@ def test_auto_loader_deadline_covers_unmocked_availability_probes(monkeypatch):
     probe on the import worker, so a 20 ms budget returns busy while
     initialisation is still paused.
     """
+    # The probe pauses inside its first native import, so that dependency has to
+    # be importable: a missing onnxruntime resolves the probe to False instead.
+    pytest.importorskip("onnxruntime")
     monkeypatch.setenv(ENV, "0.02")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
     # Deliberately NOT mocking the availability probes: they are the finding.
@@ -429,6 +432,11 @@ def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
     The two loaders are stubbed so this measures the probe stage only (no model
     download, no session build); the probes stay real, which is the finding.
     """
+    if paused_module in ("safetensors", "torch"):
+        # The PyTorch probe imports safetensors before the paused module; if it
+        # is absent the probe answers False before any pause and this test would
+        # fail on a missing backend rather than on the deadline.
+        pytest.importorskip("safetensors")
     monkeypatch.setenv(ENV, "0.02")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
     monkeypatch.delenv("HEADROOM_KOMPRESS_BACKEND", raising=False)
@@ -469,3 +477,56 @@ def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
     finally:
         kc._is_onnx_available.cache_clear()
         kc._is_pytorch_available.cache_clear()
+
+
+def test_probe_within_answers_a_memoised_verdict_inside_a_zero_budget():
+    """A probe that already has a verdict must not spawn a worker for it.
+
+    ``_probe_within`` runs probes with ``cache=False``, so the registry never
+    keeps a second copy of a verdict the probe's own ``lru_cache`` holds. Having
+    to start a worker to re-read that cache reported ``KompressModelBusy`` on a
+    zero wait budget even though the answer was already available.
+    """
+    from functools import lru_cache
+
+    calls: list[bool] = []
+
+    @lru_cache(maxsize=1)
+    def probe() -> bool:
+        calls.append(True)
+        return True
+
+    probe()  # fill the memo
+    kc._inflight_imports.pop("probe-memoised", None)
+
+    assert kc._probe_within("kompress-memoised", time.monotonic(), "probe-memoised", probe) is True
+    assert len(calls) == 1, "the memoised verdict was re-computed on a worker"
+
+
+def test_probe_cleanup_keeps_a_replacement_worker_for_later_callers():
+    """Cleanup must not drop a worker another caller has just installed.
+
+    The popping caller and a concurrent caller both race the registry: the
+    second sees the first worker dead and installs a fresh one, and an
+    unconditional pop would then delete that live probe, so the next load starts
+    yet another one instead of joining it.
+    """
+    key = "probe-replaced"
+    replacement = threading.Thread(target=lambda: None, name="replacement-probe")
+
+    def loader() -> bool:
+        # Installed by the worker while the joining caller is still joining.
+        kc._inflight_imports[key] = (replacement, {})
+        return True
+
+    kc._inflight_imports.pop(key, None)
+    try:
+        assert (
+            kc._import_bounded("kompress-replaced", time.monotonic() + 5, key, loader, cache=False)
+            is True
+        )
+        assert kc._inflight_imports.get(key, (None, {}))[0] is replacement, (
+            "cleanup removed the replacement probe"
+        )
+    finally:
+        kc._inflight_imports.pop(key, None)
