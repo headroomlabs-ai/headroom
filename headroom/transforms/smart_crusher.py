@@ -43,6 +43,7 @@ fallback. Build it locally with `scripts/build_rust_extension.sh`
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import os
@@ -667,6 +668,65 @@ class SmartCrusher(Transform):
         lost = sum(max(0, count - surviving[key]) for key, count in needed.items())
         return kept, lost
 
+    @staticmethod
+    def _source_rows(text: str) -> list[Any] | None:
+        """The rows of a JSON array string, or `None` when it is not one."""
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, list) else None
+
+    def _restore_protected_in_source_order(self, source: list[Any], kept: list[Any]) -> list[Any]:
+        """`kept` with every protected `source` row present verbatim, once,
+        at its source position.
+
+        Rust returns `kept` in one of two shapes: the row-drop path keeps
+        a subsequence of `source` unchanged (plus a trailing
+        `_ccr_dropped` sentinel), while the per-row path (short array,
+        nested compaction) returns one row per source row with nested
+        arrays rewritten. A dropped protected row is inserted between its
+        retained neighbours; a rewritten one is swapped back for the
+        original instead of being appended next to its compacted copy.
+        """
+        wanted = {i for i, row in enumerate(source) if self._row_matches_protected(row)}
+        if not wanted:
+            return kept
+        canon_source = [self._canon(row) for row in source]
+        canon_kept = [self._canon(row) for row in kept]
+
+        # Per-row path: same length, each row equal or the same record
+        # with rewritten values (object keys are never dropped).
+        if len(kept) == len(source) and all(
+            ck == cs or (isinstance(k, dict) and isinstance(s, dict) and k.keys() == s.keys())
+            for k, s, ck, cs in zip(kept, source, canon_kept, canon_source, strict=True)
+        ):
+            return [source[i] if i in wanted else k for i, k in enumerate(kept)]
+
+        # Row-drop path: match each kept row to the earliest later source row
+        # with the same content. A row with no match is one of Rust's own
+        # sentinels: leading ones stay first, the rest stay last.
+        at: dict[str, list[int]] = {}
+        for i, c in enumerate(canon_source):
+            at.setdefault(c, []).append(i)
+        keyed: list[tuple[float, Any]] = []
+        have: set[int] = set()
+        ptr = 0
+        for c, row in zip(canon_kept, kept, strict=True):
+            hits = at.get(c, [])
+            j = bisect.bisect_left(hits, ptr)
+            if j < len(hits):
+                ptr = hits[j] + 1
+                have.add(hits[j])
+                keyed.append((hits[j], row))
+            else:
+                keyed.append((-1 if not have else len(source), row))
+        keyed += [(i, source[i]) for i in sorted(wanted - have)]
+        if not have:
+            # Nothing retained to anchor to: sentinels go after restored rows.
+            keyed = [(len(source) if k == -1 else k, row) for k, row in keyed]
+        return [row for _, row in sorted(keyed, key=lambda t: t[0])]
+
     def _apply_audit_safe_protection(
         self,
         protected: list[Any],
@@ -694,9 +754,12 @@ class SmartCrusher(Transform):
         except (json.JSONDecodeError, ValueError):
             kept = []
 
-        before_count = len(kept)
+        before = kept
+        source = self._source_rows(original_items_json)
+        if source is not None:
+            kept = self._restore_protected_in_source_order(source, kept)
         kept, lost = self._splice_missing_protected(protected, kept)
-        if len(kept) != before_count:
+        if kept != before:
             # Only reserialize when something was actually spliced in —
             # an unmodified `kept` stays byte-identical to Rust's output.
             # ensure_ascii=False matches serde_json (which never escapes
@@ -755,12 +818,14 @@ class SmartCrusher(Transform):
             parsed = None
 
         if isinstance(parsed, list):
-            kept, lost = self._splice_missing_protected(protected, parsed)
+            kept = parsed
+            source = self._source_rows(original_content)
+            if source is not None:
+                kept = self._restore_protected_in_source_order(source, kept)
+            kept, lost = self._splice_missing_protected(protected, kept)
             # Only reserialize when something was actually spliced in —
             # see the matching comment in `_apply_audit_safe_protection`.
-            candidate = (
-                json.dumps(kept, ensure_ascii=False) if len(kept) != len(parsed) else crushed
-            )
+            candidate = json.dumps(kept, ensure_ascii=False) if kept != parsed else crushed
         else:
             lost = sum(
                 max(0, len(p.findall(original_content)) - len(p.findall(crushed)))

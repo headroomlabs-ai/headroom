@@ -539,3 +539,61 @@ def test_default_pipeline_keeps_protected_rows_in_tool_message() -> None:
 
     content = out.messages[2]["content"]
     assert content.count("acct-3") == 60
+
+
+def test_crush_keeps_restored_protected_rows_in_source_order() -> None:
+    """A protected row sampled out of the middle comes back in its source slot,
+    not after the retained rows; Rust's `_ccr_dropped` sentinel stays last."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    config = SmartCrusherConfig(
+        audit_safe=True, protected_patterns=["acct-3"], lossless_min_savings_ratio=0.99
+    )
+    kept = json.loads(SmartCrusher(config).crush(json.dumps(_heartbeat_rows())).compressed)
+
+    rows = [r for r in kept if "id" in r]
+    assert [r["id"] for r in rows] == sorted(r["id"] for r in rows)
+    assert sum(r["account"] == "acct-3" for r in rows) == 60
+    assert list(kept[-1]) == ["_ccr_dropped"]
+
+
+def test_crush_does_not_duplicate_a_protected_record_with_compacted_nested_rows() -> None:
+    """Short top-level array: Rust keeps every record and only compacts the
+    nested event tables. The protected record must appear once, verbatim,
+    in its own position, in strict lossless mode too."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    def events() -> list[dict]:
+        return [{"ts": i, "kind": "login", "ok": True, "ip": "10.0.0.1"} for i in range(300)]
+
+    records = [{"account": "ACCT-A", "events": events()}, {"account": "ACCT-B", "events": events()}]
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["ACCT-A"]))
+
+    for lossless_only in (None, True):
+        result = crusher.crush(json.dumps(records), lossless_only=lossless_only)
+
+        out = json.loads(result.compressed)
+        assert [r["account"] for r in out] == ["ACCT-A", "ACCT-B"]
+        assert out[0] == records[0]
+        assert out[1]["events"] != records[1]["events"]  # the unprotected one is still compacted
+
+
+def test_restore_protected_inserts_dropped_row_between_its_neighbours() -> None:
+    """Direct unit test: dropped protected rows return at their source index,
+    duplicates are counted per occurrence, sentinels keep their end."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]), with_compaction=False
+    )
+    flag = {"id": 2, "note": "FLAG"}
+    source = [{"id": 0}, {"id": 1}, flag, {"id": 3}, flag, {"id": 5}]
+    sentinel = {"_ccr_dropped": "<<ccr:abc 3_rows_offloaded>>"}
+
+    restored = crusher._restore_protected_in_source_order(
+        source, [{"id": 0}, {"id": 3}, {"id": 5}, sentinel]
+    )
+
+    assert restored == [{"id": 0}, flag, {"id": 3}, flag, {"id": 5}, sentinel]
+    # everything dropped: the sentinel follows the restored rows
+    assert crusher._restore_protected_in_source_order(source, [sentinel]) == [flag, flag, sentinel]
