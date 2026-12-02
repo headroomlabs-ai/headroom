@@ -581,6 +581,38 @@ def cache_key_tools(tools: Any) -> Any:
     return [t for t in tools if not (isinstance(t, dict) and t.get("defer_loading"))]
 
 
+# Claude Code's per-request attribution block, sent as the first ``system`` text block.
+_CLAUDE_CODE_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
+
+
+def session_key_system(system: Any) -> Any:
+    """The Anthropic ``system`` prompt as it identifies a conversation.
+
+    Claude Code sends a per-request attribution block as the first ``system``
+    text block (``x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;``).
+    Its fields change between turns of one conversation: a turn started by a
+    scheduled task carries ``cc_workload=cron;``, the next one does not. Those
+    turns still read the conversation's cached prefix, so the block is request
+    metadata, not conversation identity. Counting it would give such a turn a new
+    session id and a fresh lineage at frozen=0, recompress the already-cached
+    history and re-write the prompt cache, and the next normal turn flips back
+    the same way. Only a text block that starts with that header is dropped;
+    a string ``system`` and every other block still count.
+    """
+    if not isinstance(system, list):
+        return system
+    return [
+        block
+        for block in system
+        if not (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and block["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+        )
+    ]
+
+
 def segment_fingerprint(value: Any) -> str:
     """Stable hash for non-message provider cache-key segments.
 

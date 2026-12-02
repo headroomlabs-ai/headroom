@@ -2146,9 +2146,16 @@ class AnthropicHandlerMixin:
             # The synthetic system message folds the top-level system prompt
             # into both derivations, so conversations sharing an explicit
             # header id but differing in system prompt keep separate lineages.
+            # Claude Code's per-request attribution block is left out: it
+            # changes between turns of one conversation.
+            from headroom.cache.prefix_tracker import session_key_system
+
             system_prompt = body.get("system")
             session_messages = (
-                [{"role": "system", "content": system_prompt}, *original_client_messages]
+                [
+                    {"role": "system", "content": session_key_system(system_prompt)},
+                    *original_client_messages,
+                ]
                 if system_prompt is not None
                 else original_client_messages
             )

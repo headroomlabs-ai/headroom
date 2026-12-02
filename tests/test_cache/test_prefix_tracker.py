@@ -16,6 +16,7 @@ from headroom.cache.prefix_tracker import (
     SessionTrackerStore,
     extract_cache_stable_delta,
     overlay_cached_prefix,
+    session_key_system,
 )
 
 
@@ -668,6 +669,25 @@ class TestSessionTrackerStore:
         id1 = store.compute_session_id(MockRequest(), "claude-sonnet-5", turn1)
         id2 = store.compute_session_id(MockRequest(), "claude-sonnet-5", turn2)
         assert id1 == id2
+
+    def test_session_key_system_drops_only_the_attribution_block(self):
+        """Claude Code's per-request attribution block is not conversation
+        identity; every other system block, and a string system, still counts."""
+        billing = {
+            "type": "text",
+            "text": "x-anthropic-billing-header: cc_version=2.1.334.a1b; cc_entrypoint=cli;"
+            " cc_workload=cron;",
+        }
+        prompt = {"type": "text", "text": "You are Claude Code."}
+        later = {"type": "text", "text": "Quoted: x-anthropic-billing-header: is not a prefix"}
+        system = [billing, prompt, later]
+
+        assert session_key_system(system) == [prompt, later]
+        assert system == [billing, prompt, later]  # input not mutated
+        assert session_key_system("x-anthropic-billing-header: s") == (
+            "x-anthropic-billing-header: s"
+        )
+        assert session_key_system(None) is None
 
 
 class TestConversationLineageResolution:
