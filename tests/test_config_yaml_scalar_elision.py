@@ -64,10 +64,19 @@ _HASH_LINES = "".join(
         "  args: [rock 'n, 'first",
         '  args: ["one", "first',
         "  env: {'a':'first",
+        '  env: {"mode" :"first',
+        "  env: {'mode' :'first",
+        '  env: {?"first',
+        '  env: {? :"first',
+        '  env: [?"first',
+        "  env: {a: b ,?'first",
     ],
 )
 def test_yaml_multiline_quoted_hash_lines_survive_compression(opener: str, newline: str) -> None:
-    closer = '    last"\n' if '"first' in opener or "then" in opener else "    last'\n"
+    quote = '"' if '"first' in opener or "then" in opener else "'"
+    # Close the flow collection too, so every fixture is a valid document.
+    flow_end = {"{": "}", "[": "]"}.get(opener.split(": ", 1)[-1][0], "")
+    closer = f"    last{quote}{flow_end}\n"
     content = "version: 2\nname: demo\njob:\n" + opener + "\n" + _HASH_LINES + closer + "tail: 1\n"
     content = content.replace("\n", newline)
     result = ConfigCompressor().compress(content)

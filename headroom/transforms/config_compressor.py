@@ -60,14 +60,16 @@ _YAML_BLOCK_SCALAR_RE = re.compile(
     r"(?:^|[ \t:])[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE
 )
 # A quoted scalar that stays open at the end of its line: its continuation
-# lines are string data even when they start with '#'. Every quote that sits
-# where a scalar can begin (line start, after whitespace or a flow indicator,
-# or right after a quoted/flow key's ':') is tried as an opener on its own, so
-# an apostrophe or quote earlier on the line can never pair with a real opener
-# and hide it. A closing quote that itself follows whitespace (`", "`) reads as
-# a possible opener: a false "unsafe" that only costs the elision.
+# lines are string data even when they start with '#'. A quoted scalar can
+# only begin at the start of a line or right after whitespace or one of the
+# indicators `[ { , : ?` (flow style allows `"k" :"v"` and `?"k"` with no
+# space), so every quote in such a position is tried as an opener on its own.
+# Quotes are never paired left to right: an apostrophe earlier on the line
+# cannot consume a real opener and hide it. A closing quote that itself
+# follows one of those characters (`", "`, `"Note:"`) reads as a possible
+# opener: a false "unsafe" that only costs the elision.
 _YAML_OPEN_QUOTE_RE = re.compile(
-    r"""(?:^|[\s\[{,]|(?<=["'\]}]):)(?:"(?:[^"\\\n]|\\.)*\\?|'(?:[^'\n]|'')*)$""",
+    r"""(?:^|[\s\[{,:?])(?:"(?:[^"\\\n]|\\.)*\\?|'(?:[^'\n]|'')*)$""",
     re.MULTILINE,
 )
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
