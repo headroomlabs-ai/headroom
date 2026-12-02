@@ -456,6 +456,38 @@ class TestClaudeCodeWriter:
 
         assert "```sh\nuv run x\n```\n\n### Second\n- plain bullet" in final
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "- ```sh\n  uv run x\n  ```",
+            "1. ```sh\n   uv run x\n   ```",
+            "* ~~~\n  uv run x\n  ~~~",
+        ],
+    )
+    def test_closed_fence_on_a_list_item_gets_no_extra_fence(self, tmp_path, body):
+        """A fence opened on a list item's first line is closed by its indented closer."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+
+        assert f"{body}\n\n### Second\n- plain bullet" in final
+
+    def test_unclosed_fence_on_a_list_item_is_closed_at_the_item_indent(self, tmp_path):
+        """An unclosed list-item fence is closed by an indented fence, not a top-level one."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Env", "- ```sh\n  uv run x")
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert final.count(_MARKER_START) == 1
+        assert "- ```sh\n  uv run x\n  ```\n\n" + _MARKER_END in final
+
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
         proj = _project(tmp_path)

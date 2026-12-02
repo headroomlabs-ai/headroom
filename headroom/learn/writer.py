@@ -31,19 +31,37 @@ _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
 
 
+# A fence may open on a list item's first line ("- ```sh"); the item's content indent
+# (marker width plus spaces) then governs the fence, as CommonMark specifies.
+_LIST_FENCE_OPENER = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=```|~~~)")
+
+
 def _advance_fence(fence: str | None, bare: str) -> tuple[str | None, bool]:
     """Track a Markdown code fence across one line (trailing whitespace stripped).
 
-    ``fence`` is the open fence's run (e.g. ``"```"``) or None. Returns the
-    fence state after the line and whether the line is a fence delimiter.
+    ``fence`` is the open fence's run (e.g. ``"```"``), prefixed by the list item's
+    content indent when it opened on a list item, or None. Returns the fence state
+    after the line and whether the line is a fence delimiter.
+
+    shortcut: only a fence opened on a list item's first line; blockquotes and nested
+    lists are not tracked, upgrade if recommendations start carrying them.
     """
-    stripped = bare.lstrip(" ")
-    if len(bare) - len(stripped) > 3 or stripped[:3] not in ("```", "~~~"):
+    pad = 0
+    if fence is not None:
+        pad = len(fence) - len(fence.lstrip(" "))
+        if pad and bare and len(bare) - len(bare.lstrip(" ")) < pad:
+            fence, pad = None, 0  # dedent ends the list item, and its fence with it
+    if fence is None and (m := _LIST_FENCE_OPENER.match(bare)) is not None:
+        pad = m.end()
+    rest = bare[pad:]
+    stripped = rest.lstrip(" ")
+    if len(rest) - len(stripped) > 3 or stripped[:3] not in ("```", "~~~"):
         return fence, False
-    run = len(stripped) - len(stripped.lstrip(stripped[0]))
+    n = len(stripped) - len(stripped.lstrip(stripped[0]))
     if fence is None:
-        return stripped[0] * run, True
-    if stripped[0] == fence[0] and run >= len(fence) and not stripped[run:]:
+        return " " * pad + stripped[0] * n, True
+    bare_fence = fence.lstrip(" ")
+    if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
         return None, True
     return fence, True
 
