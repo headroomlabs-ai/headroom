@@ -1892,6 +1892,11 @@ def _send(endpoint: str, body: bytes, agent: str, timeout: float, *, compress: b
 _MAX_WIRE_BYTES = 60 * 1024
 
 
+# Rows `_fit_to_wire` leaves of each sample before it sheds the other further.
+MIN_TURN_ROWS_SENT = 8
+MIN_SHAPE_ROWS_SENT = 16
+
+
 def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress: bool) -> bytes:
     """Encode `payload`, shedding shape rows until it fits `_MAX_WIRE_BYTES`.
 
@@ -1921,69 +1926,74 @@ def _fit_to_wire(payload: dict[str, Any], resource: dict[str, str], *, compress:
     try:
         if wire <= _MAX_WIRE_BYTES:
             return raw
-        # The turn rows go first. They are a sample, and every total they were
-        # drawn from stays in the `turns` aggregates.
-        # Only as many as it takes, spread evenly over the sorted sample so
-        # what is left is still a sample. The retrieval rows stay: there are
-        # few of them and each is a rare event.
+        # Two things can be shed, because both are samples of what the totals
+        # already count: the turn rows and the shape rows. Turn rows go first,
+        # down to a floor; then shape rows, down to theirs; and only then the
+        # rest of each. The retrieval rows stay: there are few of them and
+        # each is a rare event.
         rows = (payload.get("turns") or {}).get("rows")
-        if isinstance(rows, dict) and rows.get("data"):
-            data = list(rows["data"])
+        if not isinstance(rows, dict):
+            rows = {}
+        data = list(rows.get("data") or [])
+        shapes = payload.get("shapes")
+        if not isinstance(shapes, dict):
+            shapes = {}
+        by_content = sorted(shapes.get("by_content") or [], key=lambda r: -r.get("n", 0))
+        by_tool = sorted(shapes.get("by_tool") or [], key=lambda r: -r.get("n", 0))
+        shape_rows = max(len(by_content), len(by_tool))
+
+        def keep_turn_rows(count: int) -> None:
+            # Spread evenly over the sorted sample, so what is left is one.
+            rows["data"] = [data[index * len(data) // count] for index in range(count)]
             rows["truncated"] = True
-            lo, hi = 0, len(data) - 1
+
+        def keep_shape_rows(count: int) -> None:
+            # Ranked by `n` to choose, then back in the canonical order the
+            # payload emits: the ranking is a selection rule, and must not
+            # make the row order depend on whether the body needed trimming.
+            shapes["by_content"] = sorted(
+                by_content[:count], key=lambda r: (r.get("content", ""), r.get("strategy", ""))
+            )
+            shapes["by_tool"] = sorted(by_tool[:count], key=lambda r: r.get("shape", ""))
+            shapes["truncated"] = True
+
+        def fit(keep: Callable[[int], None], lo: int, hi: int) -> bool:
+            """Keep the most rows in [lo, hi] that fit; False if `lo` does not.
+
+            Binary search rather than a row at a time: a saturated payload is
+            320 rows, and each probe re-encodes ~80KB.
+            """
+            if hi < lo:
+                return False
+            keep(lo)
+            if encode(payload)[1] > _MAX_WIRE_BYTES:
+                return False
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                rows["data"] = [data[index * len(data) // mid] for index in range(mid)]
+                keep(mid)
                 if encode(payload)[1] <= _MAX_WIRE_BYTES:
                     lo = mid
                 else:
                     hi = mid - 1
-            rows["data"] = [data[index * len(data) // lo] for index in range(lo)]
-            raw, wire = encode(payload)
-            if wire <= _MAX_WIRE_BYTES:
-                return raw
-        shapes = payload.get("shapes")
-        if not isinstance(shapes, dict):
-            return raw
-        by_content = sorted(shapes.get("by_content") or [], key=lambda r: -r.get("n", 0))
-        by_tool = sorted(shapes.get("by_tool") or [], key=lambda r: -r.get("n", 0))
-        if not (by_content or by_tool):
-            return raw
+            keep(lo)
+            return True
 
-        # Largest surviving prefix that fits. Binary search rather than dropping
-        # a row at a time: a saturated payload is 320 rows, and each probe
-        # re-encodes ~80KB.
-        fitted = False
-        lo, hi = 0, max(len(by_content), len(by_tool))
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            shapes["by_content"] = by_content[:mid]
-            shapes["by_tool"] = by_tool[:mid]
-            shapes["truncated"] = True
-            _, wire = encode(payload)
-            if wire <= _MAX_WIRE_BYTES:
-                fitted, lo = True, mid
-            else:
-                hi = mid - 1
-        if fitted:
-            # Re-sorted back into the canonical order the payload emits. The
-            # ranking above is only a selection rule; letting it leak into the
-            # wire format would mean the row order of `by_content` silently
-            # depended on whether the body happened to need trimming.
-            shapes["by_content"] = sorted(
-                by_content[:lo],
-                key=lambda r: (r.get("content", ""), r.get("strategy", "")),
-            )
-            shapes["by_tool"] = sorted(by_tool[:lo], key=lambda r: r.get("shape", ""))
-            shapes["truncated"] = True
-            # Re-encoded rather than reusing the probe's bytes: reordering the
-            # same records cannot change the length, so this still fits.
+        turn_floor = min(MIN_TURN_ROWS_SENT, len(data))
+        shape_floor = min(MIN_SHAPE_ROWS_SENT, shape_rows)
+        if (
+            (data and fit(keep_turn_rows, turn_floor, len(data) - 1))
+            or (shape_rows and fit(keep_shape_rows, shape_floor, shape_rows - 1))
+            or (data and fit(keep_turn_rows, 0, turn_floor - 1))
+            or (shape_rows and fit(keep_shape_rows, 0, shape_floor - 1))
+        ):
             return encode(payload)[0]
-        # Even zero shape rows did not fit. Send the stripped body anyway: the
-        # v1 counters are the point, and a 413 would lose them too.
-        shapes["by_content"] = []
-        shapes["by_tool"] = []
-        shapes["truncated"] = True
+        # Even with no row of either kind it did not fit. Send the stripped
+        # body anyway: the v1 counters are the point, and a 413 would lose
+        # them too.
+        if data:
+            keep_turn_rows(0)
+        if shape_rows:
+            keep_shape_rows(0)
         return encode(payload)[0]
     except Exception:
         logger.debug("telemetry: wire-size trim failed", exc_info=True)

@@ -710,7 +710,8 @@ def test_worst_case_payload_fits_the_receivers_body_limit(beacon_on):
                 f"O{index}",
                 (Outcome,),
                 {
-                    "status_code": 400 + (index % 99),
+                    # Half fail, to fill the status table; the rest reach the cache.
+                    "status_code": 200 if index % 2 else 400 + (index % 99),
                     "client": f"harness_{index % 70}",
                     "transforms_applied": (
                         f"output_shaper:stratum:m|kind{index % 40}|b{index % 9}|tools",
@@ -998,7 +999,8 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
             f"O{index}",
             (Outcome,),
             {
-                "status_code": 400 + (index % 99),
+                # Half fail, to fill the status table; the rest reach the cache.
+                "status_code": 200 if index % 2 else 400 + (index % 99),
                 "client": f"harness_{index % 70}",
                 "tags": {T.TURN_TAG: _Turn(busy_turn(index))},
                 "conversation_key": "c1",
@@ -1028,7 +1030,9 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver(beacon_on):
     assert payload["tokens"]["saved"] == saved, "trimming cost a v1 counter"
     turns = payload["turns"]
     assert turns["n"] == 987_654_321 and len(turns["retrieval"]["by"]) == len(T.FOLD_CLASSES)
-    assert turns["rows"]["data"] == [] and turns["rows"]["truncated"] is True
+    assert len(turns["rows"]["data"]) == S.MIN_TURN_ROWS_SENT, "the floor of turn rows is kept"
+    assert turns["rows"]["truncated"] is True
+    assert len(payload["shapes"]["by_content"]) >= S.MIN_SHAPE_ROWS_SENT
     assert len(turns["rows"]["retrieval_data"]) == T.MAX_RETRIEVAL_ROWS, "retrieval rows are kept"
     assert payload["shapes"]["by_content"], "the turn section crowded out every shape row"
 
