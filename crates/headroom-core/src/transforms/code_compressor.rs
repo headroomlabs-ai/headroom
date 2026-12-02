@@ -938,27 +938,57 @@ fn unlinked_language_marker(
     None
 }
 
-/// True when the input opens with a bash/sh/zsh shebang: an explicit
-/// interpreter declaration, decisive whatever else parses the body.
-fn opens_with_shell_shebang(sample: &str) -> bool {
-    let first_line = sample
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .next()
-        .unwrap_or("");
-    first_line.starts_with("#!")
-        && prefilter::patterns()
-            .iter()
-            .find(|(l, _)| *l == CodeLanguage::Bash)
-            .is_some_and(|(_, p)| p[0].is_match(first_line))
+/// The interpreter a shebang opening `sample` names: the basename of the
+/// program, or for `env` (with `-S`, other options and `VAR=value`
+/// assignments) the program it runs. `#!/usr/bin/env -S deno run
+/// --allow-run=sh` names `deno`, not `sh`.
+fn shebang_interpreter(sample: &str) -> Option<&str> {
+    let first_line = sample.trim_start_matches('\u{feff}').lines().next()?;
+    let mut words = first_line.strip_prefix("#!")?.split_whitespace();
+    let base = |w: &str| w.rfind('/').map_or(0, |i| i + 1);
+    let program = words.next()?;
+    let program = &program[base(program)..];
+    if program != "env" {
+        return Some(program);
+    }
+    while let Some(word) = words.next() {
+        if word == "-u" || word == "--unset" {
+            words.next();
+        } else if !word.starts_with('-') && !word.contains('=') {
+            return Some(&word[base(word)..]);
+        }
+    }
+    None
 }
 
-/// True when byte `pos` lies inside a string or comment node of `root`.
-fn inside_string_or_comment(root: Node, pos: usize) -> bool {
+/// True when a shebang opening the input runs a POSIX-family shell: an
+/// explicit interpreter declaration, decisive whatever else parses the body.
+fn opens_with_shell_shebang(sample: &str) -> bool {
+    matches!(
+        shebang_interpreter(sample),
+        Some("bash" | "sh" | "zsh" | "dash" | "ksh")
+    )
+}
+
+/// True when `code` holds a PHP open tag (`<?php` or the short echo tag
+/// `<?=`) anywhere. PHP processes these before any other language sees the
+/// text, even inside that language's strings.
+fn contains_php_tag(code: &str) -> bool {
+    code.contains("<?php") || code.contains("<?=")
+}
+
+/// True when byte `pos` lies in literal text of `root`'s parse: a string,
+/// comment, regex literal or JSX text, where another language's keywords are
+/// data rather than code.
+fn inside_literal_text(root: Node, pos: usize) -> bool {
     let mut node = root.descendant_for_byte_range(pos, pos + 1);
     while let Some(n) = node {
         let kind = n.kind();
-        if kind.contains("string") || kind.contains("comment") {
+        if kind.contains("string")
+            || kind.contains("comment")
+            || kind.contains("regex")
+            || kind == "jsx_text"
+        {
             return true;
         }
         node = n.parent();
@@ -1043,9 +1073,7 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     // Bash has no linked grammar; a shebang naming it decides, even when
     // the body also parses as another language (bare commands are valid
     // JavaScript statements).
-    if get(&candidates, CodeLanguage::Bash).is_some_and(|s| s > 0)
-        && opens_with_shell_shebang(&sample)
-    {
+    if opens_with_shell_shebang(&sample) {
         return (CodeLanguage::Bash, 1.0);
     }
     // Checked against the parse phase below (see the marker check there).
@@ -1085,12 +1113,12 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     // C# and PHP have no linked grammar, so the race above cannot weigh
     // them and a competing grammar would win (PHP read as JavaScript, C# as
     // Java, which also accepts `using System;`). Their marker wins unless
-    // every occurrence is quoted text (a string or comment) in the winning
-    // grammar's parse. A clean parse alone does not identify the language.
+    // every occurrence is literal text (a string, comment, regex or JSX
+    // text) in the winning grammar's parse. A clean parse alone does not identify the language.
     if let Some((lang, at)) = marker {
         let quoted = best_tree.as_ref().is_some_and(|t: &Tree| {
             at.iter()
-                .all(|&pos| inside_string_or_comment(t.root_node(), pos))
+                .all(|&pos| inside_literal_text(t.root_node(), pos))
         });
         if !quoted {
             return (lang, 1.0);
@@ -1386,6 +1414,15 @@ impl CodeAwareCompressor {
                 return passthrough_result(code, original_tokens, detected_lang, confidence)
             }
             _ => {}
+        }
+
+        // A rewrite must not drop or alter bytes of a language its grammar
+        // does not understand. PHP processes its tags before any other
+        // language sees the text (inside that language's strings too), so
+        // with a PHP tag present no other grammar may rewrite the input,
+        // whatever the hint or detection says.
+        if contains_php_tag(code) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // A language that keeps failing its own output validation is paused.
@@ -3381,7 +3418,12 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             let py = format!("\"\"\"Template:\n{embedded}\"\"\"\n\n{funcs}");
             assert_eq!(detect_language(&py).0, CodeLanguage::Python, "{label}");
             let r = eager().compress(&py);
-            assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+            if label == "php tag" {
+                // Labelled Python, but a PHP tag is never rewritten around.
+                assert_eq!(r.compressed, py, "{label}");
+            } else {
+                assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+            }
         }
         let js_fns: String = (0..4)
             .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
@@ -3445,6 +3487,78 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         ));
         let r = eager().compress(&c);
         assert!(r.syntax_valid && r.compressed != c);
+    }
+
+    fn long_js_helpers() -> String {
+        (0..3)
+            .map(|k| {
+                let body: String = (0..12)
+                    .map(|i| format!("  const w{i} = x + {i};\n"))
+                    .collect();
+                format!("function helper{k}(x) {{\n{body}  return x;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn php_tags_are_never_rewritten_by_another_grammar() {
+        // PHP processes `<?php` / `<?=` before the JavaScript engine sees the
+        // text, even inside a JavaScript string. A JavaScript rewrite that
+        // omits statements could drop them, so the input passes through,
+        // with or without a hint. The reference labels this PHP.
+        let stmts: String = (0..8)
+            .map(|i| format!("  const v{i} = {i} * 2;\n"))
+            .collect();
+        let code = format!(
+            "function renderLabels() {{\n{stmts}  const tpl = `\n<?php foreach ($labels as $l): ?>\n`;\n  \
+             return <?= json_encode($labels) ?>;\n}}\n\n{}",
+            long_js_helpers()
+        );
+        for hint in [None, Some("javascript")] {
+            assert_eq!(
+                eager().compress_with(&code, hint, "").compressed,
+                code,
+                "{hint:?}"
+            );
+        }
+        // A quoted tag in plain JavaScript is passed through as well: the
+        // detector cannot tell it from a PHP-served file.
+        let quoted = format!("const tag = \"<?php\";\n\n{}", long_js_helpers());
+        assert_eq!(eager().compress(&quoted).compressed, quoted);
+    }
+
+    #[test]
+    fn a_shebang_names_bash_only_through_its_interpreter() {
+        // `sh` here is a Deno permission argument, not the interpreter.
+        let deno = format!(
+            "#!/usr/bin/env -S deno run --allow-run=sh\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+        for shebang in [
+            "#!/bin/bash",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S bash -e",
+            "#!/bin/sh -eu",
+            "#!/usr/bin/env FOO=1 zsh",
+        ] {
+            let sh = format!("{shebang}\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+        }
+    }
+
+    #[test]
+    fn csharp_markers_in_javascript_literals_do_not_count() {
+        // A regex literal and JSX text are literal context, like strings.
+        for prefix in [
+            "const accessor = /get; set;/;\n\n",
+            "const snippet = (\n  <pre>\nusing System;\n  </pre>\n);\n\n",
+        ] {
+            let js = format!("{prefix}{}", long_js_helpers());
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+            assert_ne!(eager().compress(&js).compressed, js, "{prefix}");
+        }
     }
 
     #[test]
