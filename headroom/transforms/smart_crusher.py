@@ -677,58 +677,136 @@ class SmartCrusher(Transform):
             return None
         return parsed if isinstance(parsed, list) else None
 
-    def _restore_protected_in_source_order(self, source: list[Any], kept: list[Any]) -> list[Any]:
-        """`kept` with every protected `source` row present verbatim, once,
-        at its source position.
+    @staticmethod
+    def _is_positional_rewrite(kept: Any, source: Any) -> bool:
+        """Whether `kept` can be Rust's in-place rewrite of the `source` entry.
 
-        Rust returns `kept` in one of two shapes: the row-drop path keeps
-        a subsequence of `source` unchanged (plus a trailing
-        `_ccr_dropped` sentinel), while the per-row path (short array,
-        nested compaction) returns one row per source row with nested
-        arrays rewritten. A dropped protected row is inserted between its
-        retained neighbours; a rewritten one is swapped back for the
-        original instead of being appended next to its compacted copy.
+        This is everything the recursive path can do to one array slot:
+        leave it alone, rewrite an object's values (keys are never dropped),
+        rewrite a nested array (rows dropped, or compacted into a string) or
+        a string (stringified JSON re-rendered, or an opaque blob replaced by
+        a marker). Scalars are never touched.
+        """
+        if SmartCrusher._canon(kept) == SmartCrusher._canon(source):
+            return True
+        if isinstance(source, dict):
+            return isinstance(kept, dict) and kept.keys() == source.keys()
+        if isinstance(source, list):
+            return isinstance(kept, (list, str))
+        return isinstance(source, str) and isinstance(kept, str)
+
+    def _restore_protected_in_source_order(
+        self, source: list[Any], kept: list[Any]
+    ) -> list[Any] | None:
+        """`kept` with every protected `source` row present verbatim, once,
+        at its source position; `None` when positions cannot be established.
+
+        Rust emits exactly two shapes, told apart by its own metadata entries
+        and never by what a row looks like:
+
+        * Positional: no metadata entry and one entry per source row. Slot
+          ``i`` is Rust's rewrite of source row ``i`` (see
+          `_is_positional_rewrite`), so a protected row is swapped back in
+          its slot, whatever Rust did to its neighbours.
+        * Row-drop: a subsequence of the source rows, behind a leading
+          `_constant_fields` entry when constants were factored out and
+          before a trailing drop sentinel (or alone, with markers off). A
+          dropped protected row goes back between its retained neighbours.
+
+        An entry equal to the source row at that edge is that row, not
+        metadata. Anything else (reordered rows, an entry no rewrite can
+        produce, a subsequence that can be laid over the source in two ways
+        that place a protected row differently) returns `None`: the caller
+        keeps the input, so a protected row is never moved or lost.
         """
         wanted = {i for i, row in enumerate(source) if self._row_matches_protected(row)}
         if not wanted:
             return kept
         canon_source = [self._canon(row) for row in source]
-        canon_kept = [self._canon(row) for row in kept]
 
-        # Per-row path: same length, each row equal, the same record with
-        # rewritten values (object keys are never dropped), or a nested
-        # array that Rust compacted into a string in place.
-        if len(kept) == len(source) and all(
-            ck == cs
-            or (isinstance(k, dict) and isinstance(s, dict) and k.keys() == s.keys())
-            or (isinstance(k, str) and isinstance(s, list))
-            for k, s, ck, cs in zip(kept, source, canon_kept, canon_source, strict=True)
+        body, lead, tail = kept, None, None
+        if (
+            body
+            and isinstance(body[0], dict)
+            and body[0].keys() == {"_constant_fields"}
+            and isinstance(body[0]["_constant_fields"], dict)
+            and (not source or self._canon(body[0]) != canon_source[0])
         ):
-            return [source[i] if i in wanted else k for i, k in enumerate(kept)]
+            lead, body = body[0], body[1:]
+        if (
+            body
+            and is_ccr_sentinel(body[-1])
+            and (not source or self._canon(body[-1]) != canon_source[-1])
+        ):
+            body, tail = body[:-1], body[-1]
 
-        # Row-drop path: match each kept row to the earliest later source row
-        # with the same content. A row with no match is one of Rust's own
-        # sentinels: leading ones stay first, the rest stay last.
+        if lead is None and tail is None and len(body) == len(source):
+            if not all(
+                self._is_positional_rewrite(k, s) for k, s in zip(body, source, strict=True)
+            ):
+                return None
+            return [source[i] if i in wanted else k for i, k in enumerate(body)]
+
+        if len(body) > len(source):
+            return None
+        match_source = canon_source
+        if lead is not None:
+            # Factored rows lost the constant keys; strip the source the same way.
+            constants = {k: self._canon(v) for k, v in lead["_constant_fields"].items()}
+            match_source = [
+                self._canon(
+                    {k: v for k, v in row.items() if constants.get(k) != self._canon(v)}
+                    if isinstance(row, dict)
+                    else row
+                )
+                for row in source
+            ]
+        canon_body = [self._canon(row) for row in body]
         at: dict[str, list[int]] = {}
-        for i, c in enumerate(canon_source):
+        for i, c in enumerate(match_source):
             at.setdefault(c, []).append(i)
-        keyed: list[tuple[float, Any]] = []
-        have: set[int] = set()
-        ptr = 0
-        for c, row in zip(canon_kept, kept, strict=True):
-            hits = at.get(c, [])
-            j = bisect.bisect_left(hits, ptr)
-            if j < len(hits):
-                ptr = hits[j] + 1
-                have.add(hits[j])
-                keyed.append((hits[j], row))
-            else:
-                keyed.append((-1 if not have else len(source), row))
-        keyed += [(i, source[i]) for i in sorted(wanted - have)]
-        if not have:
-            # Nothing retained to anchor to: sentinels go after restored rows.
-            keyed = [(len(source) if k == -1 else k, row) for k, row in keyed]
-        return [row for _, row in sorted(keyed, key=lambda t: t[0])]
+
+        def lay(backward: bool) -> list[Any] | None:
+            """Lay the retained rows over the source, earliest or latest match first."""
+            slots: list[int] = []
+            bound = len(source) if backward else -1
+            for c in reversed(canon_body) if backward else canon_body:
+                hits = at.get(c, [])
+                j = (
+                    bisect.bisect_left(hits, bound) - 1
+                    if backward
+                    else bisect.bisect_right(hits, bound)
+                )
+                if not 0 <= j < len(hits):
+                    return None
+                bound = hits[j]
+                slots.append(bound)
+            slots.sort()
+            placed = dict(zip(slots, body, strict=True))
+            placed.update({i: source[i] for i in wanted})
+            rows = [placed[i] for i in sorted(placed)]
+            return [
+                *([lead] if lead is not None else []),
+                *rows,
+                *([tail] if tail is not None else []),
+            ]
+
+        first, last = lay(False), lay(True)
+        if first is None or last is None:
+            return None
+        if [self._canon(r) for r in first] != [self._canon(r) for r in last]:
+            return None
+        return first
+
+    @staticmethod
+    def _log_positions_unknown(source_rows: int, kept_rows: int) -> None:
+        """Debug line for the fail-closed fork: counts only, never row text."""
+        logger.debug(
+            "SmartCrusher audit_safe: could not place %d kept row(s) against %d source row(s); "
+            "keeping the input uncompressed.",
+            kept_rows,
+            source_rows,
+        )
 
     def _apply_audit_safe_protection(
         self,
@@ -760,7 +838,18 @@ class SmartCrusher(Transform):
         before = kept
         source = self._source_rows(original_items_json)
         if source is not None:
-            kept = self._restore_protected_in_source_order(source, kept)
+            restored = self._restore_protected_in_source_order(source, kept)
+            if restored is None:
+                self._log_positions_unknown(len(source), len(kept))
+                return {
+                    "items": original_items_json,
+                    "ccr_hash": None,
+                    "dropped_summary": "",
+                    "strategy_info": "audit_safe:fail_closed",
+                    "compacted": None,
+                    "compaction_kind": None,
+                }
+            kept = restored
         kept, lost = self._splice_missing_protected(protected, kept)
         if kept != before:
             # Only reserialize when something was actually spliced in —
@@ -824,7 +913,11 @@ class SmartCrusher(Transform):
             kept = parsed
             source = self._source_rows(original_content)
             if source is not None:
-                kept = self._restore_protected_in_source_order(source, kept)
+                restored = self._restore_protected_in_source_order(source, kept)
+                if restored is None:
+                    self._log_positions_unknown(len(source), len(kept))
+                    return original_content, False, "audit_safe:fail_closed"
+                kept = restored
             kept, lost = self._splice_missing_protected(protected, kept)
             # Only reserialize when something was actually spliced in —
             # see the matching comment in `_apply_audit_safe_protection`.

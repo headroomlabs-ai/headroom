@@ -616,3 +616,106 @@ def test_crush_keeps_a_compacted_nested_table_at_its_array_position() -> None:
             assert out[0] == source[0]
             assert isinstance(out[1], str)  # the compacted table, still second
             assert out[2] == source[2]
+
+
+def _table() -> list[dict]:
+    return [{"ts": i, "kind": "login", "ok": True, "ip": "10.0.0.1"} for i in range(300)]
+
+
+def test_crush_keeps_a_compacted_stringified_table_at_its_array_position() -> None:
+    """A stringified table is rewritten string-to-string in its own slot. The
+    protected-row restore must keep every entry where Rust left it: the output
+    equals the unprotected crush, for the table first, between, or last."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    table = json.dumps(_table())
+    plain = SmartCrusher(SmartCrusherConfig())
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]))
+
+    for source in (
+        ["FLAG", table, "END"],
+        [table, "FLAG", table],
+        [table, "FLAG"],
+        ["FLAG", table, "mid", table],
+    ):
+        for lossless_only in (None, True):
+            content = json.dumps(source)
+            out = json.loads(crusher.crush(content, lossless_only=lossless_only).compressed)
+            expected = json.loads(plain.crush(content, lossless_only=lossless_only).compressed)
+            assert out == expected
+            assert [isinstance(e, str) and e != s for e, s in zip(out, source, strict=True)] == [
+                s == table for s in source
+            ]
+
+
+def test_crush_keeps_records_with_a_nested_stringified_table_in_place() -> None:
+    """Records whose field holds a stringified table, alone and next to a bare
+    stringified table: the protected record returns verbatim in its slot, every
+    other entry is exactly what Rust produced."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    table = json.dumps(_table())
+    plain = SmartCrusher(SmartCrusherConfig())
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]))
+    flagged = {"id": 2, "log": table, "note": "FLAG"}
+
+    for source in (
+        [{"id": 1, "log": table}, flagged, {"id": 3, "log": table}],
+        [{"id": 1, "log": table}, flagged, table, {"id": 4, "log": table}],
+    ):
+        for lossless_only in (None, True):
+            content = json.dumps(source)
+            out = json.loads(crusher.crush(content, lossless_only=lossless_only).compressed)
+            expected = json.loads(plain.crush(content, lossless_only=lossless_only).compressed)
+            expected[1] = flagged
+            assert out == expected
+            assert out[0]["log"] != table
+
+
+def test_restore_protected_fails_closed_when_positions_cannot_be_established() -> None:
+    """Neither a positional rewrite nor a subsequence of the source (reordered
+    rows, an entry of another kind, extra rows): never guess, report `None`."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]), with_compaction=False
+    )
+    source = [{"id": 0}, {"id": 1, "note": "FLAG"}, {"id": 2}]
+
+    assert crusher._restore_protected_in_source_order(source, [{"id": 2}, {"id": 0}]) is None
+    assert crusher._restore_protected_in_source_order(source, [{"id": 0}, 7, {"id": 2}]) is None
+    assert crusher._restore_protected_in_source_order(source, [*source, {"id": 3}]) is None
+    # still resolvable: a plain subsequence and an untouched copy
+    assert crusher._restore_protected_in_source_order(source, [{"id": 0}, {"id": 2}]) == source
+    assert crusher._restore_protected_in_source_order(source, list(source)) == source
+
+
+def test_crush_fails_closed_without_logging_row_text(monkeypatch, caplog) -> None:
+    """When the kept rows cannot be placed, `crush()` returns the input
+    unmodified and the debug line carries counts only, never row text."""
+    import logging
+    from types import SimpleNamespace
+
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["SECRET-ROW"]))
+    source = [{"id": i, "note": "SECRET-ROW" if i == 1 else "x"} for i in range(4)]
+    content = json.dumps(source)
+    swapped = json.dumps([source[2], source[0], source[3]])
+    monkeypatch.setattr(
+        crusher,
+        "_rust",
+        SimpleNamespace(
+            crush=lambda *_a: SimpleNamespace(
+                compressed=swapped, original=content, was_modified=True, strategy="stub"
+            )
+        ),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="headroom.transforms.smart_crusher"):
+        result = crusher.crush(content)
+
+    assert result.compressed == content
+    assert result.was_modified is False
+    assert result.strategy == "audit_safe:fail_closed"
+    assert "SECRET-ROW" not in caplog.text
