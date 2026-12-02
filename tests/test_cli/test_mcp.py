@@ -6,6 +6,7 @@ These are real tests that:
 - Test MCP server initialization (when MCP SDK is available)
 """
 
+import os
 import shutil
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -343,4 +344,35 @@ class TestMCPUninstallWithRegistrars:
 
         assert retried.exit_code == 0
         assert "Antigravity IDE: removed headroom" in retried.output
+        assert not cache_dir.exists()
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="needs POSIX permissions that the current user cannot bypass",
+    )
+    def test_uninstall_reports_a_cache_it_is_not_allowed_to_look_at(self, tmp_path):
+        # A cache whose parent denies traversal is not "no cache": the lookup
+        # fails with PermissionError and the directory is still there.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            cache_dir.parent.chmod(0o000)
+            try:
+                denied = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            finally:
+                cache_dir.parent.chmod(0o755)
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert denied.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache for 'headroom'" in denied.output
+        assert str(cache_dir) in denied.output
+        assert "Permission denied" in denied.output
+
+        assert retried.exit_code == 0
         assert not cache_dir.exists()

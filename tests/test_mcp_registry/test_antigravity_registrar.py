@@ -343,6 +343,19 @@ def test_unregister_raises_when_the_cache_root_survives_file_not_found(
     assert cache_dir.exists()
 
 
+def test_unregister_treats_a_file_in_place_of_the_cache_parent_as_no_cache(tmp_path: Path) -> None:
+    # ENOTDIR proves the cache directory cannot exist, so there is nothing to
+    # delete and nothing to retry.
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    surface = tmp_path / ".gemini" / "antigravity-ide"
+    surface.mkdir(parents=True)
+    (surface / "mcp").write_text("not a directory")
+
+    assert registrar.unregister_server("headroom") is True
+    assert (surface / "mcp").read_text() == "not a directory"
+
+
 def test_registrar_name_and_display_name() -> None:
     registrar = AntigravityRegistrar(home_dir=Path("/nonexistent"))
     assert registrar.name == "antigravity"

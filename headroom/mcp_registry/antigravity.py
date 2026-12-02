@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -71,6 +70,21 @@ def _mcp_cache_dirs(home: Path, server_name: str) -> list[Path]:
     ]
 
 
+def _is_present(path: Path) -> bool:
+    """Whether ``path`` exists, raising when that cannot be determined.
+
+    Unlike ``os.path.lexists`` this does not read a failed lookup (a parent
+    that denies traversal, an I/O error) as absence. Only two errors prove
+    the path is not there: no such entry, and a parent that is not a
+    directory and so cannot contain it.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _remove_cache_dir(cache_dir: Path) -> bool:
     """Delete a cache directory; return whether there was one to delete.
 
@@ -80,7 +94,7 @@ def _remove_cache_dir(cache_dir: Path) -> bool:
     pass clears such a race; if the directory survives that too, the last
     error is raised.
     """
-    if not os.path.lexists(cache_dir):
+    if not _is_present(cache_dir):
         return False
     error: OSError = OSError(f"{cache_dir} is still present after deletion")
     for _attempt in range(2):
@@ -88,7 +102,7 @@ def _remove_cache_dir(cache_dir: Path) -> bool:
             shutil.rmtree(cache_dir)
         except OSError as exc:
             error = exc
-        if not os.path.lexists(cache_dir):
+        if not _is_present(cache_dir):
             return True
     raise error
 
