@@ -31,6 +31,9 @@ _STOP_POLL_DELAY = 0.1
 # inline before the readiness timeout, so a hung connect must fail fast and
 # let the caller fall back to a plain detached spawn.
 _BUS_PROBE_TIMEOUT_SECONDS = 1.0
+# One throwaway ``systemd-run --scope`` costs a manager round trip; bound it so
+# a wedged manager cannot hold up `headroom install start`.
+_SCOPE_PROBE_TIMEOUT_SECONDS = 5.0
 
 # Inside the container the proxy must listen on every interface so the
 # host-side published port (127.0.0.1:<port>) can reach it. The proxy refuses
@@ -594,9 +597,46 @@ def _user_bus_reachable() -> bool:
 
 
 def _system_bus_reachable() -> bool:
-    """The system manager is reachable and we may talk to it."""
+    """The system manager is reachable and we may talk to it.
+
+    A path that merely exists is not a manager: ping the socket, the same way
+    the user bus is probed, so a stale or foreign socket does not get picked.
+    """
     getuid = getattr(os, "geteuid", None)
-    return getuid is not None and getuid() == 0 and Path("/run/systemd/private").exists()
+    if getuid is None or getuid() != 0:
+        return False
+    try:
+        _connect_unix("/run/systemd/private")
+    except OSError:
+        return False
+    return True
+
+
+def _manager_can_create_scope(systemd_run: str, *, user: bool) -> bool:
+    """Whether this manager actually accepts a transient scope.
+
+    A reachable socket is not evidence: the manager can still refuse scopes
+    (no cgroup delegation, ``--user`` bus without a user manager, read-only
+    systemd, permissions), and then ``systemd-run`` exits before starting the
+    runner while the caller waits forever for a readiness that never comes.
+    Asking for the operation itself is the only check that answers the
+    question, so probe with a throwaway scope around a no-op command.
+    """
+    command = [systemd_run]
+    if user:
+        command.append("--user")
+    command += ["--scope", "--collect", "--quiet", "--", sys.executable, "-c", ""]
+    try:
+        probe = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_SCOPE_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
 
 
 def _escape_caller_cgroup(command: list[str]) -> list[str]:
@@ -621,11 +661,13 @@ def _escape_caller_cgroup(command: list[str]) -> list[str]:
     systemd_run = shutil.which("systemd-run")
     if systemd_run is None:
         return command
-    if _user_bus_reachable():
+    if _user_bus_reachable() and _manager_can_create_scope(systemd_run, user=True):
         manager = [systemd_run, "--user"]
-    elif _system_bus_reachable():
+    elif _system_bus_reachable() and _manager_can_create_scope(systemd_run, user=False):
         manager = [systemd_run]
     else:
+        # No manager can create a scope: keep the direct spawn so the caller
+        # still starts the runner instead of waiting on a launch that failed.
         return command
     return [*manager, "--scope", "--collect", "--quiet", "--", *command]
 

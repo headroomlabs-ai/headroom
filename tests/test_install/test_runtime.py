@@ -1153,6 +1153,9 @@ def test_start_detached_agent_escapes_caller_systemd_cgroup(monkeypatch, tmp_pat
         "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
     )
     monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: True
+    )
     start_detached_agent("demo")
     assert commands[0] == [
         "/usr/bin/systemd-run",
@@ -1220,6 +1223,9 @@ def test_start_detached_agent_skips_scope_when_no_manager_is_reachable(
     # Root system service: the system manager is reachable, so escape there.
     monkeypatch.setattr("headroom.install.runtime.os.geteuid", lambda: 0, raising=False)
     monkeypatch.setattr("headroom.install.runtime._system_bus_reachable", lambda: True)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: True
+    )
     start_detached_agent("demo")
     assert commands[1] == [
         "/usr/bin/systemd-run",
@@ -1912,3 +1918,78 @@ def test_stop_runtime_clears_pid_of_dead_process(monkeypatch, tmp_path: Path) ->
 
     stop_runtime(manifest)
     assert _read_pid("default") is None
+
+
+def test_start_detached_agent_spawns_directly_when_the_manager_refuses_a_scope(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A reachable manager that cannot create a scope must not be used.
+
+    A socket answers for more than scope creation (a ``--user`` bus with no
+    user manager, a systemd without cgroup delegation, a read-only manager).
+    ``systemd-run`` then exits before starting the runner and the caller waits
+    for a readiness that never comes, so an unusable manager falls back to the
+    direct spawn instead of being trusted because its socket accepted a connect.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    monkeypatch.setenv("INVOCATION_ID", "abc123")
+    monkeypatch.setattr(
+        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+    )
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
+    monkeypatch.setattr("headroom.install.runtime._system_bus_reachable", lambda: True)
+
+    probed: list[bool] = []
+
+    def refusing_probe(systemd_run: str, *, user: bool) -> bool:
+        probed.append(user)
+        return False
+
+    monkeypatch.setattr("headroom.install.runtime._manager_can_create_scope", refusing_probe)
+
+    commands: list[list[str]] = []
+
+    class FakeProc:
+        pid = 999
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.Popen",
+        lambda command, **kwargs: commands.append(command) or FakeProc(),
+    )
+
+    start_detached_agent("demo")
+
+    direct = ["headroom", "install", "agent", "run", "--profile", "demo"]
+    assert commands == [direct]
+    # Both managers were asked before giving up on escaping the cgroup.
+    assert probed == [True, False]
+
+
+def test_manager_can_create_scope_reports_the_probe_exit_status(monkeypatch) -> None:
+    """The probe is the manager's own verdict: exit 0 means a scope was made."""
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", fake_run)
+
+    from headroom.install.runtime import _manager_can_create_scope
+
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is True
+    assert calls[0][:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.run",
+        lambda command, **kwargs: types.SimpleNamespace(returncode=1),
+    )
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=False) is False
+
+    def exploding_run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 5.0)
+
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", exploding_run)
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is False
