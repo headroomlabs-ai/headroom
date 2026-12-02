@@ -58,6 +58,7 @@ from headroom.install.supervisors import (
 from headroom.providers.opencode.config import extra_models_from_env
 from headroom.providers.opencode.install import (
     _binding_matches,
+    _capture_options,
     _upstream_identity,
     _upstream_url,
     restore_opencode_backup,
@@ -389,6 +390,17 @@ def _save_apply_manifest(manifest: DeploymentManifest) -> None:
         save_manifest(manifest)
 
 
+def _capture_live_opencode_options(manifest: DeploymentManifest) -> None:
+    """Refresh the live OpenCode credential into ``manifest`` before it is snapshotted.
+
+    The manifest records the credential as it was at the last apply; the tool
+    config is what the user actually edits, so the config is authoritative here.
+    """
+    for mutation in getattr(manifest, "mutations", []):
+        if mutation.target == "opencode" and mutation.path:
+            _capture_options(Path(mutation.path), manifest)
+
+
 def _save_recovery_snapshot(manifest: DeploymentManifest, profile: str | None = None) -> None:
     if isinstance(manifest, DeploymentManifest):
         snapshot = deepcopy(manifest)
@@ -686,6 +698,11 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
                 for artifact in getattr(existing, "artifacts", [])
                 if artifact.kind == "opencode-config-backup" and artifact not in manifest.artifacts
             )
+            # Before the snapshot and before deactivation rewrites the tool
+            # config: a credential rotated by hand in the config since the last
+            # apply exists only there, so a snapshot taken after the rewrite
+            # would restore the stale value from the previous save.
+            _capture_live_opencode_options(existing)
             _save_recovery_snapshot(existing, profile)
             recovery_saved = True
             _remove_deployment(existing)

@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
 
@@ -164,10 +164,30 @@ def _migrate_deprecated_image(image: Any) -> Any:
     return image
 
 
+_MANIFEST_FIELDS = frozenset(item.name for item in fields(DeploymentManifest))
+
+
 def _manifest_from_payload(payload: dict[str, Any]) -> DeploymentManifest:
-    """Build a manifest from its decoded JSON, migrating the retired image repo."""
+    """Build a manifest from its decoded JSON, migrating the retired image repo.
+
+    Fields this build does not know are dropped with a warning instead of
+    raising: a manifest written by a newer CLI (``provider_options``, and every
+    field after it) has to stay readable, or rolling the CLI back turns every
+    saved profile -- including profiles that never used the newer setting --
+    into an unreadable one. Nothing is lost that this build could have
+    enforced; it simply rewrites the file without the fields it cannot honour.
+    """
     if not isinstance(payload, dict):
         raise TypeError(f"expected a JSON object, got {type(payload).__name__}")
+    for key in [key for key in payload if key not in _MANIFEST_FIELDS]:
+        logger.warning(
+            "Ignoring unknown field %r in deployment manifest %r: this CLI is older "
+            "than the file (written by a newer version?). The field is kept out of "
+            "the profile until the newer CLI writes it again.",
+            key,
+            payload.get("profile"),
+        )
+        payload.pop(key)
     payload["mutations"] = [ManagedMutation(**item) for item in payload.get("mutations", [])]
     payload["artifacts"] = [ArtifactRecord(**item) for item in payload.get("artifacts", [])]
     if "image" in payload:

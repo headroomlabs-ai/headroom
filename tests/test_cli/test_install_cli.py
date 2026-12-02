@@ -2199,3 +2199,82 @@ def test_opencode_reactivation_preserves_edits(
     assert actual["provider"]["other"] == {"name": "User provider"}
     assert actual["provider"]["headroom"]["options"]["baseURL"] == ("http://127.0.0.1:8787/v1")
     assert actual["mcp"]["remote"] == {"url": "https://example.test"}
+
+
+def test_recovery_snapshot_captures_a_credential_rotated_in_the_tool_config(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A key rotated by hand must reach the recovery snapshot, not the stale one.
+
+    The snapshot was written from the loaded manifest before deactivation ran
+    ``_capture_options``, so a credential rotated in the live OpenCode config
+    since the last apply was missing from it and the recovery restored the old
+    key.
+    """
+    import json as _json
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_path = tmp_path / "opencode.json"
+    config_path.write_text(
+        _json.dumps(
+            {
+                "provider": {
+                    "headroom": {
+                        "options": {"apiKey": "sk-rotated-in-config"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={
+            "opencode": {
+                "apiKey": "sk-stale",
+                "_upstream": "https://upstream.example/v1",
+                "_upstream_v": 2,
+            }
+        },
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(config_path))],
+    )
+    new = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: previous)
+    monkeypatch.setattr(inst, "_remove_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    # A failed start keeps the snapshot on disk, which is what recovery reads.
+    monkeypatch.setattr(
+        inst,
+        "_start_deployment",
+        lambda manifest: (_ for _ in ()).throw(click.ClickException("startup failed")),
+    )
+
+    with pytest.raises(click.ClickException):
+        inst._apply_manifest(new)
+
+    snapshot = _json.loads(
+        (tmp_path / ".headroom" / "deploy" / "default.recovery.json").read_text(encoding="utf-8")
+    )
+    assert snapshot["provider_options"]["opencode"]["apiKey"] == "sk-rotated-in-config"

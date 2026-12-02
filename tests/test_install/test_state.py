@@ -328,3 +328,57 @@ def test_manifest_writes_pin_lf(monkeypatch, tmp_path: Path) -> None:
     save_recovery_manifest(_manifest())
 
     assert [call.get("newline") for call in calls] == ["\n", "\n"]
+
+
+def test_load_manifest_reads_a_profile_written_by_a_newer_cli(monkeypatch, tmp_path: Path) -> None:
+    """A rollback must still read profiles that carry fields it does not know.
+
+    ``provider_options`` arrived with the OpenCode model support; a CLI built
+    before it deserialises every field in the file into its own constructor and
+    raised ``TypeError: unexpected keyword argument 'provider_options'`` on
+    profiles that never used OpenCode. Unknown fields are now dropped with a
+    warning so the profile stays loadable.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    profile_dir = tmp_path / ".headroom" / "deploy" / "default"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "profile": "default",
+        "preset": "persistent-service",
+        "runtime_kind": "python",
+        "supervisor_kind": "service",
+        "scope": "user",
+        "provider_mode": "manual",
+        "targets": ["claude"],
+        "port": 8787,
+        "host": "127.0.0.1",
+        "backend": "anthropic",
+        # Written by a newer CLI; this build has no such field in some cases and
+        # must not fail on the ones it does not model.
+        "provider_options": {"opencode": {"apiKey": "sk-newer"}},
+        "some_future_field": {"nested": True},
+    }
+    (profile_dir / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_manifest("default")
+
+    assert loaded is not None
+    assert loaded.profile == "default"
+    assert loaded.port == 8787
+
+
+def test_load_manifest_keeps_provider_options_it_models(monkeypatch, tmp_path: Path) -> None:
+    """Unknown fields are dropped, modelled ones are loaded as written."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _manifest()
+    manifest.provider_options = {"opencode": {"apiKey": "sk-stored"}}
+    save_manifest(manifest)
+
+    payload = json.loads((manifest_path("default")).read_text(encoding="utf-8"))
+    payload["artifacts_v2"] = []
+    manifest_path("default").write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_manifest("default")
+
+    assert loaded is not None
+    assert loaded.provider_options == {"opencode": {"apiKey": "sk-stored"}}
