@@ -712,6 +712,92 @@ def test_bash_native_wrapper_supports_opencode(tmp_path: Path) -> None:
         _cleanup_fake_docker(env)
 
 
+def _proxy_env_names(
+    wrapper: list[str], env: dict[str, str], extra_env: dict[str, str]
+) -> set[str]:
+    """Return env var names the wrapper forwarded to the proxy container."""
+    scoped = dict(env)
+    for name in ("DO_NOT_TRACK",):
+        scoped.pop(name, None)
+    scoped.update(extra_env)
+    _run([*wrapper, "proxy", "--help"], env=scoped)
+    call = next(
+        call
+        for call in reversed(_read_fake_docker_log(scoped))
+        if call[:2] == ["run", "--rm"] and "-p" in call and "proxy" in call and "--help" in call
+    )
+    return {call[i + 1] for i, arg in enumerate(call) if arg == "--env"}
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None or not _bash_supports_4_3(),
+    reason="installer requires bash >= 4.3 (macOS system bash is 3.2)",
+)
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_bash_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
+    """#5128: a host that only sets DO_NOT_TRACK must keep the opt-out in the container."""
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(["bash", str(REPO_ROOT / "scripts" / "install.sh")], env=env, cwd=REPO_ROOT)
+        wrapper = [str(home / ".local" / "bin" / "headroom")]
+
+        with_track = _proxy_env_names(wrapper, env, {"DO_NOT_TRACK": value})
+        assert "DO_NOT_TRACK" in with_track
+
+        without_track = _proxy_env_names(wrapper, env, {})
+        assert "DO_NOT_TRACK" not in without_track
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_powershell_wrapper_forwards_do_not_track(tmp_path: Path, value: str) -> None:
+    """#5128: a host that only sets DO_NOT_TRACK must keep the opt-out in the container."""
+    powershell = _powershell_executable()
+    assert powershell is not None
+    if os.name != "nt" or powershell is None:
+        pytest.skip("Windows PowerShell coverage runs on Windows hosts only")
+
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(REPO_ROOT / "scripts" / "install.ps1"),
+            ],
+            env=env,
+            cwd=REPO_ROOT,
+        )
+        wrapper = [
+            powershell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(home / ".local" / "bin" / "headroom.ps1"),
+        ]
+
+        with_track = _proxy_env_names(wrapper, env, {"DO_NOT_TRACK": value})
+        assert "DO_NOT_TRACK" in with_track
+
+        without_track = _proxy_env_names(wrapper, env, {})
+        assert "DO_NOT_TRACK" not in without_track
+    finally:
+        _cleanup_fake_docker(env)
+
+
 def _powershell_executable() -> str | None:
     return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
 
