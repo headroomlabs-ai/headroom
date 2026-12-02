@@ -597,3 +597,22 @@ def test_restore_protected_inserts_dropped_row_between_its_neighbours() -> None:
     assert restored == [{"id": 0}, flag, {"id": 3}, flag, {"id": 5}, sentinel]
     # everything dropped: the sentinel follows the restored rows
     assert crusher._restore_protected_in_source_order(source, [sentinel]) == [flag, flag, sentinel]
+
+
+def test_crush_keeps_a_compacted_nested_table_at_its_array_position() -> None:
+    """Rust compacts the nested table between two unchanged entries into a
+    string in place; restoring the protected entry must not push it behind
+    the entries that follow, in strict lossless mode too."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    table = [{"ts": i, "kind": "login", "ok": True, "ip": "10.0.0.1"} for i in range(300)]
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]))
+
+    for source in (["FLAG", table, "END"], [{"k": "FLAG"}, table, {"k": "END"}]):
+        for lossless_only in (None, True):
+            out = json.loads(
+                crusher.crush(json.dumps(source), lossless_only=lossless_only).compressed
+            )
+            assert out[0] == source[0]
+            assert isinstance(out[1], str)  # the compacted table, still second
+            assert out[2] == source[2]

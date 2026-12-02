@@ -695,10 +695,13 @@ class SmartCrusher(Transform):
         canon_source = [self._canon(row) for row in source]
         canon_kept = [self._canon(row) for row in kept]
 
-        # Per-row path: same length, each row equal or the same record
-        # with rewritten values (object keys are never dropped).
+        # Per-row path: same length, each row equal, the same record with
+        # rewritten values (object keys are never dropped), or a nested
+        # array that Rust compacted into a string in place.
         if len(kept) == len(source) and all(
-            ck == cs or (isinstance(k, dict) and isinstance(s, dict) and k.keys() == s.keys())
+            ck == cs
+            or (isinstance(k, dict) and isinstance(s, dict) and k.keys() == s.keys())
+            or (isinstance(k, str) and isinstance(s, list))
             for k, s, ck, cs in zip(kept, source, canon_kept, canon_source, strict=True)
         ):
             return [source[i] if i in wanted else k for i, k in enumerate(kept)]
