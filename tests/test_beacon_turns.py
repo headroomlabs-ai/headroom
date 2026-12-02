@@ -315,7 +315,7 @@ def test_the_idle_gap_is_reported_against_the_cache_lifetime_with_early_eviction
     hour = third_turn("1h", cache_read_tokens=9)
     five = third_turn("5m")
     early = third_turn("1h", cache_miss="ttl_expiry", cache_ttl_s=300)
-    rewritten = third_turn("1h", cache_miss="ttl_expiry", history=(1, 9, 8))
+    rewritten = third_turn("1h", cache_miss="ttl_expiry", history=(1, 9, 8), assistant_index=1)
     implicit = third_turn("implicit", cache_ttl_s=600)
     unknown = third_turn("none", cache_ttl_s=300)
 
@@ -403,6 +403,7 @@ def test_a_cold_turn_names_the_first_thing_that_changed():
         "system_digest": 1,
         "tools_digest": 2,
         "history": (1, 2),
+        "assistant_index": 0,
     }
 
     def turn(**changed):
@@ -425,7 +426,7 @@ def test_a_cold_turn_names_the_first_thing_that_changed():
     # itself a change: the events after the first are of the kind just undone.
     # A history that grew is not a change; one that no longer starts the same,
     # or got shorter, is. With no history on either side nothing is known.
-    assert _rows(payload, "cold_event") == [0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 6]
+    assert _rows(payload, "cold_event") == [0, 0, 1, 2, 3, 4, 5, 5, 5, 6, 6]
     events = {row["event"]: row["n"] for row in payload["turns"]["cold"]}
     assert events["first_turn"] == 1 and events["endpoint_changed"] == 2
     assert "none" not in events
@@ -483,3 +484,103 @@ def test_turns_are_counted_by_endpoint_kind():
         {"endpoint": "bedrock", "n": 1},
     ]
     assert _rows(payload, "endpoint") == [0, 1, 2]
+
+
+def test_the_gap_runs_from_when_the_provider_processed_the_turn_before():
+    """A five-minute turn arrives at 1000 and streams for two minutes. The
+    next arrives 400 s after it did and reads nothing: the cache had expired.
+    Timed from the first one's completion it would be an early eviction."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "tools_digest": 2}
+    payload = emit(
+        turn_outcome(TurnObservation(**same), total_latency_ms=120_000.0, ttfb_ms=1_000.0),
+        turn_outcome(TurnObservation(**same), total_latency_ms=1_000.0, cache_read_tokens=0),
+        start=1_120.0,
+        step=281.0,
+    )
+    turns = payload["turns"]
+
+    assert turns["gap_ratio"]["misses"] == [0, 0, 0, 0, 1, 0]  # 399 s over 300
+    assert turns["gap_ratio"]["early"] == [0] * 6
+    assert turns["gap"]["misses"].index(1) == 4
+    assert turns["shared_gap"]["misses"].index(1) == 4
+
+
+def test_a_failed_turn_leaves_the_clock_and_the_conversation_as_they_were():
+    """The provider refused it: no cache was read or written, so the next
+    turn is timed and compared against the turn before the failure."""
+    sent = {"ttl": "5m", "model": "m", "endpoint": "anthropic", "system_digest": 1}
+    quiet = {"total_latency_ms": 0.0, "cache_read_tokens": 0}
+
+    def around(failure):
+        T.reset_conversations()
+        return emit(
+            turn_outcome(TurnObservation(**sent), **quiet),
+            failure,
+            turn_outcome(TurnObservation(**sent), **quiet),
+            step=200.0,
+        )["turns"]
+
+    described = around(turn_outcome(TurnObservation(**{**sent, "model": "n"}), status_code=529))
+    undescribed = around(turn_outcome(None, status_code=400))
+
+    for turns in (described, undescribed):
+        assert turns["gap"]["misses"][4] == 1, "400 s since the turn that succeeded"
+        assert turns["gap_ratio"]["early"] == [0] * 6
+    # The failed turn went to another model and says so itself. The turn after
+    # it is compared with the one that succeeded, and switched nothing.
+    assert {row["event"]: row["n"] for row in described["cold"]} == {
+        "first_turn": 1,
+        "model_switch": 1,
+    }
+    assert [row["event"] for row in undescribed["cold"]] == ["first_turn"]
+
+
+def test_a_miss_after_a_skipped_turn_is_not_called_an_early_eviction():
+    """Nothing is known of what the skipped turn sent, so nothing can be said
+    to be unchanged."""
+
+    def third(*between):
+        T.reset_conversations()
+        quiet = {"total_latency_ms": 0.0, "cache_read_tokens": 0}
+        return emit(
+            turn_outcome(TurnObservation(ttl="1h")),
+            *between,
+            turn_outcome(TurnObservation(ttl="1h"), **quiet),
+        )["turns"]["gap_ratio"]
+
+    assert third()["early"] == [1, 0, 0, 0, 0, 0]
+    assert third(turn_outcome(None))["early"] == [0] * 6
+    assert third(turn_outcome(None))["misses"] == [1, 0, 0, 0, 0, 0]
+
+
+def test_a_prefill_replaced_by_its_reply_is_not_a_rewritten_history():
+    def turn(history, assistant_index):
+        return turn_outcome(TurnObservation(history=history, assistant_index=assistant_index))
+
+    # The first request ends in an assistant prefill; the next carries the
+    # whole reply in its place, then goes on.
+    payload = emit(turn((1, 2, 3), 2), turn((1, 2, 9, 10), 2), turn((1, 2, 9, 10, 11, 12), 4))
+
+    assert payload["turns"]["cold"] == [{"event": "first_turn", "n": 1}]
+
+
+def test_conversations_that_open_with_the_same_prompt_keep_their_own_histories():
+    """Parallel subagents share a first prompt, and so a key. Each is compared
+    with its own history, and only a real rewrite is called one."""
+
+    def turn(history, assistant_index=None):
+        return turn_outcome(TurnObservation(history=history, assistant_index=assistant_index))
+
+    payload = emit(
+        turn((1,)),
+        turn((1, 2, 3), 1),
+        turn((1,)),  # a sibling opens
+        turn((1, 7, 8), 1),
+        turn((1, 2, 3, 4, 5), 3),
+        turn((1, 7, 8, 9, 10), 3),
+        turn((1, 2, 99, 100), 1),  # neither sibling's history
+    )
+    assert _rows(payload, "cold_event") == [0, 0, 0, 0, 0, 1, 5]
+
+    emit(*(turn((1, 50 + index, 60 + index), 1) for index in range(3 * T.MAX_BRANCHES)))
+    assert len(T._conversation("c1").tails) == T.MAX_BRANCHES
