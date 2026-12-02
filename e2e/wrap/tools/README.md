@@ -69,6 +69,28 @@ acceptance, restricted to exact advisory/path/version combinations and expiring
 on 2026-12-15. Security CI rejects other findings and expired or stale entries;
 these exceptions are not a claim that the contained packages are patched.
 
+PR #5117 additionally records the maintainer's explicit, temporary approval for
+GHSA-25mm-r35j-6hgm at exactly tar 7.5.22: this private harness's
+`node_modules/tar`, and the development-only copy at that path in
+`plugins/opencode`. The CI checker hard-caps those two tooling scopes at
+2026-12-15, checks the OpenCode entry's development flag, and requires this
+harness's exact private package identity. It does not allow other versions,
+paths, advisories, product dependencies, or an expiry extension. Tar 8 breaks
+the consumers' archive stream APIs; tar 7.5.21 reproduces the bug despite auditing
+clean. The inspected consumers use asynchronous extraction, outside the
+affected synchronous-stream API. This is a scoped exposure assessment and
+temporary risk acceptance, not a patched tar claim.
+
+From the repository root, run the existing CI checker against its 17 boundary
+fixtures with .NET 10 and Python (no NuGet packages):
+
+```sh
+dotnet run scripts/verify-npm-audit-policy.cs -- python3
+```
+
+The harness extracts and executes the Python checker directly from
+`.github/workflows/security.yml`; it does not duplicate the decision logic.
+
 The root `allowScripts` policy approves only the exact locked install-script
 identities reviewed for this harness: `@google/genai@2.27.0` (no-op preinstall),
 `esbuild@0.28.2` (native binary validation/fallback acquisition),

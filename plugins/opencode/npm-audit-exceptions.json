@@ -1,0 +1,9 @@
+{
+  "expires": "2026-12-15",
+  "reason": "Explicit maintainer approval on 2026-12-01, PR #5117: temporary tooling-only exception for tar 7.5.22's sync-stream completion bug (GHSA-25mm-r35j-6hgm). This exact lock entry is development-only, used by node-gyp/pacote. Inspected consumers use asynchronous extraction, not the affected synchronous stream API. Tar 8 breaks their required stream interface, and the older 7.5.21 release reproduces the bug despite auditing clean, so neither is an acceptable workaround. No product/runtime path, version, advisory, or expiry extension is authorized. Recheck upstream for a compatible fix before the existing cutoff.",
+  "advisories": {
+    "GHSA-25mm-r35j-6hgm": {
+      "node_modules/tar": "7.5.22"
+    }
+  }
+}
