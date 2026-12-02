@@ -37,8 +37,20 @@ def _example_turns() -> list[Any]:
         return tuple(by_category.get(category, 0) for category in TOOL_CATEGORIES)
 
     marker = "0f" * 12
+    # A one-hour cache on a system prompt and tools the three turns share.
+    cache: dict[str, Any] = {
+        "ttl": "1h",
+        "breakpoints": 3,
+        "endpoint": "openai",
+        "expected_cached": 12_000,
+        "cache_ttl_s": 3_600,
+        "model": "example",
+        "system_digest": 1,
+        "tools_digest": 1,
+    }
     return [
         TurnObservation(
+            **cache,
             family="gpt",
             messages=3,
             context=(3_000, 9_000, 400, 300, 21_000, 0, 0, 0),
@@ -53,6 +65,7 @@ def _example_turns() -> list[Any]:
             ],
         ),
         TurnObservation(
+            **cache,
             family="gpt",
             messages=5,
             context=(3_000, 9_000, 400, 500, 5_300, 0, 0, 0),
@@ -63,6 +76,7 @@ def _example_turns() -> list[Any]:
             folds=[(700, 700, "passthrough", [])],
         ),
         TurnObservation(
+            **cache,
             family="gpt",
             messages=7,
             context=(3_000, 9_000, 400, 800, 22_500, 0, 0, 0),
@@ -206,7 +220,10 @@ def telemetry(show: bool, as_json: bool) -> None:
             "(read, bash, grep, ...; any other tool is `mcp` or `other`), never by\n"
             "its own name. `turns.rows` is a capped, unordered sample of single\n"
             "model calls, each a string of small integers: counts, power-of-two size\n"
-            "buckets and positions in those fixed lists. See\n"
+            "buckets and positions in those fixed lists. The prompt-cache fields\n"
+            "(`ttl`, `gap_ratio`, `shared_gap`, `read_ratio`, `cold`, `endpoint`) are\n"
+            "buckets and fixed names too; `turns.hour` counts calls by quarter of\n"
+            "the UTC day and is the only clock reading sent. See\n"
             "headroom/telemetry/session.py and headroom/telemetry/turns.py for what\n"
             "is built, and deploy/beacon/worker.js for the allowlist it is filtered\n"
             "through on arrival. Your install_id is a random UUID, not a machine\n"

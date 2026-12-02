@@ -262,7 +262,14 @@ def test_nothing_from_a_request_reaches_the_beacon(sink):
         "model": "claude-sonnet-4-6",
         "max_tokens": 256,
         "metadata": {"user_id": f"user_{CANARY}meta_account__session_{CANARY}"},
-        "system": [{"type": "text", "text": f"You are {CANARY}system. cwd: {home}/project"}],
+        "system": [
+            {
+                "type": "text",
+                "text": f"You are {CANARY}system. cwd: {home}/project",
+                # A lifetime the reader does not know must come out as `other`.
+                "cache_control": {"type": "ephemeral", "ttl": f"{CANARY}ttl"},
+            }
+        ],
         "tools": [
             {"name": custom, "description": f"{CANARY}description", "input_schema": schema},
             {"name": mcp, "description": f"{CANARY}description", "input_schema": schema},
@@ -635,6 +642,115 @@ def test_a_responses_turn_keeps_its_conversation_when_no_savings_are_booked(beac
 
     gap = session_event()["turns"]["gap"]
     assert sum(gap["hits"]) + sum(gap["misses"]) == 1
+
+
+def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(beacon):
+    def observed(dialect: str, body: dict[str, Any]) -> Any:
+        tags: dict[str, Any] = {}
+        raw = json.dumps(body).encode()
+        turn_telemetry.begin_turn(tags, dialect=dialect, inbound=raw, model="m")
+        tags[T.TURN_TAG].note_forwarded_body(raw, "https://api.anthropic.com/v1/messages")
+        turn_telemetry.drain()
+        return tags[T.TURN_TAG].observation(())
+
+    def text(ttl: str | None) -> dict[str, Any]:
+        control = {"type": "ephemeral", **({"ttl": ttl} if ttl else {})}
+        return {"type": "text", "text": "hi", "cache_control": control}
+
+    def messages(*blocks: dict[str, Any]) -> dict[str, Any]:
+        return {"system": "rules", "messages": [{"role": "user", "content": list(blocks)}]}
+
+    hour = observed("anthropic", messages(text(None), text("1h")))
+    five = observed("anthropic", messages(text(None)))
+    none = observed("anthropic", {"messages": [{"role": "user", "content": "hi"}]})
+    chat = observed("openai_chat", {"messages": [{"role": "user", "content": "hi"}]})
+
+    assert (hour.ttl, hour.breakpoints, hour.endpoint) == ("1h", 2, "anthropic")
+    assert (five.ttl, none.ttl, chat.ttl) == ("5m", "none", "implicit")
+    assert hour.system_digest and hour.system_digest == five.system_digest
+    assert (none.system_digest, hour.model) == (0, "m")
+
+
+@pytest.mark.parametrize(
+    ("url", "kind"),
+    [
+        ("https://api.anthropic.com/v1/messages", "anthropic"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke", "bedrock"),
+        ("https://us-central1-aiplatform.googleapis.com/v1/projects/p", "vertex"),
+        ("https://api.openai.com/v1/responses", "openai"),
+        ("https://acme.openai.azure.com/openai/deployments/d", "azure"),
+        (f"https://llm.{CANARY}.internal/v1/messages", "other"),
+        ("https://notanthropic.com.evil.example/v1", "other"),
+        ("", "other"),
+    ],
+)
+def test_an_upstream_url_is_reduced_to_the_kind_of_endpoint(url, kind):
+    """A gateway's host name can be a company's own. Only the kind is kept."""
+    assert turn_telemetry.endpoint_kind(url) == kind
+
+
+def test_the_capture_keeps_the_numbers_of_a_cache_attribution(beacon):
+    from headroom.cache.prefix_tracker import MISS_UNKNOWN, CacheMissAttribution
+
+    capture = _begin()
+    capture.note_cache_attribution(
+        CacheMissAttribution(
+            is_miss=True,
+            reason=MISS_UNKNOWN,
+            cache_ttl_seconds=300,
+            expected_cached_tokens=9_000,
+            prefix_changed=True,
+        )
+    )
+    capture.note_forwarded_body(b'{"messages": []}')
+    turn_telemetry.drain()
+    seen = capture.observation(())
+
+    assert (seen.cache_miss, seen.expected_cached, seen.cache_ttl_s) == ("unknown", 9_000, 300)
+    assert seen.history_rewritten is True
+
+
+def test_a_conversation_reports_its_cache_lifetimes_and_what_was_read(beacon):
+    """Through the real proxy: a one-hour and a five-minute breakpoint, the
+    endpoint kind, and the share of the expected cache the provider read."""
+    provider = Provider()
+    client = proxy(provider)
+
+    def ask(ttl: str, turns: int) -> None:
+        control = {"type": "ephemeral", "ttl": ttl}
+        messages: list[dict[str, Any]] = []
+        for index in range(turns):
+            messages.append(
+                {"role": "user", "content": [{"type": "text", "text": f"question {index}"}]}
+            )
+            body = {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 64,
+                "system": [
+                    {"type": "text", "text": f"rules {ttl} " * 400, "cache_control": control}
+                ],
+                "messages": messages,
+            }
+            response = client.post("/v1/messages", headers=ANTHROPIC, json=body)
+            assert response.status_code == 200, response.text
+            messages.append({"role": "assistant", "content": response.json()["content"]})
+
+    ask("1h", 3)
+    ask("5m", 2)
+    event = session_event()
+    turns = event["turns"]
+
+    assert turns["n"] == 5
+    assert {row["ttl"]: row["n"] for row in turns["ttl"]} == {"1h": 3, "5m": 2}
+    # The client's breakpoint on the system prompt, and the one the proxy
+    # adds on the history: the forwarded request is what is described.
+    assert turns["hist"]["breakpoints"]["counts"][2] == 5
+    assert sum(turns["hour"]) == 5
+    assert {row["event"]: row["n"] for row in turns["cold"]} == {"first_turn": 2}
+    assert sum(turns["gap_ratio"]["hits"]) == 3, "every later turn has a lifetime and a gap"
+    assert sum(turns["shared_gap"]["hits"]) == 3
+    assert sum(turns["read_ratio"]["counts"]) >= 1, "no turn had an expected cache"
+    assert len(turns["endpoint"]) == 1
 
 
 # ---------------------------------------------------------------------------

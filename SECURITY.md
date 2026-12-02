@@ -145,6 +145,20 @@ host, and what the local admin surface does and does not allow. The summary:
   - `gap` (`edges_s`, `hits`, `misses`): prompt-cache hits and misses by bucketed idle
     time. `miss`: misses by cause (`ttl_expiry`, `prefix_change`, `unknown`). `stop`:
     turns by stop reason, from a fixed list.
+  - For estimating whether a provider's prompt cache is still warm: `ttl`, turns by the
+    cache lifetime the request asked for (`none`, `5m`, `1h`, `other`, `implicit`);
+    `hist.breakpoints`, by how many cache breakpoints it carried; `gap_ratio` (`edges`,
+    `hits`, `misses`, `early`), by idle time over that lifetime; `shared_gap` (`hits`,
+    `misses`), by idle time since any conversation through this proxy last sent the same
+    model, system prompt and tools; `read_ratio` (`edges`, `counts`), by the share of the
+    expected cached tokens that was read, and `hist.prefix_size`, by how many were
+    expected; `cold`, turns by what changed before them (`first_turn`, `model_switch`,
+    `tools_changed`, `system_changed`, `history_rewritten`, `endpoint_changed`);
+    `endpoint`, turns by kind of provider endpoint (`anthropic`, `bedrock`, `vertex`,
+    `openai`, `azure`, `other`), never its host name; and `hour`, turns by quarter of
+    the UTC day. `hour` is the only clock reading in the section and is four counters,
+    not a time. The system prompt and tools are compared through digests held in memory;
+    no digest and nothing derived from one but a bucket is sent.
   - `rows` (`fields`, `seen`, `data`, `retrieval_seen`, `retrieval_data`, `truncated`): a
     capped, unordered sample of at most 48 turns. Each is a string of dot-separated small
     integers: counts, power-of-two size buckets of token and millisecond figures, and
@@ -153,7 +167,8 @@ host, and what the local admin surface does and does not allow. The summary:
     `tool_defs`, `text`, `tool_use`, `tool_result`, `thinking`, `opaque`, `msgs`,
     `tool_calls`, `tool`, `new_results`, `results_in`, `results_out`, `lossy_folds`,
     `markers`, `retrievals`, `others`, `lag`, `fold`, `overhead`, `ttfb`, `total`,
-    `flags`. `harness` is a position in the same fixed list of harness names that
+    `flags`, `ttl`, `gap_ratio`, `shared_gap`, `read_ratio`, `cold_event`, `endpoint`,
+    `prefix_size`, `pred_bucket` (reserved, always 0). `harness` is a position in the same fixed list of harness names that
     `client_usage` uses. A row carries no identifier and no timestamp, and the rows are sent sorted,
     not in the order the turns happened.
 

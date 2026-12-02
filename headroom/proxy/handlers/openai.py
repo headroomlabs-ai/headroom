@@ -62,7 +62,7 @@ from headroom.proxy.tool_schema_savings_policy import (
     without_deferral_flags,
 )
 from headroom.proxy.turn_hooks import conversation_from, run_responses_create_hooks
-from headroom.proxy.turn_telemetry import begin_turn
+from headroom.proxy.turn_telemetry import begin_turn, note_cache_attribution
 from headroom.proxy.upstream_guard import (
     guarded_pin,
     is_safe_upstream_url,
@@ -5572,9 +5572,11 @@ class OpenAIHandlerMixin:
                             record_cache_observation(
                                 provider="openai",
                                 model=model,
-                                attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cache_read_tokens,
-                                    current_forwarded_messages=optimized_messages,
+                                attribution=note_cache_attribution(
+                                    openai_prefix_tracker.classify_cache_miss(
+                                        cache_read_tokens=cache_read_tokens,
+                                        current_forwarded_messages=optimized_messages,
+                                    )
                                 ),
                             )
                     except Exception as e:
@@ -6111,9 +6113,11 @@ class OpenAIHandlerMixin:
                         record_cache_observation(
                             provider="openai",
                             model=model,
-                            attribution=openai_prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cache_read_tokens,
-                                current_forwarded_messages=optimized_messages,
+                            attribution=note_cache_attribution(
+                                openai_prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cache_read_tokens,
+                                    current_forwarded_messages=optimized_messages,
+                                )
                             ),
                         )
                 except Exception as e:

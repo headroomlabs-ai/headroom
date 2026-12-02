@@ -90,6 +90,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -4451,9 +4452,11 @@ class AnthropicHandlerMixin:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -5603,9 +5606,11 @@ class AnthropicHandlerMixin:
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,

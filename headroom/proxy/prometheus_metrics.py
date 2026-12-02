@@ -1396,9 +1396,6 @@ class PrometheusMetrics:
         — only actual misses against a previously-cached prefix reach here.
         Bucketed per provider so the dashboard can scope or aggregate.
         """
-        from headroom.proxy.turn_telemetry import note_cache_miss
-
-        note_cache_miss(reason)
         async with self._lock:
             self.cache_miss_attribution_by_provider[provider][reason] += 1
         self.savings_tracker.record_lifetime_cache_miss(provider=provider, reason=reason)

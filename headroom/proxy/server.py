@@ -2874,7 +2874,7 @@ class HeadroomProxy(
             mutation_reasons=reasons,
         )
         outbound_bytes, source = outbound.content, outbound.source
-        note_forwarded_body(outbound_bytes)
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
 
         log_outbound_request(

@@ -7,7 +7,8 @@ that learn something later can add it without a new parameter:
 
 * :func:`note_forwarded_body`, where the bytes sent upstream are chosen;
 * :func:`note_server_retrieval`, where the proxy serves a retrieval itself;
-* :func:`note_cache_miss`, where a prompt-cache miss is attributed.
+* :func:`note_cache_attribution`, where the turn's prompt-cache outcome is
+  attributed.
 
 The bodies are read by ``headroom._core.turn_features`` (Rust) on a single
 background thread, after the forwarded bytes are known and while the provider
@@ -32,11 +33,13 @@ import threading
 from collections.abc import Iterable, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
+from urllib.parse import urlsplit
 
 from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
 from headroom.telemetry.turns import (
     CACHE_MISS_REASONS,
     TOOL_CATEGORIES,
+    TTL_CLASSES,
     TURN_TAG,
     TurnObservation,
     retrievable_class,
@@ -58,6 +61,29 @@ MAX_SERVER_RETRIEVALS = 16
 
 # `FoldKind` in crates/headroom-core/src/turn_features.rs.
 _UNCHANGED, _RETRIEVABLE = 0, 1
+# Host suffix -> the kind of endpoint behind it. A host matching none is
+# `other`, and only the kind is kept: a host name can be a company's own.
+_ENDPOINT_HOSTS = (
+    ("anthropic.com", "anthropic"),
+    ("amazonaws.com", "bedrock"),
+    ("googleapis.com", "vertex"),
+    ("azure.com", "azure"),
+    ("openai.com", "openai"),
+    ("chatgpt.com", "openai"),
+)
+
+
+def endpoint_kind(url: str) -> str:
+    """The kind of provider endpoint `url` points at, from its host alone."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:  # not a URL
+        return "other"
+    for suffix, kind in _ENDPOINT_HOSTS:
+        if host == suffix or host.endswith("." + suffix):
+            return kind
+    return "other"
+
 
 _current: contextvars.ContextVar[TurnCapture | None] = contextvars.ContextVar(
     "headroom_turn_capture", default=None
@@ -121,8 +147,13 @@ class TurnCapture:
 
     __slots__ = (
         "_cache_miss",
+        "_cache_ttl_s",
         "_dialect",
+        "_endpoint",
+        "_expected_cached",
         "_family",
+        "_history_rewritten",
+        "_model",
         "_future",
         "_inbound",
         "_server_retrievals",
@@ -131,7 +162,13 @@ class TurnCapture:
     )
 
     def __init__(
-        self, *, dialect: str, inbound: bytes, family: str, conversation: str | None = None
+        self,
+        *,
+        dialect: str,
+        inbound: bytes,
+        family: str,
+        model: str = "",
+        conversation: str | None = None,
     ) -> None:
         # The conversation this request belongs to, when the handler knows it
         # apart from the key its outcome books savings under. In memory only.
@@ -145,17 +182,26 @@ class TurnCapture:
         self._future: Future[dict[str, Any]] | None = None
         self._server_retrievals: list[tuple[str, int]] = []
         self._cache_miss = "none"
+        # The model id, to tell one conversation turn's model from the next
+        # and one cached segment from another. In memory only.
+        self._model = model
+        self._endpoint = "other"
+        self._expected_cached: int | None = None
+        self._cache_ttl_s = 0
+        self._history_rewritten = False
 
-    def note_forwarded_body(self, outbound: bytes) -> None:
+    def note_forwarded_body(self, outbound: bytes, url: str = "") -> None:
         """Start reading the request, now that the forwarded bytes are known.
 
         The first call wins: later sends in the same request (retries, the
         proxy's own retrieval continuations) are not what the client asked.
+        `url` is where they go; only the kind of endpoint is kept.
         """
         inbound = self._inbound
         if inbound is None:
             return
         self._inbound = None
+        self._endpoint = endpoint_kind(url)
         # Past the size compression itself stops at, a request is nearly all
         # image data, and the scan is linear in its size.
         if max(len(inbound), len(outbound)) > COMPRESSION_BODY_MAX_BYTES:
@@ -169,8 +215,14 @@ class TurnCapture:
         if len(self._server_retrievals) < MAX_SERVER_RETRIEVALS:
             self._server_retrievals.append((marker, client_calls))
 
-    def note_cache_miss(self, reason: str) -> None:
-        self._cache_miss = reason if reason in CACHE_MISS_REASONS else "unknown"
+    def note_cache_attribution(self, attribution: Any) -> None:
+        """Keep the numbers of a `CacheMissAttribution`, and none of its text."""
+        if attribution.is_miss:
+            reason = attribution.reason
+            self._cache_miss = reason if reason in CACHE_MISS_REASONS else "unknown"
+        self._expected_cached = int(attribution.expected_cached_tokens)
+        self._cache_ttl_s = int(attribution.cache_ttl_seconds)
+        self._history_rewritten = bool(attribution.prefix_changed)
 
     def observation(self, transforms_applied: Iterable[Any] | None) -> TurnObservation | None:
         """What this turn's request looked like, or None when it is not known.
@@ -220,6 +272,19 @@ class TurnCapture:
                 for marker, client_calls in self._server_retrievals
             ],
             cache_miss=self._cache_miss,
+            breakpoints=raw["breakpoints"],
+            # A provider that caches without being asked has no breakpoint to
+            # read a lifetime from.
+            ttl="implicit"
+            if self._dialect != "anthropic" and not raw["breakpoints"]
+            else TTL_CLASSES[min(raw["cache_ttl"], 3)],
+            endpoint=self._endpoint,
+            expected_cached=self._expected_cached,
+            cache_ttl_s=self._cache_ttl_s,
+            history_rewritten=self._history_rewritten,
+            model=self._model,
+            system_digest=raw["system_digest"],
+            tools_digest=raw["tools_digest"],
         )
 
 
@@ -272,17 +337,18 @@ def begin_turn(
         dialect=dialect,
         inbound=inbound,
         family=model_family(str(model or "")),
+        model=str(model or ""),
         conversation=conversation,
     )
     tags[TURN_TAG] = capture
     _current.set(capture)
 
 
-def note_forwarded_body(outbound: bytes) -> None:
-    """Record the bytes this request sends upstream."""
+def note_forwarded_body(outbound: bytes, url: str = "") -> None:
+    """Record the bytes this request sends upstream, and where to."""
     capture = _current.get()
     if capture is not None:
-        capture.note_forwarded_body(outbound)
+        capture.note_forwarded_body(outbound, url)
 
 
 def note_server_retrieval(marker: str, client_calls: int = 0) -> None:
@@ -295,8 +361,13 @@ def note_server_retrieval(marker: str, client_calls: int = 0) -> None:
         capture.note_server_retrieval(marker, client_calls)
 
 
-def note_cache_miss(reason: str) -> None:
-    """Record why this request missed the prompt cache."""
+def note_cache_attribution(attribution: Any) -> Any:
+    """Record the proxy's attribution of this request's prompt-cache outcome.
+
+    Takes the `CacheMissAttribution` the prefix tracker returns and hands it
+    back, so a call site can wrap the classification it already makes.
+    """
     capture = _current.get()
     if capture is not None:
-        capture.note_cache_miss(reason)
+        capture.note_cache_attribution(attribution)
+    return attribution

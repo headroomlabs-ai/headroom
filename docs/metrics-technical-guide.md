@@ -312,7 +312,16 @@ The section is read from the request body the client sent and the body the proxy
 | `retrieval.n` · `.client` · `.server` | Retrievals of folded content: all, those the client ran (seen in the assistant turn it sent back), and those the proxy served inside one request. At most 64 are read from one turn. |
 | `retrieval.lag_edges` | Bucket edges for `lag`, in turns. |
 | `retrieval.by[]` `{class, n, rode_along, lag_unknown, lag}` | Retrievals by the class of the fold they reversed. `rode_along`: those that shared their assistant turn with other tool calls. `lag_unknown`: those whose marker this process did not see written (an earlier run, another conversation). `lag`: the rest, as a histogram of turns between the request that carried the marker and the response that asked for the retrieval. |
-| `gap` `{edges_s, hits, misses}` | Prompt-cache hits and misses by idle time since the conversation's previous turn. |
+| `gap` `{edges_s, hits, misses}` | Prompt-cache hits and misses by idle time since the conversation's previous turn. The edges run to 7,200 s with one either side of an hour (3,300 and 3,900). |
+| `ttl[]` `{ttl, n}` | Turns by the cache lifetime the forwarded request asked for: `none` (no breakpoint), `5m`, `1h`, `other`, or `implicit` where the provider caches without being asked. With several breakpoints it is the longest. |
+| `hist.breakpoints` | Histogram of `cache_control` breakpoints in the forwarded request, the proxy's own included. |
+| `gap_ratio` `{edges, hits, misses, early}` | The same idle time divided by that lifetime (300 s, 3,600 s, or for `implicit` and `other` the lifetime the proxy's cache tracker assumes). Under 1 the cache should still be warm. `early` is the misses the proxy could not explain: a stable prefix, inside the lifetime. |
+| `shared_gap` `{hits, misses}` | Like `gap`, over the same edges, but idle time since any conversation through this proxy last sent the same model, system prompt and tools. The proxy remembers the last 512 such segments, in memory, by digest. |
+| `read_ratio` `{edges, counts}` | For turns the proxy expected a cached prefix on: cached tokens read over tokens expected. `counts` is none read, then under 0.5, under 0.95, and the rest. Tells a partial hit from a full miss. |
+| `hist.prefix_size` | Histogram of those expected cached tokens. |
+| `cold[]` `{event, n}` | Turns that could not have found the conversation's cache warm, by the first thing that changed: `first_turn`, `endpoint_changed`, `model_switch`, `tools_changed`, `system_changed`, `history_rewritten`. `history_rewritten` is only known for a turn that missed. |
+| `endpoint[]` `{endpoint, n}` | Turns by kind of provider endpoint, from the upstream host: `anthropic`, `bedrock`, `vertex`, `openai`, `azure`, `other`. The host itself is not kept. |
+| `hour` | Turns by quarter of the UTC day: 00-06, 06-12, 12-18, 18-24. |
 | `miss[]` `{reason, n}` | Cache misses by cause: `ttl_expiry`, `prefix_change`, `unknown`. |
 | `stop[]` `{reason, n}` | Turns by stop reason: `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `pause_turn`, `refusal`, `other`, `unknown`. The OpenAI paths report `unknown`. |
 
@@ -347,9 +356,17 @@ A row is a string of dot-separated integers, in the order named by `rows.fields`
 | `fold` | Class of the fold the first retrieval reversed: 0 unknown, 1 passthrough, 2 lossless, 3 terminal_cleanup, 4 lossy_retrievable, 5 ccr_backed, 6 lossy, 7 rewritten. |
 | `overhead` · `ttfb` · `total` | Buckets of compression, time-to-first-upstream-byte and total milliseconds. `ttfb` is 0 when it was not measured. |
 | `flags` | Sum of: 1 the forwarded body was compared, 2 a retrieval was served by the proxy, 4 `lag` is known. |
+| `ttl` | Cache lifetime asked for: 0 none, 1 5m, 2 1h, 3 other, 4 implicit. |
+| `gap_ratio` | 0 when there is no gap or no lifetime, else 1 + the `gap_ratio.edges` bucket. |
+| `shared_gap` | 0 when the segment was not seen before, else 1 + the `gap.edges_s` bucket of its idle time. |
+| `read_ratio` | 0 when no cached prefix was expected, 1 none read, 2 under half, 3 under 0.95, 4 the rest. |
+| `cold_event` | 0 none, 1 first_turn, 2 model_switch, 3 tools_changed, 4 system_changed, 5 history_rewritten, 6 endpoint_changed. |
+| `endpoint` | 0 other, 1 anthropic, 2 bedrock, 3 vertex, 4 openai, 5 azure. |
+| `prefix_size` | Bucket of the expected cached tokens. |
+| `pred_bucket` | Reserved for a predicted cache state. Always 0. |
 
 ### What is never in it
 
-Message text, tool inputs and outputs, tool names, file paths, URLs, commands, request and message ids, API keys, `metadata.user_id` and the retrieval-marker hashes used to match a retrieval to its fold. `tests/test_turn_telemetry.py` sends requests with a canary string in each of those places and fails if one reaches the wire. The receiver (`deploy/beacon/worker.js`) applies its own allowlist: an unknown field is dropped, a row is stored only if it is digits and dots, and a tool only if it is one of the categories above.
+Message text, tool inputs and outputs, tool names, file paths, URLs, commands, request and message ids, API keys, `metadata.user_id` and the retrieval-marker hashes used to match a retrieval to its fold, the digests used to tell whether two requests share a system prompt and tools, the model id, the upstream host and any timestamp. `tests/test_turn_telemetry.py` sends requests with a canary string in each of those places and fails if one reaches the wire. The receiver (`deploy/beacon/worker.js`) applies its own allowlist: an unknown field is dropped, a row is stored only if it is digits and dots, and a tool only if it is one of the categories above.
 
 ---
