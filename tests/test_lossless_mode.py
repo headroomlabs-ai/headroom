@@ -413,3 +413,44 @@ def test_lossless_mode_builds_kompress_marker_free(monkeypatch) -> None:
     captured.clear()
     ContentRouter(ContentRouterConfig(lossless=False))._get_kompress()
     assert captured["enable_ccr"] is True  # normal mode: unchanged (marker on)
+
+
+# --------------------------------------------------------------------------
+# Reported strategy is the one that ran (#5158)
+# --------------------------------------------------------------------------
+class _RecordingObserver:
+    def __init__(self) -> None:
+        self.strategies: list[str] = []
+
+    def record_compression(
+        self, strategy: str, original_tokens: int, compressed_tokens: int
+    ) -> None:
+        self.strategies.append(strategy)
+
+
+def test_router_lossless_reports_the_strategy_that_ran() -> None:
+    # Lossless mode returns before the tree-sitter / SmartCrusher / Kompress
+    # dispatch, so those names must not reach the result or the metrics observer.
+    code = "import os\nimport sys\n\n\ndef main(argv):\n    return 0\n" * 40
+    grep = "\n".join(
+        f"headroom/transforms/content_router.py:{i}:    identifier_{i} = compute()"
+        for i in range(1, 60)
+    )
+    observer = _RecordingObserver()
+    router = ContentRouter(
+        ContentRouterConfig(lossless=True, enable_code_aware=True), observer=observer
+    )
+
+    untouched = router.compress(code)
+    folded = router.compress(grep)
+
+    assert untouched.compressed == code
+    assert untouched.strategy_chain == ["passthrough"]
+    assert untouched.strategy_used is CompressionStrategy.PASSTHROUGH
+    # This grep output is detected as source code, so the search fold that ran
+    # is not the requested strategy's own.
+    assert folded.strategy_chain == ["lossless_search"]
+    assert folded.strategy_used is CompressionStrategy.LOSSLESS
+    assert observer.strategies == ["passthrough", "lossless"]
+    # The detected content type is still reported alongside the executed strategy.
+    assert untouched.routing_log[0].content_type.value == "source_code"
