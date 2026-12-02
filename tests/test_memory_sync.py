@@ -207,6 +207,19 @@ class TestSyncExport:
         assert "source_agent: codex" in content
 
     @pytest.mark.asyncio
+    async def test_export_writes_one_file_for_rows_equal_after_normalisation(
+        self, backend, claude_dir
+    ):
+        """Two rows that are one memory to sync must not land in two files."""
+        backend.add_memory("Use tabs")
+        backend.add_memory("\nUse tabs")
+
+        exported = await sync_export(backend, ClaudeCodeAdapter(claude_dir), "tcms")
+
+        assert exported == 1
+        assert [f.name for f in claude_dir.glob("headroom_*.md")] == ["headroom_use_tabs.md"]
+
+    @pytest.mark.asyncio
     async def test_export_skips_claude_originated(self, backend, claude_dir):
         """Don't re-export memories that were imported FROM claude (anti-echo)."""
         backend.add_memory(

@@ -359,6 +359,9 @@ async def sync_export(
                 else str(mem.created_at),
             }
         )
+        # A later row with the same identity is the same memory; queueing it
+        # too would write a second file wherever the adapter names it differently.
+        agent_hashes.add(content_hash)
 
     if not to_export:
         return 0
