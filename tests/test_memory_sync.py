@@ -313,6 +313,27 @@ class TestBidirectionalSync:
         assert len(mems) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["use tabs\n", "  use tabs", "Deploy:\r\nstep one"])
+    async def test_edge_whitespace_memory_is_not_reimported_or_rewritten(
+        self, backend, claude_dir, state_path, content
+    ):
+        """#5144: the file copy loses edge whitespace and CRs; identity must not."""
+        backend.add_memory(content)
+        adapter = ClaudeCodeAdapter(claude_dir)
+
+        first = await sync(backend, adapter, "tcms", state_path=state_path, force=True)
+        assert (first.imported, first.exported) == (0, 1)
+        (exported,) = claude_dir.glob("headroom_*.md")
+        written = exported.stat().st_mtime_ns
+
+        for _ in range(2):
+            later = await sync(backend, adapter, "tcms", state_path=state_path, force=True)
+            assert (later.imported, later.exported) == (0, 0)
+
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [content]
+        assert exported.stat().st_mtime_ns == written
+
+    @pytest.mark.asyncio
     async def test_fast_noop_when_unchanged(self, backend, claude_dir, state_path):
         """Second sync with no changes completes in < 10ms."""
         self._write_claude_memory(claude_dir, "Fact", "Some fact")

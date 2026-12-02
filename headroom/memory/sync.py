@@ -55,6 +55,20 @@ class SyncResult:
     duration_ms: float = 0
 
 
+def _content_hash(content: str) -> str:
+    """Identity of a memory for sync, the same for a DB row and its file copy.
+
+    Agent files do not keep edge whitespace or CR line endings: adapters strip
+    what they read and text-mode reads turn CRLF into LF. Hashing the stored
+    string as-is made such a row look absent from the file it was exported to,
+    so it was imported back as a duplicate and re-exported on every sync
+    (#5144). Stored content is never rewritten; only the comparison is
+    normalised.
+    """
+    canonical = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
 @dataclass
 class AgentMemory:
     """A memory entry read from an agent's native format."""
@@ -67,7 +81,7 @@ class AgentMemory:
 
     def __post_init__(self) -> None:
         if not self.content_hash:
-            self.content_hash = hashlib.sha256(self.content.encode()).hexdigest()[:16]
+            self.content_hash = _content_hash(self.content)
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +282,7 @@ async def sync_import(
         if h:
             existing_hashes.add(h)
         # Also hash the content directly for safety
-        existing_hashes.add(hashlib.sha256(mem.content.encode()).hexdigest()[:16])
+        existing_hashes.add(_content_hash(mem.content))
 
     imported = 0
     for am in agent_memories:
@@ -317,7 +331,7 @@ async def sync_export(
     # Find memories to export (not already in agent, not imported FROM this agent)
     to_export: list[dict[str, Any]] = []
     for mem in existing_memories:
-        content_hash = hashlib.sha256(mem.content.encode()).hexdigest()[:16]
+        content_hash = _content_hash(mem.content)
 
         # Skip if agent already has it
         if content_hash in agent_hashes:
