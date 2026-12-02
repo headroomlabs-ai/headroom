@@ -422,6 +422,40 @@ class TestClaudeCodeWriter:
         assert final.count(_MARKER_END) == 1
         assert "- Use uv" in final
 
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("- use uv\n```sh\nuv run x", "```"),
+            ("- use uv\n~~~\nuv run x", "~~~"),
+            ("- use uv\n````md\n```\nnested", "````"),
+        ],
+    )
+    def test_unclosed_fence_in_a_body_does_not_duplicate_the_block(self, tmp_path, body, closing):
+        """An unclosed fence is closed before the end marker, so a re-apply replaces the block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text("# mine\n")
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Env", body)
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert final.count(_MARKER_START) == 1
+        assert final.count(_MARKER_END) == 1
+        assert f"{closing}\n\n{_MARKER_END}" in final
+
+    def test_unclosed_fence_does_not_swallow_the_next_recommendation(self, tmp_path):
+        """The closing fence ends each body, so a later section stays outside the code block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", "```sh\nuv run x"),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+
+        assert "```sh\nuv run x\n```\n\n### Second\n- plain bullet" in final
+
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
         proj = _project(tmp_path)

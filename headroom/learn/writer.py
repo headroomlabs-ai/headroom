@@ -31,6 +31,36 @@ _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
 
 
+def _advance_fence(fence: str | None, bare: str) -> tuple[str | None, bool]:
+    """Track a Markdown code fence across one line (trailing whitespace stripped).
+
+    ``fence`` is the open fence's run (e.g. ``"```"``) or None. Returns the
+    fence state after the line and whether the line is a fence delimiter.
+    """
+    stripped = bare.lstrip(" ")
+    if len(bare) - len(stripped) > 3 or stripped[:3] not in ("```", "~~~"):
+        return fence, False
+    run = len(stripped) - len(stripped.lstrip(stripped[0]))
+    if fence is None:
+        return stripped[0] * run, True
+    if stripped[0] == fence[0] and run >= len(fence) and not stripped[run:]:
+        return None, True
+    return fence, True
+
+
+def _close_open_fence(text: str) -> str:
+    """Append the closing fence if *text* ends inside an unclosed code fence.
+
+    Recommendation bodies are transcript-derived. An unclosed fence would keep
+    ``_find_managed_block`` inside a code block up to the end marker, so the
+    block would not be found and every apply would append another one.
+    """
+    fence: str | None = None
+    for line in text.splitlines():
+        fence, _ = _advance_fence(fence, line.rstrip())
+    return text if fence is None else f"{text}\n{fence}"
+
+
 def _find_managed_block(text: str) -> tuple[int, int] | None:
     """Return the ``(start, end)`` offsets of the managed block, or None.
 
@@ -49,14 +79,8 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     fence: str | None = None  # the open fence's run, e.g. "```" or "~~~~"
     for line in text.splitlines(keepends=True):
         bare = line.rstrip()
-        stripped = bare.lstrip(" ")
-        if len(bare) - len(stripped) <= 3 and stripped[:3] in ("```", "~~~"):
-            run = len(stripped) - len(stripped.lstrip(stripped[0]))
-            if fence is None:
-                fence = stripped[0] * run
-            elif stripped[0] == fence[0] and run >= len(fence) and not stripped[run:]:
-                fence = None
-        elif fence is None:
+        fence, is_fence_line = _advance_fence(fence, bare)
+        if not is_fence_line and fence is None:
             if bare == _MARKER_START:
                 start = offset
             elif bare == _MARKER_END and start is not None:
@@ -141,7 +165,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         lines.append(f"### {sanitize_block_text(rec.section)}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
-        lines.append(sanitize_block_text(rec.content))
+        lines.append(_close_open_fence(sanitize_block_text(rec.content)))
         lines.append("")
 
     lines.append(_MARKER_END)
