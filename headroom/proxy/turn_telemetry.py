@@ -238,6 +238,8 @@ class TurnCapture:
         Called by the beacon while it folds the request's outcome. Never
         waits: a body still being read is a turn the beacon drops.
         """
+        from headroom.proxy.output_savings_policy import model_family
+
         future = self._future
         if future is None or not future.done():
             return None
@@ -264,7 +266,8 @@ class TurnCapture:
                 folds.append((tokens_in, tokens_out, cls, markers))
 
         return TurnObservation(
-            family=self._family,
+            # Of the model that was sent, like `model` below.
+            family=model_family(raw["model"]) if raw["model"] else self._family,
             messages=raw["messages"],
             context=tuple(raw["context"]),
             assistant_index=raw["assistant_index"],

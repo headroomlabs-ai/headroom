@@ -823,15 +823,30 @@ def test_a_conversation_that_switches_model_is_still_the_same_conversation(beaco
 
 
 def test_cache_state_is_keyed_by_the_model_that_was_forwarded(beacon):
-    """A router may send another model than the client asked for."""
-    tags: dict[str, Any] = {}
-    asked = json.dumps({"model": "asked", "messages": []}).encode()
-    sent = json.dumps({"model": "sent", "messages": []}).encode()
-    turn_telemetry.begin_turn(tags, dialect="anthropic", inbound=asked, model="asked")
-    tags[T.TURN_TAG].note_forwarded_body(sent)
-    turn_telemetry.drain()
+    """A router may send another model than the client asked for. The cache
+    state and the family a sampled row names follow the one that was sent."""
 
-    assert tags[T.TURN_TAG].observation(()).model == "sent"
+    def observed(forwarded: dict[str, Any]) -> Any:
+        tags: dict[str, Any] = {}
+        asked = json.dumps({"model": "claude-sonnet-4-6", "messages": []}).encode()
+        turn_telemetry.begin_turn(
+            tags, dialect="anthropic", inbound=asked, model="claude-sonnet-4-6"
+        )
+        tags[T.TURN_TAG].note_forwarded_body(json.dumps(forwarded).encode())
+        turn_telemetry.drain()
+        return tags[T.TURN_TAG].observation(())
+
+    routed = observed({"model": "claude-opus-4-6", "messages": []})
+    unnamed = observed({"messages": []})
+
+    assert (routed.model, routed.family) == ("claude-opus-4-6", "opus")
+    # A body that names no model (the model is in the URL): what was asked.
+    assert (unnamed.model, unnamed.family) == ("claude-sonnet-4-6", "sonnet")
+
+    from tests.test_beacon_schema_v2 import emit, turn_outcome
+
+    row = emit(turn_outcome(routed))["turns"]["rows"]["data"][0].split(".")
+    assert T.MODEL_FAMILIES[int(row[T.ROW_FIELDS.index("family")])] == "opus"
 
 
 def test_a_buffered_openai_chat_turn_gets_its_cache_attribution(beacon, monkeypatch):
