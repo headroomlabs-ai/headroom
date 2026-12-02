@@ -285,7 +285,8 @@ pub const MAX_HISTORY_DIGESTS: usize = 4_096;
 /// and so is formatting: the JSON values are hashed, not the bytes.
 ///
 /// Empty for a body that cannot be read, that carries no list of messages,
-/// or that names a `previous_response_id` in place of its history.
+/// or that names a `previous_response_id` or a `conversation` in place of
+/// its history.
 /// In-memory matching only; never export.
 pub fn history_digests(body: &[u8]) -> Vec<u64> {
     #[derive(Deserialize)]
@@ -294,17 +295,21 @@ pub fn history_digests(body: &[u8]) -> Vec<u64> {
         messages: Option<&'a RawValue>,
         #[serde(borrow, default)]
         input: Option<&'a RawValue>,
+        // Either one means the provider holds the conversation and `input`
+        // is only what is new.
         #[serde(default)]
         previous_response_id: Option<IgnoredAny>,
+        #[serde(default)]
+        conversation: Option<IgnoredAny>,
     }
     let Ok(history) = serde_json::from_slice::<History<'_>>(body) else {
         return Vec::new();
     };
-    let messages = match (
-        history.previous_response_id,
-        history.messages.or(history.input),
-    ) {
-        (None, Some(messages)) if messages.get().starts_with('[') => messages.get(),
+    if history.previous_response_id.is_some() || history.conversation.is_some() {
+        return Vec::new();
+    }
+    let messages = match history.messages.or(history.input) {
+        Some(messages) if messages.get().starts_with('[') => messages.get(),
         _ => return Vec::new(),
     };
     let mut reader = serde_json::Deserializer::from_str(messages);
@@ -326,7 +331,7 @@ impl<'de> Visitor<'de> for RunningDigests {
         let mut hasher = std::hash::DefaultHasher::new();
         let mut digests = Vec::new();
         while digests.len() < MAX_HISTORY_DIGESTS {
-            let message = HashJson(&mut hasher, Unhashed::Everywhere);
+            let message = HashJson(&mut hasher, Unhashed::OnBlock, None);
             if seq.next_element_seed(message)?.is_none() {
                 return Ok(digests);
             }
@@ -337,21 +342,31 @@ impl<'de> Visitor<'de> for RunningDigests {
     }
 }
 
-/// Where [`HashJson`] leaves a `cache_control` member out of the digest.
+/// Where [`HashJson`] leaves a `cache_control` member out of the digest:
+/// only where the APIs define one. Anywhere else it is content, such as a
+/// tool argument that happens to have that name.
 #[derive(Clone, Copy, PartialEq)]
 enum Unhashed {
-    /// On the object being read, and nowhere inside it: a tool definition,
-    /// whose parameters may themselves be named `cache_control`.
-    OnThisObject,
-    /// At any depth: a message, where it is always a breakpoint.
-    Everywhere,
+    /// On the object being read, and nowhere inside it: a tool definition.
+    OnDefinition,
+    /// On the object being read, and on the blocks listed under its
+    /// `content` or `tool_calls`: a message, a content block, a tool call.
+    OnBlock,
+    /// On each object of the list being read: the blocks of a message.
+    OnBlocks,
     Nowhere,
 }
 
 /// Feeds a JSON value to a hasher as it is read, allocating nothing. The
 /// digest does not depend on whitespace or on the order of an object's
-/// members, and leaves cache breakpoints out as [`Unhashed`] says.
-struct HashJson<'h>(&'h mut std::hash::DefaultHasher, Unhashed);
+/// members, and leaves cache breakpoints out as [`Unhashed`] says. The flag,
+/// when given, is set once a breakpoint has been left out. Every kind of
+/// value is hashed under its own tag, so `null`, `false`, `0` and `""` differ.
+struct HashJson<'h>(
+    &'h mut std::hash::DefaultHasher,
+    Unhashed,
+    Option<&'h Cell<bool>>,
+);
 
 impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
     type Value = ();
@@ -369,65 +384,73 @@ impl<'de> Visitor<'de> for HashJson<'_> {
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        value.hash(self.0);
+        (b'b', value).hash(self.0);
         Ok(())
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        value.hash(self.0);
+        (b'i', value).hash(self.0);
         Ok(())
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        value.hash(self.0);
+        (b'u', value).hash(self.0);
         Ok(())
     }
 
     fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        value.to_bits().hash(self.0);
+        (b'f', value.to_bits()).hash(self.0);
         Ok(())
     }
 
     fn visit_str<E>(self, value: &str) -> Result<(), E> {
-        value.hash(self.0);
+        (b's', value).hash(self.0);
         Ok(())
     }
 
     fn visit_unit<E>(self) -> Result<(), E> {
-        0u8.hash(self.0);
+        b'n'.hash(self.0);
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let inside = match self.1 {
-            Unhashed::Everywhere => Unhashed::Everywhere,
+            Unhashed::OnBlocks => Unhashed::OnBlock,
             _ => Unhashed::Nowhere,
         };
-        1u8.hash(self.0);
-        while seq.next_element_seed(HashJson(self.0, inside))?.is_some() {}
-        2u8.hash(self.0);
+        b'['.hash(self.0);
+        while seq
+            .next_element_seed(HashJson(self.0, inside, self.2))?
+            .is_some()
+        {}
+        b']'.hash(self.0);
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let inside = match self.1 {
-            Unhashed::Everywhere => Unhashed::Everywhere,
-            _ => Unhashed::Nowhere,
-        };
+        let breakpoint_here = matches!(self.1, Unhashed::OnDefinition | Unhashed::OnBlock);
         // Each member is hashed on its own and the digests added up, so the
-        // order the members were written in does not matter.
+        // order the members were written in does not matter. Keys arrive
+        // decoded, so an escaped spelling of one is the same key.
         let mut members = 0u64;
         while let Some(key) = map.next_key::<Cow<'_, str>>()? {
-            if key == "cache_control" && self.1 != Unhashed::Nowhere {
+            if breakpoint_here && key == "cache_control" {
                 map.next_value::<IgnoredAny>()?;
+                if let Some(seen) = self.2 {
+                    seen.set(true);
+                }
                 continue;
             }
+            let inside = match (self.1, &*key) {
+                (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
+                _ => Unhashed::Nowhere,
+            };
             let mut member = std::hash::DefaultHasher::new();
             key.hash(&mut member);
-            map.next_value_seed(HashJson(&mut member, inside))?;
+            map.next_value_seed(HashJson(&mut member, inside, self.2))?;
             members = members.wrapping_add(member.finish());
         }
-        3u8.hash(self.0);
+        b'{'.hash(self.0);
         members.hash(self.0);
         Ok(())
     }
@@ -485,8 +508,11 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         // Sized as text: the definitions are not deserialized, unless one of
         // them carries a cache breakpoint to count.
         walk.features.context.tool_defs = walk.estimate(tools);
-        walk.features.tools_digest = tools_digest(tools);
-        if tools.contains("\"cache_control\"") {
+        let (digest, marked) = tools_digest(tools);
+        walk.features.tools_digest = digest;
+        // Asked of the keys as read, not of the text: JSON may spell a key
+        // with escapes.
+        if marked {
             // A list too large to read fails the turn, as a body too large
             // does: a turn described without its breakpoints would be wrong.
             let definitions: Content<'_> = serde_json::from_str(tools)?;
@@ -872,12 +898,13 @@ struct Walk {
     system_open: bool,
 }
 
-/// Digest of the tool definitions, or 0 for none. It is the same wherever a
-/// cache breakpoint sits on a definition and however the JSON is laid out.
-fn tools_digest(tools: &str) -> u64 {
-    struct Definitions;
+/// Digest of the tool definitions, or 0 for none, and whether any of them
+/// carries a cache breakpoint. The digest is the same wherever a breakpoint
+/// sits on a definition and however the JSON is laid out.
+fn tools_digest(tools: &str) -> (u64, bool) {
+    struct Definitions<'m>(&'m Cell<bool>);
 
-    impl<'de> Visitor<'de> for Definitions {
+    impl<'de> Visitor<'de> for Definitions<'_> {
         type Value = u64;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -888,7 +915,7 @@ fn tools_digest(tools: &str) -> u64 {
             let mut hasher = std::hash::DefaultHasher::new();
             let mut any = false;
             while seq
-                .next_element_seed(HashJson(&mut hasher, Unhashed::OnThisObject))?
+                .next_element_seed(HashJson(&mut hasher, Unhashed::OnDefinition, Some(self.0)))?
                 .is_some()
             {
                 any = true;
@@ -897,13 +924,17 @@ fn tools_digest(tools: &str) -> u64 {
         }
     }
 
+    let marked = Cell::new(false);
     let mut reader = serde_json::Deserializer::from_str(tools);
-    reader.deserialize_seq(Definitions).unwrap_or_else(|_| {
-        // Not a list: hashed as the text it is.
-        let mut hasher = std::hash::DefaultHasher::new();
-        tools.trim().hash(&mut hasher);
-        hasher.finish().max(1)
-    })
+    let digest = reader
+        .deserialize_seq(Definitions(&marked))
+        .unwrap_or_else(|_| {
+            // Not a list: hashed as the text it is.
+            let mut hasher = std::hash::DefaultHasher::new();
+            tools.trim().hash(&mut hasher);
+            hasher.finish().max(1)
+        });
+    (digest, marked.get())
 }
 
 impl Walk {
@@ -1776,6 +1807,130 @@ mod tests {
         let body = format!(r#"{{"tools": [{tools}], "messages": []}}"#);
 
         assert!(extract(body.as_bytes(), Dialect::AnthropicMessages).is_err());
+    }
+
+    fn history_of(messages: serde_json::Value) -> Vec<u64> {
+        history_digests(&serde_json::to_vec(&json!({ "messages": messages })).unwrap())
+    }
+
+    #[test]
+    fn null_and_false_do_not_share_a_history_digest() {
+        let digest =
+            |value: serde_json::Value| history_of(json!([{"role": "user", "flag": value}]));
+
+        let all = [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ];
+        for (index, one) in all.iter().enumerate() {
+            for other in &all[index + 1..] {
+                assert_ne!(
+                    digest(one.clone()),
+                    digest(other.clone()),
+                    "{one} and {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_argument_named_cache_control_changes_the_history_digest() {
+        let call = |argument: &str, marked: bool| {
+            let mut block = json!({"type": "tool_use", "id": "t1", "name": "set",
+                                   "input": {"cache_control": argument, "nested": {"cache_control": argument}}});
+            if marked {
+                block["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "assistant", "content": [block]}]))
+        };
+        assert_ne!(
+            call("on", false),
+            call("off", false),
+            "an argument is content"
+        );
+        assert_eq!(
+            call("on", false),
+            call("on", true),
+            "a breakpoint on the block is not"
+        );
+
+        let chat = |arguments: &str, marked: bool| {
+            let mut entry = json!({"id": "c1", "type": "function",
+                                   "function": {"name": "set", "cache_control": arguments}});
+            if marked {
+                entry["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "assistant", "tool_calls": [entry]}]))
+        };
+        assert_ne!(chat("on", false), chat("off", false));
+        assert_eq!(chat("on", false), chat("on", true));
+
+        let result = |marked: bool| {
+            let mut part = json!({"type": "text", "text": "out"});
+            if marked {
+                part["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [part]}]}]))
+        };
+        assert_eq!(
+            result(false),
+            result(true),
+            "a breakpoint inside a tool result"
+        );
+    }
+
+    #[test]
+    fn a_stored_conversation_delta_has_no_history_digests() {
+        let input = r#""input": [{"role": "user", "content": "hi"}]"#;
+        let digests = |extra: &str| history_digests(format!("{{{extra}{input}}}").as_bytes());
+
+        assert_eq!(digests("").len(), 1);
+        assert!(digests(r#""previous_response_id": "resp_1", "#).is_empty());
+        assert!(digests(r#""conversation": "conv_1", "#).is_empty());
+        assert!(digests(r#""conversation": {"id": "conv_1"}, "#).is_empty());
+        assert_eq!(
+            digests(r#""conversation": null, "previous_response_id": null, "#).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_escaped_cache_control_key_is_counted_and_left_out_of_the_tools_digest() {
+        let read = |key: &str, schema: &str| {
+            let body = format!(
+                r#"{{"tools": [{{"name": "Read", {key}"input_schema": {schema}}}], "messages": []}}"#
+            );
+            let found = extract(body.as_bytes(), Dialect::AnthropicMessages).unwrap();
+            (found.breakpoints, found.cache_ttl, found.tools_digest)
+        };
+        let plain = read(
+            r#""cache_control": {"type": "ephemeral", "ttl": "1h"}, "#,
+            "{}",
+        );
+        let escaped = read(
+            r#""cache\u005fcontrol": {"type": "ephemeral", "ttl": "1h"}, "#,
+            "{}",
+        );
+        let unmarked = read("", "{}");
+
+        assert_eq!((plain.0, plain.1), (1, CacheTtl::OneHour));
+        assert_eq!(escaped, plain, "an escaped key is the same key");
+        assert_eq!(
+            unmarked.2, plain.2,
+            "a breakpoint is not part of the definitions"
+        );
+        // The text alone is not a breakpoint: here it is a parameter's name.
+        let parameter = read(
+            "",
+            r#"{"properties": {"cache_control": {"type": "string"}}}"#,
+        );
+        assert_eq!(parameter.0, 0);
+        assert_ne!(parameter.2, unmarked.2);
     }
 
     #[test]
