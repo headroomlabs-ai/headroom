@@ -462,32 +462,46 @@ impl<'de> Visitor<'de> for HashJson<'_> {
 
 /// Pair the new tool results of the client's request with the forwarded ones.
 ///
-/// A result is paired with the forwarded one that answers the same call, so
-/// the order the two bodies list them in does not matter. Results that name
-/// no call, or share one, are paired by position.
+/// A result that names a call no other result in its request names is paired
+/// with the forwarded one that answers the same call, so the order the two
+/// bodies list them in does not matter. The rest, which name no call or share
+/// one, are paired by position among themselves.
 ///
 /// `None` when the two requests do not carry the same number of new results,
-/// or the forwarded ones answer other calls: there is no honest pairing then
-/// and the caller reports no fold.
+/// or do not answer the same calls: there is no honest pairing then and the
+/// caller reports no fold.
 pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<Vec<FoldOutcome>> {
     if inbound.new_results != outbound.new_results {
         return None;
     }
     let (before, after) = (&inbound.new_tool_results, &outbound.new_tool_results);
-    let named = |results: &[NewToolResult]| {
-        let calls: std::collections::HashSet<u64> = results.iter().map(|one| one.call).collect();
-        calls.len() == results.len() && !calls.contains(&0)
+    let known = |results: &[NewToolResult]| {
+        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for one in results {
+            *seen.entry(one.call).or_default() += 1;
+        }
+        seen.into_iter()
+            .filter(|&(call, count)| call != 0 && count == 1)
+            .map(|(call, _)| call)
+            .collect::<std::collections::HashSet<u64>>()
     };
-    let forwarded: Vec<&NewToolResult> = if named(before) && named(after) {
-        let by_call: std::collections::HashMap<u64, &NewToolResult> =
-            after.iter().map(|one| (one.call, one)).collect();
-        before
-            .iter()
-            .map(|one| by_call.get(&one.call).copied())
-            .collect::<Option<_>>()?
-    } else {
-        after.iter().collect()
-    };
+    let known_calls = known(before);
+    if known_calls != known(after) {
+        return None;
+    }
+    let by_call: std::collections::HashMap<u64, &NewToolResult> = after
+        .iter()
+        .filter(|one| known_calls.contains(&one.call))
+        .map(|one| (one.call, one))
+        .collect();
+    let mut unknown = after.iter().filter(|one| !known_calls.contains(&one.call));
+    let forwarded: Vec<&NewToolResult> = before
+        .iter()
+        .map(|one| match by_call.get(&one.call) {
+            Some(&same_call) => Some(same_call),
+            None => unknown.next(),
+        })
+        .collect::<Option<_>>()?;
     let outcomes = before
         .iter()
         .zip(forwarded)
@@ -2048,6 +2062,26 @@ mod tests {
             )
         };
         let folds = fold_outcomes(&unnamed(["x", "y"]), &unnamed(["x", "y"])).unwrap();
+        assert!(folds.iter().all(|fold| fold.kind == FoldKind::Unchanged));
+    }
+
+    #[test]
+    fn a_named_result_is_never_paired_with_one_that_answers_another_call() {
+        let request = |id: &str| {
+            features(
+                json!({"messages": [
+                    {"role": "assistant", "content": "running"},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": id, "content": "same"},
+                        {"type": "tool_result", "content": "also same"}]}]}),
+                Dialect::AnthropicMessages,
+            )
+        };
+        assert_eq!(fold_outcomes(&request("a"), &request("b")), None);
+
+        // The call both requests name still pairs, and the unnamed rest by position.
+        let folds = fold_outcomes(&request("a"), &request("a")).unwrap();
+        assert_eq!(folds.len(), 2);
         assert!(folds.iter().all(|fold| fold.kind == FoldKind::Unchanged));
     }
 
