@@ -14,7 +14,9 @@ own request.
 
 from __future__ import annotations
 
+import tempfile
 import types
+from pathlib import Path
 
 import pytest
 
@@ -413,3 +415,68 @@ def test_rollup_prices_long_context_reads_at_the_checkpoint_tier(catalog_pricing
     bucket = tracker._build_rollup(history, "hour")[0]
 
     assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.05)
+
+
+_READ_HISTORY_CATALOG = {
+    "reader": {
+        "input_cost_per_token": 1e-6,
+        "cache_read_input_token_cost": 2e-7,
+    }
+}
+
+
+def _record_reads(catalog_pricing, steps, *, keep_last: int | None = None):
+    catalog_pricing(_READ_HISTORY_CATALOG)
+    cost_tracker = CostTracker()
+    tracker = SavingsTracker(path=Path(tempfile.mkdtemp()) / "savings.json", save_flush_every=1)
+    for reads, uncached in steps:
+        total_tokens, total_cost = cost_tracker.totals()
+        tracker.record_request(
+            model="reader",
+            input_tokens=reads + uncached,
+            tokens_saved=0,
+            cache_read_tokens=reads,
+            uncached_input_tokens=uncached,
+            output_tokens=0,
+            total_input_tokens=total_tokens,
+            total_input_cost_usd=total_cost,
+        )
+        cost_tracker.record_tokens(
+            "reader",
+            tokens_saved=0,
+            tokens_sent=reads + uncached,
+            cache_read_tokens=reads,
+            uncached_tokens=uncached,
+            output_tokens=0,
+        )
+    history = tracker._state["history"]
+    if keep_last is not None:
+        history = history[-keep_last:]
+    return tracker._build_rollup(history, "hour")
+
+
+def test_replayed_reads_are_not_double_priced_after_history_retention(catalog_pricing) -> None:
+    """Two 150k read requests: read cost must equal the spend it explains.
+
+    With history retention keeping only the newest checkpoint, the bucket still
+    has to report $0.06 of reads against $0.06 of input spend — not $0.06 of
+    reads against $0.03 of spend, which is what pricing each read twice, or
+    losing the earlier request's spend while keeping its reads, produces.
+    """
+    bucket = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)], keep_last=1)[0]
+
+    assert bucket["cache_read_tokens_delta"] == 300_000
+    assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.06)
+    assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.06)
+
+
+def test_uncached_then_reads_prices_the_reads_at_the_read_rate(catalog_pricing) -> None:
+    """150k uncached then 150k reads: $0.15 + $0.03, and reads report $0.03.
+
+    The read slice is $0.03 at the published read rate. Reporting $0.015 would
+    price it at the base input rate instead, half of what the request cost.
+    """
+    bucket = _record_reads(catalog_pricing, [(0, 150_000), (150_000, 0)])[0]
+
+    assert bucket["cache_read_cost_usd_delta"] == pytest.approx(0.03)
+    assert bucket["total_input_cost_usd_delta"] == pytest.approx(0.18)

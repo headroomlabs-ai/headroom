@@ -302,3 +302,62 @@ def test_totals_and_stats_agree_on_passthrough_traffic(tiered_catalog: str) -> N
     assert tracker.totals() == (stats["total_input_tokens"], stats["total_input_cost_usd"])
     # The probe's tokens are not forwarded input and are excluded from both.
     assert tracker.totals()[0] == 1_000
+
+
+def _folded_tracker(model: str) -> CostTracker:
+    """A tracker whose per-model map is full, so ``model`` folds into ``other``."""
+    from headroom.proxy.persistent_metrics import MAX_TRACKED_MODELS
+
+    tracker = CostTracker()
+    tracker._requests_by_model.update({f"filler-{i}": 1 for i in range(MAX_TRACKED_MODELS)})
+    return tracker
+
+
+@pytest.mark.parametrize("replayed", [0, 4_000])
+def test_folded_request_counts_replayed_savings_on_top_of_fresh_ones(
+    tiered_catalog: str, replayed: int
+) -> None:
+    """A folded label must book replayed savings exactly like a tracked one.
+
+    The folded path used to price only the fresh savings, so a request whose
+    stored prefix was replayed lost that share of its savings purely because its
+    model name was folded into ``other``.
+    """
+    model = tiered_catalog
+    fresh = 10_000
+    billed = {"tokens_sent": 100_000, "uncached_tokens": 100_000}
+
+    tracked = CostTracker()
+    tracked.record_tokens(model, tokens_saved=fresh + replayed, replayed_saved=replayed, **billed)
+    folded = _folded_tracker(model)
+    folded.record_tokens(model, tokens_saved=fresh + replayed, replayed_saved=replayed, **billed)
+
+    base_input = _TIERED_CATALOG["tiered"]["input_cost_per_token"]
+    expected_fresh = fresh * base_input
+    expected_replayed = replayed * base_input
+    assert tracked.stats()["savings_usd"] == pytest.approx(
+        expected_fresh + expected_replayed, rel=1e-6
+    )
+    assert folded._folded_savings_usd == pytest.approx(expected_fresh + expected_replayed, rel=1e-6)
+
+
+def test_folded_and_tracked_agree_on_a_long_context_replayed_turn(tiered_catalog: str) -> None:
+    """The folded path keeps its flat savings at the BASE rate, like tracked."""
+    model = tiered_catalog
+    tokens = 260_000
+    billed = {"tokens_sent": tokens, "uncached_tokens": tokens}
+
+    tracked = CostTracker()
+    tracked.record_tokens(model, tokens_saved=20_000, replayed_saved=5_000, **billed)
+    folded = _folded_tracker(model)
+    folded.record_tokens(model, tokens_saved=20_000, replayed_saved=5_000, **billed)
+
+    base_input = _TIERED_CATALOG["tiered"]["input_cost_per_token"]
+    long_input = _TIERED_CATALOG["tiered"]["input_cost_per_token_above_200k_tokens"]
+    # Billed input is priced at the tier the request was billed in ...
+    assert folded._folded_input_usd == pytest.approx(tokens * long_input, rel=1e-6)
+    # ... while the savings stay at the base list rate.
+    # 20 000 total saved, of which 5 000 replayed: both are booked.
+    assert folded._folded_savings_usd == pytest.approx(20_000 * base_input, rel=1e-6)
+    tracked_savings = tracked.stats()["savings_usd"]
+    assert tracked_savings == pytest.approx(folded._folded_savings_usd, rel=1e-6)
