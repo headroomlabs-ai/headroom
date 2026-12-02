@@ -270,6 +270,140 @@ pub struct FoldOutcome {
     pub new_markers: Vec<String>,
 }
 
+/// How many leading messages of a request get a history digest.
+pub const MAX_HISTORY_DIGESTS: usize = 4_096;
+
+/// A running digest of the conversation a request carries: entry `i` covers
+/// its messages `0..=i`, for at most [`MAX_HISTORY_DIGESTS`] of them.
+///
+/// It lets a caller that kept the last entry of one request tell whether the
+/// next request still starts with the same history, or rewrote it. Cache
+/// breakpoints are left out, since clients and proxies move them every turn,
+/// and so is formatting: the JSON values are hashed, not the bytes.
+///
+/// Empty for a body that cannot be read, that carries no list of messages,
+/// or that names a `previous_response_id` in place of its history.
+/// In-memory matching only; never export.
+pub fn history_digests(body: &[u8]) -> Vec<u64> {
+    #[derive(Deserialize)]
+    struct History<'a> {
+        #[serde(borrow, default)]
+        messages: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        input: Option<&'a RawValue>,
+        #[serde(default)]
+        previous_response_id: Option<IgnoredAny>,
+    }
+    let Ok(history) = serde_json::from_slice::<History<'_>>(body) else {
+        return Vec::new();
+    };
+    let messages = match (
+        history.previous_response_id,
+        history.messages.or(history.input),
+    ) {
+        (None, Some(messages)) if messages.get().starts_with('[') => messages.get(),
+        _ => return Vec::new(),
+    };
+    let mut reader = serde_json::Deserializer::from_str(messages);
+    reader.deserialize_seq(RunningDigests).unwrap_or_default()
+}
+
+/// Visits a list, giving the digest of everything up to and including each
+/// of its elements.
+struct RunningDigests;
+
+impl<'de> Visitor<'de> for RunningDigests {
+    type Value = Vec<u64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list of messages")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut digests = Vec::new();
+        while digests.len() < MAX_HISTORY_DIGESTS {
+            if seq.next_element_seed(HashJson(&mut hasher))?.is_none() {
+                return Ok(digests);
+            }
+            digests.push(hasher.clone().finish());
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(digests)
+    }
+}
+
+/// Feeds a JSON value to a hasher as it is read, allocating nothing. Any
+/// `cache_control` member is left out.
+struct HashJson<'h>(&'h mut std::hash::DefaultHasher);
+
+impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HashJson<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
+        value.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
+        value.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
+        value.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
+        value.to_bits().hash(self.0);
+        Ok(())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<(), E> {
+        value.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        0u8.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        1u8.hash(self.0);
+        while seq.next_element_seed(HashJson(self.0))?.is_some() {}
+        2u8.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        3u8.hash(self.0);
+        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
+            if key == "cache_control" {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                key.hash(self.0);
+                map.next_value_seed(HashJson(self.0))?;
+            }
+        }
+        4u8.hash(self.0);
+        Ok(())
+    }
+}
+
 /// Pair the new tool results of the client's request with the forwarded ones.
 ///
 /// `None` when the two requests do not carry the same number of new results,
@@ -1460,6 +1594,56 @@ mod tests {
             digest(Dialect::OpenAiChat, "messages", &[])
         );
         assert!(lead.context.system > 0);
+    }
+
+    #[test]
+    fn a_history_digest_survives_a_moved_breakpoint_and_not_a_rewrite() {
+        let digests = |messages: serde_json::Value| {
+            history_digests(&serde_json::to_vec(&json!({ "messages": messages })).unwrap())
+        };
+        let block = |text: &str, cached: bool| {
+            let mut block = json!({"type": "text", "text": text});
+            if cached {
+                block["cache_control"] = json!({"type": "ephemeral"});
+            }
+            json!({"role": "user", "content": [block]})
+        };
+        let first = digests(json!([block("one", false), block("two", true)]));
+        let next = digests(json!([
+            block("one", false),
+            block("two", false),
+            block("three", true)
+        ]));
+        let rewritten = digests(json!([
+            block("one", false),
+            block("2", false),
+            block("three", true)
+        ]));
+
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            next[..2],
+            first[..],
+            "a breakpoint that moved on is not a rewrite"
+        );
+        assert_eq!(rewritten[0], first[0]);
+        assert_ne!(rewritten[1], first[1]);
+        assert_ne!(first[0], first[1]);
+
+        // Formatting is not content, and a body without its history has none.
+        let spaced =
+            br#"{ "messages" : [ {"role":"user",  "content":[{"type":"text","text":"one"}]} ] }"#;
+        assert_eq!(history_digests(spaced)[0], first[0]);
+        let incremental =
+            br#"{"previous_response_id": "r1", "input": [{"role": "user", "content": "hi"}]}"#;
+        assert!(history_digests(incremental).is_empty());
+        assert!(history_digests(br#"{"input": "hi"}"#).is_empty());
+        assert!(history_digests(b"not json").is_empty());
+
+        let long = json!((0..MAX_HISTORY_DIGESTS + 5)
+            .map(|n| json!({"n": n}))
+            .collect::<Vec<_>>());
+        assert_eq!(digests(long).len(), MAX_HISTORY_DIGESTS);
     }
 
     #[test]
