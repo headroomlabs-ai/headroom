@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from headroom import paths
 from headroom.cache import compression_store
 from headroom.cache.backends.sqlite import SQLiteBackend, default_db_path
 
@@ -43,6 +44,9 @@ def test_the_global_store_opens_the_temp_store(
     # caller in a session would. Setting the singleton aside (monkeypatch puts
     # it back) rather than resetting it leaves every store's entries alone.
     monkeypatch.setattr(compression_store, "_compression_store", None)
+    # A stateless proxy started by an earlier test leaves the process-wide
+    # flag set, and a stateless process keeps CCR in memory by design.
+    monkeypatch.setattr(paths, "_PROCESS_STATELESS", False)
     backend = compression_store.get_compression_store()._backend
     # A SQLite open failure falls back to memory, which would check nothing.
     assert isinstance(backend, SQLiteBackend), f"CCR store fell back to {backend!r}"
