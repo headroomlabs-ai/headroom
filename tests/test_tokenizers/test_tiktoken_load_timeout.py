@@ -395,3 +395,37 @@ def test_a_loaded_vocab_survives_cache_eviction_without_a_failed_call(
     for i in range(10):  # more names than the lru_cache holds
         tc.load_encoding(f"filler-{i}")
     assert tc.load_encoding("evict-me") == "enc:evict-me"
+
+
+@pytest.mark.parametrize("offline", [False, True], ids=["online", "offline"])
+def test_a_missing_tiktoken_reaches_the_caller_as_import_error(
+    monkeypatch: pytest.MonkeyPatch, offline: bool
+) -> None:
+    # A missing or broken install is not a vocab load failure: as on the
+    # synchronous loader, the caller gets the ImportError itself (not a
+    # KeyError from a worker that died before recording anything), and the
+    # registry falls back to estimation on it.
+    import sys
+
+    if offline:
+        monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+
+    with pytest.raises(ImportError):
+        tc.load_encoding("cl100k_base")
+    assert not any(slot.worker for slot in tc._slots.values()), "no load thread may start"
+    assert isinstance(TokenizerRegistry()._create_tiktoken("gpt-4o"), EstimatingTokenCounter)
+
+
+def test_a_worker_whose_import_fails_records_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    box: dict[str, object] = {}
+    tc._load("cl100k_base", box)
+    assert "enc" not in box
+    assert isinstance(box["err"], ImportError)
+    with pytest.raises(tc.TiktokenLoadError) as raised:
+        tc._loaded_encoding("cl100k_base", box)
+    assert isinstance(raised.value.__cause__, ImportError)
+

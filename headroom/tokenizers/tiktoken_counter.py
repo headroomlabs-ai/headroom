@@ -206,7 +206,13 @@ def _get_encoding(encoding_name: str):
     Under ``HEADROOM_OFFLINE`` a cached vocab still loads, and a cold cache
     raises :class:`TiktokenVocabNotCached` instead of downloading. The refusal
     is logged once per encoding through :func:`note_refusal`.
+
+    A missing or broken tiktoken install raises its ``ImportError`` here, in the
+    calling thread, as on the synchronous loader: it is not a vocab load failure,
+    and callers handle it separately.
     """
+    import tiktoken  # noqa: F401 - fail on a missing install before any worker starts
+
     try:
         if not _install_read_file_guard():
             guard_egress(f"tiktoken {encoding_name} vocabulary load (no cache-only path)")
@@ -295,11 +301,15 @@ def _unavailable(encoding_name: str, slot: _LoadSlot, state: str) -> TiktokenLoa
 
 
 def _load(encoding_name: str, box: dict[str, Any]) -> None:
-    """Worker body: build the encoding, or record why it could not be built."""
-    import tiktoken
+    """Worker body: build the encoding, or record why it could not be built.
 
+    Everything runs inside the exception boundary, the import included, so the
+    worker never exits without leaving either ``enc`` or ``err`` in ``box``.
+    """
     _headroom_load.encoding = encoding_name
     try:
+        import tiktoken
+
         box["enc"] = tiktoken.get_encoding(encoding_name)
     except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
         box["err"] = exc
