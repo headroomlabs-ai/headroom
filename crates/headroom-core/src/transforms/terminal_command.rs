@@ -140,18 +140,21 @@ fn build_run(program: &str, args: &[&str]) -> bool {
             args,
             &["build", "all", "test", "check", "lint"],
             MAKE_FLAGS,
+            make_jobs,
             true,
         ),
         "gradle" | "gradlew" => goals_run(
             args,
             &["build", "test", "check", "assemble"],
             GRADLE_FLAGS,
+            |_| false,
             false,
         ),
         "mvn" => goals_run(
             args,
             &["compile", "test", "package", "verify", "install"],
             MVN_FLAGS,
+            maven_property,
             false,
         ),
         "dotnet" => one_of(&["build", "test", "restore"], &[]),
@@ -180,7 +183,8 @@ const CARGO_GLOBALS: &[&str] = &[
 /// pip / poetry / uv subcommand.
 const QUIET_GLOBALS: &[&str] = &["-q", "--quiet", "-s", "--silent", "-v", "--verbose"];
 
-/// Make options that take no value. `-jN` and `--jobs=N` carry theirs.
+/// Make options that take no value. `-jN` and `--jobs=N` carry theirs
+/// ([`make_jobs`]).
 const MAKE_FLAGS: &[&str] = &["-k", "-s", "-B", "--keep-going", "--silent"];
 
 /// Gradle options that take no value.
@@ -195,7 +199,8 @@ const GRADLE_FLAGS: &[&str] = &[
     "--build-cache",
 ];
 
-/// Maven options that take no value. `-Dname=value` carries its own.
+/// Maven options that take no value. `-Dname=value` carries its own
+/// ([`maven_property`]).
 const MVN_FLAGS: &[&str] = &[
     "-q",
     "--quiet",
@@ -225,13 +230,20 @@ fn subcommand<'a, 'w>(args: &'w [&'a str], globals: &[&str]) -> Option<(&'a str,
 /// A tool that runs every goal it is given (`make test show` runs `show`
 /// too): every operand must be a listed goal and every option must take no
 /// value, so no value is mistaken for a goal and no option changes which
-/// recipes run (`-f other.mk`, `-C dir`). `none_ok` allows no goal at all
-/// (plain `make` runs the default goal, a build).
-fn goals_run(args: &[&str], goals: &[&str], flags: &[&str], none_ok: bool) -> bool {
+/// recipes run (`-f other.mk`, `-C dir`). `attached` accepts this tool's
+/// own options that carry a harmless value in the same word. `none_ok`
+/// allows no goal at all (plain `make` runs the default goal, a build).
+fn goals_run(
+    args: &[&str],
+    goals: &[&str],
+    flags: &[&str],
+    attached: fn(&str) -> bool,
+    none_ok: bool,
+) -> bool {
     let mut saw_goal = false;
     let all_known = args.iter().all(|a| {
         if a.starts_with('-') {
-            flags.contains(a) || value_attached(a)
+            flags.contains(a) || attached(a)
         } else {
             saw_goal = true;
             goals.contains(a)
@@ -240,13 +252,17 @@ fn goals_run(args: &[&str], goals: &[&str], flags: &[&str], none_ok: bool) -> bo
     all_known && (saw_goal || none_ok)
 }
 
-/// An option that carries its value in the same word: `-j8`, `-j`,
-/// `--jobs=8` (make) or `-DskipTests=true` / `-DskipTests` (maven).
-fn value_attached(arg: &str) -> bool {
+/// Make's jobs option: `-j8`, `-j`, `--jobs=8`. Not `-DNAME`: BSD Make
+/// reads that as a variable definition, which can change a recipe.
+fn make_jobs(arg: &str) -> bool {
     arg.strip_prefix("-j")
         .is_some_and(|n| n.is_empty() || is_count(n))
         || arg.strip_prefix("--jobs=").is_some_and(is_count)
-        || arg.strip_prefix("-D").is_some_and(|d| !d.is_empty())
+}
+
+/// A Maven property: `-DskipTests=true`, `-DskipTests`.
+fn maven_property(arg: &str) -> bool {
+    arg.strip_prefix("-D").is_some_and(|d| !d.is_empty())
 }
 
 /// A later pipeline stage that reads only its stdin: `head` / `tail`

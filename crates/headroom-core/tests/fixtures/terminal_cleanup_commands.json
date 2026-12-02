@@ -404,6 +404,10 @@
   "allow": false
  },
  {
+  "command": "make -DSHOW_LOG test",
+  "allow": false
+ },
+ {
   "command": "cargo build | grep warn*",
   "allow": false
  },
