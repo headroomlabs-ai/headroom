@@ -194,6 +194,10 @@ pub struct NewToolResult {
     /// Retrieval-marker hashes found in the text. In-memory matching only;
     /// never export.
     pub markers: Vec<String>,
+    /// Digest of the id of the call this result answers, 0 when it names
+    /// none. Pairs a result with its forwarded copy whatever order the two
+    /// bodies list them in. In-memory matching only; never export.
+    pub call: u64,
 }
 
 /// How long the request asks the provider to keep its prompt cache.
@@ -458,16 +462,35 @@ impl<'de> Visitor<'de> for HashJson<'_> {
 
 /// Pair the new tool results of the client's request with the forwarded ones.
 ///
+/// A result is paired with the forwarded one that answers the same call, so
+/// the order the two bodies list them in does not matter. Results that name
+/// no call, or share one, are paired by position.
+///
 /// `None` when the two requests do not carry the same number of new results,
-/// in which case there is no honest pairing and the caller reports no fold.
+/// or the forwarded ones answer other calls: there is no honest pairing then
+/// and the caller reports no fold.
 pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<Vec<FoldOutcome>> {
     if inbound.new_results != outbound.new_results {
         return None;
     }
-    let outcomes = inbound
-        .new_tool_results
+    let (before, after) = (&inbound.new_tool_results, &outbound.new_tool_results);
+    let named = |results: &[NewToolResult]| {
+        let calls: std::collections::HashSet<u64> = results.iter().map(|one| one.call).collect();
+        calls.len() == results.len() && !calls.contains(&0)
+    };
+    let forwarded: Vec<&NewToolResult> = if named(before) && named(after) {
+        let by_call: std::collections::HashMap<u64, &NewToolResult> =
+            after.iter().map(|one| (one.call, one)).collect();
+        before
+            .iter()
+            .map(|one| by_call.get(&one.call).copied())
+            .collect::<Option<_>>()?
+    } else {
+        after.iter().collect()
+    };
+    let outcomes = before
         .iter()
-        .zip(&outbound.new_tool_results)
+        .zip(forwarded)
         .map(|(before, after)| {
             let new_markers: Vec<String> = after
                 .markers
@@ -624,6 +647,13 @@ struct Node<'a> {
     /// OpenAI tool call arguments, a JSON document inside a string.
     #[serde(borrow, default)]
     arguments: Option<&'a RawValue>,
+    /// The call a tool result answers, as each dialect names it.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    call_id: Option<Cow<'a, str>>,
     /// Responses built-in shell call: the command.
     #[serde(borrow, default)]
     action: Option<&'a RawValue>,
@@ -1025,7 +1055,7 @@ impl Walk {
 
     /// Record one tool output: its tokens everywhere, and its identity when
     /// it arrived after the last assistant turn.
-    fn tool_result(&mut self, content: &Content<'_>, is_new: bool) {
+    fn tool_result(&mut self, content: &Content<'_>, call: &Option<Cow<'_, str>>, is_new: bool) {
         let tokens = self.content_text_tokens(content);
         self.features.context.tool_result += tokens;
         self.count_media(content);
@@ -1055,6 +1085,11 @@ impl Walk {
             tokens,
             digest: hasher.finish(),
             markers,
+            call: call.as_deref().map_or(0, |id| {
+                let mut hasher = std::hash::DefaultHasher::new();
+                id.hash(&mut hasher);
+                hasher.finish().max(1)
+            }),
         });
     }
 
@@ -1099,7 +1134,7 @@ impl Walk {
                     }
                     "tool_result" => {
                         self.breakpoints(&block.content);
-                        self.tool_result(&block.content, after_last_turn);
+                        self.tool_result(&block.content, &block.tool_use_id, after_last_turn);
                     }
                     "thinking" | "redacted_thinking" => {
                         self.features.context.thinking += self.estimate_opt(&block.thinking);
@@ -1144,7 +1179,7 @@ impl Walk {
                 "system" | "developer" => self.system_prompt(&message.content),
                 "tool" | "function" => {
                     self.breakpoints(&message.content);
-                    self.tool_result(&message.content, after_last_turn);
+                    self.tool_result(&message.content, &message.tool_call_id, after_last_turn);
                 }
                 _ => {
                     self.breakpoints(&message.content);
@@ -1206,7 +1241,7 @@ impl Walk {
             let kind = item.kind.as_deref().unwrap_or("message");
             self.system_open &= matches!(item.role.as_deref(), Some("system" | "developer"));
             if is_output(item) {
-                self.tool_result(&item.output, index >= outputs_start);
+                self.tool_result(&item.output, &item.call_id, index >= outputs_start);
             } else if kind.ends_with("_call") {
                 let client_ran = RESPONSES_CLIENT_CALLS.contains(&kind);
                 let in_last_turn = client_ran && (turn_start..outputs_start).contains(&index);
@@ -1931,6 +1966,89 @@ mod tests {
         );
         assert_eq!(parameter.0, 0);
         assert_ne!(parameter.2, unmarked.2);
+    }
+
+    #[test]
+    fn reordered_results_are_paired_by_the_call_they_answer() {
+        // Each request opens with the model's turn, so the results are new.
+        let request = |dialect: Dialect, results: serde_json::Value| {
+            let mut results = results.as_array().unwrap().clone();
+            let body = match dialect {
+                Dialect::AnthropicMessages => json!({"messages": [
+                    {"role": "assistant", "content": "running"},
+                    {"role": "user", "content": results}]}),
+                Dialect::OpenAiChat => {
+                    results.insert(0, json!({"role": "assistant", "content": "running"}));
+                    json!({ "messages": results })
+                }
+                Dialect::OpenAiResponses => {
+                    results.insert(
+                        0,
+                        json!({"type": "function_call", "name": "shell",
+                                             "call_id": "a", "arguments": "{}"}),
+                    );
+                    json!({ "input": results })
+                }
+            };
+            features(body, dialect)
+        };
+        let result = |dialect: Dialect, id: &str, text: &str| match dialect {
+            Dialect::AnthropicMessages => {
+                json!({"type": "tool_result", "tool_use_id": id, "content": text})
+            }
+            Dialect::OpenAiChat => json!({"role": "tool", "tool_call_id": id, "content": text}),
+            Dialect::OpenAiResponses => {
+                json!({"type": "function_call_output", "call_id": id, "output": text})
+            }
+        };
+        for dialect in [
+            Dialect::AnthropicMessages,
+            Dialect::OpenAiChat,
+            Dialect::OpenAiResponses,
+        ] {
+            let one = |id: &str, text: &str| result(dialect, id, text);
+            let client = request(
+                dialect,
+                json!([one("a", "first"), one("b", "second "), one("c", "third")]),
+            );
+            // The same three, in another order, the second one rewritten.
+            let forwarded = request(
+                dialect,
+                json!([one("c", "third"), one("a", "first"), one("b", "2nd")]),
+            );
+            let kinds: Vec<FoldKind> = fold_outcomes(&client, &forwarded)
+                .unwrap()
+                .iter()
+                .map(|fold| fold.kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    FoldKind::Unchanged,
+                    FoldKind::Rewritten,
+                    FoldKind::Unchanged
+                ],
+                "{dialect:?}"
+            );
+
+            // Results that answer other calls are not the same results.
+            let others = request(
+                dialect,
+                json!([one("a", "first"), one("b", "second"), one("z", "third")]),
+            );
+            assert!(fold_outcomes(&client, &others).is_none(), "{dialect:?}");
+        }
+
+        // With no call named, position is all there is.
+        let unnamed = |texts: [&str; 2]| {
+            request(
+                Dialect::AnthropicMessages,
+                json!([{"type": "tool_result", "content": texts[0]},
+                       {"type": "tool_result", "content": texts[1]}]),
+            )
+        };
+        let folds = fold_outcomes(&unnamed(["x", "y"]), &unnamed(["x", "y"])).unwrap();
+        assert!(folds.iter().all(|fold| fold.kind == FoldKind::Unchanged));
     }
 
     #[test]
