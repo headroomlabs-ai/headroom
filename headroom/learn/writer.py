@@ -31,52 +31,84 @@ _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
 
 
-# A fence may open on a list item's first line ("- ```sh"); the item's content indent
-# (marker width plus spaces) then governs the fence, as CommonMark specifies.
-_LIST_FENCE_OPENER = re.compile(r"^ {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=```|~~~)")
+# A list item marker followed by content. A fence may open on the item's first line
+# ("- ```sh"); the item's content indent (marker width plus spaces) then governs the
+# fence, as CommonMark specifies. Group 1 is the number of an ordered item.
+_LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|(\d{1,9})[.)]) {1,4}(?=\S)")
+_ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
 
 
-def _advance_fence(fence: str | None, bare: str) -> tuple[str | None, bool]:
-    """Track a Markdown code fence across one line (trailing whitespace stripped).
+class _FenceTracker:
+    """Track Markdown code fences line by line (CommonMark, tabs counted to 4 columns).
 
     ``fence`` is the open fence's run (e.g. ``"```"``), prefixed by the list item's
-    content indent when it opened on a list item, or None. Returns the fence state
-    after the line and whether the line is a fence delimiter.
+    content indent when it opened on a list item, or None. ``paragraph`` is whether
+    the previous line was paragraph text: a numbered item can interrupt a paragraph
+    only when it starts at 1, so "2. ```sh" after prose is not a list item.
 
-    shortcut: only a fence opened on a list item's first line; blockquotes and nested
-    lists are not tracked, upgrade if recommendations start carrying them.
+    shortcut: only fences at the top level or on a list item's first line (content
+    indent up to 3 columns) are tracked. Blockquotes, nested lists and continuation
+    lines indented 4+ columns are not, so a fence there is never recognised and never
+    closed; upgrade if recommendations start carrying them.
     """
-    pad = 0
-    if fence is not None:
-        pad = len(fence) - len(fence.lstrip(" "))
-        if pad and bare and len(bare) - len(bare.lstrip(" ")) < pad:
-            fence, pad = None, 0  # dedent ends the list item, and its fence with it
-    if fence is None and (m := _LIST_FENCE_OPENER.match(bare)) is not None:
-        pad = m.end()
-    rest = bare[pad:]
-    stripped = rest.lstrip(" ")
-    if len(rest) - len(stripped) > 3 or stripped[:3] not in ("```", "~~~"):
-        return fence, False
-    n = len(stripped) - len(stripped.lstrip(stripped[0]))
-    if fence is None:
-        return " " * pad + stripped[0] * n, True
-    bare_fence = fence.lstrip(" ")
-    if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
-        return None, True
-    return fence, True
+
+    def __init__(self, after_paragraph: bool = False) -> None:
+        self.fence: str | None = None
+        self.paragraph = after_paragraph
+
+    def advance(self, line: str) -> bool:
+        """Consume one line; return whether it is a fence delimiter."""
+        bare = line.rstrip().expandtabs(4)
+        fence, pad = self.fence, 0
+        if fence is not None:
+            pad = len(fence) - len(fence.lstrip(" "))
+            if pad and bare and len(bare) - len(bare.lstrip(" ")) < pad:
+                fence, pad = None, 0  # dedent ends the list item, and its fence with it
+        item = None
+        if fence is None and (m := _LIST_MARKER.match(bare)) is not None:
+            number = m.group(1)
+            if not (self.paragraph and number is not None and int(number) != 1):
+                item = m
+                if bare.startswith(("```", "~~~"), m.end()):
+                    pad = m.end()
+        rest = bare[pad:]
+        stripped = rest.lstrip(" ")
+        delimiter = len(rest) - len(stripped) <= 3 and stripped[:3] in ("```", "~~~")
+        if delimiter:
+            n = len(stripped) - len(stripped.lstrip(stripped[0]))
+            if fence is None:
+                # a backtick fence's info string cannot hold a backtick: inline code
+                if stripped[0] == "`" and "`" in stripped[n:]:
+                    delimiter = False
+                else:
+                    fence = " " * pad + stripped[0] * n
+            else:
+                bare_fence = fence.lstrip(" ")
+                if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
+                    fence = None
+        self.fence = fence
+        self.paragraph = (
+            fence is None
+            and not delimiter
+            and item is None
+            and bool(bare)
+            and _ATX_HEADING.match(bare) is None
+        )
+        return delimiter
 
 
-def _close_open_fence(text: str) -> str:
+def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     """Append the closing fence if *text* ends inside an unclosed code fence.
 
     Recommendation bodies are transcript-derived. An unclosed fence would keep
     ``_find_managed_block`` inside a code block up to the end marker, so the
     block would not be found and every apply would append another one.
+    ``after_paragraph`` says the line before *text* in the file is paragraph text.
     """
-    fence: str | None = None
+    tracker = _FenceTracker(after_paragraph)
     for line in text.splitlines():
-        fence, _ = _advance_fence(fence, line.rstrip())
-    return text if fence is None else f"{text}\n{fence}"
+        tracker.advance(line)
+    return text if tracker.fence is None else f"{text}\n{tracker.fence}"
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
@@ -94,11 +126,11 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     """
     offset = 0
     start: int | None = None
-    fence: str | None = None  # the open fence's run, e.g. "```" or "~~~~"
+    tracker = _FenceTracker()
     for line in text.splitlines(keepends=True):
         bare = line.rstrip()
-        fence, is_fence_line = _advance_fence(fence, bare)
-        if not is_fence_line and fence is None:
+        is_fence_line = tracker.advance(bare)
+        if not is_fence_line and tracker.fence is None:
             if bare == _MARKER_START:
                 start = offset
             elif bare == _MARKER_END and start is not None:
@@ -183,7 +215,12 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         lines.append(f"### {sanitize_block_text(rec.section)}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
-        lines.append(_close_open_fence(sanitize_block_text(rec.content)))
+        # the annotation line above is paragraph text; the heading is not
+        lines.append(
+            _close_open_fence(
+                sanitize_block_text(rec.content), after_paragraph=rec.estimated_tokens_saved > 0
+            )
+        )
         lines.append("")
 
     lines.append(_MARKER_END)

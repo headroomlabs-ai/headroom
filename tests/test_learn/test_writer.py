@@ -13,6 +13,7 @@ from headroom.learn.writer import (
     CodexWriter,
     GeminiWriter,
     GrokWriter,
+    _close_open_fence,
     _merge_into_file,
     _parse_prior_recommendations,
     _read_text_tolerant,
@@ -487,6 +488,69 @@ class TestClaudeCodeWriter:
         final = context_file.read_text()
         assert final.count(_MARKER_START) == 1
         assert "- ```sh\n  uv run x\n  ```\n\n" + _MARKER_END in final
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # inline code on a bullet is not an opener: its info string would hold a backtick
+            "- ```Use `uv` for deps.```\n  ```\n  uv sync\n  ```",
+            "```Use `uv` for deps.```\n```\nuv sync\n```",
+            # a tab counts to the next 4-column stop, so the code line stays in the item
+            "- ````\n  ```\n\tcode\n  ````",
+            "- ```sh\n\tuv run x\n  ```",
+        ],
+    )
+    def test_balanced_body_gets_no_extra_fence_and_stays_findable(self, tmp_path, body):
+        """Inline code and tab indentation neither add a fence nor hide the managed block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+        assert f"{body}\n\n### Second\n- plain bullet" in final
+
+        context_file.write_text(f"# mine\n\n{body}\n")
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, recommendations))
+        assert context_file.read_text().count(_MARKER_START) == 1
+
+    def test_numbered_prose_does_not_open_a_fence_that_hides_an_example(self, tmp_path):
+        """'2.' continues a paragraph, so the indented fence after it is the real opener."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        example = f"```\n{_MARKER_START}\nEXAMPLE_SENTINEL\n{_MARKER_END}\n```\n"
+        context_file.write_text(
+            "Resume at step two:\n2. ```sh\n   " + example + "\n"
+            f"{_MARKER_START}\n"
+            "## Headroom Learned Patterns\n\n"
+            "### Environment\n"
+            "- old bullet\n\n"
+            f"{_MARKER_END}\n"
+        )
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert "EXAMPLE_SENTINEL" in final
+        assert final.count(_MARKER_START) == 2  # the example's, plus exactly one real block
+        assert final.index("- Use uv") > final.index("EXAMPLE_SENTINEL")
+
+    @pytest.mark.parametrize(
+        ("text", "after_paragraph", "closed"),
+        [
+            ("2. ```sh\n   uv run x", False, True),  # a list item opens the fence ...
+            ("2. ```sh\n   uv run x", True, False),  # ... unless it continues a paragraph
+            ("1. ```sh\n   uv run x", True, True),  # 1. can interrupt a paragraph
+            ("- ```sh\n  uv run x", True, True),  # so can a bullet
+            ("```sh\nuv run x", True, True),  # and a top-level fence
+        ],
+    )
+    def test_numbered_item_interrupts_a_paragraph_only_at_one(self, text, after_paragraph, closed):
+        """The fence is closed only where Markdown reads it as open."""
+        assert (_close_open_fence(text, after_paragraph) != text) is closed
 
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
