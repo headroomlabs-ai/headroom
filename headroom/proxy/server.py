@@ -35,7 +35,9 @@ import logging
 import math
 import os
 import signal
+import ssl
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -88,7 +90,14 @@ from headroom.config import (
     resolve_omlx_target_api_url,
 )
 from headroom.dashboard import get_dashboard_html
-from headroom.log_safety import describe_exception, safe_id
+from headroom.exceptions import ConfigurationError
+from headroom.log_safety import (
+    LOG_FORMAT,
+    SingleLineFormatter,
+    describe_exception,
+    redact_url,
+    safe_id,
+)
 from headroom.observability import (
     LangfuseTracingConfig,
     OTelMetricsConfig,
@@ -122,6 +131,7 @@ from headroom.providers.registry import (
 from headroom.proxy import runtime_env
 from headroom.proxy.audit import is_auditable_path, record_admin_action
 from headroom.proxy.auth_mode import CLIENT_UA_MAP, should_stamp_codex_client
+from headroom.proxy.auth_policy import client_version_from_user_agent
 from headroom.proxy.background_compression import BackgroundCompressor
 from headroom.proxy.budget_basis_policy import resolve_estimated_basis_policy
 from headroom.proxy.buffered_ccr_response import DEFAULT_BUFFERED_CCR_GRACE_SECONDS
@@ -143,6 +153,7 @@ from headroom.proxy.helpers import (
     EAGER_PRELOAD_TIMEOUT_SECONDS,
     MAX_COMPRESSION_CACHE_SESSIONS,
     RETRYABLE_OVERLOAD_STATUSES,
+    RequestWriteTrace,
     _setup_file_logging,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
@@ -166,6 +177,7 @@ from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
 # Data models (extracted to headroom/proxy/models.py for maintainability)
 from headroom.proxy.model_router import ModelRouter, ModelRouterConfig
 from headroom.proxy.models import (
+    PROXY_CONFIG_SECRET_FIELDS,
     ProxyConfig,
     default_periodic_malloc_trim,
 )
@@ -190,6 +202,10 @@ from headroom.proxy.project_context import (
 )
 from headroom.proxy.project_policy import split_project_path
 from headroom.proxy.prometheus_metrics import PrometheusMetrics
+from headroom.proxy.query_log_policy import (
+    install_access_log_query_filter,
+    redact_query_string_for_log,
+)
 from headroom.proxy.rate_limiter import TokenBucketRateLimiter
 from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
@@ -203,6 +219,14 @@ from headroom.proxy.ssl_context import (
 from headroom.proxy.tcp_keepalive import install_tcp_keepalive
 from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
 from headroom.proxy.upstream_pinning import install_upstream_pinning
+from headroom.proxy.upstream_watchdog import (
+    DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
+    SHUTDOWN_CLOSE_TIMEOUT_SECONDS,
+    UpstreamClientGeneration,
+    UpstreamClientRetirer,
+    close_upstream_client,
+    install_upstream_watchdog,
+)
 from headroom.proxy.warmup import WarmupRegistry
 from headroom.proxy.workspace_registry import resolve_registered_cwd
 from headroom.proxy.ws_session_registry import WebSocketSessionRegistry
@@ -215,6 +239,7 @@ from headroom.subscription.tracker import (
 )
 from headroom.telemetry import get_telemetry_collector
 from headroom.telemetry.beacon import beacon_off_reason, is_beacon_enabled, is_telemetry_enabled
+from headroom.telemetry.session import record_client_version
 from headroom.telemetry.toin import get_toin
 from headroom.transforms import (
     CacheAligner,
@@ -494,13 +519,27 @@ def _build_agent_usage_summary(
 # PyTorch is optional in headroom; the warning is not actionable for operators.
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-)
+# One record per line on stderr too (container logs): a line break in a
+# request-derived value must not start a forged record. basicConfig is a no-op
+# when the host process configured the root logger already.
+_stderr_handler = logging.StreamHandler()
+_stderr_handler.setFormatter(SingleLineFormatter(LOG_FORMAT))
+logging.basicConfig(level=logging.INFO, handlers=[_stderr_handler])
 logger = logging.getLogger("headroom.proxy")
 
 # Liveness/readiness probe routes: auth-exempt, and logged at DEBUG.
 _HEALTH_PROBE_PATHS = frozenset({"/health", "/livez", "/readyz"})
+_in_readiness_probe: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "headroom_readiness_probe", default=False
+)
+
+
+def _filter_httpx_probe_log(record: logging.LogRecord) -> bool:
+    # Use the probe's sanitized diagnostics in place of HTTPX request logs.
+    return record.levelno != logging.INFO or not _in_readiness_probe.get()
+
+
+logging.getLogger("httpx").addFilter(_filter_httpx_probe_log)
 
 
 def _output_reduction_payload(shaper_active: bool, est: Any = None) -> dict[str, Any]:
@@ -600,6 +639,9 @@ class CompressionQuarantinedError(asyncio.TimeoutError):
 
 
 _MULTI_WORKER_CONFIG_ENV = "HEADROOM_PROXY_CONFIG_JSON"
+# The workers' copy of the config's credentials travels in an owner-only file,
+# not in the environment every child process inherits; this names the file.
+_MULTI_WORKER_SECRETS_ENV = "HEADROOM_PROXY_CONFIG_SECRETS_FILE"
 
 
 def _save_prefix_state_on_exit_signal(store: Any, path: str) -> Callable[[], None]:
@@ -679,6 +721,9 @@ _RUST_CORE_REQUIRED_ENV = "HEADROOM_REQUIRE_RUST_CORE"
 # treat this as a deliberate configuration failure rather than a crash, so
 # they won't restart-loop on a broken deployment.
 _EXIT_CONFIG = 78
+
+# Hard bound on one /readyz upstream probe, waiting for the probe lock included.
+READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS = 10.0
 
 
 def _check_rust_core() -> tuple[str, str | None]:
@@ -863,6 +908,64 @@ from headroom.proxy.handlers import (  # noqa: E402
     OpenAIHandlerMixin,
     StreamingMixin,
 )
+from headroom.proxy.handlers.openai import (  # noqa: E402
+    _is_allowed_websocket_origin,
+    _is_loopback_ws_origin,
+    _normalize_origin,
+)
+
+
+def _is_cors_listed_origin(origin: str) -> bool:
+    """True when ``origin`` is listed in HEADROOM_CORS_ORIGINS (``*`` lists nothing)."""
+    normalized = _normalize_origin(origin)
+    if normalized is None:
+        return False
+    listed = (
+        _normalize_origin(entry.strip())
+        for entry in os.environ.get("HEADROOM_CORS_ORIGINS", "").split(",")
+        if entry.strip() and entry.strip() != "*"
+    )
+    return normalized in listed
+
+
+def _is_refused_browser_request(request: Request) -> bool:
+    """Return True for a browser request from a page the proxy does not trust.
+
+    The proxy adds operator credentials (extra headers, the Copilot token,
+    provider env keys) to what it forwards, and loopback callers skip the
+    proxy token, so a page open in the user's browser must not be able to
+    drive it with a "simple" request (``text/plain`` body, no preflight).
+
+    Requests without ``Origin`` (CLI tools, SDKs, coding agents) pass. With
+    ``Origin``, these pass: loopback pages (the dashboard), the origins the
+    WebSocket routes accept (``HEADROOM_WS_ORIGINS`` / ``HEADROOM_CORS_ORIGINS``),
+    and, for a non-loopback peer, a page served from this proxy's own address
+    (a remote dashboard). A loopback peer gets no same-origin pass: there a
+    non-loopback Host means a page's hostname was pointed at 127.0.0.1.
+    A cross-site subresource load (``<img>``, ``<script>``) carries no
+    ``Origin`` on GET, so ``Sec-Fetch-Site: cross-site`` is refused too, except
+    for a top-level navigation.
+    """
+    headers = request.headers
+    origin = headers.get("origin")
+    if origin:
+        if (
+            _is_loopback_ws_origin(origin)
+            or _is_allowed_websocket_origin(dict(headers))
+            or _is_cors_listed_origin(origin)
+        ):
+            return False
+        client = getattr(request, "client", None)
+        peer = getattr(client, "host", None) if client is not None else None
+        host_header = headers.get("host")
+        return (
+            is_loopback_host(peer)
+            or not host_header
+            or not _request_has_same_origin_or_no_provenance(request, host_header)
+        )
+    fetch_site = (headers.get("sec-fetch-site") or "").lower()
+    fetch_mode = (headers.get("sec-fetch-mode") or "").lower()
+    return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
 def _apply_stateless_persistence(config: ProxyConfig) -> None:
@@ -1355,6 +1458,11 @@ class HeadroomProxy(
         # HTTP/1.1-only client for ChatGPT passthrough (Cloudflare challenges
         # our HTTP/2 fingerprint on its sensitive account endpoints).
         self.http_client_h1: httpx.AsyncClient | None = None
+        # The clients' generation; the watchdog recycles them once per generation.
+        self._upstream_generation: UpstreamClientGeneration | None = None
+        self._upstream_retirer = UpstreamClientRetirer()
+        self._upstream_http2 = False
+        self._upstream_client_kwargs: dict[str, Any] = {}
         self._shutdown_event: asyncio.Event | None = None
 
         # Shared cold-start warmup registry (populated by startup()).
@@ -2243,19 +2351,9 @@ class HeadroomProxy(
         # network. Operator-configured upstreams have no pin and are untouched,
         # so trust_env, limits, HTTP/2 and connection reuse are unchanged.
         # Keepalive goes on first: pinning hides proxy pools behind a wrapper.
-        _keepalive = self.config.upstream_tcp_keepalive_seconds
-        self.http_client = install_upstream_pinning(
-            install_tcp_keepalive(httpx.AsyncClient(http2=_http2, **_client_kwargs), _keepalive)
-        )
-        # Reuse the primary client when HTTP/2 is already off; otherwise keep a
-        # dedicated HTTP/1.1 client for ChatGPT passthrough.
-        self.http_client_h1 = (
-            self.http_client
-            if not _http2
-            else install_upstream_pinning(
-                install_tcp_keepalive(httpx.AsyncClient(http2=False, **_client_kwargs), _keepalive)
-            )
-        )
+        self._upstream_http2 = _http2
+        self._upstream_client_kwargs = _client_kwargs
+        self._install_upstream_clients()
         logger.info("Headroom Proxy started (version %s)", __version__)
         logger.info(f"Optimization: {'ENABLED' if self.config.optimize else 'DISABLED'}")
         self.config.mode = normalize_proxy_mode(self.config.mode)
@@ -2563,6 +2661,64 @@ class HeadroomProxy(
             },
         )
 
+    def _new_upstream_client(self, *, http2: bool) -> httpx.AsyncClient:
+        """One shared upstream client: keepalive, then pinning (see startup)."""
+        return install_upstream_pinning(
+            install_tcp_keepalive(
+                httpx.AsyncClient(http2=http2, **self._upstream_client_kwargs),
+                self.config.upstream_tcp_keepalive_seconds,
+            )
+        )
+
+    def _install_upstream_clients(self) -> None:
+        """Build a new generation of the shared clients under the watchdog."""
+        previous = self._upstream_generation
+        generation = UpstreamClientGeneration(0 if previous is None else previous.number + 1)
+        deadline = float(getattr(self.config, "upstream_watchdog_seconds", 0) or 0)
+
+        def build(http2: bool) -> httpx.AsyncClient:
+            return install_upstream_watchdog(
+                self._new_upstream_client(http2=http2),
+                send_deadline=deadline,
+                generation=generation,
+                on_send_timeout=self._recycle_upstream_clients,
+            )
+
+        primary = build(self._upstream_http2)
+        # Reuse the primary client when HTTP/2 is already off; otherwise keep a
+        # dedicated HTTP/1.1 client for ChatGPT passthrough.
+        h1 = primary if not self._upstream_http2 else build(False)
+        self._upstream_generation = generation
+        self.http_client = primary
+        self.http_client_h1 = h1
+
+    def _recycle_upstream_clients(self, generation: UpstreamClientGeneration) -> None:
+        """Swap in fresh clients after a send-phase watchdog expiry.
+
+        Runs synchronously on the event loop, so the generation check and the
+        swap are atomic: of many requests timing out together, the first swaps
+        and the rest find their generation already retired. The old clients
+        close in the background once their open streams drain.
+        """
+        if generation is not self._upstream_generation or self.http_client is None:
+            return
+        old_clients = [self.http_client]
+        if self.http_client_h1 is not None and self.http_client_h1 is not self.http_client:
+            old_clients.append(self.http_client_h1)
+        try:
+            self._install_upstream_clients()
+        except Exception:
+            logger.exception("Upstream watchdog: could not build replacement clients")
+            return
+        logger.warning(
+            "Upstream watchdog: replaced upstream clients (generation %d -> %d); "
+            "%d request(s) still open on the old ones",
+            generation.number,
+            generation.number + 1,
+            generation.in_flight,
+        )
+        self._upstream_retirer.retire(old_clients, generation)
+
     async def shutdown(self):
         """Cleanup async resources."""
         self._get_shutdown_event().set()
@@ -2572,11 +2728,12 @@ class HeadroomProxy(
         if self._undo_exit_signal_save is not None:
             self._undo_exit_signal_save()
             self._undo_exit_signal_save = None
+        await self._upstream_retirer.shutdown()
         if self.http_client_h1 and self.http_client_h1 is not self.http_client:
-            await self.http_client_h1.aclose()
+            await close_upstream_client(self.http_client_h1, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
         self.http_client_h1 = None
         if self.http_client:
-            await self.http_client.aclose()
+            await close_upstream_client(self.http_client, timeout=SHUTDOWN_CLOSE_TIMEOUT_SECONDS)
             self.http_client = None
 
         if self.memory_handler and hasattr(self.memory_handler, "close"):
@@ -2802,13 +2959,18 @@ class HeadroomProxy(
 
         from headroom.proxy.handlers.openai import prefers_http1_passthrough
 
-        req_client = (
-            getattr(self, "http_client_h1", None) or self.http_client
-            if prefers_http1_passthrough(url)
-            else self.http_client
-        )
+        prefers_h1 = prefers_http1_passthrough(url)
 
         for attempt in range(self.config.retry_max_attempts):
+            # Resolved per attempt: a watchdog expiry may have swapped the
+            # clients, and the retry belongs on the fresh one.
+            req_client = (
+                getattr(self, "http_client_h1", None) or self.http_client
+                if prefers_h1
+                else self.http_client
+            )
+            request_trace = RequestWriteTrace()
+            post_kwargs["extensions"] = {"trace": request_trace}
             try:
                 if stream:
                     # For streaming, we return early - retry happens at higher level
@@ -2874,10 +3036,16 @@ class HeadroomProxy(
             # HTTP/2 `StreamReset`) that a poisoned shared h2 connection raises on
             # every in-flight request. Retrying drops the bad connection and
             # re-sends on a fresh one instead of collapsing to a 502. (#1639)
-            except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            # A raw ssl.SSLError escapes httpx's TransportError mapping; it is
+            # retried only if the request write failed (RequestWriteTrace).
+            except (httpx.TransportError, httpx.HTTPStatusError, ssl.SSLError) as e:
                 last_error = e
 
-                if not self.config.retry_enabled or attempt >= self.config.retry_max_attempts - 1:
+                if (
+                    not self.config.retry_enabled
+                    or attempt >= self.config.retry_max_attempts - 1
+                    or request_trace.forbids_retry(e)
+                ):
                     # On exhaustion, preserve the upstream 5xx status (e.g. 503
                     # Service Unavailable, 500, 502, 504) so the client can apply
                     # its own retry/backoff. Collapsing every exhausted 5xx into a
@@ -2980,7 +3148,7 @@ def _register_memory_components(proxy: HeadroomProxy, tracker: MemoryTracker) ->
     # registered when the memory system is initialized with specific backends.
 
 
-def _request_is_loopback(request: Request) -> bool:
+def _request_is_loopback(request: Request, *, allow_gateway_peer: bool = True) -> bool:
     """Return True iff the caller is on loopback by *both* peer IP and Host header.
 
     Mirrors the two-gate check in :func:`loopback_guard.require_loopback`
@@ -2989,6 +3157,9 @@ def _request_is_loopback(request: Request) -> bool:
     payload — serving sensitive sub-blocks (upstream URLs, per-request logs)
     only to loopback callers — rather than 404ing network callers that still
     have a legitimate use for the non-sensitive aggregate fields.
+
+    ``allow_gateway_peer=False`` drops the trusted-gateway-CIDR equivalence
+    below, for callers (settings writes) that need a genuine loopback peer.
     """
     from headroom.proxy.loopback_guard import is_loopback_host, is_loopback_host_header
 
@@ -3006,6 +3177,8 @@ def _request_is_loopback(request: Request) -> bool:
     # Genuine loopback peer (native run, or curl inside the container).
     if is_loopback_host(client_host):
         return True
+    if not allow_gateway_peer:
+        return False
 
     # Containerized dashboards: when Headroom runs in a bridge-network
     # container, a browser on the host reaches it via the container's
@@ -3026,9 +3199,11 @@ def _request_is_loopback(request: Request) -> bool:
 def _request_can_view_dashboard_metadata(
     request: Request,
     trusted_dashboard_client_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    *,
+    allow_gateway_peer: bool = True,
 ) -> bool:
     """Authorize sensitive ``/stats`` metadata without widening admin access."""
-    if _request_is_loopback(request):
+    if _request_is_loopback(request, allow_gateway_peer=allow_gateway_peer):
         return True
 
     from headroom.proxy.forwarded_headers import peer_is_trusted_gateway, resolve_client_ip
@@ -3465,6 +3640,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # the port must be known first, and it is always present (``port`` defaults
     # to 8787), so this is accepted.
     config = config or ProxyConfig()
+
+    # Every process that serves the app (each --workers N worker builds its
+    # own) keeps query values out of uvicorn's access log.
+    install_access_log_query_filter()
 
     # Always-on file logging to ~/.headroom/logs/ for `headroom perf` analysis.
     # Installed here (not at module import) so importing headroom.proxy.server
@@ -4234,9 +4413,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     def _upstream_target_url() -> str:
         """Return the primary upstream base URL to probe."""
-        # Use the resolved API target from the provider runtime so we respect
-        # any overrides set by ProxyConfig.anthropic_api_url / env vars.
-        return proxy.provider_runtime.api_targets.anthropic
+        overrides = config.provider_api_overrides
+        targets = proxy.provider_runtime.api_targets
+        # An OpenAI-compatible gateway may be the only configured upstream.
+        if overrides.openai and not overrides.anthropic:
+            return targets.openai
+        return targets.anthropic
 
     async def _check_upstream() -> None:
         """Probe the upstream API endpoint and update the cached result.
@@ -4257,18 +4439,33 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if now < _upstream_check_cache["expires_at"]:
             return
 
+        # One deadline over the lock wait and the probe: the HEAD's own
+        # timeout does not bound httpcore's internal waits, and a probe stuck
+        # there would otherwise hold the lock and queue every later /readyz.
+        try:
+            async with asyncio.timeout(READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS):
+                await _probe_upstream_locked()
+        except TimeoutError:
+            _upstream_check_cache["ok"] = False
+            _upstream_check_cache["error"] = (
+                f"upstream check did not finish within {READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS:g}s"
+            )
+            _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
+
+    async def _probe_upstream_locked() -> None:
         async with _upstream_check_lock:
             # Re-check inside the lock to handle concurrent waiters.
             if time.monotonic() < _upstream_check_cache["expires_at"]:
                 return
             url = _upstream_target_url()
-            _upstream_check_cache["url"] = url
+            _upstream_check_cache["url"] = redact_url(url, allow_content=False)
             client = proxy.http_client
             if client is None:
                 _upstream_check_cache["ok"] = False
                 _upstream_check_cache["error"] = "proxy client not initialised"
                 _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
                 return
+            probe_token = _in_readiness_probe.set(True)
             try:
                 resp = await client.head(url, timeout=5.0)
                 # Any HTTP response (even 4xx/5xx) means TLS+TCP worked.
@@ -4277,7 +4474,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _upstream_check_cache["error"] = None
             except Exception as exc:  # noqa: BLE001
                 _upstream_check_cache["ok"] = False
-                _upstream_check_cache["error"] = str(exc)
+                _upstream_check_cache["error"] = type(exc).__name__
+            finally:
+                _in_readiness_probe.reset(probe_token)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     # CORS: scoped to localhost by default. The old wildcard origin combined
@@ -4371,7 +4570,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             inbound_id,
             method,
             path,
-            query,
+            redact_query_string_for_log(query),
             client_addr,
             request.headers.get("content-length", ""),
             json.dumps(safe_headers, ensure_ascii=False, default=str),
@@ -4383,6 +4582,17 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     proxy.metrics.record_stack(stack)
                 except Exception:
                     logger.debug("record_stack failed", exc_info=True)
+        if method == "POST":
+            # The harness's own release, for the anonymous beacon. Every route,
+            # not only /v1/: Gemini, Bedrock and ChatGPT-auth Codex live
+            # elsewhere. Only the middleware sees the User-Agent; nothing but a
+            # known harness name and a numeric version leaves this call.
+            try:
+                harness = client_version_from_user_agent(headers.get("user-agent", ""))
+                if harness:
+                    record_client_version(*harness)
+            except Exception:
+                logger.debug("record_client_version failed", exc_info=True)
         try:
             response = await call_next(request)
         except asyncio.CancelledError:
@@ -4475,6 +4685,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     from headroom.proxy.bind_policy import enforce_bind_policy
 
     _bind_decision = enforce_bind_policy(getattr(config, "host", None), _proxy_token)
+    # Whether a caller from the container bridge gateway may be taken for the
+    # host on the loopback-or-gateway routes (/debug/memory, /v1/compress,
+    # /v1/usage). The gateway address alone cannot tell the host from a peer
+    # container (#4794): trust it only when the gate makes every non-loopback
+    # caller present the token, or the operator acknowledged the open bind,
+    # which is documented to mean a publication on host loopback only.
+    app.state.container_gateway_vouched = bool(_proxy_token) or _bind_decision.acknowledged
 
     def _apply_security_headers(response) -> None:
         # setdefault: never clobber a header an upstream/handler already set.
@@ -4522,6 +4739,26 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def _security_gate(request, call_next):
+        # 0) Browser provenance. Runs before the token check because loopback
+        #    callers skip that check, and a page in the user's browser reaches
+        #    the proxy as a loopback caller.
+        if _is_refused_browser_request(request):
+            logger.warning(
+                "event=proxy_browser_origin_rejected method=%s path=%s origin=%s",
+                request.method,
+                _auth_rejection_path(request.url.path),
+                _auth_rejection_path(request.headers.get("origin") or "-"),
+            )
+            rejection = JSONResponse(
+                status_code=403,
+                content={
+                    "error": "cross-origin request rejected",
+                    "hint": "add this page's origin to HEADROOM_WS_ORIGINS to allow it",
+                },
+            )
+            _apply_security_headers(rejection)
+            return rejection
+
         # 1) Optional inbound auth. When a token is configured, require it on
         #    non-loopback requests; loopback callers and health probes are
         #    exempt. Loopback is the same trust boundary the admin/debug
@@ -4662,6 +4899,17 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if not _request_can_view_dashboard_metadata(request, trusted_dashboard_client_cidrs):
             raise HTTPException(status_code=404)
 
+    def _require_loopback_or_trusted_dashboard_client_for_write(request: Request) -> None:
+        """Like the read guard, but a trusted-gateway peer is not loopback.
+
+        The gateway-CIDR equivalence exists for read-only dashboard views; it
+        must not confer settings writes (nor /settings/apply's restart).
+        """
+        if not _request_can_view_dashboard_metadata(
+            request, trusted_dashboard_client_cidrs, allow_gateway_peer=False
+        ):
+            raise HTTPException(status_code=404)
+
     def _authenticated_at_gate(request: Request) -> bool:
         """True when the security gate verified this request's proxy token.
 
@@ -4753,7 +5001,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         already an IP-literal-Host, CIDR-trusted dashboard client. Loopback
         callers keep the stricter loopback-only origin check unchanged.
         """
-        if not _request_is_loopback(request):
+        if not _request_is_loopback(request, allow_gateway_peer=False):
             origin = request.headers.get("origin")
             host_header = request.headers.get("host")
             if (
@@ -4761,7 +5009,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 and origin != "null"
                 and host_header
                 and _request_has_same_origin_or_no_provenance(request, host_header)
-                and _request_can_view_dashboard_metadata(request, trusted_dashboard_client_cidrs)
+                and _request_can_view_dashboard_metadata(
+                    request, trusted_dashboard_client_cidrs, allow_gateway_peer=False
+                )
             ):
                 return
         _require_same_origin(request)
@@ -4980,7 +5230,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     @app.post(
         "/settings",
         dependencies=[
-            Depends(_require_loopback_or_trusted_dashboard_client),
+            Depends(_require_loopback_or_trusted_dashboard_client_for_write),
             Depends(_require_same_origin_or_trusted_dashboard_client),
         ],
     )
@@ -5030,7 +5280,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     @app.post(
         "/settings/apply",
         dependencies=[
-            Depends(_require_loopback_or_trusted_dashboard_client),
+            Depends(_require_loopback_or_trusted_dashboard_client_for_write),
             Depends(_require_same_origin_or_trusted_dashboard_client),
         ],
     )
@@ -5888,11 +6138,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         snapshot to avoid rebuilding the full payload on every UI poll.
 
         ``recent_requests`` / ``request_logs`` (per-request ids, providers,
-        models, errors) and ``config`` (backend + savings profile) are embedded
-        only for callers :func:`_request_can_view_stats_metadata` admits:
-        loopback (the local dashboard), a trusted dashboard CIDR peer, or a
-        caller that passed the proxy token check. Other network callers still
-        get the aggregate counters but never the per-request metadata.
+        models, errors), ``config`` (backend + savings profile), per-project
+        savings and the provider quota sections are embedded only for callers
+        :func:`_request_can_view_stats_metadata` admits: loopback (the local
+        dashboard), a trusted dashboard CIDR peer, or a caller that passed the
+        proxy token check. Other network callers still get the aggregate
+        counters but never the per-request metadata.
         """
         include_sensitive = _request_can_view_stats_metadata(
             request,
@@ -5912,6 +6163,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # _build_stats_payload bakes these in; strip for network callers.
             payload.pop("recent_requests", None)
             payload.pop("request_logs", None)
+            # Same fields /stats-lifetime and /quota withhold from this caller.
+            # Rebuild the nested dicts: the cached snapshot is shared.
+            for tracker in get_quota_registry().trackers:
+                payload.pop(tracker.key, None)
+            for section, key in (("savings", "per_project"), ("persistent_savings", "projects")):
+                nested = payload.get(section)
+                if isinstance(nested, dict):
+                    payload[section] = {k: v for k, v in nested.items() if k != key}
         return payload
 
     @app.get("/stats-lifetime")
@@ -5980,8 +6239,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         Returns empty list if log_full_messages is disabled (messages are not stored).
         """
-        if limit > 100:
-            limit = 100
+        # Clamp both ends: limit<=0 would otherwise slice the whole log.
+        limit = max(1, min(limit, 100))
 
         transformations = []
         log_full_messages = proxy.config.log_full_messages if proxy else False
@@ -6715,13 +6974,55 @@ def _settings_runtime_values(config: ProxyConfig) -> dict[str, Any]:
     return values
 
 
+def _write_worker_secrets(payload: dict[str, Any]) -> Path | None:
+    """Move the credential fields out of ``payload`` into an owner-only file.
+
+    Returns the file's path, or None when the config holds no credential.
+    """
+    secrets = {name: payload.pop(name) for name in PROXY_CONFIG_SECRET_FIELDS if payload.get(name)}
+    if not secrets:
+        return None
+    # mkstemp creates the file with mode 0600.
+    fd, raw_path = tempfile.mkstemp(prefix="headroom-proxy-config-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(secrets, fh)
+    return Path(raw_path)
+
+
+def _read_worker_secrets() -> dict[str, Any]:
+    """Read the credentials the parent wrote for this worker.
+
+    Raises instead of returning nothing when the file is named but unreadable:
+    a worker that fell back to env defaults would come up without the proxy
+    token while still bound to the parent's host.
+    """
+    path = os.environ.get(_MULTI_WORKER_SECRETS_ENV)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            values = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError(
+            f"Worker cannot read its credentials file {path!r} ({type(exc).__name__}). "
+            "The parent proxy writes it at startup and removes it on exit; restart the proxy."
+        ) from exc
+    if not isinstance(values, dict):
+        raise ConfigurationError(
+            f"Worker credentials file {path!r} does not hold a JSON object; restart the proxy."
+        )
+    return values
+
+
 def _proxy_config_from_env() -> ProxyConfig:
     raw_config = os.environ.get(_MULTI_WORKER_CONFIG_ENV)
     if raw_config:
+        worker_secrets = _read_worker_secrets()
         try:
             values = json.loads(raw_config)
             if not isinstance(values, dict):
                 raise TypeError("proxy config JSON must be an object")
+            values.update(worker_secrets)
             if "_rollout_snapshot" in values:
                 rollout_value = values.pop("_rollout_snapshot")
                 from headroom.rollout import RolloutSnapshot
@@ -6759,11 +7060,23 @@ def _proxy_config_from_env() -> ProxyConfig:
             30,
             min_value=0,
         ),
+        upstream_watchdog_seconds=_get_env_int(
+            "HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+            DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
+            min_value=0,
+        ),
         buffered_ccr_grace_seconds=_get_env_float(
             "HEADROOM_BUFFERED_CCR_GRACE_SECONDS",
             DEFAULT_BUFFERED_CCR_GRACE_SECONDS,
         ),
         ccr_buffered_chat_streaming=_get_env_bool("HEADROOM_CCR_BUFFERED_CHAT_STREAMING", False),
+        ccr_inject_system_instructions=(
+            False
+            if (
+                _get_env_bool("HEADROOM_NO_CCR", False) or _get_env_bool("HEADROOM_LOSSLESS", False)
+            )
+            else _get_env_bool("HEADROOM_CCR_INJECT_SYSTEM_INSTRUCTIONS", False)
+        ),
         vertex_api_url=os.environ.get("VERTEX_TARGET_API_URL"),
         omlx_target_api_url=resolve_omlx_target_api_url(environ=os.environ),
         backend=_get_env_str("HEADROOM_BACKEND", "anthropic"),
@@ -6995,67 +7308,82 @@ def run_server(
 
     app_target: Any
     uvicorn_kwargs: dict[str, Any] = {}
+    worker_secrets_path: Path | None = None
+    # Worker hand-off variables as they were before this run, restored on exit
+    # so a later run in the same process starts from the same state.
+    prior_worker_env = {
+        name: os.environ.get(name) for name in (_MULTI_WORKER_CONFIG_ENV, _MULTI_WORKER_SECRETS_ENV)
+    }
     if sys.platform == "win32":
         _configure_windows_uvicorn_loop(uvicorn_kwargs)
-    if workers > 1:
-        # CompressionCache and PrefixTracker are always per-worker instance vars.
-        # Python CompressionStore defaults to InMemoryBackend (per-process), so
-        # CCR markers written on worker A are invisible to worker B unless a
-        # cross-worker backend is configured via HEADROOM_CCR_BACKEND.
-        # See RUST_DEV.md -> "Multi-worker deployment -- CCR fragmentation".
-        if os.environ.get("HEADROOM_CCR_BACKEND", "").strip():
-            logger.warning(
-                "Headroom is running with workers=%d. Compression cache, "
-                "prefix tracker, TOIN state, and CostTracker are all per-process; "
-                "multi-worker deployments produce avoidable cache busts and an "
-                "unstable dashboard 'Proxy $ Saved' hero tile (each /stats poll "
-                "hits a different worker's partial total) when sessions land on "
-                "different workers. Run --workers 1 or place a sticky-session load "
-                "balancer in front of multiple --workers 1 processes. "
-                "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
-                workers,
-            )
-        else:
-            logger.warning(
-                "Headroom is running with workers=%d. The in-memory CCR store, "
-                "compression cache (incl. off-path background compression), prefix "
-                "tracker, TOIN state, and CostTracker are all "
-                "per-process; multi-worker deployments produce silent CCR retrieval "
-                "failures, avoidable cache busts, and an unstable dashboard 'Proxy $ Saved' "
-                "hero tile (each /stats poll hits a different worker's partial total) when "
-                "sessions land on different workers. Set HEADROOM_CCR_BACKEND=sqlite for a "
-                "persistent cross-worker CCR store, run --workers 1, or place a "
-                "sticky-session load balancer in front of multiple --workers 1 processes. "
-                "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
-                workers,
-            )
-        os.environ[_MULTI_WORKER_CONFIG_ENV] = json.dumps(_proxy_config_payload(config))
-        app_target = "headroom.proxy.server:create_app_from_env"
-        uvicorn_kwargs["factory"] = True
-    else:
-        app_target = create_app(config)
-
-    # "warning" keeps the default terminal quiet (uvicorn's access log is one line
-    # per request). It was previously hardcoded, which left deployed proxies with
-    # no way to turn request logging on: operators diagnosing a production
-    # incident could not see uvicorn's view of the traffic at all, with no env var
-    # and no CLI flag to change it. Overridable now; the default is unchanged.
-    uvicorn_log_level = _resolve_uvicorn_log_level()
-
-    # Bind target: a Unix socket when one is configured, otherwise host:port.
-    # uvicorn treats `uds` and `host`/`port` as alternatives, so they are built
-    # here rather than passed together.
-    bind_kwargs: dict[str, Any]
     uds_path: Path | None = None
-    if config.uds:
-        from headroom.proxy.uds import prepare_uds_path
-
-        uds_path = prepare_uds_path(config.uds)
-        bind_kwargs = {"uds": str(uds_path)}
-    else:
-        bind_kwargs = {"host": config.host, "port": config.port}
-
+    # Everything from here runs under the cleanup below: once the worker
+    # secrets file exists, any startup failure (a bad --uds path, for
+    # example) must still delete it and restore the hand-off variables.
     try:
+        if workers > 1:
+            # CompressionCache and PrefixTracker are always per-worker instance vars.
+            # Python CompressionStore defaults to InMemoryBackend (per-process), so
+            # CCR markers written on worker A are invisible to worker B unless a
+            # cross-worker backend is configured via HEADROOM_CCR_BACKEND.
+            # See RUST_DEV.md -> "Multi-worker deployment -- CCR fragmentation".
+            if os.environ.get("HEADROOM_CCR_BACKEND", "").strip():
+                logger.warning(
+                    "Headroom is running with workers=%d. Compression cache, "
+                    "prefix tracker, TOIN state, and CostTracker are all per-process; "
+                    "multi-worker deployments produce avoidable cache busts and an "
+                    "unstable dashboard 'Proxy $ Saved' hero tile (each /stats poll "
+                    "hits a different worker's partial total) when sessions land on "
+                    "different workers. Run --workers 1 or place a sticky-session load "
+                    "balancer in front of multiple --workers 1 processes. "
+                    "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
+                    workers,
+                )
+            else:
+                logger.warning(
+                    "Headroom is running with workers=%d. The in-memory CCR store, "
+                    "compression cache (incl. off-path background compression), prefix "
+                    "tracker, TOIN state, and CostTracker are all "
+                    "per-process; multi-worker deployments produce silent CCR retrieval "
+                    "failures, avoidable cache busts, and an unstable dashboard 'Proxy $ Saved' "
+                    "hero tile (each /stats poll hits a different worker's partial total) when "
+                    "sessions land on different workers. Set HEADROOM_CCR_BACKEND=sqlite for a "
+                    "persistent cross-worker CCR store, run --workers 1, or place a "
+                    "sticky-session load balancer in front of multiple --workers 1 processes. "
+                    "See RUST_DEV.md -> 'Multi-worker deployment -- CCR fragmentation'.",
+                    workers,
+                )
+            worker_config = _proxy_config_payload(config)
+            worker_secrets_path = _write_worker_secrets(worker_config)
+            # A path left by an earlier run in this process names a deleted file.
+            os.environ.pop(_MULTI_WORKER_SECRETS_ENV, None)
+            if worker_secrets_path is not None:
+                os.environ[_MULTI_WORKER_SECRETS_ENV] = str(worker_secrets_path)
+            os.environ[_MULTI_WORKER_CONFIG_ENV] = json.dumps(worker_config)
+            app_target = "headroom.proxy.server:create_app_from_env"
+            uvicorn_kwargs["factory"] = True
+        else:
+            app_target = create_app(config)
+
+        # "warning" keeps the default terminal quiet (uvicorn's access log is one line
+        # per request). It was previously hardcoded, which left deployed proxies with
+        # no way to turn request logging on: operators diagnosing a production
+        # incident could not see uvicorn's view of the traffic at all, with no env var
+        # and no CLI flag to change it. Overridable now; the default is unchanged.
+        uvicorn_log_level = _resolve_uvicorn_log_level()
+
+        # Bind target: a Unix socket when one is configured, otherwise host:port.
+        # uvicorn treats `uds` and `host`/`port` as alternatives, so they are built
+        # here rather than passed together.
+        bind_kwargs: dict[str, Any]
+        if config.uds:
+            from headroom.proxy.uds import prepare_uds_path
+
+            uds_path = prepare_uds_path(config.uds)
+            bind_kwargs = {"uds": str(uds_path)}
+        else:
+            bind_kwargs = {"host": config.host, "port": config.port}
+
         _run_uvicorn(
             app_target,
             bind_kwargs,
@@ -7069,6 +7397,14 @@ def run_server(
             from headroom.proxy.uds import remove_uds_path
 
             remove_uds_path(uds_path)
+        if worker_secrets_path is not None:
+            worker_secrets_path.unlink(missing_ok=True)
+        if workers > 1:
+            for name, value in prior_worker_env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def _run_uvicorn(
@@ -7080,10 +7416,15 @@ def _run_uvicorn(
     uvicorn_kwargs: dict[str, Any],
 ) -> None:
     """Hand off to uvicorn. Split out so the bind target stays testable."""
+    from headroom.proxy.uvicorn_logging import uvicorn_log_config
+
     uvicorn.run(
         app_target,
         **bind_kwargs,
         log_level=log_level,
+        # uvicorn's own loggers do not propagate to the proxy's handlers, so
+        # they get the same one-record-per-line formatting here.
+        log_config=uvicorn_log_config(),
         workers=workers if workers > 1 else None,  # None = single process (default)
         limit_concurrency=limit_concurrency,
         # Defense-in-depth: the loopback guard for /debug/* endpoints trusts
@@ -7602,6 +7943,11 @@ if __name__ == "__main__":
         upstream_tcp_keepalive_seconds=_get_env_int(
             "HEADROOM_UPSTREAM_TCP_KEEPALIVE_SECONDS",
             30,
+            min_value=0,
+        ),
+        upstream_watchdog_seconds=_get_env_int(
+            "HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+            DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
             min_value=0,
         ),
         vertex_api_url=_get_env_str("VERTEX_TARGET_API_URL", args.vertex_api_url),

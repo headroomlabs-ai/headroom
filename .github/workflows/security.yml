@@ -167,7 +167,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install cargo-audit + cargo-deny
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-audit,cargo-deny
 
@@ -205,8 +205,12 @@ jobs:
       # advisory is accepted only at its listed path, only while the lock has
       # that exact version there as a bundled copy, and only until `expires`.
       # Any other finding fails, and so does an entry that no longer matches.
+      # The maintainer-approved tooling tar exception below is additionally
+      # bound to its two directories, exact package/version, and Dec 15 cutoff.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
+        env:
+          AUDIT_DIRECTORY: ${{ matrix.directory }}
         run: |
           if [ ! -f npm-audit-exceptions.json ]; then
             npm audit --package-lock-only --audit-level=low
@@ -217,6 +221,7 @@ jobs:
           python3 - "$RUNNER_TEMP/audit.json" <<'PY'
           import datetime
           import json
+          import os
           import sys
 
           exceptions = json.load(open("npm-audit-exceptions.json"))
@@ -224,6 +229,8 @@ jobs:
               sys.exit(f"npm-audit-exceptions.json expired on {exceptions['expires']}: recheck upstream.")
           allowed = exceptions["advisories"]  # {advisory: {lock path: bundled version}}
           locked = json.load(open("package-lock.json"))["packages"]
+          package = json.load(open("package.json"))
+          directory = os.environ.get("AUDIT_DIRECTORY", "")
           vulns = json.load(open(sys.argv[1])).get("vulnerabilities", {})
           seen, unexpected = set(), []
           for name, vuln in vulns.items():
@@ -238,7 +245,19 @@ jobs:
                   for node in vuln["nodes"]:
                       entry = locked.get(node, {})
                       pinned = allowed.get(advisory, {}).get(node)
-                      if pinned and entry.get("version") == pinned and entry.get("inBundle"):
+                      tooling_tar = (
+                          advisory == "GHSA-25mm-r35j-6hgm"
+                          and node == "node_modules/tar"
+                          and pinned == "7.5.22"
+                          and exceptions["expires"] <= "2026-12-15"
+                          and (
+                              (directory == "plugins/opencode" and entry.get("dev") is True)
+                              or (directory == "e2e/wrap/tools"
+                                  and package.get("private") is True
+                                  and package.get("name") == "headroom-wrap-e2e-tools")
+                          )
+                      )
+                      if pinned and entry.get("version") == pinned and (entry.get("inBundle") or tooling_tar):
                           seen.add((advisory, node))
                       else:
                           found = f"{entry.get('version')}{' bundled' if entry.get('inBundle') else ''}"
@@ -250,7 +269,7 @@ jobs:
               print("STALE EXCEPTION (fixed? remove it):", line)
           if unexpected or stale:
               sys.exit(1)
-          print(f"Only excepted bundled advisories remain ({len(seen)}), until {exceptions['expires']}.")
+          print(f"Only exact bundled/tooling exceptions remain ({len(seen)}), until {exceptions['expires']}.")
           PY
 
   # ---- SAST: CodeQL static analysis ------------------------------------
@@ -304,9 +323,13 @@ jobs:
       - name: Install gitleaks
         run: |
           version=8.18.4
+          # SHA-256 of gitleaks_8.18.4_linux_x64.tar.gz from the release's
+          # gitleaks_8.18.4_checksums.txt. Update both lines together.
+          sha256=ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d
           curl -sSfL \
             "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
             -o /tmp/gitleaks.tar.gz
+          echo "${sha256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           sudo install /tmp/gitleaks /usr/local/bin/gitleaks
           gitleaks version

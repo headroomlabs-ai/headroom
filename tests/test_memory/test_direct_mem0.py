@@ -574,3 +574,71 @@ async def test_direct_write_then_mem0_search_round_trip(tmp_path) -> None:
     native_hit = next(r for r in native if r.memory.content == "native mem0 fact")
     assert native_hit.memory.metadata == {}
     assert native_hit.memory.user_id == user_id
+
+
+def _graph_adapter() -> tuple[DirectMem0Adapter, MagicMock]:
+    adapter = _adapter()
+    session = MagicMock()
+    driver = MagicMock()
+    driver.session.return_value.__enter__.return_value = session
+    adapter._neo4j_driver = driver
+    adapter._embed = lambda text: [0.0]  # type: ignore[method-assign]
+    return adapter, session
+
+
+def _merged_relationship(session: MagicMock) -> str:
+    cypher = session.run.call_args.args[0]
+    return cypher.split("MERGE (source)-[r:", 1)[1].split("]->(dest)", 1)[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Works At", "`works_at`"),
+        ("is-a", "`is_a`"),
+        ("reports to (since 2020)", "`reports_to__since_2020_`"),
+        ("a`b]->(c)\nd", "`a_b____c__d`"),
+        ("_works_at", "`_works_at`"),
+        ("__", "`__`"),
+        ("foo  bar", "`foo__bar`"),
+        ("a" * 100, "`" + "a" * 100 + "`"),
+    ],
+)
+async def test_write_graph_relationship_type_is_a_single_identifier(
+    raw: str, expected: str
+) -> None:
+    adapter, session = _graph_adapter()
+    rels = [{"source": "user", "relationship": raw, "destination": "x"}]
+
+    await adapter._write_graph_to_neo4j([], rels, "u1")
+
+    session.run.assert_called_once()
+    assert _merged_relationship(session) == expected
+
+
+@pytest.mark.asyncio
+async def test_write_graph_skips_relationship_with_empty_type() -> None:
+    adapter, session = _graph_adapter()
+    rels = [{"source": "user", "relationship": "", "destination": "x"}]
+
+    await adapter._write_graph_to_neo4j([], rels, "u1")
+
+    session.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_and_delete_leave_another_users_memory_alone() -> None:
+    adapter = _adapter()
+    adapter._ensure_initialized = AsyncMock()  # type: ignore[method-assign]
+    adapter._mem0_client = MagicMock()
+    adapter._mem0_client.get.return_value = {"id": "m1", "memory": "x", "user_id": "alice"}
+
+    assert await adapter.delete_memory("m1", user_id="bob") is False
+    with pytest.raises(ValueError, match="not found"):
+        await adapter.update_memory("m1", "overwritten", user_id="bob")
+    adapter._mem0_client.delete.assert_not_called()
+    adapter._mem0_client.update.assert_not_called()
+
+    assert await adapter.delete_memory("m1", user_id="alice") is True
+    adapter._mem0_client.delete.assert_called_once_with(memory_id="m1")

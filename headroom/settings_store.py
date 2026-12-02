@@ -188,6 +188,19 @@ SETTINGS: tuple[SettingField, ...] = (
         ),
         tier="advanced",
     ),
+    SettingField(
+        "HEADROOM_CCR_INJECT_SYSTEM_INSTRUCTIONS",
+        "ccr_inject_system_instructions",
+        "Inject CCR system instructions",
+        "Compression",
+        "bool",
+        default=False,
+        help=(
+            "Append compressed context instructions to the system message "
+            "listing active CCR retrieval hashes."
+        ),
+        tier="advanced",
+    ),
     # --- Limits ---
     SettingField(
         "HEADROOM_RPM",
@@ -642,6 +655,22 @@ SETTINGS: tuple[SettingField, ...] = (
             "probes it. Default: 30, 0 disables. A link that dies without a reset "
             "then fails over after about this + 60s instead of waiting out the "
             "read timeout."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+        "upstream_watchdog_seconds",
+        "Upstream watchdog (s)",
+        "Timeouts",
+        "int",
+        default=None,
+        minimum=0,
+        help=(
+            "Seconds a request may wait to get onto an upstream connection before "
+            "it fails with 504 and the shared upstream client is replaced. "
+            "Default: 60, 0 disables. Catches HTTP/2 connection stalls that the "
+            "other timeouts cannot see."
         ),
         tier="advanced",
     ),

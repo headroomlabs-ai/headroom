@@ -429,6 +429,13 @@ class ProxyConfig:
     # Probes go every 10s and give up after 6, so a dead link fails over after
     # about this + 60s. See headroom/proxy/tcp_keepalive.py.
     upstream_tcp_keepalive_seconds: int = 30
+    # Seconds a request may take to get its headers onto an upstream connection
+    # (pool wait, connect, TLS, HTTP/2 stream slot) before the watchdog fails it
+    # with 504 and recycles the shared client (0 disables). httpx's timeouts do
+    # not bound httpcore's internal HTTP/2 waits, so without this one jammed
+    # connection parks every request indefinitely. Never shorter than the
+    # request's own pool + connect timeouts. See headroom/proxy/upstream_watchdog.py.
+    upstream_watchdog_seconds: int = 60
     # Anthropic buffered reads can legitimately run longer than the generic
     # proxy request cap. Keep the generic timeout unchanged elsewhere.
     anthropic_buffered_request_timeout_seconds: int = 600
@@ -639,3 +646,34 @@ class ProxyConfig:
             cloudcode=self.cloudcode_api_url,
             vertex=self.vertex_api_url,
         )
+
+
+# ProxyConfig fields that hold a credential. Whatever serialises a config into
+# a file, a manifest or another process's environment masks or moves these.
+PROXY_CONFIG_SECRET_FIELDS: frozenset[str] = frozenset(
+    {
+        "memory_qdrant_api_key",
+        "memory_neo4j_password",
+        "license_key",
+        "proxy_token",
+        "anthropic_extra_headers",
+        "openai_extra_headers",
+    }
+)
+PROXY_CONFIG_REDACTED = "[REDACTED]"
+
+
+def redact_proxy_config_secrets(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a serialised ProxyConfig with every credential masked.
+
+    Header maps keep their header names so a manifest still shows which
+    headers are configured.
+    """
+    out = dict(payload)
+    for name in PROXY_CONFIG_SECRET_FIELDS:
+        value = out.get(name)
+        if isinstance(value, dict):
+            out[name] = dict.fromkeys(value, PROXY_CONFIG_REDACTED)
+        elif value:
+            out[name] = PROXY_CONFIG_REDACTED
+    return out

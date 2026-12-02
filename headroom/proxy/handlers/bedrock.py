@@ -33,6 +33,8 @@ import time
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from headroom.log_safety import safe_id
+
 if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.responses import Response, StreamingResponse
@@ -229,7 +231,7 @@ class BedrockHandlerMixin:
                         result.tokens_before,
                         result.tokens_after,
                         tokens_saved,
-                        model_id,
+                        safe_id(model_id),
                     )
             except Exception as err:
                 # Fail open: never break a request because compression failed.
@@ -322,9 +324,10 @@ class BedrockHandlerMixin:
         except (httpx.ConnectError, httpx.TimeoutException) as err:
             logger.warning("[%s] %s upstream connect failed: %s", request_id, LOG_TAG, err)
             from headroom.proxy import public_errors
+            from headroom.proxy.upstream_watchdog import gateway_timeout_status
 
             return JSONResponse(
-                status_code=502,
+                status_code=gateway_timeout_status(err, 502),
                 content=public_errors.openai_error_body(
                     public_errors.classify_or_internal(err),
                     request_id=str(request_id),

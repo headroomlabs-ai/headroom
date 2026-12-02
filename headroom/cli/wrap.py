@@ -25,6 +25,7 @@ import atexit
 import errno
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
@@ -95,6 +96,8 @@ from headroom.providers.claude import (
     claude_auth_conflict_sources,
     claude_effective_env,
     claude_user_settings_path,
+    code_mode_gate_short_message,
+    code_mode_requested,
     configure_vscode_claude_settings,
     detect_claude_code_version,
     remote_control_applies_to_auth,
@@ -132,6 +135,7 @@ from headroom.providers.copilot import (
 )
 from headroom.providers.copilot import (
     configure_vscode_proxy_settings,
+    copilot_harness_settings_enabled,
     remove_vscode_proxy_settings,
     unrouted_vscode_profiles,
     vscode_proxy_url,
@@ -212,9 +216,17 @@ from headroom.providers.opencode.config import (
     _MCP_MARKER_START,
     _PROVIDER_MARKER_END,  # noqa: F401
     _PROVIDER_MARKER_START,
+    _parse_json_loose,
+    clear_managed_state,
+    extra_models_from_env,
     inject_opencode_provider_config,
     migrate_legacy_opencode_jsonc_backup,
+    opencode_config_is_empty,
     opencode_config_paths,
+    parse_extra_model_spec,
+    read_managed_state,
+    record_opencode_config_origin,
+    remove_managed_opencode_provider,
     snapshot_opencode_config_if_unwrapped,
     strip_opencode_headroom_blocks,
 )
@@ -3127,10 +3139,9 @@ def _disable_serena_mcp(registrar: Any, *, verbose: bool = False, explicit: bool
         )
 
 
-# =============================================================================
-# tokensave — retired; Serena replaced it. The helpers below only clean up a
+# ======================================================================# tokensave — retired; Serena replaced it. The helpers below only clean up a
 # tokensave entry a prior release installed, so upgrading users stop launching it.
-# =============================================================================
+# ======================================================================
 
 
 def _remove_headroom_installed_tokensave_mcp(registrar: Any) -> str:
@@ -4593,12 +4604,190 @@ def _detect_running_proxy_backend(port: int) -> str | None:
     return _copilot_detect_running_proxy_backend(port)
 
 
+# ``_check_proxy`` and ``/health`` reach the proxy on 127.0.0.1, so only a
+# listener that this address reaches counts: bound to 127.0.0.1 or to every
+# IPv4 interface. A listener on another address (``[::1]``, a LAN IP) with the
+# same port is a different server that the probe never spoke to.
+_PROBED_HOSTS = ("127.0.0.1", "0.0.0.0", "*")
+
+
+def _reaches_probe(address: str, port: int) -> bool:
+    return address in {f"{host}:{port}" for host in _PROBED_HOSTS}
+
+
+def _parse_pid(text: str) -> int | None:
+    """A PID written as plain ASCII digits; anything else (or too long) is None."""
+    text = text.strip()
+    if not (text.isascii() and text.isdigit() and len(text) <= 10):
+        return None
+    return int(text)
+
+
+def _pids_from_netstat(output: str, port: int) -> set[int]:
+    """Listening PIDs for 127.0.0.1:``port`` in Windows ``netstat -ano -p TCP`` output.
+
+    A listening row has a foreign address ending in ``:0``; the State column
+    is localised, so it is not read.
+    """
+    pids: set[int] = set()
+    for line in output.splitlines():
+        cols = line.split()
+        if (
+            len(cols) == 5
+            and cols[0].upper() == "TCP"
+            and _reaches_probe(cols[1], port)
+            and cols[2].endswith(":0")
+            and (pid := _parse_pid(cols[4])) is not None
+        ):
+            pids.add(pid)
+    return pids
+
+
+_PROC_TCP_LISTEN = "0A"
+
+
+def _proc_ipv4(hex_host: str) -> str | None:
+    """Dotted IPv4 for a /proc/net/tcp address: hex of the raw bytes in host order."""
+    try:
+        raw = bytes.fromhex(hex_host)
+    except ValueError:
+        return None
+    if len(raw) != 4:
+        return None
+    return str(ipaddress.IPv4Address(raw[::-1] if sys.byteorder == "little" else raw))
+
+
+def _pids_from_proc(port: int, proc: Path = Path("/proc")) -> set[int] | None:
+    """Linux: PIDs owning a 127.0.0.1/0.0.0.0 listening socket on ``port``.
+
+    Reads the kernel's own tables (``/proc/net/tcp`` and ``/proc/<pid>/fd``),
+    so no process-controlled text (a command name) is parsed. Only this user's
+    processes' descriptors are readable, which is all that can be signalled.
+    """
+    try:
+        rows = (proc / "net" / "tcp").read_text(encoding="ascii").splitlines()[1:]
+    except (OSError, UnicodeDecodeError):
+        return None
+    sockets: set[str] = set()
+    for row in rows:
+        cols = row.split()
+        if len(cols) < 10 or cols[3] != _PROC_TCP_LISTEN:
+            continue
+        host, _, hex_port = cols[1].partition(":")
+        if hex_port == f"{port:04X}" and _reaches_probe(f"{_proc_ipv4(host)}:{port}", port):
+            sockets.add(f"socket:[{cols[9]}]")
+    pids: set[int] = set()
+    if not sockets:
+        return pids
+    for entry in proc.iterdir():
+        pid = _parse_pid(entry.name)
+        if pid is None:
+            continue
+        try:
+            descriptors = list((entry / "fd").iterdir())
+        except OSError:  # another user's process, or it exited meanwhile
+            continue
+        for fd in descriptors:
+            try:
+                target = os.readlink(fd)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue  # this descriptor closed meanwhile; the others still count
+            if target in sockets:
+                pids.add(pid)
+                break
+    return pids
+
+
+def _pids_from_lsof(output: str, port: int) -> set[int]:
+    """Listening PIDs for 127.0.0.1:``port`` in ``lsof -F ptn`` output."""
+    pids: set[int] = set()
+    pid = kind = None
+    for line in output.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            pid = _parse_pid(value)
+        elif tag == "f":
+            kind = None
+        elif tag == "t":
+            kind = value
+        elif tag == "n" and pid is not None and kind == "IPv4" and _reaches_probe(value, port):
+            pids.add(pid)
+    return pids
+
+
+def _listening_pids(port: int) -> set[int] | None:
+    """PIDs listening where the probe connects (127.0.0.1:``port``); None if unknown."""
+    try:
+        import psutil  # type: ignore[import-untyped]  # optional dependency
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            return {
+                conn.pid
+                for conn in psutil.net_connections(kind="tcp4")
+                if conn.status == psutil.CONN_LISTEN
+                and conn.pid
+                and _reaches_probe(f"{conn.laddr.ip}:{conn.laddr.port}", port)
+            }
+        except psutil.AccessDenied:
+            pass  # macOS needs root for this; use the OS tools below
+    if sys.platform == "win32":
+        # By full path: a bare name can resolve to the current directory first.
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        netstat = str(Path(system_root) / "System32" / "netstat.exe")
+        command, parse = [netstat, "-ano", "-p", "TCP"], _pids_from_netstat
+    else:
+        command = ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-F", "ptn"]
+        parse = _pids_from_lsof
+    try:
+        result = run(command, capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    # lsof exits 1 when nothing matches; that is an answer, not a failure.
+    if result is not None and result.returncode in (0, 1):
+        return parse(result.stdout, port)
+    return _pids_from_proc(port) if sys.platform.startswith("linux") else None
+
+
+def _health_pid(raw: object) -> int | None:
+    """The PID in a ``/health`` body (an int or a decimal string), else None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        return _parse_pid(raw)
+    return None
+
+
+def _is_headroom_proxy_pid(pid: int, port: int) -> bool:
+    """True if ``pid`` holds the listening socket on ``port``.
+
+    The PID comes from the ``/health`` body of whatever listens on the port,
+    so it is untrusted: it must be a plain PID other than ours that the OS
+    reports as a listener on that port. Fails closed when no tool can tell.
+    """
+    if pid <= 1 or pid == os.getpid():
+        return False
+    listeners = _listening_pids(port)
+    return listeners is not None and pid in listeners
+
+
 def _kill_proxy_by_pid(pid: int, port: int) -> bool:
     """Terminate a proxy process by PID and wait for the port to free up.
 
     Sends SIGTERM first, falls back to SIGKILL after 5 seconds.
-    Returns True if the port is free afterwards, False otherwise.
+    Returns True if the port is free afterwards, False otherwise, including
+    when ``pid`` cannot be confirmed as the Headroom proxy on ``port`` (then
+    nothing is signalled).
     """
+    if not _is_headroom_proxy_pid(pid, port):
+        click.echo(
+            f"  Warning: PID {pid} reported on port {port} is not listening on that port; "
+            "not stopping it."
+        )
+        return False
     if sys.platform == "win32":
         # ``os.kill(..., SIGTERM)`` only targets one Windows process.  The
         # native proxy launcher can own a serving child, so terminating the
@@ -4634,7 +4823,10 @@ def _kill_proxy_by_pid(pid: int, port: int) -> bool:
         if not _check_proxy(port):
             return True
 
-    # SIGTERM didn't work — escalate to SIGKILL (Unix) or terminate (Windows)
+    # SIGTERM didn't work — escalate to SIGKILL (Unix) or terminate (Windows).
+    # Check again first: the PID may have exited and been reused meanwhile.
+    if not _is_headroom_proxy_pid(pid, port):
+        return False
     try:
         _kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
         os.kill(pid, _kill_signal)
@@ -4668,16 +4860,11 @@ def _stop_local_proxy_for_unwrap(port: int) -> str:
     if running_config is None:
         return "unidentified"
 
-    proxy_pid = running_config.get("pid")
+    proxy_pid = _health_pid(running_config.get("pid"))
     if proxy_pid is None:
         return "no_pid"
 
-    try:
-        pid = int(proxy_pid)
-    except (TypeError, ValueError):
-        return "no_pid"
-
-    return "stopped" if _kill_proxy_by_pid(pid, port) else "failed"
+    return "stopped" if _kill_proxy_by_pid(proxy_pid, port) else "failed"
 
 
 def _manifest_targets_claude(manifest: Any) -> bool:
@@ -5399,13 +5586,17 @@ def _ensure_proxy_unlocked(
                         f"  Proxy on port {port} is running Headroom {running_version}; "
                         f"restarting with {_HEADROOM_VERSION}..."
                     )
-                    proxy_pid = running_config.get("pid") if running_config is not None else None
+                    proxy_pid = (
+                        _health_pid(running_config.get("pid"))
+                        if running_config is not None
+                        else None
+                    )
                     if proxy_pid is None:
                         raise click.ClickException(
                             f"Proxy on port {port} is stale but did not expose a PID. "
                             "Stop it manually and retry."
                         )
-                    if not helpers._kill_proxy_by_pid(int(proxy_pid), port):
+                    if not helpers._kill_proxy_by_pid(proxy_pid, port):
                         raise click.ClickException(
                             f"Failed to stop stale proxy (PID {proxy_pid}) on port {port}. "
                             "Stop it manually and retry."
@@ -5445,6 +5636,9 @@ def _ensure_proxy_unlocked(
                             "session will use the existing proxy as-is."
                         )
                     else:
+                        # The stale-version branch above may already have
+                        # stopped this proxy; one replacement covers both.
+                        already_stopped = needs_restart
                         needs_restart = True
                         click.echo(f"  Proxy on port {port} is missing: {flags_str}")
                         click.echo("  Restarting proxy with upgraded configuration...")
@@ -5454,9 +5648,11 @@ def _ensure_proxy_unlocked(
                         learn = learn or bool(running_config.get("learn"))
                         code_graph = code_graph or bool(running_config.get("code_graph"))
 
-                        proxy_pid = running_config.get("pid")
-                        if proxy_pid is not None:
-                            if not helpers._kill_proxy_by_pid(int(proxy_pid), port):
+                        proxy_pid = _health_pid(running_config.get("pid"))
+                        if already_stopped:
+                            click.echo("  Stale proxy already stopped; starting one replacement.")
+                        elif proxy_pid is not None:
+                            if not helpers._kill_proxy_by_pid(proxy_pid, port):
                                 raise click.ClickException(
                                     f"Failed to stop existing proxy (PID {proxy_pid}) on port {port}. "
                                     "Stop it manually and retry."
@@ -5499,14 +5695,14 @@ def _ensure_proxy_unlocked(
                             f"  Proxy on port {port} has incompatible routing config "
                             f"({keys_str}); restarting with the requested config..."
                         )
-                        proxy_pid = running_config.get("pid")
+                        proxy_pid = _health_pid(running_config.get("pid"))
                         if proxy_pid is None:
                             raise click.ClickException(
                                 f"Proxy on port {port} has incompatible routing config "
                                 f"({keys_str}) but did not expose a PID. "
                                 "Stop it manually and retry."
                             )
-                        if not helpers._kill_proxy_by_pid(int(proxy_pid), port):
+                        if not helpers._kill_proxy_by_pid(proxy_pid, port):
                             raise click.ClickException(
                                 f"Failed to stop incompatible proxy (PID {proxy_pid}) "
                                 f"on port {port}. Stop it manually and retry."
@@ -6257,10 +6453,8 @@ def wrap_selfheal(marker: str | None) -> None:
     _selfheal_dead_wrap_base_url()
 
 
-# =============================================================================
-# Claude Code
-# =============================================================================
-
+# ======================================================================# Claude Code
+# ======================================================================
 # Hostnames that mean "this machine" — used to avoid feeding the proxy its own
 # URL back as the upstream when the user already had ANTHROPIC_BASE_URL pointed
 # at a previous Headroom instance.
@@ -6680,6 +6874,16 @@ def claude(
                         context_1m_enabled=context_1m,
                     )
                 )
+        if not bedrock_bypass and code_mode_requested(
+            shell=os.environ,
+            user_settings=_claude_settings_env(claude_user_settings_path()),
+            managed_settings=_claude_managed_settings_env(_claude_managed_settings_path()),
+        ):
+            # Issue #4951: Claude Code does not offer Code Mode through a proxy;
+            # tell the user who turned it on why this routed session lacks it.
+            click.echo(
+                "  " + code_mode_gate_short_message(version=detect_claude_code_version(claude_bin))
+            )
         if bedrock_bypass:
             click.echo(
                 f"  Warning: Claude Code is in Bedrock mode ({_CLAUDE_BEDROCK_ENV} from "
@@ -6855,9 +7059,8 @@ def claude(
         cleanup()
 
 
-# =============================================================================
-# Claude Code (unwrap)
-# =============================================================================
+# ======================================================================# Claude Code (unwrap)
+# ======================================================================
 
 
 def _warn_if_proxy_env_leaked(port: int) -> None:
@@ -6988,9 +7191,8 @@ def unwrap_claude(
     click.echo()
 
 
-# =============================================================================
-# GitHub Copilot CLI
-# =============================================================================
+# ======================================================================# GitHub Copilot CLI
+# ======================================================================
 
 
 def _require_copilot_subscription_resolution() -> CopilotSubscriptionTokenResolution:
@@ -7339,9 +7541,8 @@ def copilot(
     )
 
 
-# =============================================================================
-# GitHub Copilot CLI (unwrap)
-# =============================================================================
+# ======================================================================# GitHub Copilot CLI (unwrap)
+# ======================================================================
 
 
 @wrap.command("vscode")
@@ -7388,14 +7589,27 @@ def vscode_copilot(
             click.echo(
                 "  Keep using Copilot's normal model picker; the selected model is preserved."
             )
+            user_enabled = copilot_harness_settings_enabled(target_settings)
+            for key in user_enabled:
+                click.echo(
+                    f'  Warning: {target_settings} sets "{key}": true, so chats on the '
+                    "Copilot harness bypass Headroom. Set it to false to route them."
+                )
+            if not user_enabled:
+                click.echo(
+                    "  New chats stay on VS Code's Local harness; a chat keeps the engine it "
+                    "started with, so start a new chat."
+                )
             return
         click.echo("  Add these user settings to VS Code:")
         click.echo(
             f'  "github.copilot.advanced.debug.overrideProxyUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}",'
         )
         click.echo(
-            f'  "github.copilot.advanced.debug.overrideCapiUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}"'
+            f'  "github.copilot.advanced.debug.overrideCapiUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}",'
         )
+        click.echo('  "chat.defaultToCopilotHarness": false,')
+        click.echo('  "chat.editor.preferCopilotHarness": false')
 
     _run_proxy_only_watcher(
         agent_label="VS CODE COPILOT",
@@ -7428,9 +7642,8 @@ def unwrap_vscode_copilot(settings_file: Path | None) -> None:
         click.echo(f"No Headroom Copilot proxy settings found in {target_settings}")
 
 
-# =============================================================================
-# Claude Code for VS Code
-# =============================================================================
+# ======================================================================# Claude Code for VS Code
+# ======================================================================
 
 
 @wrap.command("vscode-claude")
@@ -7533,9 +7746,8 @@ def unwrap_vscode_claude(settings_file: Path | None) -> None:
         click.echo(f"No Headroom VS Code Claude settings found for {target_settings}")
 
 
-# =============================================================================
-# GitHub Copilot CLI (unwrap)
-# =============================================================================
+# ======================================================================# GitHub Copilot CLI (unwrap)
+# ======================================================================
 
 
 @unwrap.command("copilot")
@@ -7549,9 +7761,8 @@ def unwrap_copilot(port: int, no_stop_proxy: bool) -> None:
         _echo_unwrap_proxy_stop_status(_stop_local_proxy_for_unwrap(port), port)
 
 
-# =============================================================================
-# OpenAI Codex CLI
-# =============================================================================
+# ======================================================================# OpenAI Codex CLI
+# ======================================================================
 
 
 def _prepare_codex_wrap_state(
@@ -7840,9 +8051,8 @@ def codex(
     )
 
 
-# =============================================================================
-# Aider
-# =============================================================================
+# ======================================================================# Aider
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -7916,9 +8126,8 @@ def aider(
     )
 
 
-# =============================================================================
-# Mistral Vibe
-# =============================================================================
+# ======================================================================# Mistral Vibe
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -7983,9 +8192,8 @@ def vibe(
     )
 
 
-# =============================================================================
-# Kimi CLI
-# =============================================================================
+# ======================================================================# Kimi CLI
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8072,9 +8280,8 @@ def kimi(
     )
 
 
-# =============================================================================
-# Grok CLI
-# =============================================================================
+# ======================================================================# Grok CLI
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8184,9 +8391,8 @@ def grok(
     )
 
 
-# =============================================================================
-# Cursor
-# =============================================================================
+# ======================================================================# Cursor
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8241,9 +8447,8 @@ def cursor(
     )
 
 
-# =============================================================================
-# Antigravity IDE
-# =============================================================================
+# ======================================================================# Antigravity IDE
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8295,9 +8500,8 @@ def antigravity(
     )
 
 
-# =============================================================================
-# Grok Build
-# =============================================================================
+# ======================================================================# Grok Build
+# ======================================================================
 
 
 @wrap.command("grok-build", context_settings={"ignore_unknown_options": True})
@@ -8363,9 +8567,8 @@ def grok_build(
     )
 
 
-# =============================================================================
-# Cline (VS Code extension)
-# =============================================================================
+# ======================================================================# Cline (VS Code extension)
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8426,9 +8629,8 @@ def cline(
     )
 
 
-# =============================================================================
-# ZCode (zcode.z.ai desktop app)
-# =============================================================================
+# ======================================================================# ZCode (zcode.z.ai desktop app)
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8498,9 +8700,8 @@ def zcode(
     )
 
 
-# =============================================================================
-# Continue (VS Code / JetBrains extension)
-# =============================================================================
+# ======================================================================# Continue (VS Code / JetBrains extension)
+# ======================================================================
 
 
 @wrap.command("continue", context_settings={"ignore_unknown_options": True})
@@ -8641,7 +8842,7 @@ def hermes(
 
 # =============================================================================
 # OpenClaw
-# =============================================================================
+# ======================================================================
 
 
 @wrap.command("openclaw")
@@ -8902,9 +9103,8 @@ def openclaw(
     click.echo()
 
 
-# =============================================================================
-# OpenCode
-# =============================================================================
+# ======================================================================# OpenCode
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -8947,6 +9147,16 @@ def openclaw(
 )
 @click.option("--anyllm-provider", default=None, help="Provider for any-llm backend")
 @click.option("--region", default=None, help="Cloud region for Bedrock/Vertex")
+@click.option(
+    "--extra-model",
+    "extra_model_specs",
+    multiple=True,
+    help=(
+        "Extra model for the headroom provider, format "
+        "id[=name[=context_window[=output_limit]]] (repeatable; "
+        "env: HEADROOM_OPENCODE_EXTRA_MODELS, comma-separated)"
+    ),
+)
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.option("--prepare-only", is_flag=True, hidden=True)
 @click.argument("opencode_args", nargs=-1, type=click.UNPROCESSED)
@@ -8963,6 +9173,7 @@ def opencode(
     backend: str | None,
     anyllm_provider: str | None,
     region: str | None,
+    extra_model_specs: tuple,
     verbose: bool,
     prepare_only: bool,
     opencode_args: tuple,
@@ -8985,6 +9196,7 @@ def opencode(
         headroom wrap opencode --port 9999             # Custom proxy port
         headroom wrap opencode --backend anyllm --anyllm-provider groq
         headroom wrap opencode --copilot-subscription # Use a GitHub Copilot subscription
+        headroom wrap opencode --extra-model "qwen2.5-coder:7b=Qwen Coder=32768"
         headroom wrap opencode --openai-api-url https://api.deepseek.com/v1
 
     \b
@@ -8997,6 +9209,15 @@ def opencode(
         headroom wrap opencode --openai-api-url https://api.deepseek.com/v1
         OPENAI_TARGET_API_URL=https://api.deepseek.com/v1 headroom wrap opencode
     """
+    # Env-provided extras persist across re-wraps; flag specs win on id collision.
+    try:
+        extra_models = extra_models_from_env()
+        for spec in extra_model_specs:
+            model_id, entry = parse_extra_model_spec(spec)
+            extra_models[model_id] = entry
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--extra-model") from exc
+
     subscription_resolution = None
     if copilot_subscription:
         if openai_api_url:
@@ -9044,6 +9265,9 @@ def opencode(
     # `headroom unwrap opencode` can restore the user's pre-wrap state.
     _opencode_config_file, _opencode_backup_file = opencode_config_paths()
     snapshot_opencode_config_if_unwrapped(_opencode_config_file, _opencode_backup_file)
+    # Without a pre-wrap file there is no backup to restore, so record that
+    # Headroom owns the file it is about to create.
+    record_opencode_config_origin(_opencode_config_file)
 
     # Register headroom MCP server in OpenCode config so OpenCode can
     # call headroom_retrieve on compression markers from the proxy.
@@ -9078,7 +9302,7 @@ def opencode(
         _inject_memory_agents_md(agents_md)
 
     if prepare_only:
-        inject_opencode_provider_config(port, keep_user_entries=bool(openai_api_url))
+        inject_opencode_provider_config(port, extra_models, keep_user_entries=bool(openai_api_url))
         return
 
     # Past the prepare-only return the launch path always ran the binary check
@@ -9139,11 +9363,14 @@ def opencode(
             launch_environ,
             project=_project_name_from_cwd(),
             include_mcp=not no_mcp,
+            extra_models=extra_models,
             session_token=_session_token,
         )
 
         # Inject Headroom provider into OpenCode config so traffic routes through proxy.
-        inject_opencode_provider_config(actual_port, keep_user_entries=bool(openai_api_url))
+        inject_opencode_provider_config(
+            actual_port, extra_models, keep_user_entries=bool(openai_api_url)
+        )
         if memory:
             mem_dir = Path.cwd() / ".headroom"
             _inject_memory_mcp_config(
@@ -9213,13 +9440,15 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
 
     * If a pre-wrap backup (``opencode.json.headroom-backup``) exists, the
       original file is restored byte-for-byte and the backup is removed.
+    * Otherwise, if Headroom recorded what it owns in the config (the
+      ``opencode.json.headroom-managed.json`` sidecar), the injected model
+      ids and baseURL are removed and the rest of the file is preserved.
     * Otherwise, if the config file still contains the Headroom-managed
       block, that block is stripped out and the rest of the file is
       preserved.
     * If the config only ever contained Headroom-written content, the file
       is removed entirely so OpenCode falls back to its defaults.
-    * If neither a backup nor a Headroom block is present, this is a safe
-      no-op.
+    * If none of the above applies, this is a safe no-op.
     """
     click.echo()
     click.echo("  ╔═══════════════════════════════════════════════╗")
@@ -9229,6 +9458,8 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
 
     config_file, backup_file = opencode_config_paths()
     migrate_legacy_opencode_jsonc_backup(config_file, backup_file)
+    managed_state = read_managed_state(config_file)
+    removed_managed = False
 
     if backup_file.exists():
         try:
@@ -9240,6 +9471,28 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
             raise click.ClickException(
                 f"could not restore OpenCode config from backup: {exc}"
             ) from exc
+        clear_managed_state(config_file)
+    elif config_file.exists() and managed_state is not None:
+        # Headroom wrote this file (or part of it) and recorded what it owns:
+        # undo exactly that, and keep everything the user added.
+        content = _read_text(config_file)
+        data = _parse_json_loose(content)
+        if not data and content.strip():
+            # Unparseable config: leave it alone rather than rewrite it.
+            click.echo(f"  Nothing to undo: {config_file} is not valid JSON.")
+            status = "noop"
+        elif remove_managed_opencode_provider(data, managed_state):
+            _write_text(config_file, json.dumps(data, indent=2) + "\n")
+            click.echo(
+                f"  Removed Headroom's provider entry from {config_file}; other content preserved."
+            )
+            status = "cleaned"
+            removed_managed = True
+            clear_managed_state(config_file)
+        else:
+            click.echo(f"  Nothing to undo: {config_file} has no Headroom-managed provider entry.")
+            status = "noop"
+            clear_managed_state(config_file)
     elif config_file.exists():
         content = _read_text(config_file)
         if _PROVIDER_MARKER_START in content or _MCP_MARKER_START in content:
@@ -9258,6 +9511,7 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
     else:
         click.echo(f"  Nothing to undo: {config_file} does not exist.")
         status = "noop"
+        clear_managed_state(config_file)
 
     # Remove Serena MCP if it was installed by Headroom.
     # Also remove the headroom MCP server itself.
@@ -9272,6 +9526,19 @@ def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
             click.echo("  Removed Headroom-installed Serena MCP server from OpenCode.")
         elif serena_status == "failed":
             click.echo("  Serena MCP server matched Headroom ledger but could not be removed.")
+
+    # A config Headroom created has no pre-wrap content to restore, so it is
+    # removed once the Headroom-owned entries are gone.
+    if (
+        removed_managed
+        and managed_state is not None
+        and managed_state.created_file
+        and config_file.exists()
+        and opencode_config_is_empty(config_file)
+    ):
+        config_file.unlink()
+        click.echo(f"  Removed {config_file} (contained only Headroom-written config).")
+        status = "removed"
 
     click.echo()
     click.echo("✓ OpenCode is no longer routed through the Headroom proxy.")
@@ -9356,9 +9623,8 @@ def unwrap_openclaw(
     click.echo()
 
 
-# =============================================================================
-# OpenAI Codex CLI (unwrap)
-# =============================================================================
+# ======================================================================# OpenAI Codex CLI (unwrap)
+# ======================================================================
 
 
 @unwrap.command("grok-build")
@@ -9485,9 +9751,8 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     click.echo()
 
 
-# =============================================================================
-# Oh My Pi (omp)
-# =============================================================================
+# ======================================================================# Oh My Pi (omp)
+# ======================================================================
 
 
 @wrap.command(context_settings={"ignore_unknown_options": True})
@@ -9684,7 +9949,6 @@ def droid(
 
 # =============================================================================
 # Grok CLI (unwrap)
-# =============================================================================
 
 
 @unwrap.command("grok")
@@ -9740,9 +10004,8 @@ def unwrap_grok(port: int, no_stop_proxy: bool) -> None:
     click.echo()
 
 
-# =============================================================================
-# ZCode (unwrap)
-# =============================================================================
+# ======================================================================# ZCode (unwrap)
+# ======================================================================
 
 
 @unwrap.command("zcode")
@@ -9829,10 +10092,8 @@ def _warn_proxy_mode_mismatch(running_config: dict[str, Any] | None) -> None:
         )
 
 
-# =============================================================================
-# Registry-generated wrap commands
-# =============================================================================
-# Env-var tools are described declaratively in headroom.providers.wrap_registry;
+# ======================================================================# Registry-generated wrap commands
+# ======================================================================# Env-var tools are described declaratively in headroom.providers.wrap_registry;
 # one click command per WrapTarget is generated here.
 
 
