@@ -425,3 +425,117 @@ def test_protected_patterns_match_non_ascii_text(pattern: str) -> None:
     kept = json.loads(crushed)
     assert items[437] in kept
     assert len(kept) < len(items)
+
+
+def _heartbeat_rows() -> list[dict]:
+    return [
+        {"id": i, "account": f"acct-{i % 5}", "status": "ok", "msg": "heartbeat"}
+        for i in range(300)
+    ]
+
+
+def test_crush_preserves_protected_rows_on_the_router_path() -> None:
+    """`crush()` is what ContentRouter calls, never `_smart_crush_content()`.
+    With a high `lossless_min_savings_ratio` the row-drop path runs, and every
+    protected row must still be in the output, like on the `apply()` path."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    content = json.dumps(_heartbeat_rows())
+    expected = [r for r in _heartbeat_rows() if "acct-3" in json.dumps(r)]
+
+    def config(audit_safe: bool) -> SmartCrusherConfig:
+        return SmartCrusherConfig(
+            audit_safe=audit_safe,
+            protected_patterns=["acct-3"],
+            lossless_min_savings_ratio=0.99,
+        )
+
+    unprotected = SmartCrusher(config(False)).crush(content)
+    assert unprotected.was_modified
+    assert unprotected.compressed.count("acct-3") < len(expected)  # rows really are dropped
+
+    result = SmartCrusher(config(True)).crush(content)
+
+    assert result.was_modified
+    kept = json.loads(result.compressed)
+    for row in expected:
+        assert row in kept, f"protected row missing from crush() output: {row!r}"
+    assert len(result.compressed) < len(content)
+
+
+def test_crush_audit_safe_fails_closed_when_verification_finds_loss(monkeypatch) -> None:
+    """If protected rows still cannot be accounted for after splicing, `crush()`
+    returns the input unmodified, the same fork `_smart_crush_content()` takes."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(
+            audit_safe=True,
+            protected_patterns=["acct-3"],
+            lossless_min_savings_ratio=0.99,
+        )
+    )
+    monkeypatch.setattr(
+        SmartCrusher, "_splice_missing_protected", lambda self, protected, kept: (kept, 1)
+    )
+    content = json.dumps(_heartbeat_rows())
+
+    result = crusher.crush(content)
+
+    assert result.compressed == content
+    assert result.was_modified is False
+    assert result.strategy == "audit_safe:fail_closed"
+
+
+def test_crush_without_audit_safe_is_unchanged_by_protected_patterns() -> None:
+    """`protected_patterns` alone (audit_safe left False) must not change `crush()`."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    content = json.dumps(_heartbeat_rows())
+    plain = SmartCrusherConfig(lossless_min_savings_ratio=0.99)
+    with_patterns = SmartCrusherConfig(
+        protected_patterns=["acct-3"], lossless_min_savings_ratio=0.99
+    )
+
+    assert SmartCrusher(plain).crush(content) == SmartCrusher(with_patterns).crush(content)
+
+
+def test_default_pipeline_keeps_protected_rows_in_tool_message() -> None:
+    """HeadroomConfig -> default TransformPipeline -> ContentRouter -> `crush()`."""
+    from headroom.config import HeadroomConfig
+    from headroom.providers.openai import OpenAIProvider
+    from headroom.transforms.pipeline import TransformPipeline
+    from headroom.transforms.smart_crusher import SmartCrusherConfig
+
+    class _Counter:
+        def count_text(self, text: str) -> int:
+            return len(text) // 4
+
+        def count_message(self, message: dict) -> int:
+            return self.count_text(json.dumps(message))
+
+        def count_messages(self, messages: list[dict]) -> int:
+            return sum(self.count_message(m) for m in messages)
+
+    class _Provider(OpenAIProvider):
+        def get_token_counter(self, model: str) -> _Counter:  # type: ignore[override]
+            return _Counter()
+
+    config = HeadroomConfig()
+    config.smart_crusher = SmartCrusherConfig(
+        audit_safe=True, protected_patterns=["acct-3"], lossless_min_savings_ratio=0.99
+    )
+    call = {"id": "c1", "type": "function", "function": {"name": "q", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "show the events"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": json.dumps(_heartbeat_rows())},
+        *[{"role": r, "content": "x"} for r in ("assistant", "user", "assistant", "user")],
+    ]
+
+    out = TransformPipeline(config=config, provider=_Provider()).apply(
+        messages, "gpt-4o-mini", model_limit=128000
+    )
+
+    content = out.messages[2]["content"]
+    assert content.count("acct-3") == 60

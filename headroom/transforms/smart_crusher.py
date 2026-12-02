@@ -531,14 +531,23 @@ class SmartCrusher(Transform):
             if lossless_only is None or bool(lossless_only) == self._lossless_only
             else self._build_rust(bool(lossless_only))
         )
+        protected = self._scan_protected_rows(content)
         r = rust.crush(content, query, bias)
+        compressed, was_modified, strategy = r.compressed, r.was_modified, r.strategy
+        if protected:
+            # ContentRouter reaches the crusher only through crush(), so
+            # audit_safe (#1705) has to hold here as well as in
+            # `_smart_crush_content()`.
+            compressed, was_modified, strategy = self._apply_audit_safe_protection_to_content(
+                protected, content, compressed, was_modified, strategy
+            )
         # Bridge any CCR markers emitted by the Rust crusher into the
         # Python compression_store so /v1/retrieve resolves them; a marker
         # the store did not take points nowhere, so keep the input instead.
         # See `_mirror_ccr_to_python_store` for full rationale.
         if not self._mirror_ccr_to_python_store(
-            rendered=r.compressed,
-            strategy=r.strategy,
+            rendered=compressed,
+            strategy=strategy,
             query_context=query,
             tool_name=None,
         ):
@@ -553,19 +562,19 @@ class SmartCrusher(Transform):
         # Record actual transformations with a non-passthrough strategy.
         # Rust preserves original bytes when the parsed value is unchanged,
         # including no-op decisions that retain diagnostic strategy info.
-        if record_toin and r.was_modified and r.strategy != "passthrough":
+        if record_toin and was_modified and strategy != "passthrough":
             self._record_to_toin(
                 original=content,
-                compressed=r.compressed,
-                strategy=r.strategy,
+                compressed=compressed,
+                strategy=strategy,
                 query_context=query,
                 tool_name=None,
             )
         return CrushResult(
-            compressed=r.compressed,
+            compressed=compressed,
             original=r.original,
-            was_modified=r.was_modified,
-            strategy=r.strategy,
+            was_modified=was_modified,
+            strategy=strategy,
         )
 
     # ─── Audit-safe protection (#1705) ─────────────────────────────────
