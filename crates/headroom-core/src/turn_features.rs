@@ -197,7 +197,7 @@ pub struct NewToolResult {
 }
 
 /// How long the request asks the provider to keep its prompt cache.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum CacheTtl {
     /// The request marks no cache breakpoint.
@@ -216,9 +216,10 @@ pub enum CacheTtl {
 pub struct TurnFeatures {
     /// `cache_control` markers in the request.
     pub breakpoints: u32,
-    /// The lifetime the last of them asks for, in the order a provider builds
-    /// the prefix (tools, system, messages): the one the history is cached
-    /// under.
+    /// The longest lifetime any of them asks for: how long some of the prefix
+    /// stays cached. A request can keep its system prompt for an hour and its
+    /// history for five minutes; whether anything is read back follows the
+    /// hour. An unknown value counts as longest, since it cannot be compared.
     pub cache_ttl: CacheTtl,
     /// Digest of the system prompt's text, 0 when there is none. Tells
     /// whether two requests share it. In-memory matching only; never export.
@@ -339,7 +340,7 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         }
     }
     // Set on the request itself, the provider places the breakpoint on the
-    // last block: it comes after every other one.
+    // last block.
     if let Some(automatic) = body.cache_control.as_deref() {
         walk.cache_control(automatic);
     }
@@ -710,11 +711,12 @@ impl Walk {
 
     fn cache_control(&mut self, control: &Node<'_>) {
         self.features.breakpoints += 1;
-        self.features.cache_ttl = match control.ttl.as_deref() {
+        let asked = match control.ttl.as_deref() {
             None | Some("5m") => CacheTtl::FiveMinutes,
             Some("1h") => CacheTtl::OneHour,
             Some(_) => CacheTtl::Other,
         };
+        self.features.cache_ttl = self.features.cache_ttl.max(asked);
     }
 
     /// Record system-prompt content: its tokens, its digest, its breakpoints.
@@ -1323,13 +1325,13 @@ mod tests {
     }
 
     #[test]
-    fn cache_breakpoints_are_counted_and_the_last_one_sets_the_lifetime() {
+    fn cache_breakpoints_are_counted_and_the_longest_sets_the_lifetime() {
         let body = |history_ttl: serde_json::Value| {
             json!({
-                "tools": [{"name": "Read"}, {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
-                "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
+                "tools": [{"name": "Read"}, {"name": "Bash", "cache_control": {"type": "ephemeral"}}],
+                "system": [{"type": "text", "text": "rules", "cache_control": history_ttl.clone()}],
                 "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": "hi", "cache_control": history_ttl},
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}},
                 ]}],
             })
         };
