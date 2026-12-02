@@ -373,6 +373,15 @@ class MemorySystem:
                 "message": "Importance must be between 0.0 and 1.0",
             }
 
+        # Trust fields also reach storage through the caller's metadata, which the
+        # MCP path merges with its own validated fields. Reject values that could
+        # not be scored once stored (non-finite half-life, out-of-range
+        # confidence) instead of writing a record the ranker then ignores.
+        try:
+            trust_metadata_from_args(metadata or {})
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
         # Build kwargs for save_memory - only include pre-extraction fields if supported
         save_kwargs: dict[str, Any] = {
             "content": content,

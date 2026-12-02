@@ -2324,3 +2324,39 @@ class TestEdgeCases:
         rel.metadata["new_key"] = "new_value"
 
         assert "new_key" in rel.metadata
+
+
+class TestTrustMetadataStorageBoundary:
+    """Trust fields supplied through metadata must be validated before storage."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("metadata", "field"),
+        [
+            ({"decay_half_life_days": float("inf")}, "decay_half_life_days"),
+            ({"decay_half_life_days": float("nan")}, "decay_half_life_days"),
+            ({"decay_half_life_days": 10**400}, "decay_half_life_days"),
+            ({"confidence": float("inf")}, "confidence"),
+            ({"confidence": 2.0}, "confidence"),
+        ],
+    )
+    async def test_handle_memory_save_rejects_unscorable_trust_metadata(
+        self, memory_system, metadata, field
+    ):
+        result = await memory_system.handle_memory_save(
+            content="Unscorable trust", importance=0.5, metadata=metadata
+        )
+
+        assert result["success"] is False
+        assert field in result["error"]
+        assert "memory_id" not in result
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_keeps_finite_trust_metadata(self, memory_system):
+        result = await memory_system.handle_memory_save(
+            content="Scorable trust",
+            importance=0.5,
+            metadata={"confidence": 0.5, "decay_half_life_days": 30},
+        )
+
+        assert result["success"] is True

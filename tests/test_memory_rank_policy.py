@@ -320,3 +320,10 @@ def test_update_of_a_memory_with_unusable_confidence_stays_unscored(confidence: 
     # Search treats these as unscored, so an edit must not reset them to 0.
     now = datetime(2026, 6, 1, tzinfo=timezone.utc)
     assert trust_metadata_for_update(previous={"confidence": confidence}, args={}, now=now) == {}
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 10**400])
+def test_trust_metadata_from_args_rejects_non_finite_half_life(value: object) -> None:
+    """A duration the ranker would ignore must never be accepted for storage."""
+    with pytest.raises(ValueError, match="decay_half_life_days"):
+        trust_metadata_from_args({"decay_half_life_days": value})
