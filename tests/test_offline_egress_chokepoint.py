@@ -1070,6 +1070,7 @@ class TestTiktokenVocabOffline:
         import requests
         import tiktoken.load
 
+        from headroom.tokenizers import tiktoken_counter
         from headroom.tokenizers.tiktoken_counter import TiktokenVocabNotCached, load_encoding
 
         with pytest.raises(TiktokenVocabNotCached):
@@ -1077,8 +1078,13 @@ class TestTiktokenVocabOffline:
         monkeypatch.setattr(
             tiktoken.load, "read_file", lambda blobpath, *a, **k: requests.get(blobpath).content
         )
+        # Forget the first refusal, so the next call runs a fresh load through the
+        # replacement instead of replaying the cooldown's refusal.
+        tiktoken_counter._get_encoding.cache_clear()
+        tiktoken_counter._slots.clear()
         with pytest.raises(TiktokenVocabNotCached):
             load_encoding(_FAKE_ENCODING)
+        assert getattr(tiktoken.load.read_file, tiktoken_counter._GUARD_MARKER, False)
         assert vocab_downloads == []
 
     def test_the_claude_token_counter_falls_back_to_estimation(
