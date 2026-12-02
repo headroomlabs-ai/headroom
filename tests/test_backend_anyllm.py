@@ -940,7 +940,9 @@ async def test_stream_message_reports_provider_usage(monkeypatch: pytest.MonkeyP
     trailing usage-only chunk (``choices=[]``) was skipped, and output_tokens was
     a count of deltas while input_tokens was never reported at all.
     """
-    backend, instance = make_backend(monkeypatch)
+    backend, instance = make_backend(monkeypatch, provider="openai")
+    # Stand in for an adapter built on any-llm's OpenAI-compatible base.
+    monkeypatch.setattr(anyllm, "BaseOpenAIProvider", FakeAnyLLMInstance)
     instance.response = FakeAsyncStream(
         [
             SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hel"))]),
@@ -970,3 +972,128 @@ async def test_stream_message_reports_provider_usage(monkeypatch: pytest.MonkeyP
         "cache_read_input_tokens": 100,
         "cache_creation_input_tokens": 0,
     }
+
+
+def _usage_stream(usage: SimpleNamespace) -> FakeAsyncStream:
+    return FakeAsyncStream(
+        [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="hi"), finish_reason="stop")]
+            ),
+            SimpleNamespace(choices=[], usage=usage),
+        ]
+    )
+
+
+_HELLO = {"model": "claude", "messages": [{"role": "user", "content": "hello"}]}
+
+
+async def _stream_usage(backend: anyllm.AnyLLMBackend) -> dict[str, object]:
+    events = [event async for event in backend.stream_message(_HELLO, {})]
+    assert not [e for e in events if e.event_type == "error"]
+    return next(e for e in events if e.event_type == "message_delta").data["usage"]
+
+
+@pytest.mark.asyncio
+async def test_stream_message_normalizes_cache_write_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenRouter-style ``prompt_tokens_details.cache_write_tokens`` is a cache write."""
+    backend, instance = make_backend(monkeypatch)
+    instance.response = _usage_stream(
+        SimpleNamespace(
+            prompt_tokens=1500,
+            completion_tokens=9,
+            prompt_tokens_details=SimpleNamespace(cache_write_tokens=1200),
+        )
+    )
+
+    assert await _stream_usage(backend) == {
+        "input_tokens": 300,
+        "output_tokens": 9,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 1200,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("completion_tokens", "expected"), [(0, 0), (None, 1)])
+async def test_stream_message_keeps_explicit_zero_completion_tokens(
+    monkeypatch: pytest.MonkeyPatch, completion_tokens: int | None, expected: int
+) -> None:
+    """A reported completion_tokens=0 is kept; only a missing count falls back."""
+    backend, instance = make_backend(monkeypatch)
+    instance.response = _usage_stream(
+        SimpleNamespace(prompt_tokens=5, completion_tokens=completion_tokens)
+    )
+    assert (await _stream_usage(backend))["output_tokens"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["groq", "xai"])
+async def test_stream_message_omits_stream_options_for_native_adapters(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """Native-SDK adapters forward unknown kwargs to SDKs that reject stream_options."""
+    backend, instance = make_backend(monkeypatch, provider=provider)
+    stream = _usage_stream(SimpleNamespace(prompt_tokens=5, completion_tokens=1))
+
+    async def strict_acompletion(*, model, messages, stream):  # noqa: ANN001, ANN202
+        instance.calls.append({"model": model, "messages": messages, "stream": stream})
+        return stream_response
+
+    stream_response = stream
+    instance.acompletion = strict_acompletion  # type: ignore[method-assign]
+
+    assert (await _stream_usage(backend))["output_tokens"] == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_message_groq_sdk_omits_stream_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real any-llm Groq adapter, with only the native Groq call stubbed."""
+    pytest.importorskip("groq")
+    backend = anyllm.AnyLLMBackend(provider="groq", api_key="test-key")
+    native_calls: list[dict[str, object]] = []
+
+    async def native_create(*, model, messages, stream):  # noqa: ANN001, ANN202
+        native_calls.append({"model": model, "messages": messages, "stream": stream})
+        return FakeAsyncStream([])
+
+    monkeypatch.setattr(backend.llm.client.chat.completions, "create", native_create)
+
+    events = [event async for event in backend.stream_message(_HELLO, {})]
+    assert not [e for e in events if e.event_type == "error"]
+    assert len(native_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_message_openai_sdk_requests_usage_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real any-llm OpenAI adapter, with only the native OpenAI call stubbed."""
+    backend = anyllm.AnyLLMBackend(provider="openai", api_key="test-key")
+    native_calls: list[dict[str, object]] = []
+    base = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt"}
+
+    async def native_create(**kwargs):  # noqa: ANN003, ANN202
+        native_calls.append(kwargs)
+        return FakeAsyncStream(
+            [
+                {
+                    **base,
+                    "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
+                },
+                {
+                    **base,
+                    "choices": [],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+                },
+            ]
+        )
+
+    monkeypatch.setattr(backend.llm.client.chat.completions, "create", native_create)
+
+    assert await _stream_usage(backend) == {"input_tokens": 12, "output_tokens": 4}
+    assert native_calls[0]["stream_options"] == {"include_usage": True}

@@ -38,6 +38,21 @@ except ImportError:
     ANYLLM_AVAILABLE = False
     AnyLLM = None  # type: ignore
 
+try:
+    from any_llm.providers.openai.base import BaseOpenAIProvider
+except ImportError:
+    BaseOpenAIProvider = None  # type: ignore
+
+
+def _accepts_stream_options(llm: Any) -> bool:
+    """Whether the any-llm adapter forwards ``stream_options`` to an OpenAI-style API.
+
+    Only adapters built on any-llm's OpenAI-compatible base are known to accept
+    it; native-SDK adapters (e.g. Groq/xAI in any-llm 1.12) pass unknown kwargs
+    straight to their SDK, which rejects them and breaks the stream.
+    """
+    return BaseOpenAIProvider is not None and isinstance(llm, BaseOpenAIProvider)
+
 
 def _status_of(exc: BaseException) -> int | None:
     """Return a structured 4xx status carried by ``exc``, if any."""
@@ -329,10 +344,11 @@ class AnyLLMBackend(Backend):
                 "model": original_model,
                 "messages": messages,
                 "stream": True,
+            }
+            if _accepts_stream_options(self.llm):
                 # Ask for the trailing usage chunk; without it OpenAI-compatible
                 # providers report no token usage on a streamed turn.
-                "stream_options": {"include_usage": True},
-            }
+                kwargs["stream_options"] = {"include_usage": True}
 
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
@@ -391,10 +407,13 @@ class AnyLLMBackend(Backend):
             # mapped like the non-streaming LiteLLM path; the per-delta
             # ``output_tokens`` count above is only a fallback.
             final_usage: dict[str, Any] | None = None
+            # An explicit completion_tokens=0 is a real count, not a missing one.
+            reported_output = False
 
             async for chunk in cast(AsyncIterator[Any], stream_response):
                 if getattr(chunk, "usage", None):
                     final_usage = _anthropic_usage_from_litellm(chunk.usage)
+                    reported_output = getattr(chunk.usage, "completion_tokens", None) is not None
                 if not (hasattr(chunk, "choices") and chunk.choices):
                     continue
                 choice = chunk.choices[0]
@@ -498,7 +517,9 @@ class AnyLLMBackend(Backend):
             if final_usage is not None:
                 delta_usage = {
                     **final_usage,
-                    "output_tokens": final_usage["output_tokens"] or output_tokens,
+                    "output_tokens": (
+                        final_usage["output_tokens"] if reported_output else output_tokens
+                    ),
                 }
 
             yield StreamEvent(
