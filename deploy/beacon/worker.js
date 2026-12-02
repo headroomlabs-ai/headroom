@@ -146,6 +146,8 @@ const ALLOWED_RESOURCE = [
 // a list of spec; mapOf(spec) is an object whose KEYS are data (transform
 // names, skip reasons, status codes), each key itself held to 'str'.
 const MAP = Symbol('map');
+// On an object spec: the key without which the object is not stored at all.
+const NEEDS = Symbol('needs');
 const mapOf = (spec) => ({ [MAP]: spec });
 const nums = (...keys) => Object.fromEntries(keys.map((k) => [k, 'num']));
 
@@ -288,7 +290,9 @@ const NESTED = {
     miss: [{ reason: TURN_MISS, n: 'num' }],
     stop: [{ reason: TURN_STOP, n: 'num' }],
     rows: {
-      // Names of the row's fields, in order.
+      // Names of the row's fields, in order. Rows whose layout is not one
+      // listed above are not stored: numbers without their names say nothing.
+      [NEEDS]: 'fields',
       fields: TURN_ROW_FIELDS,
       ...nums('seen', 'retrieval_seen'),
       data: [TURN_ROW],
@@ -345,7 +349,7 @@ function clean(spec, value, depth = 0) {
     const kept = clean(s, value[key], depth + 1);
     if (kept !== undefined) out[key] = kept;
   }
-  return out;
+  return spec[NEEDS] && !Object.hasOwn(out, spec[NEEDS]) ? undefined : out;
 }
 
 // Cap on what ARRIVES, compressed or not.

@@ -22,7 +22,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -228,6 +227,10 @@ pub struct TurnFeatures {
     /// Digest of the tool definitions, 0 when there are none. In-memory
     /// matching only; never export.
     pub tools_digest: u64,
+    /// The model the body names, empty when it names none. A router may
+    /// forward another than the client asked for, and a provider's cache is
+    /// per model. In-memory matching only; never export.
+    pub model: String,
     pub messages: u32,
     pub context: ContextTokens,
     /// Position of the last assistant turn in the message list, if any.
@@ -323,7 +326,8 @@ impl<'de> Visitor<'de> for RunningDigests {
         let mut hasher = std::hash::DefaultHasher::new();
         let mut digests = Vec::new();
         while digests.len() < MAX_HISTORY_DIGESTS {
-            if seq.next_element_seed(HashJson(&mut hasher))?.is_none() {
+            let message = HashJson(&mut hasher, Unhashed::Everywhere);
+            if seq.next_element_seed(message)?.is_none() {
                 return Ok(digests);
             }
             digests.push(hasher.clone().finish());
@@ -333,9 +337,21 @@ impl<'de> Visitor<'de> for RunningDigests {
     }
 }
 
-/// Feeds a JSON value to a hasher as it is read, allocating nothing. Any
-/// `cache_control` member is left out.
-struct HashJson<'h>(&'h mut std::hash::DefaultHasher);
+/// Where [`HashJson`] leaves a `cache_control` member out of the digest.
+#[derive(Clone, Copy, PartialEq)]
+enum Unhashed {
+    /// On the object being read, and nowhere inside it: a tool definition,
+    /// whose parameters may themselves be named `cache_control`.
+    OnThisObject,
+    /// At any depth: a message, where it is always a breakpoint.
+    Everywhere,
+    Nowhere,
+}
+
+/// Feeds a JSON value to a hasher as it is read, allocating nothing. The
+/// digest does not depend on whitespace or on the order of an object's
+/// members, and leaves cache breakpoints out as [`Unhashed`] says.
+struct HashJson<'h>(&'h mut std::hash::DefaultHasher, Unhashed);
 
 impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
     type Value = ();
@@ -383,23 +399,36 @@ impl<'de> Visitor<'de> for HashJson<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let inside = match self.1 {
+            Unhashed::Everywhere => Unhashed::Everywhere,
+            _ => Unhashed::Nowhere,
+        };
         1u8.hash(self.0);
-        while seq.next_element_seed(HashJson(self.0))?.is_some() {}
+        while seq.next_element_seed(HashJson(self.0, inside))?.is_some() {}
         2u8.hash(self.0);
         Ok(())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        3u8.hash(self.0);
+        let inside = match self.1 {
+            Unhashed::Everywhere => Unhashed::Everywhere,
+            _ => Unhashed::Nowhere,
+        };
+        // Each member is hashed on its own and the digests added up, so the
+        // order the members were written in does not matter.
+        let mut members = 0u64;
         while let Some(key) = map.next_key::<Cow<'_, str>>()? {
-            if key == "cache_control" {
+            if key == "cache_control" && self.1 != Unhashed::Nowhere {
                 map.next_value::<IgnoredAny>()?;
-            } else {
-                key.hash(self.0);
-                map.next_value_seed(HashJson(self.0))?;
+                continue;
             }
+            let mut member = std::hash::DefaultHasher::new();
+            key.hash(&mut member);
+            map.next_value_seed(HashJson(&mut member, inside))?;
+            members = members.wrapping_add(member.finish());
         }
-        4u8.hash(self.0);
+        3u8.hash(self.0);
+        members.hash(self.0);
         Ok(())
     }
 }
@@ -451,15 +480,17 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         system: None,
         system_open: true,
     };
+    walk.features.model = body.model.as_deref().unwrap_or_default().to_string();
     if let Some(tools) = body.tools.map(RawValue::get) {
         // Sized as text: the definitions are not deserialized, unless one of
         // them carries a cache breakpoint to count.
         walk.features.context.tool_defs = walk.estimate(tools);
         walk.features.tools_digest = tools_digest(tools);
         if tools.contains("\"cache_control\"") {
-            if let Ok(Content::Nodes(definitions)) = serde_json::from_str::<Content<'_>>(tools) {
-                definitions.iter().for_each(|tool| walk.breakpoint(tool));
-            }
+            // A list too large to read fails the turn, as a body too large
+            // does: a turn described without its breakpoints would be wrong.
+            let definitions: Content<'_> = serde_json::from_str(tools)?;
+            walk.breakpoints(&definitions);
         }
     }
     match dialect {
@@ -518,6 +549,8 @@ struct Body<'a> {
     instructions: Content<'a>,
     #[serde(borrow, default)]
     tools: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    model: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     messages: Content<'a>,
     #[serde(borrow, default)]
@@ -839,26 +872,38 @@ struct Walk {
     system_open: bool,
 }
 
-/// Digest of the tool definitions, the same wherever a cache breakpoint sits
-/// on them: each definition is hashed member by member, `cache_control` left
-/// out. Anything that is not a list of objects is hashed as its text.
+/// Digest of the tool definitions, or 0 for none. It is the same wherever a
+/// cache breakpoint sits on a definition and however the JSON is laid out.
 fn tools_digest(tools: &str) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    match serde_json::from_str::<Vec<BTreeMap<String, &RawValue>>>(tools) {
-        Ok(definitions) => {
-            for definition in &definitions {
-                0u8.hash(&mut hasher);
-                for (key, value) in definition {
-                    if key != "cache_control" {
-                        key.hash(&mut hasher);
-                        value.get().hash(&mut hasher);
-                    }
-                }
-            }
+    struct Definitions;
+
+    impl<'de> Visitor<'de> for Definitions {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of tool definitions")
         }
-        Err(_) => tools.hash(&mut hasher),
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+            let mut hasher = std::hash::DefaultHasher::new();
+            let mut any = false;
+            while seq
+                .next_element_seed(HashJson(&mut hasher, Unhashed::OnThisObject))?
+                .is_some()
+            {
+                any = true;
+            }
+            Ok(if any { hasher.finish().max(1) } else { 0 })
+        }
     }
-    hasher.finish().max(1)
+
+    let mut reader = serde_json::Deserializer::from_str(tools);
+    reader.deserialize_seq(Definitions).unwrap_or_else(|_| {
+        // Not a list: hashed as the text it is.
+        let mut hasher = std::hash::DefaultHasher::new();
+        tools.trim().hash(&mut hasher);
+        hasher.finish().max(1)
+    })
 }
 
 impl Walk {
@@ -866,6 +911,13 @@ impl Walk {
     fn breakpoint(&mut self, node: &Node<'_>) {
         if let Some(control) = node.cache_control.as_deref() {
             self.cache_control(control);
+        }
+    }
+
+    /// Count the cache breakpoints on the parts of `content`.
+    fn breakpoints(&mut self, content: &Content<'_>) {
+        for part in content.nodes() {
+            self.breakpoint(part);
         }
     }
 
@@ -886,7 +938,7 @@ impl Walk {
             Content::Empty => Vec::new(),
             Content::Text(text) => vec![text],
             Content::Nodes(nodes) => {
-                nodes.iter().for_each(|node| self.breakpoint(node));
+                self.breakpoints(content);
                 nodes
                     .iter()
                     .filter_map(|node| node.text.as_deref())
@@ -1014,7 +1066,10 @@ impl Walk {
                     "tool_use" => {
                         self.tool_call(block.name.as_deref(), block.input, in_last_turn);
                     }
-                    "tool_result" => self.tool_result(&block.content, after_last_turn),
+                    "tool_result" => {
+                        self.breakpoints(&block.content);
+                        self.tool_result(&block.content, after_last_turn);
+                    }
                     "thinking" | "redacted_thinking" => {
                         self.features.context.thinking += self.estimate_opt(&block.thinking);
                         self.features.context.opaque +=
@@ -1047,16 +1102,21 @@ impl Walk {
             let after_last_turn = last_assistant.is_some_and(|last| index > last);
             let role = message.role.as_deref().unwrap_or_default();
             self.system_open &= matches!(role, "system" | "developer");
+            // Gateways that speak Chat Completions to a caching provider
+            // carry its breakpoints on messages of any role, on their parts
+            // and on tool-call entries.
+            self.breakpoint(message);
+            for call in message.tool_calls.nodes() {
+                self.breakpoint(call);
+            }
             match role {
                 "system" | "developer" => self.system_prompt(&message.content),
-                "tool" | "function" => self.tool_result(&message.content, after_last_turn),
+                "tool" | "function" => {
+                    self.breakpoints(&message.content);
+                    self.tool_result(&message.content, after_last_turn);
+                }
                 _ => {
-                    // Gateways that speak Chat Completions to a caching
-                    // provider carry its breakpoints on messages and parts.
-                    self.breakpoint(message);
-                    for part in message.content.nodes() {
-                        self.breakpoint(part);
-                    }
+                    self.breakpoints(&message.content);
                     self.features.context.text += self.content_text_tokens(&message.content);
                     self.count_media(&message.content);
                     let calls = message.tool_calls.nodes().iter();
@@ -1644,6 +1704,78 @@ mod tests {
             .map(|n| json!({"n": n}))
             .collect::<Vec<_>>());
         assert_eq!(digests(long).len(), MAX_HISTORY_DIGESTS);
+    }
+
+    #[test]
+    fn chat_breakpoints_are_counted_on_messages_of_every_role_and_tool_calls() {
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        let five = json!({"type": "ephemeral"});
+        let found = features(
+            json!({"model": "gpt-x", "messages": [
+                {"role": "system", "content": "rules", "cache_control": five},
+                {"role": "system", "content": [{"type": "text", "text": "more", "cache_control": five}]},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "cache_control": five,
+                     "function": {"name": "shell", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "cache_control": five,
+                 "content": [{"type": "text", "text": "out", "cache_control": hour}]},
+            ]}),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!((found.breakpoints, found.cache_ttl), (5, CacheTtl::OneHour));
+        assert_eq!(found.model, "gpt-x");
+    }
+
+    #[test]
+    fn a_breakpoint_inside_an_anthropic_tool_result_is_counted() {
+        let found = features(
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "out",
+                     "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!((found.breakpoints, found.cache_ttl), (1, CacheTtl::OneHour));
+    }
+
+    #[test]
+    fn the_tools_digest_is_zero_for_no_tools_and_ignores_layout() {
+        let digest = |body: &str| {
+            extract(body.as_bytes(), Dialect::OpenAiResponses)
+                .unwrap()
+                .tools_digest
+        };
+        let tools = digest(r#"{"tools": [{"name": "a", "parameters": {"x": 1, "y": [2]}}]}"#);
+
+        assert_eq!(digest(r#"{"input": "hi"}"#), 0);
+        assert_eq!(digest(r#"{"tools": []}"#), 0);
+        assert_eq!(digest(r#"{"tools": [ ]}"#), 0);
+        assert_ne!(tools, 0);
+        assert_eq!(
+            tools,
+            digest(r#"{"tools":[ { "parameters":{"y":[2],"x":1},  "name":"a" } ]}"#)
+        );
+        assert_ne!(
+            tools,
+            digest(r#"{"tools": [{"name": "a", "parameters": {"x": 1, "y": [3]}}]}"#)
+        );
+        assert_ne!(
+            digest(r#"{"tools": [{"name": "a"}, {"name": "b"}]}"#),
+            digest(r#"{"tools": [{"name": "b"}, {"name": "a"}]}"#),
+            "the order of the tools is part of the prefix"
+        );
+    }
+
+    #[test]
+    fn a_marked_tool_list_too_large_to_read_fails_the_turn() {
+        let tool = r#"{"name": "t", "cache_control": {"type": "ephemeral"}}"#;
+        let tools = vec![tool; MAX_NODES].join(",");
+        let body = format!(r#"{{"tools": [{tools}], "messages": []}}"#);
+
+        assert!(extract(body.as_bytes(), Dialect::AnthropicMessages).is_err());
     }
 
     #[test]
