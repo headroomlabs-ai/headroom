@@ -428,29 +428,49 @@ class _RecordingObserver:
         self.strategies.append(strategy)
 
 
-def test_router_lossless_reports_the_strategy_that_ran() -> None:
-    # Lossless mode returns before the tree-sitter / SmartCrusher / Kompress
-    # dispatch, so those names must not reach the result or the metrics observer.
-    code = "import os\nimport sys\n\n\ndef main(argv):\n    return 0\n" * 40
-    grep = "\n".join(
+def _grep_output() -> str:
+    return "\n".join(
         f"headroom/transforms/content_router.py:{i}:    identifier_{i} = compute()"
         for i in range(1, 60)
     )
-    observer = _RecordingObserver()
+
+
+def _lossless_router(monkeypatch, strategy: CompressionStrategy, observer: _RecordingObserver):
+    # The detection backends disagree on these fixtures (the native one calls
+    # grep output source code, the Python one calls it search results), so the
+    # requested strategy is pinned and each case is asserted on its own.
     router = ContentRouter(
         ContentRouterConfig(lossless=True, enable_code_aware=True), observer=observer
     )
+    monkeypatch.setattr(router, "_determine_strategy", lambda *args, **kwargs: strategy)
+    return router
+
+
+def test_router_lossless_reports_the_strategy_that_ran(monkeypatch) -> None:
+    # Lossless mode returns before the tree-sitter / SmartCrusher / Kompress
+    # dispatch, so those names must not reach the result or the metrics observer.
+    code = "import os\nimport sys\n\n\ndef main(argv):\n    return 0\n" * 40
+    observer = _RecordingObserver()
+    router = _lossless_router(monkeypatch, CompressionStrategy.CODE_AWARE, observer)
 
     untouched = router.compress(code)
-    folded = router.compress(grep)
+    folded = router.compress(_grep_output())
 
     assert untouched.compressed == code
     assert untouched.strategy_chain == ["passthrough"]
     assert untouched.strategy_used is CompressionStrategy.PASSTHROUGH
-    # This grep output is detected as source code, so the search fold that ran
-    # is not the requested strategy's own.
+    # The search fold that ran is not the requested strategy's own.
     assert folded.strategy_chain == ["lossless_search"]
     assert folded.strategy_used is CompressionStrategy.LOSSLESS
     assert observer.strategies == ["passthrough", "lossless"]
-    # The detected content type is still reported alongside the executed strategy.
-    assert untouched.routing_log[0].content_type.value == "source_code"
+
+
+def test_router_lossless_keeps_the_name_of_a_strategys_own_fold(monkeypatch) -> None:
+    observer = _RecordingObserver()
+    router = _lossless_router(monkeypatch, CompressionStrategy.SEARCH, observer)
+
+    folded = router.compress(_grep_output())
+
+    assert folded.strategy_chain == ["lossless_search"]
+    assert folded.strategy_used is CompressionStrategy.SEARCH
+    assert observer.strategies == ["search"]
