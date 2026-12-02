@@ -2248,27 +2248,6 @@
                               }
                             },
                             {
-                              "key": "hour",
-                              "value": {
-                                "arrayValue": {
-                                  "values": [
-                                    {
-                                      "intValue": "3"
-                                    },
-                                    {
-                                      "intValue": "0"
-                                    },
-                                    {
-                                      "intValue": "0"
-                                    },
-                                    {
-                                      "intValue": "0"
-                                    }
-                                  ]
-                                }
-                              }
-                            },
-                            {
                               "key": "miss",
                               "value": {
                                 "arrayValue": {
@@ -2311,7 +2290,7 @@
                                     {
                                       "key": "fields",
                                       "value": {
-                                        "stringValue": "family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size.pred_bucket"
+                                        "stringValue": "family.harness.stop.kind.gap.miss.uncached.cache_read.cache_write.output.system.tool_defs.text.tool_use.tool_result.thinking.opaque.msgs.tool_calls.tool.new_results.results_in.results_out.lossy_folds.markers.retrievals.others.lag.fold.overhead.ttfb.total.flags.ttl.gap_ratio.shared_gap.read_ratio.cold_event.endpoint.prefix_size"
                                       }
                                     },
                                     {
@@ -2326,13 +2305,13 @@
                                         "arrayValue": {
                                           "values": [
                                             {
-                                              "stringValue": "6.6.2.5.0.0.15.16.13.11.12.14.9.9.15.0.0.2.3.99.3.15.13.1.1.0.0.0.0.6.10.13.1.2.0.0.4.1.4.14.0"
+                                              "stringValue": "6.6.2.5.0.0.15.16.13.11.12.14.9.9.15.0.0.2.3.99.3.15.13.1.1.0.0.0.0.6.10.13.1.2.0.0.4.1.4.14"
                                             },
                                             {
-                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14.0"
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14"
                                             },
                                             {
-                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.9.13.0.0.3.1.7.1.10.10.0.0.0.0.0.0.6.10.13.1.2.1.2.4.0.4.14.0"
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.9.13.0.0.3.1.7.1.10.10.0.0.0.0.0.0.6.10.13.1.2.1.2.4.0.4.14"
                                             }
                                           ]
                                         }
@@ -2350,7 +2329,7 @@
                                         "arrayValue": {
                                           "values": [
                                             {
-                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14.0"
+                                              "stringValue": "6.6.2.5.2.0.15.16.13.11.12.14.9.10.15.0.0.3.2.99.2.15.15.0.0.1.1.1.4.6.10.13.5.2.1.2.4.0.4.14"
                                             }
                                           ]
                                         }

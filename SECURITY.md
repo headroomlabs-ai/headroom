@@ -155,9 +155,7 @@ host, and what the local admin surface does and does not allow. The summary:
     expected; `cold`, turns by what changed before them (`first_turn`, `model_switch`,
     `tools_changed`, `system_changed`, `history_rewritten`, `endpoint_changed`);
     `endpoint`, turns by kind of provider endpoint (`anthropic`, `bedrock`, `vertex`,
-    `openai`, `azure`, `other`), never its host name; and `hour`, turns by quarter of
-    the UTC day. `hour` is the only clock reading in the section and is four counters,
-    not a time. The system prompt and tools are compared through digests held in memory;
+    `openai`, `azure`, `other`), never its host name. No time of day is sent. The system prompt and tools are compared through digests held in memory;
     no digest and nothing derived from one but a bucket is sent.
   - `rows` (`fields`, `seen`, `data`, `retrieval_seen`, `retrieval_data`, `truncated`): a
     capped, unordered sample of at most 48 turns. Each is a string of dot-separated small
@@ -168,7 +166,7 @@ host, and what the local admin surface does and does not allow. The summary:
     `tool_calls`, `tool`, `new_results`, `results_in`, `results_out`, `lossy_folds`,
     `markers`, `retrievals`, `others`, `lag`, `fold`, `overhead`, `ttfb`, `total`,
     `flags`, `ttl`, `gap_ratio`, `shared_gap`, `read_ratio`, `cold_event`, `endpoint`,
-    `prefix_size`, `pred_bucket` (reserved, always 0). `harness` is a position in the same fixed list of harness names that
+    `prefix_size`. `harness` is a position in the same fixed list of harness names that
     `client_usage` uses. A row carries no identifier and no timestamp, and the rows are sent sorted,
     not in the order the turns happened.
 

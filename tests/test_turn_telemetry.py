@@ -64,6 +64,8 @@ class Provider:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self._replies: list[list[dict[str, Any]]] = []
+        # Cached tokens the next Anthropic replies report as read.
+        self.cache_read = 2_000
 
     def will_reply(self, *content: dict[str, Any]) -> None:
         """Queue the content of the next Anthropic reply."""
@@ -94,7 +96,7 @@ class Provider:
             "stop_sequence": None,
             "usage": {
                 "input_tokens": 12,
-                "cache_read_input_tokens": 2_000,
+                "cache_read_input_tokens": self.cache_read,
                 "cache_creation_input_tokens": 300,
                 "output_tokens": 40,
             },
@@ -677,6 +679,9 @@ def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(b
         ("https://api.anthropic.com/v1/messages", "anthropic"),
         ("https://bedrock-runtime.us-east-1.amazonaws.com/model/x/invoke", "bedrock"),
         ("https://us-central1-aiplatform.googleapis.com/v1/projects/p", "vertex"),
+        ("https://aiplatform.googleapis.com/v1/projects/p", "vertex"),
+        ("https://s3.us-east-1.amazonaws.com/bucket", "other"),
+        ("https://generativelanguage.googleapis.com/v1beta/models", "other"),
         ("https://api.openai.com/v1/responses", "openai"),
         ("https://acme.openai.azure.com/openai/deployments/d", "azure"),
         (f"https://llm.{CANARY}.internal/v1/messages", "other"),
@@ -745,7 +750,7 @@ def test_a_conversation_reports_its_cache_lifetimes_and_what_was_read(beacon):
     # The client's breakpoint on the system prompt, and the one the proxy
     # adds on the history: the forwarded request is what is described.
     assert turns["hist"]["breakpoints"]["counts"][2] == 5
-    assert sum(turns["hour"]) == 5
+    assert "hour" not in turns
     assert {row["event"]: row["n"] for row in turns["cold"]} == {"first_turn": 2}
     assert sum(turns["gap_ratio"]["hits"]) == 3, "every later turn has a lifetime and a gap"
     assert sum(turns["shared_gap"]["hits"]) == 3

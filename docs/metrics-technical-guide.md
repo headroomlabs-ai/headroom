@@ -315,13 +315,12 @@ The section is read from the request body the client sent and the body the proxy
 | `gap` `{edges_s, hits, misses}` | Prompt-cache hits and misses by idle time since the conversation's previous turn. The edges run to 7,200 s with one either side of an hour (3,300 and 3,900). |
 | `ttl[]` `{ttl, n}` | Turns by the cache lifetime the forwarded request asked for: `none` (no breakpoint), `5m`, `1h`, `other`, or `implicit` where the provider caches without being asked. With several breakpoints it is the longest. |
 | `hist.breakpoints` | Histogram of `cache_control` breakpoints in the forwarded request, the proxy's own included. |
-| `gap_ratio` `{edges, hits, misses, early}` | The same idle time divided by that lifetime (300 s, 3,600 s, or for `implicit` and `other` the lifetime the proxy's cache tracker assumes). Under 1 the cache should still be warm. `early` is the misses the proxy could not explain: a stable prefix, inside the lifetime. |
-| `shared_gap` `{hits, misses}` | Like `gap`, over the same edges, but idle time since any conversation through this proxy last sent the same model, system prompt and tools. The proxy remembers the last 512 such segments, in memory, by digest. |
+| `gap_ratio` `{edges, hits, misses, early}` | The same idle time divided by that lifetime (300 s, 3,600 s, or for `implicit` and `other` the lifetime the proxy's cache tracker assumes). A request with no breakpoint has no lifetime and is not counted. Under 1 the cache should still be warm. `early` is the misses with nothing changed (no cold event) and the request's own lifetime not yet over. It does not depend on `miss`, whose tracker times every request against one configured lifetime. |
+| `shared_gap` `{hits, misses}` | Like `gap`, over the same edges, but idle time since any conversation through this proxy last sent the same model, system prompt and tools to the same kind of endpoint under the same tenant key. A request the provider refused or failed is not counted and does not reset the clock. The proxy remembers the last 512 such segments, in memory, by digest. |
 | `read_ratio` `{edges, counts}` | For turns the proxy expected a cached prefix on: cached tokens read over tokens expected. `counts` is none read, then under 0.5, under 0.95, and the rest. Tells a partial hit from a full miss. |
 | `hist.prefix_size` | Histogram of those expected cached tokens. |
-| `cold[]` `{event, n}` | Turns that could not have found the conversation's cache warm, by the first thing that changed: `first_turn`, `endpoint_changed`, `model_switch`, `tools_changed`, `system_changed`, `history_rewritten`. `history_rewritten` is only known for a turn that missed. |
-| `endpoint[]` `{endpoint, n}` | Turns by kind of provider endpoint, from the upstream host: `anthropic`, `bedrock`, `vertex`, `openai`, `azure`, `other`. The host itself is not kept. |
-| `hour` | Turns by quarter of the UTC day: 00-06, 06-12, 12-18, 18-24. |
+| `cold[]` `{event, n}` | Turns that could not have found the conversation's cache warm, by the first thing that changed: `first_turn`, `endpoint_changed`, `model_switch`, `tools_changed`, `system_changed`, `history_rewritten`. `history_rewritten` is only known for a turn that missed. A turn that follows one the proxy did not describe reports none: what changed is not known. The system prompt is the system messages that lead the conversation, and tools are compared without their cache breakpoints. |
+| `endpoint[]` `{endpoint, n}` | Turns by kind of provider endpoint, from the upstream host: `anthropic`, `bedrock` (a `bedrock-runtime` host), `vertex` (an `aiplatform` host), `openai`, `azure`, `other`. The host itself is not kept. |
 | `miss[]` `{reason, n}` | Cache misses by cause: `ttl_expiry`, `prefix_change`, `unknown`. |
 | `stop[]` `{reason, n}` | Turns by stop reason: `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `pause_turn`, `refusal`, `other`, `unknown`. The OpenAI paths report `unknown`. |
 
@@ -363,7 +362,6 @@ A row is a string of dot-separated integers, in the order named by `rows.fields`
 | `cold_event` | 0 none, 1 first_turn, 2 model_switch, 3 tools_changed, 4 system_changed, 5 history_rewritten, 6 endpoint_changed. |
 | `endpoint` | 0 other, 1 anthropic, 2 bedrock, 3 vertex, 4 openai, 5 azure. |
 | `prefix_size` | Bucket of the expected cached tokens. |
-| `pred_bucket` | Reserved for a predicted cache state. Always 0. |
 
 ### What is never in it
 

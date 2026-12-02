@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
+from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.telemetry.turns import (
     CACHE_MISS_REASONS,
     TOOL_CATEGORIES,
@@ -61,15 +62,16 @@ MAX_SERVER_RETRIEVALS = 16
 
 # `FoldKind` in crates/headroom-core/src/turn_features.rs.
 _UNCHANGED, _RETRIEVABLE = 0, 1
-# Host suffix -> the kind of endpoint behind it. A host matching none is
+# Host suffix -> the kind of endpoint behind it, and for a cloud that hosts
+# many services the label the host must start with. A host matching none is
 # `other`, and only the kind is kept: a host name can be a company's own.
 _ENDPOINT_HOSTS = (
-    ("anthropic.com", "anthropic"),
-    ("amazonaws.com", "bedrock"),
-    ("googleapis.com", "vertex"),
-    ("azure.com", "azure"),
-    ("openai.com", "openai"),
-    ("chatgpt.com", "openai"),
+    ("anthropic.com", "", "anthropic"),
+    ("amazonaws.com", "bedrock-runtime", "bedrock"),
+    ("googleapis.com", "aiplatform", "vertex"),
+    ("azure.com", "", "azure"),
+    ("openai.com", "", "openai"),
+    ("chatgpt.com", "", "openai"),
 )
 
 
@@ -79,9 +81,13 @@ def endpoint_kind(url: str) -> str:
         host = (urlsplit(url).hostname or "").lower()
     except ValueError:  # not a URL
         return "other"
-    for suffix, kind in _ENDPOINT_HOSTS:
+    for suffix, service, kind in _ENDPOINT_HOSTS:
         if host == suffix or host.endswith("." + suffix):
-            return kind
+            # `bedrock-runtime.us-east-1.amazonaws.com`, and Vertex's regional
+            # `us-central1-aiplatform.googleapis.com` beside the global host.
+            first = host.split(".", 1)[0]
+            named = first.startswith(service) or first.endswith("-" + service)
+            return kind if named else "other"
     return "other"
 
 
@@ -157,6 +163,7 @@ class TurnCapture:
         "_future",
         "_inbound",
         "_server_retrievals",
+        "_tenant",
         "conversation",
         "skipped",
     )
@@ -185,6 +192,8 @@ class TurnCapture:
         # The model id, to tell one conversation turn's model from the next
         # and one cached segment from another. In memory only.
         self._model = model
+        # Whose credentials the request runs under, as the proxy names it.
+        self._tenant = get_current_tenant_key()
         self._endpoint = "other"
         self._expected_cached: int | None = None
         self._cache_ttl_s = 0
@@ -283,6 +292,7 @@ class TurnCapture:
             cache_ttl_s=self._cache_ttl_s,
             history_rewritten=self._history_rewritten,
             model=self._model,
+            tenant=self._tenant,
             system_digest=raw["system_digest"],
             tools_digest=raw["tools_digest"],
         )

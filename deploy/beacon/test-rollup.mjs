@@ -503,7 +503,7 @@ if (dir) {
   injected.turns.cold.push({ event: 'acme_customer_x', n: 1 });
   injected.turns.endpoint.push({ endpoint: 'acme.internal', n: 1 }, { endpoint: 'acme_gateway', n: 1 });
   injected.turns.shared_gap.segment = '0f0f0f0f0f0f0f0f';           // a digest must not be stored
-  injected.turns.hour.push('2026-12-01T10:00:00Z');                // nor a timestamp
+  injected.turns.hour = [0, 1, 2, 0];                              // nor a time of day
   const hostile = [...resourceAttrs.filter((a) => a.key !== 'headroom.stack'),
     { key: 'headroom.stack', value: any({ cwd: '/home/me' }) }];
   const { resource: badResource, ...dropped } = await store(injected, hostile);
