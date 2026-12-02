@@ -2233,9 +2233,13 @@ def content_cache_key(
 # "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
 # lines, `table` columns and key-order-preserving columns; older renders of
 # the same input differ and some no longer decode.
+# "split-beats-fold": a relevance split ships only when it has fewer tokens
+# than the lossless fold; a split cached before that may be the weaker one.
 # "rust-lossless": the Rust lossless pass competes in the lossless-first stage,
 # and a fold above half the input competes with the lossy compressor.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2,rust-lossless"
+_ROUTING_POLICY_REVISION = (
+    "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold,rust-lossless"
+)
 
 
 def _config_namespace(config: Any) -> str:
@@ -5229,8 +5233,9 @@ class ContentRouter(Transform):
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
             split = self._relevance_split_compress(content, kind, context)
-            split_tokens = _estimate_tokens(split) if split is not None else None
-            if split_tokens is not None and split_tokens < _estimate_tokens(_ll_content):
+            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
+                _ll_content
+            ):
                 return (
                     split,
                     split_tokens,
