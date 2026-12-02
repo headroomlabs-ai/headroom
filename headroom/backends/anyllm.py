@@ -17,7 +17,11 @@ from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
 
 from .base import Backend, BackendResponse, StreamEvent
-from .litellm import _convert_anthropic_tool, _convert_tool_choice
+from .litellm import (
+    _anthropic_usage_from_litellm,
+    _convert_anthropic_tool,
+    _convert_tool_choice,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +329,9 @@ class AnyLLMBackend(Backend):
                 "model": original_model,
                 "messages": messages,
                 "stream": True,
+                # Ask for the trailing usage chunk; without it OpenAI-compatible
+                # providers report no token usage on a streamed turn.
+                "stream_options": {"include_usage": True},
             }
 
             if "max_tokens" in body:
@@ -380,8 +387,14 @@ class AnyLLMBackend(Backend):
             tool_calls: dict[int, dict[str, Any]] = {}
             tool_order: list[int] = []
             stop_reason = "end_turn"
+            # Real usage from the provider's trailing usage chunk (choices=[]),
+            # mapped like the non-streaming LiteLLM path; the per-delta
+            # ``output_tokens`` count above is only a fallback.
+            final_usage: dict[str, Any] | None = None
 
             async for chunk in cast(AsyncIterator[Any], stream_response):
+                if getattr(chunk, "usage", None):
+                    final_usage = _anthropic_usage_from_litellm(chunk.usage)
                 if not (hasattr(chunk, "choices") and chunk.choices):
                     continue
                 choice = chunk.choices[0]
@@ -481,12 +494,19 @@ class AnyLLMBackend(Backend):
                     data={"type": "content_block_stop", "index": current_block_index},
                 )
 
+            delta_usage: dict[str, Any] = {"output_tokens": output_tokens}
+            if final_usage is not None:
+                delta_usage = {
+                    **final_usage,
+                    "output_tokens": final_usage["output_tokens"] or output_tokens,
+                }
+
             yield StreamEvent(
                 event_type="message_delta",
                 data={
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                    "usage": {"output_tokens": output_tokens},
+                    "usage": delta_usage,
                 },
             )
 

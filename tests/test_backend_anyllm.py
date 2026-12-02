@@ -930,3 +930,43 @@ async def test_send_message_forwards_service_tier(
         method = backend.send_message if wire_format == "anthropic" else backend.send_openai_message
         assert (await method(body, {})).status_code == 200
     assert instance.calls[0]["service_tier"] == "standard_only"
+
+
+@pytest.mark.asyncio
+async def test_stream_message_reports_provider_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Streaming must report the provider's real token usage, like send_message.
+
+    Regression: the request never set ``stream_options.include_usage``, the
+    trailing usage-only chunk (``choices=[]``) was skipped, and output_tokens was
+    a count of deltas while input_tokens was never reported at all.
+    """
+    backend, instance = make_backend(monkeypatch)
+    instance.response = FakeAsyncStream(
+        [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hel"))]),
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="lo"), finish_reason="stop")]
+            ),
+            SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(
+                    prompt_tokens=120,
+                    completion_tokens=7,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=100),
+                ),
+            ),
+        ]
+    )
+
+    events = [
+        event async for event in backend.stream_message({"model": "claude", "messages": []}, {})
+    ]
+
+    assert instance.calls[0]["stream_options"] == {"include_usage": True}
+    message_delta = next(e for e in events if e.event_type == "message_delta")
+    assert message_delta.data["usage"] == {
+        "input_tokens": 20,
+        "output_tokens": 7,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 0,
+    }
