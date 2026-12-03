@@ -1466,9 +1466,11 @@ fn omitted_files_notice(paths: &[String]) -> String {
     }
 }
 
-/// The path a reader knows the file by: the `+++` side, or the `---` side
-/// for a deletion, falling back to the `diff --git` header when the file
-/// has neither line (binary files, pure renames).
+/// The path a reader knows the file by: the `+++` side, the `---` side for a
+/// deletion, the `rename to` / `copy to` line for a header-only move, or the
+/// `diff --git` header when both sides name the same path (binary files).
+/// Paths may themselves contain ` b/`, so the header is never split on it;
+/// when its two sides differ, the header is shown whole.
 fn file_display_path(file: &DiffFile) -> String {
     fn side(line: &str, marker: &str, prefix: &str) -> Option<String> {
         let rest = line.strip_prefix(marker)?;
@@ -1478,14 +1480,37 @@ fn file_display_path(file: &DiffFile) -> String {
         }
         Some(rest.strip_prefix(prefix).unwrap_or(rest).to_string())
     }
+    let moved_to = || {
+        file.rename_lines.iter().find_map(|line| {
+            line.strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+                .map(|path| path.trim().to_string())
+        })
+    };
     side(&file.new_file, "+++ ", "b/")
         .or_else(|| side(&file.old_file, "--- ", "a/"))
-        .or_else(|| {
-            file.header
-                .rsplit_once(" b/")
-                .map(|(_, path)| path.trim().to_string())
+        .or_else(moved_to)
+        .or_else(|| same_path_in_header(&file.header))
+        .unwrap_or_else(|| {
+            let header = file
+                .header
+                .strip_prefix("diff --git ")
+                .unwrap_or(&file.header);
+            header.trim().to_string()
         })
-        .unwrap_or_else(|| file.header.clone())
+}
+
+/// `P` from `diff --git a/P b/P`. With the same path on both sides the
+/// header is `a/` + P + ` b/` + P, so it splits exactly in the middle even
+/// when P contains ` b/`. `None` when the two sides differ.
+fn same_path_in_header(header: &str) -> Option<String> {
+    let rest = header.strip_prefix("diff --git a/")?.trim_end();
+    let both = rest.len().checked_sub(3)?;
+    if both % 2 != 0 || !rest.is_char_boundary(both / 2) {
+        return None;
+    }
+    let (left, right) = rest.split_at(both / 2);
+    (right.strip_prefix(" b/")? == left).then(|| left.to_string())
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -2523,5 +2548,41 @@ mod tests {
         let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
 
         assert_eq!(footer(&r.compressed), "[20 files changed, +20 -20 lines]");
+    }
+
+    /// 20 one-line doc changes plus `special`, which has fewer changes and
+    /// is therefore the one file the cap drops.
+    fn omitted_footer_for(special: &str) -> String {
+        let input = many_files_with(20, 20, special);
+        let cfg = DiffCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        };
+        let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+        footer(&r.compressed).to_string()
+    }
+
+    #[test]
+    fn omitted_rename_is_named_by_its_full_destination() {
+        let rename = "diff --git a/draft.png b/Release b/report.png\n\
+                      similarity index 100%\n\
+                      rename from draft.png\n\
+                      rename to Release b/report.png";
+        let footer = omitted_footer_for(rename);
+        assert!(
+            footer.ends_with("1 file omitted: Release b/report.png]"),
+            "{footer}"
+        );
+    }
+
+    #[test]
+    fn omitted_binary_file_in_a_spaced_directory_keeps_its_full_path() {
+        let binary = "diff --git a/Release b/logo.png b/Release b/logo.png\n\
+                      Binary files a/Release b/logo.png and b/Release b/logo.png differ";
+        let footer = omitted_footer_for(binary);
+        assert!(
+            footer.ends_with("1 file omitted: Release b/logo.png]"),
+            "{footer}"
+        );
     }
 }
