@@ -727,6 +727,19 @@ SETTINGS: tuple[SettingField, ...] = (
         tier="advanced",
     ),
     SettingField(
+        "HEADROOM_MEMORY_STORAGE_ROOT",
+        "memory_storage_root",
+        "Memory storage root",
+        "Memory",
+        "str",
+        default="",
+        help=(
+            "Directory holding the per-project memory stores (one subdirectory per "
+            "project). Wins over the root derived from memory_db_path."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
         "HEADROOM_MEMORY_PROJECT_ROOT",
         "memory_project_root",
         "Memory project root",

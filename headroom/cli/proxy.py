@@ -995,6 +995,18 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-storage-root",
+    default="",
+    envvar="HEADROOM_MEMORY_STORAGE_ROOT",
+    help=(
+        "Directory holding the per-project memory stores (one subdirectory per "
+        "project). Wins over --memory-db-path. Default: the directory of an "
+        "explicit --memory-db-path, else ~/.headroom/memory in "
+        "--memory-project-key=git and {cwd}/.headroom/memories otherwise. "
+        "Env: HEADROOM_MEMORY_STORAGE_ROOT."
+    ),
+)
+@click.option(
     "--memory-storage",
     type=click.Choice(["project", "user", "global"], case_sensitive=False),
     default="project",
@@ -1031,8 +1043,8 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "common git dir, so the main checkout, linked worktrees, and subdirectories "
         "share one DB per repo; non-git and non-local paths fall back to the cwd key. "
         "In git mode per-project stores live under ~/.headroom/memory unless "
-        "--memory-storage-root names a directory, so every launch from any "
-        "worktree reaches the same store."
+        "--memory-storage-root names a directory (or --memory-db-path seeds one), "
+        "so every launch from any worktree reaches the same store. "
         "Env: HEADROOM_MEMORY_PROJECT_KEY."
     ),
 )
@@ -1331,6 +1343,7 @@ def proxy(
     read_maturation_min_size_bytes: int,
     memory: bool,
     memory_db_path: str,
+    memory_storage_root: str,
     memory_storage: str,
     memory_project_root: str,
     memory_project_key: str,
@@ -1729,6 +1742,7 @@ def proxy(
         # Stateless mode disables memory (requires SQLite on disk)
         memory_enabled=False if is_stateless else (memory or (learn and not no_learn)),
         memory_db_path=memory_db_path,
+        memory_storage_root=memory_storage_root,
         memory_storage_mode=cast(Literal["project", "user", "global"], memory_storage.lower()),
         memory_project_root_override=memory_project_root,
         memory_project_key_strategy=cast(Literal["cwd", "git"], memory_project_key.lower()),

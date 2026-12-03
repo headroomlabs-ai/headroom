@@ -291,6 +291,24 @@ def project_key_strategy_from_config(config: Any) -> ProjectKeyStrategy | None:
     return ProjectKeyStrategy(mode=raw)
 
 
+def memory_storage_root_from_config(config: Any) -> str:
+    """Directory that holds the per-project memory stores, or "" for the default.
+
+    ``--memory-storage-root`` wins outright. An explicit ``--memory-db-path`` is
+    also the operator's choice of seed, so derive ``<db_dir>/memories`` from it:
+    git keying used to drop the flag and strand memories in
+    ``~/.headroom/memory`` (GH #4712 review). "" leaves the strategy default,
+    which git mode makes host-wide.
+    """
+    explicit = str(getattr(config, "memory_storage_root", "") or "").strip()
+    if explicit:
+        return explicit
+    db_path = str(getattr(config, "memory_db_path", "") or "").strip()
+    if db_path:
+        return str(Path(db_path).resolve().parent / "memories")
+    return ""
+
+
 def hash_query_for_log(query: str) -> str:
     """Stable short hash of a memory-context query, safe to log.
 

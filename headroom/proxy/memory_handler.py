@@ -201,6 +201,10 @@ def _default_storage_root(config: MemoryConfig) -> Path:
     repository's key under two different directories and two sessions in
     different worktrees would not see each other's memories. The cwd strategy
     keeps the launch-local layout, which is what its key already models.
+
+    An explicit ``--memory-db-path`` or ``--memory-storage-root`` is applied by
+    the caller (``helpers.memory_storage_root_from_config``) and lands in
+    ``config.storage_root``, so it never reaches this function.
     """
     if config.project_key_strategy.mode == "git":
         return Path.home() / ".headroom" / "memory"

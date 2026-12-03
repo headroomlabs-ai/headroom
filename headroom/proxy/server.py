@@ -157,6 +157,7 @@ from headroom.proxy.helpers import (
     _setup_file_logging,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
+    memory_storage_root_from_config,
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
@@ -1698,6 +1699,7 @@ class HeadroomProxy(
                 enabled=True,
                 backend=config.memory_backend,
                 db_path=_mem_db_path,
+                storage_root=memory_storage_root_from_config(config),
                 inject_tools=config.memory_inject_tools,
                 use_native_tool=config.memory_use_native_tool,
                 inject_context=config.memory_inject_context,

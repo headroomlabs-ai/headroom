@@ -467,6 +467,10 @@ class ProxyConfig:
     memory_enabled: bool = False
     memory_backend: Literal["local", "qdrant-neo4j"] = "local"
     memory_db_path: str = ""  # Empty = auto: {cwd}/.headroom/memory.db
+    # Explicit directory holding the per-project memory stores (one subdir per
+    # project). Empty = derive from the strategy and, when the operator named
+    # one, from memory_db_path. See helpers.memory_storage_root_from_config.
+    memory_storage_root: str = ""
     # Per-project memory routing (GH #462). ``project`` (the new default)
     # gives each resolved workspace its own SQLite DB so cross-project
     # bleed becomes structurally impossible. ``user`` partitions by
