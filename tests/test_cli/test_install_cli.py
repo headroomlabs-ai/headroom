@@ -2336,6 +2336,10 @@ def test_install_recover_restores_the_credential_with_the_manifest(
         backend="anthropic",
     )
     save_manifest_strict(broken)
+    # Recover recreates the supervisor; the service manager is not under test
+    # here and an unrunnable systemctl would mask the credential assertions.
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
 
     res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
 
