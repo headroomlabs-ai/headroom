@@ -811,6 +811,8 @@ def test_retargeted_real_symlink_does_not_move_teardown_to_the_new_target(
     personal = tmp_path / "dotfiles" / "personal.json"
     _write_credential_config(work, "{env:DEEPSEEK_API_KEY}")
     _write_credential_config(personal, "{env:PERSONAL_KEY}")
+    before = work.read_text(encoding="utf-8")
+    personal_before = personal.read_text(encoding="utf-8")
     link = tmp_path / ".config" / "opencode" / "opencode.json"
     link.parent.mkdir(parents=True)
     try:
@@ -830,9 +832,12 @@ def test_retargeted_real_symlink_does_not_move_teardown_to_the_new_target(
 
     revert_provider_scope(mutation, manifest, restore_backup=True)
 
-    assert "headroom" not in json.loads(work.read_text()).get("provider", {})
-    personal_data = json.loads(personal.read_text())
-    assert personal_data["provider"]["headroom"]["options"]["apiKey"] == "{env:PERSONAL_KEY}"
+    # The file apply wrote went back to its pre-install content; the file the
+    # link points at now was never touched, and its backup was consumed.
+    assert work.read_text(encoding="utf-8") == before
+    assert personal.read_text(encoding="utf-8") == personal_before
+    backup_file = work.with_name(work.name + ".headroom-backup")
+    assert not backup_file.exists()
 
 
 def test_activation_honors_a_changed_opencode_home_over_old_backups(
