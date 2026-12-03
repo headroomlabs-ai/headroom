@@ -287,14 +287,48 @@ def test_openai_passthrough_still_drops_v1_when_both_targets_share_a_base(path: 
     assert seen == [f"GET {base}{path.removeprefix('/v1')}", f"GET {base}{path}"]
 
 
-def test_messages_with_a_custom_versioned_base_keeps_v1() -> None:
+@pytest.mark.parametrize(
+    ("base", "expected"),
+    [
+        # A native base under another version keeps the literal /v1.
+        ("https://1.1.1.1/api/v3", "https://1.1.1.1/api/v3/v1/messages"),
+        # A base that already ends in /v1 gets no second one, as on main.
+        ("https://1.1.1.1/v1", "https://1.1.1.1/v1/messages"),
+        ("https://1.1.1.1/v1/", "https://1.1.1.1/v1/messages"),
+    ],
+)
+def test_messages_with_a_custom_base_gets_exactly_one_v1(base: str, expected: str) -> None:
     seen: list[str] = []
     with _make_proxy_client() as client:
         client.app.state.proxy.http_client = httpx.AsyncClient(transport=_batch_upstream(seen))
         client.post(
             "/v1/messages",
-            headers={**_ANTHROPIC_HEADERS, "x-headroom-base-url": "https://1.1.1.1/api/v3"},
+            headers={**_ANTHROPIC_HEADERS, "x-headroom-base-url": base},
             json=_MESSAGES_BODY,
         )
 
-    assert seen[:1] == ["POST https://1.1.1.1/api/v3/v1/messages"]
+    assert seen[:1] == [f"POST {expected}"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_path"),
+    [
+        # A bare x-api-key is sent by Anthropic and by OpenAI-compatible gateways,
+        # so it keeps main's versioned-base join.
+        ({"x-api-key": "synthetic"}, "/api/v3/files"),
+        # Headers only native clients send keep the literal native path.
+        ({"x-api-key": "synthetic", "anthropic-version": "2023-06-01"}, "/api/v3/v1/files"),
+        ({"authorization": "Bearer sk-ant-synthetic"}, "/api/v3/v1/files"),
+        ({"x-api-key": "synthetic", "user-agent": "claude-code/2.1.0"}, "/api/v3/v1/files"),
+    ],
+)
+def test_ambiguous_files_passthrough_follows_main(
+    headers: dict[str, str], expected_path: str
+) -> None:
+    base = "https://gateway.example/api/v3"
+    seen: list[str] = []
+    with _make_proxy_client(openai_api_url=base, anthropic_api_url=base) as client:
+        client.app.state.proxy.http_client = httpx.AsyncClient(transport=_batch_upstream(seen))
+        client.get("/v1/files", headers=headers)
+
+    assert seen == [f"GET https://gateway.example{expected_path}"]
