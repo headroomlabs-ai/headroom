@@ -31,6 +31,32 @@ logger = logging.getLogger(__name__)
 _case_insensitive_volumes: dict[str, bool] = {}
 
 
+# Bytes of a store read to settle ownership when the file exceeds the load
+# limit. ``version`` and ``owner`` are written first, so this bounded prefix
+# answers without parsing (or holding) the store.
+_HEADER_PROBE_BYTES = 4096
+
+
+def _header_field(prefix: str, key: str) -> str | None:
+    """Value of a JSON string field in a store's leading bytes, else None.
+
+    String ops rather than ``json`` (a truncated prefix is not valid JSON)
+    and rather than ``re`` (project memory: ``no regexes``).
+    """
+    marker = f'"{key}"'
+    index = prefix.find(marker)
+    while index >= 0:
+        rest = prefix[index + len(marker) :].lstrip()
+        if rest.startswith(":"):
+            rest = rest[1:].lstrip()
+            if rest.startswith('"'):
+                end = rest.find('"', 1)
+                if end > 0:
+                    return rest[1:end]
+        index = prefix.find(marker, index + len(marker))
+    return None
+
+
 def _case_variant(name: str) -> str | None:
     """``name`` with one ASCII letter's case flipped, or None if it has none.
 
@@ -239,22 +265,23 @@ class FileSystemTOINBackend:
             self._pre_upgrade_path = self._path
             self._path = sibling
             return
-        # An oversized sibling without our owner stamp belongs to another
-        # proxy. Only adopt it when the configured path itself is absent
-        # (archived after a migration) — otherwise keep the healthy
-        # configured store as the write target.
-        if self._oversized(sibling) and not self._path.exists():
-            # The configured path is absent and the sibling is too large
-            # to parse under the current load limit. It is almost certainly
-            # our previous migration (our configured name is the only one
-            # that derives this sibling), but we cannot verify ownership.
-            # Adopting it keeps the sibling as the active target; save()
-            # then refuses to rewrite a file over the limit, so nothing is
-            # forked and the records are readable again once the limit is
-            # raised.
-            self._pre_upgrade_path = self._path
-            self._path = sibling
-            return
+        # An oversized sibling cannot be parsed under the load limit, but its
+        # header is readable from a bounded prefix. Adopt it only when that
+        # header names this layout version and this configured path's owner
+        # stamp: a different proxy in the same directory stamps its own token,
+        # so its oversized store stays its own. An unreadable header counts as
+        # ours by name — only a proxy configured at ``toin.v3.json.v3`` itself
+        # could otherwise occupy that name — and is safe: save() refuses to
+        # rewrite a file over the limit, so no history is forked or overwritten
+        # and the records are readable again once the limit is raised.
+        if self._oversized(sibling):
+            version, owner = self._store_header(sibling)
+            if not self._path.exists() or (
+                version == self._store_version and (owner is None or owner == self._owner_token())
+            ):
+                self._pre_upgrade_path = self._path
+                self._path = sibling
+                return
         # Never overwrite an existing legacy store merely because of its name,
         # and never parse an oversized one at startup. Both redirect writes to
         # the sibling: the configured file is preserved untouched as the
@@ -273,12 +300,59 @@ class FileSystemTOINBackend:
             self._pre_upgrade_path = self._path
             self._path = sibling
 
+    def _configured_store_is_ours(self) -> bool:
+        """True when the configured path holds this path's own current-layout store.
+
+        Bounded ownership evidence: a version mismatch, an owner stamp that
+        names another configured path, or a file too large to parse all
+        answer False, so a neighbor's oversized store is never adopted.
+        """
+        if self._oversized(self._path) or self._probe_version(self._path) != self._store_version:
+            return False
+        return self._owner_matches(self._path)
+
+    def _configured_path_token(self) -> str:
+        """Owner token derived from the configured path, before versioning."""
+        return self._owner_token()
+
+    def _owner_matches(self, path: Path) -> bool:
+        """True when ``path``'s stamp names this configured path as its owner.
+
+        A store with no ``owner`` key predates the stamp and is not evidence
+        of another configured path, so it matches.
+        """
+        try:
+            if self._oversized(path):
+                return False
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
+        except (OSError, ValueError, AttributeError):
+            return False
+        if not isinstance(existing, dict):
+            return False
+        owner = existing.get("owner")
+        return not (isinstance(owner, str) and owner and owner != self._configured_path_token())
+
     def _oversized(self, path: Path) -> bool:
         """True when ``path`` exists but exceeds the configured load limit."""
         try:
             return self._max_load_bytes is not None and path.stat().st_size > self._max_load_bytes
         except OSError:
             return False
+
+    def _store_header(self, path: Path) -> tuple[str | None, str | None]:
+        """Read ``(version, owner)`` from a store's bounded header prefix.
+
+        Bounded ownership evidence: at most :data:`_HEADER_PROBE_BYTES` are
+        read, so a store too large to load is still identified without the
+        parse the size limit forbids.
+        """
+        try:
+            with open(path, encoding="utf-8") as f:
+                prefix = f.read(_HEADER_PROBE_BYTES)
+        except (OSError, UnicodeDecodeError):
+            return None, None
+        return _header_field(prefix, "version"), _header_field(prefix, "owner")
 
     def _probe_version(self, path: Path) -> str | None:
         """Read a store's layout version, or None when unreadable or oversized."""

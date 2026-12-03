@@ -1773,7 +1773,15 @@ class ToolIntelligenceNetwork:
             data = self.export_patterns()
             owner_token = getattr(self._backend, "_owner_token", None)
             if owner_token is not None:
-                data["owner"] = owner_token()
+                # The owner stamp rides next to ``version`` so both are written
+                # first: an oversized store (the load limit forbids parsing it)
+                # stays identifiable from a bounded header prefix. See
+                # ``FileSystemTOINBackend._store_header``.
+                header = {"version": data["version"], "owner": owner_token()}
+                header.update(
+                    (key, value) for key, value in data.items() if key not in ("version", "owner")
+                )
+                data = header
 
         # Step 2: Write outside lock (slow I/O operation)
         try:

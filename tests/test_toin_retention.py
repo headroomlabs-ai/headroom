@@ -1365,6 +1365,98 @@ def test_toin_size_rejection_preserves_store_and_dirty_state(
     assert warning.error_type == "ValueError"
 
 
+def test_retained_archive_with_intermediate_cap_keeps_the_migrated_store(
+    tmp_path, monkeypatch
+) -> None:
+    """A cap change must not switch the active history back to the archive.
+
+    The configured path ``toin.v3.json`` holds a current-layout store this
+    proxy wrote. A tighter cap later redirected writes to the derived sibling
+    ``toin.v3.json.v3``, which then grew past the cap while the configured copy
+    stayed frozen as the retained archive. On restart at a cap that fits the
+    archive but not the sibling, the sibling must stay the active target:
+    routing back to the archive forks the history, and a save would rewrite the
+    archive with records that no longer match the migrated store.
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+
+    # Current-layout store this proxy wrote at the configured name.
+    first = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=100_000, auto_save_interval=0)
+    )
+    for index in range(40):
+        _record(first, index)
+    first.save()
+    assert first._backend.path == configured
+    archived_bytes = configured.read_bytes()
+
+    # A tighter cap redirects writes to the sibling, where a smaller store fits.
+    second = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=3000, auto_save_interval=0)
+    )
+    assert len(archived_bytes) > 3000
+    assert second._backend.path == sibling
+    _record(second, 100)
+    second.save()
+    assert sibling.exists()
+
+    # Once the limit is raised again the sibling grows past the archive.
+    third = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=100_000, auto_save_interval=0)
+    )
+    for index in range(41):
+        _record(third, index)
+    third.save()
+    migrated = third._backend.path
+    assert migrated == sibling
+    assert configured.read_bytes() == archived_bytes  # archive untouched
+    sibling_bytes = migrated.read_bytes()
+
+    # Intermediate cap: fits the archive, not the sibling.
+    intermediate = len(sibling_bytes) - 1
+    assert intermediate > len(archived_bytes)
+
+    parsed: list[str] = []
+    real_load = fs_backend_module.json.load
+
+    def counting_load(fp, *args, **kwargs):
+        parsed.append(str(getattr(fp, "name", fp)))
+        return real_load(fp, *args, **kwargs)
+
+    monkeypatch.setattr(fs_backend_module.json, "load", counting_load)
+    fourth = ToolIntelligenceNetwork(
+        TOINConfig(
+            storage_path=str(configured), max_storage_bytes=intermediate, auto_save_interval=0
+        )
+    )
+    assert fourth._backend.path == migrated, f"expected {migrated}, got {fourth._backend.path}"
+    # Ownership came from the bounded header prefix: the oversized sibling was
+    # never parsed, only its leading bytes were read.
+    assert not any(name.endswith(sibling.name) for name in parsed)
+    assert fourth._patterns == {}  # over the limit: not parsed, not imported
+
+    # Save refuses to rewrite the oversized migrated store...
+    _record(fourth, 200)
+    with pytest.raises(ValueError):
+        fourth._backend.save({"version": "3.0", "owner": fourth._backend._owner_token()})
+
+    # ...and nothing was written at or beside the configured name.
+    assert configured.read_bytes() == archived_bytes
+    assert migrated.read_bytes() == sibling_bytes
+    assert not (tmp_path / "toin.v3.json.v3.v3").exists()
+
+    # Raising the limit again reads the migrated records, not the archive.
+    restarted = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=100_000, auto_save_interval=0)
+    )
+    assert restarted._backend.path == migrated
+    assert len(restarted._patterns) == 42  # 1 archived + 41 migrated
+    assert _signature(40).structure_hash in {
+        pattern.tool_signature_hash for pattern in restarted._patterns.values()
+    }
+
+
 def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_path) -> None:
     """A sibling oversized relative to this proxy's cap must not redirect writes.
 
