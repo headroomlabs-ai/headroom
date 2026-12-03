@@ -7,15 +7,17 @@
     "test": "node --test --test-concurrency=1 --test-reporter=tap dependency-regression.test.cjs"
   },
   "dependencies": {
-    "@openai/codex": "0.167.0",
+    "@openai/codex": "0.172.0",
     "openclaw": "2026.11.2"
   },
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "npm": "12.2.2",
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.1",
     "zod": "4.6.7",
     "openclaw": {
-      "minimatch": "11.0.4",
+      "minimatch": "11.0.10",
       "undici": "8.12.3"
     }
   },
