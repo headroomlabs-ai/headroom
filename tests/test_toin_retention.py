@@ -787,6 +787,61 @@ def test_archiving_the_rollback_copy_keeps_the_migrated_store(tmp_path) -> None:
     assert not path.exists()
 
 
+def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
+    """A lowered load limit must not reroute writes away from the migrated store.
+
+    Migrated stores are recognised by their owner stamp, and reading that
+    stamp is capped by ``max_storage_bytes``. An operator who archives the
+    rollback copy and restarts with a smaller limit than the store's size
+    would fail that evidence check, see no configured file, and save a fresh
+    history at the configured name beside the records it already had. The
+    oversized sibling stays the active target instead, and save() refuses to
+    rewrite it until the limit is raised again.
+    """
+    path = tmp_path / "toin.v3.json"
+    data = _saved_store(path, 2)
+    data["version"] = "2.0"
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+    path.write_bytes(path.read_bytes() + b" " * 20_000)
+
+    first = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(path), max_storage_bytes=40_000, auto_save_interval=0)
+    )
+    assert len(first._patterns) == 2
+    _record(first, 99)
+    first.save()
+    migrated = first._backend.path
+    assert migrated != path
+
+    # Operator archives the rollback copy, then restarts under a limit the
+    # migrated store already exceeds.
+    archived = tmp_path / "archive" / path.name
+    archived.parent.mkdir()
+    path.rename(archived)
+    before = migrated.read_bytes()
+    assert len(before) > 256
+
+    second = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(path), max_storage_bytes=256, auto_save_interval=0)
+    )
+    assert second._backend.path == migrated
+    assert second._patterns == {}  # over the limit: not parsed, not imported
+
+    _record(second, 100)
+    with pytest.raises(ValueError):
+        second._backend.save({"version": "3.0", "owner": second._backend._owner_token()})
+
+    # No second history was started beside the migrated store.
+    assert not path.exists()
+    assert migrated.read_bytes() == before
+
+    restarted = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(path), max_storage_bytes=40_000, auto_save_interval=0)
+    )
+    assert restarted._backend.path == migrated
+    assert len(restarted._patterns) == 3  # the two seeded + the one saved before archival
+
+
 def test_version_probe_respects_the_size_limit(tmp_path, monkeypatch) -> None:
     """Startup must not parse an oversized version-named store to probe it."""
     import headroom.telemetry.backends.filesystem as filesystem
