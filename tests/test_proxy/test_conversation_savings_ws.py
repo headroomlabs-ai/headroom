@@ -1,0 +1,834 @@
+"""Responses WebSocket savings, through ``handle_openai_responses_ws``.
+
+One socket carries many ``response.create`` frames, and a client may send the
+next before the previous response ends. Each response's record books its own
+frame: its removals, its rows, and the conversation's running total as of the
+newest frame whose response has ended, so the funnel splits new from replayed
+removal (``conversation_savings``) exactly as it does for an HTTP request.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import sys
+from typing import Any
+
+import pytest
+
+from headroom.proxy.conversation_savings import reset_conversation_savings
+
+
+@pytest.fixture(autouse=True)
+def _clean_ledger() -> Any:
+    reset_conversation_savings()
+    yield
+    reset_conversation_savings()
+
+
+@pytest.fixture
+def _ten_and_one_per_million(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``warm-model`` at $10/M uncached input and $1/M cache reads."""
+    from types import SimpleNamespace
+
+    from headroom.pricing.counterfactual import resolve_rates
+
+    resolve_rates.cache_clear()
+    monkeypatch.setattr(
+        "headroom.pricing.counterfactual._litellm",
+        lambda: SimpleNamespace(
+            model_cost={
+                "warm-model": {
+                    "input_cost_per_token": 10e-6,
+                    "cache_read_input_token_cost": 1e-6,
+                    "litellm_provider": "openai",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        "headroom.pricing.litellm_pricing.resolve_litellm_model", lambda model: model
+    )
+    yield
+    resolve_rates.cache_clear()
+
+
+def _use_real_sinks(handler: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    """Give ``handler`` the production metrics, savings tracker, ledger and
+    cost tracker, writing under ``tmp_path``. Returns the ledger path."""
+    from headroom.proxy.cost import CostTracker
+    from headroom.proxy.prometheus_metrics import PrometheusMetrics
+    from headroom.proxy.savings_tracker import SavingsTracker
+
+    ledger = tmp_path / "savings_events.jsonl"
+    monkeypatch.setenv("HEADROOM_SAVINGS_EVENTS_PATH", str(ledger))
+    handler.cost_tracker = CostTracker()
+    handler.metrics = PrometheusMetrics(
+        savings_tracker=SavingsTracker(path=str(tmp_path / "proxy_savings.json")),
+        cost_tracker=handler.cost_tracker,
+    )
+    return ledger
+
+
+def _rows(ledger: Any) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in ledger.read_text().splitlines()]
+
+
+def _row(event: dict[str, Any]) -> tuple[int, int, float]:
+    """(saved, saved_replayed, cost_effective_usd) of one ledger event."""
+    return (
+        event.get("saved", 0),
+        event.get("saved_replayed", 0),
+        round(event.get("cost_effective_usd", 0), 6),
+    )
+
+
+# A cold turn's 1,024 removed tokens at $10/M, and a warm replay's: 2,048 of
+# its 3,072 input tokens were cache reads, so two thirds of the replayed share
+# is priced at $1/M and the rest at $10/M (``Region.HISTORY``).
+_COLD_USD = 0.01024
+_WARM_REPLAY_USD = round(1_024 * (2 / 3) * 1e-6 + 1_024 * (1 / 3) * 10e-6, 6)
+
+_BIG, _SMALL = "log line " * 1_500, "3,000 log lines, compressed"
+
+
+def _message(role: str, text: str) -> dict[str, Any]:
+    kind = "output_text" if role == "assistant" else "input_text"
+    return {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+
+
+def _create(items: list[dict[str, Any]], **fields: Any) -> str:
+    response = {"model": "warm-model", **fields, "input": items}
+    return json.dumps({"type": "response.create", "response": response})
+
+
+def _completed(n: int, cached: int, uncached: int) -> str:
+    usage = {
+        "input_tokens": cached + uncached,
+        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": 0},
+        "output_tokens": 50,
+    }
+    response = {"id": f"resp_{n}", "model": "warm-model", "usage": usage}
+    return json.dumps({"type": "response.completed", "response": response})
+
+
+def _created(n: int) -> str:
+    return json.dumps({"type": "response.created", "response": {"id": f"resp_{n}"}})
+
+
+def _ended(n: int, kind: str) -> str:
+    return json.dumps({"type": f"response.{kind}", "response": {"id": f"resp_{n}"}})
+
+
+_REJECTED = json.dumps(
+    {"type": "error", "error": {"type": "invalid_request_error", "message": "rejected"}}
+)
+
+
+def _compress(payload: dict[str, Any], **_kwargs: Any) -> tuple[Any, ...]:
+    """Stands in for ``_compress_openai_responses_payload``: every ``_BIG``
+    text becomes ``_SMALL``, 1,024 tokens each."""
+    out = copy.deepcopy(payload)
+    parts = [
+        part
+        for item in out["input"]
+        for part in item.get("content") or []
+        if part.get("text") == _BIG
+    ]
+    for part in parts:
+        part["text"] = _SMALL
+    if not parts:
+        return payload, False, 0, [], None, 0, 0, 0
+    return out, True, 1_024 * len(parts), ["router:test"], "compressed", 1_000, 100, 4_096
+
+
+def _router(count: Any) -> Any:
+    """Stands in for the router step only, so the rest of the real Responses
+    compression (tool search, turn hooks) runs: ``_BIG`` becomes ``_SMALL``,
+    and the saving is what ``count`` makes of the input items' change."""
+    from headroom.proxy.savings import _dump
+
+    def route(payload: dict[str, Any], **_kwargs: Any) -> tuple[Any, ...]:
+        out, modified, *_ = _compress(payload)
+        saved = sum(count(_dump(i)) for i in payload["input"]) - sum(
+            count(_dump(i)) for i in out["input"]
+        )
+        return out, modified, saved, ["router:test"], {}, [], 4_096 if modified else 0
+
+    return route
+
+
+async def _run_ws_session(
+    handler: Any,
+    frames: list[str],
+    events: list[str | list[str]],
+    *,
+    pipelined: frozenset[int] = frozenset(),
+    headers: dict[str, str] | None = None,
+    fallback_usage: tuple[int, int, int, int, int, bool] | None = None,
+    router_only: bool = False,
+) -> list[Any]:
+    """Run one session through ``handle_openai_responses_ws``. Like Codex,
+    each frame waits for the previous frame's events, except a frame whose
+    index is in ``pipelined``, sent right after the one before it. The
+    upstream answers frame n with ``events[n]`` (one event or a list), once
+    it has received n frames. With ``fallback_usage`` the upgrade is refused
+    and the HTTP fallback returns that usage. Returns the bodies sent."""
+    from tests.test_openai_codex_ws_lifecycle import (
+        _DummyOpenAIHandler,
+        _FakeUpstream,
+        _FakeWebSocket,
+        _FakeWebSocketDisconnect,
+        _make_fake_websockets_module,
+    )
+
+    assert isinstance(handler, _DummyOpenAIHandler)
+
+    groups = [[e] if isinstance(e, str) else e for e in events]
+    # Events the client has seen before it sends frame i (the last entry:
+    # before it hangs up). A pipelined frame goes out with the one before it.
+    waits = [sum(len(g) for g in groups[:i]) for i in range(len(groups) + 1)]
+    for i in sorted(pipelined):
+        waits[i] = waits[i - 1]
+    # The upstream answers frame i once the client has sent every frame it
+    # sends before seeing that answer, so pipelined frames are both in flight.
+    needs = [sum(w <= waits[i] for w in waits[:-1]) for i in range(len(groups))]
+
+    class _Client(_FakeWebSocket):
+        received = 0
+
+        async def receive_text(self) -> str:
+            turn, self.received = self.received, self.received + 1
+            while len(self.sent_text) < waits[min(turn, len(waits) - 1)]:
+                await asyncio.sleep(0.001)
+            if self._frames:
+                return self._frames.pop(0)
+            raise _FakeWebSocketDisconnect("client closed")
+
+    class _Upstream(_FakeUpstream):
+        async def _iter(self):  # noqa: ANN202
+            for need, group in zip(needs, groups, strict=True):
+                while len(self.sent) < need:
+                    await asyncio.sleep(0.001)
+                for event in group:
+                    yield event
+            await asyncio.Event().wait()
+
+    handler.config.optimize = True
+    if router_only:
+        count = handler.openai_provider.get_token_counter("warm-model").count_text
+        handler._compress_openai_responses_live_text_units_with_router = _router(count)
+    else:
+        handler._compress_openai_responses_payload = _compress
+    fallback_sent: list[str] = []
+    if fallback_usage is not None:
+
+        async def _fallback(websocket: Any, body: Any, raw: str, *_args: Any) -> Any:
+            fallback_sent.append(raw)
+            return fallback_usage
+
+        handler._ws_http_fallback = _fallback
+    upstream = _Upstream([e for g in groups for e in g])
+    websockets = _make_fake_websockets_module(
+        None if fallback_usage else upstream,
+        connect_error=RuntimeError("HTTP 500") if fallback_usage else None,
+    )
+    client = _Client(frames=frames, headers=headers) if headers else _Client(frames=frames)
+    # Swap only the websockets entry: restoring the whole of sys.modules undoes
+    # lazy imports made meanwhile and breaks later tests in the same process.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "websockets", websockets)
+        await asyncio.wait_for(handler.handle_openai_responses_ws(client), timeout=10.0)
+    sent = fallback_sent or upstream.sent
+    return [json.loads(raw).get("response") or json.loads(raw) for raw in sent]
+
+
+def _handler(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> tuple[Any, Any]:
+    from tests.test_openai_codex_ws_lifecycle import _DummyOpenAIHandler
+
+    handler = _DummyOpenAIHandler()
+    return handler, _use_real_sinks(handler, monkeypatch, tmp_path)
+
+
+# ── Serial turns book what the HTTP path books ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_warm_replay_over_websocket_is_priced_as_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """Two turns, each removing 1,024 tokens; turn two re-sends turn one and
+    reports 2,048 cached + 1,024 uncached tokens. Turn two's removal is the
+    one turn one made: booked as tokens, priced as replayed history, and kept
+    out of the new-input rate, as on HTTP."""
+    from headroom.savings_ledger import aggregate_savings
+
+    turn_one = [_message("user", _BIG)]
+    turn_two = [*turn_one, _message("assistant", "Mostly timeouts."), _message("user", "Which?")]
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    sent = await _run_ws_session(
+        handler,
+        [_create(turn_one), _create(turn_two)],
+        [_completed(1, 0, 3_072), _completed(2, 2_048, 1_024)],
+    )
+
+    assert [body["input"][0]["content"][0]["text"] for body in sent] == [_SMALL, _SMALL]
+    assert [_row(e) for e in _rows(ledger)] == [
+        (1_024, 0, _COLD_USD),
+        (1_024, 1_024, _WARM_REPLAY_USD),
+    ]
+    m = handler.metrics
+    assert m.tokens_saved_total == 2_048
+    assert (m.new_input_saved_tokens_total, m.new_input_tokens_total) == (1_024, 4_096)
+    assert aggregate_savings(ledger).lifetime["new_input_savings_percent"] == 20.0
+
+
+# ── Each response books its own frame ──────────────────────────────────
+
+# Full transcripts for the ordering cases. Only A and D carry ``_BIG``, so a
+# re-send of either removes 1,024 tokens.
+_TRANSCRIPTS = {
+    "A": [_message("user", _BIG)],
+    "B": [_message("user", "Summarize the deploy log.")],
+    "C": [_message("user", "List the failing routes.")],
+    "D": [_message("user", "Group the errors by route."), _message("user", _BIG)],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", [True, False], ids=["created", "no-created"])
+async def test_a_pipelined_replay_books_its_own_removals(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    named: bool,
+) -> None:
+    """A completes, then a cold C and a replay of A go out back to back,
+    before C's response. C removes nothing; the replay removes 1,024 tokens
+    A already removed. C's row books nothing and the replay's books its own
+    1,024 as history. A connection-wide delta booked the replay's removal on
+    C's cold row, priced as fresh input, and nothing on the replay's."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    def done(n: int, cached: int, uncached: int) -> list[str]:
+        return ([_created(n)] if named else []) + [_completed(n, cached, uncached)]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TRANSCRIPTS["A"]),
+            _create(_TRANSCRIPTS["C"]),
+            _create([*_TRANSCRIPTS["A"], _message("user", "Which?")]),
+        ],
+        [done(1, 0, 3_072), done(2, 0, 1_000), done(3, 2_048, 1_024)],
+        pipelined=frozenset({2}),
+    )
+
+    assert [_row(e) for e in _rows(ledger)] == [
+        (1_024, 0, _COLD_USD),
+        (0, 0, 0.0),
+        (1_024, 1_024, _WARM_REPLAY_USD),
+    ]
+    assert handler.metrics.tokens_saved_total == 2_048
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "probe", "rows"),
+    [
+        # A standalone error retires B; C completes; A is still the replay.
+        pytest.param("A B:rejected C", "A", [1_024, 0], id="rejected-then-completed"),
+        # A rejected re-send of A defers its 1,024 to C's record.
+        pytest.param("A A:rejected C", "A", [1_024, 1_024], id="deferred-rejection"),
+        pytest.param("A! B!:rejected C!", "A", [1_024, 0], id="rejected-then-completed-unnamed"),
+        pytest.param("A B:rejected B:rejected C", "A", [1_024, 0], id="two-rejections"),
+        # An error after response.created fails that response; C still completes.
+        pytest.param("A B:mid-error C", "A", [1_024, 0], id="error-mid-response"),
+        pytest.param(
+            "A B:mid-error-failed C", "A", [1_024, 0], id="error-mid-response-then-failed"
+        ),
+        pytest.param("A B:rejected A:incremental", "A", [1_024, 0], id="rejected-then-incremental"),
+        pytest.param("A C:no-usage", "A", [1_024], id="completed-without-usage"),
+        # D is sent before C's response ends; each response books its own frame.
+        pytest.param("A C D:pipelined", "D", [1_024, 0, 1_024], id="pipelined"),
+        # B is rejected while D's response runs, then D completes.
+        pytest.param(
+            "A D:created B:rejected-while-D-runs", "D", [1_024, 1_024], id="rejected-mid-flight"
+        ),
+    ],
+)
+async def test_each_websocket_response_books_its_own_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    steps: str,
+    probe: str,
+    rows: list[int],
+) -> None:
+    """Orderings of full transcripts on one connection, then a probe that
+    re-sends one transcript plus a new item: 1,024 removals, 2,048 cached +
+    1,024 uncached. ``rows`` is what each record before the probe books. A
+    step is ``<transcript>`` (completes; ``!`` without ``response.created``)
+    or ``<transcript>:<how>``. Whatever the ordering, the session books every
+    frame's removals once, and the probe's are what an earlier turn removed."""
+    frames: list[str] = []
+    events: list[str | list[str]] = []
+    pipelined: set[int] = set()
+    named = "!" not in steps  # the upstream sends response.created
+    for n, step in enumerate(steps.split(), start=1):
+        name, _, how = step.partition(":")
+        items = _TRANSCRIPTS[name.rstrip("!")]
+        done = ([_created(n)] if named else []) + [_completed(n, 0, 1_000)]
+        if how == "incremental":
+            frames.append(_create([_message("user", "Go on.")], previous_response_id="resp_1"))
+        else:
+            frames.append(_create(items))
+        events.append(
+            {
+                "": done,
+                "rejected": [_REJECTED],
+                "mid-error": [_created(n), _REJECTED],
+                "mid-error-failed": [_created(n), _REJECTED, _ended(n, "failed")],
+                "incremental": done,
+                "no-usage": [_created(n), _ended(n, "completed")],
+                "pipelined": done,
+                "created": [_created(n)],
+                "rejected-while-D-runs": [_REJECTED, _completed(n - 1, 0, 1_000)],
+            }[how]
+        )
+        if how in {"pipelined", "rejected-while-D-runs"}:
+            pipelined.add(n - 1)
+    frames.append(_create([*_TRANSCRIPTS[probe], _message("user", "Which?")]))
+    n = len(frames)
+    events.append(([_created(n)] if named else []) + [_completed(n, 2_048, 1_024)])
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(handler, frames, events, pipelined=frozenset(pipelined))
+
+    booked = _rows(ledger)
+    assert [e.get("saved", 0) for e in booked[:-1]] == rows
+    assert _row(booked[-1]) == (1_024, 1_024, _WARM_REPLAY_USD)
+    removed = 1_024 * sum(raw.count(_BIG) for raw in frames)
+    assert sum(e.get("saved", 0) for e in booked) == removed
+    assert handler.metrics.tokens_saved_total == removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome_b",
+    [
+        {"type": "response.failed", "response": {"id": "resp_2", "status": "failed"}},
+        {"type": "response.incomplete", "response": {"id": "resp_2", "status": "incomplete"}},
+        {"type": "error", "error": {"type": "invalid_request_error", "code": "rejected"}},
+    ],
+    ids=["failed", "incomplete", "rejected"],
+)
+async def test_a_failed_frame_is_booked_once_with_the_next_completion(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    outcome_b: dict[str, Any],
+) -> None:
+    """Transcript A completes. B fails without usage (or ends incomplete, or
+    is rejected). A ``previous_response_id`` turn on A completes and books
+    B's deferred 1,024 as new removal. Then B plus a new item removes the
+    same 1,024 again, with 2,048 cached and 1,024 uncached: that removal was
+    made before, so it is priced as history and counted as new input once."""
+    transcript_a = [_message("user", "Why does the deploy fail?")]
+    transcript_b = [_message("user", _BIG)]
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(transcript_a),
+            _create(transcript_b),
+            _create([_message("user", "Go on.")], previous_response_id="resp_1"),
+            _create([*transcript_b, _message("user", "Which?")]),
+        ],
+        [
+            _completed(1, 0, 1_000),
+            json.dumps(outcome_b),
+            _completed(3, 1_000, 100),
+            _completed(4, 2_048, 1_024),
+        ],
+    )
+
+    assert [_row(e) for e in _rows(ledger)] == [
+        (0, 0, 0.0),
+        (1_024, 0, round(1_024 * 10e-6, 6)),
+        (1_024, 1_024, _WARM_REPLAY_USD),
+    ]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (2_048, 1_024)
+
+
+@pytest.mark.asyncio
+async def test_two_standalone_errors_fail_two_responses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A, B and an incremental C are sent back to back and each is bound by
+    ``response.created``. Two standalone errors fail A and B, then C
+    completes with usage. C's record books all three frames' removals: the
+    second error used to select A again, leaving B's 2,048 for the residual,
+    which had no input left to pair them with and dropped them."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    frames = [
+        _create([_message("user", _BIG)]),
+        _create([_message("user", _BIG), _message("user", _BIG)]),
+        _create([_message("user", _BIG)] * 3, previous_response_id="resp_0"),
+    ]
+
+    await _run_ws_session(
+        handler,
+        frames,
+        [
+            [_created(1)],
+            [_created(2)],
+            [_created(3), _REJECTED, _REJECTED, _completed(3, 0, 9_000)],
+        ],
+        pipelined=frozenset({1, 2}),
+    )
+
+    assert [_row(e) for e in _rows(ledger)] == [(6_144, 0, round(6_144 * 10e-6, 6))]
+    assert handler.metrics.tokens_saved_total == 6_144
+
+
+# ── One conversation across sockets ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second_session", "replay", "replayed"),
+    [
+        pytest.param("sess-1", "socket", 1_024, id="reconnect"),
+        pytest.param("sess-1", "fallback", 1_024, id="reconnect-then-fallback"),
+        pytest.param("sess-1", "after-error", 1_024, id="error-then-reconnect"),
+        pytest.param("sess-2", "socket", 0, id="another-session"),
+    ],
+)
+async def test_a_reconnect_replays_the_session_header_s_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    second_session: str,
+    replay: str,
+    replayed: int,
+) -> None:
+    """Codex names its conversation with a ``session_id`` header and no body
+    id. A turn removes 1,024 tokens on one socket; a second socket (or, when
+    the upgrade is refused, the HTTP fallback) re-sends that transcript plus
+    a new item, removing the same 1,024 with 2,048 cached + 1,024 uncached.
+    The same header is the same conversation, so the removal is replayed
+    history; another session's header is not."""
+    transcript = [_message("user", _BIG)]
+    re_sent = [*transcript, _message("assistant", "Mostly timeouts."), _message("user", "Which?")]
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    def headers(session: str) -> dict[str, str]:
+        return {
+            "authorization": "Bearer test",
+            "user-agent": "codex-cli/0.5",
+            "session_id": session,
+        }
+
+    first_frames = [_create(transcript)]
+    first_events: list[str | list[str]] = [_completed(1, 0, 3_072)]
+    if replay == "after-error":
+        first_frames.append(_create(re_sent))
+        first_events.append(_REJECTED)
+    await _run_ws_session(handler, first_frames, first_events, headers=headers("sess-1"))
+    if replay == "fallback":
+        await _run_ws_session(
+            handler,
+            [_create(re_sent)],
+            [],
+            headers=headers(second_session),
+            fallback_usage=(3_072, 50, 2_048, 0, 1_024, False),
+        )
+    else:
+        await _run_ws_session(
+            handler,
+            [_create(re_sent)],
+            [_completed(2, 2_048, 1_024)],
+            headers=headers(second_session),
+        )
+
+    last = [e for e in _rows(ledger) if e.get("saved")][-1]
+    assert (last["saved"], last.get("saved_replayed", 0)) == (1_024, replayed)
+    usd = _WARM_REPLAY_USD if replayed else round(1_024 * 10e-6, 6)
+    assert round(last["cost_effective_usd"], 6) == usd
+
+
+@pytest.mark.asyncio
+async def test_an_http_fallback_replay_is_priced_as_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A transcript with an explicit conversation id completes over a
+    socket. The next socket's upgrade is refused and the HTTP fallback
+    serves the re-send: 1,024 removed, 2,048 cached + 1,024 uncached. The
+    session's residual record carries the fallback frame's running total, so
+    the removal is replayed history."""
+    meta = {"metadata": {"conversation_id": "conv-7"}}
+    transcript = [_message("user", _BIG)]
+    re_sent = [*transcript, _message("assistant", "Mostly timeouts."), _message("user", "Which?")]
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(handler, [_create(transcript, **meta)], [_completed(1, 0, 3_072)])
+    sent = await _run_ws_session(
+        handler,
+        [_create(re_sent, **meta)],
+        [],
+        fallback_usage=(3_072, 50, 2_048, 0, 1_024, False),
+    )
+
+    assert sent[0]["input"][0]["content"][0]["text"] == _SMALL
+    assert [_row(e) for e in _rows(ledger) if e.get("saved")] == [
+        (1_024, 0, _COLD_USD),
+        (1_024, 1_024, _WARM_REPLAY_USD),
+    ]
+
+
+# ── Edits outside compression never move the replayed share ───────────
+
+_TOOLS = [
+    {
+        "type": "function",
+        "name": f"lookup_{i}",
+        "description": (f"Look up record kind {i} in the inventory service. " * 6).strip(),
+        "parameters": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Record id."}},
+        },
+    }
+    for i in range(14)
+]
+
+
+class _ShortenToolDescriptions:
+    """A tools-only turn hook: it shrinks every tool description and leaves
+    the messages alone, so its saving is booked as a tool saving."""
+
+    name = "shorten_tool_descriptions"
+    savings_source = "test_hook"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.tools = [{**tool, "description": "Look up a record."} for tool in ctx.tools or []]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("big", ["replayed", "new"])
+@pytest.mark.parametrize("edit", ["tool_search", "tools_hook"])
+async def test_tool_edits_never_move_the_replayed_share(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    big: str,
+    edit: str,
+) -> None:
+    """Two turns through the real Responses compression (only the router step
+    is fixed: it shortens ``_BIG``), once plain and once with Tool Search
+    adding metadata to the tools or a tools-only turn hook shrinking them.
+    Neither edit is compression, so turn two's replayed share is the same in
+    both arms: all of its removal when it sat in the re-sent item, none when
+    it was in the new one."""
+    from types import SimpleNamespace
+
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    first = [_message("user", _BIG if big == "replayed" else "Why does the deploy fail?")]
+    second = [
+        *first,
+        _message("assistant", "Mostly timeouts."),
+        _message("user", _BIG if big == "new" else "Which?"),
+    ]
+    # Not Codex: Tool Search is off for Codex, which cannot run the injected tool.
+    headers = {"authorization": "Bearer test", "x-client": "test-client"}
+
+    async def arm(edited: bool, path: Any) -> tuple[list[tuple[int, int]], int, list[Any]]:
+        reset_conversation_savings()
+        path.mkdir()
+        handler, ledger = _handler(monkeypatch, path)
+        # A deterministic length counter, so added tool metadata has a size.
+        counter = SimpleNamespace(count_text=lambda text: len(text) // 4)
+        handler.openai_provider.get_token_counter = lambda _model: counter
+        clear_turn_hooks()
+        monkeypatch.delenv("HEADROOM_OPENAI_TOOL_SEARCH_MODELS", raising=False)
+        if edited and edit == "tool_search":
+            monkeypatch.setenv("HEADROOM_OPENAI_TOOL_SEARCH_MODELS", "warm-model")
+        if edited and edit == "tools_hook":
+            register_turn_hook(_ShortenToolDescriptions())
+        try:
+            sent = await _run_ws_session(
+                handler,
+                [_create(first, tools=_TOOLS), _create(second, tools=_TOOLS)],
+                [_completed(1, 0, 3_072), _completed(2, 2_048, 1_024)],
+                headers=headers,
+                router_only=True,
+            )
+        finally:
+            clear_turn_hooks()
+        # Compression's share of each row: the edit's own saving, if any, is
+        # booked beside it as a tool saving.
+        events = _rows(ledger)
+        compression = [
+            (e["saved"] - e.get("saved_tool_schema", 0), e.get("saved_replayed", 0)) for e in events
+        ]
+        return compression, handler.metrics.new_input_saved_tokens_total, sent
+
+    plain = await arm(False, tmp_path / "plain")
+    edited = await arm(True, tmp_path / "edited")
+
+    assert edited[2][1]["tools"] != plain[2][1]["tools"]  # the edit reached the wire
+    removed = plain[0][1][0]
+    assert removed > 0 and plain[0][1] == (removed, removed if big == "replayed" else 0)
+    assert edited[:2] == plain[:2]
+
+
+# ── The pairing on its own ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("ops", "booked", "unbooked"),
+    [
+        # Headroom's memory continuation (no savings) is rejected.
+        pytest.param(
+            "sent:100 created:r1 ended:r1 sent:0 errored sent:50 created:r2 ended:r2",
+            "100 50",
+            0,
+            id="continuation-rejected",
+        ),
+        # A client frame is rejected after a continuation completed.
+        pytest.param(
+            "sent:100 created:r1 ended:r1 sent:0 created:r2 ended:r2 sent:50 errored",
+            "100 0",
+            50,
+            id="rejected-after-continuation",
+        ),
+        # Disconnect with one frame bound to a response and one not.
+        pytest.param("sent:100 created:r1 sent:50", "", 150, id="disconnect-bound-and-unbound"),
+        # A completion nothing booked is left for the residual.
+        pytest.param("sent:100 created:r1 ended:r1/held", "", 100, id="unbooked-completion"),
+        # An error naming its response fails that frame, not the newer one.
+        pytest.param(
+            "sent:100 created:r1 sent:50 errored:r1 ended:r1/failed created:r2 ended:r2",
+            "none 150",
+            0,
+            id="error-naming-its-response",
+        ),
+        # Once responses are named, an unknown id ends nothing.
+        pytest.param(
+            "sent:100 created:r1 ended:r9 ended:r1", "none 100", 0, id="unknown-id-once-named"
+        ),
+        # Fallback, no response.created: responses end frames in send order.
+        pytest.param(
+            "sent:100 sent:50 ended:x ended:y/failed", "100 none", 50, id="fallback-send-order"
+        ),
+        # A completion without usage defers its frame to the next completion.
+        pytest.param(
+            "sent:100 created:r1 ended:r1/no-usage sent:50 created:r2 ended:r2",
+            "none 150",
+            0,
+            id="completed-without-usage",
+        ),
+        # C and the replay D are in flight together.
+        pytest.param(
+            "sent:100 created:r1 ended:r1 sent:0 sent:80 created:r2 created:r3 ended:r2 ended:r3",
+            "100 0 80",
+            0,
+            id="pipelined",
+        ),
+        # The review's order: three bound responses, two standalone errors,
+        # then C completes. The second error fails B, not A again.
+        pytest.param(
+            "sent:100 sent:200 sent:300 created:r1 created:r2 created:r3 errored errored ended:r3",
+            "600",
+            0,
+            id="two-errors-all-bound",
+        ),
+        # The same, then the failed responses' own terminal events arrive.
+        pytest.param(
+            "sent:100 sent:200 sent:300 created:r1 created:r2 created:r3 errored errored"
+            " ended:r1/failed ended:r2/failed ended:r3",
+            "none none 600",
+            0,
+            id="two-errors-then-their-terminal-events",
+        ),
+        # A third error finds no response left to fail.
+        pytest.param(
+            "sent:100 sent:200 created:r1 created:r2 errored errored errored"
+            " sent:300 created:r3 ended:r3",
+            "600",
+            0,
+            id="more-errors-than-responses",
+        ),
+    ],
+)
+def test_websocket_responses_pair_with_their_own_frames(
+    ops: str, booked: str, unbooked: int
+) -> None:
+    """``_WsTurnMeasures`` on its own, then a disconnect: what each
+    completion's record books (``none`` for a response that did not complete
+    with usage) and what is left for the session's residual record. Every
+    frame's savings are booked exactly once."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    taken: list[str] = []
+    sent = 0
+    turns = _WsTurnMeasures()
+    for op in ops.split():
+        verb, _, arg = op.partition(":")
+        arg, _, how = arg.partition("/")
+        if verb == "sent":
+            sent += int(arg)
+            turns.sent(_WsFrame(saved=int(arg)))
+        elif verb == "created":
+            turns.created(arg)
+        elif verb == "ended":
+            turns.ended(arg, completed=how in {"", "held"})
+            if how != "held":
+                booking = turns.take_completed()
+                taken.append("none" if booking is None else str(booking.saved))
+        else:
+            turns.errored(arg or None)
+    left = turns.close()
+    assert (" ".join(taken), left.saved) == (booked, unbooked)
+    assert sum(int(t) for t in taken if t != "none") + left.saved == sent
+
+
+def test_a_record_never_carries_a_running_total_still_in_flight() -> None:
+    """A record carries the running total of the newest rewritten frame whose
+    response has ended: a deferred frame's when the completed frame was not
+    rewritten, never that of a frame still awaiting its response."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    turns = _WsTurnMeasures()
+
+    def complete(response_id: str) -> tuple[str | None, int] | None:
+        turns.ended(response_id, completed=True)
+        booking = turns.take_completed()
+        assert booking is not None
+        return booking.conversation
+
+    turns.sent(_WsFrame(saved=100, conversation=("conv", 100)))
+    turns.created("r1")
+    assert complete("r1") == ("conv", 100)
+    # C (not rewritten) and the replay D (rewritten) go out back to back.
+    turns.sent(_WsFrame())
+    turns.sent(_WsFrame(saved=180, conversation=("conv", 180)))
+    turns.created("r2")
+    turns.created("r3")
+    assert complete("r2") == ("conv", 100)  # not D's: D is still in flight
+    assert complete("r3") == ("conv", 180)
+    # E is rewritten and rejected; F (not rewritten) completes and books
+    # E's deferred savings with E's running total.
+    turns.sent(_WsFrame(saved=250, conversation=("conv", 250)))
+    turns.errored(None)
+    turns.sent(_WsFrame())
+    turns.created("r4")
+    turns.ended("r4", completed=True)
+    booking = turns.take_completed()
+    assert booking is not None and (booking.saved, booking.conversation) == (250, ("conv", 250))
