@@ -247,8 +247,9 @@ def _unwind_on_termination() -> Iterator[None]:
     The probe runs in its own session, so closing the terminal (SIGHUP) or a
     plain ``kill`` (SIGTERM) does not reach it. Their default action would end
     the doctor without unwinding, orphaning the probe tree; raising instead
-    lets the runner's cleanup kill it. Handlers can only be set from the main
-    thread; elsewhere the defaults stay.
+    lets the runner's cleanup kill it. A signal the caller ignores (``nohup``)
+    stays ignored. Handlers can only be set from the main thread; elsewhere the
+    defaults stay.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -259,7 +260,9 @@ def _unwind_on_termination() -> Iterator[None]:
 
     previous = {}
     for name in ("SIGHUP", "SIGTERM"):
-        if (sig := getattr(signal, name, None)) is not None:
+        sig = getattr(signal, name, None)
+        # An ignored signal (``nohup`` ignores SIGHUP) was meant to be survived: keep it so.
+        if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
             previous[sig] = signal.signal(sig, _exit)
     try:
         yield

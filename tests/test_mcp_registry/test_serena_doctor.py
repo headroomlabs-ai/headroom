@@ -70,6 +70,9 @@ def test_redact_leaves_other_users_home_prefix_alone():
         # Profile names may contain spaces; no part of the name may survive.
         (r"npm at D:\Users\Jane Smith\npm.cmd", r"npm at D:\Users\<user>\npm.cmd"),
         ("/mnt/c/Users/Jane Smith/AppData/npm", "/mnt/c/Users/<user>/AppData/npm"),
+        # Apostrophes are legal in Windows profile names (O'Brien).
+        (r"npm at C:\Users\O'Brien\npm.cmd", r"npm at C:\Users\<user>\npm.cmd"),
+        ("/mnt/c/Users/O'Brien/AppData/npm", "/mnt/c/Users/<user>/AppData/npm"),
     ],
 )
 def test_redact_hides_native_windows_user_names(text: str, expected: str):
@@ -503,6 +506,32 @@ sd.health_check_command = lambda spec, project: [
 ]
 main(["mcp", "doctor", "--probe", "--project", project, "--timeout", "120"])
 """
+
+
+def test_ignored_hangup_stays_ignored_during_the_probe(monkeypatch, tmp_path: Path):
+    # Under nohup SIGHUP arrives ignored; the probe must not turn it back into an exit.
+    import signal
+
+    _cli_env(monkeypatch, tmp_path, LINUX_TOOLS)
+    seen: dict[str, object] = {}
+
+    def runner(argv, timeout):
+        seen["hup"] = signal.getsignal(signal.SIGHUP)
+        seen["term"] = signal.getsignal(signal.SIGTERM)
+        return subprocess.CompletedProcess(argv, 0, "✅ Health check passed\n", "")
+
+    monkeypatch.setattr(sd, "_default_runner", runner)
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        result = CliRunner().invoke(main, ["mcp", "doctor", "--probe", "--project", str(tmp_path)])
+        after = signal.getsignal(signal.SIGHUP)
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+    assert result.exception is None, result.output
+    assert seen["hup"] is signal.SIG_IGN
+    assert callable(seen["term"])  # SIGTERM is not ignored, so it still unwinds the probe
+    assert after is signal.SIG_IGN
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX SIGHUP; reads /proc")

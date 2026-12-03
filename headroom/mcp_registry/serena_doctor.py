@@ -43,10 +43,11 @@ _NODE_TOOLCHAIN = ("node", "npm")
 
 _WINDOWS_MOUNT = re.compile(r"^/mnt/[a-zA-Z]/")
 # A Windows profile dir as WSL (/mnt/c/Users/<name>) or Windows (C:\Users\<name>) spells it.
-# Profile names may contain spaces, so the name runs to the next separator; at the end of a
-# line that can swallow trailing words, which is the safe direction for a privacy redaction.
+# Profile names may contain spaces and apostrophes, so the name runs to the next character
+# Windows forbids in file names; that can swallow trailing words of a line, which is the
+# safe direction for a privacy redaction.
 _WINDOWS_USER_DIR = re.compile(
-    r"((?:/mnt/[a-zA-Z]/|\b[a-zA-Z]:[\\/])Users[\\/])[^\\/\r\n\"'<>|]+", re.IGNORECASE
+    r"((?:/mnt/[a-zA-Z]/|\b[a-zA-Z]:[\\/])Users[\\/])[^\\/\r\n<>:\"|?*]+", re.IGNORECASE
 )
 
 # Non-interactive guards Ubuntu/Debian-style ~/.bashrc files open with.
