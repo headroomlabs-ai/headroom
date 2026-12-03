@@ -31,6 +31,7 @@ from urllib.parse import urlsplit, urlunsplit
 from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
+from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -1778,6 +1779,12 @@ class RequestWriteTrace:
     (``send_request_headers`` / ``send_request_body`` failed): upstream then
     never had a complete request to run. Raised after the write, upstream may
     already have accepted, and billed, the POST, so it is not replayed.
+
+    The same holds for an upstream watchdog expiry after the request headers
+    went out (its ``response``/``body`` phases): upstream may be running the
+    request, and the client it waited on is not recycled for those phases, so a
+    retry would wait on the same connection. Only a ``send``-phase expiry, which
+    the request never got past, is retried.
     """
 
     def __init__(self) -> None:
@@ -1788,7 +1795,11 @@ class RequestWriteTrace:
             self.write_failed = True
 
     def forbids_retry(self, exc: BaseException) -> bool:
-        """True for a raw TLS error raised after the request was fully written."""
+        """True when upstream may already hold the request, so replaying it is unsafe."""
+        from headroom.proxy.upstream_watchdog import PHASE_SEND, UpstreamWatchdogTimeout
+
+        if isinstance(exc, UpstreamWatchdogTimeout):
+            return exc.phase != PHASE_SEND
         return isinstance(exc, ssl.SSLError) and not self.write_failed
 
 
@@ -2084,9 +2095,7 @@ def _setup_file_logging(
         )
         handler.set_name(_PROXY_LOG_HANDLER_NAME)
         handler.setLevel(level)
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-        )
+        handler.setFormatter(SingleLineFormatter(LOG_FORMAT))
         for stale in existing:
             headroom_logger.removeHandler(stale)
             stale.close()
@@ -3873,6 +3882,8 @@ _TOOL_SEARCH_CORE_TOOLS = frozenset(
         "glob",
         "grep",
         "task",
+        # The subagent tool: ``task`` in some clients, ``Agent`` in others.
+        "agent",
         "todowrite",
         "todoread",
         "webfetch",
@@ -4056,6 +4067,13 @@ def _tool_search_resident_key(name: Any) -> str:
 # stays as an escape hatch for a future harness that signals deferral by name.
 _CLIENT_TOOL_SEARCH_NAMES: frozenset[str] = frozenset()
 
+# Client-side search tools that can resolve ``defer_loading`` marks. Not a
+# deferral signal on their own (see above), but when marks ARE present, one of
+# these is what resolves them, so the request is coherent rather than orphaned.
+# Claude Code sends ``ToolSearch`` with a deferred ``DeferredToolPlaceholder``
+# and every tool it has loaded, still marked.
+_CLIENT_DEFERRAL_RESOLVER_NAMES: frozenset[str] = frozenset({"toolsearch"})
+
 
 def _client_tool_search_names() -> frozenset[str]:
     """Extra tool names that mean "the client is already deferring".
@@ -4130,7 +4148,9 @@ def request_already_defers_tools(tools: Any) -> bool:
 
     NOT true for a bare client-side tool name such as ``ToolSearch``, which a
     client may send whether or not it is deferring -- see
-    ``_CLIENT_TOOL_SEARCH_NAMES``.
+    ``_CLIENT_TOOL_SEARCH_NAMES``. Paired with ``defer_loading`` marks, such a
+    name is what resolves them, so that request counts as a coherent client
+    deferral and does not log the orphan warning.
 
     Deferring on top of a client that already defers suppresses ITS mechanism
     and inlines the catalog we were trying to keep out, so a miss here costs
@@ -4147,11 +4167,18 @@ def request_already_defers_tools(tools: Any) -> bool:
     """
 
     deferred_without_search_tool = False
+    client_resolver_present = False
     for tool in iter_tool_entries(tools):
         if _is_tool_search_meta_tool(tool):
             return True
         if tool.get("defer_loading") is True:
             deferred_without_search_tool = True
+        elif _tool_search_resident_key(tool.get("name")) in _CLIENT_DEFERRAL_RESOLVER_NAMES:
+            client_resolver_present = True
+    if deferred_without_search_tool and client_resolver_present:
+        # The client defers with its own search tool (Claude Code's
+        # ``ToolSearch``): coherent, nothing to warn about.
+        return True
     if deferred_without_search_tool:
         # Tools marked deferred with no meta-tool we recognize that could
         # resolve them. Two very different causes, and the operator wants to
