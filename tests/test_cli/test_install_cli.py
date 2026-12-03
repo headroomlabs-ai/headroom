@@ -2745,41 +2745,91 @@ def test_install_reapply_migrates_a_legacy_relative_record_with_an_absolute_over
 def test_cleanup_keeps_the_active_config_when_a_backup_names_its_alias(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """A backup recorded against a symlink still owns the file it points at.
+    """Cleanup decides by config identity, not by path string.
 
-    Cleanup compared path strings. A deployment applied through a symlink can
-    carry the link in its backup record while the active mutation names the
-    resolved target, and the link then reads as retired: restoring through it
-    overwrites the provider the successful apply had just written.
+    A deployment applied through a symlinked config records the link in its
+    backup while the active mutation may name the target. Comparing the strings
+    read the link as retired and restored the pre-install config over the
+    provider the successful apply had just written.
     """
-    target = tmp_path / "dotfiles" / "opencode.json"
-    target.parent.mkdir(parents=True)
-    link = tmp_path / ".config" / "opencode" / "opencode.json"
-    link.parent.mkdir(parents=True)
-    target.write_text(
+    import os
+
+    live = tmp_path / "dotfiles" / "opencode.json"
+    live.parent.mkdir(parents=True)
+    live.write_text(
         json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:LIVE_KEY}"}}}}),
         encoding="utf-8",
     )
-    try:
-        link.symlink_to(target)
-    except OSError as exc:  # pragma: no cover - platform privilege
-        pytest.skip(f"symlinks unavailable: {exc}")
-    backup_file = link.with_name(link.name + ".headroom-backup")
+    alias = tmp_path / ".config" / "opencode" / "opencode.json"
+    alias.parent.mkdir(parents=True)
+    alias.write_text(live.read_text(encoding="utf-8"), encoding="utf-8")
+    backup_file = alias.with_name(alias.name + ".headroom-backup")
     backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(
+        inst.os.path,
+        "realpath",
+        lambda path: (
+            str(live)
+            if real_realpath(path) in {real_realpath(alias), str(live)}
+            else real_realpath(path)
+        ),
+    )
     manifest = _opencode_deployment(
         artifacts=(
             ArtifactRecord(
                 kind="opencode-config-backup",
-                path=str(link),
+                path=str(alias),
                 metadata={"backup_path": str(backup_file)},
             ),
         )
     )
 
-    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(target)})
+    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(live)})
 
-    assert json.loads(target.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
+    # The alias and the target are one file: the provider survives, the backup
+    # is not consumed, and ownership is retained.
+    assert json.loads(alias.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
         "{env:LIVE_KEY}"
     )
     assert backup_file.exists()
-    assert [artifact.path for artifact in manifest.artifacts] == [str(link)]
+    assert [artifact.path for artifact in manifest.artifacts] == [str(alias)]
+
+
+def test_cleanup_restores_a_retired_config_whose_spelling_merely_differs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Identity must not be so eager it keeps a genuinely retired file.
+
+    A path that merely normalizes to the same string -- not the same file --
+    is still retired, or a real removal stops restoring what it replaced.
+    """
+    live = tmp_path / "dotfiles" / "opencode.json"
+    live.parent.mkdir(parents=True)
+    live.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:LIVE_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    retired = tmp_path / "elsewhere" / "opencode.json"
+    retired.parent.mkdir(parents=True)
+    retired.write_text(
+        json.dumps({"theme": "dark", "provider": {"headroom": {"options": {}}}}),
+        encoding="utf-8",
+    )
+    backup_file = retired.with_name(retired.name + ".headroom-backup")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    manifest = _opencode_deployment(
+        artifacts=(
+            ArtifactRecord(
+                kind="opencode-config-backup",
+                path=str(retired),
+                metadata={"backup_path": str(backup_file)},
+            ),
+        )
+    )
+
+    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(live)})
+
+    assert json.loads(retired.read_text()) == {"theme": "dark"}
+    assert not backup_file.exists()
+    assert manifest.artifacts == []
