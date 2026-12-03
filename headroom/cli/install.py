@@ -60,6 +60,7 @@ from headroom.providers.opencode.config import extra_models_from_env
 from headroom.providers.opencode.install import (
     _binding_matches,
     _capture_options,
+    _recorded_config_path,
     _upstream_identity,
     _upstream_url,
     restore_opencode_backup,
@@ -401,7 +402,10 @@ def _capture_live_opencode_options(manifest: DeploymentManifest) -> None:
     """
     for mutation in getattr(manifest, "mutations", []):
         if mutation.target == "opencode" and mutation.path:
-            _capture_options(Path(mutation.path), manifest)
+            # Resolved, and refused when legacy relative: reading a credential
+            # from whatever file the current directory happens to name would
+            # store the wrong key over the one the deployment owns.
+            _capture_options(_recorded_config_path(mutation.path), manifest)
 
 
 def _save_recovery_snapshot(manifest: DeploymentManifest, profile: str | None = None) -> None:
