@@ -1,5 +1,6 @@
 """Closing the public CCR store releases its SQLite backend."""
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -102,6 +103,55 @@ def isolated_global_store(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
     yield
     stores.reset_compression_store()
+
+
+@pytest.mark.parametrize("path", [":memory:", Path(":memory:")])
+def test_sqlite_memory_databases_are_isolated_without_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str | Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with closing(SQLiteBackend(path)) as first, closing(SQLiteBackend(path)) as second:
+        original = CompressionStore(backend=first, enable_feedback=False)
+        key = original.store("Original in memory", "Short result")
+        assert original.retrieve(key).original_content == "Original in memory"
+        assert second.get(key) is None
+        assert first.get_stats()["db_path"] == ":memory:"
+        assert first.get_stats()["bytes_used"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_sqlite_memory_env_reopens_empty_without_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_global_store: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "sqlite")
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", ":memory:")
+    original = stores.get_compression_store()
+    key = original.store("Original in memory", "Short result")
+    assert original.get_stats()["backend"]["backend_type"] == "sqlite"
+    original.close()
+    assert original.retrieve(key) is None
+
+    replacement = stores.get_compression_store()
+    assert replacement is not original
+    assert replacement.get_stats()["backend"]["backend_type"] == "sqlite"
+    assert replacement.retrieve(key) is None
+    second_key = replacement.store("New original in memory", "Short result")
+    assert replacement.retrieve(second_key).original_content == "New original in memory"
+    replacement.close()
+    stores.reset_compression_store()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="A colon is not a valid Windows filename")
+@pytest.mark.parametrize("db_path", ["./:memory:", None])
+def test_sqlite_memory_name_with_file_prefix_opens_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_path: str | None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", "./:memory:")
+    with closing(SQLiteBackend(db_path)):
+        assert (tmp_path / ":memory:").is_file()
 
 
 def test_global_reopen_keeps_relative_database_at_its_original_location(
