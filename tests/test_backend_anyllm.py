@@ -1053,6 +1053,7 @@ async def test_stream_message_groq_sdk_omits_stream_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The real any-llm Groq adapter, with only the native Groq call stubbed."""
+    pytest.importorskip("any_llm")
     pytest.importorskip("groq")
     backend = anyllm.AnyLLMBackend(provider="groq", api_key="test-key")
     native_calls: list[dict[str, object]] = []
@@ -1073,6 +1074,8 @@ async def test_stream_message_openai_sdk_requests_usage_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The real any-llm OpenAI adapter, with only the native OpenAI call stubbed."""
+    pytest.importorskip("any_llm")
+    pytest.importorskip("openai")
     backend = anyllm.AnyLLMBackend(provider="openai", api_key="test-key")
     native_calls: list[dict[str, object]] = []
     base = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt"}
