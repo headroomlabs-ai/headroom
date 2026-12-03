@@ -845,8 +845,8 @@ def _call_cli_llm(
                 "claude-cli runs without --strict-mcp-config under an enterprise MCP "
                 "config; the admin's MCP servers connect to the analysis session"
             )
-            # Defense in depth: a CLI deny rule keeps every MCP tool out of the
-            # session's tool list (verified with a user-level --mcp-config).
+            # Safeguard: a CLI deny rule for every MCP tool. Verified with a
+            # user-level --mcp-config only; unverified under a managed policy.
             cmd = [part for part in cmd if part != "--strict-mcp-config"]
             cmd += ["--disallowedTools", "mcp__*"]
             return _call_claude_cli_streaming(

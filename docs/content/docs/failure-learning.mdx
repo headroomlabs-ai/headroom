@@ -161,8 +161,11 @@ headroom learn
 
 With the opt-in, `headroom learn` logs a warning and retries once without
 `--strict-mcp-config`. The admin's MCP servers connect to the analysis session,
-and `--disallowedTools "mcp__*"` denies their tools. To keep them out entirely,
-use an API key backend instead (`--model <litellm-model-name>`).
+so session text may be able to drive their tools. As a safeguard, the retry adds
+`--disallowedTools "mcp__*"`. That deny was checked against a user-configured
+MCP server only; whether a managed MCP policy enforces it is unverified. To keep
+MCP tools out of the analysis, use an API key backend instead
+(`--model <litellm-model-name>`).
 
 ## Real-World Results
 
