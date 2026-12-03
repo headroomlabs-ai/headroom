@@ -1779,6 +1779,12 @@ class RequestWriteTrace:
     (``send_request_headers`` / ``send_request_body`` failed): upstream then
     never had a complete request to run. Raised after the write, upstream may
     already have accepted, and billed, the POST, so it is not replayed.
+
+    The same holds for an upstream watchdog expiry after the request headers
+    went out (its ``response``/``body`` phases): upstream may be running the
+    request, and the client it waited on is not recycled for those phases, so a
+    retry would wait on the same connection. Only a ``send``-phase expiry, which
+    the request never got past, is retried.
     """
 
     def __init__(self) -> None:
@@ -1789,7 +1795,11 @@ class RequestWriteTrace:
             self.write_failed = True
 
     def forbids_retry(self, exc: BaseException) -> bool:
-        """True for a raw TLS error raised after the request was fully written."""
+        """True when upstream may already hold the request, so replaying it is unsafe."""
+        from headroom.proxy.upstream_watchdog import PHASE_SEND, UpstreamWatchdogTimeout
+
+        if isinstance(exc, UpstreamWatchdogTimeout):
+            return exc.phase != PHASE_SEND
         return isinstance(exc, ssl.SSLError) and not self.write_failed
 
 
