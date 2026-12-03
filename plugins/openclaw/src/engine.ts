@@ -130,6 +130,9 @@ export class HeadroomContextEngine {
   private compressedViews = new Map<string, CompressedView>();
   /** Per session: the proxy's last token count for the history (see `fitsBudget`). */
   private tokenCounts = new Map<string, TokenCount>();
+  /** Per session with an assembly in progress: the number of the newest one (see `assemble`). */
+  private newestAssemblies = new Map<string, number>();
+  private assemblyCount = 0;
 
   constructor(config: HeadroomEngineConfig = {}, logger?: ProxyManagerLogger) {
     this.config = config;
@@ -190,6 +193,22 @@ export class HeadroomContextEngine {
     estimatedTokens: number;
     systemPromptAddition?: string;
   }> {
+    // OpenClaw runs a session's assemblies one at a time by default, but nothing here depends on it. Assemblies are
+    // numbered, and one that a newer assembly of its session overtook while it waited on the proxy still returns its
+    // own messages, but leaves the session's compressed view and token count to the newer one.
+    const assembly = ++this.assemblyCount;
+    this.newestAssemblies.set(params.sessionId, assembly);
+    try {
+      return await this.assembleAs(assembly, params);
+    } finally {
+      if (this.isNewest(params.sessionId, assembly)) this.newestAssemblies.delete(params.sessionId);
+    }
+  }
+
+  private async assembleAs(
+    assembly: number,
+    params: Parameters<HeadroomContextEngine["assemble"]>[0],
+  ): ReturnType<HeadroomContextEngine["assemble"]> {
     this.evictIdle(params.sessionId);
     const warm = this.isCacheWarm(params.messages);
     const model = params.model ?? "claude-sonnet-4-5";
@@ -198,7 +217,7 @@ export class HeadroomContextEngine {
       this.ensureProxyStarted();
       // Fallback: return messages unchanged
       return {
-        messages: this.unchanged(params, warm),
+        messages: this.unchanged(params, warm, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -207,7 +226,7 @@ export class HeadroomContextEngine {
     if (this.isCircuitOpen()) {
       this.logger.warn("[headroom] Circuit open — using uncompressed messages");
       return {
-        messages: this.unchanged(params, warm),
+        messages: this.unchanged(params, warm, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -217,7 +236,7 @@ export class HeadroomContextEngine {
     // are never applied nor adds its latency. Otherwise ask the proxy and decide on its token count below.
     if (warm && this.fitsBudget(params, model)) {
       return {
-        messages: this.unchanged(params, warm),
+        messages: this.unchanged(params, warm, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -259,17 +278,17 @@ export class HeadroomContextEngine {
         this.tripCircuit(new Error("compress() returned no token count"));
         return {
           // Like the catch below: on a warm cache, send what the provider already holds.
-          messages: this.unchanged(params, warm),
+          messages: this.unchanged(params, warm, assembly),
           estimatedTokens: 0,
           systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
         };
       }
-      this.rememberTokenCount(params, model, result.tokensBefore);
+      this.rememberTokenCount(params, model, result.tokensBefore, assembly);
 
       if (!result.compressed || result.tokensSaved === 0) {
         this.resetCircuit();
         return {
-          messages: this.unchanged(params, warm),
+          messages: this.unchanged(params, warm, assembly),
           estimatedTokens: result.tokensBefore,
           systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
         };
@@ -279,7 +298,7 @@ export class HeadroomContextEngine {
         this.resetCircuit();
         this.logger.debug(`Skipped compression on a warm prompt cache (would have saved ${result.tokensSaved})`);
         return {
-          messages: this.unchanged(params, warm),
+          messages: this.unchanged(params, warm, assembly),
           estimatedTokens: result.tokensBefore,
           systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
         };
@@ -296,7 +315,7 @@ export class HeadroomContextEngine {
       // Convert back to AgentMessage format
       const compressedAgentMessages = restoreAgentMessages(params.messages, openaiMessages, result.messages);
       this.resetCircuit();
-      this.remember(params, compressedAgentMessages);
+      this.remember(params, compressedAgentMessages, assembly);
 
       // Track stats
       this.stats.totalCompressions++;
@@ -317,7 +336,7 @@ export class HeadroomContextEngine {
       this.tripCircuit(error);
       // Graceful fallback: return original messages
       return {
-        messages: this.unchanged(params, warm),
+        messages: this.unchanged(params, warm, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -333,7 +352,7 @@ export class HeadroomContextEngine {
    * everything after the first message it touched. On a cold cache everything is written anyway, so the
    * originals go out and the view is dropped.
    */
-  private unchanged(params: { sessionId: string; messages: any[] }, warm: boolean): any[] {
+  private unchanged(params: { sessionId: string; messages: any[] }, warm: boolean, assembly: number): any[] {
     const view = this.compressedViews.get(params.sessionId);
     if (view && warm) {
       const covered = startsWithKeys(params.messages, view.sourceKeys)
@@ -349,14 +368,14 @@ export class HeadroomContextEngine {
       }
     }
     // No view, a cold cache, or a history that changed under the view (e.g. a compaction rewrote it), so the
-    // provider cannot be holding the view any more.
-    this.compressedViews.delete(params.sessionId);
+    // provider cannot be holding the view any more. An assembly overtaken by a newer one leaves that to the newer.
+    if (this.isNewest(params.sessionId, assembly)) this.compressedViews.delete(params.sessionId);
     return normalizeAgentMessages(params.messages);
   }
 
   /** Record what a compressing assembly returned in place of `params.messages`, for `unchanged`. */
-  private remember(params: { sessionId: string; messages: any[] }, assembled: any[]): void {
-    if (!(this.cacheWindowMs() > 0)) return;
+  private remember(params: { sessionId: string; messages: any[] }, assembled: any[], assembly: number): void {
+    if (!(this.cacheWindowMs() > 0) || !this.isNewest(params.sessionId, assembly)) return;
     try {
       this.compressedViews.set(params.sessionId, {
         sourceKeys: this.sourceKeys(params),
@@ -402,10 +421,20 @@ export class HeadroomContextEngine {
   }
 
   /** Record the proxy's token count for `params.messages` under `model`, for `fitsBudget`. */
-  private rememberTokenCount(params: { sessionId: string; messages: any[] }, model: string, tokens: number): void {
+  private rememberTokenCount(
+    params: { sessionId: string; messages: any[] },
+    model: string,
+    tokens: number,
+    assembly: number,
+  ): void {
     // The SDK's fallback result (proxy unreachable) reports 0 tokens, which is not a count.
-    if (!(this.cacheWindowMs() > 0) || !(tokens > 0)) return;
+    if (!(this.cacheWindowMs() > 0) || !(tokens > 0) || !this.isNewest(params.sessionId, assembly)) return;
     this.tokenCounts.set(params.sessionId, { keys: params.messages.map(messageKey), model, tokens, usedAt: Date.now() });
+  }
+
+  /** False once a newer assembly of the session has started: the session's view and count are then the newer one's. */
+  private isNewest(sessionId: string, assembly: number): boolean {
+    return this.newestAssemblies.get(sessionId) === assembly;
   }
 
   /**

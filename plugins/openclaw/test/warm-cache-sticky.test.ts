@@ -282,6 +282,55 @@ describe("the compressed history stays put while the prompt cache is warm", () =
     expect((await e.assemble({ sessionId: "b", messages: h2 })).messages).toEqual(normalizeAgentMessages(h2));
   });
 
+  // OpenClaw runs a session's assemblies one at a time by default. These two overlap anyway: the older assembly's
+  // proxy call finishes after the newer assembly has returned.
+  it("keeps the newer assembly's compressed messages when an older one's proxy call finishes last", async () => {
+    let finishOlder!: () => void;
+    mocked.compress.mockImplementationOnce(
+      (messages: any[]) =>
+        new Promise((resolve) => {
+          finishOlder = () => resolve(compressing(messages));
+        }),
+    );
+    mocked.compress.mockImplementation(compressing);
+    const e = engine();
+    const t1 = turn(10 * MIN, "t1");
+    const t2 = turn(8 * MIN, "t2");
+
+    const older = e.assemble({ sessionId: "s", messages: t1 });
+    const newer = await e.assemble({ sessionId: "s", messages: [...t1, ...t2] });
+    finishOlder();
+    // The older caller still gets its own compression.
+    expect((await older).messages[2].content).toEqual(COMPRESSED);
+
+    const next = await e.assemble({ sessionId: "s", messages: [...t1, ...t2, ...turn(10_000, "t3")] });
+    expect(mocked.compress).toHaveBeenCalledTimes(2);
+    expect(bytes(next.messages.slice(0, 6))).toBe(bytes(newer.messages));
+  });
+
+  it("keeps the newer assembly's compressed messages when an older one's proxy call fails last", async () => {
+    let failOlder!: () => void;
+    mocked.compress.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          failOlder = () => reject(new Error("proxy timed out"));
+        }),
+    );
+    mocked.compress.mockImplementation(compressing);
+    const e = engine();
+    const t1 = turn(10 * MIN, "t1");
+    const t2 = turn(8 * MIN, "t2");
+
+    const older = e.assemble({ sessionId: "s", messages: t1 });
+    const newer = await e.assemble({ sessionId: "s", messages: [...t1, ...t2] });
+    failOlder();
+    // The older caller falls back to its originals, as on any failure on a cold cache.
+    expect((await older).messages).toEqual(normalizeAgentMessages(t1));
+
+    const next = await e.assemble({ sessionId: "s", messages: [...t1, ...t2, ...turn(10_000, "t3")] });
+    expect(bytes(next.messages.slice(0, 6))).toBe(bytes(newer.messages));
+  });
+
   it("keeps nothing when the option is 0, compressing every assembly as before", async () => {
     mocked.compress.mockImplementation(compressing);
     const e = engine({ skipCompressionWhenCacheWarmMs: 0 });
