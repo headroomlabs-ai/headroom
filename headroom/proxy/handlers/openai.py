@@ -3288,11 +3288,14 @@ class OpenAIHandlerMixin:
         # older models / small tool sets / clients already using tool search. The
         # deferred defs still ride in the request body (OpenAI needs them to load
         # on demand), so this is a provider-side context saving, not a request-byte
-        # one — hence a transform tag but no tokens_saved claim.
+        # one — hence a transform tag but no tokens_saved claim. Skipped under
+        # keep_tool_schemas: it rewrites the same cached tools prefix.
         from headroom.proxy.helpers import inject_tool_search_deferral_openai
 
-        _deferred_tools = inject_tool_search_deferral_openai(
-            working.get("tools"), model, client=client
+        _deferred_tools = (
+            working.get("tools")
+            if keep_tool_schemas
+            else inject_tool_search_deferral_openai(working.get("tools"), model, client=client)
         )
         if _deferred_tools is not working.get("tools"):
             if working is payload:
@@ -6740,6 +6743,7 @@ class OpenAIHandlerMixin:
             body.get("tools")
         ) or _client_can_receive_memory_tools(memory_client)
         if _ensure_chatgpt_responses_store_false(body, is_chatgpt_auth=is_chatgpt_auth):
+            body_mutation_tracker.mark_mutated("chatgpt_store_false")
             logger.info(f"[{request_id}] Responses: forced store=false for ChatGPT auth")
         # Streamed Responses turns do not execute memory tool calls; keep tools off.
         responses_memory_tools_allowed = (

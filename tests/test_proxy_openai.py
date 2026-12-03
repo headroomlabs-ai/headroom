@@ -571,3 +571,164 @@ def test_websocket_route_keeps_tool_schemas_only_for_identified_codex(
 
     forwarded = json.loads(upstream.sent[0])
     assert (forwarded["response"]["tools"] == _VERBOSE_TOOLS) is kept
+
+
+def _ws_forwarded_frames(frames: list[dict[str, object]], headers: dict[str, str]) -> list[dict]:
+    """Run frames through ``handle_openai_responses_ws``; return what went upstream."""
+    import sys
+    from unittest.mock import patch
+
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+    from tests.test_openai_codex_ws_lifecycle import (
+        _DummyOpenAIHandler,
+        _FakeUpstream,
+        _FakeWebSocket,
+        _make_fake_websockets_module,
+    )
+    from tests.test_openai_responses_context_compaction import _StubPipeline
+
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+        ],
+        hold_after_events=True,
+    )
+    client_ws = _FakeWebSocket(
+        frames=[json.dumps(frame) for frame in frames],
+        headers={"authorization": "Bearer test", **headers},
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+    handler.openai_pipeline = _StubPipeline(ContentRouter(ContentRouterConfig()))
+
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
+        asyncio.run(handler.handle_openai_responses_ws(client_ws))
+
+    return [json.loads(frame) for frame in upstream.sent]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("store", [{}, {"store": True}], ids=["store-omitted", "store-true"])
+def test_chatgpt_auth_forwards_store_false_with_codex_tool_schemas_kept(
+    store: dict[str, object], stream: bool
+) -> None:
+    """ChatGPT rejects a Responses request without store=false. Schema
+    compaction used to be the tracked edit that re-serialized the body; with
+    Codex schemas kept, the store rewrite must count as an edit itself."""
+    for client, _seen, transport in _native_responses_client():
+        client.post(
+            "/v1/responses",
+            headers={
+                "content-type": "application/json",
+                "authorization": "Bearer chatgpt-session-token",
+                "chatgpt-account-id": "acct_test",
+                "originator": "codex_exec",
+            },
+            json={
+                "model": TOOL_SEARCH_MODEL,
+                "input": "hello",
+                "tools": _VERBOSE_TOOLS,
+                "stream": stream,
+                **store,
+            },
+        )
+
+        assert transport.call_count == 1
+        forwarded = json.loads(transport.bodies[0])
+        assert forwarded["store"] is False
+        assert forwarded["tools"] == _VERBOSE_TOOLS
+
+
+# Twelve non-core function tools: enough for the built-in tool-search deferral.
+_DEFERRABLE_TOOLS: list[dict[str, object]] = [
+    {"type": "function", "name": f"slack_{index}", "parameters": {"type": "object"}}
+    for index in range(12)
+]
+
+# X-Client sets the general client label (aider is eligible for deferral);
+# the Codex originator still identifies the caller as Codex.
+_MIXED_IDENTITY_CASES = [
+    pytest.param({"x-client": "aider"}, True, id="aider"),
+    pytest.param({"x-client": "aider", "originator": "codex_exec"}, False, id="codex-as-aider"),
+]
+
+
+@pytest.mark.parametrize(("headers", "deferred"), _MIXED_IDENTITY_CASES)
+def test_native_responses_route_skips_tool_search_for_identified_codex(
+    headers: dict[str, str], deferred: bool
+) -> None:
+    for client, _seen, transport in _native_responses_client():
+        response = client.post(
+            "/v1/responses",
+            headers={
+                "content-type": "application/json",
+                "authorization": "Bearer sk-test-0000000000000000000000000000000000000000000",
+                **headers,
+            },
+            json={"model": TOOL_SEARCH_MODEL, "input": "hello", "tools": _DEFERRABLE_TOOLS},
+        )
+
+        assert response.status_code == 200, response.text
+        forwarded = json.loads(transport.bodies[0])["tools"]
+        assert ({"type": "tool_search"} in forwarded) is deferred
+        assert (forwarded == _DEFERRABLE_TOOLS) is not deferred
+
+
+@pytest.mark.parametrize(("headers", "deferred"), _MIXED_IDENTITY_CASES)
+def test_websocket_route_skips_tool_search_for_identified_codex(
+    headers: dict[str, str], deferred: bool
+) -> None:
+    frame = {
+        "type": "response.create",
+        "response": {"model": TOOL_SEARCH_MODEL, "input": "hi", "tools": _DEFERRABLE_TOOLS},
+    }
+
+    forwarded = _ws_forwarded_frames([frame], headers)[0]["response"]["tools"]
+
+    assert ({"type": "tool_search"} in forwarded) is deferred
+    assert (forwarded == _DEFERRABLE_TOOLS) is not deferred
+
+
+@pytest.mark.parametrize(("headers", "kept"), _IDENTITY_CASES)
+def test_websocket_later_frame_additional_tools_keep_schemas_only_for_identified_codex(
+    headers: dict[str, str], kept: bool
+) -> None:
+    """A stateful session's later turn carries its definitions in an
+    ``additional_tools`` input item. The fold below makes the frame count as
+    rewritten, so the executor rebuilds that carrier before it goes upstream."""
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class FoldOutput:
+        name = "fold_output"
+
+        def on_request(self, ctx) -> None:  # noqa: ANN001
+            for item in ctx.messages:
+                if isinstance(item, dict) and isinstance(item.get("output"), str):
+                    item["output"] = "folded"
+
+    first = {"type": "response.create", "response": {"model": TOOL_SEARCH_MODEL, "input": "hi"}}
+    later = {
+        "type": "response.create",
+        "response": {
+            "model": TOOL_SEARCH_MODEL,
+            "previous_response_id": "r_1",
+            "input": [
+                {"type": "function_call_output", "call_id": "c1", "output": "x " * 300},
+                {"type": "additional_tools", "tools": _VERBOSE_TOOLS},
+            ],
+        },
+    }
+
+    clear_turn_hooks()
+    register_turn_hook(FoldOutput())
+    try:
+        forwarded = _ws_forwarded_frames([first, later], headers)[1]["response"]
+    finally:
+        clear_turn_hooks()
+
+    output, carrier = forwarded["input"]
+    assert output["output"] == "folded"
+    assert "tools" not in forwarded
+    assert carrier["type"] == "additional_tools"
+    assert (carrier["tools"] == _VERBOSE_TOOLS) is kept
