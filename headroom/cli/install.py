@@ -258,7 +258,6 @@ def _deactivate_deployment_mutations(
     # absolute override they move first, so teardown reaches the file the
     # deployment owns instead of refusing -- or worse, stopping the proxy with
     # the records still unreadable.
-    _migrate_legacy_opencode_records(manifest)
     if not manifest.mutations:
         return
     revert_mutations(manifest, restore_backup=restore_backup)

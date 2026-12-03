@@ -707,15 +707,15 @@ def test_relative_recorded_config_is_refused_instead_of_guessed(
     assert not (work / "config" / "opencode.json").exists()
 
 
-def test_symlinked_config_keeps_the_link_spelling(
+def test_symlinked_config_records_the_file_the_apply_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A symlinked config is recorded as configured, not as its target.
+    """A symlinked config is recorded as the file it names, not as the link.
 
-    Resolving the link recorded the target while the owned backup stayed beside
-    the link. Cleanup compared those spellings, read the link as retired, and
-    restored the pre-install config through it -- over the provider the
-    successful apply had just written.
+    Recording the link lets a retarget redirect teardown: revert and restore
+    would strip the provider out of, and drop the pre-install backup over, a
+    file this deployment never wrote. The resolved file is the one the apply
+    touched, so that is what the deployment keeps.
     """
     target = tmp_path / "dotfiles" / "opencode.json"
     target.parent.mkdir(parents=True)
@@ -734,14 +734,105 @@ def test_symlinked_config_keeps_the_link_spelling(
     mutation = apply_provider_scope(manifest)
 
     assert mutation is not None
-    assert mutation.path == str(link)
-    backup_file = link.with_name(link.name + ".headroom-backup")
+    assert mutation.path == str(target.resolve())
+    assert Path(mutation.path).is_absolute()
+    backup_file = target.with_name(target.name + ".headroom-backup")
     assert backup_file.exists()
     assert _headroom_options(target)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+    assert link.exists()
 
     revert_provider_scope(mutation, manifest, restore_backup=False)
 
     assert "headroom" not in json.loads(target.read_text()).get("provider", {})
+
+
+def test_retargeted_link_does_not_move_teardown_to_the_new_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dotfiles switch between apply and remove must not redirect removal.
+
+    Simulated through ``resolve`` so the case runs where creating a symlink
+    needs elevation: the same configured spelling names ``work.json`` during
+    the apply and ``personal.json`` at teardown. Recording the spelling let
+    remove strip the provider out of, then restore the pre-install backup over,
+    the personal file -- wiping the provider from the file apply wrote.
+    """
+    work = tmp_path / "dotfiles" / "work.json"
+    work.parent.mkdir(parents=True)
+    personal = tmp_path / "dotfiles" / "personal.json"
+    _write_credential_config(work, "{env:DEEPSEEK_API_KEY}")
+    _write_credential_config(personal, "{env:PERSONAL_KEY}")
+    before = work.read_text(encoding="utf-8")
+    personal_before = personal.read_text(encoding="utf-8")
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    points_at = {str(link): work}
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        mapped = points_at.get(str(self))
+        if mapped is not None:
+            return mapped
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    mutation = apply_provider_scope(manifest)
+    assert mutation is not None
+    assert mutation.path == str(work)
+
+    points_at[str(link)] = personal
+
+    revert_provider_scope(mutation, manifest, restore_backup=True)
+
+    # The file apply wrote went back to its pre-install content; the file the
+    # link points at now was never touched.
+    assert work.read_text(encoding="utf-8") == before
+    assert personal.read_text(encoding="utf-8") == personal_before
+    backup_file = work.with_name(work.name + ".headroom-backup")
+    assert not backup_file.exists()
+
+
+def test_retargeted_real_symlink_does_not_move_teardown_to_the_new_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dotfiles switch between apply and remove must not redirect removal.
+
+    The apply wrote ``work.json`` through the link; afterwards the link points
+    at ``personal.json``. Recording the link let remove strip the provider out
+    of, then restore the pre-install backup over, the personal file -- wiping
+    the provider from the file the deployment actually owned.
+    """
+    work = tmp_path / "dotfiles" / "work.json"
+    work.parent.mkdir(parents=True)
+    personal = tmp_path / "dotfiles" / "personal.json"
+    _write_credential_config(work, "{env:DEEPSEEK_API_KEY}")
+    _write_credential_config(personal, "{env:PERSONAL_KEY}")
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(work)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    mutation = apply_provider_scope(manifest)
+    assert mutation is not None
+
+    # The dotfiles switch: same configured spelling, a different file.
+    link.unlink()
+    link.symlink_to(personal)
+
+    revert_provider_scope(mutation, manifest, restore_backup=True)
+
+    assert "headroom" not in json.loads(work.read_text()).get("provider", {})
+    personal_data = json.loads(personal.read_text())
+    assert personal_data["provider"]["headroom"]["options"]["apiKey"] == "{env:PERSONAL_KEY}"
 
 
 def test_activation_honors_a_changed_opencode_home_over_old_backups(

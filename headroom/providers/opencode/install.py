@@ -246,16 +246,17 @@ def build_install_env(*, port: int, backend: str) -> dict[str, str]:
 
 
 def _absolute_config_path(path_text: str) -> Path:
-    """Absolute, with symlinks intact.
+    """The file a configured spelling names, symlinks and ``..`` included.
 
-    ``resolve()`` follows a configured symlink to its target. The deployment has
-    to keep spelling the file the operator configured: the owned backup and the
-    snapshot alarm are recorded against that path, so a target spelling makes
-    cleanup treat the configured link as retired and restore the pre-install
-    config over the file the activation just wrote. ``abspath`` makes the path
-    independent of the current directory without rewriting it.
+    The deployment records the file, not the spelling: a symlink can be
+    retargeted between apply and remove, and ``..`` after a symlinked directory
+    only names the right file once the link is followed. Recording the link
+    would make teardown write into whatever it points at by then -- stripping a
+    provider out of a config this deployment never touched, and restoring the
+    backup over the file the apply actually wrote. Two spellings of one file are
+    still one file for cleanup, which compares identity rather than text.
     """
-    return Path(os.path.abspath(os.path.expanduser(path_text)))
+    return Path(path_text).expanduser().resolve()
 
 
 def configured_opencode_path(*, require_absolute_env: bool = False) -> Path | None:
