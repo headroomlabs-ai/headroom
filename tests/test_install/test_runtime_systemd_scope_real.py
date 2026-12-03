@@ -36,11 +36,48 @@ needs_real_systemd = pytest.mark.skipif(
 )
 
 
-def _user_manager_works() -> bool:
-    from headroom.install.runtime import _manager_can_create_scope
+# The tree the subprocesses must import Headroom from. Defaults to this checkout
+# so the regression runs the code under test; point it at another worktree to
+# run the same assertions against a different revision, e.g. the pre-fix head:
+#
+#   git worktree add /tmp/pre 4ea4a4e1~1
+#   HEADROOM_SCOPE_PROOF_TARGET=/tmp/pre pytest \
+#       tests/test_install/test_runtime_systemd_scope_real.py -q
+TARGET_ROOT = Path(
+    os.environ.get("HEADROOM_SCOPE_PROOF_TARGET") or Path(__file__).resolve().parents[2]
+).resolve()
 
+
+def _probe_scope(*, user: bool) -> bool:
+    """Whether this manager accepts a transient scope, asked directly.
+
+    Independent of the implementation under test: it shells out to
+    ``systemd-run`` itself instead of importing a helper that may not exist at
+    the revision being checked. A pre-fix tree must fail on runner survival,
+    not on a missing import.
+    """
     systemd_run = shutil.which("systemd-run")
-    return bool(systemd_run) and _manager_can_create_scope(systemd_run, user=True)
+    if not systemd_run:
+        return False
+    command = [systemd_run]
+    if user:
+        command.append("--user")
+    command += ["--scope", "--collect", "--quiet", "--", sys.executable, "-c", ""]
+    try:
+        probe = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _user_manager_works() -> bool:
+    return _probe_scope(user=True)
 
 
 def _cgroup_path(pid: int) -> str:
@@ -97,13 +134,18 @@ def test_runner_outlives_the_oneshot_caller_scope(tmp_path: Path) -> None:
     )
 
     caller_cgroup_file = tmp_path / "caller.cgroup"
+    runtime_file = tmp_path / "runtime.path"
     starter = tmp_path / "starter.py"
     starter.write_text(
         textwrap.dedent(
             f"""
             import pathlib, sys
+
+            # Import the intended revision, not whatever is installed.
+            sys.path.insert(0, {str(TARGET_ROOT)!r})
             from headroom.install import runtime
 
+            pathlib.Path({str(runtime_file)!r}).write_text(str(pathlib.Path(runtime.__file__).resolve()))
             lines = pathlib.Path("/proc/self/cgroup").read_text().splitlines()
             pathlib.Path({str(caller_cgroup_file)!r}).write_text(
                 next(line[3:] for line in lines if line.startswith("0::"))
@@ -116,9 +158,11 @@ def test_runner_outlives_the_oneshot_caller_scope(tmp_path: Path) -> None:
     )
 
     # Keep the session bus environment: the caller must reach the same user
-    # manager the probe just accepted.
+    # manager the probe just accepted. PYTHONPATH keeps the revision pinned for
+    # every process the unit spawns, including the runner.
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)
+    env["PYTHONPATH"] = str(TARGET_ROOT)
 
     try:
         caller = subprocess.run(
@@ -142,8 +186,10 @@ def test_runner_outlives_the_oneshot_caller_scope(tmp_path: Path) -> None:
         )
         assert caller.returncode == 0, caller.stderr
 
-        # The starter really ran inside the named oneshot unit, and that unit is
-        # now done: nothing is holding the caller's cgroup open for it.
+        # The starter imported the revision this run is about, really ran inside
+        # the named oneshot unit, and that unit is now done.
+        imported = runtime_file.read_text(encoding="utf-8").strip()
+        assert Path(imported).is_relative_to(TARGET_ROOT), imported
         caller_cgroup = caller_cgroup_file.read_text(encoding="utf-8").strip()
         assert unit in caller_cgroup, caller_cgroup
         assert _unit_active_state(unit) in {"inactive", "failed", ""}
@@ -164,7 +210,13 @@ def test_runner_outlives_the_oneshot_caller_scope(tmp_path: Path) -> None:
         )
 
     try:
-        runner_cgroup = _cgroup_path(pid)
+        try:
+            runner_cgroup = _cgroup_path(pid)
+        except OSError as exc:
+            raise AssertionError(
+                f"runner {pid} is gone after the caller unit stopped: it died with the "
+                f"caller's cgroup ({exc})"
+            ) from exc
         assert runner_cgroup != caller_cgroup, f"runner stayed in the caller: {runner_cgroup}"
         assert not runner_cgroup.startswith(caller_cgroup.rstrip("/") + "/"), (
             f"runner is nested under the caller ({runner_cgroup} in {caller_cgroup})"

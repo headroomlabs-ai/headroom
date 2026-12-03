@@ -1735,6 +1735,27 @@ def test_start_detached_agent_really_runs_runner_through_scope_launcher(
     assert out.read_text(encoding="utf-8") == "ran install agent run --profile demo"
 
 
+def test_real_systemd_regression_does_not_import_the_implementation() -> None:
+    """The live regression must fail on survival, not on a missing import.
+
+    It runs against a pre-fix worktree via ``HEADROOM_SCOPE_PROOF_TARGET``, so it
+    cannot reference helpers this change introduces: a pre-fix head would fail
+    during collection and prove nothing about the cgroup escape.
+    """
+    import ast
+
+    path = Path(__file__).with_name("test_runtime_systemd_scope_real.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    leaked = sorted(name for name in imported if name.split(".")[0] == "headroom")
+    assert leaked == [], f"module-level headroom imports in {path.name}: {leaked}"
+
+
 def test_start_detached_agent_closes_log_fd_when_popen_raises(monkeypatch, tmp_path: Path) -> None:
     """A Popen failure must not leak the just-opened log file handle."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
