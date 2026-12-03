@@ -707,6 +707,43 @@ def test_relative_recorded_config_is_refused_instead_of_guessed(
     assert not (work / "config" / "opencode.json").exists()
 
 
+def test_symlinked_config_keeps_the_link_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlinked config is recorded as configured, not as its target.
+
+    Resolving the link recorded the target while the owned backup stayed beside
+    the link. Cleanup compared those spellings, read the link as retired, and
+    restored the pre-install config through it -- over the provider the
+    successful apply had just written.
+    """
+    target = tmp_path / "dotfiles" / "opencode.json"
+    target.parent.mkdir(parents=True)
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    _write_credential_config(target, "{env:DEEPSEEK_API_KEY}")
+    try:
+        link.symlink_to(target)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+
+    mutation = apply_provider_scope(manifest)
+
+    assert mutation is not None
+    assert mutation.path == str(link)
+    backup_file = link.with_name(link.name + ".headroom-backup")
+    assert backup_file.exists()
+    assert _headroom_options(target)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+
+    revert_provider_scope(mutation, manifest, restore_backup=False)
+
+    assert "headroom" not in json.loads(target.read_text()).get("provider", {})
+
+
 def test_activation_honors_a_changed_opencode_home_over_old_backups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

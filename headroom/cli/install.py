@@ -25,7 +25,7 @@ from headroom.install.models import (
     RuntimeKind,
     SupervisorKind,
 )
-from headroom.install.paths import opencode_config_path, recovery_manifest_path
+from headroom.install.paths import recovery_manifest_path
 from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
@@ -60,9 +60,11 @@ from headroom.providers.opencode.config import extra_models_from_env
 from headroom.providers.opencode.install import (
     _binding_matches,
     _capture_options,
+    _managed_config_path,
     _recorded_config_path,
     _upstream_identity,
     _upstream_url,
+    configured_opencode_path,
     restore_opencode_backup,
 )
 
@@ -251,6 +253,12 @@ def _deactivate_deployment_mutations(
     persist_manifest: bool = True,
     restore_backup: bool = False,
 ) -> None:
+    _migrate_legacy_opencode_records(manifest)
+    # Legacy relative records cannot be followed from this directory: with an
+    # absolute override they move first, so teardown reaches the file the
+    # deployment owns instead of refusing -- or worse, stopping the proxy with
+    # the records still unreadable.
+    _migrate_legacy_opencode_records(manifest)
     if not manifest.mutations:
         return
     revert_mutations(manifest, restore_backup=restore_backup)
@@ -328,6 +336,66 @@ def pending_tool_envs(manifest: DeploymentManifest) -> dict[str, dict[str, str]]
     return pending
 
 
+def _same_opencode_file(left: str, right: str) -> bool:
+    """True when two spellings name the same config file on disk.
+
+    A deployment applied through a symlinked ``OPENCODE_CONFIG`` records one
+    spelling for the file the provider was written into and may carry another
+    in an older backup artifact. Comparing the strings alone reads the link as
+    retired while it and the target are the same file, and cleanup then
+    restores the pre-install config over the provider it just wrote.
+    """
+    if left == right:
+        return True
+    try:
+        return os.path.realpath(left) == os.path.realpath(right)
+    except OSError:
+        return False
+
+
+def _migrate_legacy_opencode_records(manifest: DeploymentManifest) -> None:
+    """Move stored relative OpenCode records onto the file now named absolutely.
+
+    A record written from a relative override only named a file through the
+    directory that install ran in, and nothing on disk records what that was.
+    A later stop, remove or recovery refuses it rather than write into whatever
+    directory it happens to be in -- but an absolute ``OPENCODE_CONFIG`` or
+    ``OPENCODE_HOME`` is the operator saying which file it is, so both records
+    move with it: the mutation, so teardown stops refusing, and the owned
+    backup artifact beside it, so cleanup restores the same file the provider
+    was written into. A relative override is a statement about the current
+    directory only, so it never migrates anything.
+    """
+    target = configured_opencode_path(require_absolute_env=True)
+    if target is None:
+        return
+    backup_path = target.with_name(target.name + ".headroom-backup")
+    migrated = False
+    for mutation in getattr(manifest, "mutations", []) or ():
+        if (
+            mutation.target == "opencode"
+            and mutation.path
+            and not Path(mutation.path).expanduser().is_absolute()
+        ):
+            mutation.path = str(target)
+            migrated = True
+    for artifact in getattr(manifest, "artifacts", []) or ():
+        if artifact.kind != "opencode-config-backup" or not artifact.path:
+            continue
+        if Path(artifact.path).expanduser().is_absolute():
+            continue
+        artifact.path = str(target)
+        if isinstance(artifact.metadata.get("backup_path"), str):
+            artifact.metadata["backup_path"] = str(backup_path)
+        migrated = True
+    if not migrated:
+        return
+    click.echo(
+        f"Migrated the OpenCode config record for deployment '{manifest.profile}' to {target}."
+    )
+    _save_apply_manifest(manifest)
+
+
 def _track_opencode_backup(manifest: DeploymentManifest, *, activating: bool = False) -> None:
     if getattr(manifest, "scope", None) != ConfigScope.PROVIDER.value or "opencode" not in getattr(
         manifest, "targets", []
@@ -342,12 +410,16 @@ def _track_opencode_backup(manifest: DeploymentManifest, *, activating: bool = F
         if mutation.target == "opencode" and mutation.path
     }
     if activating:
-        # Absolute, exactly as the provider records it: the same file has to
-        # have one spelling, or ownership and the mutation disagree.
-        paths.add(str(opencode_config_path().resolve()))
+        # The file this activation writes, spelled exactly as the provider
+        # records it: ownership and the mutation have to name one file, or
+        # cleanup reads one of the two as retired.
+        paths.add(str(_managed_config_path(manifest)))
     changed = False
     for path in sorted(paths):
-        if any(item.kind == "opencode-config-backup" and item.path == path for item in artifacts):
+        if any(
+            item.kind == "opencode-config-backup" and _same_opencode_file(item.path, path)
+            for item in artifacts
+        ):
             continue
         config_path = Path(path)
         backup_path = config_path.with_name(config_path.name + ".headroom-backup")
@@ -434,7 +506,8 @@ def _restore_owned_opencode_backup(
         return
     for artifact in artifacts:
         if artifact.kind != "opencode-config-backup" or (
-            preserve_paths is not None and artifact.path in preserve_paths
+            preserve_paths is not None
+            and any(_same_opencode_file(artifact.path, path) for path in preserve_paths)
         ):
             continue
         backup_path = artifact.metadata.get("backup_path")
@@ -444,7 +517,10 @@ def _restore_owned_opencode_backup(
         artifact
         for artifact in artifacts
         if artifact.kind != "opencode-config-backup"
-        or (preserve_paths is not None and artifact.path in preserve_paths)
+        or (
+            preserve_paths is not None
+            and any(_same_opencode_file(artifact.path, path) for path in preserve_paths)
+        )
     ]
 
 
@@ -694,6 +770,10 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             click.echo(f"Warning: {e}; overwriting.")
         if existing is not None:
             click.echo(f"Updating existing deployment profile '{profile}'...")
+            # Before the capture and the snapshot: both read the stored record,
+            # and a legacy relative one has to name the file the operator just
+            # named absolutely before either runs.
+            _migrate_legacy_opencode_records(existing)
             _track_opencode_backup(existing)
             existing_opencode_paths = {
                 artifact.path
@@ -829,7 +909,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
         if mutation.target == "opencode" and mutation.path
     }
     if any(
-        artifact.kind == "opencode-config-backup" and artifact.path not in active_opencode_paths
+        artifact.kind == "opencode-config-backup"
+        and not any(_same_opencode_file(artifact.path, path) for path in active_opencode_paths)
         for artifact in manifest.artifacts
     ):
         try:

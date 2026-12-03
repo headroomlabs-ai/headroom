@@ -245,6 +245,37 @@ def build_install_env(*, port: int, backend: str) -> dict[str, str]:
     return {}
 
 
+def _absolute_config_path(path_text: str) -> Path:
+    """Absolute, with symlinks intact.
+
+    ``resolve()`` follows a configured symlink to its target. The deployment has
+    to keep spelling the file the operator configured: the owned backup and the
+    snapshot alarm are recorded against that path, so a target spelling makes
+    cleanup treat the configured link as retired and restore the pre-install
+    config over the file the activation just wrote. ``abspath`` makes the path
+    independent of the current directory without rewriting it.
+    """
+    return Path(os.path.abspath(os.path.expanduser(path_text)))
+
+
+def configured_opencode_path(*, require_absolute_env: bool = False) -> Path | None:
+    """The config file an explicit override names, or None when none is set.
+
+    ``require_absolute_env`` additionally demands that the value itself be
+    absolute. A relative override names a file through the CURRENT directory:
+    that decides what this run writes, but it is not evidence about what a
+    stored relative record meant, so it must never migrate one.
+    """
+    raw = (
+        os.environ.get("OPENCODE_CONFIG", "").strip() or os.environ.get("OPENCODE_HOME", "").strip()
+    )
+    if not raw:
+        return None
+    if require_absolute_env and not Path(raw).expanduser().is_absolute():
+        return None
+    return _absolute_config_path(str(opencode_config_path()))
+
+
 def _recorded_config_path(path_text: str) -> Path:
     """The absolute file a deployment recorded, or a refusal worth reading.
 
@@ -277,9 +308,9 @@ def _managed_config_path(manifest: DeploymentManifest) -> Path:
     directory, and ``_recorded_config_path`` refuses rather than write the wrong
     file.
     """
-    override = os.environ.get("OPENCODE_CONFIG", "").strip()
-    if override or os.environ.get("OPENCODE_HOME", "").strip():
-        return opencode_config_path().resolve()
+    explicit = configured_opencode_path()
+    if explicit is not None:
+        return explicit
     for mutation in getattr(manifest, "mutations", []) or ():
         if mutation.target == ToolTarget.OPENCODE.value and mutation.path:
             return _recorded_config_path(mutation.path)
@@ -301,7 +332,7 @@ def _managed_config_path(manifest: DeploymentManifest) -> Path:
         return with_backup[0]
     if len(owned) == 1:
         return owned[0]
-    return opencode_config_path().resolve()
+    return _absolute_config_path(str(opencode_config_path()))
 
 
 def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None:

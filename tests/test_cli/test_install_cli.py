@@ -2608,3 +2608,178 @@ def test_install_recover_reactivates_the_custom_config_without_its_env(
     assert [(record.target, record.path) for record in restored.mutations] == [
         ("opencode", str(custom_file))
     ]
+
+
+def _opencode_deployment(
+    profile: str = "default",
+    *,
+    mutations: tuple[ManagedMutation, ...] = (),
+    artifacts: tuple[ArtifactRecord, ...] = (),
+) -> DeploymentManifest:
+    return DeploymentManifest(
+        profile=profile,
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+        mutations=list(mutations),
+        artifacts=list(artifacts),
+    )
+
+
+def test_install_remove_migrates_a_legacy_relative_record_before_teardown(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Removing with an absolute override must repair the stored record first.
+
+    A record written from a relative ``OPENCODE_CONFIG`` cannot be followed
+    from another directory, so teardown refused it -- after the proxy was
+    already told to stop. The override names the file, so both records move
+    onto it before anything is reverted.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    config_file = work / "config" / "opencode.json"
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(inst, "_stop_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert not config_file.exists() or "headroom" not in json.loads(config_file.read_text()).get(
+        "provider", {}
+    )
+    assert not backup_file.exists()
+    assert load_state_manifest("default") is None
+
+
+def test_install_reapply_migrates_a_legacy_relative_record_with_an_absolute_override(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Reapply has to repair the stored record before it captures or snapshots.
+
+    The capture and the snapshot both read the stored path; a legacy relative
+    one fails there, and the recovery snapshot it guards is never written.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    config_file = work / "config" / "opencode.json"
+    config_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda manifest: None)
+    monkeypatch.setattr(inst, "wait_stopped", lambda manifest: True)
+    monkeypatch.setattr(inst, "_start_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "probe_ready", lambda url: False)
+    monkeypatch.setattr(inst, "runtime_status", lambda manifest: "stopped")
+    monkeypatch.setattr(inst, "wait_ready", lambda manifest, timeout_seconds=45, **kwargs: True)
+
+    inst._apply_manifest(_opencode_deployment())
+
+    stored = load_state_manifest("default")
+    assert stored is not None
+    assert [record.path for record in stored.mutations] == [str(config_file)]
+    assert not [
+        artifact
+        for artifact in stored.artifacts
+        if artifact.kind == "opencode-config-backup" and not Path(artifact.path).is_absolute()
+    ]
+    assert (
+        json.loads(config_file.read_text())["provider"]["headroom"]["options"]["apiKey"]
+        == "{env:DEEPSEEK_API_KEY}"
+    )
+
+
+def test_cleanup_keeps_the_active_config_when_a_backup_names_its_alias(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A backup recorded against a symlink still owns the file it points at.
+
+    Cleanup compared path strings. A deployment applied through a symlink can
+    carry the link in its backup record while the active mutation names the
+    resolved target, and the link then reads as retired: restoring through it
+    overwrites the provider the successful apply had just written.
+    """
+    target = tmp_path / "dotfiles" / "opencode.json"
+    target.parent.mkdir(parents=True)
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:LIVE_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    try:
+        link.symlink_to(target)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    backup_file = link.with_name(link.name + ".headroom-backup")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    manifest = _opencode_deployment(
+        artifacts=(
+            ArtifactRecord(
+                kind="opencode-config-backup",
+                path=str(link),
+                metadata={"backup_path": str(backup_file)},
+            ),
+        )
+    )
+
+    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(target)})
+
+    assert json.loads(target.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
+        "{env:LIVE_KEY}"
+    )
+    assert backup_file.exists()
+    assert [artifact.path for artifact in manifest.artifacts] == [str(link)]
