@@ -86,3 +86,64 @@ def test_git_mode_without_a_root_uses_the_host_wide_default(home: Path) -> None:
     config = _invoke_proxy("--memory", "--memory-project-key", "git")
 
     assert _router_root(config) == home / "home" / ".headroom" / "memory"
+
+
+def test_configured_paths_keep_their_literal_whitespace(home: Path) -> None:
+    """A path with leading/trailing spaces names that directory, never a trimmed one."""
+    spacey_root = f" {home / 'stores'} "
+    config = _invoke_proxy(
+        "--memory",
+        "--memory-project-key",
+        "git",
+        "--memory-storage-root",
+        spacey_root,
+    )
+    assert config.memory_storage_root == spacey_root
+    assert memory_storage_root_from_config(config) == spacey_root
+
+    spacey_db = f" {home / 'custom'} /memory.db "
+    db_config = _invoke_proxy(
+        "--memory",
+        "--memory-project-key",
+        "git",
+        "--memory-db-path",
+        spacey_db,
+    )
+    assert db_config.memory_db_path == spacey_db
+    assert memory_storage_root_from_config(db_config) == str(
+        Path(spacey_db).resolve().parent / "memories"
+    )
+
+
+def test_proxy_starts_from_a_read_only_launch_dir_with_an_explicit_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ``--memory-storage-root``: no launch-local ``.headroom`` is created.
+
+    The launch directory is a regular file, so any attempt to create
+    ``.headroom`` under it fails the way a read-only checkout does — while the
+    explicit memory root stays writable.
+    """
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig
+
+    launch = tmp_path / "read-only-checkout"
+    launch.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(Path, "cwd", lambda: launch)
+
+    root = tmp_path / "stores"
+    proxy = HeadroomProxy(
+        ProxyConfig(
+            memory_enabled=True,
+            memory_db_path="",
+            memory_storage_root=str(root),
+            memory_project_key_strategy="git",
+            usage_reporting=False,
+            rate_limit_enabled=False,
+        )
+    )
+
+    handler = proxy.memory_handler
+    assert handler is not None
+    assert handler._router._config.root_dir == root
+    assert Path(handler.config.db_path) == root / "memory.db"
+    assert not (launch / ".headroom").exists()

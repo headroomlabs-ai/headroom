@@ -299,11 +299,14 @@ def memory_storage_root_from_config(config: Any) -> str:
     git keying used to drop the flag and strand memories in
     ``~/.headroom/memory`` (GH #4712 review). "" leaves the strategy default,
     which git mode makes host-wide.
+
+    Paths are taken literally: a configured root or DB path with leading or
+    trailing spaces names that directory, so stripping is never applied here.
     """
-    explicit = str(getattr(config, "memory_storage_root", "") or "").strip()
+    explicit = str(getattr(config, "memory_storage_root", "") or "")
     if explicit:
         return explicit
-    db_path = str(getattr(config, "memory_db_path", "") or "").strip()
+    db_path = str(getattr(config, "memory_db_path", "") or "")
     if db_path:
         return str(Path(db_path).resolve().parent / "memories")
     return ""

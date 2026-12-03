@@ -1664,10 +1664,17 @@ class HeadroomProxy(
                 "Run without --stateless to enable persistent memory."
             )
         elif config.memory_enabled:
-            # Resolve memory DB path: empty → project-scoped default
+            # Resolve memory DB path: empty → project-scoped default. An
+            # explicit storage root owns the layout, so its directory hosts
+            # the legacy DB instead: creating .headroom in the launch
+            # directory fails a routed proxy started from a read-only
+            # checkout even though its memory root is writable.
             _mem_db_path = config.memory_db_path
             if not _mem_db_path:
-                _mem_dir = Path.cwd() / ".headroom"
+                _mem_storage_root = memory_storage_root_from_config(config)
+                _mem_dir = (
+                    Path(_mem_storage_root) if _mem_storage_root else Path.cwd() / ".headroom"
+                )
                 _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
