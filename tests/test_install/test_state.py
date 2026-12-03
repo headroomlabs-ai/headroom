@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -328,6 +329,85 @@ def test_manifest_writes_pin_lf(monkeypatch, tmp_path: Path) -> None:
     save_recovery_manifest(_manifest())
 
     assert [call.get("newline") for call in calls] == ["\n", "\n"]
+
+
+# DeploymentManifest fields as they stood before #4015: the reader shipped on
+# main (and on the PR target) accepts exactly these and raises TypeError on any
+# other keyword.
+_PRE_ROLLBACK_FIELDS = frozenset(item.name for item in fields(DeploymentManifest)) - {
+    "provider_options"
+}
+
+
+def test_saved_manifest_stays_readable_after_a_cli_rollback(monkeypatch, tmp_path: Path) -> None:
+    """A manifest this build writes must load in a CLI that predates #4015.
+
+    The previous reader does ``DeploymentManifest(**payload)`` with no tolerance
+    for extra keys, so any field this build adds to the file makes every saved
+    profile unreadable once the CLI is rolled back -- even one that never used
+    OpenCode. The provider store therefore lives in a sidecar, and this test
+    reads the saved manifest exactly the way the older CLI does.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    populated = _manifest()
+    populated.provider_options = {
+        "opencode": {
+            "apiKey": "sk-stored",
+            "_upstream": "https://api.deepseek.com/v1",
+            "_upstream_v": 2,
+        }
+    }
+    save_manifest(populated)
+
+    text = manifest_path("default").read_text(encoding="utf-8")
+    payload = json.loads(text)
+    assert "provider_options" not in payload
+
+    # The pre-#4015 reader, transcribed: reconstruct the nested records, then
+    # hand every remaining key to the dataclass constructor.
+    def _previous_reader(payload: dict) -> DeploymentManifest:
+        payload["mutations"] = [ManagedMutation(**item) for item in payload.get("mutations", [])]
+        payload["artifacts"] = [ArtifactRecord(**item) for item in payload.get("artifacts", [])]
+        unexpected = [key for key in payload if key not in _PRE_ROLLBACK_FIELDS]
+        if unexpected:
+            raise TypeError(
+                "DeploymentManifest.__init__() got an unexpected keyword "
+                f"argument '{unexpected[0]}'"
+            )
+        return DeploymentManifest(**payload)
+
+    downgraded = _previous_reader(json.loads(text))
+    assert downgraded.profile == "default"
+    assert downgraded.port == 8787
+
+    # Populated settings still come back through the sidecar.
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.provider_options == {
+        "opencode": {
+            "apiKey": "sk-stored",
+            "_upstream": "https://api.deepseek.com/v1",
+            "_upstream_v": 2,
+        }
+    }
+
+
+def test_provider_options_sidecar_is_cleared_with_the_store(monkeypatch, tmp_path: Path) -> None:
+    """An emptied store must not leave a sidecar the next load resurrects."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _manifest()
+    manifest.provider_options = {"opencode": {"apiKey": "sk-stored"}}
+    save_manifest(manifest)
+    sidecar = manifest_path("default").with_name("manifest.json.provider-options.json")
+    assert sidecar.exists()
+
+    manifest.provider_options = {}
+    save_manifest(manifest)
+
+    assert not sidecar.exists()
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.provider_options == {}
 
 
 def test_load_manifest_reads_a_profile_written_by_a_newer_cli(monkeypatch, tmp_path: Path) -> None:

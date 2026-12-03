@@ -2274,7 +2274,12 @@ def test_recovery_snapshot_captures_a_credential_rotated_in_the_tool_config(
     with pytest.raises(click.ClickException):
         inst._apply_manifest(new)
 
-    snapshot = _json.loads(
-        (tmp_path / ".headroom" / "deploy" / "default.recovery.json").read_text(encoding="utf-8")
+    recovery = tmp_path / ".headroom" / "deploy" / "default.recovery.json"
+    snapshot = _json.loads(recovery.read_text(encoding="utf-8"))
+    # The store is a sidecar: an older CLI reads the manifest itself and would
+    # raise TypeError on a field its DeploymentManifest does not model.
+    assert "provider_options" not in snapshot
+    sidecar = _json.loads(
+        recovery.with_name(recovery.name + ".provider-options.json").read_text(encoding="utf-8")
     )
-    assert snapshot["provider_options"]["opencode"]["apiKey"] == "sk-rotated-in-config"
+    assert sidecar["opencode"]["apiKey"] == "sk-rotated-in-config"

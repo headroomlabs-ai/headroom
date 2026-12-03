@@ -63,8 +63,56 @@ def _atomic_write_text(path: Path, data: str) -> None:
         raise
 
 
+def _provider_options_path(path: Path) -> Path:
+    """Sidecar holding the provider option store for a manifest at ``path``."""
+    return path.with_name(path.name + ".provider-options.json")
+
+
 def _manifest_json(manifest: DeploymentManifest) -> str:
-    return json.dumps(asdict(manifest), indent=2) + "\n"
+    """Serialize the manifest in the on-disk format older CLIs can still read.
+
+    ``provider_options`` is deliberately left out. A CLI built before it does
+    ``DeploymentManifest(**payload)`` with no tolerance for extra keys, so
+    writing the field raises ``TypeError: unexpected keyword argument
+    'provider_options'`` on every saved profile after a rollback -- even one
+    that never used OpenCode. The tolerant reader is no help in that direction.
+    The store therefore lives in a sidecar file beside the manifest, which an
+    older CLI simply never looks at.
+    """
+    payload = asdict(manifest)
+    payload.pop("provider_options", None)
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def _write_provider_options(path: Path, manifest: DeploymentManifest) -> None:
+    """Persist the provider option store beside the manifest, or clear it."""
+    target = _provider_options_path(path)
+    options = manifest.provider_options
+    if not options:
+        target.unlink(missing_ok=True)
+        return
+    _atomic_write_text(target, json.dumps(options, indent=2) + "\n")
+
+
+def _read_provider_options(path: Path, manifest: DeploymentManifest) -> None:
+    """Attach the provider option store written beside the manifest, if any."""
+    target = _provider_options_path(path)
+    if not target.exists():
+        return
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        logger.warning(
+            "Ignoring unreadable provider option store %s: %s. Provider settings "
+            "must be set again.",
+            target,
+            e,
+        )
+        return
+    if not isinstance(data, dict):
+        logger.warning("Ignoring malformed provider option store %s", target)
+        return
+    manifest.provider_options = data
 
 
 def _narrow_profile_root(root: Path) -> None:
@@ -103,6 +151,7 @@ def _save_manifest_at(
     manifest.updated_at = iso_utc_now()
     try:
         _atomic_write_text(path, _manifest_json(manifest))
+        _write_provider_options(path, manifest)
     except OSError:
         if strict:
             raise
@@ -144,7 +193,9 @@ def save_recovery_manifest(manifest: DeploymentManifest) -> None:
 def delete_recovery_manifest(profile: str = "default") -> None:
     """Delete an inactive recovery snapshot when its transaction is complete."""
 
-    recovery_manifest_path(profile).unlink(missing_ok=True)
+    path = recovery_manifest_path(profile)
+    path.unlink(missing_ok=True)
+    _provider_options_path(path).unlink(missing_ok=True)
 
 
 # The Docker image org moved from a personal repo to the project org. The old
@@ -213,9 +264,11 @@ def load_manifest(profile: str = "default") -> DeploymentManifest | None:
             "Check the file's permissions and that it is UTF-8."
         ) from e
     try:
-        return _manifest_from_payload(json.loads(text))
+        loaded = _manifest_from_payload(json.loads(text))
     except (ValueError, TypeError) as e:
         raise ManifestError(f"deployment profile '{profile}' is corrupt ({path}): {e}") from e
+    _read_provider_options(path, loaded)
+    return loaded
 
 
 def list_manifests() -> list[DeploymentManifest]:
@@ -238,7 +291,7 @@ def list_manifests() -> list[DeploymentManifest]:
             )
             continue
         try:
-            manifests.append(_manifest_from_payload(json.loads(text)))
+            loaded = _manifest_from_payload(json.loads(text))
         except (ValueError, TypeError) as e:
             logger.warning(
                 "Skipping corrupt deployment manifest %s: %s. Fix or delete the file to "
@@ -246,6 +299,9 @@ def list_manifests() -> list[DeploymentManifest]:
                 candidate,
                 e,
             )
+            continue
+        _read_provider_options(candidate, loaded)
+        manifests.append(loaded)
     return manifests
 
 
