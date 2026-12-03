@@ -13,6 +13,7 @@ can't handle the LLM's tool calls.
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -52,6 +53,20 @@ logger = logging.getLogger(__name__)
 RESIDUAL_CCR_RESOLVED = "resolved"
 RESIDUAL_CCR_SKIPPED_MIXED = "skipped_mixed_tools"
 RESIDUAL_CCR_ERROR = "error"
+
+
+def _openai_message_extras(message: dict[str, Any]) -> dict[str, Any]:
+    """The fields a provider put on a chat message besides the standard three.
+
+    Whoever replays the turn may have to send these back (DeepSeek's
+    ``reasoning_content``, OpenRouter's ``reasoning_details``) and gets rejected
+    if they went missing. Empty ones (``refusal: null``) stay behind.
+    """
+    return {
+        key: value
+        for key, value in message.items()
+        if key not in ("role", "content", "tool_calls") and value
+    }
 
 
 @dataclass
@@ -117,6 +132,23 @@ class CCRResponseHandler:
         self.config = config or ResponseHandlerConfig()
         self._retrieval_count = 0
         self._retrieval_count_lock = __import__("threading").Lock()
+
+    def serve_withheld_retrievals(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Run Anthropic ``headroom_retrieve`` calls withheld from a stream.
+
+        Returns one ``tool_result`` block per call that names a hash, in call
+        order, for the continuation round the streaming path sends upstream.
+        A call without a parsable hash gets no result, so the caller can tell
+        the round cannot be replayed.
+        """
+        ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
+        if not ccr_calls:
+            return []
+        with self._retrieval_count_lock:
+            self._retrieval_count += len(ccr_calls)
+        results = [self._execute_retrieval(call) for call in ccr_calls]
+        message = self._create_tool_result_message(results, "anthropic")
+        return list(message.get("content", []))
 
     def has_ccr_tool_calls(
         self,
@@ -397,6 +429,7 @@ class CCRResponseHandler:
             first = choices[0] if isinstance(choices, list) and choices else {}
             message = first.get("message", {}) if isinstance(first, dict) else {}
             return {
+                **_openai_message_extras(message),
                 "role": "assistant",
                 "content": message.get("content"),
                 "tool_calls": message.get("tool_calls"),
@@ -814,8 +847,9 @@ class StreamingCCRHandler:
         # splitter. ``data`` is a closed payload here, so any partial
         # tail bytes left in ``buf`` indicate the upstream truncated
         # mid-event — log and ignore (already handled at the streaming
-        # layer above).
-        buf = bytearray(data)
+        # layer above). A stream may open with one UTF-8 BOM, which an SSE
+        # parser skips; left in place it hides the first ``data:`` field (#4255).
+        buf = bytearray(data.removeprefix(codecs.BOM_UTF8))
         events: list[dict[str, Any]] = []
         for _event_name, data_str in parse_sse_events_from_byte_buffer(buf):
             stripped = data_str.strip()
@@ -951,7 +985,8 @@ class StreamingCCRHandler:
             response["usage"] = usage
         return response
 
-    def _openai_response_to_chunks(self, response: dict[str, Any]) -> list[bytes]:
+    @staticmethod
+    def _openai_response_to_chunks(response: dict[str, Any]) -> list[bytes]:
         """Split a non-streaming ``chat.completion`` body into SSE chunk frames.
 
         A streaming client reads ``choices[].delta``, not ``choices[].message``.
@@ -968,10 +1003,7 @@ class StreamingCCRHandler:
             message = {}
         finish_reason = choice.get("finish_reason") or "stop"
 
-        base: dict[str, Any] = {"object": "chat.completion.chunk"}
-        for key in ("id", "created", "model", "system_fingerprint"):
-            if response.get(key) is not None:
-                base[key] = response[key]
+        base = StreamingCCRHandler._openai_chunk_envelope(response)
 
         def frame(delta: dict[str, Any], reason: str | None) -> bytes:
             payload = {
@@ -981,6 +1013,10 @@ class StreamingCCRHandler:
             return f"data: {json.dumps(payload)}\n\n".encode()
 
         frames = [frame({"role": message.get("role") or "assistant"}, None)]
+
+        extras = _openai_message_extras(message)
+        if extras:
+            frames.append(frame(extras, None))
 
         content = message.get("content")
         if content:
@@ -999,10 +1035,15 @@ class StreamingCCRHandler:
                         {
                             "tool_calls": [
                                 {
+                                    # Spread first: gateways hang opaque fields
+                                    # off a tool call that must survive the
+                                    # round trip (Gemini's thought signatures).
+                                    **tool_call,
                                     "index": index,
                                     "id": tool_call.get("id", ""),
                                     "type": tool_call.get("type", "function"),
                                     "function": {
+                                        **function,
                                         "name": function.get("name", ""),
                                         "arguments": function.get("arguments", ""),
                                     },
@@ -1014,6 +1055,31 @@ class StreamingCCRHandler:
                 )
 
         frames.append(frame({}, finish_reason))
+        return frames
+
+    @staticmethod
+    def _openai_chunk_envelope(response: dict[str, Any]) -> dict[str, Any]:
+        """The fields every ``chat.completion.chunk`` frame of a reply repeats."""
+        envelope: dict[str, Any] = {"object": "chat.completion.chunk"}
+        for key in ("id", "created", "model", "system_fingerprint"):
+            if response.get(key) is not None:
+                envelope[key] = response[key]
+        return envelope
+
+    @staticmethod
+    def openai_chat_sse_frames(response: dict[str, Any], *, include_usage: bool) -> list[bytes]:
+        """Render a whole ``chat.completion`` body as the SSE a stream would be.
+
+        ``include_usage`` adds the trailing usage-only chunk (``choices: []``)
+        that ``stream_options.include_usage`` asks for.
+        """
+        frames = StreamingCCRHandler._openai_response_to_chunks(response)
+        usage = response.get("usage")
+        if include_usage and usage is not None:
+            envelope = StreamingCCRHandler._openai_chunk_envelope(response)
+            payload = {**envelope, "choices": [], "usage": usage}
+            frames.append(f"data: {json.dumps(payload)}\n\n".encode())
+        frames.append(b"data: [DONE]\n\n")
         return frames
 
     async def _response_to_sse(

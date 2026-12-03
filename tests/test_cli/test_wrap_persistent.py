@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import errno
+from types import SimpleNamespace
 
 import click
 import pytest
 
 import headroom.cli.wrap as wrap_cli
+import headroom.install.health as install_health
+import headroom.install.runtime as install_runtime
 
 
 @pytest.fixture(autouse=True)
@@ -17,6 +20,13 @@ def _no_attached_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     flaky. Individual tests override this to simulate attached wrappers.
     """
     monkeypatch.setattr(wrap_cli, "_live_proxy_clients", lambda *a, **kw: [])
+    # These recovery tests control readiness through the health probe; process
+    # identity and launchd ownership have their own runtime-level coverage.
+    monkeypatch.setattr(
+        install_runtime,
+        "runtime_ready",
+        lambda manifest: install_health.probe_ready(manifest.health_url),
+    )
     for name in (
         "ANTHROPIC_TARGET_API_URL",
         "OPENAI_TARGET_API_URL",
@@ -35,9 +45,18 @@ class _Manifest:
     preset = "persistent-service"
     supervisor_kind = "service"
     health_url = "http://127.0.0.1:8787/readyz"
+    runtime_kind = "python"
 
 
-def test_ensure_proxy_recovers_matching_persistent_deployment(monkeypatch) -> None:
+@pytest.fixture(params=["darwin", "linux", "win32"])
+def runtime_platform(monkeypatch: pytest.MonkeyPatch, request) -> None:
+    # Replace only this module's sys reference, never the process-wide object.
+    monkeypatch.setattr(install_runtime, "sys", SimpleNamespace(platform=request.param))
+
+
+def test_ensure_proxy_recovers_matching_persistent_deployment(
+    monkeypatch, runtime_platform
+) -> None:
     calls: list[str] = []
 
     monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: False)
@@ -66,7 +85,9 @@ def test_ensure_proxy_recovers_matching_persistent_deployment(monkeypatch) -> No
     assert calls == ["start:default"]
 
 
-def test_ensure_proxy_recovers_persistent_deployment_when_socket_is_bound(monkeypatch) -> None:
+def test_ensure_proxy_recovers_persistent_deployment_when_socket_is_bound(
+    monkeypatch, runtime_platform
+) -> None:
     calls: list[str] = []
 
     monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: True)
@@ -303,14 +324,14 @@ def test_find_persistent_manifest_prefers_default_profile(monkeypatch) -> None:
     assert manifest.profile == "default"
 
 
-def test_recover_persistent_proxy_reuses_healthy_deployment(monkeypatch) -> None:
+def test_recover_persistent_proxy_reuses_healthy_deployment(monkeypatch, runtime_platform) -> None:
     monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: _Manifest())
     monkeypatch.setattr("headroom.install.health.probe_ready", lambda url: True)
 
     assert wrap_cli._recover_persistent_proxy(8787) is True
 
 
-def test_recover_persistent_proxy_warns_for_task_deployment(monkeypatch) -> None:
+def test_recover_persistent_proxy_warns_for_task_deployment(monkeypatch, runtime_platform) -> None:
     class TaskManifest(_Manifest):
         supervisor_kind = "task"
 
@@ -374,6 +395,48 @@ def test_ensure_proxy_restarts_idle_stale_ephemeral_proxy(monkeypatch) -> None:
     assert actual_port == 8787
     assert calls[0] == ("kill", 12345, 8787)
     assert calls[1][0] == "start"
+
+
+def test_ensure_proxy_stops_an_idle_stale_proxy_once_when_features_also_differ(
+    monkeypatch,
+) -> None:
+    """An older proxy that also lacks --memory is stopped once and replaced once."""
+    calls: list[object] = []
+    health = {
+        "version": "0.0.1",
+        "runtime": {"websocket_sessions": {"active_sessions": 0, "active_relay_tasks": 0}},
+        "config": {"pid": "12345", "memory": False, "learn": True, "code_graph": False},
+    }
+    stopped: list[int] = []
+
+    def kill(pid: int, port: int) -> bool:
+        # Like the real check: once stopped, the PID no longer listens on the port.
+        calls.append(("kill", pid, port))
+        if pid in stopped:
+            return False
+        stopped.append(pid)
+        return True
+
+    monkeypatch.setattr(wrap_cli, "_find_persistent_manifest", lambda port: None)
+    monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: not stopped)
+    monkeypatch.setattr(wrap_cli, "_query_proxy_health", lambda port: health)
+    monkeypatch.setattr(wrap_cli, "_live_proxy_clients", lambda port, exclude_self: [])
+    monkeypatch.setattr(wrap_cli, "_port_bind_error", lambda port: None)
+    monkeypatch.setattr(wrap_cli, "_kill_proxy_by_pid", kill)
+    monkeypatch.setattr(
+        wrap_cli,
+        "_start_proxy",
+        lambda *args, **kwargs: calls.append(("start", args, kwargs)),
+    )
+
+    proc, actual_port = wrap_cli._ensure_proxy(8787, False, memory=True)
+
+    assert actual_port == 8787
+    assert [c for c in calls if c[0] == "kill"] == [("kill", 12345, 8787)]
+    starts = [c for c in calls if c[0] == "start"]
+    assert len(starts) == 1
+    assert starts[0][2]["memory"] is True
+    assert starts[0][2]["learn"] is True  # kept from the running proxy
 
 
 def test_proxy_version_restart_ignores_non_release_source_labels(monkeypatch) -> None:

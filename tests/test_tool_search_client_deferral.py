@@ -38,6 +38,7 @@ import pytest
 
 from headroom.proxy.helpers import (
     _TOOL_SEARCH_MIN_TOOLS,
+    anthropic_first_party_tool_search_supported,
     claude_code_tool_search_inactive,
     inject_tool_search_deferral,
     inject_tool_search_deferral_openai,
@@ -410,6 +411,43 @@ def test_nothing_to_strip_returns_the_same_list() -> None:
     assert out is tools
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.githubcopilot.com",
+        "https://api.business.githubcopilot.com",
+        "https://api.enterprise.githubcopilot.com",
+        "https://api.individual.githubcopilot.com/v1",
+        "https://api.business.githubcopilot.com:443",
+    ],
+)
+def test_copilot_hosts_keep_deferral(url: str) -> None:
+    """Copilot accepts the deferred shape and bills deferred schemas compactly,
+    on the generic host and on the plan hosts seats are sent to (#4155)."""
+    tools = [ANTHROPIC_SEARCH_REGEX, {"name": "mcp__srv__a", "defer_loading": True}]
+
+    assert strip_first_party_tool_search_tools_for_third_party_upstream(tools, url) is tools
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.githubcopilot.com.evil.com",
+        "https://api.business.githubcopilot.com.evil.com",
+        "https://evilgithubcopilot.com",
+        "https://copilot-api.acme.ghe.com",
+    ],
+)
+def test_copilot_lookalike_hosts_still_downgrade(url: str) -> None:
+    assert not anthropic_first_party_tool_search_supported(url)
+
+
+def test_other_third_party_upstreams_still_downgrade() -> None:
+    """The exemption is host-scoped: Bedrock/Vertex/gateways are unchanged."""
+    for url in (THIRD_PARTY_URL, "https://bedrock-runtime.us-east-1.amazonaws.com"):
+        assert not anthropic_first_party_tool_search_supported(url)
+
+
 # --------------------------------------------------------------------------
 # OpenAI Responses path
 # --------------------------------------------------------------------------
@@ -692,6 +730,55 @@ def test_a_recognized_search_tool_is_not_an_orphan(caplog: pytest.LogCaptureFixt
     assert [r for r in caplog.records if "tool_search_deferred_orphan" in r.getMessage()] == []
 
 
+def test_claude_code_toolsearch_resolving_its_deferred_tools_is_not_an_orphan(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Claude Code's own deferral: its client-side ``ToolSearch`` resolves the marks.
+
+    While Claude Code defers, every request carries ``ToolSearch`` next to a
+    deferred ``DeferredToolPlaceholder`` and any tools it has loaded, still
+    marked. ``ToolSearch`` is the resolver, so this is a coherent request and
+    the hourly orphan warning (which tells operators an intermediary may have
+    stripped the search tool) must stay quiet. Standing down is still right.
+    """
+    reset_deferred_orphan_warn_state()
+    tools = [
+        {"name": "Read", "input_schema": {"type": "object"}},
+        CLAUDE_CODE_TOOL_SEARCH,
+        {
+            "name": "DeferredToolPlaceholder",
+            "input_schema": {"type": "object"},
+            "defer_loading": True,
+        },
+        {"name": "Monitor", "input_schema": {"type": "object"}, "defer_loading": True},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        assert request_already_defers_tools(tools) is True
+
+    assert [r for r in caplog.records if "tool_search_deferred_orphan" in r.getMessage()] == []
+
+
+def test_toolsearch_without_deferred_marks_still_reports_eager_schemas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pairing ``ToolSearch`` with marks must not make the bare name a signal.
+
+    Claude Code carries ``ToolSearch`` even when it inlines its whole catalog,
+    and that is exactly what the eager-schema hint (#746) exists to report.
+    ``HEADROOM_CLIENT_TOOL_SEARCH_NAMES=ToolSearch`` opts into the opposite on
+    purpose, so the test must not inherit it from the shell.
+    """
+    monkeypatch.delenv("HEADROOM_CLIENT_TOOL_SEARCH_NAMES", raising=False)
+    tools = [CLAUDE_CODE_TOOL_SEARCH, *_mcp(3)]
+
+    assert request_already_defers_tools(tools) is False
+    assert (
+        claude_code_tool_search_inactive(client="claude-code", tools=tools, anthropic_beta=None)
+        is True
+    )
+
+
 def test_the_orphan_warning_is_throttled(caplog: pytest.LogCaptureFixture) -> None:
     """It is evaluated per request; one line per request would be a flood."""
     reset_deferred_orphan_warn_state()
@@ -703,3 +790,12 @@ def test_the_orphan_warning_is_throttled(caplog: pytest.LogCaptureFixture) -> No
 
     lines = [r for r in caplog.records if "tool_search_deferred_orphan" in r.getMessage()]
     assert len(lines) == 1
+
+
+def test_copilot_completions_hosts_do_not_keep_deferral() -> None:
+    tools = [ANTHROPIC_SEARCH_REGEX, {"name": "mcp__srv__a", "defer_loading": True}]
+
+    out = strip_first_party_tool_search_tools_for_third_party_upstream(
+        tools, "https://proxy.business.githubcopilot.com"
+    )
+    assert out is not tools

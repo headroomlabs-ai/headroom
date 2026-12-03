@@ -3,36 +3,29 @@
 Providers disagree about what a request's ``tokens_saved`` means, and the
 disagreement only shows up once something sums it.
 
-Anthropic's cached prefix is frozen -- the router leaves it alone so the
-provider's prefix cache keeps hitting -- so a turn's ``tokens_saved`` covers
-only content that newly entered the conversation. Summing across turns counts
+A path whose request carries only the turn's new content reports a
+``tokens_saved`` that is new to the conversation. Summing across turns counts
 each removed token once.
 
-OpenAI's ``/v1/responses`` carries the whole transcript in every request and
-the router recompresses all of it, so a turn's ``tokens_saved`` is the running
-total of everything removed from that conversation so far. Summing across
-turns counts the same removed token once per remaining turn: roughly twenty
-times on a twenty-turn conversation.
+OpenAI's ``/v1/responses`` and Anthropic's ``/v1/messages`` carry the whole raw
+transcript in every request. The router recompresses it (Responses) or replays
+the compressed form of its frozen prefix (Messages), so a turn's
+``tokens_saved`` is the running total of everything removed from that
+conversation so far. Summing across turns counts the same removed token once
+per remaining turn: roughly twenty times on a twenty-turn conversation.
 
-Measured 2026-09-08 across one machine's retained proxy logs: gpt/codex models
-reported 8.10M tokens saved against 3.90M tokens of new input (2.1x, which no
-share of new content can be), where Claude reported 4.18M against 43.3M. Two
-requests from the same machine and the same minute::
+So do OpenAI chat completions and Gemini. Those handlers and the Anthropic one
+key their total on the conversation's prefix-tracker lineage
+(``PrefixCacheTracker.savings_key``), because a Claude Code session and its
+subagents share one session id.
 
-    gpt-6-astra   tok_before=156260 tok_after=80240 tok_saved=76020 cache_read=66304
-    claude-opus-5 tok_before=114024 tok_after=113566 tok_saved=458   cache_read=98503
-
-Every cumulative consumer inherits the inflation: lifetime savings totals, the
-per-model savings percent, the dollar figure (repeat removals priced at the
-full uncached input rate when the alternative was a cache read at ~0.1x), and
-any rate dividing savings by new input, which then has no 100% ceiling.
-
-This module converts the cumulative series into the incremental one. Per
-request descriptions keep the wire truth -- ``tok_before``/``tok_after``, the
-request log and the transformations feed all still say what left this process
--- because those tokens really were removed from this request's payload. Only
-the running totals switch to the novel figure, so a removed token is counted
-once per conversation instead of once per turn.
+Every one of those requests really is that much smaller, so the token totals
+keep the per-request figure. What changes is the price: the funnel splits each
+request's removal into the part new to the conversation, priced as fresh
+input, and the part an earlier turn already removed
+(``replayed_tokens_saved``), priced as cached prefix against the request's own
+cache mix (a read while warm, a re-write when cold). Rates against new input
+count the novel part only.
 """
 
 from __future__ import annotations
@@ -49,6 +42,7 @@ __all__ = [
     "get_conversation_savings",
     "reset_conversation_savings",
     "savings_conversation_key",
+    "turn_conversation_key",
 ]
 
 _ID_KEYS = ("id", "conversation_id", "session_id", "thread_id")
@@ -75,6 +69,10 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        top-level ``conversation_id``/``session_id``/``thread_id``, one of
        those inside ``metadata``/``client_metadata``, or a transport-scoped
        ``session_id`` the caller vouches for (a WebSocket, a session header).
+       A ``thread_id`` wins over a ``session_id`` beside it: Codex sends both,
+       and its ``session_id`` is the root thread's on every request of the
+       session, so a guardian or subagent request would otherwise reset the
+       root's running total and make its next turn re-book its history.
        Two things are deliberately NOT accepted. The holdout key's fallbacks
        (the instructions prefix, the literal ``responses``): two independent
        conversations with the same instructions would share a running total
@@ -89,8 +87,8 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        the payload is this turn's increment, so ``tokens_saved`` is already
        per-request and must not be differenced.
 
-    Chat-completions bodies (no ``input``) return ``None``: their handlers
-    freeze the cached prefix, so their ``tokens_saved`` is novel-only already.
+    Chat-completions bodies (no ``input``) return ``None``: that handler keys
+    its running total on the prefix-tracker lineage instead.
     """
     if not isinstance(body, dict):
         return None
@@ -99,9 +97,24 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
         return None
     if body.get("previous_response_id") or body.get("conversation"):
         return None
+    return turn_conversation_key(body, session_id=session_id)
 
+
+def turn_conversation_key(body: Any, *, session_id: str | None = None) -> str | None:
+    """The conversation a Responses request names, or ``None`` when it names none.
+
+    Premise 1 of :func:`savings_conversation_key` only, with the same ids and
+    the same digest: an incremental body (``previous_response_id``) still
+    belongs to its conversation, so this is the key turn hooks see as
+    ``TurnContext.conversation`` on every turn. So does a body that names a
+    server-side ``conversation`` (an id, or an object with one), which
+    :func:`savings_conversation_key` excludes before calling this.
+    """
+    if not isinstance(body, dict):
+        return None
+    body = _unwrap_response_create_body(body)
     identity = ""
-    for key in ("conversation_id", "session_id", "thread_id"):
+    for key in ("conversation_id", "thread_id", "session_id", "conversation"):
         value = _explicit_id(body.get(key))
         if value:
             identity = f"{key}:{value}"
@@ -114,8 +127,8 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
             for key in (
                 "conversation_id",
                 "conversation_key",
-                "session_id",
                 "thread_id",
+                "session_id",
                 "codex_session_id",
             ):
                 value = _explicit_id(container.get(key))

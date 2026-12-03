@@ -963,7 +963,9 @@ def test_verbosity_apply_reads_an_unparseable_pin_as_the_default_level(
 
     proxy = _FakeProxy({"mode": "cache", "runtime_env": {"HEADROOM_VERBOSITY_LEVEL": "high"}})
 
-    output = _apply_learned_level(monkeypatch, runner, tmp_path, proxy, level=3)
+    # Any learned level other than the default, or there is nothing to report.
+    learned = 4 if DEFAULT_VERBOSITY_LEVEL != 4 else 3
+    output = _apply_learned_level(monkeypatch, runner, tmp_path, proxy, level=learned)
 
     assert proxy.posted == [{"HEADROOM_OUTPUT_SHAPER": "1"}]
     assert f"it stays at level {DEFAULT_VERBOSITY_LEVEL}: HEADROOM_VERBOSITY_LEVEL" in output
@@ -1096,3 +1098,34 @@ def test_proxy_process_needs_a_start_time(overrides: dict, expected: tuple | Non
     payload = {"timestamp": _HEALTH_NOW, "uptime_seconds": now - _STARTED_AT, **overrides}
 
     assert _proxy_process(payload, {"pid": 4242}) == expected
+
+
+def test_activate_output_shaper_uses_resolved_proxy_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+
+    from headroom.cli import port_discovery
+    from headroom.cli.learn import _activate_output_shaper
+
+    requested_urls: list[str] = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"{}"
+
+    def urlopen(request, **kwargs):
+        requested_urls.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr(port_discovery, "resolve_read_port", lambda port: (8788, "discovered"))
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert _activate_output_shaper() == ("live", 8788, {})
+    assert requested_urls == ["http://127.0.0.1:8788/admin/runtime-env"]

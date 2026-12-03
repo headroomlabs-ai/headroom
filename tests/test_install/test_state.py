@@ -4,11 +4,13 @@ import json
 import logging
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
 
 from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
+from headroom.install.paths import manifest_path, profile_root
 from headroom.install.state import (
     ManifestError,
     delete_manifest,
@@ -109,6 +111,26 @@ def test_list_manifests_ignores_invalid_payloads(monkeypatch, tmp_path: Path, ca
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(str(broken_dir / "manifest.json") in message for message in warnings)
     assert not any(str(tmp_path / ".headroom" / "deploy" / "default") in m for m in warnings)
+
+
+@pytest.mark.parametrize("body", ["[]", "null", "5", '"x"'])
+def test_non_object_manifest_is_a_manifest_error_and_does_not_hide_good_profiles(
+    monkeypatch, tmp_path: Path, caplog, body: str
+) -> None:
+    """Valid JSON that is not an object must not escape as a raw AttributeError."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_manifest(_manifest())
+    bad = tmp_path / ".headroom" / "deploy" / "bad" / "manifest.json"
+    bad.parent.mkdir(parents=True)
+    bad.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="is corrupt"):
+        load_manifest("bad")
+
+    with caplog.at_level(logging.WARNING, logger="headroom.install.state"):
+        manifests = list_manifests()
+    assert [m.profile for m in manifests] == ["default"]
+    assert any(str(bad) in r.getMessage() for r in caplog.records)
 
 
 def _broken_profile(tmp_path: Path, name: str) -> Path:
@@ -233,6 +255,48 @@ def test_delete_manifest_removes_profile_root(monkeypatch, tmp_path: Path) -> No
 
     assert load_manifest("default") is None
     assert not extra_file.parent.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="POSIX mode bits are advisory on Windows, where access is governed by ACLs",
+)
+def test_save_manifest_writes_owner_only(monkeypatch, tmp_path: Path) -> None:
+    """`base_env` can hold a provider API key, so the manifest is 0600/0700.
+
+    `headroom install --env ANTHROPIC_API_KEY=...` is the supported way to give
+    a supervised proxy a credential (supervisors start from a bare
+    environment), and the value is serialized verbatim. At the common 022 umask
+    a plain write would leave a live key world-readable.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _manifest()
+    manifest.base_env = {"ANTHROPIC_API_KEY": "sk-ant-api03-not-a-real-key"}
+
+    save_manifest(manifest)
+
+    path = manifest_path("default")
+    assert "sk-ant-api03-not-a-real-key" in path.read_text(encoding="utf-8")
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="POSIX mode bits are advisory on Windows, where access is governed by ACLs",
+)
+def test_save_manifest_narrows_a_profile_directory_created_before_this_change(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """An upgrade must fix an existing 0755 profile directory, not only new ones."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = profile_root("default")
+    root.mkdir(parents=True)
+    root.chmod(0o755)
+
+    save_manifest(_manifest())
+
+    assert root.stat().st_mode & 0o777 == 0o700
 
 
 def test_delete_manifest_propagates_removal_failure(monkeypatch, tmp_path: Path) -> None:

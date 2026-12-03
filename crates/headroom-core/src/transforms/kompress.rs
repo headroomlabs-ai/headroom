@@ -74,6 +74,17 @@ use tokenizers::{EncodeInput, InputSequence, Tokenizer};
 pub const DEFAULT_MODEL_ID: &str = "chopratejas/kompress-v2-base";
 /// HuggingFace repo holding the tokenizer Kompress reuses.
 pub const DEFAULT_TOKENIZER_REPO: &str = "answerdotai/ModernBERT-base";
+/// Pinned commits of [`DEFAULT_MODEL_ID`] and [`DEFAULT_TOKENIZER_REPO`], the
+/// snapshots the cache-only loader reads. Keep each equal to its entry in
+/// `_PINNED_REVISIONS` (`headroom/onnx_runtime.py`), which is what the Python
+/// side downloads; `tests/test_kompress_rust_pins.py` enforces it.
+///
+/// The same two commits live in [`crate::hf_pins`], which every download and
+/// cache path resolves through; `hf_pins::tests::kompress_constants_agree_with
+/// _the_pin_table` keeps the two from drifting. They are literals here because
+/// the Python parity test reads this file's source text.
+pub const DEFAULT_MODEL_REVISION: &str = "b1563631b35bfdcee37587ad530147497d820d4c";
+pub const DEFAULT_TOKENIZER_REVISION: &str = "8949b909ec900327062f0ebf497f51aef5e6f0c8";
 /// Words per inference chunk. Coupled to the model's training window;
 /// kompress-v2-base was trained for 350.
 pub const DEFAULT_CHUNK_WORDS: usize = 350;
@@ -116,6 +127,12 @@ pub struct KompressConfig {
     pub chunk_words: usize,
     pub score_threshold: f32,
     pub min_words: usize,
+    /// Commit SHA to fetch `model_id` at. `None` uses the pinned revision from
+    /// [`crate::hf_pins`] (or the default branch for an unpinned/custom repo).
+    pub model_revision: Option<String>,
+    /// Commit SHA to fetch `tokenizer_repo` at, same rules as
+    /// [`Self::model_revision`].
+    pub tokenizer_revision: Option<String>,
 }
 
 impl Default for KompressConfig {
@@ -126,6 +143,8 @@ impl Default for KompressConfig {
             chunk_words: DEFAULT_CHUNK_WORDS,
             score_threshold: DEFAULT_SCORE_THRESHOLD,
             min_words: MIN_WORDS,
+            model_revision: None,
+            tokenizer_revision: None,
         }
     }
 }
@@ -258,40 +277,100 @@ impl Kompress {
     }
 
     /// Build by resolving artifacts from the HuggingFace Hub (cache-first,
-    /// downloading on miss). Blocking — call off the hot path. Tries the
+    /// downloading on miss). Blocking - call off the hot path. Tries the
     /// [`ONNX_CANDIDATES`] in order.
+    ///
+    /// Both the model repo and the tokenizer repo are fetched at their pinned
+    /// commit (`crate::hf_pins`), not `main`. The ONNX weights and the
+    /// tokenizer they were exported against are one artifact pair: floating
+    /// either changes compression output with no change here (GH #4939).
+    /// [`KompressConfig`] carries optional `model_revision`/`tokenizer_revision`
+    /// overrides for a caller with its own snapshot.
     pub fn from_pretrained(config: KompressConfig) -> Result<Self, KompressError> {
-        // Air-gap chokepoint — the same one `hf_impl.rs` uses for the
-        // tokenizer, for the same reason. `HF_HUB_OFFLINE` only shortcuts the
-        // cache *lookup*; on a cache miss `hf-hub` still dials huggingface.co,
-        // so the Kompress model download is a live egress path under
-        // `HEADROOM_OFFLINE=1` and was not covered.
-        //
-        // It sits before `Api::new()` because that already resolves the Hub
-        // endpoint and builds the `ureq` agent, so guarding at the `get` call
-        // would leak the setup packets the switch promises not to send.
-        //
-        // Trade-off, stated plainly: this refuses even when the artifacts are
-        // already in `~/.cache/huggingface/hub`, because `hf-hub` 0.5 gives no
-        // cache-hit/cache-miss split at this layer. An air-gapped caller that
-        // has pre-seeded artifacts should use [`Self::from_files`], which is
-        // network-free by construction and unaffected by this guard.
-        crate::offline::guard_egress("Kompress model download", &config.model_id)?;
-        let api = hf_hub::api::sync::Api::new().map_err(|e| KompressError::Hub {
-            repo: config.model_id.clone(),
-            source: Box::new(e),
-        })?;
+        // Pinned commits, resolved first (GH #4939): `Api::model` hard-codes
+        // `main`, so every fetch below names its revision.
+        let model_revision =
+            crate::hf_pins::resolve(&config.model_id, config.model_revision.as_deref());
+        let tokenizer_revision =
+            crate::hf_pins::resolve(&config.tokenizer_repo, config.tokenizer_revision.as_deref());
 
-        let tok_path = api
-            .model(config.tokenizer_repo.clone())
-            .get("tokenizer.json")
-            .map_err(|e| KompressError::Hub {
-                repo: config.tokenizer_repo.clone(),
-                source: Box::new(e),
+        // Warm-cache path, network-free, mirroring `HfTokenizer::from_pretrained_at`.
+        // `hf-hub` resolves every revision through `refs/<revision>`, but
+        // Python's `huggingface_hub` writes `snapshots/<sha>/` with no
+        // `refs/<sha>`, so a Python-seeded pin was a miss here and re-downloaded.
+        // Reading the snapshot directly first makes that a hit — and lets an
+        // air-gapped host serve a pre-seeded pin instead of refusing.
+        //
+        // The tokenizer is resolved separately from the weights and carried
+        // into the fallback: when it is cached but the weights are not, asking
+        // `hf-hub` for the tokenizer again would turn a cache hit into a
+        // download request, and a failing tokenizer endpoint would abort before
+        // the weights were ever requested. A cached tokenizer is reused as-is.
+        let cached = Self::cached_tokenizer(&config);
+        if let Some(kompress) = Self::from_cached_pair(&config, cached.as_ref(), model_revision) {
+            return Ok(kompress);
+        }
+
+        // Air-gap chokepoint, shared with the tokenizer and embedder:
+        // `hf_cache::hub_api` runs the guard before it builds the client (the
+        // `ureq` agent and endpoint resolution happen in that constructor), and
+        // it reads `HF_ENDPOINT`, `HF_TOKEN` and the one Hub cache directory
+        // Python uses. Plain `Api::new()` honours none of those, so it would
+        // write into `~/.cache` while the cache-first read above looks
+        // elsewhere — and ignore a mirror or a gated-repo token.
+        //
+        // A caller that has the files outside the Hub cache should use
+        // [`Self::from_files`], which is network-free by construction.
+        let Some(cache) = crate::hf_cache::hub_cache_dir() else {
+            // Offline still wins: the caller treats `Offline` as final, and a
+            // missing cache directory is no reason to report a Hub failure.
+            crate::offline::guard_egress("Kompress model download", &config.model_id)?;
+            return Err(KompressError::Hub {
+                repo: config.model_id.clone(),
+                source: "no HuggingFace cache directory (set HF_HUB_CACHE or HF_HOME)".into(),
+            });
+        };
+        let api = crate::hf_cache::hub_api(&cache, "Kompress model download", &config.model_id)
+            .map_err(|e| match e {
+                crate::hf_cache::HubApiError::Offline(blocked) => KompressError::Offline(blocked),
+                crate::hf_cache::HubApiError::Build(source) => KompressError::Hub {
+                    repo: config.model_id.clone(),
+                    source: Box::new(source),
+                },
             })?;
-        let tokenizer = load_tokenizer(&tok_path, &config.tokenizer_repo)?;
 
-        let model_api = api.model(config.model_id.clone());
+        // Only when nothing usable came from the cache: a `hf-hub` fetch here
+        // would re-download the tokenizer we already have on disk.
+        let tokenizer = match cached {
+            Some(tokenizer) => tokenizer,
+            None => {
+                let tokenizer_api = match tokenizer_revision {
+                    Some(rev) => api.repo(hf_hub::Repo::with_revision(
+                        config.tokenizer_repo.clone(),
+                        hf_hub::RepoType::Model,
+                        rev.to_string(),
+                    )),
+                    None => api.model(config.tokenizer_repo.clone()),
+                };
+                let tok_path =
+                    tokenizer_api
+                        .get("tokenizer.json")
+                        .map_err(|e| KompressError::Hub {
+                            repo: config.tokenizer_repo.clone(),
+                            source: Box::new(e),
+                        })?;
+                load_tokenizer(&tok_path, &config.tokenizer_repo)?
+            }
+        };
+
+        let model_api = match model_revision {
+            Some(rev) => api.repo(hf_hub::Repo::with_revision(
+                config.model_id.clone(),
+                hf_hub::RepoType::Model,
+                rev.to_string(),
+            )),
+            None => api.model(config.model_id.clone()),
+        };
         let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         let mut tried: Vec<String> = Vec::new();
         for candidate in ONNX_CANDIDATES {
@@ -320,6 +399,47 @@ impl Kompress {
         })
     }
 
+    /// Build from the Hub cache alone when **both** pinned artifacts are
+    /// present: the tokenizer and one of the [`ONNX_CANDIDATES`]. Returns
+    /// `Ok(None)`-shaped `None` otherwise, so the caller continues to the
+    /// network path.
+    ///
+    /// Exactly one snapshot per repo — [`hf_cache_file_at`] — so a candidate
+    /// that exists only under a different cached revision is a miss, and the
+    /// tokenizer and weights always come from the same commit.
+    ///
+    /// `cached_tokenizer` is the tokenizer already loaded from that snapshot,
+    /// loaded here so the caller can reuse it when the weights still have to be
+    /// fetched.
+    fn from_cached_pair(
+        config: &KompressConfig,
+        cached_tokenizer: Option<&Tokenizer>,
+        model_revision: Option<&str>,
+    ) -> Option<Self> {
+        let tokenizer = cached_tokenizer?;
+        for candidate in ONNX_CANDIDATES {
+            let rel: Vec<&str> = candidate.split('/').collect();
+            let Some(onnx_path) = hf_cache_file_at(&config.model_id, &rel, model_revision) else {
+                continue;
+            };
+            if let Ok(session) = build_session(&onnx_path) {
+                return Some(Self::assemble(config.clone(), tokenizer.clone(), session));
+            }
+        }
+        None
+    }
+
+    /// The tokenizer for `config` from the Hub cache at its pin, if present.
+    ///
+    /// Loaded before the pair check so the fallback can reuse it: a cached
+    /// tokenizer must never be re-fetched just because the weights were not
+    /// cached, or a hit becomes a request that can fail first.
+    fn cached_tokenizer(config: &KompressConfig) -> Option<Tokenizer> {
+        let revision =
+            crate::hf_pins::resolve(&config.tokenizer_repo, config.tokenizer_revision.as_deref());
+        let path = hf_cache_file_at(&config.tokenizer_repo, &["tokenizer.json"], revision)?;
+        load_tokenizer(&path, &config.tokenizer_repo).ok()
+    }
     /// Cache-only construction: resolve the tokenizer + ONNX artifact from
     /// the local HuggingFace cache **without ever hitting the network**, and
     /// return `Ok(None)` when they are not present (or no candidate loads).
@@ -331,22 +451,29 @@ impl Kompress {
     /// plain text through untouched, exactly as Python does when Kompress is
     /// unavailable.
     pub fn from_cache(config: KompressConfig) -> Result<Option<Self>, KompressError> {
-        let Some(tok_path) = hf_cache_file(&config.tokenizer_repo, &["tokenizer.json"]) else {
+        let Some(tok_path) = hf_cache_file_at(
+            &config.tokenizer_repo,
+            &["tokenizer.json"],
+            config.tokenizer_revision.as_deref(),
+        ) else {
             // Diagnostic: a `None` here is the #1 cause of a silent
-            // `kompress_ready=false`. Name the repo + the roots searched so
-            // operators don't have to guess between "not downloaded" and
+            // `kompress_ready=false`. Name the repo, the cache and the revision
+            // looked in so operators don't have to guess between "not
+            // downloaded" and
             // "present but unreadable" (e.g. HF symlinks over `\\wsl$`, which
-            // native Windows can't follow — `path.exists()` returns false on
+            // native Windows can't follow — `is_file()` returns false on
             // the unresolved symlink). Cache-only, so this is a defer, not an
             // error: the caller passes plain text through.
             tracing::warn!(
                 event = "kompress_cache_miss",
                 stage = "tokenizer",
                 tokenizer_repo = %config.tokenizer_repo,
-                searched_roots = ?hf_hub_roots(),
-                "Kompress deferred: tokenizer.json not found in HF cache \
-                 (not downloaded, or present but unreadable — e.g. HF symlinks \
-                 over \\\\wsl$ which native Windows cannot follow)"
+                revision = %cache_revision(&config.tokenizer_repo),
+                hub_cache = ?crate::hf_cache::hub_cache_dir(),
+                "Kompress deferred: tokenizer.json not found in the HF cache at the \
+                 pinned revision (not downloaded yet — the Python side fetches the \
+                 pin on its next Kompress load — or present but unreadable, e.g. HF \
+                 symlinks over \\\\wsl$ which native Windows cannot follow)"
             );
             return Ok(None);
         };
@@ -354,7 +481,9 @@ impl Kompress {
         let mut found_onnx = false;
         for candidate in ONNX_CANDIDATES {
             let rel: Vec<&str> = candidate.split('/').collect();
-            let Some(onnx_path) = hf_cache_file(&config.model_id, &rel) else {
+            let Some(onnx_path) =
+                hf_cache_file_at(&config.model_id, &rel, config.model_revision.as_deref())
+            else {
                 continue;
             };
             found_onnx = true;
@@ -384,7 +513,8 @@ impl Kompress {
             model_id = %config.model_id,
             candidates = ?ONNX_CANDIDATES,
             any_onnx_found = found_onnx,
-            searched_roots = ?hf_hub_roots(),
+            revision = %cache_revision(&config.model_id),
+            hub_cache = ?crate::hf_cache::hub_cache_dir(),
             "Kompress deferred: no usable ONNX session \
              (no candidate file in cache, or every candidate failed to build)"
         );
@@ -598,73 +728,673 @@ fn load_tokenizer(path: &Path, repo: &str) -> Result<Tokenizer, KompressError> {
     Ok(tokenizer)
 }
 
+/// Decision behind [`ort_session_preconditions`]: an ONNX Runtime session may
+/// only be built when the CPU can run the precompiled binary (else `SIGILL`,
+/// #1723) and the dynamic loader is pinned (else `ort` deadlocks, #1715).
+/// The CPU check comes first and `loader` is only invoked when it passes:
+/// the loader initializes the native runtime, which itself can `SIGILL` on
+/// a CPU without AVX2 (same order as the magika guard). `Err` carries a
+/// stable `reason` tag plus detail for logging.
+pub(crate) fn ort_session_gate(
+    cpu_ok: bool,
+    loader: impl FnOnce() -> Result<(), String>,
+) -> Result<(), (&'static str, String)> {
+    if !cpu_ok {
+        return Err((
+            "cpu_unsupported",
+            "ONNX Runtime backend requires AVX2 on this x86 CPU".to_string(),
+        ));
+    }
+    loader().map_err(|e| ("ort_loader_unavailable", e))
+}
+
+/// Run the two guards the crate requires before any `ort` session is built
+/// (same pair, same order, as magika and the embedding scorer).
+pub(crate) fn ort_session_preconditions() -> Result<(), (&'static str, String)> {
+    ort_session_gate(
+        crate::onnx_cpu::onnx_runtime_supported_by_cpu(),
+        crate::transforms::magika_detector::dynamic_ort_loader_ready,
+    )
+}
+
 fn build_session(path: &Path) -> Result<Session, Box<dyn std::error::Error + Send + Sync>> {
+    // Every Kompress constructor (from_files / from_pretrained / from_cache)
+    // funnels through here, so guarding here covers all of them.
+    ort_session_preconditions().map_err(|(reason, e)| format!("{reason}: {e}"))?;
     let session = Session::builder()?.commit_from_file(path)?;
     Ok(session)
 }
 
-/// Resolve `rel` (e.g. `["tokenizer.json"]` or `["onnx", "kompress-int8-wo.onnx"]`)
-/// inside the local HuggingFace cache for `repo` (`"owner/name"`), searching
-/// every snapshot under every candidate cache root. Returns `None` if not
-/// present — never touches the network.
-fn hf_cache_file(repo: &str, rel: &[&str]) -> Option<PathBuf> {
-    let repo_dir = format!("models--{}", repo.replace('/', "--"));
-    for hub in hf_hub_roots() {
-        let snapshots = hub.join(&repo_dir).join("snapshots");
-        let Ok(entries) = std::fs::read_dir(&snapshots) else {
-            continue;
-        };
-        for snap in entries.flatten() {
-            let mut cand = snap.path();
-            for part in rel {
-                cand = cand.join(part);
-            }
-            if cand.exists() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+/// Whether this process can build Kompress sessions: the same CPU-then-loader
+/// preconditions every `Kompress` constructor checks, in the same order. The
+/// CPU must run the precompiled ONNX Runtime (AVX2 on x86), and only then is
+/// the library resolved (`ORT_DYLIB_PATH`, or the pip `onnxruntime` under
+/// `VIRTUAL_ENV`, `CONDA_PREFIX` or `./.venv`) and committed, once per
+/// process. `Err` is `"<reason>: <detail>"`. For harnesses that should skip,
+/// not fail, on a machine that can't run Kompress.
+pub fn onnx_runtime_ready() -> Result<(), String> {
+    onnx_runtime_ready_with(
+        crate::onnx_cpu::onnx_runtime_supported_by_cpu(),
+        crate::transforms::magika_detector::dynamic_ort_loader_ready,
+    )
 }
 
-/// HuggingFace hub cache roots in resolution precedence. Cross-platform so
-/// the cache-only loader works on Windows (native `headroom-proxy.exe`) as
-/// well as Linux: `HF_HUB_CACHE` (the hub dir directly) → `HF_HOME/hub` →
-/// `{HOME|USERPROFILE}/.cache/huggingface/hub`. `HOME` is the unix home; on
-/// Windows the process sees `USERPROFILE` (and often no `HOME`), so both are
-/// tried. Honoring `HF_HOME` also lets a Windows proxy point at a WSL cache.
-fn hf_hub_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let push_env = |roots: &mut Vec<PathBuf>, var: &str, suffix: &[&str]| {
-        if let Ok(v) = std::env::var(var) {
-            if !v.is_empty() {
-                let mut p = PathBuf::from(v);
-                for s in suffix {
-                    p = p.join(s);
-                }
-                roots.push(p);
-            }
-        }
-    };
-    push_env(&mut roots, "HF_HUB_CACHE", &[]);
-    push_env(&mut roots, "HF_HOME", &["hub"]);
-    push_env(&mut roots, "HOME", &[".cache", "huggingface", "hub"]);
-    push_env(&mut roots, "USERPROFILE", &[".cache", "huggingface", "hub"]);
-    roots
+/// [`onnx_runtime_ready`] with the CPU verdict and loader passed in, so tests
+/// can check the loader never runs on an unsupported CPU.
+fn onnx_runtime_ready_with(
+    cpu_ok: bool,
+    loader: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    ort_session_gate(cpu_ok, loader).map_err(|(reason, e)| format!("{reason}: {e}"))
+}
+
+/// The tokenizer and the ONNX artifact `onnx` (e.g.
+/// `"onnx/kompress-int8-wo.onnx"`) that the cache-only loader reads for
+/// `config`: the pinned snapshots in Python's hub cache, as
+/// [`Kompress::from_cache`] finds them. `None` when either is missing. For
+/// parity harnesses that load one specific artifact through
+/// [`Kompress::from_files`], so they test the files production would load.
+pub fn cached_artifacts(config: &KompressConfig, onnx: &str) -> Option<(PathBuf, PathBuf)> {
+    let tokenizer = hf_cache_file_at(
+        &config.tokenizer_repo,
+        &["tokenizer.json"],
+        config.tokenizer_revision.as_deref(),
+    )?;
+    let rel: Vec<&str> = onnx.split('/').collect();
+    let model = hf_cache_file_at(&config.model_id, &rel, config.model_revision.as_deref())?;
+    Some((tokenizer, model))
+}
+
+/// The revision of `repo` to load from the cache: its pin ([`crate::hf_pins`],
+/// the same table the Python side and the download path use), otherwise `main`,
+/// which is also what Python's `_resolve_revision` gives an unpinned repo.
+/// `HEADROOM_HF_PIN=off` floats the pinned ones on `main` too.
+fn cache_revision(repo: &str) -> &str {
+    crate::hf_pins::revision(repo).unwrap_or("main")
+}
+
+/// [`cache_revision`] with a [`KompressConfig`] override honoured first, so a
+/// caller that pointed the download at its own snapshot reads that snapshot
+/// back instead of the default pin.
+fn cache_revision_or<'a>(repo: &str, explicit: Option<&'a str>) -> &'a str {
+    crate::hf_pins::resolve(repo, explicit).unwrap_or("main")
+}
+
+/// Resolve `rel` (e.g. `["tokenizer.json"]` or `["onnx", "kompress-int8-wo.onnx"]`)
+/// in `repo`'s snapshot at [`cache_revision`], inside the one hub cache
+/// directory Python's `huggingface_hub` would use
+/// ([`crate::hf_cache::hub_cache_dir`]). Returns `None` if not present —
+/// never touches the network.
+///
+/// One snapshot, not the first file found in any: with several revisions in
+/// the cache (every pin bump leaves the old one behind), which one a
+/// directory scan returned depended on filesystem order, and the tokenizer
+/// and the ONNX file could come from different snapshots. And one cache, not
+/// every root that exists: Python does not fall back to `~/.cache` when
+/// `HF_HUB_CACHE` names another directory, so neither does this. `is_file`
+/// follows the cache's symlinks, so a blob missing under a snapshot (or a
+/// symlink native Windows cannot follow over `\\wsl$`) is a miss.
+///
+/// `explicit` is a [`KompressConfig`] revision override; `None` uses the pin.
+fn hf_cache_file_at(repo: &str, rel: &[&str], explicit: Option<&str>) -> Option<PathBuf> {
+    let cache = crate::hf_cache::hub_cache_dir()?;
+    let mut path = crate::hf_cache::snapshot_path(&cache, repo, cache_revision_or(repo, explicit));
+    for part in rel {
+        path.push(part);
+    }
+    path.is_file().then_some(path)
+}
+
+/// [`hf_cache_file_at`] with no revision override. Kept for the tests, which
+/// assert the pinned snapshot wins over a directory scan; production paths pass
+/// a [`KompressConfig`] override so a caller's own snapshot is read back.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hf_cache_file(repo: &str, rel: &[&str]) -> Option<PathBuf> {
+    hf_cache_file_at(repo, rel, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hf_cache::tests::CacheEnv;
 
-    /// `from_pretrained` must refuse before `Api::new()` when the operator
-    /// air-gapped the box.
+    /// Minimal valid `tokenizer.json`: WordLevel model, Whitespace
+    /// pre-tokenizer, three-token vocabulary. Enough for `load_tokenizer` to
+    /// produce a real `Tokenizer` without a multi-MB fixture.
+    const TINY_TOKENIZER_JSON: &str = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"hello": 0, "world": 1, "[UNK]": 2},
+            "unk_token": "[UNK]"
+        }
+    }"#;
+
+    /// Lay out `rel` under `repo`'s snapshot `commit` in the hub cache `cache`.
+    fn cached_file(cache: &Path, repo: &str, commit: &str, rel: &str) -> PathBuf {
+        let path = cache
+            .join(format!("models--{}", repo.replace('/', "--")))
+            .join("snapshots")
+            .join(commit)
+            .join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, commit).unwrap();
+        path
+    }
+
+    /// [`cached_file`] with real `tokenizer.json` bytes, for a test that has to
+    /// actually load the tokenizer rather than just resolve its path.
+    fn cached_tokenizer_json(cache: &Path, repo: &str, commit: &str) -> PathBuf {
+        let path = cache
+            .join(format!("models--{}", repo.replace('/', "--")))
+            .join("snapshots")
+            .join(commit)
+            .join("tokenizer.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, TINY_TOKENIZER_JSON).unwrap();
+        path
+    }
+
+    /// The cache after a pin bump: the pinned snapshot sits between an older
+    /// one and a newer `main`, and both other snapshots hold the same files.
+    fn cache_with_three_snapshots(cache: &Path) {
+        for repo in [DEFAULT_MODEL_ID, DEFAULT_TOKENIZER_REPO] {
+            let pin = cache_revision(repo).to_string();
+            for commit in [
+                "0000000000000000000000000000000000000000",
+                &pin,
+                "ffffffffffffffffffffffffffffffffffffffff",
+            ] {
+                cached_file(cache, repo, commit, "tokenizer.json");
+                cached_file(cache, repo, commit, ONNX_CANDIDATES[1]);
+            }
+            let refs = cache
+                .join(format!("models--{}", repo.replace('/', "--")))
+                .join("refs");
+            std::fs::create_dir_all(&refs).unwrap();
+            std::fs::write(
+                refs.join("main"),
+                "ffffffffffffffffffffffffffffffffffffffff",
+            )
+            .unwrap();
+        }
+    }
+
+    /// Python loads the pinned snapshot of both repos; so must the cache-only
+    /// loader, whatever order the filesystem lists the snapshots in.
+    #[test]
+    fn the_cache_lookup_reads_the_pinned_snapshot() {
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with(["HEADROOM_HF_PIN".to_string()]);
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("HF_HUB_CACHE", cache.path());
+        cache_with_three_snapshots(cache.path());
+
+        let tokenizer = hf_cache_file(DEFAULT_TOKENIZER_REPO, &["tokenizer.json"]).unwrap();
+        assert!(tokenizer.ends_with(Path::new(DEFAULT_TOKENIZER_REVISION).join("tokenizer.json")));
+        let rel: Vec<&str> = ONNX_CANDIDATES[1].split('/').collect();
+        let onnx = hf_cache_file(DEFAULT_MODEL_ID, &rel).unwrap();
+        assert!(onnx.ends_with(Path::new(DEFAULT_MODEL_REVISION).join(ONNX_CANDIDATES[1])));
+
+        // A candidate the pinned snapshot lacks is a miss, even when another
+        // snapshot has it.
+        cached_file(
+            cache.path(),
+            DEFAULT_MODEL_ID,
+            "ffffffffffffffffffffffffffffffffffffffff",
+            ONNX_CANDIDATES[2],
+        );
+        let rel: Vec<&str> = ONNX_CANDIDATES[2].split('/').collect();
+        assert_eq!(hf_cache_file(DEFAULT_MODEL_ID, &rel), None);
+    }
+
+    /// A Python-seeded pinned snapshot — `snapshots/<sha>/` with **no**
+    /// `refs/<sha>` — is found by the pair lookup, so `from_pretrained` never
+    /// reaches for the Hub.
+    ///
+    /// This covers the *selection* half of the warm-cache path: which snapshot
+    /// `from_cached_pair` reads. It stops at the tokenizer lookup because a
+    /// session needs the real 261 MB ONNX artifact; the tokenizer is the file
+    /// `hf-hub`'s `refs/<sha>`-only resolution used to miss, so asserting it is
+    /// found is the regression signal. The network half (that a hit returns
+    /// without building a client) is covered for the tokenizer loader by
+    /// `hf_impl::tests::from_pretrained_reads_a_python_style_sha_snapshot_without_a_ref`,
+    /// which uses the same `hf_cache::snapshot_path` resolution.
+    #[test]
+    fn cached_pair_finds_a_python_style_snapshot_without_a_ref() {
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with(["HEADROOM_HF_PIN".to_string()]);
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("HF_HUB_CACHE", cache.path());
+
+        let config = KompressConfig::default();
+        // Both artifacts at their pins, Python layout, no refs/ entries at all.
+        cached_file(
+            cache.path(),
+            DEFAULT_TOKENIZER_REPO,
+            DEFAULT_TOKENIZER_REVISION,
+            "tokenizer.json",
+        );
+        cached_file(
+            cache.path(),
+            DEFAULT_MODEL_ID,
+            DEFAULT_MODEL_REVISION,
+            ONNX_CANDIDATES[1],
+        );
+        let repo_dir = cache.path().join(format!(
+            "models--{}",
+            DEFAULT_TOKENIZER_REPO.replace('/', "--")
+        ));
+        assert!(!repo_dir
+            .join("refs")
+            .join(DEFAULT_TOKENIZER_REVISION)
+            .exists());
+
+        let tokenizer_revision = crate::hf_pins::resolve(&config.tokenizer_repo, None);
+        let model_revision = crate::hf_pins::resolve(&config.model_id, None);
+        let tok = hf_cache_file_at(
+            &config.tokenizer_repo,
+            &["tokenizer.json"],
+            tokenizer_revision,
+        )
+        .expect("a Python-style pinned snapshot is a cache hit");
+        assert!(tok.ends_with(Path::new(DEFAULT_TOKENIZER_REVISION).join("tokenizer.json")));
+        let rel: Vec<&str> = ONNX_CANDIDATES[1].split('/').collect();
+        let onnx = hf_cache_file_at(&config.model_id, &rel, model_revision)
+            .expect("the weights at the pin are a cache hit");
+        assert!(onnx.ends_with(Path::new(DEFAULT_MODEL_REVISION).join(ONNX_CANDIDATES[1])));
+    }
+
+    /// A tokenizer at the pin with the weights only under a *different*
+    /// revision is not a usable pair: the weights must not be borrowed from
+    /// another snapshot, so the warm-cache path declines and the network path
+    /// is what would run.
+    #[test]
+    fn cached_pair_rejects_weights_from_a_different_revision() {
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with(["HEADROOM_HF_PIN".to_string()]);
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("HF_HUB_CACHE", cache.path());
+
+        let config = KompressConfig::default();
+        cached_file(
+            cache.path(),
+            DEFAULT_TOKENIZER_REPO,
+            DEFAULT_TOKENIZER_REVISION,
+            "tokenizer.json",
+        );
+        cached_file(
+            cache.path(),
+            DEFAULT_MODEL_ID,
+            "ffffffffffffffffffffffffffffffffffffffff",
+            ONNX_CANDIDATES[1],
+        );
+
+        let tokenizer_revision = crate::hf_pins::resolve(&config.tokenizer_repo, None);
+        let model_revision = crate::hf_pins::resolve(&config.model_id, None);
+        assert!(hf_cache_file_at(
+            &config.tokenizer_repo,
+            &["tokenizer.json"],
+            tokenizer_revision
+        )
+        .is_some());
+        let rel: Vec<&str> = ONNX_CANDIDATES[1].split('/').collect();
+        assert_eq!(
+            hf_cache_file_at(&config.model_id, &rel, model_revision),
+            None,
+            "weights at another revision must not satisfy the pair"
+        );
+    }
+
+    /// Cached tokenizer + absent weights, downloads enabled: the fallback must
+    /// **reuse** the cached tokenizer instead of asking the Hub for it.
+    ///
+    /// This is the case the review flagged. Seeding only the tokenizer makes
+    /// `from_cached_pair` decline (no weights), so the loader takes the network
+    /// path for the weights. If that path re-fetched the tokenizer, a Hub that
+    /// cannot serve `tokenizer.json` would abort the load *before* the weights
+    /// were ever requested — turning a partial cache into a hard failure.
+    ///
+    /// The stand-in endpoint answers tokenizer requests with 500 and records
+    /// every path it is asked for. The assertions are about which paths were
+    /// requested. Building the session needs the real 261 MB artifact, so the
+    /// load is expected to fail — after the weight request, which is the
+    /// ordering under test.
+    /// Read up to the end of an HTTP request line. Returns `None` when the
+    /// stream ends or fails before a newline arrives, so a partial request is
+    /// never mistaken for a complete one.
+    fn read_request_line(reader: &mut impl std::io::Read) -> Option<String> {
+        let mut request_bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        while !request_bytes.contains(&b'\n') {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => request_bytes.extend_from_slice(&buf[..n]),
+            }
+        }
+        let end = request_bytes.iter().position(|&b| b == b'\n')?;
+        Some(String::from_utf8_lossy(&request_bytes[..end]).into_owned())
+    }
+
+    /// A reader that hands out its input one chunk per `read` call, the way a
+    /// socket can deliver a request in pieces.
+    struct ChunkedReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: &[&str]) -> Self {
+            Self {
+                chunks: chunks.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            }
+        }
+    }
+
+    impl std::io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.chunks.push_front(chunk[n..].to_vec());
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stub_hub_skips_a_request_cut_off_before_its_newline() {
+        let mut reader = ChunkedReader::new(&["GET /chopratejas/kompress-v2-base/resolve/"]);
+        assert_eq!(read_request_line(&mut reader), None);
+    }
+
+    #[test]
+    fn stub_hub_reads_a_request_line_that_arrives_in_pieces() {
+        let mut reader = ChunkedReader::new(&[
+            "GET /chopratejas/kom",
+            "press-v2-base/resolve/main/model.onnx HT",
+            "TP/1.1\r\nhost: 127.0.0.1\r\n\r\n",
+        ]);
+        let line = read_request_line(&mut reader).expect("the request line completes");
+        assert_eq!(
+            line.split_whitespace().nth(1),
+            Some("/chopratejas/kompress-v2-base/resolve/main/model.onnx")
+        );
+    }
+
+    #[test]
+    fn cached_tokenizer_is_reused_when_only_the_weights_need_fetching() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with(
+            [
+                "HEADROOM_HF_PIN",
+                "HF_TOKEN",
+                "HUGGING_FACE_HUB_TOKEN",
+                "HF_TOKEN_PATH",
+                "HF_ENDPOINT",
+            ]
+            .map(String::from),
+        );
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("HF_HUB_CACHE", cache.path());
+        std::env::set_var("HOME", cache.path().join("home"));
+        std::env::set_var("USERPROFILE", cache.path().join("home"));
+
+        // Only the tokenizer is cached, at its pin, in Python's layout (no refs).
+        cached_tokenizer_json(
+            cache.path(),
+            DEFAULT_TOKENIZER_REPO,
+            DEFAULT_TOKENIZER_REVISION,
+        );
+
+        // Stand-in Hub: refuse tokenizer paths, 404 everything else, and record
+        // every path asked for.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::env::set_var("HF_ENDPOINT", format!("http://127.0.0.1:{port}"));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_server = Arc::clone(&seen);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_in_server = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            // Serve until the client side says it is finished, so the test takes
+            // as long as the load, not as long as this window. The deadline is
+            // only a safety net against a hang.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done_in_server.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < deadline
+            {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                };
+                // On macOS and the BSDs an accepted socket inherits the
+                // listener's non-blocking mode, so a read that comes before
+                // the request bytes fails with `WouldBlock` and the client
+                // sees a dropped connection. Read in blocking mode, with a
+                // timeout so a stalled client cannot hang the test, until the
+                // request line is in.
+                if conn.set_nonblocking(false).is_err()
+                    || conn
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .is_err()
+                {
+                    continue;
+                }
+                // A connection that ends before its request line is complete
+                // is not a request: skip it, so a cut-off path cannot count
+                // as evidence below.
+                let Some(request_line) = read_request_line(&mut conn) else {
+                    continue;
+                };
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                seen_in_server.lock().unwrap().push(path.clone());
+                let status = if path.contains("tokenizer.json") {
+                    // A Hub that cannot serve the tokenizer must not be asked.
+                    "500 Internal Server Error"
+                } else {
+                    "404 Not Found"
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        });
+
+        let outcome = Kompress::from_pretrained(KompressConfig::default());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let paths = seen.lock().unwrap().clone();
+        let _ = server.join();
+
+        assert!(
+            !paths.iter().any(|p| p.contains("tokenizer.json")),
+            "the cached tokenizer was re-fetched instead of reused: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("kompress")),
+            "the weight request never happened: {paths:?}"
+        );
+        assert!(
+            outcome.is_err(),
+            "no ONNX artifact is on disk, so the load must report an error"
+        );
+    }
+
+    /// `HEADROOM_HF_PIN=off` floats on `main` through `refs/main`, and a repo
+    /// Kompress does not pin (a domain model) always does, as in Python.
+    #[test]
+    fn unpinned_lookups_follow_refs_main() {
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with(["HEADROOM_HF_PIN".to_string()]);
+        let cache = tempfile::tempdir().unwrap();
+        std::env::set_var("HF_HUB_CACHE", cache.path());
+        cache_with_three_snapshots(cache.path());
+        let newest = Path::new("ffffffffffffffffffffffffffffffffffffffff").join("tokenizer.json");
+
+        std::env::set_var("HEADROOM_HF_PIN", "off");
+        let tokenizer = hf_cache_file(DEFAULT_TOKENIZER_REPO, &["tokenizer.json"]).unwrap();
+        assert!(tokenizer.ends_with(&newest));
+
+        std::env::remove_var("HEADROOM_HF_PIN");
+        let domain = "acme/kompress-legal";
+        cached_file(
+            cache.path(),
+            domain,
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "tokenizer.json",
+        );
+        let refs = cache
+            .path()
+            .join("models--acme--kompress-legal")
+            .join("refs");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(
+            refs.join("main"),
+            "ffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        assert!(hf_cache_file(domain, &["tokenizer.json"])
+            .unwrap()
+            .ends_with(&newest));
+    }
+
+    /// The Kompress lookup now names the directory Python would, including
+    /// the cases the old root list missed: the legacy `HUGGINGFACE_HUB_CACHE`,
+    /// `XDG_CACHE_HOME` and a `${VAR}` reference. And it reads only that one
+    /// directory: a copy under `HOME` is not used when `HF_HUB_CACHE` points
+    /// elsewhere.
+    #[test]
+    fn the_cache_lookup_uses_the_one_directory_python_uses() {
+        let _guard = crate::test_support::env_lock();
+        let _env = CacheEnv::cleared_with([
+            "HEADROOM_HF_PIN".to_string(),
+            "KOMPRESS_TEST_ROOT".to_string(),
+        ]);
+        let t = tempfile::tempdir().unwrap();
+        let pin = cache_revision(DEFAULT_TOKENIZER_REPO).to_string();
+        let lookup = || hf_cache_file(DEFAULT_TOKENIZER_REPO, &["tokenizer.json"]);
+        std::env::set_var("HOME", t.path().join("home"));
+        std::env::set_var("USERPROFILE", t.path().join("home"));
+
+        let legacy = t.path().join("legacy");
+        let want = cached_file(&legacy, DEFAULT_TOKENIZER_REPO, &pin, "tokenizer.json");
+        std::env::set_var("HUGGINGFACE_HUB_CACHE", &legacy);
+        assert_eq!(lookup(), Some(want));
+        std::env::remove_var("HUGGINGFACE_HUB_CACHE");
+
+        let xdg = t.path().join("xdg");
+        let want = cached_file(
+            &xdg.join("huggingface").join("hub"),
+            DEFAULT_TOKENIZER_REPO,
+            &pin,
+            "tokenizer.json",
+        );
+        std::env::set_var("XDG_CACHE_HOME", &xdg);
+        assert_eq!(lookup(), Some(want));
+        std::env::remove_var("XDG_CACHE_HOME");
+
+        let root = t.path().join("root");
+        let want = cached_file(
+            &root.join("hub"),
+            DEFAULT_TOKENIZER_REPO,
+            &pin,
+            "tokenizer.json",
+        );
+        std::env::set_var("KOMPRESS_TEST_ROOT", &root);
+        std::env::set_var("HF_HUB_CACHE", "${KOMPRESS_TEST_ROOT}/hub");
+        assert_eq!(lookup(), Some(want));
+
+        cached_file(
+            &t.path()
+                .join("home")
+                .join(".cache")
+                .join("huggingface")
+                .join("hub"),
+            DEFAULT_TOKENIZER_REPO,
+            &pin,
+            "tokenizer.json",
+        );
+        std::env::set_var("HF_HUB_CACHE", t.path().join("empty"));
+        assert_eq!(lookup(), None);
+    }
+
+    #[test]
+    fn ort_session_gate_rejects_unsupported_cpu_and_loader_failure() {
+        assert_eq!(ort_session_gate(true, || Ok(())), Ok(()));
+        let (reason, _) = ort_session_gate(false, || Ok(())).unwrap_err();
+        assert_eq!(reason, "cpu_unsupported");
+        let (reason, e) = ort_session_gate(true, || Err("no dylib".into())).unwrap_err();
+        assert_eq!((reason, e.as_str()), ("ort_loader_unavailable", "no dylib"));
+    }
+
+    #[test]
+    fn ort_session_gate_never_invokes_the_loader_on_an_unsupported_cpu() {
+        // The loader initializes the native runtime, which can SIGILL on a CPU
+        // without AVX2, so it must not run once the CPU check has failed.
+        let called = std::cell::Cell::new(false);
+        let out = ort_session_gate(false, || {
+            called.set(true);
+            Ok(())
+        });
+        assert_eq!(out.unwrap_err().0, "cpu_unsupported");
+        assert!(!called.get(), "loader ran although the CPU check failed");
+        // ...and it is invoked exactly when the CPU is fine.
+        let called = std::cell::Cell::new(false);
+        let _ = ort_session_gate(true, || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(called.get());
+    }
+
+    #[test]
+    fn onnx_runtime_ready_checks_the_cpu_before_the_loader() {
+        // The public readiness check (used by harnesses to skip) must keep
+        // the constructors' order: on an unsupported CPU it reports the CPU
+        // reason without initializing the native runtime.
+        let called = std::cell::Cell::new(false);
+        let out = onnx_runtime_ready_with(false, || {
+            called.set(true);
+            Ok(())
+        });
+        let message = out.unwrap_err();
+        assert!(message.starts_with("cpu_unsupported: "), "{message}");
+        assert!(!called.get(), "loader ran although the CPU check failed");
+
+        assert_eq!(
+            onnx_runtime_ready_with(true, || Err("no dylib".into())),
+            Err("ort_loader_unavailable: no dylib".to_string())
+        );
+        assert_eq!(onnx_runtime_ready_with(true, || Ok(())), Ok(()));
+    }
+
+    /// `from_pretrained` must refuse before a Hub client exists when the
+    /// operator air-gapped the box.
     ///
     /// The model id cannot exist, which is what makes this a real assertion
     /// rather than a tautology: without the guard the call reaches `hf-hub`,
-    /// dials `huggingface.co` and comes back `KompressError::Hub`. Only the
-    /// guard can produce `Offline`, and only by returning before the client is
-    /// built — so `Offline` *is* the "no socket was opened" assertion here.
+    /// dials `huggingface.co` and comes back a `Hub` error. Only the guard can
+    /// produce `Offline`, and only by returning before `hf_cache::hub_api`
+    /// builds the client — so `Offline` *is* the "no socket was opened"
+    /// assertion here.
     #[test]
     fn from_pretrained_refuses_while_offline() {
         let _guard = crate::test_support::env_lock();

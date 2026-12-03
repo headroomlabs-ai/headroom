@@ -120,7 +120,9 @@ def _register_commands() -> None:
         savings,  # noqa: F401
         telemetry,  # noqa: F401
         tools,  # noqa: F401
+        tray,  # noqa: F401
         update,  # noqa: F401
+        verify_hf_cache,  # noqa: F401
         wrap,  # noqa: F401
     )
 

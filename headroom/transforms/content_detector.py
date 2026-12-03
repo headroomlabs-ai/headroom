@@ -138,7 +138,13 @@ _CODE_PATTERNS = {
 # line share plus structure signals, with prose and front-matter guards.
 _CONFIG_SECTION_RE = re.compile(r"^\s*\[\[?[\w.\-\"' ]+\]\]?\s*$")
 _TOML_ASSIGN_RE = re.compile(r"""^\s*(?:[\w.\-]+|"[^"]+"|'[^']+')\s*=\s*\S""")
-_INI_ASSIGN_RE = re.compile(r"^\s*[\w.\-@ ]+?\s*[=:]\s*")
+# Linear form of `^\s*[\w.\-@ ]+?\s*[=:]` (same language; the old form was cubic
+# on a run of spaces because space is in both `\s` and the key class). Branch 1:
+# the key has a non-space char; its inner run may hold spaces, but it starts and
+# ends on a non-space char, so no two adjacent quantifiers share a space. Branch 2:
+# a key made only of spaces (other whitespace around), each loop turn starts with
+# a space.
+_INI_ASSIGN_RE = re.compile(r"^(?:\s*[\w.\-@](?:[\w.\-@ ]*[\w.\-@])?\s*|[^\S ]*(?: [^\S ]*)+)[=:]")
 _YAML_KEY_RE = re.compile(r"""^\s*(?:-\s+)?(?:[\w.\-/]+|"[^"]+"|'[^']+')\s*:(?:\s|$)""")
 _YAML_LIST_RE = re.compile(r"^\s*-\s+\S")
 _YAML_DOC_RE = re.compile(r"^---\s*$|^\.\.\.\s*$")
@@ -770,9 +776,50 @@ def _try_detect_tabular(content: str) -> DetectionResult | None:
 
     md_result = _try_detect_markdown_table(lines)
     if md_result:
-        return md_result
+        # The tabular compressor replaces the whole payload with the table's
+        # rows, so a table with a heading, prose or other output around it is
+        # not tabular content: every line outside the table would be dropped.
+        if _is_whole_markdown_table(content):
+            return md_result
+        # It can still be CSV holding markdown in a quoted field. Its pipes
+        # belong to that markdown, so they are never the delimiter here.
+        delimited = _try_detect_delimited(lines)
+        if delimited and delimited.metadata.get("delimiter") != "|":
+            return delimited
+        return None
 
     return _try_detect_delimited(lines)
+
+
+def _is_whole_markdown_table(content: str) -> bool:
+    """True when ``content`` is one markdown table and nothing else.
+
+    A blank line ends a markdown table, so every line after the header and
+    separator has to be a row: written in the header's leading-pipe style,
+    and neither another separator nor a list item. A note or a second table
+    straight after the rows means the content is not just the table.
+
+    Every row must also split into exactly the header's cells, the way the
+    tabular parser splits it, or the records built from it would truncate or
+    pad the row. The parser does not unescape ``\\|``, so a table that uses it
+    is left alone too.
+    """
+    if "\\|" in content:
+        return False
+    rows = content.strip().split("\n")
+    if len(rows) < 3 or not _is_md_separator(rows[1]):
+        return False
+    cols = _md_cell_count(rows[0])
+    if cols < 2:
+        return False
+    leading_pipe = rows[0].lstrip().startswith("|")
+    return all(
+        _md_cell_count(row) == cols
+        and row.lstrip().startswith("|") == leading_pipe
+        and not _is_md_separator(row)
+        and not _FIXED_WIDTH_LIST_RE.match(row)
+        for row in rows[2:]
+    )
 
 
 # Fixed-width (space-aligned) command output: `ls -l`, `ps aux`, `df -h`,

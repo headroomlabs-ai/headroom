@@ -17,6 +17,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from headroom.evals.anthropic_compat import (
+    anthropic_response_text,
+    anthropic_thinking_kwargs,
+    is_sonnet_5_5,
+)
 from headroom.evals.core import (
     EvalCase,
     EvalMode,
@@ -35,7 +40,7 @@ class LLMConfig:
     """Configuration for LLM calls."""
 
     provider: Literal["anthropic", "openai", "ollama"] = "anthropic"
-    model: str = "claude-sonnet-4-20250514"
+    model: str = "claude-sonnet-5-5"
     temperature: float = 0.0  # Deterministic for reproducibility
     max_tokens: int = 1024
     headroom_proxy_url: str | None = None  # e.g. "http://localhost:8787" for full-stack eval
@@ -52,7 +57,7 @@ class BeforeAfterRunner:
 
     Example:
         ```python
-        runner = BeforeAfterRunner(llm_config=LLMConfig(model="claude-sonnet-4-20250514"))
+        runner = BeforeAfterRunner(llm_config=LLMConfig(model="claude-sonnet-5-5"))
         results = runner.run(suite)
         print(results.summary())
         ```
@@ -157,11 +162,19 @@ Question: {query}
 
 Answer:"""
 
+        # Claude Sonnet 5.5 rejects sampling parameters.
+        sampling: dict[str, Any] = (
+            {}
+            if is_sonnet_5_5(self.llm_config.model)
+            else {"temperature": self.llm_config.temperature}
+        )
         response = self._proxy_client.chat.completions.create(
             model=self.llm_config.model,
             max_tokens=self.llm_config.max_tokens,
-            temperature=self.llm_config.temperature,
             messages=[{"role": "user", "content": prompt}],
+            **sampling,
+            # Same thinking setting as the direct arm.
+            **anthropic_thinking_kwargs(self.llm_config.model),
         )
         content = response.choices[0].message.content
         return str(content) if content else ""
@@ -181,10 +194,10 @@ Answer:"""
             response = self._llm_client.messages.create(
                 model=self.llm_config.model,
                 max_tokens=self.llm_config.max_tokens,
-                temperature=self.llm_config.temperature,
                 messages=[{"role": "user", "content": prompt}],
+                **anthropic_thinking_kwargs(self.llm_config.model),
             )
-            return str(response.content[0].text)
+            return anthropic_response_text(response)
         elif self.llm_config.provider == "openai":
             response = self._llm_client.chat.completions.create(
                 model=self.llm_config.model,
@@ -318,14 +331,18 @@ Answer:"""
 
         # --- BEFORE_AFTER mode (default) ---
 
+        errors: list[str] = []
+
         # Run LLM with ORIGINAL context (direct to API, no Headroom)
         start = time.time()
         try:
             response_original = self._call_llm(case.context, case.query)
         except Exception as e:
             response_original = f"ERROR: {e}"
+            errors.append(f"original: {type(e).__name__}: {e}")
         latency_original = (time.time() - start) * 1000
 
+        compressed_failed = False
         # Run LLM with Headroom context
         # If proxy is configured: send ORIGINAL context through proxy (full stack:
         # compression + CCR + cache alignment — the real production path)
@@ -338,15 +355,18 @@ Answer:"""
                 response_compressed = self._call_llm(compressed_context, case.query)
         except Exception as e:
             response_compressed = f"ERROR: {e}"
+            errors.append(f"compressed: {type(e).__name__}: {e}")
+            compressed_failed = True
         latency_compressed = (time.time() - start) * 1000
 
         # Compute metrics
-        exact_match = compute_exact_match(response_original, response_compressed)
-        f1_score = compute_f1(response_original, response_compressed)
+        # Exception diagnostics are not answers, including failures through a proxy.
+        exact_match = not errors and compute_exact_match(response_original, response_compressed)
+        f1_score = compute_f1(response_original, response_compressed) if not errors else 0.0
 
         # Semantic similarity
         semantic_sim = None
-        if self.use_semantic_similarity:
+        if self.use_semantic_similarity and not errors:
             try:
                 semantic_sim = compute_semantic_similarity(response_original, response_compressed)
             except (ImportError, Exception):
@@ -356,13 +376,13 @@ Answer:"""
         contains_ground_truth = None
         if case.ground_truth:
             gt_lower = case.ground_truth.lower()
-            contains_ground_truth = (
+            contains_ground_truth = not compressed_failed and (
                 gt_lower in response_compressed.lower()
                 or compute_f1(response_compressed, case.ground_truth) > 0.5
             )
 
         # Determine accuracy preservation
-        accuracy_preserved = (
+        accuracy_preserved = not errors and (
             f1_score > 0.7
             or (semantic_sim is not None and semantic_sim > 0.85)
             or contains_ground_truth is True
@@ -383,6 +403,7 @@ Answer:"""
             latency_original_ms=latency_original,
             latency_compressed_ms=latency_compressed,
             accuracy_preserved=accuracy_preserved,
+            error="; ".join(errors) if errors else None,
         )
 
     def _evaluate_ground_truth(
@@ -403,17 +424,19 @@ Answer:"""
         from headroom.evals.metrics import compute_f1
 
         # Only call LLM with compressed context (half the cost)
+        error = None
         start = time.time()
         try:
             response_compressed = self._call_llm(compressed_context, case.query)
         except Exception as e:
             response_compressed = f"ERROR: {e}"
+            error = f"compressed: {type(e).__name__}: {e}"
         latency_compressed = (time.time() - start) * 1000
 
         # Use LLM-as-judge for semantic ground truth comparison
-        contains_gt = None
+        contains_gt = False if error is not None else None
         judge_score = 0.0
-        if case.ground_truth:
+        if case.ground_truth and error is None:
             try:
                 if self._judge_fn is None:
                     from headroom.evals.memory.judge import create_openai_judge
@@ -450,6 +473,7 @@ Answer:"""
             latency_original_ms=0.0,
             latency_compressed_ms=latency_compressed,
             accuracy_preserved=accuracy_preserved,
+            error=error,
         )
 
     def run(
@@ -511,7 +535,7 @@ Answer:"""
 def run_quick_eval(
     n_samples: int = 5,
     provider: Literal["anthropic", "openai", "ollama"] = "anthropic",
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5-5",
 ) -> EvalSuiteResult:
     """Run a quick evaluation with built-in samples.
 

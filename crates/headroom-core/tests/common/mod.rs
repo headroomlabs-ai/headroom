@@ -122,6 +122,31 @@ pub fn python_module_source(n: usize) -> String {
     code
 }
 
+/// A Python script the tree-sitter code compressor declines (exact
+/// passthrough), yet which the detector still classifies as `SourceCode`
+/// and which clears the 2048-byte threshold. Executable top-level code runs
+/// before the definitions, and the compressor emits declarations before
+/// top-level code, so compressing would reorder them; it keeps the original
+/// instead (`reorder_unsafe`, as the Python reference does). This is the
+/// shape that used to fall through to Kompress (#4214).
+pub fn python_script_source(n: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut code =
+        String::from("import os\nimport sys\n\nos.environ.setdefault(\"APP_MODE\", \"dev\")\n\n\n");
+    for i in 0..n {
+        let _ = write!(
+            code,
+            "def handle_{i}(request):\n    \
+             value = request.args.get(\"id\")\n    \
+             if value is None:\n        \
+             return None\n    \
+             return f\"{{value}}-{i}\"\n\n\n"
+        );
+    }
+    code
+}
+
 /// Repetitive plain prose of at least `min_bytes`, varied enough to
 /// classify as `PlainText`.
 pub fn plain_prose(min_bytes: usize) -> String {

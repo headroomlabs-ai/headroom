@@ -21,6 +21,53 @@ See [Runtime Rollouts](/docs/runtime-rollouts) for policy, provenance, and
 contributor rules.
 If Codex history disappeared after using an older wrapper, see [Recover Codex State](/docs/codex-recovery) before wrapping Codex again.
 
+## Proxy request-body admission
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `HEADROOM_REQUEST_BODY_MAX_BYTES` | `104857600` (100 MiB) | Hard whole-request ceiling, resolved at process startup. Must be a positive integer. |
+
+The ceiling applies to the complete history, not each message or text chunk.
+Declared oversized HTTP bodies are rejected before reading them; chunked bodies
+are metered as they arrive. Oversized wire bodies return HTTP 413 by default,
+before JSON parsing, image classification, tokenization, or compression.
+Decompressed gzip, deflate, Brotli, and Zstandard bodies obey the same ceiling;
+`/v1/compress` returns the same size refusal for oversized decoded bodies,
+including requests with `x-headroom-bypass: true`.
+
+The previous 100 MiB admission default is retained. Anthropic Messages,
+OpenAI Chat/Responses, Gemini generateContent, and Bedrock InvokeModel HTTP
+routes have a separate **16 MiB compression threshold**, measured on the decoded body.
+Larger admitted histories skip body normalization, image processing, memory
+injection, tokenization, and compression. Native upstreams receive the original
+decoded JSON bytes; obsolete compression headers are removed. Streaming and
+non-streaming responses retain their normal protocol.
+
+Required auth-specific wire settings still apply: ChatGPT Responses receives
+`store: false` even when the client omitted it or set it to true. This
+reserializes the body only when that setting needs rewriting; an already-valid
+body remains byte-faithful. Vertex route-forced streaming is retained even
+without a `stream` body field.
+
+Envelope/model routing currently requires one JSON parse. Configured or
+per-request translating backends still perform the necessary wire conversion,
+but do not run request-side compression. Passthrough outcomes report zero
+compression savings and use provider-reported usage when available; missing
+usage is not presented as a local token measurement.
+
+The soft threshold applies to HTTP forwarding, not explicit `/v1/compress`
+calls or WebSocket messages. Auth, routing, rate and budget gates remain in
+force. Operators can choose a different hard ceiling and restart the proxy:
+
+```bash
+HEADROOM_REQUEST_BODY_MAX_BYTES=33554432 headroom proxy
+```
+
+Neither threshold is a process-memory limit or a mechanism for cancelling
+workers already running. JSON decoding, transport buffers, protocol translation,
+and third-party ASGI middleware still require memory; bound concurrency
+separately on small hosts.
+
 ## SDK Modes (`default_mode` / `headroom_mode`)
 
 These modes apply to SDK usage via `HeadroomClient(default_mode=...)` or per-request `headroom_mode=...`. They are **not** the same as the proxy `--mode` flag.
@@ -157,23 +204,32 @@ reads this header for routing and then strips it before forwarding upstream.
 secrets. Because `x-headroom-base-url` is chosen by the *client*, those headers
 are only attached when the destination is one the operator designated:
 
-- a host in the configured provider targets (`ANTHROPIC_TARGET_API_URL`,
-  `OPENAI_TARGET_API_URL`, and the Gemini/Vertex/Cloud Code equivalents), or
-- a host listed in `HEADROOM_UPSTREAM_ALLOWED_HOSTS` (comma-separated).
+- the origin (scheme, host and port) of that provider's own target: for
+  `OPENAI_TARGET_API_HEADERS`, `OPENAI_TARGET_API_URL` or `https://api.openai.com`;
+  for `ANTHROPIC_TARGET_API_HEADERS`, `ANTHROPIC_TARGET_API_URL`, the oMLX target
+  or `https://api.anthropic.com` (the OpenAI headers never go to Anthropic's API,
+  and the reverse), or
+- an entry in `HEADROOM_UPSTREAM_ALLOWED_HOSTS` (comma-separated). A bare host
+  means `https` on port 443; write `host:port` for https on another port, or a
+  full URL such as `http://gateway.internal:4000` for plain http.
 
 A request to any other upstream is **still proxied** — it just does not carry
 your configured headers, and the proxy logs
-`upstream_extra_headers_withheld host=<host>` once per host. If you route to a
+`upstream_extra_headers_withheld host=<scheme>://<host>:<port>` once per origin. If you route to a
 gateway via this header and need your configured headers to reach it, add its
 host to `HEADROOM_UPSTREAM_ALLOWED_HOSTS`:
 
 ```bash
-export HEADROOM_UPSTREAM_ALLOWED_HOSTS="gateway.internal,api.example-gateway.ai"
+export HEADROOM_UPSTREAM_ALLOWED_HOSTS="api.example-gateway.ai,http://gateway.internal:4000"
 ```
 
-Matching is on the parsed hostname and is exact — no wildcards — so
+Matching is on the parsed origin and is exact — no wildcards — so
 `api.anthropic.com.evil.example` and `https://api.anthropic.com@evil.example`
-do not match `api.anthropic.com`.
+do not match `api.anthropic.com`, and neither do `http://api.anthropic.com` or
+`https://api.anthropic.com:8443`. If you listed a bare host and reach that
+gateway over plain http or on a non-default port, list it with that scheme and
+port instead (for example `http://gateway.internal:4000`), or your configured
+headers are no longer sent to it.
 
 #### `x-headroom-base-url` is refused when an outbound proxy is in the way
 
@@ -383,7 +439,7 @@ headroom proxy --learn --min-evidence 3
 | `HEADROOM_TOIN_PATH` | Override TOIN telemetry file location. Always wins when set. | derived from `${HEADROOM_WORKSPACE_DIR}` |
 | `HEADROOM_SUBSCRIPTION_STATE_PATH` | Override subscription tracker state file. Always wins when set. | derived from `${HEADROOM_WORKSPACE_DIR}` |
 | `HEADROOM_PERIODIC_TOIN_STATS` | Controls periodic TOIN stats logging in long-lived proxy workers. Set to `0`, `false`, `off`, or `no` to disable the 5-minute stats loop without disabling TOIN learning or request-time feedback. | `true` |
-| `HEADROOM_MEMORY_INJECTION_MODE` | Memory-context routing mode: `live_zone_tail` (default) or `disabled`. The legacy `system_prompt` mode was retired by PR-A2; supplying it raises. | `live_zone_tail` |
+| `HEADROOM_MEMORY_INJECTION_MODE` | Memory-context routing mode: `live_zone_tail` (default), `disabled`, or `tool` (auto-injection off; the agent calls memory tools explicitly). The legacy `system_prompt` mode was retired by PR-A2; supplying it raises. | `live_zone_tail` |
 | `HEADROOM_PROXY_PYTHON_FORWARDER_MODE` | Python forwarder serialization mode. `byte_faithful` (default) forwards original request bytes verbatim when no transform mutated the body and re-serializes canonically only when needed — keeps Anthropic prompt-cache hit-rate intact. `legacy_json_kwarg` is an explicit operator opt-in for emergency rollback to the historical `httpx ... json=body` behavior. NOT a fallback — only flip on explicit operator decision. | `byte_faithful` |
 | `HEADROOM_STRIP_INTERNAL_HEADERS` | Python proxy: whether to strip internal `x-headroom-*` request headers (e.g. `x-headroom-bypass`, `x-headroom-mode`, `x-headroom-user-id`, `x-headroom-stack`, `x-headroom-base-url`) before every upstream forwarder call (PR-A5, fixes P5-49). `enabled` (default) stops fingerprinting / leakage. `disabled` is an explicit operator opt-in for diagnostic shadow tracing — NOT a fallback. Inbound reads of these headers (bypass gating, memory user-id resolution) are unaffected because they read `request.headers` directly. | `enabled` |
 | `HEADROOM_PROXY_STRIP_INTERNAL_HEADERS` | Rust proxy: same policy as `HEADROOM_STRIP_INTERNAL_HEADERS` but for the Rust transparent proxy. Stripping happens inside `build_forward_request_headers` so both HTTP and WebSocket upstream calls are gated by one flag. `enabled` default; `disabled` operator opt-in for diagnostic shadow tracing. Response-side `X-Headroom-*` injection (e.g. `x-headroom-tokens-saved`) is unrelated and stays. | `enabled` |
@@ -401,13 +457,136 @@ headroom proxy --learn --min-evidence 3
 | `HEADROOM_THINKING_COMPACT` | Compact plain-text reasoning that models re-send every turn (Kimi/GLM/DeepSeek `reasoning_content` / inline `<think>`): Kompress it on warm turns, drop it on cold turns. No-op for Claude/Codex/OpenAI (encrypted reasoning). See [Cold-prefix hook](#cold-prefix-hook--reasoning-compaction). | `off` |
 | `HEADROOM_THINKING_COMPACT_KEEP_LAST` | Most-recent assistant turns whose reasoning is left intact (the active reasoning the model still uses). Only applies with `HEADROOM_THINKING_COMPACT`. | `1` |
 | `HEADROOM_COLD_RECOMPACT` | On a confirmed-cold turn (idle past the real cache TTL), recompact the whole prefix — cross-turn dedupe + superseded-read drop + lossless folds — instead of forwarding a byte-identical prefix to a dead cache. Warm turns unchanged. Pair with `HEADROOM_DEDUPE`. See [Cold-prefix hook](#cold-prefix-hook--reasoning-compaction). | `off` |
-| `HEADROOM_PREFIX_STATE_FILE` | Path where the proxy saves its prefix-cache trackers on a graceful shutdown and restores them on the next start (then deletes the file), so warm conversations replay the exact prefix the provider cached instead of re-writing it. The file holds conversation content: it is written `0600`, capped at the 256 newest conversations and 64 MB, and only trackers still inside their cache lifetime are restored, with the retrieval (CCR) entries their markers point at, so those markers resolve even with `HEADROOM_CCR_BACKEND=memory`. Not supported with multiple workers; ignored in stateless mode (neither read nor written). | -- |
+| `HEADROOM_PREFIX_STATE_FILE` | Path where the proxy saves its prefix-cache trackers as soon as it gets SIGINT or SIGTERM (so a stop that kills it before in-flight requests drain still keeps them), saves them again at the end of a graceful shutdown, and restores them on the next start (then deletes the file), so warm conversations replay the exact prefix the provider cached instead of re-writing it. The file holds conversation content: it is written `0600`, capped at the 256 newest conversations and 64 MB, and only trackers still inside their cache lifetime are restored, with the retrieval (CCR) entries their markers point at, so those markers resolve even with `HEADROOM_CCR_BACKEND=memory`. Not supported with multiple workers; ignored in stateless mode (neither read nor written). | -- |
 | `HEADROOM_DEDUPE` | Whole-conversation verbatim cross-turn dedup in the router (cache-safe, information-preserving via retrieval markers). Superseded-read drop + lossless folds run without it; this adds verbatim dedup. | `off` |
 | `HEADROOM_CACHE_TTL_LEARN` | Append per-turn cache-outcome observations (provider, model, idle, hit/miss) to `cache_ttl_observations.jsonl` for the offline `headroom-cache-ttl` learner. Observation-only (no request-behavior change); respects `HEADROOM_STATELESS`; the log is size-bounded. | `off` |
 | `HEADROOM_KOMPRESS_ENDPOINT` / `HEADROOM_KOMPRESS_ENDPOINT_TOKEN` | Offload ML compression (Kompress) to a remote endpoint instead of the local ONNX model — used by reasoning compaction and the router when set. | -- |
 | `HEADROOM_1M_MODEL` | Fallback model that `headroom wrap claude --1m` targets when neither `--model` nor `ANTHROPIC_MODEL` is set. Accepts the id with or without the `[1m]` suffix (added when absent); an explicit `--model` / `ANTHROPIC_MODEL` always wins. See [Claude 1M context window](#claude-1m-context-window-headroom-wrap-claude---1m). | `claude-opus-5` |
 
 For provider-only proxying, prefer `HEADROOM_HTTP_PROXY` over process-wide variables such as `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, or `NO_PROXY`. HTTPX reads those global variables, but Headroom also passes them through to tool executions.
+
+### HuggingFace revision pinning
+
+Headroom downloads tokenizer and ONNX artifacts from the HuggingFace Hub for the optional
+ML paths (token counting, Kompress, the image encoder, relevance embeddings). Every
+repository it ships against is pinned to an **immutable commit SHA**, both in the Python
+package and in the Rust core, so a repo whose `main` branch moves cannot silently change
+the bytes behind your token counts or compression behaviour.
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `HEADROOM_HF_PIN` | Set to `off`, `0`, `false`, or `no` to float every repository on its default branch again — for evaluating a newer upstream revision before adopting it. Any other value (including a typo) keeps pinning. | unset (pinned) |
+| `HEADROOM_HF_TOKENIZER_REVISIONS` | `repo=sha,repo=sha` pins for repositories added through `HEADROOM_HF_TOKENIZER_ALLOWLIST`. We can't choose a pin for an id we only learn about from the environment, so operator-added repos float unless named here. | unset |
+| `HEADROOM_HF_TOKENIZER_ALLOWLIST` | Comma-separated extra tokenizer repo ids that `_load_tokenizer` may fetch at all. | unset |
+
+Upgrade path: bump the SHA in `headroom/tokenizers/huggingface.py` (`_TOKENIZER_REVISIONS`)
+and `headroom/onnx_runtime.py` (`_PINNED_REVISIONS`), plus `crates/headroom-core/src/hf_pins.rs`
+for the Rust paths, then run the tests — `tests/test_hf_revision_pinning.py` and the
+`hf_pins` unit tests both fail if the three tables disagree or if a pin is not a full
+40-character SHA. There is no runtime "latest" resolution by design: a floating revision
+is the thing being fixed.
+
+Air-gapped deployments are unaffected at the fetch level — `HEADROOM_OFFLINE=1` refuses these
+downloads before any socket opens, and `from_file` / `from_files` remain network-free. What
+you must pre-provision is the *pinned* snapshot: the native proxy's cache-only reader resolves
+the repo at its pin (a commit SHA names the snapshot directory directly, and the Rust tokenizer
+loader reads `snapshots/<sha>/` even when there is no `refs/<sha>` — which is how Python's own
+cache is laid out). Seeding a different revision is a cache miss, not a silently different
+model.
+
+#### Offline upgrade path — pre-seed the SHA before you upgrade
+
+This catches deployments that were already running before pinning existed. A cache filled
+from the default branch holds an *older* snapshot under `refs/main`; after upgrading, the pin
+names a commit the cache does not have, so:
+
+1. the cache-only attempt misses,
+2. `HEADROOM_OFFLINE=1` refuses the network fallback,
+3. the loader returns `None` and token counting degrades to character estimation.
+
+It does **not** silently keep using the old vocabulary — that would defeat the pin and quietly
+change every count, which is the failure this change exists to prevent. But the fallback is
+ugly if you did not plan for it: it is logged once per process, and because the result is
+cached (`lru_cache`), the process never retries that tokenizer.
+
+So, before upgrading an air-gapped host, warm the cache at the pins *it will use*.
+`warm_kompress_model()` is the direct entry point: it loads the Kompress weights **and**
+their tokenizer synchronously, blocking until both are on disk.
+
+```bash
+# On a host with network access, into the directory you will carry across.
+# HEADROOM_OFFLINE=0 so the warm loads are allowed to fetch.
+HF_HUB_CACHE=/srv/hf-cache HEADROOM_OFFLINE=0 python - <<'PY'
+from headroom.tokenizers.huggingface import _load_tokenizer, get_tokenizer_name
+from headroom.transforms.kompress_compressor import warm_kompress_model
+
+# The model id this deployment serves.
+MODEL = "qwen2.5-7b"
+
+# 1. Kompress: chopratejas/kompress-v2-base (ONNX weights) + the
+#    answerdotai/ModernBERT-base tokenizer they were exported against.
+#    Returns False rather than raising, so check it.
+assert warm_kompress_model(device="cpu"), "Kompress warm failed; see the log"
+
+# 2. Counting: the tokenizer for the model this deployment serves. Resolve it
+#    the way the runtime does — this is the repository the loader will actually
+#    fetch, which is NOT always the string you passed in. `get_tokenizer_name`
+#    maps a bare alias through the family table, while a raw repo id can hit a
+#    shorter prefix and land on a different vocabulary.
+repo = get_tokenizer_name(MODEL)
+assert _load_tokenizer(repo) is not None, f"counting tokenizer warm failed for {repo}"
+
+print(f"kompress weights + tokenizer, and {repo}, are cached")
+PY
+```
+
+Resolve the counting repo rather than hand-writing it: `get_tokenizer_name` is the same
+function the runtime uses, so the snapshot you seed is the snapshot it asks for. Warming a
+repo id literally while the runtime resolves it elsewhere is the failure this section is
+about — the verifier would pass and counting would still fall back to estimation.
+
+`compress()` is **not** a seeding tool: whether it reaches Kompress depends on the router,
+and a short or non-prose message may never invoke it at all, leaving the weights absent. Use
+the explicit loaders above.
+
+Then verify the exact files exist before copying the cache across. `headroom
+verify-hf-cache` derives the requirement from the loader's own candidate list, so it cannot
+drift from what the loader actually accepts:
+
+```bash
+# One supported ONNX candidate is enough; the command knows which ones count.
+headroom verify-hf-cache /srv/hf-cache --model qwen2.5-7b
+```
+
+`--model` accepts the short alias (`qwen2.5-7b`) or a repo id, and checks the repository the
+runtime resolves it to — the same `get_tokenizer_name` mapping the warm step uses, so the two
+cannot disagree. `--tokenizer-repo` names a repository outright when you want that instead.
+
+The revision is resolved the same way, including an operator override from
+`HEADROOM_HF_TOKENIZER_REVISIONS`: if the override names a snapshot you have not seeded, the
+verifier reports it `MISSING` instead of passing a cache the runtime cannot load. With
+`HEADROOM_HF_PIN=off` the loader floats on `main`, so there is no fixed snapshot to verify and
+the check says so rather than reporting `OK`.
+
+It exits non-zero and prints `MISSING …` for every artifact the target host would lack. Two
+things it checks that are easy to miss:
+
+- **The Kompress pair.** At least one supported `onnx/` candidate in the pinned Kompress
+  snapshot, *and* `tokenizer.json` in the pinned ModernBERT snapshot. They are one artifact
+  pair: the export was produced against that tokenizer.
+- **The counting tokenizer for the model you actually serve** (`--model`). Seeding Kompress says
+  nothing about whether token counting for that model can load *its* tokenizer — that is the
+  estimation fallback this whole section is about.
+
+Pass `--no-kompress` on deployments that do not use Kompress, together with `--model` (or
+`--tokenizer-repo`); the flag alone checks nothing and is rejected rather than reporting OK.
+
+`models--…/snapshots/<pin>/` is the directory to look for; `refs/<pin>` is not written by Python
+and is not needed.
+
+To stay on the previously-cached bytes instead, set `HEADROOM_HF_PIN=off` on that host: it
+moves both the download and the cache lookup back to `main`, which is the deliberate escape
+hatch for running an unpinned snapshot.
 
 ### Cold-prefix hook & reasoning compaction
 

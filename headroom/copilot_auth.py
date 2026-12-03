@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from collections.abc import Mapping
@@ -157,7 +158,7 @@ def _github_host() -> str:
     configured_url = os.environ.get("GITHUB_COPILOT_API_URL", "").strip()
     if configured_url:
         hostname = _configured_url_hostname(configured_url)
-        if _is_public_copilot_api_host(hostname):
+        if is_public_copilot_api_host(hostname):
             return DEFAULT_GITHUB_HOST
         for prefix in ("copilot-api.", "api."):
             if hostname.startswith(prefix):
@@ -231,7 +232,7 @@ def _copilot_subdomain_enterprise_host(enterprise_url: str) -> str | None:
     if (
         not host
         or host in {"github.com", "www.github.com", "api.github.com"}
-        or _is_public_copilot_api_host(host)
+        or is_public_copilot_api_host(host)
     ):
         return None
     return host
@@ -361,7 +362,7 @@ def copilot_nes_base_url(model: Any, upstream_base_url: str) -> str | None:
 
     if not (isinstance(model, str) and model.startswith("copilot-nes-")):
         return None
-    if not _is_public_copilot_api_host(_url_host(upstream_base_url)):
+    if not is_public_copilot_api_host(_url_host(upstream_base_url)):
         return None
     if is_copilot_completions_host(upstream_base_url):
         return None
@@ -401,7 +402,7 @@ def copilot_completions_base_url() -> str:
     if _observed_completions_base_url:
         return _observed_completions_base_url
     configured = _configured_api_url_override()
-    if configured and not _is_public_copilot_api_host(_url_host(configured)):
+    if configured and not is_public_copilot_api_host(_url_host(configured)):
         return configured
     return DEFAULT_COMPLETIONS_PROXY_URL
 
@@ -1069,6 +1070,14 @@ def _set_header_default(headers: dict[str, str], name: str, value: str) -> None:
     headers[name] = value
 
 
+def _remove_headers(headers: dict[str, str], *names: str) -> None:
+    """Remove every case variant of the named headers in place."""
+    names_lower = {name.lower() for name in names}
+    for key in list(headers):
+        if key.lower() in names_lower:
+            del headers[key]
+
+
 def _copilot_token_exchange_headers(
     oauth_token: str, *, integration_id: str | None = None
 ) -> dict[str, str]:
@@ -1310,7 +1319,7 @@ def is_copilot_api_url(url: str | None) -> bool:
     if configured_host and host == configured_host:
         return True
     hostname = (parsed.hostname or host.split("/", 1)[0]).lower()
-    return _is_public_copilot_api_host(hostname) or _is_ghe_copilot_api_host(hostname)
+    return is_public_copilot_api_host(hostname) or _is_ghe_copilot_api_host(hostname)
 
 
 def is_copilot_upstream_url(url: str | None) -> bool:
@@ -1332,7 +1341,7 @@ def is_copilot_upstream_url(url: str | None) -> bool:
     return is_copilot_api_url(url) or is_copilot_completions_host(url)
 
 
-def _is_public_copilot_api_host(host: str) -> bool:
+def is_public_copilot_api_host(host: str) -> bool:
     """Return True for GitHub-hosted Copilot API domains."""
 
     return host == "githubcopilot.com" or host.endswith(".githubcopilot.com")
@@ -1418,8 +1427,13 @@ def is_copilot_completions_path(path: str) -> bool:
     return bool(engine) and "/" not in engine
 
 
+def _ends_in_version_segment(base_url: str) -> bool:
+    """Return whether the URL path ends in a numeric API version, such as /v4."""
+    return re.search(r"/v[0-9]+$", urlparse(base_url).path) is not None
+
+
 def build_copilot_upstream_url(base_url: str, path: str) -> str:
-    """Build an upstream URL, normalizing GitHub Copilot's non-/v1 path layout."""
+    """Build an upstream URL, respecting versioned bases and Copilot's path layout."""
 
     normalized_base = base_url.rstrip("/")
     normalized_path = path if path.startswith("/") else f"/{path}"
@@ -1447,6 +1461,11 @@ def build_copilot_upstream_url(base_url: str, path: str) -> str:
             normalized_path = normalized_path[3:]
     else:
         reset_request_routed_to_copilot()
+        # Custom OpenAI-compatible bases can already carry a vendor API version.
+        # Checked only here: a Copilot override such as GITHUB_COPILOT_API_URL may
+        # end in /vN, and its native paths above must reach it unchanged.
+        if _ends_in_version_segment(normalized_base) and normalized_path.startswith("/v1/"):
+            normalized_path = normalized_path[3:]
     return f"{normalized_base}{normalized_path}"
 
 
@@ -1695,7 +1714,7 @@ def _is_forwardable_copilot_bearer_token(token: str) -> bool:
 def _token_kind(token: str) -> str:
     """Return a non-sensitive label for the token type, safe to log."""
     t = token.strip()
-    for prefix in ("tid_", "gho_", "ghs_", "ghp_", "github_pat_"):
+    for prefix in ("tid_", "ghu_", "gho_", "ghs_", "ghp_", "github_pat_"):
         if t.startswith(prefix):
             return prefix + "***"
     return "unknown" if t else "empty"
@@ -1715,6 +1734,68 @@ def _is_managed_copilot_seeded_bearer(token: str) -> bool:
     )
 
 
+_WEBSOCKET_SCHEME = {"https": "wss", "http": "ws"}
+_DEFAULT_PORTS = {"http": 80, "ws": 80, "https": 443, "wss": 443}
+
+
+def _origin_key(parsed: Any) -> tuple[str, str, int] | None:
+    """(scheme, hostname, effective port) of a parsed URL, None when it has none."""
+
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+    elif port == 0:
+        return None  # an explicit port 0 is never the default port
+    if not parsed.hostname or port is None:
+        return None
+    return scheme, parsed.hostname.lower(), port
+
+
+def _is_trusted_copilot_origin(url: str) -> bool:
+    """Return True when the operator's Copilot credential may be sent to *url*.
+
+    ``is_copilot_upstream_url`` answers by host only, so ``http://`` and a
+    non-default port on a Copilot host also matched. A client can name its own
+    upstream (``x-headroom-base-url``), which would send the credential in
+    cleartext. A host the operator configured keeps whatever scheme and port
+    they chose; GitHub's public and enterprise hosts need ``https``/``wss`` on
+    the default port. A scheme-less value is accepted as before.
+    """
+
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if not scheme:
+        return True
+    configured = (
+        _configured_api_url(),
+        os.environ.get("GITHUB_COPILOT_PROXY_URL", "").strip(),
+        copilot_completions_base_url(),
+    )
+    origins: set[tuple[str, str, int]] = set()
+    for value in configured:
+        if not value:
+            continue
+        key = _origin_key(urlparse(value))
+        if key is None:
+            continue
+        origins.add(key)
+        # The WebSocket handler derives wss:// from https:// and ws:// from http://.
+        if key[0] in _WEBSOCKET_SCHEME:
+            origins.add((_WEBSOCKET_SCHEME[key[0]], key[1], key[2]))
+    # Compare by effective port: ``:80`` and no port are the same http origin.
+    if _origin_key(parsed) in origins:
+        return True
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return scheme in {"https", "wss"} and port in (None, 443)
+
+
 async def apply_copilot_api_auth(headers: dict[str, str], *, url: str) -> dict[str, str]:
     """Apply Copilot auth headers for GitHub Copilot API requests."""
     resolved = dict(headers)
@@ -1725,6 +1806,36 @@ async def apply_copilot_api_auth(headers: dict[str, str], *, url: str) -> dict[s
     if not is_copilot_upstream_url(url):
         return resolved
 
+    incoming_auth = next((v for k, v in resolved.items() if k.lower() == "authorization"), None)
+    scheme, _, raw_token = incoming_auth.partition(" ") if incoming_auth else ("", "", "")
+    # Inline completions accept the editor's own OAuth credential. Keep its
+    # account and integration metadata rather than substituting the operator's
+    # seat or adding chat-specific defaults (#3352).
+    if (
+        scheme.lower() == "bearer"
+        and raw_token.startswith("ghu_")
+        and is_copilot_completions_host(url)
+        and not _is_managed_copilot_seeded_bearer(raw_token)
+    ):
+        upstream = urlparse(url)
+        base = urlparse(copilot_completions_base_url())
+        path = upstream.path
+        prefix = base.path.rstrip("/")
+        if (
+            prefix
+            and upstream.scheme == base.scheme
+            and upstream.netloc.lower() == base.netloc.lower()
+            and path.startswith(prefix + "/")
+        ):
+            path = path[len(prefix) :]
+        if is_copilot_completions_path(path):
+            logger.info(
+                "apply_copilot_api_auth: passing through inline editor token kind=%s",
+                _token_kind(raw_token),
+            )
+            _remove_headers(resolved, "x-api-key")
+            return resolved
+
     # Read the CLIENT's integration ID before any default is applied, so the
     # credential we mint below can be bound to the surface that actually made
     # the call rather than to whatever this proxy happens to default to.
@@ -1734,9 +1845,7 @@ async def apply_copilot_api_auth(headers: dict[str, str], *, url: str) -> dict[s
     for name, value in _copilot_chat_header_defaults(integration_id).items():
         _set_header_default(resolved, name, value)
 
-    incoming_auth = next((v for k, v in resolved.items() if k.lower() == "authorization"), None)
     if incoming_auth:
-        scheme, _, raw_token = incoming_auth.partition(" ")
         if (
             scheme.lower() == "bearer"
             and raw_token
@@ -1752,19 +1861,31 @@ async def apply_copilot_api_auth(headers: dict[str, str], *, url: str) -> dict[s
                     "apply_copilot_api_auth: passing through client token kind=%s",
                     _token_kind(raw_token),
                 )
-                for key in list(resolved):
-                    if key.lower() == "x-api-key":
-                        resolved.pop(key)
+                _remove_headers(resolved, "x-api-key")
                 return resolved
         logger.info(
             "apply_copilot_api_auth: incoming token not suitable (kind=%s), will replace",
             _token_kind(raw_token) if raw_token else "none",
         )
 
+    # The operator's own credential goes only to a trusted origin; a client's own
+    # token was handled (and returned) above.
+    if not _is_trusted_copilot_origin(url):
+        parsed_url = urlparse(url)
+        logger.warning(
+            "apply_copilot_api_auth: not minting a credential for untrusted origin scheme=%s host=%s",
+            parsed_url.scheme,
+            parsed_url.hostname,
+        )
+        _remove_headers(resolved, "x-api-key")
+        # A managed seeded bearer IS the operator's token (the wrapper seeds the
+        # client with it); it must not travel to an origin we would not mint for.
+        if raw_token and _is_managed_copilot_seeded_bearer(raw_token):
+            _remove_headers(resolved, "authorization")
+        return resolved
+
     token = await get_copilot_token_provider().get_api_token(integration_id=integration_id)
-    for key in list(resolved):
-        if key.lower() in {"authorization", "x-api-key"}:
-            resolved.pop(key)
+    _remove_headers(resolved, "authorization", "x-api-key")
     resolved["Authorization"] = f"Bearer {token.token}"
     # The credential and the integration ID must leave together. Until now the
     # ID was applied with set-default semantics BEFORE this branch was chosen,

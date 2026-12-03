@@ -99,6 +99,8 @@ Session compression statistics.
 
 Sub-agent stats are aggregated via a shared stats file at `~/.headroom/session_stats.jsonl`.
 
+Set `HEADROOM_MCP_STATS=off` in the server's environment to hide this tool, for example when your host already shows savings in its own UI.
+
 ## CLI commands
 
 ```bash
@@ -159,6 +161,8 @@ For multiple proxy instances, register one stdio MCP server per proxy URL:
 
 If you need Streamable HTTP instead of stdio, run `headroom mcp serve --transport http` and point your MCP host at that endpoint. The default path is `/mcp`, and the default port is `8788`.
 
+The HTTP transport only answers requests whose `Host` header names the address it is bound to (`127.0.0.1`, `localhost` or `[::1]` with the bound port for a loopback or `0.0.0.0` bind), and refuses browser requests from any other origin. If clients reach it through another name, such as a hostname or a reverse proxy, list them in `HEADROOM_MCP_ALLOWED_HOSTS` (comma-separated) exactly as clients send them in `Host`: `name:port`, or just `name` when the port is the scheme default (80 or 443, e.g. behind a TLS reverse proxy).
+
 Do not assume that a running proxy exposes an HTTP MCP endpoint at `/mcp`. The proxy serves its own API; it does not automatically provide the MCP HTTP transport.
 
 ### `command: "headroom"` fails to start
@@ -192,6 +196,8 @@ For user-managed Serena drift, run `headroom mcp reconcile` to inspect the curre
 ### MCP only (no proxy)
 
 The LLM calls `headroom_compress` on demand. Compression happens locally in the MCP process. Originals are stored in a local `CompressionStore` with 1-hour TTL.
+
+This setup also works with Claude Code's [Code Mode](https://code.claude.com/docs/en/code-mode), which Claude Code does not offer through a proxy. In Code Mode, Claude's JavaScript can pass a command's output to `headroom_compress` and fetch it back with `headroom_retrieve`, so the raw output does not have to go through the model first. See [Code Mode unavailable when routed through Headroom](/docs/troubleshooting#code-mode-unavailable-when-routed-through-headroom).
 
 ### MCP + Proxy (full setup)
 

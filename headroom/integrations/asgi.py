@@ -114,9 +114,14 @@ class CompressionMiddleware(CompressBackend):
         # Read the full body
         while True:
             msg = await buffering_receive()
-            if msg.get("type") == "http.request":
-                if not msg.get("more_body", False):
-                    break
+            # After a disconnect the server answers every receive() with
+            # http.disconnect at once, so looping on it would spin forever
+            # without yielding. Anything but more body means nobody is left
+            # to answer; stop here.
+            if msg["type"] != "http.request":
+                return
+            if not msg.get("more_body", False):
+                break
 
         full_body = b"".join(body_chunks)
 
@@ -138,6 +143,14 @@ class CompressionMiddleware(CompressBackend):
                 if result and result.get("tokens_saved", 0) > 0 and "messages" in result:
                     body_json["messages"] = result["messages"]
                     full_body = json.dumps(body_json).encode("utf-8")
+                    content_length = str(len(full_body)).encode("ascii")
+                    scope = {
+                        **scope,
+                        "headers": [
+                            (name, content_length if name.lower() == b"content-length" else value)
+                            for name, value in scope.get("headers", [])
+                        ],
+                    }
                     tokens_saved = result["tokens_saved"]
                     tokens_before = result.get("tokens_before", 0)
                     tokens_after = result.get("tokens_after", 0)

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from headroom import paths as _paths
+from headroom.offline import pin_litellm_cost_map_local
 from headroom.pricing.litellm_pricing import resolve_litellm_model
 
 log = logging.getLogger(__name__)
@@ -36,8 +37,12 @@ DEFAULT_SLOW_OPTIMIZATION_MS = 500.0
 _PERF_LOG_FILE_RE = re.compile(r"proxy(?:-\d+){0,2}\.log(?:\.\d+)?$")
 
 # Matches: 2026-03-07 13:38:31,009 - headroom.proxy - INFO - [hr_...] PERF model=... ...
+# Anchored on the record header so "PERF" must open the message: a record whose
+# message merely quotes "[id] PERF ..." (a client value, an upstream error) is
+# not a PERF record and must not book savings.
 _PERF_RE = re.compile(
-    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+) .* \[(?P<rid>[^\]]+)\] PERF (?P<kv>.+)$"
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+) - [\w.]+ - [A-Z]+ - "
+    r"\[(?P<rid>[^\]]+)\] PERF (?P<kv>.+)$"
 )
 
 # Matches: content_router: 51 msgs — ...
@@ -74,6 +79,7 @@ _STAGE_TIMINGS_RE = re.compile(
 # directly instead of maintaining our own pricing tables.
 
 try:
+    pin_litellm_cost_map_local()
     import litellm as _litellm
 
     _LITELLM_AVAILABLE = True
@@ -99,9 +105,12 @@ def _parse_kv(kv_str: str) -> dict[str, str]:
     Everything after ``transforms=`` is captured as a single value.
     """
     result: dict[str, str] = {}
-    # Handle transforms= specially since its value contains spaces
-    if "transforms=" in kv_str:
-        before, transforms_val = kv_str.split("transforms=", 1)
+    # Handle transforms= specially since its value contains spaces. Match it
+    # only as a field of its own (after a space), never inside another value:
+    # "model=transforms=x" must not shift every later field.
+    padded = f" {kv_str}"
+    if " transforms=" in padded:
+        before, transforms_val = padded.split(" transforms=", 1)
         transform_parts: list[str] = []
         for part in transforms_val.split():
             if "=" in part:
@@ -222,6 +231,7 @@ class PerfReport:
     oldest_kept_ts: str | None = None
     newest_kept_ts: str | None = None
     records_filtered_out: int = 0
+    records_malformed: int = 0
     # True when no time cutoff was applied (--hours 0, or a value so large it
     # overflows datetime arithmetic). The header says "all data" instead of a
     # misleading "last 0h".
@@ -384,9 +394,8 @@ def parse_log_files(last_n_hours: float = 168.0) -> PerfReport:
                         if not _within_window(ts):
                             report.records_filtered_out += 1
                             continue
-                        _track_window(ts)
-                        report.perf_records.append(
-                            PerfRecord(
+                        try:
+                            record = PerfRecord(
                                 timestamp=ts,
                                 request_id=m.group("rid"),
                                 model=kv.get("model", ""),
@@ -409,7 +418,13 @@ def parse_log_files(last_n_hours: float = 168.0) -> PerfReport:
                                 from_response_cache=kv.get("cached", "0") == "1",
                                 stages=stages_by_rid.get(m.group("rid"), {}),
                             )
-                        )
+                        except ValueError:
+                            # A non-numeric field is not a PERF line Headroom wrote
+                            # (e.g. text a client put into a logged model id).
+                            report.records_malformed += 1
+                            continue
+                        _track_window(ts)
+                        report.perf_records.append(record)
                         continue
 
                     # content_router summary lines
@@ -541,6 +556,11 @@ def format_report(report: PerfReport) -> str:
             lines.append(
                 f"Records outside window:  {report.records_filtered_out:,} "
                 "(filtered out — increase --hours to include them)"
+            )
+        if report.records_malformed > 0:
+            lines.append(
+                f"Malformed PERF lines:    {report.records_malformed:,} "
+                "(skipped — a numeric field did not parse)"
             )
     lines.append("")
 
@@ -1398,6 +1418,7 @@ def build_perf_summary(report: PerfReport) -> dict:
             "newest": report.newest_kept_ts,
         },
         "records_filtered_out": report.records_filtered_out,
+        "records_malformed": report.records_malformed,
         "total_requests": len(records),
         "total_tokens_before": total_before,
         "total_tokens_after": total_after,

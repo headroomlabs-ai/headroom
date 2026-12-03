@@ -8,8 +8,8 @@ a request.
 Three storage modes:
 
 * ``PROJECT`` (default): one DB per resolved project. The project is
-  identified from request headers (explicit) or by parsing a Claude
-  Code / Codex ``<env>`` block for the working directory.
+  identified from explicit request signals or client working-directory
+  context, including Claude Code / Codex ``<env>`` and pi ``<cwd>`` blocks.
 * ``USER``: one DB per ``x-headroom-user-id`` (no project axis).
 * ``GLOBAL``: a single DB shared across everything. Matches the pre-fix
   behaviour and is preserved so users can still reach memories written
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 # Known prefixes that mark a working-directory line inside a client's
 # ``<env>`` / ``<environment>`` system-prompt block. Ordered so that the
 # most specific / most recent client format is tried first. Matched with
-# literal ``str.find`` — no regex.
+# literal line-start checks after trimming — no regex.
 _CWD_PREFIXES: tuple[str, ...] = (
     "Primary working directory:",  # Claude Code (current)
     "Working directory:",  # Claude Code (older) / Codex
@@ -91,7 +91,7 @@ class ResolvedScope:
     """
 
     mode: MemoryStorageMode
-    db_path: Path
+    db_path: Path | None
     display_name: str  # human-readable label, e.g. project basename
     project_key: str | None  # stable hash, None for USER/GLOBAL
 
@@ -177,13 +177,15 @@ class ProjectResolver:
             if ident is not None:
                 return ident
 
-        # Tier 3: CLI-level override of the project root.
+        # Tier 3: CLI-level override of the project root. A native filesystem
+        # path: leading and trailing spaces are part of the directory name,
+        # so this tier does not strip them (#4173).
         if ctx.project_root_override:
-            ident = self._identity_from_cwd(ctx.project_root_override)
+            ident = self._identity_from_cwd(ctx.project_root_override, preserve_whitespace=True)
             if ident is not None:
                 return ident
 
-        # Tier 4: parse the system prompt for a ``<env>`` cwd line.
+        # Tier 4: parse client working-directory context from the system prompt.
         sys_cwd = self._extract_cwd_from_system_prompt(ctx.system_prompt)
         if sys_cwd:
             ident = self._identity_from_cwd(sys_cwd)
@@ -207,24 +209,37 @@ class ProjectResolver:
         return None
 
     @classmethod
-    def _extract_cwd_from_system_prompt(cls, system_prompt: str) -> str | None:
+    def _extract_cwd_from_system_prompt(
+        cls, system_prompt: str, *, allow_cwd_block: bool = True
+    ) -> str | None:
         if not system_prompt:
             return None
         for prefix in _CWD_PREFIXES:
-            idx = system_prompt.find(prefix)
-            if idx < 0:
-                continue
-            start = idx + len(prefix)
-            end = system_prompt.find("\n", start)
-            chunk = system_prompt[start:] if end < 0 else system_prompt[start:end]
-            chunk = chunk.strip()
-            if chunk:
-                return chunk
+            for raw_line in system_prompt.split("\n"):
+                line = raw_line.strip()
+                if line.startswith("-"):
+                    line = line[1:].lstrip()
+                if not line.startswith(prefix):
+                    continue
+                chunk = line[len(prefix) :].strip()
+                if chunk:
+                    return chunk
+        if allow_cwd_block:
+            block_start = system_prompt.find("<cwd>")
+            if block_start >= 0:
+                block_start += len("<cwd>")
+                block_end = system_prompt.find("</cwd>", block_start)
+                if block_end >= 0:
+                    return system_prompt[block_start:block_end].strip() or None
         return None
 
     @classmethod
     def _identity_from_cwd(
-        cls, raw_cwd: str, *, percent_encoded: bool = False
+        cls,
+        raw_cwd: str,
+        *,
+        percent_encoded: bool = False,
+        preserve_whitespace: bool = False,
     ) -> tuple[str, str] | None:
         # ``percent_encoded`` is set only for the ``x-headroom-cwd`` header,
         # which the wrapper percent-encodes so non-ASCII paths stay valid HTTP
@@ -234,7 +249,20 @@ class ProjectResolver:
         # decoding it would fold genuinely distinct directories together: a
         # real ``/work/acme%2Fapi`` would collapse onto ``/work/acme/api`` and
         # share its store. Decode at the boundary that encodes, nowhere else.
-        cwd = unquote(raw_cwd.strip()) if percent_encoded else raw_cwd.strip()
+        # Strip-before-``unquote`` stays for that header so ``%20`` and a
+        # literal space stay distinct (#3597).
+        #
+        # ``preserve_whitespace`` is set only for the operator
+        # ``project_root_override``. That value is a native filesystem path:
+        # leading and trailing spaces are part of the directory name, not
+        # whitespace-delimited client metadata. Header values and system-prompt
+        # cwd lines still strip on purpose.
+        if percent_encoded:
+            cwd = unquote(raw_cwd.strip())
+        elif preserve_whitespace:
+            cwd = raw_cwd
+        else:
+            cwd = raw_cwd.strip()
         if not cwd:
             return None
         # Normalise so symlinked / trailing-slash variants collapse to
@@ -248,9 +276,21 @@ class ProjectResolver:
         except (OSError, ValueError):
             normalised = cwd
         normalised = normalised.rstrip(os.sep) or os.sep
+        # A path with no UTF-8 form cannot be hashed without a lossy encoding
+        # that could merge distinct directories onto one store. It reaches
+        # here either from the input (an unpaired surrogate, e.g. a
+        # JSON-decoded ``\ud800`` escape) or from ``realpath`` following a
+        # symlink to a non-UTF-8 filename, which POSIX returns as
+        # ``\udcXX`` surrogate escapes. Check after normalising so both are
+        # covered, and treat the cwd as unusable: resolution falls through to
+        # the next tier, or fails closed, instead of raising (#4162).
+        try:
+            encoded = normalised.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
         basename = os.path.basename(normalised) or "root"
         safe_basename = cls._sanitize_basename(basename) or "project"
-        digest = hashlib.sha256(normalised.encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(encoded).hexdigest()[:16]
         key = f"{safe_basename}-{digest}"
         return key, basename
 
@@ -292,12 +332,19 @@ class BackendRouter:
         self._backends: OrderedDict[Path, LocalBackend] = OrderedDict()
         self._lock = threading.Lock()
 
-    def backend_for(self, ctx: RequestContext) -> tuple[LocalBackend, ResolvedScope]:
+    def backend_for(self, ctx: RequestContext) -> tuple[LocalBackend | None, ResolvedScope]:
         """Return the backend + scope metadata to use for this request."""
 
         scope = self._resolve_scope(ctx)
+        if scope.db_path is None:
+            return None, scope
         backend = self._get_or_create_backend(scope.db_path)
         return backend, scope
+
+    def scope_for(self, ctx: RequestContext) -> ResolvedScope:
+        """Resolve request scope without acquiring or creating a backend."""
+
+        return self._resolve_scope(ctx)
 
     def _resolve_scope(self, ctx: RequestContext) -> ResolvedScope:
         mode = self._config.mode
@@ -351,7 +398,7 @@ class BackendRouter:
                 )
                 return ResolvedScope(
                     mode=MemoryStorageMode.PROJECT,
-                    db_path=self._config.global_db_path,  # Unused — caller checks project_key.
+                    db_path=None,
                     display_name="unresolved (no memory)",
                     project_key=None,
                 )
@@ -472,16 +519,20 @@ def _first_user_text_with_cwd(messages: list[Any]) -> str:
 
     Claude Code 2.x sends its ``<env>`` block as an ``isMeta`` *user*
     message rather than inside ``system`` (#3595), and Trae puts it in a
-    user reminder (#1737). Only text that actually contains one of
-    ``_CWD_PREFIXES`` is returned, so ordinary user content never leaks
-    into the system prompt.
+    user reminder (#1737). Only usable legacy cwd lines enable this
+    fallback; pi cwd blocks are recognized in system context, not
+    ordinary user text.
     """
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
         content = msg.get("content")
         user_text = content if isinstance(content, str) else _text_from_blocks(content)
-        if user_text and any(prefix in user_text for prefix in _CWD_PREFIXES):
+        if (
+            user_text
+            and ProjectResolver._extract_cwd_from_system_prompt(user_text, allow_cwd_block=False)
+            is not None
+        ):
             return user_text
     return ""
 
@@ -520,7 +571,7 @@ def extract_system_prompt(body: Mapping[str, Any]) -> str:
         # redirect this request at another project's memory store by pasting
         # its own ``cwd:`` line.
         trusted = "\n".join(parts)
-        if not any(prefix in trusted for prefix in _CWD_PREFIXES):
+        if ProjectResolver._extract_cwd_from_system_prompt(trusted) is None:
             cwd_text = _first_user_text_with_cwd(messages)
             if cwd_text:
                 parts.append(cwd_text)

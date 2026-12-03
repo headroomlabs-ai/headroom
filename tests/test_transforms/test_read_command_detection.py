@@ -7,9 +7,18 @@ the first program was inspected, so `wc -l a.py && sed -n '1,60p' a.py` was
 classified as a `wc` run and the file content was word-dropped by Kompress.
 """
 
+import json
+
 import pytest
 
-from headroom.transforms.content_router import _is_read_command
+from headroom.tokenizers.estimator import EstimatingTokenCounter
+from headroom.transforms.content_router import (
+    ContentRouter,
+    ContentRouterConfig,
+    _is_read_command,
+    _join_shell_line_continuations,
+    _read_output_should_be_protected,
+)
 
 
 @pytest.mark.parametrize(
@@ -19,9 +28,29 @@ from headroom.transforms.content_router import _is_read_command
         "head -80 foo.py",
         "tail -n 50 foo.py",
         "sed -n '1,60p' foo.py",
+        "sed -ne '1,60p' foo.py",
+        "sed -En '1,60p' foo.py",
+        "sed --quiet '1,60p' foo.py",
+        "sed --silent '1,60p' foo.py",
+        "sed --quiet --expression='1,60p' foo.py",
+        "timeout 30 sed -ne '1,60p' foo.py",
+        "sed -n --follow-symlinks '1,60p' foo.py",
+        "sed -a -n '1,60p' foo.py",  # BSD sed.
+        "sed -n -e '1,60p' foo.py -l",  # BSD line buffering (no argument).
+        "sed -l -n '1,60p' foo.py",
+        "sed -ln '1,60p' foo.py",
+        "sed -l 80 -n '1,60p' foo.py",  # GNU line length takes an argument.
+        "sed -nl80 '1,60p' foo.py",
         "cd /repo && cat foo.py",
         "sudo cat foo.py",
         "rtk cat foo.py",
+        "git show HEAD:src/foo.py",
+        "git --no-pager show HEAD:src/foo.py | cat -n",
+        "git show 'release:src/file name.py'",
+        "git show --no-color HEAD:src/foo.py",
+        "git show HEAD:src/foo.py --",
+        "git show :0:src/foo.py",
+        "git show 'main@{12:00}:src/foo.py'",
         'bash -lc "cat foo.py"',
         # The `-c` argument is not the first token after the shell.
         'bash --norc -lc "cat foo.py"',
@@ -67,6 +96,9 @@ def test_chained_reads_are_detected(command: str) -> None:
         # A pipeline stage consumes the previous stage's output, not a file:
         # `head` here truncates grep output, it does not read bar.py.
         "grep -n x foo.py | head -40",
+        "grep -n x foo.py |\ncat",
+        "printf 'derived output\\n' | # explanation\ncat",
+        "printf 'derived output\\n' |& # explanation\ncat",
         # Writes are never reads.
         "cat > foo.py",
         # The write lives in the read segment itself — a pipeline is one segment,
@@ -75,8 +107,27 @@ def test_chained_reads_are_detected(command: str) -> None:
         "cat foo.py > copy.py && echo done",
         "sed -n '1,60p' foo.py >> out.txt",
         "sed 's/a/b/' foo.py",
+        "sed -n1,60p foo.py",  # Invalid: a script cannot be attached to -n.
+        "sed -ni '1,60p' foo.py",
+        "sed -n -i '1,60p' foo.py",
+        "sed -n -I .bak '1,60p' foo.py",  # BSD in-place editing.
+        "sed -n -I '' '1,60p' foo.py",
+        "sed -n -l -i '' '1,60p' foo.py",  # BSD -l must not hide in-place flags.
+        "sed -n -l -I .bak '1,60p' foo.py",
+        "sed -in '1,60p' foo.py",
+        "sed --quiet --in-place '1,60p' foo.py",
+        "sed --quiet --in-place=.bak '1,60p' foo.py",
+        "sed -e 's/a/ -n /' foo.py",  # Script text is not a quiet option.
+        "sed -e ' -n ' foo.py",
+        "sed -- -n foo.py",  # Option parsing ends at --.
         # Lockfiles are regenerated, never byte-patched.
         "cat uv.lock",
+        "git show HEAD:uv.lock",
+        "git show :0:uv.lock",
+        "git show 'main@{12:00}:uv.lock'",
+        "git show HEAD -- src/foo.py",  # A patch, not the file's contents.
+        "git show HEAD:src/foo.py -- src/bar.py",
+        "git show HEAD:src/foo.py > copy.py",
         # `-n` from a sibling segment must not qualify a bare `sed`.
         "sed 's/a/b/' foo.py && ls -n",
         # A segment that is only an env assignment resolves to no program.
@@ -90,8 +141,262 @@ def test_non_reads_are_not_detected(command: str) -> None:
     assert _is_read_command(command) is False
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git show HEAD:src/foo.py\nwc -l src/foo.py",
+        "wc -l src/foo.py\ngit show HEAD:src/foo.py",
+        'bash -lc "git show HEAD:src/foo.py\nprintf done"',
+        'bash -lc "printf start\ngit show HEAD:src/foo.py"',
+        "git show HEAD:src/foo.py |\ncat -n",
+        "git show HEAD:src/foo.py | # line numbers\ncat -n",
+    ],
+)
+def test_git_reads_in_multiline_commands_are_detected(command: str) -> None:
+    assert _is_read_command(command) is True
+
+
+@pytest.mark.parametrize("script", ["cat README.md", "git show HEAD:README.md"])
+def test_shell_wrapper_reads_after_line_continuation(script: str) -> None:
+    command = f'bash \\\n-lc "{script}"'
+    assert _is_read_command(command) is True
+
+
+def test_shell_wrapper_line_continuation_joins_option_characters() -> None:
+    command = 'bash -l\\\nc "git show HEAD:README.md"'
+    assert _is_read_command(command) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git show \\\n  --no-color HEAD:README.md",
+        'bash\\\n  -c "git show HEAD:README.md"',
+    ],
+)
+def test_line_continuations_before_read_options(command: str) -> None:
+    assert _is_read_command(command) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "protected"),
+    [
+        ("""bash -lc 'cat "$1"' _ uv.lock""", False),
+        ("""bash -lc 'cat "$1"' _ uv.lock # dependency lock""", False),
+        ("""env FOO=1 bash -lc 'cat "$1"' _ uv.lock""", False),
+        ("""timeout 2 env FOO=1 bash -lc 'cat "$1"' _ uv.lock""", False),
+        ('''bash -lc 'cat -- "${2}"' _ notes.txt "deps/poetry.lock"''', False),
+        ("""bash -lc 'cat "$1"' _ README.md uv.lock""", True),
+        ("""bash -lc 'cat "$1" README.md' _ uv.lock""", True),
+        ("""bash -lc "cat '\\$1'" _ uv.lock""", True),
+        ("""bash -lc 'cat "$2"' _ $MAYBE_PATH uv.lock README.md""", True),
+        ("""bash -lc 'cat "$2"' _ *.py uv.lock""", True),
+        ('bash -lc "cat \\"$1\\"" _ uv.lock', True),
+        ("""bash helper.sh bash -lc 'cat "$1"' _ uv.lock""", True),
+        ("""xargs -Iuv.lock -afiles.txt bash -lc 'cat "$1"' _ uv.lock""", True),
+    ],
+)
+def test_shell_positional_file_read(command: str, protected: bool) -> None:
+    assert _is_read_command(command) is protected
+
+
+def test_double_quoted_shell_script_line_continuation_joins_path() -> None:
+    command = 'bash -lc "git show HEAD:READ\\\nME.md"'
+    assert _is_read_command(command, git_tree_operand="HEAD:README.md") is True
+
+
+@pytest.mark.parametrize("command", ["'literal \\\n newline'", "escaped \\\\\n newline"])
+def test_shell_line_continuation_preserves_literal_pairs(command: str) -> None:
+    assert _join_shell_line_continuations(command) == command
+
+
+@pytest.mark.parametrize("command", ["git show HEAD:src", "git show HEAD:src\n# List paths"])
+def test_git_tree_listing_is_not_protected(command: str) -> None:
+    assert not _read_output_should_be_protected(
+        "tree HEAD:src\n\napp.py\nmodels/\n", command=command
+    )
+
+
+def test_git_tree_listing_inside_codex_command_output_is_not_protected() -> None:
+    output = (
+        "Chunk ID: af81b2\nWall time: 0.20 seconds\nProcess exited with code 0\n"
+        "Original token count: 19\nOutput:\ntree HEAD:src\n\nmain.py\nutils/\n"
+    )
+    assert not _read_output_should_be_protected(output, command="git show HEAD:src")
+    assert _read_output_should_be_protected(output, command="git show HEAD:notes.txt")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes.txt",
+        "git show HEAD:notes.txt",
+        "git show HEAD:src; cat notes.txt",
+        "git show HEAD:src | cat - notes.txt",
+    ],
+)
+def test_file_can_start_with_a_git_tree_header(command: str) -> None:
+    assert _read_output_should_be_protected(
+        "tree HEAD:src\n\nKeep this note unchanged.\n", command=command
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # Shell operators inside a quoted sed script are part of the argument (#4478).
+        ("sed -n '/x >/p' foo.py", True),
+        ("sed -n '/x >> y/p' foo.py", True),
+        ('sed -n "/a > b/p" foo.py', True),
+        ("sed -n '/a|b/p' foo.py", True),
+        ("sed -n '/a;b/p' foo.py", True),
+        ("sed -n '/a && b/p' foo.py", True),
+        ("sed -n '/ tee /p' foo.py", True),
+        ("cat 'a > b.py'", True),
+        # An escaped operator is a literal argument too.
+        (r"cat foo.py \> out", True),
+        # Real operators next to a quoted script still count.
+        ("sed -n '/x >/p' foo.py > out.txt", False),
+        ("sed -n '/a|b/p' foo.py | tee out.txt", False),
+        ("sed -n '/a;b/p' foo.py; echo done", True),
+        ("echo '>' && sed 's/a/b/' foo.py", False),
+        # The -c argument of a shell is quoted at the outer level; the inner
+        # command is checked on its own.
+        ('bash -lc "cat foo.py > copy.py"', False),
+        ('bash -lc "cat foo.py | tee copy.py"', False),
+        ('bash -lc "cat foo.py"', True),
+        # A backslash-newline is a line continuation: the write on the next line
+        # still counts (review of #4646).
+        ("cat foo.py \\\n> copy.py", False),
+        ("cat foo.py \\\n>> copy.py", False),
+        ("cat foo.py | \\\ntee copy.py", False),
+        ("sed -n '/x >/p' foo.py \\\n> out.txt", False),
+        ("sed -n '1,60p' \\\nfoo.py", True),
+        # A comment ends at the newline; its quote marks do not open a quote that
+        # would hide the next line's separators (review of #4646).
+        ('echo start # " unclosed in comment\nls; cat foo.py', True),
+        ("echo ok # author's note\ntrue; cat foo.py", True),
+        ("cat foo.py # > not a redirect", True),
+        # A hash inside a word is not a comment.
+        ("cat foo#bar.py > out.txt", False),
+    ],
+)
+def test_quoted_shell_operators_are_arguments(command: str, expected: bool) -> None:
+    assert _is_read_command(command) is expected
+
+
 def test_heredoc_body_is_not_split_into_a_bogus_read() -> None:
     """A `;` inside a heredoc body must not produce a segment that looks like a
     read — the command as a whole writes a file."""
     command = "cat > foo.py <<EOF\nprint(1); head -5 bar.py\nEOF"
     assert _is_read_command(command) is False
+
+
+@pytest.mark.parametrize("flag", ["-n", "-ne", "-En", "--quiet", "--silent"])
+@pytest.mark.parametrize("comment", ["", " # avoid -i here", " # --unknown", " # author's note"])
+def test_quiet_sed_output_reaches_read_protection(flag: str, comment: str, monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    monkeypatch.setenv("HEADROOM_SHELL_RESULT_MIN_CHARS", "2000")
+    # Sixty source lines exceed the small-shell shortcut and reach read protection.
+    content = "".join(
+        f"def compute_{i}(value):\n"
+        "    return value * 2  # Preserve this source exactly for a later patch.\n"
+        for i in range(30)
+    )
+    assert len(content) >= 2000
+    messages = [
+        {"role": "user", "content": "Read the module."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "read-1",
+                    "type": "function",
+                    "function": {
+                        "name": "Bash",
+                        "arguments": json.dumps({"command": f"sed {flag} '1,60p' foo.py{comment}"}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-1", "content": content},
+    ]
+    router = ContentRouter(
+        ContentRouterConfig(
+            enable_code_aware=False,
+            enable_kompress=False,
+            protect_analysis_context=False,
+            protect_recent_reads_fraction=0.0,
+        )
+    )
+    result = router.apply(messages, EstimatingTokenCounter(), protect_recent=0)
+    assert "router:shell_small_result_verbatim" not in result.transforms_applied
+    assert "router:read_protected" in result.transforms_applied
+    assert result.messages[2]["content"] == content
+
+
+def test_cat_note_with_tree_header_reaches_read_protection(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    monkeypatch.setenv("HEADROOM_SHELL_RESULT_MIN_CHARS", "2000")
+    content = "tree t:src\n\n" + "".join(
+        f"Step {i}: Preserve this deployment note exactly for the follow-up.\n" for i in range(40)
+    )
+    messages = [
+        {"role": "user", "content": "Read the deployment note."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "read-note",
+                    "type": "function",
+                    "function": {
+                        "name": "Bash",
+                        "arguments": json.dumps({"command": "cat notes.txt"}),
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "read-note", "content": content},
+    ]
+    router = ContentRouter(
+        ContentRouterConfig(
+            enable_code_aware=False,
+            enable_kompress=False,
+            protect_analysis_context=False,
+            protect_recent_reads_fraction=0.0,
+        )
+    )
+
+    result = router.apply(messages, EstimatingTokenCounter(), protect_recent=0)
+
+    assert "router:shell_small_result_verbatim" not in result.transforms_applied
+    assert "router:read_protected" in result.transforms_applied
+    assert result.messages[2]["content"] == content
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("sed -n '1,60p' foo.py # avoid -i here", True),
+        ("sed -n '1,60p' foo.py # --unknown", True),
+        ("sed -n '1,60p' foo.py # author's note", True),
+        ("sed -n '1,60p' foo.py # unclosed \"quote", True),
+        ("sed -n '1,60p' 'foo#bar.py'", True),
+        ('sed -n "1,60p" "foo#bar.py"', True),
+        ("sed -n '1,60p' foo#bar.py", True),
+        (r"sed -n '1,60p' foo\#bar.py", True),
+        ("sed -n '/# marker/p' foo.py", True),
+        # Literal hashes must not hide real in-place options that follow them.
+        ("sed -n '1,60p' foo#bar.py -i", False),
+        ("sed -n '1,60p' 'foo#bar.py' -i", False),
+        (r"sed -n '1,60p' foo\#bar.py -i", False),
+        (r"sed -n '1,60p' foo\ #bar.py -i", False),
+        ("sed -n '/# marker/p' foo.py -i", False),
+        ("sed -n '1,60p' foo.py -i # --quiet", False),
+        ("sed -n 'unterminated # quote", False),
+    ],
+)
+def test_sed_shell_comments_and_literal_hashes(command: str, expected: bool) -> None:
+    assert _is_read_command(command) is expected

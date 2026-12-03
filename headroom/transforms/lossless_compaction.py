@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Callable
+from functools import partial
 
 __all__ = [
     "strip_ansi",
@@ -33,6 +35,7 @@ __all__ = [
     "compact_lossless",
 ]
 
+from ..exceptions import CompressionError
 from ..log_safety import describe_exception, safe_id
 
 logger = logging.getLogger(__name__)
@@ -74,11 +77,76 @@ _HEADING_ROW_RE = re.compile(r"^(?P<line>\d+):(?P<content>.*)$")
 _TIMESTAMP_ROW_RE = re.compile(
     r"^\s*\[?(?:"
     r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}"  # 2026-09-02 14:30 / ISO 8601 'T'
+    r"|\d{4}/\d{2}/\d{2}[ T]\d{1,2}:\d{2}"  # Go log, nginx error log: 2026/09/02 14:30
     r"|\d{2}/\d{2}/\d{2,4}[ T]\d{1,2}:\d{2}"  # 09/02/2026 14:30
     r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{1,2}:\d{2}"  # syslog: Aug 16 11:02
+    r"|[IWEF]\d{4}\s+\d{1,2}:\d{2}"  # klog/glog: E0902 14:30
+    r"|[DIWEFA], \[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}"  # Ruby Logger: I, [2026-09-02T14:30
+    # Common/combined access log: 10.0.0.7 - - [02/Sep/2026:14:30:00. The
+    # fields hold no ':', so a `grep -n` row (`path:12:10.0.0.7 - - [...`) is
+    # not claimed. The host takes name/IPv4 characters only, capped at 255
+    # (DNS names are at most 253), so a grep row's path or a long unbroken
+    # line is not scanned to its end.
+    r"|[\w.-]{1,255} [^\s:]+ [^\s:]+ \[\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}"
     r"|\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s|\]|$)"  # bare 15:03:53 / [15:03:53]
     r")"
 )
+
+# A clock behind a prefix has the grep-row shape as well: ``git blame``
+# (``c75ebdee6 (Dev One  2026-07-02 19:04:14 -0700  3) ...``), Java's default log
+# (``Nov 24, 2026 10:46:15 AM ...``), ``worker[14:10:10] ...``, ``ts=14:10:10 ...``.
+# Cut at its first colon, the heading ends in the hour and the rows start at the
+# minute. ``clocks=True`` cuts before the hour where it follows an ISO date, a year
+# or an opener (``[``, ``=``, a quote, or Docker Compose's ``| ``; ``\x22`` is the
+# quote). Without one it may be a file and a line (``report14:30:10``), so it is
+# cut as on main.
+_CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[=\x22])$")
+_CLOCK_ROW_RE = re.compile(r"\d{1,2}:[0-5]\d:[0-5]\d(?!\d)")
+
+
+def _opens_a_clock(text: str) -> bool:
+    """True when ``text`` ends in an opener (see ``_CLOCK_HEADING_RE``)."""
+    return text[-1:] in ' T=["' and _CLOCK_HEADING_RE.search(text) is not None
+
+
+def _keeps_its_colon(row: str) -> bool:
+    """``:10:30:10 x``: a grep row that kept its ":" under a clock heading."""
+    return row[:1] == ":" and _CLOCK_ROW_RE.match(row, 1) is not None
+
+
+def _heading_splits(lines: list[str], clocks: bool) -> list[tuple[str, str] | None]:
+    """``(heading, row)`` for each line :func:`search_heading` can fold, else ``None``."""
+    splits: list[tuple[str, str] | None] = []
+    for line in lines:
+        m = None if _TIMESTAMP_ROW_RE.match(line) else _GREP_ROW_RE.match(line)
+        if m is None:
+            splits.append(None)
+            continue
+        cut = m.start("line")
+        if clocks and _CLOCK_ROW_RE.match(line, cut) and _opens_a_clock(m["path"]):
+            # Under ``ts=``, the row ``10:30:10 x`` of the grep row ``ts=:10:30:10 x``
+            # would read as the clock ``ts=10:30:10 x``, so it keeps its ":" (no grep
+            # or ripgrep row starts with one). Without clocks this is main's fold.
+            cut -= 1
+        splits.append((m["path"], line[cut:]))
+    if not clocks:
+        return splits
+    # Lines whose first colon is inside a clock that follows an opener: the path ends
+    # in its hour. A clock with no opener (``report14:30:10``) is cut as on main.
+    hours: dict[int, tuple[str, int]] = {}
+    for i, split in enumerate(splits):
+        if split and split[0][-1] in "0123456789":  # most paths end in a letter
+            hour = len(split[0].rstrip("0123456789"))
+            if _CLOCK_ROW_RE.match(lines[i], hour) and _opens_a_clock(lines[i][:hour]):
+                hours[i] = split[0], hour
+    # A path that also has a row that is no clock is a file (``notes=14``) and folds
+    # by path; any other such clock is cut before its hour.
+    files = {split[0] for i, split in enumerate(splits) if split and i not in hours}
+    for i, (path, hour) in hours.items():
+        if path not in files:
+            splits[i] = lines[i][:hour], lines[i][hour:]
+    return splits
+
 
 # unified-diff ``index <sha>..<sha> <mode>`` line. The diff still applies
 # without it (git only uses it for rename/blob bookkeeping).
@@ -136,11 +204,47 @@ def collapse_runs(text: str) -> str:
     return _join(out, had_trailing)
 
 
-def expand_runs(text: str) -> str:
-    """Exact inverse of :func:`collapse_runs`."""
+class _ExpansionLimitExceeded(CompressionError):
+    """An inverse would produce more text than its ``max_chars`` allows."""
+
+
+class _OutputBudget:
+    """Characters an inverse may still emit (``None`` = unlimited).
+
+    A line costs its length plus its newline, so the budget also bounds the
+    line count. Checked before each append, so an oversized expansion is
+    refused before it is allocated.
+    """
+
+    def __init__(self, max_chars: int | None, had_trailing: bool) -> None:
+        self.max_chars = max_chars
+        self.used = 0
+        # Without a trailing newline, the join drops the newline charged to
+        # the last line, so one more character fits.
+        self.slack = 0 if had_trailing else 1
+
+    def take(self, chars: int) -> None:
+        if self.max_chars is None:
+            return
+        self.used += chars
+        if self.used > self.max_chars + self.slack:
+            raise _ExpansionLimitExceeded(
+                "Lossless inverse would exceed its size limit",
+                details={"max_chars": self.max_chars, "requested": self.used},
+            )
+
+
+def expand_runs(text: str, max_chars: int | None = None) -> str:
+    """Exact inverse of :func:`collapse_runs`.
+
+    Repeat counts are read from the text itself, so a marker line already in
+    the input can ask for any amount of output. With ``max_chars`` set, a line
+    or marker that would take the output past it raises before allocating.
+    """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
+    budget = _OutputBudget(max_chars, had_trailing)
     out: list[str] = []
     i = 0
     n = len(lines)
@@ -150,9 +254,11 @@ def expand_runs(text: str) -> str:
             m = _RUN_MARKER_RE.match(lines[i + 1])
             if m:
                 count = int(m.group(1))
+                budget.take(count * (len(line) + 1))
                 out.extend([line] * count)
                 i += 2
                 continue
+        budget.take(len(line) + 1)
         out.append(line)
         i += 1
     return _join(out, had_trailing)
@@ -221,11 +327,16 @@ def _remember(positions: dict[str, list[int]], line: str, index: int) -> None:
         del bucket[0]
 
 
-def unfold_repeated_blocks(text: str) -> str:
-    """Exact inverse of :func:`fold_repeated_blocks`."""
+def unfold_repeated_blocks(text: str, max_chars: int | None = None) -> str:
+    """Exact inverse of :func:`fold_repeated_blocks`.
+
+    ``max_chars`` bounds the output as in :func:`expand_runs`; without it,
+    chained markers can double the output once per marker line.
+    """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
+    budget = _OutputBudget(max_chars, had_trailing)
     out: list[str] = []
     for line in lines:
         m = _BLOCK_MARKER_RE.match(line)
@@ -233,13 +344,17 @@ def unfold_repeated_blocks(text: str) -> str:
             length, dist = int(m.group(1)), int(m.group(2))
             start = len(out) - dist
             if start >= 0 and length <= dist:
+                # Cost the block before copying it; same order of work as
+                # the copy, no extra allocation.
+                budget.take(sum(len(out[k]) + 1 for k in range(start, start + length)))
                 out.extend(out[start : start + length])
                 continue
+        budget.take(len(line) + 1)
         out.append(line)
     return _join(out, had_trailing)
 
 
-def search_heading(text: str) -> str:
+def search_heading(text: str, *, clocks: bool = False) -> str:
     """Convert grep ``path:line:content`` rows into ripgrep --heading form.
 
     Consecutive rows sharing a path collapse to the path once on its own line
@@ -248,56 +363,88 @@ def search_heading(text: str) -> str:
     blank separators are inserted (they would be ambiguous with passthrough
     content), keeping the transform exactly reversible via
     :func:`search_unheading`.
+
+    With ``clocks=True`` a clock behind an opener stays whole on its row (see
+    ``_CLOCK_HEADING_RE``), under a heading only if the next line shares it, and a
+    grep row that would read as one keeps its ``:`` (``ts=`` over ``:10:30:10 x``).
+    Pass the same flag to :func:`search_unheading`.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
+    splits = _heading_splits(lines, clocks)
     out: list[str] = []
-    current_path: str | None = None
-    for line in lines:
-        m = None if _TIMESTAMP_ROW_RE.match(line) else _GREP_ROW_RE.match(line)
-        if m:
-            path = m.group("path")
-            if path != current_path:
-                out.append(path)
-                current_path = path
-            out.append(f"{m.group('line')}:{m.group('content')}")
-        else:
+    current: str | None = None
+    for i, line in enumerate(lines):
+        split = splits[i]
+        if split is None:
             # Any non-grep-row line ends the current file grouping.
             out.append(line)
-            current_path = None
+            current = None
+            continue
+        heading, row = split
+        after = splits[i + 1] if i + 1 < len(lines) else None
+        if (
+            clocks
+            and i + 1 < len(lines)
+            and _keeps_its_colon(lines[i + 1])
+            and _opens_a_clock(heading)
+        ):
+            # A plain line like ``:10:30:10 x`` (no grep row starts with ":") right
+            # after a clock heading's group would read as one of its rows, so the row
+            # before it stays whole.
+            out.append(line)
+            current = None
+            continue
+        if heading != current:
+            # A clock, or a heading that keeps its ":", drops nothing from the row,
+            # so on its own it would only add a line.
+            whole = len(heading) + len(row) == len(line)
+            if whole and (after is None or after[0] != heading):
+                out.append(line)
+                current = None
+                continue
+            out.append(heading)
+            current = heading
+        out.append(row)
     return _join(out, had_trailing)
 
 
-def search_unheading(text: str) -> str:
+def search_unheading(text: str, *, clocks: bool = False) -> str:
     """Exact inverse of :func:`search_heading`.
 
     A *header* line is any line that is not itself a ``line:content`` data row
     and is immediately followed by at least one ``line:content`` data row; it
     is consumed (not re-emitted) and its text becomes the ``path`` prefix for
-    the data rows that follow, until a non-data line appears.
+    the data rows that follow, until a non-data line appears. With ``clocks=True``
+    a clock heading joins its clock rows, and the rows that kept their ``:``,
+    without adding one.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
     out: list[str] = []
     current_path: str | None = None
+    clock = False
     n = len(lines)
     i = 0
     while i < n:
         line = lines[i]
         data = _HEADING_ROW_RE.match(line)
-        if current_path is not None and data:
-            out.append(f"{current_path}:{data.group('line')}:{data.group('content')}")
+        if current_path is not None and (data or (clock and _keeps_its_colon(line))):
+            joined = clock and (line[0] == ":" or _CLOCK_ROW_RE.match(line))
+            out.append(f"{current_path}{'' if joined else ':'}{line}")
             i += 1
             continue
         # Not a data row under an active header. Decide if THIS line is a new
         # header: it must not be a data row itself and must be followed by a
         # data row. If so, consume it as the path prefix (do not emit).
-        if not data and i + 1 < n and _HEADING_ROW_RE.match(lines[i + 1]):
-            current_path = line
-            i += 1
-            continue
+        if not data and i + 1 < n:
+            clock = clocks and _opens_a_clock(line)
+            if _HEADING_ROW_RE.match(lines[i + 1]) or (clock and _keeps_its_colon(lines[i + 1])):
+                current_path = line
+                i += 1
+                continue
         # Plain passthrough line (or a stray data row with no header): emit it
         # verbatim and clear any active grouping.
         current_path = None
@@ -310,7 +457,7 @@ def search_unheading(text: str) -> str:
 _DIR_DATA_RE = re.compile(r"^(?P<base>[^/\n:]+):(?P<line>\d+):(?P<content>.*)$")
 
 
-def search_dir_heading(text: str) -> str:
+def search_dir_heading(text: str, *, backslash: bool = False) -> str:
     """Fold grep ``path:line:content`` rows by DIRECTORY.
 
     Consecutive rows whose path shares a parent directory collapse to that
@@ -321,7 +468,12 @@ def search_dir_heading(text: str) -> str:
     saves nothing but the shared directory repeats on every row. Rows whose path
     has no ``/`` pass through untouched. Exactly reversed by
     :func:`search_dir_unheading`; ``compact_lossless`` verifies the round-trip.
+
+    With ``backslash=True`` a ``\\`` also ends a directory, as in the paths that
+    Windows tools print (ripgrep, Claude Code's Grep). Pass the same flag to
+    :func:`search_dir_unheading`.
     """
+    separators = "/\\" if backslash else "/"
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
@@ -329,9 +481,9 @@ def search_dir_heading(text: str) -> str:
     current_dir: str | None = None
     for line in lines:
         m = None if _TIMESTAMP_ROW_RE.match(line) else _GREP_ROW_RE.match(line)
-        if m and "/" in m.group("path"):
-            path = m.group("path")
-            cut = path.rindex("/") + 1
+        path = m.group("path") if m else ""
+        cut = max(path.rfind(sep) for sep in separators) + 1
+        if m and cut:
             dir_part, base = path[:cut], path[cut:]
             if dir_part != current_dir:
                 out.append(dir_part)
@@ -343,13 +495,15 @@ def search_dir_heading(text: str) -> str:
     return _join(out, had_trailing)
 
 
-def search_dir_unheading(text: str) -> str:
+def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
     """Exact inverse of :func:`search_dir_heading`.
 
     A *header* is a line ending in ``/`` immediately followed by a
     ``base:line:content`` data row; it is consumed and re-prefixed onto each
-    following data row until a non-data line appears.
+    following data row until a non-data line appears. ``backslash`` must match
+    the flag the fold was made with (a header may then also end in ``\\``).
     """
+    header_ends = ("/", "\\") if backslash else ("/",)
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
@@ -364,7 +518,7 @@ def search_dir_unheading(text: str) -> str:
             out.append(f"{current_dir}{line}")
             i += 1
             continue
-        if line.endswith("/") and i + 1 < n and _DIR_DATA_RE.match(lines[i + 1]):
+        if line.endswith(header_ends) and i + 1 < n and _DIR_DATA_RE.match(lines[i + 1]):
             current_dir = line
             i += 1
             continue
@@ -386,29 +540,53 @@ def diff_strip_index(text: str) -> str:
 # A whole-line file path: optional ``./``/``../`` root, >=1 directory segment,
 # then a basename. No whitespace or ':' (so grep ``path:line:content`` rows —
 # handled by search_heading — are excluded). Directory-only lines (trailing '/')
-# don't match (empty basename), which keeps the fold unambiguous.
-_PATH_ROW_RE = re.compile(r"^(?P<dir>(?:\.{0,2}/)?(?:[^/\s:]+/)+)(?P<base>[^/\s:]+)$")
+# don't match (empty basename), which keeps the fold unambiguous. Markup is
+# not a path either: no '<', '>' or ';' (``</body>``, ``&lt;/body&gt;``), and
+# every directory segment holds a letter, digit or '_', so a template closer
+# such as ``{{/if}}`` is not dir ``{{`` + base ``if}}``. Folded, those still
+# round-trip, but the model reads broken markup and writes it back.
+_PATH_ROW_RE = re.compile(
+    r"^(?P<dir>(?:\.{0,2}/)?(?:(?=[^/]*\w)[^/\s:<>;]+/)+)(?P<base>[^/\s:<>;]+)$"
+)
+# The same with ``\`` also a separator, for the paths Windows tools print
+# (ripgrep, PowerShell). Only for text known to be a listing: row by row a list of
+# regexes (``id\d``, ``foo\tday.txt``) looks the same.
+_PATH_ROW_BACKSLASH_RE = re.compile(
+    r"^(?P<dir>(?:\.{0,2}/|\.{1,2}\\)?(?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])+)"
+    r"(?P<base>[^/\\\s:<>;]+)$"
+)
 
 
-def path_heading(text: str) -> str:
+def path_heading(text: str, *, backslash: bool = False) -> str:
     """Fold a *pure* file-path listing (``find`` / ``ls -1`` / ``rg -l`` output)
     into ripgrep-heading form: each parent directory printed once on its own
     line (ending in ``/``), then the bare basenames beneath it.
 
+    Every non-blank line must be a path row, and there must be >=2 of them.
+    Text that merely holds path-shaped lines (a template's ``{{/if}}``
+    closers, a ``N/A`` table column) passes through: folding it round-trips,
+    but the model only sees the folded side and reads fragments.
     Reversibility is not assumed here — ``compact_lossless`` verifies the exact
-    round-trip via :func:`path_unheading` and discards the fold on any mismatch
-    (e.g. a stray no-slash line mistaken for a basename), so mixed content is
-    always safe. Requires >=2 path rows or there is nothing to group.
+    round-trip via :func:`path_unheading` and discards the fold on any mismatch.
     Complements ``search_heading``, which only handles the ``path:line:content``
     grep shape, not plain path lists.
+
+    With ``backslash=True`` a ``\\`` also ends a directory, as in the paths that
+    Windows tools print. Pass the same flag to :func:`path_unheading`.
     """
+    row_re = _PATH_ROW_BACKSLASH_RE if backslash else _PATH_ROW_RE
     lines, had_trailing = _split_keep_trailing(text)
-    if sum(1 for ln in lines if _PATH_ROW_RE.match(ln)) < 2:
+    matches = []
+    for ln in lines:
+        m = row_re.match(ln)
+        if ln and not m:  # not a pure listing; stop at the first such line
+            return text
+        matches.append(m)
+    if sum(1 for m in matches if m) < 2:
         return text
     out: list[str] = []
     current: str | None = None
-    for line in lines:
-        m = _PATH_ROW_RE.match(line)
+    for line, m in zip(lines, matches):
         if m:
             d = m.group("dir")
             if d != current:
@@ -421,32 +599,39 @@ def path_heading(text: str) -> str:
     return _join(out, had_trailing)
 
 
-def path_unheading(text: str) -> str:
+def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool = False) -> str:
     """Exact inverse of :func:`path_heading`.
 
     A *header* is a line ending in ``/`` immediately followed by a basename row
     (a non-empty line with no ``/``); it is consumed and re-prefixed onto each
-    following basename row until a blank line or another header.
+    following basename row until a blank line or another header. ``backslash``
+    must match the flag the fold was made with (``\\`` then counts as ``/``).
+    ``max_chars`` bounds the output as in :func:`expand_runs`; without it, one
+    long header can be copied onto every row after it.
     """
+    seps = ("/", "\\") if backslash else ("/",)
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
+    is_base = [ln != "" and "/" not in ln and not (backslash and "\\" in ln) for ln in lines]
+    budget = _OutputBudget(max_chars, had_trailing)
     out: list[str] = []
     current: str | None = None
     n = len(lines)
     i = 0
     while i < n:
         line = lines[i]
-        is_base = line != "" and "/" not in line
-        if current is not None and is_base:
+        if current is not None and is_base[i]:
+            budget.take(len(current) + len(line) + 1)
             out.append(current + line)
             i += 1
             continue
-        if line.endswith("/") and i + 1 < n and lines[i + 1] != "" and "/" not in lines[i + 1]:
+        if line.endswith(seps) and i + 1 < n and is_base[i + 1]:
             current = line
             i += 1
             continue
         current = None
+        budget.take(len(line) + 1)
         out.append(line)
         i += 1
     return _join(out, had_trailing)
@@ -469,7 +654,7 @@ def _lossless_compaction_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
-def compact_lossless(content: str, kind: str) -> str:
+def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     """Dispatch format-native lossless compaction by ``kind``.
 
     ``kind`` in {'log', 'search', 'diff', 'text', 'config'}. For reversible kinds the
@@ -477,6 +662,9 @@ def compact_lossless(content: str, kind: str) -> str:
     non-semantic bits, e.g. ANSI color for logs); if verification fails or the
     result is not smaller, the original content is returned unchanged. Never
     raises; unknown kinds pass through.
+
+    ``listing=True`` says the content is known to be a file listing (the command
+    printed one), which lets the ``paths`` fold read ``\\`` as a separator.
 
     Set ``HEADROOM_LOSSLESS_COMPACTION=0`` to disable every fold here while
     leaving the rest of the pipeline (Kompress, SmartCrusher, CCR) active. The
@@ -493,7 +681,7 @@ def compact_lossless(content: str, kind: str) -> str:
             # exactly reversible against the de-ANSI'd baseline.
             baseline = strip_ansi(content)
             candidate = collapse_runs(baseline)
-            if expand_runs(candidate) != baseline:
+            if expand_runs(candidate, len(baseline)) != baseline:
                 return content
             return candidate if _smaller(candidate, content) else content
 
@@ -502,21 +690,52 @@ def compact_lossless(content: str, kind: str) -> str:
             # search_heading factors a repeated FILE (many matches in one file);
             # search_dir_heading factors a repeated DIRECTORY (one match each
             # across many files in a dir — the grep -rn case the file fold misses).
-            best = content
-            for candidate, inverse in (
-                (search_heading(content), search_unheading),
+            whole = search_heading(content, clocks=True)
+            if search_unheading(whole, clocks=True) == content and _smaller(whole, content):
+                best = whole
+            else:
+                best = content
+                if _CLOCK_ROW_RE.search(content):
+                    # No clock stays whole, so main's fold competes as on main: a split
+                    # clock, or a grep row that reads as one, beats no fold, as the rows
+                    # would go on to the lossy search and log compressors, which drop
+                    # records.
+                    candidate = search_heading(content)
+                    if _smaller(candidate, best) and search_unheading(candidate) == content:
+                        best = candidate
+            folds: list[tuple[str, Callable[[str], str]]] = [
                 (search_dir_heading(content), search_dir_unheading),
-            ):
+            ]
+            if "\\" in content:
+                # Windows tools (ripgrep, Claude Code's Grep) separate path parts
+                # with "\". An extra candidate, not a replacement: on mixed
+                # ``a/b\c.py`` rows the "/"-only fold can still be the smaller.
+                folds.append(
+                    (
+                        search_dir_heading(content, backslash=True),
+                        partial(search_dir_unheading, backslash=True),
+                    )
+                )
+            for candidate, inverse in folds:
                 if inverse(candidate) == content and _smaller(candidate, best):
                     best = candidate
             return best
 
         if kind == "paths":
             # Pure path listings (find/ls -1/rg -l): fold repeated parent dirs.
-            candidate = path_heading(content)
-            if path_unheading(candidate) != content:
-                return content
-            return candidate if _smaller(candidate, content) else content
+            # As in "search", the "\" fold for Windows paths is an extra
+            # candidate and the smallest exact round-trip wins.
+            best = content
+            for backslash in (False, True) if listing and "\\" in content else (False,):
+                candidate = path_heading(content, backslash=backslash)
+                # Size first: text that is not a pure listing comes back
+                # unchanged, and decoding it would copy a line that ends in a
+                # separator onto every row after it.
+                if not _smaller(candidate, best):
+                    continue
+                if path_unheading(candidate, len(content), backslash=backslash) == content:
+                    best = candidate
+            return best
 
         if kind == "diff":
             # Purely subtractive of non-semantic bookkeeping lines; the
@@ -527,17 +746,26 @@ def compact_lossless(content: str, kind: str) -> str:
         if kind == "text":
             # Collapse blank-line runs; reversible against itself.
             candidate = collapse_runs(content)
-            if expand_runs(candidate) != content:
+            if expand_runs(candidate, len(content)) != content:
                 return content
             return candidate if _smaller(candidate, content) else content
 
         if kind == "config":
             # Structured config (YAML/TOML/INI): single-line runs first, then
             # repeated multi-line stanzas. Inverse applies in reverse order.
-            candidate = fold_repeated_blocks(collapse_runs(content))
-            if expand_runs(unfold_repeated_blocks(candidate)) != content:
+            # The block inverse must reproduce the run-collapsed text, which
+            # can be longer than the content (a run marker outgrows a short
+            # repeated line), so each inverse is bounded by its own target.
+            collapsed = collapse_runs(content)
+            candidate = fold_repeated_blocks(collapsed)
+            unfolded = unfold_repeated_blocks(candidate, len(collapsed))
+            if expand_runs(unfolded, len(content)) != content:
                 return content
             return candidate if _smaller(candidate, content) else content
+    except _ExpansionLimitExceeded:
+        # The input itself carried marker lines asking for more lines than it
+        # has, so the fold cannot round-trip; leave the content as it is.
+        return content
     except Exception as e:
         # The exception text can quote the content, so no level logs it;
         # describe_exception keeps only types and code locations.
