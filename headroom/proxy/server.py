@@ -1664,16 +1664,33 @@ class HeadroomProxy(
                 "Run without --stateless to enable persistent memory."
             )
         elif config.memory_enabled:
-            # Resolve memory DB path: empty → project-scoped default. An
-            # explicit storage root owns the layout, so its directory hosts
-            # the legacy DB instead: creating .headroom in the launch
-            # directory fails a routed proxy started from a read-only
-            # checkout even though its memory root is writable.
+            from headroom.memory.storage_router import MemoryStorageMode, ProjectKeyStrategy
+
+            try:
+                _storage_mode = MemoryStorageMode(config.memory_storage_mode)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
+                    f"expected one of {[m.value for m in MemoryStorageMode]}"
+                ) from exc
+
+            # Resolve memory DB path: empty → project-scoped default. In the
+            # routed modes an explicit storage root owns the layout, so its
+            # directory hosts the implicit bootstrap DB too: creating .headroom
+            # in the launch directory fails a routed proxy started from a
+            # read-only checkout even though its memory root is writable. Global
+            # mode uses this file AS the shared store, so it keeps the
+            # launch-local path — relocating it would silently point an existing
+            # global deployment at a new, empty DB. Explicit paths are never
+            # rewritten.
             _mem_db_path = config.memory_db_path
             if not _mem_db_path:
                 _mem_storage_root = memory_storage_root_from_config(config)
+                _routed = _storage_mode is not MemoryStorageMode.GLOBAL
                 _mem_dir = (
-                    Path(_mem_storage_root) if _mem_storage_root else Path.cwd() / ".headroom"
+                    Path(_mem_storage_root)
+                    if _mem_storage_root and _routed
+                    else Path.cwd() / ".headroom"
                 )
                 _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
@@ -1690,16 +1707,6 @@ class HeadroomProxy(
                 raise ValueError(
                     f"Invalid memory_mode={config.memory_mode!r}; "
                     f"expected one of {[m.value for m in MemoryMode]}"
-                ) from exc
-
-            from headroom.memory.storage_router import MemoryStorageMode, ProjectKeyStrategy
-
-            try:
-                _storage_mode = MemoryStorageMode(config.memory_storage_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryStorageMode]}"
                 ) from exc
 
             memory_config = MemoryConfig(

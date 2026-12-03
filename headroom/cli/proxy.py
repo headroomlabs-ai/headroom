@@ -1000,9 +1000,11 @@ def dashboard(port: int | None, no_open: bool) -> None:
     envvar="HEADROOM_MEMORY_STORAGE_ROOT",
     help=(
         "Directory holding the per-project memory stores (one subdirectory per "
-        "project). Wins over --memory-db-path. Default: the directory of an "
-        "explicit --memory-db-path, else ~/.headroom/memory in "
-        "--memory-project-key=git and {cwd}/.headroom/memories otherwise. "
+        "project). Used in --memory-storage=project/user; wins over "
+        "--memory-db-path. Default: the directory of an explicit "
+        "--memory-db-path, else ~/.headroom/memory in --memory-project-key=git "
+        "and {cwd}/.headroom/memories otherwise. Ignored in "
+        "--memory-storage=global, which uses the DB path itself. "
         "Env: HEADROOM_MEMORY_STORAGE_ROOT."
     ),
 )

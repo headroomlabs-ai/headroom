@@ -735,7 +735,8 @@ SETTINGS: tuple[SettingField, ...] = (
         default="",
         help=(
             "Directory holding the per-project memory stores (one subdirectory per "
-            "project). Wins over the root derived from memory_db_path."
+            "project) in project/user storage modes. Wins over the root derived "
+            "from memory_db_path; ignored in global mode, which uses the DB path."
         ),
         tier="advanced",
     ),

@@ -147,3 +147,36 @@ def test_proxy_starts_from_a_read_only_launch_dir_with_an_explicit_root(
     assert handler._router._config.root_dir == root
     assert Path(handler.config.db_path) == root / "memory.db"
     assert not (launch / ".headroom").exists()
+
+
+def test_global_mode_keeps_the_launch_local_default_db_with_a_storage_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global mode stores memories *in* ``db_path``, so a root cannot relocate it.
+
+    Only routed modes (project/user) own a root layout; moving the implicit
+    global DB would silently point an existing global deployment at a new,
+    empty database.
+    """
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig
+
+    cwd = tmp_path / "checkout"
+    cwd.mkdir()
+    monkeypatch.setattr(Path, "cwd", lambda: cwd)
+
+    root = tmp_path / "stores"
+    proxy = HeadroomProxy(
+        ProxyConfig(
+            memory_enabled=True,
+            memory_storage_mode="global",
+            memory_storage_root=str(root),
+            memory_db_path="",
+            usage_reporting=False,
+            rate_limit_enabled=False,
+        )
+    )
+
+    handler = proxy.memory_handler
+    assert handler is not None
+    assert Path(handler.config.db_path) == cwd / ".headroom" / "memory.db"
+    assert not (root / "memory.db").exists()

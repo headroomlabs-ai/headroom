@@ -135,7 +135,7 @@ HEADROOM_SAVINGS_PROFILE=agent-90 headroom proxy --port 8787
 |--------|---------|-------------|
 | `--memory` | `false` | Enable persistent user memory and provider-appropriate memory tools. In `--mode cache`, automatic context injection is skipped only for Anthropic `/v1/messages` to preserve prefix stability; OpenAI chat/responses and Gemini append memory to the live-zone tail. Use `--mode token` for automatic memory context on the Anthropic path. |
 | `--memory-db-path` | `{cwd}/.headroom/memory.db` | Override the memory SQLite path; in `project` mode its directory seeds the storage root |
-| `--memory-storage-root` | derived | Directory holding the per-project stores (one subdirectory per project). Wins over `--memory-db-path`; env `HEADROOM_MEMORY_STORAGE_ROOT` |
+| `--memory-storage-root` | derived | Directory holding the per-project stores (one subdirectory per project) in `project`/`user` modes. Wins over `--memory-db-path`; ignored in `global` mode, which uses the DB path. Env `HEADROOM_MEMORY_STORAGE_ROOT` |
 | `--no-memory-tools` | `false` | Disable automatic memory tool injection |
 | `--no-memory-context` | `false` | Disable automatic memory context injection |
 | `--memory-top-k` | `10` | Number of memories to inject as context |
