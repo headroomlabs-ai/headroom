@@ -1426,7 +1426,11 @@ impl LogCompressor {
         // "permission denied"). Keep the unclassified lines that stand out.
         let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
         if selected.is_empty() {
-            for line in self.select_unclassified_outliers(log_lines) {
+            // Cap here, while candidates are still ranked by rarity: the
+            // global cap below orders reserved lines by position, so more
+            // reserved lines than it keeps would lose the rarest one.
+            let cap = self.config.max_errors.min(adaptive_max);
+            for line in self.select_unclassified_outliers(log_lines, cap) {
                 fallback_numbers.insert(line.line_number);
                 selected.insert(line);
             }
@@ -1509,14 +1513,14 @@ impl LogCompressor {
 
     /// Unclassified lines whose shape is rare in the log (at most a tenth of
     /// the lines, and at least one), rarest first and then latest first,
-    /// capped at `max_errors` and returned in line order.
+    /// at most `cap` of them, returned in line order.
     ///
     /// The shape ignores digits, so the repeated lines of a progress or
     /// request log share one shape and do not qualify, while a failure that
     /// repeats a few times (three `Killed` lines) still does. When every
     /// line is distinct, the cap keeps the end of the output, where a
     /// command reports how it finished.
-    fn select_unclassified_outliers(&self, log_lines: &[LogLine]) -> Vec<LogLine> {
+    fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
         // never shares a shape with a classified one.
@@ -1531,16 +1535,17 @@ impl LogCompressor {
             *counts.entry(shape.as_str()).or_insert(0) += 1;
         }
         let rare_limit = (log_lines.len() / 10).max(1);
-        let mut outliers: Vec<(usize, LogLine)> = unclassified
+        // Rank by (count, latest first) on references; clone only what is kept.
+        let mut ranked: Vec<(usize, &LogLine)> = unclassified
             .iter()
             .filter_map(|(line, shape)| {
                 let count = counts[shape.as_str()];
-                (count <= rare_limit).then(|| (count, (*line).clone()))
+                (count <= rare_limit).then_some((count, *line))
             })
             .collect();
-        outliers.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
-        outliers.truncate(self.config.max_errors);
-        let mut outliers: Vec<LogLine> = outliers.into_iter().map(|(_, line)| line).collect();
+        ranked.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
+        ranked.truncate(cap);
+        let mut outliers: Vec<LogLine> = ranked.into_iter().map(|(_, line)| line.clone()).collect();
         outliers.sort_by_key(|l| l.line_number);
         outliers
     }
@@ -3018,5 +3023,26 @@ mod tests {
             "{}",
             result.compressed
         );
+    }
+
+    #[test]
+    fn rarest_fallback_line_survives_when_candidates_exceed_the_cap() {
+        let mut lines: Vec<String> = (0..5).map(|_| "Retrying connection".to_string()).collect();
+        lines.extend((0..44).map(|_| "INFO waiting".to_string()));
+        lines.push("permission denied".to_string());
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            max_total_lines: 5,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+
+        assert!(kept.contains(&"permission denied"), "{}", result.compressed);
+        assert!(kept.len() <= 5, "{}", result.compressed);
     }
 }

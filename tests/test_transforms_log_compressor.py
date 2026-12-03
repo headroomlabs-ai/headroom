@@ -279,3 +279,14 @@ def test_repeated_unclassified_failure_lines_are_kept() -> None:
 
     assert result.compressed.splitlines().count("Killed") == 3
     assert result.compressed_line_count < result.original_line_count // 10
+
+
+def test_rarest_fallback_line_survives_when_candidates_exceed_the_cap() -> None:
+    lines = ["Retrying connection"] * 5 + ["INFO waiting"] * 44 + ["permission denied"]
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False, max_total_lines=5)).compress(
+        "\n".join(lines)
+    )
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert "permission denied" in kept
+    assert len(kept) <= 5
