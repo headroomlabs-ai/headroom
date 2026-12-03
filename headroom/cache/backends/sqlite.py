@@ -99,7 +99,8 @@ class SQLiteBackend:
     """
 
     def __init__(self, db_path: str | Path | None = None) -> None:
-        self._path = Path(db_path).expanduser() if db_path else default_db_path()
+        path = Path(db_path).expanduser() if db_path else default_db_path()
+        self._path = path.absolute()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._last_purge = 0.0

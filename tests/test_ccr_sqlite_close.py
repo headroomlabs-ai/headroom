@@ -1,10 +1,12 @@
 """Closing the public CCR store releases its SQLite backend."""
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+import headroom.cache.compression_store as stores
 from headroom.cache.backends.sqlite import SQLiteBackend
 from headroom.cache.compression_store import CompressionStore
 from headroom.exceptions import StorageError
@@ -68,8 +70,6 @@ def test_closing_one_store_preserves_sibling_and_persisted_entries(tmp_path: Pat
 def test_global_lookup_replaces_closed_store_and_keeps_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import headroom.cache.compression_store as stores
-
     monkeypatch.setattr(stores, "_compression_store", None)
     monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
     path = tmp_path / "explicit.db"
@@ -94,3 +94,75 @@ def test_global_lookup_replaces_closed_store_and_keeps_database(
         stores.get_compression_store().close()
         if backend._conn is not None:
             backend._conn.close()
+
+
+@pytest.fixture
+def isolated_global_store(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(stores, "_compression_store", None)
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    yield
+    stores.reset_compression_store()
+
+
+def test_global_reopen_keeps_relative_database_at_its_original_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_global_store: None
+) -> None:
+    original_dir = tmp_path / "original"
+    next_dir = tmp_path / "next"
+    original_dir.mkdir()
+    next_dir.mkdir()
+    monkeypatch.chdir(original_dir)
+    original = stores.get_compression_store(backend=SQLiteBackend("ccr.db"))
+    key = original.store("Original result", "Short result")
+    original.close()
+
+    monkeypatch.chdir(next_dir)
+    replacement = stores.get_compression_store()
+    assert not (next_dir / "ccr.db").exists()
+    assert replacement is not original
+    assert replacement.retrieve(key).original_content == "Original result"
+
+
+def test_global_sqlite_reopen_preserves_capacity_and_ttl(
+    tmp_path: Path, isolated_global_store: None
+) -> None:
+    original = stores.get_compression_store(
+        max_entries=1001, default_ttl=7200, backend=SQLiteBackend(tmp_path / "ccr.db")
+    )
+    keys = [original.store(f"Original result {index}", "Short result") for index in range(1000)]
+    original.close()
+
+    replacement = stores.get_compression_store()
+    new_key = replacement.store("One more result", "Short result")
+    assert replacement.retrieve(keys[0]).original_content == "Original result 0"
+    assert replacement.get_entry_status(new_key)["ttl_seconds"] == 7200
+    assert replacement.get_stats()["entry_count"] == 1001
+
+    replacement.close()
+    overridden = stores.get_compression_store(max_entries=1000, default_ttl=600)
+    assert overridden.get_stats()["max_entries"] == 1000
+    assert overridden.default_ttl_seconds == 600
+    assert overridden.get_entry_status(new_key)["ttl_seconds"] == 7200
+
+
+def test_reset_clears_the_database_of_a_closed_global_store(
+    tmp_path: Path, isolated_global_store: None
+) -> None:
+    path = tmp_path / "ccr.db"
+    original = stores.get_compression_store(backend=SQLiteBackend(path))
+    key = original.store("Original result", "Short result")
+    original.close()
+
+    stores.reset_compression_store()
+
+    with closing(SQLiteBackend(path)) as backend:
+        assert backend.get(key) is None
+
+
+def test_global_lookup_keeps_memory_entries_after_close(isolated_global_store: None) -> None:
+    original = stores.get_compression_store()
+    key = original.store("Original result", "Short result")
+    original.close()
+
+    replacement = stores.get_compression_store()
+    assert replacement.retrieve(key).original_content == "Original result"
