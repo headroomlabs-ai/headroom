@@ -1013,6 +1013,26 @@ async def test_a_credited_matured_read_is_not_booked_again(
 
 
 @pytest.mark.asyncio
+async def test_a_debt_adjusted_read_recovering_an_offset_is_not_priced_as_new() -> None:
+    """The handler's ``tokens_saved`` has the matured Read's replay debt taken
+    off, while both running totals keep it. Temporary added context offsets 350
+    of the Read, then goes away: that recovery is booked, but as replay."""
+    handler = _Handler()
+    for turn, total, saved in [((1, None), 600, 600), ((2, 1), 250, 0), ((3, 2), 600, 0)]:
+        await emit_request_outcome(
+            handler,
+            _anthropic_outcome(
+                saved,
+                conversation_tokens_saved=total,
+                conversation_lineage=_lineage(turn, total, (("read", 600),)),
+            ),
+        )
+
+    assert _totals(handler) == [600, 0, 350]
+    assert _novel(handler) == [600, 0, 0]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_maturing_turn_leaves_the_read_to_be_booked_by_the_retry() -> None:
     handler = _Handler()
     handler.metrics.record_failed = AsyncMock()

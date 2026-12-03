@@ -671,11 +671,11 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             otherwise=novel_tokens_saved,
         )
         if from_parent is not None:
-            replayed_tokens_saved = min(
-                booked_tokens_saved - from_parent,
-                max(0, min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))),
-            )
-            novel_tokens_saved = booked_tokens_saved - replayed_tokens_saved
+            # Not capped at ``tokens_saved``: a matured Read's replay debt is
+            # already off that figure, so a booked recovery of an offset Read
+            # can exceed it and would otherwise be priced as new again.
+            novel_tokens_saved = from_parent
+            replayed_tokens_saved = booked_tokens_saved - from_parent
 
     # Outcome stage: hand the meter's reading to any pipeline extension that
     # adapts to it — a ceiling that was hit, an effort setting that did or did
