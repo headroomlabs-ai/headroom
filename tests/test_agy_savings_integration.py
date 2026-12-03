@@ -264,3 +264,80 @@ def test_real_agy_path_compression_reaches_dashboard(
     assert asyncio.run(agy_savings_inbox.drain_inbox(metrics)) == 1
     assert metrics.tokens_saved_total == saved
     assert metrics.savings_tracker.stats_preview()["projects"]["agy-proof"]["tokens_saved"] == saved
+
+
+async def test_inbox_replay_preserves_replayed_tokens_saved_accounting(
+    isolated_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-turn emit_request_outcome -> inbox -> drain_inbox preserves replayed_tokens_saved."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+    from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
+
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(isolated_home / ".headroom"))
+    monkeypatch.setenv("HEADROOM_AGY_INBOX_EMIT", "1")
+    reset_conversation_savings()
+    try:
+        local_metrics = SimpleNamespace(record_request=AsyncMock())
+        handler = SimpleNamespace(metrics=local_metrics, cost_tracker=None, logger=None)
+
+        # Turn 1: fresh 1,000-token removal.
+        await emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="req-t1",
+                provider="gemini",
+                model="gemini-3-flash-agent",
+                original_tokens=5000,
+                optimized_tokens=4000,
+                output_tokens=100,
+                tokens_saved=1000,
+                attempted_input_tokens=5000,
+                cache_read_tokens=0,
+                uncached_input_tokens=4000,
+                conversation_key="gemini:conv-replayed-test",
+                conversation_tokens_saved=1000,
+                project="agy-replayed",
+                client="agy",
+            ),
+        )
+        # Turn 2: re-sends earlier 1,000-token removal plus 250 new tokens saved (1,250 total).
+        await emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="req-t2",
+                provider="gemini",
+                model="gemini-3-flash-agent",
+                original_tokens=6000,
+                optimized_tokens=4750,
+                output_tokens=100,
+                tokens_saved=1250,
+                attempted_input_tokens=6000,
+                cache_read_tokens=4000,
+                uncached_input_tokens=750,
+                conversation_key="gemini:conv-replayed-test",
+                conversation_tokens_saved=1250,
+                project="agy-replayed",
+                client="agy",
+            ),
+        )
+    finally:
+        reset_conversation_savings()
+
+    monkeypatch.delenv("HEADROOM_AGY_INBOX_EMIT", raising=False)
+    replayed_calls: list[dict] = []
+
+    async def _capture_record_request(**kwargs) -> None:
+        replayed_calls.append(kwargs)
+
+    shared_metrics = SimpleNamespace(record_request=_capture_record_request)
+    assert await agy_savings_inbox.drain_inbox(shared_metrics) == 2
+
+    replayed_calls.sort(key=lambda kw: kw["tokens_saved"])
+    assert replayed_calls[0]["tokens_saved"] == 1000
+    assert replayed_calls[0]["replayed_tokens_saved"] == 0
+    assert replayed_calls[1]["tokens_saved"] == 1250
+    assert replayed_calls[1]["replayed_tokens_saved"] == 1000

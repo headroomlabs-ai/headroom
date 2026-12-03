@@ -213,7 +213,8 @@ async def test_agy_replay_matches_novel_and_billed_local_accounting(
     await h._record_request_outcome(outcome)
     await h._record_request_outcome(outcome)
     local = [call.kwargs for call in h.metrics.record_request.await_args_list]
-    assert [kw["tokens_saved"] for kw in local] == [700, 0]
+    assert [kw["tokens_saved"] for kw in local] == [700, 700]
+    assert [kw["replayed_tokens_saved"] for kw in local] == [0, 700]
     assert [kw["input_tokens"] for kw in local] == [900, 900]
     assert [kw["local_input_tokens"] for kw in local] == [300, 300]
     replay = MagicMock()
