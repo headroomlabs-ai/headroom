@@ -1494,6 +1494,90 @@ def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_p
     assert sibling.read_bytes() == before
 
 
+def test_ownerless_export_sibling_does_not_displace_a_healthy_configured_store(
+    tmp_path,
+) -> None:
+    """A readable current-layout store stays active without positive sibling evidence.
+
+    ``export_patterns`` writes valid v3 data with no owner stamp, and a store's
+    owner may be written outside the bounded header prefix. Missing evidence is
+    not ours: adopting the oversized sibling would leave the healthy configured
+    store behind a size limit that then blocks every load and save, losing new
+    learning on restart. Only a positively identified migration may redirect.
+    """
+    configured = tmp_path / "toin.v3.json"
+    _saved_store(configured, 2)  # a bare export: current layout, no owner stamp
+    configured_size = len(configured.read_bytes())
+
+    cap = configured_size + 2000  # fits the configured store and its next save
+    sibling = tmp_path / "toin.v3.json.v3"
+    _saved_store(sibling, 3)  # ownerless too
+    sibling.write_bytes(sibling.read_bytes() + b" " * (cap + 1))
+    assert sibling.stat().st_size > cap
+    before = sibling.read_bytes()
+
+    toin = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=cap, auto_save_interval=0)
+    )
+    # The healthy configured store remains the active target...
+    assert toin._backend.path == configured
+    assert len(toin._patterns) == 2
+
+    # ...and keeps accepting new learning.
+    _record(toin, 99)
+    toin.save()
+    assert toin._backend.path == configured
+    assert len(json.loads(configured.read_text(encoding="utf-8"))["patterns"]) == 3
+    # The ownerless sibling was left alone, not adopted and not overwritten.
+    assert sibling.read_bytes() == before
+
+
+def test_oversized_migration_sibling_redirects_only_on_matching_owner(tmp_path) -> None:
+    """Positive ownership evidence decides the oversized-sibling redirect.
+
+    This configured path's owner stamp in the sibling's bounded header adopts
+    the migrated store (and save() then refuses to rewrite it); a different
+    proxy's stamp leaves the healthy configured store as the write target.
+    """
+    configured = tmp_path / "toin.v3.json"
+    owner = FileSystemTOINBackend(str(configured), store_version="3.0")._owner_token()
+
+    healthy = ToolIntelligenceNetwork(TOINConfig(storage_path="", auto_save_interval=0))
+    _record(healthy, 0)
+    stored = healthy.export_patterns()
+    configured.write_text(json.dumps(stored | {"owner": owner}), encoding="utf-8", newline="\n")
+    configured_size = len(configured.read_bytes())
+    before = configured.read_bytes()
+
+    cap = configured_size + 2000  # fits the archive, not an oversized sibling
+    sibling = tmp_path / "toin.v3.json.v3"
+    sibling.write_text(json.dumps(stored | {"owner": owner}), encoding="utf-8", newline="\n")
+    sibling.write_bytes(sibling.read_bytes() + b" " * (cap + 1))
+    sibling_before = sibling.read_bytes()
+
+    stamped = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=cap, auto_save_interval=0)
+    )
+    # Our own migration: the sibling stays the active target and refuses writes.
+    assert stamped._backend.path == sibling
+    assert stamped._patterns == {}  # over the limit: not parsed, not imported
+    _record(stamped, 50)
+    with pytest.raises(ValueError):
+        stamped._backend.save({"version": "3.0", "owner": owner})
+    assert sibling.read_bytes() == sibling_before
+    assert configured.read_bytes() == before
+
+    # A different proxy's stamp: the healthy configured store stays active.
+    sibling.write_text(json.dumps(stored | {"owner": "0" * 64}), encoding="utf-8", newline="\n")
+    sibling.write_bytes(sibling.read_bytes() + b" " * (cap + 1))
+
+    keeper = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=cap, auto_save_interval=0)
+    )
+    assert keeper._backend.path == configured
+    assert len(keeper._patterns) == 1
+
+
 def test_a_stale_case_observation_is_not_cached(tmp_path, monkeypatch) -> None:
     """One lookup that misses a concurrent create must not pin the verdict.
 

@@ -266,19 +266,23 @@ class FileSystemTOINBackend:
             self._path = sibling
             return
         # An oversized sibling cannot be parsed under the load limit, but its
-        # header is readable from a bounded prefix. Adopt it only when that
-        # header names this layout version and this configured path's owner
-        # stamp: a different proxy in the same directory stamps its own token,
-        # so its oversized store stays its own. An unreadable header counts as
-        # ours by name — only a proxy configured at ``toin.v3.json.v3`` itself
-        # could otherwise occupy that name — and is safe: save() refuses to
-        # rewrite a file over the limit, so no history is forked or overwritten
-        # and the records are readable again once the limit is raised.
+        # header is readable from a bounded prefix. Redirecting away from a
+        # readable configured store requires positive evidence that the sibling
+        # is our own migration: the header must name this layout version *and*
+        # this configured path's owner stamp. Missing evidence (an ownerless
+        # ``export_patterns`` dump, an owner written outside the prefix, an
+        # unreadable header, a different proxy's token) is not ours — the
+        # configured store is healthy, so it stays the write target instead of
+        # being displaced behind a limit that then blocks every load and save.
+        # An absent configured path (archived after a migration) still lands on
+        # the sibling by name: only a proxy configured at ``toin.v3.json.v3``
+        # itself could otherwise occupy it, and save() refuses to rewrite a file
+        # over the limit, so no history is forked or overwritten and the records
+        # are readable again once the limit is raised.
         if self._oversized(sibling):
             version, owner = self._store_header(sibling)
-            if not self._path.exists() or (
-                version == self._store_version and (owner is None or owner == self._owner_token())
-            ):
+            header_is_ours = version == self._store_version and owner == self._owner_token()
+            if header_is_ours or not self._path.exists():
                 self._pre_upgrade_path = self._path
                 self._path = sibling
                 return
