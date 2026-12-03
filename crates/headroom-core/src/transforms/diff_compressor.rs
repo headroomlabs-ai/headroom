@@ -1428,8 +1428,10 @@ fn format_output(
         }
     }
 
-    // Summary footer — only when we touched at least one file.
-    if hunks_removed > 0 || files_affected > 0 {
+    // Summary footer — when we kept, trimmed or dropped at least one file.
+    // `max_files = 0` drops every file and keeps none, and the footer is
+    // then the only thing saying what was dropped.
+    if hunks_removed > 0 || files_affected > 0 || !omitted_paths.is_empty() {
         let mut parts = Vec::with_capacity(3);
         parts.push(format!("{} files changed", files_affected));
         parts.push(format!("+{} -{} lines", total_additions, total_deletions));
@@ -2584,5 +2586,31 @@ mod tests {
             footer.ends_with("1 file omitted: Release b/logo.png]"),
             "{footer}"
         );
+    }
+
+    #[test]
+    fn zero_file_cap_still_reports_the_omitted_files() {
+        // max_files = 0 drops every file, so nothing is kept and no hunk is
+        // counted as removed; the footer must still say what was dropped.
+        let input = many_files_with(20, 0, &small_file_diff("src/auth.py"));
+        for enable_ccr in [false, true] {
+            let cfg = DiffCompressorConfig {
+                max_files: 0,
+                enable_ccr,
+                ..Default::default()
+            };
+            let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+
+            assert!(!r.compressed.contains("diff --git"), "{}", r.compressed);
+            let footer = footer(&r.compressed);
+            assert!(
+                footer.starts_with(
+                    "[0 files changed, +0 -0 lines, 21 files omitted: src/auth.py, docs/page_0.md, "
+                ),
+                "enable_ccr={enable_ccr}: {footer}"
+            );
+            assert!(footer.ends_with("docs/page_19.md]"), "{footer}");
+            assert_eq!(r.cache_key.is_some(), enable_ccr);
+        }
     }
 }
