@@ -1,30 +1,46 @@
-"""Which conversation a ``/v1/responses`` request belongs to.
+"""Novel-vs-repeat attribution for per-request compression savings.
 
-The keys here identify a conversation for attribution (pipeline extensions
-read it from ``OutcomeSnapshot``) and for the per-request savings record
-(``headroom.proxy.savings.prefix_key``), which compares a request with its
-conversation's previous one.
+Providers disagree about what a request's ``tokens_saved`` means, and the
+disagreement only shows up once something sums it.
 
-Compression savings are booked per request on every path. Responses re-sends
-the whole transcript every turn and the router recompresses all of it, so a
-turn's ``tokens_saved`` includes removals from earlier turns, booked again.
-Anthropic does the same: the frozen cached prefix is re-sent with its
-removals, and a ``router:noop`` turn books the session's removals again. Both
-paths count a token every time it is removed from a request that reaches the
-provider. Their dollars differ: removals in items the conversation's
-previous request already carried (``ItemMeasure.removed_old``) sat in the
-prefix that request cached, so the outcome funnel prices them against the
-cached prefix (reads first) and only the rest against the live zone.
+A path whose request carries only the turn's new content reports a
+``tokens_saved`` that is new to the conversation. Summing across turns counts
+each removed token once.
+
+OpenAI's ``/v1/responses`` and Anthropic's ``/v1/messages`` carry the whole raw
+transcript in every request. The router recompresses it (Responses) or replays
+the compressed form of its frozen prefix (Messages), so a turn's
+``tokens_saved`` is the running total of everything removed from that
+conversation so far. Summing across turns counts the same removed token once
+per remaining turn: roughly twenty times on a twenty-turn conversation.
+
+So do OpenAI chat completions and Gemini. Those handlers and the Anthropic one
+key their total on the conversation's prefix-tracker lineage
+(``PrefixCacheTracker.savings_key``), because a Claude Code session and its
+subagents share one session id.
+
+Every one of those requests really is that much smaller, so the token totals
+keep the per-request figure. What changes is the price: the funnel splits each
+request's removal into the part new to the conversation, priced as fresh
+input, and the part an earlier turn already removed
+(``replayed_tokens_saved``), priced as cached prefix against the request's own
+cache mix (a read while warm, a re-write when cold). Rates against new input
+count the novel part only.
 """
 
 from __future__ import annotations
 
 import hashlib
+import threading
+from collections import OrderedDict
 from typing import Any
 
 from headroom.proxy.output_savings_policy import _unwrap_response_create_body
 
 __all__ = [
+    "ConversationSavings",
+    "get_conversation_savings",
+    "reset_conversation_savings",
     "savings_conversation_key",
     "turn_conversation_key",
 ]
@@ -44,9 +60,10 @@ def _explicit_id(value: Any) -> str:
 
 
 def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str | None:
-    """Identity under which a Responses request is compared with its conversation's last.
+    """Identity under which a Responses request's ``tokens_saved`` is a running total.
 
-    Returns ``None`` unless BOTH premises hold:
+    Returns ``None`` unless BOTH premises of the cumulative accounting hold, in
+    which case the funnel keeps ordinary per-request accounting:
 
     1. The request names one conversation. Only an explicit id counts: a
        top-level ``conversation_id``/``session_id``/``thread_id``, one of
@@ -54,12 +71,12 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        ``session_id`` the caller vouches for (a WebSocket, a session header).
        A ``thread_id`` wins over a ``session_id`` beside it: Codex sends both,
        and its ``session_id`` is the root thread's on every request of the
-       session, so a guardian or subagent request would otherwise replace
-       the root's previous request.
+       session, so a guardian or subagent request would otherwise reset the
+       root's running total and make its next turn re-book its history.
        Two things are deliberately NOT accepted. The holdout key's fallbacks
        (the instructions prefix, the literal ``responses``): two independent
-       conversations with the same instructions would share one previous
-       request. And ``prompt_cache_key``: it groups
+       conversations with the same instructions would share a running total
+       and suppress each other's savings. And ``prompt_cache_key``: it groups
        prompt-cache routing, and OpenAI documents one key shared across a
        user's sessions and forks, or across independent single-turn judging
        requests, so it aliases conversations the same way. An adapter that
@@ -67,9 +84,11 @@ def savings_conversation_key(body: Any, *, session_id: str | None = None) -> str
        ``session_id``; nothing here does.
     2. The request carries the whole transcript. With ``previous_response_id``
        or a server-side ``conversation`` the provider holds prior context and
-       the payload is this turn's increment, not a transcript to compare.
+       the payload is this turn's increment, so ``tokens_saved`` is already
+       per-request and must not be differenced.
 
-    Chat-completions bodies (no ``input``) return ``None``.
+    Chat-completions bodies (no ``input``) return ``None``: that handler keys
+    its running total on the prefix-tracker lineage instead.
     """
     if not isinstance(body, dict):
         return None
@@ -123,3 +142,59 @@ def turn_conversation_key(body: Any, *, session_id: str | None = None) -> str | 
     if not identity:
         return None
     return hashlib.sha256(("savings\x00" + identity).encode("utf-8", "ignore")).hexdigest()
+
+
+# Conversations tracked before the oldest is forgotten. A forgotten
+# conversation that is still live restarts from zero and re-counts its
+# transcript once, so the cap trades a bounded, one-off overcount for bounded
+# memory. 512 is far above the number of conversations one client keeps warm.
+DEFAULT_MAX_CONVERSATIONS = 512
+
+
+class ConversationSavings:
+    """Cumulative-per-turn savings to novel-this-turn savings, bounded."""
+
+    def __init__(self, max_conversations: int = DEFAULT_MAX_CONVERSATIONS) -> None:
+        self._max = max(1, int(max_conversations))
+        self._seen: OrderedDict[str, int] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
+        """Tokens this request removed for the first time in its conversation.
+
+        ``cumulative`` is the conversation's running removed-token total as of
+        this request. Returns ``None`` when the caller cannot supply both a
+        conversation key and a total, which means "this path does not
+        distinguish" -- the funnel then falls back to ``tokens_saved``, which
+        is already novel-only on providers that freeze their cached prefix.
+        """
+        if not conversation_key or cumulative is None:
+            return None
+
+        total = max(0, int(cumulative))
+        with self._lock:
+            previous = self._seen.get(conversation_key, 0)
+            self._seen[conversation_key] = total
+            self._seen.move_to_end(conversation_key)
+            while len(self._seen) > self._max:
+                self._seen.popitem(last=False)
+
+        # A total that went DOWN means the transcript shrank under it: a
+        # compaction, or a client that dropped history. Nothing was removed
+        # for the first time, and the next turn counts from the lower base
+        # rather than waiting for the old high-water mark to be re-reached.
+        return max(0, total - previous)
+
+
+_default = ConversationSavings()
+
+
+def get_conversation_savings() -> ConversationSavings:
+    """Process-wide ledger. One conversation spans many requests."""
+    return _default
+
+
+def reset_conversation_savings() -> None:
+    """Forget every conversation. Test helper only."""
+    global _default
+    _default = ConversationSavings()

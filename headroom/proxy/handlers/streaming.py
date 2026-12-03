@@ -26,6 +26,7 @@ from headroom.proxy.helpers import (
     parse_sse_events_from_byte_buffer,
     retry_after_ms,
 )
+from headroom.proxy.output_arm_key import remember_response_arm_key
 from headroom.proxy.provider_usage import (
     anthropic_cache_ttl_buckets,
     billed_input_for_provider,
@@ -42,12 +43,14 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.copilot_auth import apply_copilot_api_auth
+from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
 )
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -383,11 +386,14 @@ class StreamingMixin:
                                 usage_found[key] = value
 
             elif provider == "openai":
+                response = data.get("response")
+                if isinstance(response, dict) and isinstance(response.get("id"), str):
+                    # Responses ``response.*`` events: the id a next turn's
+                    # ``previous_response_id`` names.
+                    stream_state["response_id"] = response["id"]
                 chunk_usage = data.get("usage")
-                if not isinstance(chunk_usage, dict):
-                    response = data.get("response")
-                    if isinstance(response, dict):
-                        chunk_usage = response.get("usage")
+                if not isinstance(chunk_usage, dict) and isinstance(response, dict):
+                    chunk_usage = response.get("usage")
                 if isinstance(chunk_usage, dict):
                     # Chat Completions streams report prompt/completion tokens.
                     # Responses streams report input/output tokens under
@@ -887,9 +893,11 @@ class StreamingMixin:
         client: str | None = None,
         waste_signals: dict[str, int] | None = None,
         status_code: int = 200,
-        # Set by paths that know the conversation (OpenAI ``/v1/responses``),
-        # for attribution only. See ``RequestOutcome.conversation_key``.
+        # Set only by paths whose ``tokens_saved`` is the CONVERSATION's
+        # running total rather than this turn's: every handler that receives
+        # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
     ) -> None:
         from headroom.proxy.outcome import RequestOutcome
@@ -1118,6 +1126,7 @@ class StreamingMixin:
             original_messages=original_messages,
             waste_signals=waste_signals,
             conversation_key=conversation_key,
+            conversation_tokens_saved=conversation_tokens_saved,
             savings_measure=savings_measure,
         )
         await self._record_request_outcome(outcome)
@@ -1149,10 +1158,12 @@ class StreamingMixin:
         waste_signals: dict[str, int] | None = None,
         session_key: str | None = None,
         conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1197,10 +1208,12 @@ class StreamingMixin:
                 waste_signals=waste_signals,
                 session_key=session_key,
                 conversation_key=conversation_key,
+                conversation_tokens_saved=conversation_tokens_saved,
                 savings_measure=savings_measure,
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
+                output_arm_key=output_arm_key,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1232,10 +1245,12 @@ class StreamingMixin:
         waste_signals: dict[str, int] | None,
         session_key: str,
         conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1418,13 +1433,15 @@ class StreamingMixin:
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
-        streaming_client = self._select_streaming_client(url)
         try:
             retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             upstream_response = None
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                # Resolved per attempt: a watchdog expiry may have swapped the
+                # clients, and the retry belongs on the fresh one.
+                streaming_client = self._select_streaming_client(url)
                 request_trace = RequestWriteTrace()
                 try:
                     _upstream_req = streaming_client.build_request(
@@ -1537,7 +1554,7 @@ class StreamingMixin:
             self._cleanup_mid_turn_stream(session_key)
             return StreamingResponse(
                 _error_gen(),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="text/event-stream",
             )
 
@@ -1676,6 +1693,7 @@ class StreamingMixin:
                 waste_signals=waste_signals,
                 status_code=upstream_response.status_code,
                 conversation_key=conversation_key,
+                conversation_tokens_saved=conversation_tokens_saved,
                 savings_measure=savings_measure,
             )
             self._cleanup_mid_turn_stream(session_key)
@@ -2052,7 +2070,14 @@ class StreamingMixin:
                 )
                 yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
             except Exception as e:
-                logger.error(f"[{request_id}] Unexpected streaming error: {e}")
+                # Name the type and where it was raised: httpx transport errors
+                # raised mid-stream often have an empty str(), which logged as a
+                # bare "error:" line. Messages and the full traceback can quote
+                # request or response content, so describe_exception includes
+                # them only with HEADROOM_DEBUG_DUMP=full.
+                logger.error(
+                    "[%s] Unexpected streaming error: %s", request_id, describe_exception(e)
+                )
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail
@@ -2114,8 +2139,11 @@ class StreamingMixin:
                         completed_normally or client_left_after_terminal,
                     ),
                     conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                     savings_measure=savings_measure,
                 )
+                # A next turn naming this response keeps this request's arm.
+                remember_response_arm_key(stream_state.get("response_id"), output_arm_key)
                 if supports_mid_turn_coalescing(client) and pending_messages:
                     pending_event = json.dumps(
                         {"type": "headroom_pending_messages", "messages": pending_messages}
@@ -2165,6 +2193,8 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2426,6 +2456,8 @@ class StreamingMixin:
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
@@ -2453,6 +2485,8 @@ class StreamingMixin:
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -2666,12 +2700,14 @@ class StreamingMixin:
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,
                     waste_signals=waste_signals,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens) via {backend.name} [stream]"
                     )
 

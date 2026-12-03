@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from headroom.log_safety import describe_exception
+from headroom.log_safety import describe_exception, log_token
+from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
     headline_tokens_saved,
@@ -190,20 +191,32 @@ class RequestOutcome:
     #     one-field-add that proves the refactor pays out: per-
     #     harness visibility appears across EVERY handler with zero
     #     new bookkeeping at the call sites.
-    # conversation_key: stable across every turn of one conversation, when
-    #     the handler knows it (OpenAI ``/v1/responses``). Attribution only:
-    #     pipeline extensions read it from ``OutcomeSnapshot``. Savings are
-    #     booked per request on every path, so it does not change them.
+    # conversation_key: stable across every turn of one conversation, from
+    #     ``conversation_key_from_body``. Paired with
+    #     ``conversation_tokens_saved`` it lets the funnel tell a first-time
+    #     removal from a re-run of one already counted. Both stay ``None`` on
+    #     paths whose ``tokens_saved`` is already novel-only. Set by every
+    #     handler that receives the whole transcript each turn. See
+    #     ``conversation_savings``.
+    # conversation_tokens_saved: the conversation's RUNNING removed-token
+    #     total as of this request, which is what those two paths measure
+    #     every turn because the client re-sends the whole raw
+    #     transcript. Not the same quantity as ``tokens_saved`` on the WS
+    #     path, where the outcome carries a per-turn delta.
     conversation_key: str | None = None
+    conversation_tokens_saved: int | None = None
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
-    #     do not measure items yet. Its ``removed_old`` (removals in items the
-    #     previous request already carried) is the share of ``tokens_saved``
-    #     the funnel prices against the cached prefix: see
-    #     ``emit_request_outcome``.
+    #     do not measure items yet.
     savings_measure: ItemMeasure | None = None
     transforms_applied: tuple[str, ...] = ()
+    # shaped_output_tokens: the output the output-savings ledger observes for
+    #     this outcome, when it differs from the billed ``output_tokens``. A
+    #     WebSocket memory continuation is one logical turn billed as several
+    #     upstream requests; its final outcome carries the whole turn's output
+    #     here so the ledger sees one observation. None = use output_tokens.
+    shaped_output_tokens: int | None = None
     waste_signals: dict[str, int] | None = None
     num_messages: int = 0
     turn_id: str | None = None
@@ -336,6 +349,7 @@ class RequestOutcome:
         waste_signals: dict[str, int] | None = None,
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
     ) -> RequestOutcome:
@@ -412,6 +426,7 @@ class RequestOutcome:
             output_tokens=output_tokens,
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
+            conversation_tokens_saved=conversation_tokens_saved,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             status_code=status_code,
@@ -588,9 +603,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
 
             _rec = get_recorder()
 
+            shaped_output = (
+                outcome.output_tokens
+                if outcome.shaped_output_tokens is None
+                else outcome.shaped_output_tokens
+            )
+
             def _record_and_estimate() -> tuple[int, int]:
-                _rec.record_from_labels(outcome.transforms_applied, outcome.output_tokens)
-                return _rec.request_savings_range(outcome.transforms_applied, outcome.output_tokens)
+                _rec.record_from_labels(outcome.transforms_applied, shaped_output)
+                return _rec.request_savings_range(outcome.transforms_applied, shaped_output)
 
             # Both calls take the recorder lock, and the every-Nth record also
             # does a full read-modify-write of the ledger file — run them
@@ -609,6 +630,28 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
     project = outcome.project or get_current_project()
 
+    # Savings that are new to this conversation: the part of this request's
+    # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
+    # that do not distinguish. See ``conversation_savings``.
+    novel_tokens_saved = get_conversation_savings().novel(
+        outcome.conversation_key, outcome.conversation_tokens_saved
+    )
+    if novel_tokens_saved is None:
+        novel_tokens_saved = outcome.tokens_saved
+    # The part of this request's removal that an earlier turn already made.
+    # The request really is that much smaller, so it stays in the token
+    # totals; but it would have sat in the cached prefix, so it is PRICED
+    # there (a cache read while the cache is warm) instead of as fresh input.
+    # Measured from ``tokens_saved``, the wire figure for this request, so a
+    # session-end residual that removed nothing books nothing; capped at the
+    # running total, so a turn that carries a deferred frame's savings (the
+    # Responses WebSocket) cannot book the standing removal twice.
+    replayed_tokens_saved = 0
+    if outcome.conversation_key and outcome.conversation_tokens_saved is not None:
+        standing = min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))
+        replayed_tokens_saved = max(0, standing - novel_tokens_saved)
+    booked_tokens_saved = novel_tokens_saved + replayed_tokens_saved
+
     # Outcome stage: hand the meter's reading to any pipeline extension that
     # adapts to it — a ceiling that was hit, an effort setting that did or did
     # not pay off. The snapshot is frozen, so an extension can learn from the
@@ -616,8 +659,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # they did, the core records what happened, and attribution is the core's
     # arithmetic over both.
     #
-    # The snapshot carries the same per-request savings the running totals
-    # book, so an extension does not have to parse PERF lines.
+    # Emitted after the novel share is known, so an extension reads the same
+    # per-request savings the running totals book instead of parsing PERF lines.
     #
     # Best-effort: a handler without a pipeline manager, or an extension that
     # raises, must not affect the response or the stats below.
@@ -646,7 +689,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                     turn_index=outcome.turn_index,
                     transforms_applied=tuple(str(t) for t in (outcome.transforms_applied or ())),
                     tokens_saved=outcome.tokens_saved,
-                    novel_tokens_saved=outcome.tokens_saved,
+                    novel_tokens_saved=novel_tokens_saved,
                     attribution={
                         dimension: label
                         for dimension, label in (("project", project), ("client", outcome.client))
@@ -693,26 +736,14 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
-    # Every removed token is booked, re-sent ones included. Their dollars are
-    # not all alike: a removal inside items the previous request already
-    # carried sat in the prefix that request cached, so a warm turn would have
-    # read it at the cache-read rate. That share is priced against the prefix,
-    # the rest against the live zone.
-    # shortcut: the prefix region stops at the reads this request reported, so a
-    # replayed removal larger than them prices the excess at the live-zone mix;
-    # the savings record's warm ratio (#4236) replaces this when #4238 wires it.
-    measure = outcome.savings_measure
-    prefix_tokens_saved = (
-        min(max(0, measure.removed_old), max(0, outcome.tokens_saved)) if measure else 0
-    )
-
     # 1. Prometheus / SavingsTracker.
     await handler.metrics.record_request(
         provider=outcome.provider,
         model=outcome.model,
         input_tokens=billed_input_tokens,
         output_tokens=outcome.output_tokens,
-        tokens_saved=outcome.tokens_saved,
+        tokens_saved=booked_tokens_saved,
+        replayed_tokens_saved=replayed_tokens_saved,
         latency_ms=outcome.total_latency_ms,
         cached=outcome.cache_hit,
         overhead_ms=outcome.overhead_ms,
@@ -739,7 +770,6 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         # OpenAI never charges.
         cache_inferred=outcome.cache_inferred,
         input_provider_reported=input_provider_reported,
-        prefix_tokens_saved=prefix_tokens_saved,
     )
 
     # 2. Cost tracker (optional).
@@ -747,7 +777,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if cost_tracker is not None:
         cost_tracker.record_tokens(
             outcome.model,
-            outcome.tokens_saved,
+            booked_tokens_saved,
             billed_input_tokens,
             cache_read_tokens=outcome.cache_read_tokens,
             cache_write_tokens=outcome.cache_write_tokens,
@@ -760,8 +790,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # cost tracker feeds the dashboard's per-model table, which read
             # compression only while its own headline counted both layers.
             tool_schema_saved=tool_search_saved,
+            replayed_saved=replayed_tokens_saved,
             provider_reported=input_provider_reported,
-            prefix_tokens_saved=prefix_tokens_saved,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
@@ -811,7 +841,12 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    a harness was identified — keeps the unidentified-traffic
     #    line unchanged, and gives ``headroom perf --client X``
     #    parsers a clean key to filter on.
-    client_part = f" client={outcome.client}" if outcome.client else ""
+    client_part = f" client={log_token(outcome.client)}" if outcome.client else ""
+    # Only when it differs: on every path that reports novel-only savings the
+    # two are equal and a second identical number is noise.
+    novel_part = (
+        f"tok_novel={novel_tokens_saved} " if novel_tokens_saved != outcome.tokens_saved else ""
+    )
     # ``cached=1`` marks a turn answered from Headroom's own response cache.
     # Such a turn never contacts the upstream, so it has no outbound_request
     # line, no upstream stage timings, and all-zero token counters — which
@@ -831,9 +866,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     encoded_savings = encode(savings_breakdown)
     logger.info(
         f"[{outcome.perf_request_id or outcome.request_id}] PERF "
-        f"model={outcome.model} msgs={outcome.num_messages} "
+        f"model={log_token(outcome.model)} msgs={outcome.num_messages} "
         f"tok_before={outcome.original_tokens} tok_after={outcome.optimized_tokens} "
         f"tok_saved={outcome.tokens_saved} "
+        f"{novel_part}"
         f"tok_inflated={outcome.tokens_inflated} "
         f"tool_saved={tool_saved} "
         f"total_saved={total_saved} "
