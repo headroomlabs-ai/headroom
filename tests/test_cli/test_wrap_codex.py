@@ -1904,7 +1904,7 @@ def _stub_headroom_probe(monkeypatch: pytest.MonkeyPatch, live: set[int]) -> lis
         probed.append(port)
         return port in live
 
-    monkeypatch.setattr(port_discovery, "probe_headroom_proxy", probe)
+    monkeypatch.setattr(port_discovery, "headroom_proxy_identified", probe)
     return probed
 
 
@@ -2324,31 +2324,29 @@ def test_codex_session_launch_settings_live_headroom_outranks_exact_allowlist(
     assert (wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env) is ours
 
 
-@pytest.mark.parametrize(
-    ("livez", "ours"),
-    [
-        ({"service": "headroom-proxy", "alive": True, "version": "test"}, True),
-        ({"status": "ok"}, False),
-        (None, False),
-    ],
-    ids=["headroom-proxy", "other-server", "no-livez"],
-)
-def test_codex_session_launch_settings_probe_tells_proxy_from_gateway(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, livez: dict[str, Any] | None, ours: bool
-) -> None:
-    # Same disagreement as above, decided by a real /livez request to a real
-    # local server: only Headroom's identity makes the exact-allowlisted port ours.
+_HEADROOM_LIVEZ = {"service": "headroom-proxy", "alive": True, "version": "test"}
+
+
+def _serve_json(routes: dict[str, tuple[int, dict[str, Any] | None, str | None]]) -> Any:
+    """Start a local HTTP server answering ``routes``; ``"*"`` matches any path.
+
+    Each route is ``(status, json_body, location)``. Returns the server.
+    """
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
-            if self.path != "/livez" or livez is None:
+            route = routes.get(self.path) or routes.get("*")
+            if route is None:
                 self.send_error(404)
                 return
-            body = json.dumps(livez).encode()
-            self.send_response(200)
+            status, payload, location = route
+            body = json.dumps(payload).encode() if payload is not None else b""
+            self.send_response(status)
+            if location is not None:
+                self.send_header("Location", location)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -2357,24 +2355,55 @@ def test_codex_session_launch_settings_probe_tells_proxy_from_gateway(
         def log_message(self, *args: object) -> None:
             pass
 
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _launch_against_allowlisted_gateway(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, server_port: int
+) -> tuple[str, dict[str, str]]:
+    # Init's marked table on the server's port, a root repointed at the
+    # built-in OpenAI URL, an exact allowlist entry for that port and a wrap
+    # on 9898: the configuration signals disagree, so only the probe decides.
+    provider_url = f"http://127.0.0.1:{server_port}/v1"
+    codex_home = _init_config_with_root(
+        monkeypatch, tmp_path, provider_url, "https://api.openai.com/v1"
+    )
+    _, env, _ = wrap_mod._codex_session_launch_settings(
+        port=9898,
+        codex_args=("resume", "s"),
+        environ={
+            "CODEX_HOME": str(codex_home),
+            "HEADROOM_ALLOWED_BASE_URLS": f"http://127.0.0.1:{server_port}",
+        },
+    )
+    return provider_url, env
+
+
+@pytest.mark.parametrize(
+    ("livez", "ours"),
+    [
+        (_HEADROOM_LIVEZ, True),
+        ({"alive": True, "version": "1.0"}, False),
+        ({"status": "ok"}, False),
+        (None, False),
+    ],
+    ids=["headroom-proxy", "legacy-shape-gateway", "other-server", "no-livez"],
+)
+def test_codex_session_launch_settings_probe_tells_proxy_from_gateway(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, livez: dict[str, Any] | None, ours: bool
+) -> None:
+    # Decided by a real /livez request to a real local server: only the
+    # explicit Headroom identity makes the exact-allowlisted port ours. A
+    # gateway's generic {"alive", "version"} health answer is inconclusive
+    # and keeps the gateway.
     for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server = _serve_json({"/livez": (200, livez, None)} if livez is not None else {})
     try:
-        server_port = server.server_address[1]
-        provider_url = f"http://127.0.0.1:{server_port}/v1"
-        codex_home = _init_config_with_root(
-            monkeypatch, tmp_path, provider_url, "https://api.openai.com/v1"
-        )
-        _, env, _ = wrap_mod._codex_session_launch_settings(
-            port=9898,
-            codex_args=("resume", "s"),
-            environ={
-                "CODEX_HOME": str(codex_home),
-                "HEADROOM_ALLOWED_BASE_URLS": f"http://127.0.0.1:{server_port}",
-            },
+        provider_url, env = _launch_against_allowlisted_gateway(
+            monkeypatch, tmp_path, server.server_address[1]
         )
     finally:
         server.shutdown()
@@ -2384,6 +2413,57 @@ def test_codex_session_launch_settings_probe_tells_proxy_from_gateway(
         assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
     else:
         assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == provider_url
+
+
+def test_codex_session_launch_settings_probe_does_not_follow_redirects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The gateway redirects /livez to a Headroom identity elsewhere. The probe
+    # must not follow it (a redirect could leave the machine), so the gateway
+    # keeps its upstream.
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    target = _serve_json({"*": (200, _HEADROOM_LIVEZ, None)})
+    target_url = f"http://127.0.0.1:{target.server_address[1]}/livez"
+    gateway = _serve_json({"/livez": (302, None, target_url)})
+    try:
+        provider_url, env = _launch_against_allowlisted_gateway(
+            monkeypatch, tmp_path, gateway.server_address[1]
+        )
+    finally:
+        for server in (gateway, target):
+            server.shutdown()
+            server.server_close()
+
+    assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == provider_url
+
+
+def test_codex_session_launch_settings_probe_ignores_environment_proxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An HTTP_PROXY that answers every request with Headroom's identity must
+    # not be consulted: the probe goes straight to the loopback port, where the
+    # gateway's ordinary health answer keeps its upstream.
+    import urllib.request
+
+    env_proxy = _serve_json({"*": (200, _HEADROOM_LIVEZ, None)})
+    gateway = _serve_json({"/livez": (200, {"status": "ok"}, None)})
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{env_proxy.server_address[1]}")
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{env_proxy.server_address[1]}")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    # urlopen caches its opener (and the proxies it read) on first use.
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    try:
+        provider_url, env = _launch_against_allowlisted_gateway(
+            monkeypatch, tmp_path, gateway.server_address[1]
+        )
+    finally:
+        for server in (gateway, env_proxy):
+            server.shutdown()
+            server.server_close()
+
+    assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == provider_url
 
 
 def test_codex_session_launch_settings_https_loopback_gateway_not_probed(
