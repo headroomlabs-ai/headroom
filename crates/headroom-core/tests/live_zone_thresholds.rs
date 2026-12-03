@@ -141,7 +141,7 @@ fn a_json_array_with_a_serde_private_key_is_forwarded_byte_for_byte() {
     let threshold = threshold_for(ContentType::JsonArray);
     for key in [
         r"$serde_json::private::Number",
-        r"$serde_json::private::Number",
+        r"\u0024serde_json::private::Number",
     ] {
         for rows in [5, 8] {
             let row = format!(
