@@ -707,6 +707,62 @@ def test_relative_recorded_config_is_refused_instead_of_guessed(
     assert not (work / "config" / "opencode.json").exists()
 
 
+def test_legacy_relative_snapshot_beside_the_link_is_moved_before_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy snapshot beside the link has to reach the file apply wrote.
+
+    Migration named the resolved destination and then looked for the backup
+    there. The legacy snapshot sat beside the link, so removal found nothing,
+    reported success, and left the pre-install config unrestored.
+    """
+    from headroom.cli import install as inst
+
+    work = tmp_path / "dotfiles" / "work.json"
+    work.parent.mkdir(parents=True)
+    _write_credential_config(work, "{env:DEEPSEEK_API_KEY}")
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    link_side = link.with_name(link.name + ".headroom-backup")
+    link_side.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if str(self) == str(link):
+            return work
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.mutations = [
+        ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+    ]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+
+    inst._migrate_legacy_opencode_records(manifest)
+
+    backup_file = work.with_name(work.name + ".headroom-backup")
+    assert [record.path for record in manifest.mutations] == [str(work)]
+    assert [artifact.path for artifact in manifest.artifacts] == [str(work)]
+    assert manifest.artifacts[0].metadata["backup_path"] == str(backup_file)
+    assert backup_file.exists()
+    assert not link_side.exists()
+
+    revert_provider_scope(manifest.mutations[0], manifest, restore_backup=True)
+
+    assert json.loads(work.read_text()) == {"theme": "dark"}
+    assert not backup_file.exists()
+
+
 def test_symlinked_config_records_the_file_the_apply_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

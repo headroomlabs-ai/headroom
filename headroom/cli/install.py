@@ -65,6 +65,7 @@ from headroom.providers.opencode.install import (
     _upstream_identity,
     _upstream_url,
     configured_opencode_path,
+    configured_opencode_spelling,
     restore_opencode_backup,
 )
 
@@ -352,6 +353,43 @@ def _same_opencode_file(left: str, right: str) -> bool:
         return False
 
 
+def _locate_legacy_opencode_backup(recorded: object, spelled: Path, target: Path) -> Path | None:
+    """The file a legacy relative record's snapshot actually sits at, if any.
+
+    A relative record leaves two honest candidates: the ``backup_path`` it
+    wrote, read against the installing directory, and the snapshot beside the
+    override as the operator spells it -- which is beside the link when the
+    config is a symlink. Only after those, the resolved target's own backup.
+    """
+    candidates: list[Path] = []
+    if isinstance(recorded, str) and recorded:
+        candidates.append(Path(recorded).expanduser())
+    candidates.append(spelled.with_name(spelled.name + ".headroom-backup"))
+    candidates.append(target.with_name(target.name + ".headroom-backup"))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _adopt_located_opencode_backup(source: Path, backup_path: Path) -> Path:
+    """Move a located snapshot to the deployment's one backup path.
+
+    Returns the path the record should name: the canonical one after a move,
+    the original when the move fails, so a snapshot that cannot be relocated is
+    still restored instead of being reported as a success that restored
+    nothing.
+    """
+    if _same_opencode_file(str(source), str(backup_path)) or backup_path.exists():
+        return backup_path
+    try:
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(backup_path))
+    except OSError:
+        return source
+    return backup_path
+
+
 def _migrate_legacy_opencode_records(manifest: DeploymentManifest) -> None:
     """Move stored relative OpenCode records onto the file now named absolutely.
 
@@ -365,6 +403,9 @@ def _migrate_legacy_opencode_records(manifest: DeploymentManifest) -> None:
     was written into. A relative override is a statement about the current
     directory only, so it never migrates anything.
     """
+    spelled = configured_opencode_spelling()
+    if spelled is None:
+        return
     target = configured_opencode_path(require_absolute_env=True)
     if target is None:
         return
@@ -383,8 +424,17 @@ def _migrate_legacy_opencode_records(manifest: DeploymentManifest) -> None:
             continue
         if Path(artifact.path).expanduser().is_absolute():
             continue
+        recorded = artifact.metadata.get("backup_path")
+        source = _locate_legacy_opencode_backup(recorded, spelled, target)
         artifact.path = str(target)
-        if isinstance(artifact.metadata.get("backup_path"), str):
+        if source is not None:
+            # The snapshot moves to the deployment's one backup path. If it
+            # cannot, the record names where it actually is: either way removal
+            # restores the file the provider was written into.
+            artifact.metadata["backup_path"] = str(
+                _adopt_located_opencode_backup(source, backup_path)
+            )
+        elif isinstance(recorded, str):
             artifact.metadata["backup_path"] = str(backup_path)
         migrated = True
     if not migrated:

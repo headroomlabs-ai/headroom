@@ -259,6 +259,22 @@ def _absolute_config_path(path_text: str) -> Path:
     return Path(path_text).expanduser().resolve()
 
 
+def configured_opencode_spelling() -> Path | None:
+    """The absolute file an explicit override names, with its links intact.
+
+    This is the path as the operator spelled it, made absolute: a symlink here
+    is a link, not the file it points at. Only an absolute override counts --
+    a relative one names a file through the current directory, which says
+    nothing about which file an older record meant.
+    """
+    raw = (
+        os.environ.get("OPENCODE_CONFIG", "").strip() or os.environ.get("OPENCODE_HOME", "").strip()
+    )
+    if not raw or not Path(raw).expanduser().is_absolute():
+        return None
+    return Path(os.path.abspath(os.path.expanduser(str(opencode_config_path()))))
+
+
 def configured_opencode_path(*, require_absolute_env: bool = False) -> Path | None:
     """The config file an explicit override names, or None when none is set.
 
@@ -267,12 +283,13 @@ def configured_opencode_path(*, require_absolute_env: bool = False) -> Path | No
     that decides what this run writes, but it is not evidence about what a
     stored relative record meant, so it must never migrate one.
     """
+    if require_absolute_env:
+        spelling = configured_opencode_spelling()
+        return None if spelling is None else _absolute_config_path(str(spelling))
     raw = (
         os.environ.get("OPENCODE_CONFIG", "").strip() or os.environ.get("OPENCODE_HOME", "").strip()
     )
     if not raw:
-        return None
-    if require_absolute_env and not Path(raw).expanduser().is_absolute():
         return None
     return _absolute_config_path(str(opencode_config_path()))
 
