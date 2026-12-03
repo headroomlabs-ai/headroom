@@ -10,14 +10,16 @@ from pathlib import Path
 
 import pytest
 
+from headroom.install import state
 from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
-from headroom.install.paths import manifest_path, profile_root
+from headroom.install.paths import manifest_path, profile_root, recovery_manifest_path
 from headroom.install.state import (
     ManifestError,
     delete_manifest,
     delete_recovery_manifest,
     list_manifests,
     load_manifest,
+    restore_recovery_manifest,
     save_manifest,
     save_recovery_manifest,
 )
@@ -408,6 +410,109 @@ def test_provider_options_sidecar_is_cleared_with_the_store(monkeypatch, tmp_pat
     loaded = load_manifest("default")
     assert loaded is not None
     assert loaded.provider_options == {}
+
+
+def test_failed_option_store_write_publishes_nothing(
+    monkeypatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed sidecar write must not leave the new manifest paired with old options.
+
+    Deactivation captures the live credential, strips it from the tool config,
+    then saves the stopped profile. If the option store cannot be written, the
+    manifest write must not land either: the profile on disk then keeps the
+    mutations and options it was saved with -- a consistent, still-working
+    deployment -- instead of a stopped manifest whose key is gone.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _manifest()
+    manifest.provider_options = {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    manifest.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(manifest)
+
+    stopped = _manifest()
+    stopped.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    stopped.mutations = []
+
+    def _exploding_write(path: Path, manifest: DeploymentManifest) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched, caplog.at_level(logging.WARNING):
+        patched.setattr(state, "_write_provider_options", _exploding_write)
+        save_manifest(stopped)
+
+    assert any("Cannot save deployment manifest" in record.message for record in caplog.records)
+    loaded = load_manifest("default")
+    assert loaded is not None
+    # The pair on disk is the one that was saved together, not a mix.
+    assert loaded.mutations
+    assert loaded.provider_options == {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+
+
+def test_restore_recovery_manifest_restores_the_credential(monkeypatch, tmp_path: Path) -> None:
+    """Manual recovery must restore the whole snapshot, provider options included.
+
+    The snapshot's credential lives in a sidecar beside it, so copying only the
+    manifest the failure message names restored a deployment with no
+    ``provider_options`` and left OpenCode unauthenticated.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    original = _manifest()
+    original.provider_options = {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
+    original.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_recovery_manifest(original)
+
+    # The failed apply overwrote the active manifest and its store.
+    broken = _manifest()
+    broken.port = 9999
+    broken.provider_options = {"opencode": {"apiKey": "sk-failed"}}
+    save_manifest(broken)
+    assert load_manifest("default").port == 9999
+
+    assert restore_recovery_manifest("default") is True
+
+    restored = load_manifest("default")
+    assert restored is not None
+    assert restored.port == 8787
+    assert restored.provider_options == {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
+
+
+def test_restore_recovery_manifest_clears_an_inherited_credential(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A snapshot with no credential must not inherit the failed apply's key."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_recovery_manifest(_manifest())
+
+    broken = _manifest()
+    broken.provider_options = {"opencode": {"apiKey": "sk-failed"}}
+    save_manifest(broken)
+
+    assert restore_recovery_manifest("default") is True
+
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.provider_options == {}
+
+
+def test_restore_recovery_manifest_refuses_a_corrupt_snapshot(monkeypatch, tmp_path: Path) -> None:
+    """A corrupt snapshot must not overwrite the active manifest."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_manifest(_manifest())
+    recovery_manifest_path("default").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(ManifestError):
+        restore_recovery_manifest("default")
+
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.profile == "default"
+
+
+def test_restore_recovery_manifest_reports_a_missing_snapshot(monkeypatch, tmp_path: Path) -> None:
+    """Nothing to restore is a False result, not an exception."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    assert restore_recovery_manifest("default") is False
 
 
 def test_load_manifest_reads_a_profile_written_by_a_newer_cli(monkeypatch, tmp_path: Path) -> None:

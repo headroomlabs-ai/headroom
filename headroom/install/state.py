@@ -150,8 +150,14 @@ def _save_manifest_at(
         _narrow_profile_root(root)
     manifest.updated_at = iso_utc_now()
     try:
-        _atomic_write_text(path, _manifest_json(manifest))
+        # The option store goes first. A stop captures the credential and then
+        # strips it from the live tool config, so if the sidecar write fails
+        # there is nothing left to recover it from -- and publishing the new
+        # manifest anyway would pair it with the OLD options, silently. Writing
+        # the store first makes the failed pair publish nothing: the manifest on
+        # disk stays the one those options were saved with, which still loads.
         _write_provider_options(path, manifest)
+        _atomic_write_text(path, _manifest_json(manifest))
     except OSError:
         if strict:
             raise
@@ -188,6 +194,42 @@ def save_recovery_manifest(manifest: DeploymentManifest) -> None:
     """Persist an inactive, complete snapshot for failed deployment recovery."""
 
     _save_manifest_at(recovery_manifest_path(manifest.profile), manifest, strict=True)
+
+
+def restore_recovery_manifest(profile: str = "default") -> bool:
+    """Restore the retained recovery snapshot over the active manifest.
+
+    The snapshot is not self-contained: its credential store sits in a sidecar
+    beside it, because ``manifest.json`` itself has to stay in the on-disk
+    format older CLIs can parse. Copying the snapshot file by hand therefore
+    restored the deployment with no ``provider_options`` and left OpenCode
+    unauthenticated. This copies both, so a recovery is complete.
+
+    Returns False when there is no snapshot. The snapshot is parsed first: a
+    corrupt one must not overwrite the active manifest.
+    """
+    source = recovery_manifest_path(profile)
+    if not source.exists():
+        return False
+    try:
+        _manifest_from_payload(json.loads(source.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as e:
+        raise ManifestError(
+            f"recovery snapshot for deployment '{profile}' is corrupt ({source}): {e}"
+        ) from e
+
+    target = manifest_path(profile)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    source_options = _provider_options_path(source)
+    target_options = _provider_options_path(target)
+    if source_options.exists():
+        shutil.copy2(source_options, target_options)
+    else:
+        # The snapshot recorded no credential: the restored deployment must not
+        # inherit the one the failed apply left behind.
+        target_options.unlink(missing_ok=True)
+    return True
 
 
 def delete_recovery_manifest(profile: str = "default") -> None:

@@ -15,7 +15,7 @@ from headroom.cli.main import main
 from headroom.install.models import DeploymentManifest, ManagedMutation
 from headroom.install.planner import build_tool_envs
 from headroom.install.state import load_manifest as load_state_manifest
-from headroom.install.state import save_manifest_strict
+from headroom.install.state import save_manifest_strict, save_recovery_manifest
 
 
 def test_require_manifest_resolves_single_profile_when_default_missing(monkeypatch):
@@ -2283,3 +2283,77 @@ def test_recovery_snapshot_captures_a_credential_rotated_in_the_tool_config(
         recovery.with_name(recovery.name + ".provider-options.json").read_text(encoding="utf-8")
     )
     assert sidecar["opencode"]["apiKey"] == "sk-rotated-in-config"
+
+
+def test_install_recover_restores_the_credential_with_the_manifest(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The manual recovery path must restore the whole snapshot, key included.
+
+    The apply failure message points operators at the recovery snapshot, whose
+    credential lives in a sidecar beside it. Copying only the manifest restored
+    the deployment with no ``provider_options`` and left OpenCode
+    unauthenticated, so the supported path is ``headroom install recover``.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / "opencode.json"
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={
+            "opencode": {
+                "apiKey": "sk-snapshot",
+                "_upstream": "https://upstream.example/v1",
+                "_upstream_v": 2,
+            }
+        },
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(config_file))],
+    )
+    save_recovery_manifest(previous)
+
+    # The failed apply left a stopped manifest behind with no credential.
+    broken = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_manifest_strict(broken)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "including its provider credential" in res.output
+    assert not recovery_path("default").exists()
+    restored = load_state_manifest("default")
+    assert restored is not None
+    assert restored.scope == "provider"
+    assert restored.provider_options == previous.provider_options
+    assert restored.mutations == previous.mutations
+
+
+def test_install_recover_without_a_snapshot_is_a_clean_error(monkeypatch, tmp_path: Path) -> None:
+    """Nothing to restore reports the missing snapshot instead of a traceback."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code != 0
+    assert "No recovery snapshot" in res.output

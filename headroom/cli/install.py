@@ -45,6 +45,7 @@ from headroom.install.state import (
     delete_recovery_manifest,
     list_manifests,
     load_manifest,
+    restore_recovery_manifest,
     save_manifest,
     save_manifest_strict,
     save_recovery_manifest,
@@ -781,7 +782,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
                     f"Failed to install deployment '{profile}': {exc}; "
                     f"previous deployment restoration also failed: {restore_error}; "
                     f"recovery snapshot: {recovery_manifest_path(profile)}; "
-                    "restore it after resolving the failure"
+                    f"run `headroom install recover --profile {profile}` after resolving "
+                    "the failure"
                 ) from exc
             _delete_recovery_snapshot(profile)
 
@@ -789,7 +791,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             if recovery_saved:
                 return (
                     f"; recovery snapshot: {recovery_manifest_path(profile)}; "
-                    "remove the new owner before restoring the snapshot"
+                    f"run `headroom install recover --profile {profile}` after removing "
+                    "the new owner"
                 )
             return ""
 
@@ -1302,6 +1305,38 @@ def install_restart(profile: str) -> None:
     _start_deployment(manifest)
     _activate_deployment_mutations(manifest)
     click.echo(f"Restarted deployment '{profile}'.")
+
+
+@install.command("recover")
+@click.option("--profile", default="default", show_default=True, help="Deployment profile name.")
+def install_recover(profile: str) -> None:
+    """Restore the retained recovery snapshot after a failed apply.
+
+    Restores the manifest and the provider option store it was saved with, so
+    OpenCode credentials come back with it: the snapshot's credential lives in
+    a sidecar beside it, and copying the manifest alone restored a deployment
+    with no key. Stop any owner the failed apply left behind first.
+    """
+
+    try:
+        restored = restore_recovery_manifest(profile)
+    except (ManifestError, OSError) as exc:
+        raise click.ClickException(
+            f"Failed to restore deployment '{profile}' from its recovery snapshot: {exc}. "
+            "The active manifest was left untouched."
+        ) from None
+    if not restored:
+        raise click.ClickException(
+            f"No recovery snapshot for deployment '{profile}' at {recovery_manifest_path(profile)}."
+        )
+    # The snapshot is spent once it is back on the active profile: leaving it
+    # behind would let a later recovery restore a manifest the operator has
+    # since moved away from.
+    _delete_recovery_snapshot(profile)
+    click.echo(
+        f"Restored deployment '{profile}' from {recovery_manifest_path(profile)}, "
+        "including its provider credential."
+    )
 
 
 @install.command("remove")

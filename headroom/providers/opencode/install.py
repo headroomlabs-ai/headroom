@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 from headroom import fsutil
 from headroom.install.models import ConfigScope, DeploymentManifest, ManagedMutation, ToolTarget
 from headroom.install.paths import opencode_config_path
+from headroom.install.state import save_manifest
 
 from .config import (
     _inject_key_into_json,
@@ -201,7 +202,7 @@ def _store_options(manifest: DeploymentManifest, options: dict[str, Any]) -> Non
     store[ToolTarget.OPENCODE.value] = to_store
 
 
-def _capture_options(path: Path, manifest: DeploymentManifest) -> None:
+def _capture_options(path: Path, manifest: DeploymentManifest) -> bool:
     """Mirror the credential from the config into the deployment state.
 
     Called before the provider entry is removed: the config is rewritten
@@ -210,26 +211,30 @@ def _capture_options(path: Path, manifest: DeploymentManifest) -> None:
     a key the user deleted -- or never set -- must stay deleted, or the next
     activation resurrects it from the store. Only a config with no provider
     entry at all (already deactivated) leaves the store untouched.
+
+    Returns True when the store changed and needs persisting.
     """
     if _upstream_url(manifest) is None:
-        return
+        return False
     # The active credential was written for the upstream this deployment had
     # when it was applied. If the state still records a binding for a
     # different upstream, this deployment's saved URL changed: that credential
     # belongs to the old destination, so never recapture it as the new one.
     if _stored_binding_rejected(manifest):
-        return
+        return False
     data = _parse_json_loose(fsutil.read_text(path, default=""))
     entry = _headroom_entry(data)
     if not isinstance(entry, dict):
-        return
+        return False
     options = _user_options(entry)
     if options:
         _store_options(manifest, options)
-        return
+        return True
     store = manifest.provider_options
-    if isinstance(store, dict):
+    if isinstance(store, dict) and ToolTarget.OPENCODE.value in store:
         store.pop(ToolTarget.OPENCODE.value, None)
+        return True
+    return False
 
 
 def build_install_env(*, port: int, backend: str) -> dict[str, str]:
@@ -343,8 +348,13 @@ def revert_provider_scope(
     path = Path(mutation.path)
     backup_file = path.with_name(path.name + ".headroom-backup")
     migrate_legacy_opencode_jsonc_backup(path, backup_file)
-    # Keep the credential before the provider entry goes away.
-    _capture_options(path, manifest)
+    # Keep the credential before the provider entry goes away, and persist the
+    # capture before the strip: the live config is the only place the key
+    # exists, so a crash between the strip and the caller's next save would
+    # lose it for good. A failed save warns rather than aborting the teardown;
+    # the store on disk is then the previous, still-paired one.
+    if _capture_options(path, manifest):
+        save_manifest(manifest)
     if restore_backup and backup_file.exists():
         try:
             restore_opencode_backup(str(path), str(backup_file))
