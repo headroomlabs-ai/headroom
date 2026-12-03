@@ -950,20 +950,24 @@ enum Shebang {
     Ambiguous,
 }
 
-/// The bytes GNU env `-S` splits on (coreutils `env.c`): space, tab,
-/// newline, vertical tab, form feed and carriage return.
+/// The bytes newer GNU env `-S` splits on: space, tab, newline, vertical
+/// tab, form feed and carriage return. coreutils 8.32 splits only on space,
+/// tab and newline and keeps the other three inside a word, so a `-S`
+/// string holding one reads differently by version.
 const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
 
-/// Split an `env -S` string as GNU env does, conservatively: the
-/// [`ENV_SPLIT_SEPARATORS`] separate, `'...'` and `"..."` quote. Escapes,
-/// `$` expansion, `#` comments and unbalanced quotes are not modelled, so
-/// they yield `None`.
+/// Split an `env -S` string as GNU env does, conservatively: space, tab and
+/// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
+/// carriage return anywhere (the splitting depends on the coreutils
+/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
+/// not modelled, so they yield `None`.
 fn split_env_string(s: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote: Option<char> = None;
     for c in s.chars() {
         match (quote, c) {
+            (_, '\u{b}' | '\u{c}' | '\r') => return None,
             (Some(q), c) if c == q => quote = None,
             (Some('"'), '\\' | '$') => return None,
             (Some(_), c) => word.get_or_insert_with(String::new).push(c),
@@ -973,7 +977,7 @@ fn split_env_string(s: &str) -> Option<Vec<String>> {
             }
             (None, '\\' | '$') => return None,
             (None, '#') if word.is_none() => return None,
-            (None, c) if ENV_SPLIT_SEPARATORS.contains(&c) => words.extend(word.take()),
+            (None, ' ' | '\t' | '\n') => words.extend(word.take()),
             (None, c) => word.get_or_insert_with(String::new).push(c),
         }
     }
@@ -3810,18 +3814,23 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
     }
 
     #[test]
-    fn env_split_string_separators_match_gnu_env() {
-        // GNU env -S also splits on vertical tab, form feed and carriage
-        // return: `bash<VT>-e` runs bash with -e. Such a shell script passes
-        // through byte for byte, with no hint or a JavaScript hint. A word
-        // outside -S holding one of those bytes cannot be read and is
-        // ambiguous, so it passes through too.
+    fn env_split_string_separators_depend_on_the_coreutils_version() {
+        // coreutils 8.32 keeps vertical tab, form feed and carriage return
+        // inside a word; newer GNU env splits on them. A `-S` string holding
+        // one has no single reading, so the shebang is ambiguous and the
+        // input passes through byte for byte, with no hint or a JavaScript
+        // hint, as does a word outside -S holding one. Space, tab and
+        // newline still separate.
         let body = js_parseable_shell_body();
         for shebang in [
             "#!/usr/bin/env -S bash\u{b}-e",
             "#!/usr/bin/env -S bash\u{c}-e",
             "#!/usr/bin/env -S bash\r-e",
             "#!/usr/bin/env -S\u{b}bash",
+            "#!/usr/bin/env -S X=a\u{b}node bash",
+            "#!/usr/bin/env -S X=a\u{c}node bash",
+            "#!/usr/bin/env -S X=a\rnode bash",
+            "#!/usr/bin/env -S \"X=a\u{b}node\" bash",
             "#!/usr/bin/env bash\u{b}-e",
             "#!/bin/bash\u{b}-e",
         ] {
@@ -3834,10 +3843,8 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                 );
             }
         }
-        assert_eq!(
-            detect_language(&format!("#!/usr/bin/env -S bash\u{b}-e\n{body}")),
-            (CodeLanguage::Bash, 1.0)
-        );
+        let tab = format!("#!/usr/bin/env -S X=a\tbash -e\n{body}");
+        assert_eq!(detect_language(&tab), (CodeLanguage::Bash, 1.0));
     }
 
     #[test]
