@@ -351,7 +351,9 @@ impl DiffCompressor {
 
         // File cap: if too many, sort by total changes (most first) and
         // keep the top `max_files`. The dropped files' names are kept in
-        // stats for observability — Python silently discards them.
+        // stats for observability and listed in the summary footer, so the
+        // reader knows the diff it sees is incomplete.
+        let mut omitted_paths: Vec<String> = Vec::new();
         if diff_files.len() > self.config.max_files {
             diff_files.sort_by(|a, b| {
                 let a_changes = a.total_additions() + a.total_deletions();
@@ -363,6 +365,7 @@ impl DiffCompressor {
                 .iter()
                 .map(|f| format!("{} -> {}", f.old_file, f.new_file))
                 .collect();
+            omitted_paths = dropped.iter().map(file_display_path).collect();
         }
         stats.files_kept = diff_files.len();
 
@@ -471,6 +474,7 @@ impl DiffCompressor {
             total_additions,
             total_deletions,
             hunks_removed_total,
+            &omitted_paths,
         );
         let compressed_line_count = count_split_lines(&compressed_output);
 
@@ -508,6 +512,23 @@ impl DiffCompressor {
             stats.cache_key_emitted = true;
         } else if !self.config.enable_ccr {
             stats.ccr_skipped_reason = Some("ccr disabled".into());
+        } else if !omitted_paths.is_empty() || hunks_removed_total > 0 {
+            // Changed lines were dropped (whole files over `max_files`, or
+            // hunks over `max_hunks_per_file`), but the output is too close
+            // to the input size for a retrieval marker, so they could never
+            // be fetched back. The input is then at most 1/threshold times
+            // the output; return it unchanged.
+            stats.ccr_skipped_reason = Some(format!(
+                "dropped content without a retrieval marker (ratio {:.3}); returned unchanged",
+                compressed_line_count as f64 / original_line_count.max(1) as f64
+            ));
+            stats.output_lines = original_line_count;
+            stats.compression_ratio = 1.0;
+            stats.processing_duration_us = start.elapsed().as_micros() as u64;
+            return (
+                pass_through_result(content, original_line_count),
+                emit_span_and_return(stats),
+            );
         } else {
             stats.ccr_skipped_reason = Some(format!(
                 "compression ratio {:.3} above threshold {:.3}",
@@ -1359,6 +1380,7 @@ fn format_output(
     total_additions: usize,
     total_deletions: usize,
     hunks_removed: usize,
+    omitted_paths: &[String],
 ) -> String {
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -1414,10 +1436,56 @@ fn format_output(
         if hunks_removed > 0 {
             parts.push(format!("{} hunks omitted", hunks_removed));
         }
+        if !omitted_paths.is_empty() {
+            parts.push(omitted_files_notice(omitted_paths));
+        }
         out_lines.push(format!("[{}]", parts.join(", ")));
     }
 
     out_lines.join("\n")
+}
+
+/// Most file paths named in the footer when `max_files` drops files.
+const MAX_OMITTED_PATHS_SHOWN: usize = 50;
+
+/// `"N files omitted: a, b, +M more"`: names the files the cap dropped so
+/// the reader can tell the diff is incomplete and what to retrieve.
+fn omitted_files_notice(paths: &[String]) -> String {
+    let noun = if paths.len() == 1 { "file" } else { "files" };
+    let shown = paths
+        .iter()
+        .take(MAX_OMITTED_PATHS_SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = paths.len().saturating_sub(MAX_OMITTED_PATHS_SHOWN);
+    if more > 0 {
+        format!("{} {noun} omitted: {shown}, +{more} more", paths.len())
+    } else {
+        format!("{} {noun} omitted: {shown}", paths.len())
+    }
+}
+
+/// The path a reader knows the file by: the `+++` side, or the `---` side
+/// for a deletion, falling back to the `diff --git` header when the file
+/// has neither line (binary files, pure renames).
+fn file_display_path(file: &DiffFile) -> String {
+    fn side(line: &str, marker: &str, prefix: &str) -> Option<String> {
+        let rest = line.strip_prefix(marker)?;
+        let rest = rest.split('\t').next().unwrap_or(rest).trim();
+        if rest.is_empty() || rest == "/dev/null" {
+            return None;
+        }
+        Some(rest.strip_prefix(prefix).unwrap_or(rest).to_string())
+    }
+    side(&file.new_file, "+++ ", "b/")
+        .or_else(|| side(&file.old_file, "--- ", "a/"))
+        .or_else(|| {
+            file.header
+                .rsplit_once(" b/")
+                .map(|(_, path)| path.trim().to_string())
+        })
+        .unwrap_or_else(|| file.header.clone())
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -1859,9 +1927,13 @@ mod tests {
                      @@ -30,2 +30,2 @@\n\
                      -last_old\n\
                      +last_new\n";
+        // CCR off: this input is too small for a retrieval marker, and with
+        // CCR on a dropped hunk without one returns the diff unchanged. The
+        // test is about which hunk the scorer keeps, so look at the cap alone.
         let mk = || DiffCompressorConfig {
             max_hunks_per_file: 3,
             min_lines_for_ccr: 5,
+            enable_ccr: false,
             ..Default::default()
         };
         let with_cjk = DiffCompressor::new(mk()).compress(input, "数据库连接超时排查");
@@ -2322,5 +2394,134 @@ mod tests {
         assert!(r.compressed.contains("diff --git a/x.py b/x.py"));
         assert!(r.compressed.contains("-a"));
         assert!(r.compressed.contains("+b"));
+    }
+
+    /// One-line change with one context line on each side, so the context
+    /// trim removes nothing and only the file cap can drop content.
+    fn small_file_diff(path: &str) -> String {
+        format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n\
+             @@ -1,3 +1,3 @@\n ctx\n-old {path}\n+new {path}\n ctx2"
+        )
+    }
+
+    fn many_files_with(n_docs: usize, special_at: usize, special: &str) -> String {
+        let mut parts: Vec<String> = (0..n_docs)
+            .map(|i| small_file_diff(&format!("docs/page_{i}.md")))
+            .collect();
+        parts.insert(special_at, special.to_string());
+        parts.join("\n")
+    }
+
+    fn footer(compressed: &str) -> &str {
+        compressed
+            .lines()
+            .rev()
+            .find(|l| l.contains("files changed"))
+            .expect("summary footer")
+    }
+
+    #[test]
+    fn dropped_files_without_ccr_return_the_original() {
+        // 21 files, one over the cap: the compressed output stays above the
+        // CCR ratio, so no retrieval marker could recover the dropped file.
+        let input = many_files_with(20, 10, &small_file_diff("src/auth.py"));
+        let store = crate::ccr::InMemoryCcrStore::new();
+        let (r, stats) = DiffCompressor::default().compress_with_store(&input, "", Some(&store));
+
+        assert_eq!(stats.files_total, 21);
+        assert_eq!(r.compressed, input);
+        assert!(r.cache_key.is_none());
+        assert_eq!(r.compressed_line_count, r.original_line_count);
+    }
+
+    #[test]
+    fn dropped_hunks_without_ccr_return_the_original() {
+        let mut input = String::from("diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n");
+        for i in 0..12 {
+            let start = 1 + i * 10;
+            input.push_str(&format!(
+                "@@ -{start},3 +{start},3 @@\n ctx_{i}\n-old_{i}\n+new_{i}\n ctx2_{i}\n"
+            ));
+        }
+        let (r, stats) = DiffCompressor::default().compress_with_stats(&input, "");
+
+        assert_eq!(stats.hunks_total, 12);
+        assert_eq!(r.compressed, input);
+        assert!(r.cache_key.is_none());
+    }
+
+    #[test]
+    fn dropped_files_are_named_in_the_summary_when_ccr_is_emitted() {
+        let input = many_files_with(60, 31, &small_file_diff("src/auth.py"));
+        let (r, _) = DiffCompressor::default().compress_with_stats(&input, "");
+
+        assert!(r.cache_key.is_some());
+        assert_eq!(r.compressed.matches("diff --git").count(), 20);
+        let footer = footer(&r.compressed);
+        assert!(footer.contains("41 files omitted: "), "{footer}");
+        assert!(footer.contains("src/auth.py"), "{footer}");
+    }
+
+    #[test]
+    fn ccr_disabled_keeps_the_cap_but_names_the_omitted_file() {
+        let input = many_files_with(20, 10, &small_file_diff("src/auth.py"));
+        let cfg = DiffCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        };
+        let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+
+        assert_eq!(r.compressed.matches("diff --git").count(), 20);
+        assert!(
+            footer(&r.compressed).contains("1 file omitted: docs/page_19.md"),
+            "{}",
+            r.compressed
+        );
+    }
+
+    #[test]
+    fn omitted_deleted_file_is_named_by_its_old_path() {
+        let deleted = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n\
+                       --- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone";
+        let input = many_files_with(20, 20, deleted);
+        let cfg = DiffCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        };
+        let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+        let footer = footer(&r.compressed);
+
+        assert!(footer.contains("1 file omitted: old.txt"), "{footer}");
+        assert!(!footer.contains("/dev/null"), "{footer}");
+    }
+
+    #[test]
+    fn omitted_file_names_are_capped() {
+        let input = (0..120)
+            .map(|i| small_file_diff(&format!("f{i}.txt")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cfg = DiffCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        };
+        let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+        let footer = footer(&r.compressed);
+
+        assert!(footer.contains("100 files omitted: "), "{footer}");
+        assert!(footer.ends_with(", +50 more]"), "{footer}");
+    }
+
+    #[test]
+    fn footer_unchanged_when_no_file_is_dropped() {
+        let input = many_files_with(19, 0, &small_file_diff("src/auth.py"));
+        let cfg = DiffCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        };
+        let (r, _) = DiffCompressor::new(cfg).compress_with_stats(&input, "");
+
+        assert_eq!(footer(&r.compressed), "[20 files changed, +20 -20 lines]");
     }
 }
