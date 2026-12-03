@@ -245,24 +245,46 @@ def build_install_env(*, port: int, backend: str) -> dict[str, str]:
     return {}
 
 
+def _recorded_config_path(path_text: str) -> Path:
+    """The absolute file a deployment recorded, or a refusal worth reading.
+
+    A record written from a relative ``OPENCODE_CONFIG`` only named a file
+    through the directory the install ran in. Reusing it elsewhere writes some
+    other file -- and, during recovery, spends the snapshot doing it -- so the
+    operator has to name the real path instead of us guessing.
+    """
+    path = Path(path_text).expanduser()
+    if path.is_absolute():
+        return path
+    raise RuntimeError(
+        f"the OpenCode config path recorded for this deployment is relative ({path_text!r}); "
+        "set OPENCODE_CONFIG (or OPENCODE_HOME) to the absolute path of that file and retry"
+    )
+
+
 def _managed_config_path(manifest: DeploymentManifest) -> Path:
     """The config file this deployment manages.
 
-    An explicit ``OPENCODE_CONFIG`` decides, because the operator naming a file
-    outranks anything recorded. A restart does not necessarily inherit the
-    shell that first applied the deployment -- a watchdog recovery or a
-    supervised start resolves the default path instead -- so without one, the
-    deployment's own records decide; re-resolving the default there manages a
-    different file and the saved models reappear in the wrong config.
+    An explicit ``OPENCODE_CONFIG`` or ``OPENCODE_HOME`` decides, because the
+    operator naming a location outranks anything recorded. A restart does not
+    necessarily inherit the shell that first applied the deployment -- a
+    watchdog recovery or a supervised start resolves the default path instead
+    -- so without one, the deployment's own records decide; re-resolving the
+    default there manages a different file and the saved models reappear in the
+    wrong config.
+
+    Paths are recorded absolute: a relative one cannot be followed from another
+    directory, and ``_recorded_config_path`` refuses rather than write the wrong
+    file.
     """
-    override = os.environ.get("OPENCODE_CONFIG")
-    if override:
-        return Path(override).expanduser()
+    override = os.environ.get("OPENCODE_CONFIG", "").strip()
+    if override or os.environ.get("OPENCODE_HOME", "").strip():
+        return opencode_config_path().resolve()
     for mutation in getattr(manifest, "mutations", []) or ():
         if mutation.target == ToolTarget.OPENCODE.value and mutation.path:
-            return Path(mutation.path)
+            return _recorded_config_path(mutation.path)
     owned = [
-        Path(item.path)
+        _recorded_config_path(item.path)
         for item in getattr(manifest, "artifacts", []) or ()
         if item.kind == "opencode-config-backup" and item.path
     ]
@@ -279,7 +301,7 @@ def _managed_config_path(manifest: DeploymentManifest) -> Path:
         return with_backup[0]
     if len(owned) == 1:
         return owned[0]
-    return opencode_config_path()
+    return opencode_config_path().resolve()
 
 
 def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None:
@@ -347,8 +369,8 @@ def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None
 
 def restore_opencode_backup(config_path: str, backup_path: str) -> None:
     """Restore the owned OpenCode snapshot, if it still exists."""
-    path = Path(config_path)
-    backup_file = Path(backup_path)
+    path = _recorded_config_path(config_path)
+    backup_file = _recorded_config_path(backup_path)
     migrate_legacy_opencode_jsonc_backup(path, backup_file)
     if backup_file.exists():
         shutil.copy2(backup_file, path)
@@ -368,7 +390,7 @@ def revert_provider_scope(
     """
     if not mutation.path:
         return
-    path = Path(mutation.path)
+    path = _recorded_config_path(mutation.path)
     backup_file = path.with_name(path.name + ".headroom-backup")
     migrate_legacy_opencode_jsonc_backup(path, backup_file)
     # Keep the credential before the provider entry goes away, and persist the

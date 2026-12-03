@@ -341,7 +341,9 @@ def _track_opencode_backup(manifest: DeploymentManifest, *, activating: bool = F
         if mutation.target == "opencode" and mutation.path
     }
     if activating:
-        paths.add(str(opencode_config_path()))
+        # Absolute, exactly as the provider records it: the same file has to
+        # have one spelling, or ownership and the mutation disagree.
+        paths.add(str(opencode_config_path().resolve()))
     changed = False
     for path in sorted(paths):
         if any(item.kind == "opencode-config-backup" and item.path == path for item in artifacts):

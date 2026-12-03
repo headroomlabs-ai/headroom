@@ -9,7 +9,8 @@ from typing import Any
 import click
 import pytest
 
-from headroom.install.models import ConfigScope, DeploymentManifest, ManagedMutation
+from headroom.install.models import ArtifactRecord, ConfigScope, DeploymentManifest, ManagedMutation
+from headroom.install.providers import apply_mutations
 from headroom.providers.opencode.config import HEADROOM_OPENCODE_MODELS
 from headroom.providers.opencode.install import (
     _binding_matches,
@@ -616,9 +617,6 @@ def test_activation_targets_the_recorded_config_without_its_env(
     provider reappeared somewhere OpenCode never reads, and the custom file
     kept losing it.
     """
-    from headroom.install.models import ArtifactRecord
-    from headroom.install.providers import apply_mutations
-
     custom_file = tmp_path / "custom" / "opencode.json"
     monkeypatch.setenv("OPENCODE_CONFIG", str(custom_file))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -645,6 +643,113 @@ def test_activation_targets_the_recorded_config_without_its_env(
     ]
     assert _headroom_options(custom_file)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
     assert not (tmp_path / ".config" / "opencode" / "opencode.json").exists()
+
+
+def test_relative_opencode_config_is_recorded_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative override must become the file it named, not the string.
+
+    ``OPENCODE_CONFIG=config/opencode.json`` only names a file through the
+    directory the install ran in, and that directory is gone by the next
+    restart. Recording it absolute keeps every later activation on that file.
+    """
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("OPENCODE_CONFIG", "config/opencode.json")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+
+    mutation = apply_provider_scope(manifest)
+
+    assert mutation is not None
+    assert mutation.path == str((work / "config" / "opencode.json").resolve())
+    entry = json.loads(Path(mutation.path).read_text())["provider"]["headroom"]
+    assert entry["models"]
+
+
+def test_relative_recorded_config_is_refused_instead_of_guessed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A record that only named a file through its own cwd must not be reused.
+
+    Interpreting it in whatever directory recovery happens to run from writes
+    some other file and spends the snapshot: refusing with the fix to apply
+    keeps both the configured file and the snapshot intact.
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.delenv("OPENCODE_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    mutation = ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+
+    with pytest.raises(RuntimeError, match="relative"):
+        revert_provider_scope(mutation, manifest, restore_backup=False)
+
+    # Activation drops the records, so the owned backup is what it would have
+    # followed next; that path is refused the same way.
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+    with pytest.raises(RuntimeError, match="relative"):
+        apply_mutations(manifest)
+
+    assert not (work / "config" / "opencode.json").exists()
+
+
+def test_activation_honors_a_changed_opencode_home_over_old_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reapply that moves OPENCODE_HOME must configure the new file.
+
+    The manifest carries the old backup so the old file can be restored after
+    the switch. When that record alone decided the target, activate rewrote the
+    old config and left the file OpenCode now reads without the provider.
+    """
+    from headroom.install.models import ArtifactRecord
+    from headroom.install.providers import apply_mutations
+
+    old_file = tmp_path / "old" / "opencode.json"
+    old_file.parent.mkdir(parents=True)
+    old_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    old_file.with_name("opencode.json.headroom-backup").write_text("{}", encoding="utf-8")
+    new_home = tmp_path / "new"
+    new_home.mkdir()
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.setenv("OPENCODE_HOME", str(new_home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path=str(old_file),
+            metadata={"backup_path": str(old_file) + ".headroom-backup"},
+        )
+    ]
+
+    manifest.mutations = apply_mutations(manifest)
+
+    assert [(record.target, record.path) for record in manifest.mutations] == [
+        ("opencode", str(new_home / "opencode.json"))
+    ]
+    entry = json.loads((new_home / "opencode.json").read_text())["provider"]["headroom"]
+    assert entry["models"]
+    # The old file is left alone for the deferred restore.
+    assert _headroom_options(old_file)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
 
 
 def test_failed_credential_capture_save_aborts_before_teardown(
