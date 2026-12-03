@@ -1472,11 +1472,14 @@ fn omitted_files_notice(paths: &[String]) -> String {
 /// deletion, the `rename to` / `copy to` line for a header-only move, or the
 /// `diff --git` header when both sides name the same path (binary files).
 /// Paths may themselves contain ` b/`, so the header is never split on it;
-/// when its two sides differ, the header is shown whole.
+/// when its two sides differ, the header is shown whole. Git writes leading
+/// and trailing spaces of a path unquoted, so only a CRLF line ending is
+/// removed, never whitespace.
 fn file_display_path(file: &DiffFile) -> String {
     fn side(line: &str, marker: &str, prefix: &str) -> Option<String> {
-        let rest = line.strip_prefix(marker)?;
-        let rest = rest.split('\t').next().unwrap_or(rest).trim();
+        let rest = without_cr(line).strip_prefix(marker)?;
+        // Git appends a tab after a path that contains a space.
+        let rest = rest.split('\t').next().unwrap_or(rest);
         if rest.is_empty() || rest == "/dev/null" {
             return None;
         }
@@ -1484,9 +1487,10 @@ fn file_display_path(file: &DiffFile) -> String {
     }
     let moved_to = || {
         file.rename_lines.iter().find_map(|line| {
+            let line = without_cr(line);
             line.strip_prefix("rename to ")
                 .or_else(|| line.strip_prefix("copy to "))
-                .map(|path| path.trim().to_string())
+                .map(str::to_string)
         })
     };
     side(&file.new_file, "+++ ", "b/")
@@ -1494,25 +1498,30 @@ fn file_display_path(file: &DiffFile) -> String {
         .or_else(moved_to)
         .or_else(|| same_path_in_header(&file.header))
         .unwrap_or_else(|| {
-            let header = file
-                .header
+            let header = without_cr(&file.header);
+            header
                 .strip_prefix("diff --git ")
-                .unwrap_or(&file.header);
-            header.trim().to_string()
+                .unwrap_or(header)
+                .to_string()
         })
 }
 
 /// `P` from `diff --git a/P b/P`. With the same path on both sides the
 /// header is `a/` + P + ` b/` + P, so it splits exactly in the middle even
-/// when P contains ` b/`. `None` when the two sides differ.
+/// when P contains ` b/` or ends in a space. `None` when the two sides differ.
 fn same_path_in_header(header: &str) -> Option<String> {
-    let rest = header.strip_prefix("diff --git a/")?.trim_end();
+    let rest = without_cr(header).strip_prefix("diff --git a/")?;
     let both = rest.len().checked_sub(3)?;
     if both % 2 != 0 || !rest.is_char_boundary(both / 2) {
         return None;
     }
     let (left, right) = rest.split_at(both / 2);
     (right.strip_prefix(" b/")? == left).then(|| left.to_string())
+}
+
+/// Lines are split on `\n` only, so a CRLF diff leaves `\r` on each line.
+fn without_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -2586,6 +2595,64 @@ mod tests {
             footer.ends_with("1 file omitted: Release b/logo.png]"),
             "{footer}"
         );
+    }
+
+    #[test]
+    fn omitted_paths_keep_leading_and_trailing_spaces() {
+        // Captured from `git diff --cached -M`: git writes these paths
+        // unquoted, and adds a tab after `---` / `+++` paths with a space.
+        let cases = [
+            (
+                "diff --git a/old.txt b/new.txt \n\
+                 similarity index 100%\n\
+                 rename from old.txt\n\
+                 rename to new.txt ",
+                "new.txt ",
+            ),
+            (
+                "diff --git a/lead.txt b/ lead.txt\n\
+                 similarity index 100%\n\
+                 rename from lead.txt\n\
+                 rename to  lead.txt",
+                " lead.txt",
+            ),
+            (
+                "diff --git a/edit me.txt  b/edit me.txt \n\
+                 new file mode 100644\n\
+                 index 0000000..975fbec\n\
+                 --- /dev/null\n\
+                 +++ b/edit me.txt \t\n\
+                 @@ -0,0 +1 @@\n\
+                 +y",
+                "edit me.txt ",
+            ),
+            (
+                "diff --git a/edit me.txt  b/edit me.txt \n\
+                 deleted file mode 100644\n\
+                 index 975fbec..0000000\n\
+                 --- a/edit me.txt \t\n\
+                 +++ /dev/null\n\
+                 @@ -1 +0,0 @@\n\
+                 -y",
+                "edit me.txt ",
+            ),
+            (
+                "diff --git a/img.bin  b/img.bin \n\
+                 index 88768ef..f68ed80 100644\n\
+                 Binary files a/img.bin  and b/img.bin  differ",
+                "img.bin ",
+            ),
+        ];
+        for (diff, path) in cases {
+            // The same diff with CRLF line endings names the same path.
+            for diff in [diff.to_string(), diff.replace('\n', "\r\n")] {
+                let footer = omitted_footer_for(&diff);
+                assert!(
+                    footer.ends_with(&format!("1 file omitted: {path}]")),
+                    "{path:?}: {footer:?}"
+                );
+            }
+        }
     }
 
     #[test]
