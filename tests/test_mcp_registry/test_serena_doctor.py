@@ -67,6 +67,9 @@ def test_redact_leaves_other_users_home_prefix_alone():
             r"ERROR spawn failed in c:\users\<user>\proj",
         ),
         (r"npm at D:\Users\Other\npm.cmd", r"npm at D:\Users\<user>\npm.cmd"),
+        # Profile names may contain spaces; no part of the name may survive.
+        (r"npm at D:\Users\Jane Smith\npm.cmd", r"npm at D:\Users\<user>\npm.cmd"),
+        ("/mnt/c/Users/Jane Smith/AppData/npm", "/mnt/c/Users/<user>/AppData/npm"),
     ],
 )
 def test_redact_hides_native_windows_user_names(text: str, expected: str):
@@ -289,6 +292,24 @@ def test_no_log_yields_no_finding():
     assert sd.check_mcp_log(None, HOME) is None
 
 
+def test_log_deleted_after_selection_is_treated_as_unavailable(tmp_path: Path):
+    log = _write_log(tmp_path, "2026-12-03", "mcp_a_1.txt", "ERROR x\n", 1_000)
+    chosen = sd.latest_mcp_log(tmp_path)
+    log.unlink()  # Serena rotates or the user cleans up between selection and read
+
+    assert sd.check_mcp_log(chosen, tmp_path) is None
+
+
+def test_log_vanishing_during_selection_is_skipped(monkeypatch, tmp_path: Path):
+    kept = _write_log(tmp_path, "2026-12-03", "mcp_kept_1.txt", "", 1_000)
+    gone = tmp_path / "logs" / "2026-12-03" / "mcp_gone_2.txt"
+    real_glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: [*real_glob(self, pattern), gone])
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+
+    assert sd.latest_mcp_log(tmp_path) == kept
+
+
 # --- health-check probe ----------------------------------------------------
 
 
@@ -348,6 +369,20 @@ def test_probe_failed_verdict_wins_over_exit_zero():
         run=lambda argv, t: _completed(0, "❌ Health check failed: no symbols\n"),
     )
     assert finding.severity is sd.Severity.FAIL
+
+
+def test_probe_reads_verdicts_per_stream():
+    # A pass on stdout without a trailing newline must not swallow a failure on stderr.
+    finding = sd.run_health_check(
+        build_serena_spec("claude-code"),
+        Path("/repo"),
+        HOME,
+        run=lambda argv, t: subprocess.CompletedProcess(
+            argv, 0, "✅ Health check passed", "❌ Health check failed: no symbols\n"
+        ),
+    )
+    assert finding.severity is sd.Severity.FAIL
+    assert "no symbols" in (finding.hint or "")
 
 
 def test_probe_failure_relays_serena_reason():
@@ -447,6 +482,65 @@ def test_probe_runner_returns_output_of_a_finished_run():
     assert (completed.returncode, completed.stdout.strip()) == (0, "✅ ok")
 
 
+def test_probe_child_writes_utf8_even_under_a_cp1252_console(monkeypatch):
+    # Serena prints an emoji verdict; a cp1252 stdout would crash it before the verdict.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+    completed = sd._default_runner([sys.executable, "-c", "print('✅ Health check passed')"], 30)
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "✅ Health check passed"
+
+
+_HANGUP_CHILD = """
+import sys
+from headroom.cli.main import main
+from headroom.mcp_registry import serena_doctor as sd
+
+pid_file, project = sys.argv[1], sys.argv[2]
+sd.health_check_command = lambda spec, project: [
+    "sh", "-c", f'sleep 60 & echo $! > "{pid_file}"; wait'
+]
+main(["mcp", "doctor", "--probe", "--project", project, "--timeout", "120"])
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX SIGHUP; reads /proc")
+def test_terminal_hangup_during_probe_kills_the_whole_tree(tmp_path: Path):
+    # Arrange: the real CLI runs a probe whose launcher leaves a grandchild.
+    import signal
+
+    pid_file = tmp_path / "grandchild.pid"
+    doctor = subprocess.Popen(
+        [sys.executable, "-c", _HANGUP_CHILD, str(pid_file), str(tmp_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    grandchild = None
+    try:
+        deadline = time.monotonic() + 60
+        while not (pid_file.exists() and pid_file.read_text().strip()):
+            assert doctor.poll() is None, "doctor exited before the probe started"
+            assert time.monotonic() < deadline, "probe never started"
+            time.sleep(0.05)
+        grandchild = int(pid_file.read_text())
+
+        # Act: closing the terminal sends SIGHUP to the foreground doctor.
+        doctor.send_signal(signal.SIGHUP)
+        doctor.wait(timeout=30)
+
+        # Assert
+        deadline = time.monotonic() + 5
+        while _running(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _running(grandchild)
+    finally:
+        if doctor.poll() is None:
+            doctor.kill()
+        if grandchild is not None and _running(grandchild):
+            os.kill(grandchild, signal.SIGKILL)
+
+
 # --- CLI -------------------------------------------------------------------
 
 
@@ -520,3 +614,30 @@ def test_cli_probe_without_serena_verdict_reports_unverified_and_fails(monkeypat
     assert result.exit_code == 2, result.output
     assert "✗ health check could not verify Serena's health" in result.output
     assert "answered real symbol requests" not in result.output
+
+
+def test_cli_probe_with_failure_on_stderr_exits_2(monkeypatch, tmp_path: Path):
+    _cli_env(monkeypatch, tmp_path, LINUX_TOOLS)
+    monkeypatch.setattr(
+        sd,
+        "_default_runner",
+        lambda argv, timeout: subprocess.CompletedProcess(
+            argv, 0, "✅ Health check passed", "❌ Health check failed: no symbols\n"
+        ),
+    )
+
+    result = CliRunner().invoke(main, ["mcp", "doctor", "--probe", "--project", str(tmp_path)])
+
+    assert result.exit_code == 2, result.output
+    assert "answered real symbol requests" not in result.output
+
+
+def test_cli_keeps_reporting_when_the_latest_log_disappears(monkeypatch, tmp_path: Path):
+    _cli_env(monkeypatch, tmp_path, LINUX_TOOLS)
+    monkeypatch.setattr(sd, "latest_mcp_log", lambda serena_dir: serena_dir / "logs" / "gone.txt")
+
+    result = CliRunner().invoke(main, ["mcp", "doctor"])
+
+    assert result.exception is None, result.output
+    assert result.exit_code == 0, result.output
+    assert "✓ uvx, node and npm resolve to native binaries" in result.output

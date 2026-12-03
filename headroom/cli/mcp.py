@@ -6,7 +6,12 @@ needing API key access.
 """
 
 import os
+import signal
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 
 import click
 
@@ -235,6 +240,34 @@ def mcp_reconcile(adopt: bool) -> None:
         )
 
 
+@contextmanager
+def _unwind_on_termination() -> Iterator[None]:
+    """Turn SIGHUP/SIGTERM into ``SystemExit`` while the probe runs.
+
+    The probe runs in its own session, so closing the terminal (SIGHUP) or a
+    plain ``kill`` (SIGTERM) does not reach it. Their default action would end
+    the doctor without unwinding, orphaning the probe tree; raising instead
+    lets the runner's cleanup kill it. Handlers can only be set from the main
+    thread; elsewhere the defaults stay.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _exit(signum: int, _frame: FrameType | None) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = {}
+    for name in ("SIGHUP", "SIGTERM"):
+        if (sig := getattr(signal, name, None)) is not None:
+            previous[sig] = signal.signal(sig, _exit)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 @mcp.command("doctor")
 @click.option(
     "--probe",
@@ -289,14 +322,15 @@ def mcp_doctor(probe: bool, project: Path | None, timeout: int | None) -> None:
     )
     findings.extend(finding for finding in optional if finding is not None)
     if probe:
-        findings.append(
-            sd.run_health_check(
-                build_serena_spec(CLAUDE_SERENA_CONTEXT),
-                project or Path.cwd(),
-                home,
-                timeout=timeout or sd.DEFAULT_PROBE_TIMEOUT_S,
+        with _unwind_on_termination():
+            findings.append(
+                sd.run_health_check(
+                    build_serena_spec(CLAUDE_SERENA_CONTEXT),
+                    project or Path.cwd(),
+                    home,
+                    timeout=timeout or sd.DEFAULT_PROBE_TIMEOUT_S,
+                )
             )
-        )
 
     click.echo("Serena MCP doctor")
     click.echo("Resolved on this PATH (what Serena runs):")

@@ -43,8 +43,10 @@ _NODE_TOOLCHAIN = ("node", "npm")
 
 _WINDOWS_MOUNT = re.compile(r"^/mnt/[a-zA-Z]/")
 # A Windows profile dir as WSL (/mnt/c/Users/<name>) or Windows (C:\Users\<name>) spells it.
+# Profile names may contain spaces, so the name runs to the next separator; at the end of a
+# line that can swallow trailing words, which is the safe direction for a privacy redaction.
 _WINDOWS_USER_DIR = re.compile(
-    r"((?:/mnt/[a-zA-Z]/|\b[a-zA-Z]:[\\/])Users[\\/])[^\\/\s]+", re.IGNORECASE
+    r"((?:/mnt/[a-zA-Z]/|\b[a-zA-Z]:[\\/])Users[\\/])[^\\/\r\n\"'<>|]+", re.IGNORECASE
 )
 
 # Non-interactive guards Ubuntu/Debian-style ~/.bashrc files open with.
@@ -249,18 +251,32 @@ def check_language_server_launchers(serena_dir: Path, home: Path) -> Finding | N
     )
 
 
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:  # rotated or deleted by Serena while we look
+        return None
+
+
 def latest_mcp_log(serena_dir: Path) -> Path | None:
-    logs = [path for path in (serena_dir / "logs").glob("*/mcp_*.txt") if path.is_file()]
-    return max(logs, key=lambda path: path.stat().st_mtime, default=None)
+    dated = [
+        (mtime, path)
+        for path in (serena_dir / "logs").glob("*/mcp_*.txt")
+        if path.is_file() and (mtime := _mtime(path)) is not None
+    ]
+    return max(dated, default=(None, None))[1]
 
 
 def check_mcp_log(log: Path | None, home: Path) -> Finding | None:
     """Surface the error lines of Serena's newest MCP server log."""
     if log is None:
         return None
-    with log.open("rb") as handle:
-        handle.seek(max(0, log.stat().st_size - _LOG_TAIL_BYTES))
-        tail = handle.read().decode("utf-8", errors="replace")
+    try:
+        with log.open("rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - _LOG_TAIL_BYTES))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:  # gone or unreadable since it was picked: no log to report on
+        return None
     errors = [line for line in tail.splitlines() if _LOG_LEVEL_ERROR.match(line)]
     if not errors:
         return Finding(Severity.OK, f"no errors in Serena's latest log ({redact(str(log), home)})")
@@ -296,9 +312,12 @@ def _default_runner(argv: Sequence[str], timeout: float) -> subprocess.Completed
         group["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         group["start_new_session"] = True
-    # Shared wrapper: decodes Serena's emoji verdict as UTF-8 on Windows consoles too.
+    # Serena prints an emoji verdict: make the child encode UTF-8 whatever the console's
+    # code page, and let the shared wrapper decode it as UTF-8.
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = popen_text(  # noqa: S603 - argv is built from Headroom's own Serena spec
         list(argv),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL,
@@ -334,8 +353,10 @@ def run_health_check(
             "The language server is hanging while it installs or starts; it is not a slow "
             "request. Fix the findings above, then retry.",
         )
-    output = redact((completed.stdout or "") + (completed.stderr or ""), home)
-    lines = output.splitlines()
+    # Split each stream on its own: a verdict on stdout without a trailing newline must not
+    # merge with one on stderr into a single line that only the first verdict is read from.
+    streams = (completed.stdout or "", completed.stderr or "")
+    lines = [line for stream in streams for line in redact(stream, home).splitlines()]
     verdicts = {match.group(1) for line in lines if (match := _PROBE_VERDICT.search(line))}
     relevant = [
         line.strip()
