@@ -605,6 +605,33 @@ def test_changed_upstream_warning_redacts_urls_and_tokens(
     assert "other-secret" not in caplog.text
 
 
+def test_failed_credential_capture_save_aborts_before_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capture that cannot be persisted must leave the live config alone.
+
+    The deactivation strips the credential from the tool config right after it
+    captures it, so if the store cannot be written there is no copy left
+    anywhere. The capture is persisted first; when that fails, the strip never
+    happens and the key the user configured is still in place.
+    """
+    config_file = _opencode_config_file(tmp_path, monkeypatch)
+    _write_credential_config(config_file, "{env:DEEPSEEK_API_KEY}")
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    mutation = apply_provider_scope(manifest)
+
+    monkeypatch.setattr(
+        "headroom.providers.opencode.install.save_provider_options",
+        lambda manifest: False,
+    )
+
+    with pytest.raises(RuntimeError, match="could not be persisted before deactivation"):
+        revert_provider_scope(mutation, manifest, restore_backup=False)
+
+    assert _headroom_options(config_file)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+
+
 def test_install_apply_carries_credential_into_the_new_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
