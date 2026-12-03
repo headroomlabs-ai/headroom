@@ -1,6 +1,6 @@
 {
   "expires": "2026-12-15",
-  "reason": "Private E2E harness only, never shipped in the wheel or SDK. npm 12.2.2 remains aligned with Docker. The latest npm 12.2.3 tarball still bundles glob 13.0.6, minimatch 10.2.5 and tar 7.5.22, which overrides cannot replace. Keep the existing bundled advisory/path/version exceptions and December 15 expiry. Explicit maintainer approval on 2026-12-01, PR #5117, additionally covers only the private harness's exact non-bundled tar 7.5.22 entry: the sync-stream completion advisory does not affect its inspected asynchronous consumers, while tar 8 breaks OpenClaw backup/worker archive APIs and tar 7.5.21 still reproduces the bug. This is temporary risk acceptance, not a claim that tar is patched. Cross-spawn, ws and minimatch replacements remain patched. No other path, version, advisory, non-private package, or expiry extension is authorized; recheck upstream before the cutoff.",
+  "reason": "Private E2E harness only, never shipped in the wheel or SDK. npm 12.2.2 remains aligned with Docker. The latest npm 12.2.3 tarball still bundles glob 13.0.6, minimatch 10.2.5 and tar 7.5.22, which overrides cannot replace. `advisories` keeps the exact bundled glob/minimatch advisory/path/version exceptions. `tooling_tar` records explicit maintainer approval on 2026-12-01 (PR #5117), widened on 2026-12-02 to every tar advisory, for exactly tar 7.5.22 at this private harness's node_modules/tar and npm's bundled node_modules/npm/node_modules/tar: every tar advisory published through 2026-12-02 is fixed only in tar 8 (one also in 7.5.24, which the others still affect), and tar 8.0.5 breaks OpenClaw's tar.list stream reader. This is temporary risk acceptance, not a claim that tar is patched. Cross-spawn, ws and minimatch replacements remain patched. No other path, version, package, non-private package, or expiry extension past 2026-12-15 is authorized; recheck upstream before the cutoff.",
   "advisories": {
     "GHSA-3g3m-2fjr-6pw4": {
       "node_modules/npm/node_modules/glob": "13.0.6"
@@ -13,10 +13,13 @@
     },
     "GHSA-c859-jr93-m5j4": {
       "node_modules/npm/node_modules/minimatch": "10.2.5"
-    },
-    "GHSA-25mm-r35j-6hgm": {
-      "node_modules/npm/node_modules/tar": "7.5.22",
-      "node_modules/tar": "7.5.22"
     }
+  },
+  "tooling_tar": {
+    "version": "7.5.22",
+    "nodes": [
+      "node_modules/npm/node_modules/tar",
+      "node_modules/tar"
+    ]
   }
 }
