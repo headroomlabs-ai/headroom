@@ -616,6 +616,7 @@ def test_activation_targets_the_recorded_config_without_its_env(
     provider reappeared somewhere OpenCode never reads, and the custom file
     kept losing it.
     """
+    from headroom.install.models import ArtifactRecord
     from headroom.install.providers import apply_mutations
 
     custom_file = tmp_path / "custom" / "opencode.json"
@@ -627,6 +628,13 @@ def test_activation_targets_the_recorded_config_without_its_env(
     mutation = apply_provider_scope(manifest)
     assert mutation is not None
     manifest.mutations = [mutation]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path=str(custom_file),
+            metadata={"backup_path": str(custom_file) + ".headroom-backup"},
+        )
+    ]
     revert_provider_scope(mutation, manifest, restore_backup=False)
 
     monkeypatch.delenv("OPENCODE_CONFIG")

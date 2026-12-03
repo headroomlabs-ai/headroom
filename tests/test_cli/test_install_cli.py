@@ -2570,6 +2570,13 @@ def test_install_recover_reactivates_the_custom_config_without_its_env(
     mutation = apply_provider_scope(previous)
     assert mutation is not None and mutation.path == str(custom_file)
     previous.mutations = [mutation]
+    previous.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path=str(custom_file),
+            metadata={"backup_path": str(custom_file) + ".headroom-backup"},
+        )
+    ]
     save_recovery_manifest(previous)
     # The failed update deactivated the provider and removed the supervisor.
     revert_provider_scope(mutation, previous, restore_backup=False)

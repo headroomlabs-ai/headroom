@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -245,19 +246,39 @@ def build_install_env(*, port: int, backend: str) -> dict[str, str]:
 
 
 def _managed_config_path(manifest: DeploymentManifest) -> Path:
-    """The config file this deployment manages: the recorded path wins.
+    """The config file this deployment manages.
 
-    ``opencode_config_path()`` honours ``OPENCODE_CONFIG``, and a restart does
-    not necessarily inherit the shell that first applied the deployment -- a
-    watchdog recovery or a supervised start resolves the default path instead.
-    Re-resolving it there manages a different file than the mutations recorded,
-    so the saved models reappear in the wrong config.
+    An explicit ``OPENCODE_CONFIG`` decides, because the operator naming a file
+    outranks anything recorded. A restart does not necessarily inherit the
+    shell that first applied the deployment -- a watchdog recovery or a
+    supervised start resolves the default path instead -- so without one, the
+    deployment's own records decide; re-resolving the default there manages a
+    different file and the saved models reappear in the wrong config.
     """
-    records = list(getattr(manifest, "mutations", []) or ())
-    records.extend(getattr(manifest, "_prior_mutations", []) or ())
-    for mutation in records:
+    override = os.environ.get("OPENCODE_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    for mutation in getattr(manifest, "mutations", []) or ():
         if mutation.target == ToolTarget.OPENCODE.value and mutation.path:
             return Path(mutation.path)
+    owned = [
+        Path(item.path)
+        for item in getattr(manifest, "artifacts", []) or ()
+        if item.kind == "opencode-config-backup" and item.path
+    ]
+    # Activation replaced the records before this runs, so a recovery started
+    # without the installing shell's OPENCODE_CONFIG had nothing left to point
+    # it at the custom file -- and wrote the provider into the default config
+    # instead. The owned backups name the files this deployment configured; the
+    # one that still holds a pre-install backup is the file OpenCode reads from
+    # that profile. A deployment that never had one keeps the resolved path.
+    with_backup = [
+        path for path in owned if path.with_name(path.name + ".headroom-backup").exists()
+    ]
+    if len(with_backup) == 1:
+        return with_backup[0]
+    if len(owned) == 1:
+        return owned[0]
     return opencode_config_path()
 
 
