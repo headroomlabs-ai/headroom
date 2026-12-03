@@ -180,7 +180,14 @@ def apply_mutations(manifest: DeploymentManifest) -> list[ManagedMutation]:
     """Apply provider/user/system configuration for a deployment."""
 
     mutations: list[ManagedMutation] = []
+    # Handlers resolve the file they manage from the deployment's own record,
+    # not from the environment: a recovery or a supervised restart does not
+    # carry the OPENCODE_CONFIG that installed the profile. Replacing the
+    # records before they run would send them to the default file, so the
+    # previous set stays visible until the new one is in place.
+    previous_mutations = list(getattr(manifest, "mutations", None) or ())
     manifest.mutations = mutations
+    manifest._prior_mutations = previous_mutations
     try:
         if manifest.scope in {ConfigScope.USER.value, ConfigScope.SYSTEM.value}:
             if os.name == "nt":
@@ -204,6 +211,8 @@ def apply_mutations(manifest: DeploymentManifest) -> list[ManagedMutation]:
             else:
                 manifest.mutations = []
         raise
+    finally:
+        manifest._prior_mutations = []
 
 
 def revert_mutations(

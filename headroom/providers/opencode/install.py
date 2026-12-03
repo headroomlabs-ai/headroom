@@ -253,7 +253,9 @@ def _managed_config_path(manifest: DeploymentManifest) -> Path:
     Re-resolving it there manages a different file than the mutations recorded,
     so the saved models reappear in the wrong config.
     """
-    for mutation in getattr(manifest, "mutations", []):
+    records = list(getattr(manifest, "mutations", []) or ())
+    records.extend(getattr(manifest, "_prior_mutations", []) or ())
+    for mutation in records:
         if mutation.target == ToolTarget.OPENCODE.value and mutation.path:
             return Path(mutation.path)
     return opencode_config_path()

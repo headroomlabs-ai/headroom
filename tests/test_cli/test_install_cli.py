@@ -2527,3 +2527,77 @@ def test_retry_after_a_failed_provider_activation_configures_every_provider(
     assert retried is not None
     assert {mutation.target for mutation in retried.mutations} == {"opencode", "flaky"}
     del handler
+
+
+def test_install_recover_reactivates_the_custom_config_without_its_env(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Recovery must put the provider back in the file the deployment owns.
+
+    A failed update strips the provider from the file the profile recorded and
+    keeps a snapshot of it. Recover typically runs from a different shell, so
+    ``OPENCODE_CONFIG`` is gone: resolving the target again would recreate the
+    provider in the default config, delete the snapshot, and leave the file
+    OpenCode actually reads without Headroom's models.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+    from headroom.providers.opencode.install import apply_provider_scope, revert_provider_scope
+
+    custom_file = tmp_path / "custom" / "opencode.json"
+    custom_file.parent.mkdir(parents=True)
+    custom_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    default_file = tmp_path / ".config" / "opencode" / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(custom_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+    )
+    mutation = apply_provider_scope(previous)
+    assert mutation is not None and mutation.path == str(custom_file)
+    previous.mutations = [mutation]
+    save_recovery_manifest(previous)
+    # The failed update deactivated the provider and removed the supervisor.
+    revert_provider_scope(mutation, previous, restore_backup=False)
+    broken = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_manifest_strict(broken)
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.delenv("OPENCODE_CONFIG")
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    options = json.loads(custom_file.read_text())["provider"]["headroom"]["options"]
+    assert options["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+    assert not default_file.exists()
+    assert not recovery_path("default").exists()
+    restored = load_state_manifest("default")
+    assert restored is not None
+    assert [(record.target, record.path) for record in restored.mutations] == [
+        ("opencode", str(custom_file))
+    ]

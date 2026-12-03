@@ -605,6 +605,40 @@ def test_changed_upstream_warning_redacts_urls_and_tokens(
     assert "other-secret" not in caplog.text
 
 
+def test_activation_targets_the_recorded_config_without_its_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later activation must own the file the deployment recorded, not the default.
+
+    A recovery or supervised restart does not run in the shell that installed
+    the profile, so ``OPENCODE_CONFIG`` is gone by then. Replacing the mutation
+    records before the handler runs left it resolving the default file: the
+    provider reappeared somewhere OpenCode never reads, and the custom file
+    kept losing it.
+    """
+    from headroom.install.providers import apply_mutations
+
+    custom_file = tmp_path / "custom" / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(custom_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    _write_credential_config(custom_file, "{env:DEEPSEEK_API_KEY}")
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    mutation = apply_provider_scope(manifest)
+    assert mutation is not None
+    manifest.mutations = [mutation]
+    revert_provider_scope(mutation, manifest, restore_backup=False)
+
+    monkeypatch.delenv("OPENCODE_CONFIG")
+    manifest.mutations = apply_mutations(manifest)
+
+    assert [(record.target, record.path) for record in manifest.mutations] == [
+        ("opencode", str(custom_file))
+    ]
+    assert _headroom_options(custom_file)["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+    assert not (tmp_path / ".config" / "opencode" / "opencode.json").exists()
+
+
 def test_failed_credential_capture_save_aborts_before_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
