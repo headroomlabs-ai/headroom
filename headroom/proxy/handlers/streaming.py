@@ -50,6 +50,7 @@ from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamOverflowError,
 )
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -893,9 +894,8 @@ class StreamingMixin:
         waste_signals: dict[str, int] | None = None,
         status_code: int = 200,
         # Set only by paths whose ``tokens_saved`` is the CONVERSATION's
-        # running total rather than this turn's -- OpenAI ``/v1/responses``,
-        # which re-sends and recompresses the whole transcript every turn.
-        # See ``conversation_savings``.
+        # running total rather than this turn's: every handler that receives
+        # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
@@ -1433,13 +1433,15 @@ class StreamingMixin:
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
-        streaming_client = self._select_streaming_client(url)
         try:
             retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             upstream_response = None
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                # Resolved per attempt: a watchdog expiry may have swapped the
+                # clients, and the retry belongs on the fresh one.
+                streaming_client = self._select_streaming_client(url)
                 request_trace = RequestWriteTrace()
                 try:
                     _upstream_req = streaming_client.build_request(
@@ -1552,7 +1554,7 @@ class StreamingMixin:
             self._cleanup_mid_turn_stream(session_key)
             return StreamingResponse(
                 _error_gen(),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="text/event-stream",
             )
 
@@ -2191,6 +2193,8 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2452,6 +2456,8 @@ class StreamingMixin:
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
@@ -2479,6 +2485,8 @@ class StreamingMixin:
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -2692,6 +2700,8 @@ class StreamingMixin:
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,
                     waste_signals=waste_signals,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 

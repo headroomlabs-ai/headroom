@@ -148,6 +148,7 @@ from headroom.proxy.project_context import (
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_from_usage
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog_timeout
 
 logger = logging.getLogger("headroom.proxy")
 
@@ -5208,6 +5209,18 @@ class OpenAIHandlerMixin:
             if _th_raw_saved is not None:
                 tokens_saved = net_hook_tool_saving(_th_raw_saved, tags, _th_saved)
 
+        # The client re-sends the raw transcript every turn, so this diff is
+        # the conversation's running total: the funnel prices only its growth as
+        # fresh input.
+        _savings_key = getattr(openai_prefix_tracker, "savings_key", None)
+        chat_conversation_key = (
+            f"openai-chat:{_savings_key}" if isinstance(_savings_key, str) else None
+        )
+        # None on a turn that was not compressed, so it does not reset the total.
+        chat_conversation_saved = (
+            max(0, original_tokens - optimized_tokens) if _decision.should_compress else None
+        )
+
         # Compatibility shim: GPT-5 / o-series chat models REJECT the legacy
         # `max_tokens` ("Unsupported parameter … Use 'max_completion_tokens'
         # instead"); gpt-4o/4.1 accept `max_completion_tokens` too. openai-
@@ -5329,6 +5342,8 @@ class OpenAIHandlerMixin:
                         optimized_messages=optimized_messages,
                         original_messages=original_client_messages,
                         backend=request_backend,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 else:
                     # Non-streaming: use send_openai_message() → JSON
@@ -5606,6 +5621,8 @@ class OpenAIHandlerMixin:
                             if getattr(self.config, "log_full_messages", False)
                             else None,
                             client=client,
+                            conversation_key=chat_conversation_key,
+                            conversation_tokens_saved=chat_conversation_saved,
                         )
                     )
 
@@ -5698,6 +5715,8 @@ class OpenAIHandlerMixin:
                     prefix_tracker=openai_prefix_tracker,
                     original_messages=original_client_messages,
                     outcome_provider=openai_chat_outcome_provider,
+                    conversation_key=chat_conversation_key,
+                    conversation_tokens_saved=chat_conversation_saved,
                 )
 
             async def _direct_chat_turn() -> Response:
@@ -6239,6 +6258,8 @@ class OpenAIHandlerMixin:
                         if getattr(self.config, "log_full_messages", False)
                         else None,
                         client=client,
+                        conversation_key=chat_conversation_key,
+                        conversation_tokens_saved=chat_conversation_saved,
                     )
                 )
 
@@ -6331,6 +6352,13 @@ class OpenAIHandlerMixin:
                 provider=openai_chat_outcome_provider,
                 model=model,
             )
+            if is_watchdog_timeout(e):
+                return JSONResponse(
+                    status_code=504,
+                    content=public_errors.openai_error_body(
+                        public_errors.UPSTREAM_TIMEOUT, request_id=str(request_id)
+                    ),
+                )
             # Return sanitized error message to client (don't expose internal details)
             return JSONResponse(
                 status_code=502,
@@ -7935,6 +7963,13 @@ class OpenAIHandlerMixin:
         except Exception as e:
             await self.metrics.record_failed(provider="openai")
             log_request_failure(request_id, "OpenAI responses request", e, model=model)
+            if is_watchdog_timeout(e):
+                return JSONResponse(
+                    status_code=504,
+                    content=public_errors.openai_error_body(
+                        public_errors.UPSTREAM_TIMEOUT, request_id=str(request_id)
+                    ),
+                )
             return JSONResponse(
                 status_code=502,
                 content={
@@ -12783,7 +12818,7 @@ class OpenAIHandlerMixin:
                         hint=tls_hint,
                     )
                 ),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="application/json",
             )
         except httpx.RemoteProtocolError as e:
@@ -12996,7 +13031,7 @@ class OpenAIHandlerMixin:
                             hint=tls_hint,
                         )
                     ),
-                    status_code=502,
+                    status_code=gateway_timeout_status(e, 502),
                     media_type="application/json",
                 )
         else:
