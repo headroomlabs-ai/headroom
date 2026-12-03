@@ -26,6 +26,32 @@ _CACHE_OPTIMIZER_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+# Rows written before format_timestamp() normalized aware datetimes carry an
+# explicit offset before the "Z" (e.g. "2026-01-02T00:00:00+00:00Z"). Their text
+# does not sort with the canonical "...T00:00:00Z" form, so those rows are
+# compared by instant; every other row keeps the plain text comparison.
+_LEGACY_OFFSET_ROW = "timestamp GLOB '*T*[-+][0-9][0-9]:[0-9][0-9]Z'"
+
+
+def _timestamp_bounds(
+    start_time: datetime | None, end_time: datetime | None
+) -> tuple[str, list[Any]]:
+    """Build the inclusive ``AND ...`` timestamp filter and its parameters."""
+    clause = ""
+    params: list[Any] = []
+    for op, bound in ((">=", start_time), ("<=", end_time)):
+        if bound is None:
+            continue
+        text = format_timestamp(bound)
+        clause += (
+            f" AND (CASE WHEN {_LEGACY_OFFSET_ROW}"
+            f" THEN julianday(rtrim(timestamp, 'Z')) {op} julianday(?)"
+            f" ELSE timestamp {op} ? END)"
+        )
+        params.extend([text.rstrip("Z"), text])
+    return clause, params
+
+
 class SQLiteStorage(Storage):
     """SQLite-based metrics storage."""
 
@@ -244,12 +270,9 @@ class SQLiteStorage(Storage):
         query = "SELECT * FROM requests WHERE 1=1"
         params: list[Any] = []
 
-        if start_time is not None:
-            query += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
-        if end_time is not None:
-            query += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+        clause, bound_params = _timestamp_bounds(start_time, end_time)
+        query += clause
+        params.extend(bound_params)
         if model is not None:
             query += " AND model = ?"
             params.append(model)
@@ -281,12 +304,9 @@ class SQLiteStorage(Storage):
         query = "SELECT COUNT(*) FROM requests WHERE 1=1"
         params: list[Any] = []
 
-        if start_time is not None:
-            query += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
-        if end_time is not None:
-            query += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+        clause, bound_params = _timestamp_bounds(start_time, end_time)
+        query += clause
+        params.extend(bound_params)
         if model is not None:
             query += " AND model = ?"
             params.append(model)
@@ -319,12 +339,9 @@ class SQLiteStorage(Storage):
         where_clause = "WHERE 1=1"
         params: list[Any] = []
 
-        if start_time is not None:
-            where_clause += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
-        if end_time is not None:
-            where_clause += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+        clause, bound_params = _timestamp_bounds(start_time, end_time)
+        where_clause += clause
+        params.extend(bound_params)
 
         cursor.execute(  # nosec B608
             f"""

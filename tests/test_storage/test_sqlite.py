@@ -3,7 +3,7 @@
 import sqlite3
 import tempfile
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -635,6 +635,61 @@ class TestGetSummaryStats:
         assert stats["audit_count"] == 0
         assert stats["optimize_count"] == 0
         storage.close()
+
+
+class TestLegacyOffsetTimestampFilters:
+    """Rows stored as "...+HH:MMZ" (pre-#3116 format_timestamp) filter by instant."""
+
+    @staticmethod
+    def _storage_with_row(db_path: str, stored_timestamp: str) -> SQLiteStorage:
+        storage = SQLiteStorage(db_path)
+        storage.save(
+            RequestMetrics(
+                request_id="legacy-aware",
+                timestamp=datetime(2026, 1, 2),
+                model="gpt-4o",
+                stream=False,
+                mode="audit",
+                tokens_input_before=1000,
+                tokens_input_after=800,
+                block_breakdown={},
+                waste_signals={},
+            )
+        )
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE requests SET timestamp = ?", (stored_timestamp,))
+        conn.commit()
+        conn.close()
+        return storage
+
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            pytest.param({"start_time": datetime(2026, 1, 2, tzinfo=timezone.utc)}, id="start"),
+            pytest.param({"end_time": datetime(2026, 1, 2, tzinfo=timezone.utc)}, id="end"),
+            pytest.param({"start_time": datetime(2026, 1, 2)}, id="naive-start"),
+        ],
+    )
+    def test_inclusive_bound_at_the_row_instant_matches(self, temp_sqlite_db, bounds):
+        storage = self._storage_with_row(temp_sqlite_db, "2026-01-02T00:00:00+00:00Z")
+        try:
+            assert storage.get_summary_stats(**bounds)["total_requests"] == 1
+            assert storage.count(**bounds) == 1
+            assert [m.request_id for m in storage.query(**bounds)] == ["legacy-aware"]
+        finally:
+            storage.close()
+
+    def test_non_utc_offset_row_compares_as_its_utc_instant(self, temp_sqlite_db):
+        # 2026-01-02T05:00:00+05:00 is 2026-01-02T00:00:00Z.
+        storage = self._storage_with_row(temp_sqlite_db, "2026-01-02T05:00:00+05:00Z")
+        try:
+            assert storage.count(end_time=datetime(2026, 1, 2)) == 1
+            assert storage.count(start_time=datetime(2026, 1, 2, 0, 0, 1)) == 0
+            assert (
+                storage.get_summary_stats(end_time=datetime(2026, 1, 1, 23))["total_requests"] == 0
+            )
+        finally:
+            storage.close()
 
 
 class TestRowToMetrics:
