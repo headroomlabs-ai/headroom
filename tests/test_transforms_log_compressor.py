@@ -242,3 +242,26 @@ def test_unclassified_failure_lines_survive_on_native_path(needles: list[str]) -
     for needle in needles:
         assert needle in kept
     assert result.compressed_line_count < result.original_line_count // 10
+
+
+def test_fallback_never_drops_lines_without_retrieval_when_ccr_is_enabled() -> None:
+    """If the fallback excerpt is too large for CCR, return the original instead."""
+    lines = ["INFO waiting"] * 50
+    lines[5:8] = ["Killed"] * 3
+    lines[26] = "permission denied: " + "x" * 600
+    content = "\n".join(lines)
+    result = LogCompressor(LogCompressorConfig()).compress(content)
+
+    assert result.cache_key is not None or result.compressed == content
+    assert result.compressed.count("Killed") == 3 or result.cache_key is not None
+
+
+def test_fallback_lines_outrank_context_under_default_cap() -> None:
+    lines = ["INFO waiting"] * 60
+    lines[16] = "Killed"
+    lines[46] = "permission denied: /var/lib/postgres/data"
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    kept = result.compressed.splitlines()
+    assert "Killed" in kept
+    assert "permission denied: /var/lib/postgres/data" in kept

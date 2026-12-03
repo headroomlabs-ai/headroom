@@ -236,6 +236,8 @@ pub struct LogCompressorStats {
     pub runtime_frames_collapsed: usize,
     pub ccr_emitted: bool,
     pub ccr_skip_reason: Option<&'static str>,
+    /// Nothing classified was selected, so unclassified outliers were kept.
+    pub unclassified_fallback: bool,
 }
 
 // ─── Format detector ────────────────────────────────────────────────────
@@ -1189,6 +1191,27 @@ impl LogCompressor {
         let mut cache_key = None;
         if self.config.enable_ccr {
             if ratio >= self.config.min_compression_ratio_for_ccr {
+                if stats.unclassified_fallback {
+                    // The fallback excerpt is too large to emit a retrieval
+                    // marker, so the lines it left out could not be fetched
+                    // back. Unclassified lines carry no severity to tell
+                    // which of them matter, so keep the whole log.
+                    stats.ccr_skip_reason =
+                        Some("fallback excerpt above ccr ratio; returned verbatim");
+                    return (
+                        LogCompressionResult {
+                            compressed: content.to_string(),
+                            original: content.to_string(),
+                            original_line_count,
+                            compressed_line_count: original_line_count,
+                            format_detected: format,
+                            compression_ratio: 1.0,
+                            cache_key: None,
+                            stats: BTreeMap::new(),
+                        },
+                        stats,
+                    );
+                }
                 stats.ccr_skip_reason = Some("compression ratio too high");
             } else if let Some(store) = store {
                 let key = md5_hex_24(ccr_source);
@@ -1397,10 +1420,13 @@ impl LogCompressor {
         // failure reported in words the level classifier does not know
         // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
         // "permission denied"). Keep the unclassified lines that stand out.
+        let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
         if selected.is_empty() {
             for line in self.select_unclassified_outliers(log_lines) {
+                fallback_numbers.insert(line.line_number);
                 selected.insert(line);
             }
+            stats.unclassified_fallback = !fallback_numbers.is_empty();
         }
 
         // Add context lines around every selected entry.
@@ -1428,11 +1454,15 @@ impl LogCompressor {
 
         let mut ordered: Vec<LogLine> = selected.into_iter().collect();
         if ordered.len() > adaptive_max {
-            let reserved = if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
-                pytest_cap_reserve(log_lines, &short_summary)
-            } else {
-                BTreeSet::new()
-            };
+            let mut reserved =
+                if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
+                    pytest_cap_reserve(log_lines, &short_summary)
+                } else {
+                    BTreeSet::new()
+                };
+            // Context lines score the same as the outliers they surround;
+            // reserve the outliers so the cap trims context, not them.
+            reserved.extend(fallback_numbers.iter().copied());
             for line in log_lines
                 .iter()
                 .filter(|l| reserved.contains(&l.line_number))
@@ -2914,5 +2944,45 @@ mod tests {
             .collect();
         let expected: Vec<&str> = lines[50..].iter().map(String::as_str).collect();
         assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn fallback_excerpt_too_large_for_ccr_returns_the_original() {
+        // The excerpt (line 26 plus context) stays above the CCR ratio, so
+        // no retrieval marker can be emitted; the repeated `Killed` lines
+        // are not one-off outliers and would be dropped unrecoverably.
+        let mut lines: Vec<String> = (0..50).map(|_| "INFO waiting".to_string()).collect();
+        for line in &mut lines[5..=7] {
+            *line = "Killed".to_string();
+        }
+        lines[26] = format!("permission denied: {}", "x".repeat(600));
+        let content = lines.join("\n");
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = cmp().compress_with_store(&content, 1.0, Some(&store));
+
+        assert!(stats.unclassified_fallback);
+        assert!(result.cache_key.is_none());
+        assert_eq!(result.compressed, content);
+        assert_eq!(result.compressed_line_count, result.original_line_count);
+    }
+
+    #[test]
+    fn fallback_lines_outrank_context_under_the_line_cap() {
+        let mut lines: Vec<String> = (0..60).map(|_| "INFO waiting".to_string()).collect();
+        lines[16] = "Killed".to_string();
+        lines[46] = "permission denied: /var/lib/postgres/data".to_string();
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result.compressed.lines().collect();
+
+        assert!(kept.contains(&"Killed"), "{}", result.compressed);
+        assert!(
+            kept.contains(&"permission denied: /var/lib/postgres/data"),
+            "{}",
+            result.compressed
+        );
     }
 }
