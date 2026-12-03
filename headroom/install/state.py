@@ -137,6 +137,70 @@ def _narrow_profile_root(root: Path) -> None:
         )
 
 
+def _stage_text(path: Path, data: str) -> Path:
+    """Write ``data`` to an owner-only temp file beside ``path`` and return it.
+
+    Staging is separate from publishing so a pair of files can be written once
+    each, fully and fsynced, before either is renamed into place: a failure
+    while staging -- a full disk, say -- then leaves both targets untouched.
+    """
+    directory = path.parent
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        chmod_owner_only(tmp_path, OWNER_ONLY_FILE_MODE)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
+def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> None:
+    """Publish a manifest and its option store as one unit, or leave both alone.
+
+    The two files are read independently, so a mixed pair -- a new manifest with
+    the previous options, or the reverse -- is a deployment whose credential is
+    silently wrong. Both payloads are staged first, then renamed store-first. A
+    failed manifest rename puts the store back to the bytes that were there, so
+    every interruption leaves the previous complete pair on disk.
+    """
+    options_target = _provider_options_path(path)
+    staged_manifest = _stage_text(path, manifest_text)
+    staged_options = _stage_text(options_target, options_text) if options_text is not None else None
+    try:
+        previous_options = (
+            options_target.read_text(encoding="utf-8") if options_target.exists() else None
+        )
+        if staged_options is None:
+            options_target.unlink(missing_ok=True)
+        else:
+            os.replace(staged_options, options_target)
+        try:
+            os.replace(staged_manifest, path)
+        except BaseException:
+            if previous_options is None:
+                options_target.unlink(missing_ok=True)
+            else:
+                _atomic_write_text(options_target, previous_options)
+            raise
+    finally:
+        staged_manifest.unlink(missing_ok=True)
+        if staged_options is not None:
+            staged_options.unlink(missing_ok=True)
+
+
+def _manifest_options_text(manifest: DeploymentManifest) -> str | None:
+    """The option store's on-disk text, or None when there is nothing to store."""
+    options = manifest.provider_options
+    if not isinstance(options, dict) or not options:
+        return None
+    return json.dumps(options, indent=2) + "\n"
+
+
 def _save_manifest_at(
     path: Path,
     manifest: DeploymentManifest,
@@ -150,14 +214,11 @@ def _save_manifest_at(
         _narrow_profile_root(root)
     manifest.updated_at = iso_utc_now()
     try:
-        # The option store goes first. A stop captures the credential and then
-        # strips it from the live tool config, so if the sidecar write fails
-        # there is nothing left to recover it from -- and publishing the new
-        # manifest anyway would pair it with the OLD options, silently. Writing
-        # the store first makes the failed pair publish nothing: the manifest on
-        # disk stays the one those options were saved with, which still loads.
-        _write_provider_options(path, manifest)
-        _atomic_write_text(path, _manifest_json(manifest))
+        # The manifest and its option store are one record. A stop captures the
+        # credential and then strips it from the live tool config, so publishing
+        # the manifest without the store -- or the store without the manifest --
+        # silently pairs a credential with the wrong deployment.
+        _commit_pair(path, _manifest_json(manifest), _manifest_options_text(manifest))
     except OSError:
         if strict:
             raise
@@ -190,6 +251,29 @@ def save_manifest_strict(manifest: DeploymentManifest) -> None:
     _save_manifest_at(manifest_path(manifest.profile), manifest, strict=True, owner_only_dir=True)
 
 
+def save_provider_options(manifest: DeploymentManifest) -> bool:
+    """Persist the provider option store alone, without publishing the manifest.
+
+    A deactivation captures the credential from the live config and then strips
+    it from that config, so the capture has to be durable before the strip.
+    Publishing the whole manifest there would also publish the mutation records
+    the rollback is about to remove: a retry then reads them back, believes the
+    providers are already configured, and skips their setup. This writes the
+    store against the manifest already on disk instead.
+
+    Returns False when the store could not be written; the caller must not
+    strip anything it alone holds the only copy of.
+    """
+    path = manifest_path(manifest.profile)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_provider_options(path, manifest)
+    except OSError as e:
+        logger.warning("Cannot save provider options: %s — continuing without persistence", e)
+        return False
+    return True
+
+
 def save_recovery_manifest(manifest: DeploymentManifest) -> None:
     """Persist an inactive, complete snapshot for failed deployment recovery."""
 
@@ -203,7 +287,8 @@ def restore_recovery_manifest(profile: str = "default") -> bool:
     beside it, because ``manifest.json`` itself has to stay in the on-disk
     format older CLIs can parse. Copying the snapshot file by hand therefore
     restored the deployment with no ``provider_options`` and left OpenCode
-    unauthenticated. This copies both, so a recovery is complete.
+    unauthenticated. This publishes both, as one unit, so a recovery is either
+    complete or leaves the active profile exactly as it was.
 
     Returns False when there is no snapshot. The snapshot is parsed first: a
     corrupt one must not overwrite the active manifest.
@@ -212,23 +297,21 @@ def restore_recovery_manifest(profile: str = "default") -> bool:
     if not source.exists():
         return False
     try:
-        _manifest_from_payload(json.loads(source.read_text(encoding="utf-8")))
+        manifest_text = source.read_text(encoding="utf-8")
+        _manifest_from_payload(json.loads(manifest_text))
     except (OSError, UnicodeDecodeError, ValueError, TypeError) as e:
         raise ManifestError(
             f"recovery snapshot for deployment '{profile}' is corrupt ({source}): {e}"
         ) from e
+    source_options = _provider_options_path(source)
+    options_text = source_options.read_text(encoding="utf-8") if source_options.exists() else None
 
     target = manifest_path(profile)
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
-    source_options = _provider_options_path(source)
-    target_options = _provider_options_path(target)
-    if source_options.exists():
-        shutil.copy2(source_options, target_options)
-    else:
-        # The snapshot recorded no credential: the restored deployment must not
-        # inherit the one the failed apply left behind.
-        target_options.unlink(missing_ok=True)
+    # A failed pair leaves the ACTIVE manifest and store as they were -- not the
+    # restored manifest with the failed apply's credential, which no rollback
+    # path can tell apart from a good one.
+    _commit_pair(target, manifest_text, options_text)
     return True
 
 

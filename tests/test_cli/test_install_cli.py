@@ -12,7 +12,7 @@ from click.testing import CliRunner
 
 from headroom.cli import install as inst
 from headroom.cli.main import main
-from headroom.install.models import DeploymentManifest, ManagedMutation
+from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
 from headroom.install.planner import build_tool_envs
 from headroom.install.state import load_manifest as load_state_manifest
 from headroom.install.state import save_manifest_strict, save_recovery_manifest
@@ -2346,7 +2346,11 @@ def test_install_recover_restores_the_credential_with_the_manifest(
     assert restored is not None
     assert restored.scope == "provider"
     assert restored.provider_options == previous.provider_options
-    assert restored.mutations == previous.mutations
+    # Recover re-activates the providers, so the restored record carries the
+    # path this deployment resolves now rather than the snapshot's.
+    assert [(mutation.target, mutation.kind) for mutation in restored.mutations] == [
+        ("opencode", "json-block")
+    ]
 
 
 def test_install_recover_without_a_snapshot_is_a_clean_error(monkeypatch, tmp_path: Path) -> None:
@@ -2357,3 +2361,165 @@ def test_install_recover_without_a_snapshot_is_a_clean_error(monkeypatch, tmp_pa
 
     assert res.exit_code != 0
     assert "No recovery snapshot" in res.output
+
+
+def test_install_recover_recreates_the_supervisor_before_deleting_the_snapshot(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A restored profile must be startable, not just readable.
+
+    A failed apply removes the supervisor and the profile directory before it
+    bails, so restoring the manifest alone left `install start` looking for a
+    service that no longer exists.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        provider_options={"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}},
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))],
+    )
+    save_recovery_manifest(previous)
+    installed: list[str] = []
+    activated: list[str] = []
+
+    def fake_install_supervisor(manifest, **kwargs):
+        installed.append(manifest.profile)
+        return [ArtifactRecord(kind="service", path=str(tmp_path / "headroom.service"))]
+
+    def fake_apply_mutations(manifest):
+        activated.append(manifest.profile)
+        return [
+            ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path)),
+            ManagedMutation(target="env", kind="shell-block", path=str(tmp_path / "profile")),
+        ]
+
+    monkeypatch.setattr(inst, "install_supervisor", fake_install_supervisor)
+    monkeypatch.setattr(inst, "apply_mutations", fake_apply_mutations)
+    monkeypatch.setattr(inst, "save_manifest", lambda manifest: None)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert installed == ["default"]
+    assert activated == ["default"]
+    assert not recovery_path("default").exists()
+    assert "headroom install start --profile default" in res.output
+
+
+def test_install_recover_keeps_the_snapshot_when_the_profile_will_not_start(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Failing to recreate the supervisor must keep the snapshot, not spend it."""
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_recovery_manifest(previous)
+
+    def fake_install_supervisor(manifest, **kwargs):
+        raise RuntimeError("service manager unavailable")
+
+    monkeypatch.setattr(inst, "install_supervisor", fake_install_supervisor)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code != 0
+    assert "service manager unavailable" in res.output
+    assert "snapshot was retained" in res.output
+    assert recovery_path("default").exists()
+
+
+def test_retry_after_a_failed_provider_activation_configures_every_provider(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A rolled-back provider must not leave records that make a retry skip it.
+
+    Activation applies the providers in order and rolls the earlier ones back
+    when a later one fails. If that rollback published the mutation records it
+    was removing, the retry would read them back, believe the providers were
+    already configured, and leave them unconfigured.
+    """
+    import headroom.providers.install_registry as registry
+
+    config_file = tmp_path / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode", "flaky"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+    )
+    save_manifest_strict(manifest)
+    handler = registry._PROVIDER_SCOPE_HANDLERS["opencode"]
+
+    def fail_flaky(current):
+        raise RuntimeError("flaky provider failed")
+
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            registry._PROVIDER_SCOPE_HANDLERS,
+            "flaky",
+            (fail_flaky, lambda mutation, current: None),
+        )
+        with pytest.raises(RuntimeError, match="flaky provider failed"):
+            inst._activate_deployment_mutations(manifest)
+
+    # Nothing transient was published: the stored profile still has no records.
+    assert manifest.mutations == []
+    stored = load_state_manifest("default")
+    assert stored is not None
+    assert stored.mutations == []
+    assert "headroom" not in json.loads(config_file.read_text()).get("provider", {})
+
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            registry._PROVIDER_SCOPE_HANDLERS,
+            "flaky",
+            (
+                lambda current: ManagedMutation(target="flaky", kind="config", path=str(tmp_path)),
+                lambda mutation, current: None,
+            ),
+        )
+        inst._activate_deployment_mutations(manifest)
+
+    assert {mutation.target for mutation in manifest.mutations} == {"opencode", "flaky"}
+    assert json.loads(config_file.read_text())["provider"]["headroom"]
+    retried = load_state_manifest("default")
+    assert retried is not None
+    assert {mutation.target for mutation in retried.mutations} == {"opencode", "flaky"}
+    del handler

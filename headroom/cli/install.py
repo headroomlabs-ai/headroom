@@ -1329,13 +1329,37 @@ def install_recover(profile: str) -> None:
         raise click.ClickException(
             f"No recovery snapshot for deployment '{profile}' at {recovery_manifest_path(profile)}."
         )
-    # The snapshot is spent once it is back on the active profile: leaving it
+
+    # A failed apply removed the supervisor and stripped the provider config
+    # from the tool files before it bailed, so the restored manifest alone is
+    # not startable: `install start` would look for a service that is gone.
+    # Put the supervisor and every provider back before the snapshot is spent,
+    # and keep it when any of that fails -- it is then the only complete copy.
+    try:
+        manifest = load_manifest(profile)
+        if manifest is None:
+            raise ManifestError(f"deployment profile '{profile}' is missing after restore")
+        _reject_task_lifecycle(manifest, "recover")
+        manifest.artifacts = [
+            artifact for artifact in manifest.artifacts if artifact.kind == "opencode-config-backup"
+        ] + install_supervisor(manifest, start=False)
+        _save_apply_manifest(manifest)
+        _activate_deployment_mutations(manifest)
+    except Exception as exc:
+        raise click.ClickException(
+            f"Restored deployment '{profile}' from {recovery_manifest_path(profile)} but could "
+            f"not make it startable: {exc}. The recovery snapshot was retained; resolve the "
+            "failure and retry."
+        ) from None
+
+    # The snapshot is spent only once the profile is startable again: leaving it
     # behind would let a later recovery restore a manifest the operator has
     # since moved away from.
     _delete_recovery_snapshot(profile)
     click.echo(
         f"Restored deployment '{profile}' from {recovery_manifest_path(profile)}, "
-        "including its provider credential."
+        "including its provider credential; start it with "
+        f"`headroom install start --profile {profile}`."
     )
 
 

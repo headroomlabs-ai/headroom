@@ -12,7 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 from headroom import fsutil
 from headroom.install.models import ConfigScope, DeploymentManifest, ManagedMutation, ToolTarget
 from headroom.install.paths import opencode_config_path
-from headroom.install.state import save_manifest
+from headroom.install.state import save_provider_options
 
 from .config import (
     _inject_key_into_json,
@@ -351,10 +351,16 @@ def revert_provider_scope(
     # Keep the credential before the provider entry goes away, and persist the
     # capture before the strip: the live config is the only place the key
     # exists, so a crash between the strip and the caller's next save would
-    # lose it for good. A failed save warns rather than aborting the teardown;
-    # the store on disk is then the previous, still-paired one.
-    if _capture_options(path, manifest):
-        save_manifest(manifest)
+    # lose it for good. Only the store is published, never the manifest: doing
+    # that here would also persist the mutation records this rollback is about
+    # to remove, and a retry would read them back and skip provider setup. If
+    # the store cannot be written, abort before stripping -- the config keeps
+    # the only copy.
+    if _capture_options(path, manifest) and not save_provider_options(manifest):
+        raise RuntimeError(
+            f"the OpenCode credential in {path} could not be persisted before "
+            "deactivation; the live config was left untouched"
+        )
     if restore_backup and backup_file.exists():
         try:
             restore_opencode_backup(str(path), str(backup_file))

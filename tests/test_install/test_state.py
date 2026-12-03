@@ -433,11 +433,16 @@ def test_failed_option_store_write_publishes_nothing(
     stopped.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
     stopped.mutations = []
 
-    def _exploding_write(path: Path, manifest: DeploymentManifest) -> None:
-        raise OSError("disk full")
+    real_stage = state._stage_text
+    sidecar = manifest_path("default").with_name("manifest.json.provider-options.json")
+
+    def _exploding_stage(path: Path, data: str) -> Path:
+        if Path(path) == sidecar:
+            raise OSError("disk full")
+        return real_stage(path, data)
 
     with monkeypatch.context() as patched, caplog.at_level(logging.WARNING):
-        patched.setattr(state, "_write_provider_options", _exploding_write)
+        patched.setattr(state, "_stage_text", _exploding_stage)
         save_manifest(stopped)
 
     assert any("Cannot save deployment manifest" in record.message for record in caplog.records)
@@ -492,6 +497,87 @@ def test_restore_recovery_manifest_clears_an_inherited_credential(
     loaded = load_manifest("default")
     assert loaded is not None
     assert loaded.provider_options == {}
+
+
+def test_failed_manifest_publish_keeps_the_previous_complete_pair(
+    monkeypatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A save that cannot publish the manifest must not publish the store either.
+
+    The pair is published store-first, so a failure after that point used to
+    leave the new options beside the previous manifest -- the next load then
+    reads a credential that belongs to a deployment the operator never had.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    before = _manifest()
+    before.provider_options = {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    before.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(before)
+
+    after = _manifest()
+    after.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    after.mutations = []
+
+    real_replace = os.replace
+    manifest_file = manifest_path("default")
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == manifest_file:
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patched, caplog.at_level(logging.WARNING):
+        patched.setattr(state.os, "replace", replace)
+        save_manifest(after)
+
+    assert any("Cannot save deployment manifest" in record.message for record in caplog.records)
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.mutations
+    assert loaded.provider_options == {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+
+
+def test_restore_recovery_manifest_keeps_the_active_pair_on_a_failed_publish(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A recovery that cannot publish the manifest must restore the active store.
+
+    The snapshot's store is published first, so an interrupted restore used to
+    pair the live manifest with the snapshot's options and report success.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    active = _manifest()
+    active.provider_options = {"opencode": {"apiKey": "sk-live", "_upstream_v": 2}}
+    active.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(active)
+
+    snapshot = _manifest()
+    snapshot.provider_options = {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
+    save_recovery_manifest(snapshot)
+
+    real_replace = os.replace
+    manifest_file = manifest_path("default")
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == manifest_file:
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(state.os, "replace", replace)
+        with pytest.raises(OSError, match="disk full"):
+            restore_recovery_manifest("default")
+
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.mutations
+    assert loaded.provider_options == {"opencode": {"apiKey": "sk-live", "_upstream_v": 2}}
+
+    # The snapshot survives the failed attempt and still restores cleanly.
+    assert restore_recovery_manifest("default") is True
+    restored = load_manifest("default")
+    assert restored is not None
+    assert restored.provider_options == {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
 
 
 def test_restore_recovery_manifest_refuses_a_corrupt_snapshot(monkeypatch, tmp_path: Path) -> None:
