@@ -456,12 +456,18 @@ def _subtract_options(extra: dict[str, Any], outside: dict[str, Any]) -> dict[st
 
 
 def _render_table(lines: list[str], path: str, table: dict[str, Any]) -> None:
-    """Write ``table`` under its own header, nested dicts as sub-tables."""
+    """Write ``table`` under its own header, nested dicts as sub-tables.
+
+    A parent that only exists to hold retained children gets no header of its
+    own: the user may declare it elsewhere (after the end marker), and TOML
+    rejects a table declared twice. Genuinely empty tables keep their header.
+    """
     subtables = {k: v for k, v in table.items() if isinstance(v, dict) and v}
-    lines.append("")
-    lines.append(f"[{path}]")
-    for k, v in table.items():
-        if k not in subtables:
+    scalars = {k: v for k, v in table.items() if k not in subtables}
+    if scalars or not subtables:
+        lines.append("")
+        lines.append(f"[{path}]")
+        for k, v in scalars.items():
             lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
     for k, v in subtables.items():
         _render_table(lines, f"{path}.{_toml_key(str(k))}", v)
