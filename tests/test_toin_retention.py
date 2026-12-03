@@ -1365,6 +1365,43 @@ def test_toin_size_rejection_preserves_store_and_dirty_state(
     assert warning.error_type == "ValueError"
 
 
+def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_path) -> None:
+    """A sibling oversized relative to this proxy's cap must not redirect writes.
+
+    Proxy A configures ``toin.v3.json`` where its healthy store lives. Proxy B
+    wrote its own bigger store at the derived sibling ``toin.v3.json.v3`` with
+    a larger limit. When A's limit is smaller than B's store, the code must not
+    adopt the oversized sibling — A's own configured store is healthy and
+    should stay the active write target.
+    """
+    configured = tmp_path / "toin.v3.json"
+    _saved_store(configured, 1)
+    configured_size = len(configured.read_bytes())
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    legacy = _saved_store(sibling, 2)
+    legacy["version"] = "2.0"
+    sibling.write_text(json.dumps(legacy), encoding="utf-8", newline="\n")
+    sibling.write_bytes(sibling.read_bytes() + b" " * (configured_size + 1))
+    assert sibling.stat().st_size > configured_size
+    before = sibling.read_bytes()
+
+    # Proxy A's cap fits A's own store but not B's oversized sibling.
+    cap = configured_size + 256
+    toin = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), max_storage_bytes=cap, auto_save_interval=0)
+    )
+    assert toin._backend.path == configured
+    assert len(toin._patterns) == 1  # A's own store was loaded
+
+    _record(toin, 99)
+    toin.save()
+    # The backend path is still the configured store, not the sibling.
+    assert toin._backend.path == configured
+    # The sibling (proxy B) is untouched — not adopted, not overwritten.
+    assert sibling.read_bytes() == before
+
+
 def test_a_stale_case_observation_is_not_cached(tmp_path, monkeypatch) -> None:
     """One lookup that misses a concurrent create must not pin the verdict.
 

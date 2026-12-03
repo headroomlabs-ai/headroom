@@ -235,18 +235,23 @@ class FileSystemTOINBackend:
         # migrated store on restart, not open a fresh store at the configured
         # name.
         sibling = self._path.with_name(self._path.name + f".v{store_version.split('.', 1)[0]}")
-        if self._migrated_store_exists(sibling) or self._oversized(sibling):
-            # The sibling is either verified ours (expected layout version and
-            # this configured path's owner stamp) or too large to verify under
-            # the current load limit. An operator who lowers
-            # ``max_storage_bytes`` after archiving the rollback copy must still
-            # land on the migrated store: without the oversized arm the evidence
-            # check reads nothing, the configured name (absent since archival)
-            # wins, and the next save starts a second history beside the
-            # migrated records. Adopting the oversized sibling instead keeps it
-            # the active target; save() then refuses to rewrite a file over the
-            # limit, so nothing is forked or overwritten and the records are
-            # readable again once the limit is raised.
+        if self._migrated_store_exists(sibling):
+            self._pre_upgrade_path = self._path
+            self._path = sibling
+            return
+        # An oversized sibling without our owner stamp belongs to another
+        # proxy. Only adopt it when the configured path itself is absent
+        # (archived after a migration) — otherwise keep the healthy
+        # configured store as the write target.
+        if self._oversized(sibling) and not self._path.exists():
+            # The configured path is absent and the sibling is too large
+            # to parse under the current load limit. It is almost certainly
+            # our previous migration (our configured name is the only one
+            # that derives this sibling), but we cannot verify ownership.
+            # Adopting it keeps the sibling as the active target; save()
+            # then refuses to rewrite a file over the limit, so nothing is
+            # forked and the records are readable again once the limit is
+            # raised.
             self._pre_upgrade_path = self._path
             self._path = sibling
             return
