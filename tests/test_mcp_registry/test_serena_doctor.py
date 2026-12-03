@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -495,6 +496,9 @@ def test_probe_child_writes_utf8_even_under_a_cp1252_console(monkeypatch):
     assert completed.stdout.strip() == "✅ Health check passed"
 
 
+# Native Windows has no SIGHUP; the doctor's guard skips it there, so do these tests.
+requires_sighup = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP here")
+
 _HANGUP_CHILD = """
 import sys
 from headroom.cli.main import main
@@ -508,10 +512,9 @@ main(["mcp", "doctor", "--probe", "--project", project, "--timeout", "120"])
 """
 
 
+@requires_sighup
 def test_ignored_hangup_stays_ignored_during_the_probe(monkeypatch, tmp_path: Path):
     # Under nohup SIGHUP arrives ignored; the probe must not turn it back into an exit.
-    import signal
-
     _cli_env(monkeypatch, tmp_path, LINUX_TOOLS)
     seen: dict[str, object] = {}
 
@@ -534,11 +537,10 @@ def test_ignored_hangup_stays_ignored_during_the_probe(monkeypatch, tmp_path: Pa
     assert after is signal.SIG_IGN
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX SIGHUP; reads /proc")
+@requires_sighup
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_terminal_hangup_during_probe_kills_the_whole_tree(tmp_path: Path):
     # Arrange: the real CLI runs a probe whose launcher leaves a grandchild.
-    import signal
-
     pid_file = tmp_path / "grandchild.pid"
     doctor = subprocess.Popen(
         [sys.executable, "-c", _HANGUP_CHILD, str(pid_file), str(tmp_path)],
