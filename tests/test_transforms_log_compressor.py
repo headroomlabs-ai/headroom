@@ -252,8 +252,12 @@ def test_fallback_never_drops_lines_without_retrieval_when_ccr_is_enabled() -> N
     content = "\n".join(lines)
     result = LogCompressor(LogCompressorConfig()).compress(content)
 
-    assert result.cache_key is not None or result.compressed == content
-    assert result.compressed.count("Killed") == 3 or result.cache_key is not None
+    assert result.cache_key is None
+    assert result.compressed == content
+    assert result.compressed_line_count == result.original_line_count == 50
+    assert result.stats["total"] == 50
+    assert result.stats["selected"] == 50
+    assert result.stats["info"] == 46
 
 
 def test_fallback_lines_outrank_context_under_default_cap() -> None:
@@ -265,3 +269,13 @@ def test_fallback_lines_outrank_context_under_default_cap() -> None:
     kept = result.compressed.splitlines()
     assert "Killed" in kept
     assert "permission denied: /var/lib/postgres/data" in kept
+
+
+def test_repeated_unclassified_failure_lines_are_kept() -> None:
+    lines = [f"2026-11-30T10:00:{i % 60:02d}Z INFO worker step {i} ok" for i in range(400)]
+    for idx in (100, 200, 300):
+        lines[idx] = "Killed"
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    assert result.compressed.splitlines().count("Killed") == 3
+    assert result.compressed_line_count < result.original_line_count // 10

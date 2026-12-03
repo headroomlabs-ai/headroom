@@ -44,7 +44,7 @@
 //!   for human-readable summary output. Preserved for parity but
 //!   future code should treat them as equivalent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -1198,6 +1198,10 @@ impl LogCompressor {
                     // which of them matter, so keep the whole log.
                     stats.ccr_skip_reason =
                         Some("fallback excerpt above ccr ratio; returned verbatim");
+                    // Whole-input counts still describe the input; only the
+                    // selection changed, and now every line is kept.
+                    let mut verbatim_stats = output_stats;
+                    verbatim_stats.insert("selected".into(), original_line_count as u64);
                     return (
                         LogCompressionResult {
                             compressed: content.to_string(),
@@ -1207,7 +1211,7 @@ impl LogCompressor {
                             format_detected: format,
                             compression_ratio: 1.0,
                             cache_key: None,
-                            stats: BTreeMap::new(),
+                            stats: verbatim_stats,
                         },
                         stats,
                     );
@@ -1503,31 +1507,40 @@ impl LogCompressor {
         ordered
     }
 
-    /// Unclassified lines whose shape occurs once in the log, latest first,
+    /// Unclassified lines whose shape is rare in the log (at most a tenth of
+    /// the lines, and at least one), rarest first and then latest first,
     /// capped at `max_errors` and returned in line order.
     ///
     /// The shape ignores digits, so the repeated lines of a progress or
-    /// request log share one shape and only lines that differ in their
-    /// words qualify. When every line is distinct, the cap keeps the end of
-    /// the output, where a command reports how it finished.
+    /// request log share one shape and do not qualify, while a failure that
+    /// repeats a few times (three `Killed` lines) still does. When every
+    /// line is distinct, the cap keeps the end of the output, where a
+    /// command reports how it finished.
     fn select_unclassified_outliers(&self, log_lines: &[LogLine]) -> Vec<LogLine> {
-        let shapes: Vec<String> = log_lines.iter().map(|l| line_shape(&l.content)).collect();
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for shape in &shapes {
+        // Only unclassified lines need a shape: the level comes from the
+        // words of a line, which the shape keeps, so an unclassified line
+        // never shares a shape with a classified one.
+        let unclassified: Vec<(&LogLine, String)> = log_lines
+            .iter()
+            .filter(|l| l.level == LogLevel::Unknown)
+            .map(|l| (l, line_shape(&l.content)))
+            .filter(|(_, shape)| !shape.is_empty())
+            .collect();
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
+        for (_, shape) in &unclassified {
             *counts.entry(shape.as_str()).or_insert(0) += 1;
         }
-        let mut outliers: Vec<LogLine> = log_lines
+        let rare_limit = (log_lines.len() / 10).max(1);
+        let mut outliers: Vec<(usize, LogLine)> = unclassified
             .iter()
-            .zip(&shapes)
-            .filter(|(line, shape)| {
-                line.level == LogLevel::Unknown
-                    && !shape.is_empty()
-                    && counts.get(shape.as_str()) == Some(&1)
+            .filter_map(|(line, shape)| {
+                let count = counts[shape.as_str()];
+                (count <= rare_limit).then(|| (count, (*line).clone()))
             })
-            .map(|(line, _)| line.clone())
             .collect();
-        outliers.sort_by_key(|l| std::cmp::Reverse(l.line_number));
+        outliers.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
         outliers.truncate(self.config.max_errors);
+        let mut outliers: Vec<LogLine> = outliers.into_iter().map(|(_, line)| line).collect();
         outliers.sort_by_key(|l| l.line_number);
         outliers
     }
@@ -2964,6 +2977,27 @@ mod tests {
         assert!(result.cache_key.is_none());
         assert_eq!(result.compressed, content);
         assert_eq!(result.compressed_line_count, result.original_line_count);
+        assert_eq!(result.stats["total"], 50);
+        assert_eq!(result.stats["selected"], 50);
+        assert_eq!(result.stats["info"], 46);
+    }
+
+    #[test]
+    fn repeated_unclassified_failure_lines_are_kept() {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| format!("2026-11-30T10:00:{:02}Z INFO worker step {i} ok", i % 60))
+            .collect();
+        for idx in [100, 200, 300] {
+            lines[idx] = "Killed".to_string();
+        }
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let killed = result.compressed.lines().filter(|l| *l == "Killed").count();
+        assert_eq!(killed, 3, "{}", result.compressed);
+        assert!(result.compressed_line_count < result.original_line_count / 10);
     }
 
     #[test]

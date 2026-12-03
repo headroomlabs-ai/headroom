@@ -87,6 +87,7 @@ print(f"Compression ratio: {result.compression_ratio:.1%}")
 - Full stack traces for debugging
 - Test/build summary lines
 - Section headers (structural markers like `=====`)
+- When none of the above appear: rare unclassified lines and their context, such as `Killed`, `Segmentation fault (core dumped)`, `npm ERR!` or `permission denied`. If that excerpt is too large for CCR to apply, the log is returned unchanged rather than truncated without a way to retrieve it.
 
 **What gets dropped:**
 - Hundreds of `PASSED` lines
