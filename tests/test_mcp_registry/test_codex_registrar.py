@@ -717,3 +717,33 @@ def test_failed_rewrite_never_deletes_the_launch_command(tmp_path):
     assert _refresh(registrar, 9999).status == RegisterStatus.FAILED
     assert registrar._config_file.read_text(encoding="utf-8") == before
     assert registrar.get_server("headroom").command == "/usr/bin/python"
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+@pytest.mark.parametrize("new_port", [8787, 9999], ids=["same-port", "changed-port"])
+def test_refresh_keeps_sibling_tables_split_across_the_markers(tmp_path, kind, new_port):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    x = '[mcp_servers.headroom.tools.x]\napproval_mode = "approve"\n'
+    y = '\n[mcp_servers.headroom.tools.y]\napproval_mode = "approve"\n'
+    text = config.read_text(encoding="utf-8")
+    assert end in text
+    config.write_text(text.replace(end, x + end, 1) + y, encoding="utf-8", newline="\n")
+
+    result = _refresh(registrar, new_port)
+
+    assert result.ok
+    final = config.read_text(encoding="utf-8")
+    assert final.count("[mcp_servers.headroom.tools.x]") == 1
+    assert final.count("[mcp_servers.headroom.tools.y]") == 1
+    assert tomllib.loads(final)["mcp_servers"]["headroom"]["tools"] == {
+        "x": {"approval_mode": "approve"},
+        "y": {"approval_mode": "approve"},
+    }
+    kept = registrar.get_server("headroom")
+    assert kept.env == {"HEADROOM_PROXY_URL": f"http://127.0.0.1:{new_port}"}
+    assert _refresh(registrar, new_port).ok

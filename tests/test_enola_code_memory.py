@@ -232,6 +232,29 @@ def test_codex_disabled_spec_round_trips(tmp_path):
     assert registrar.register_server(spec).status.value == "already"
 
 
+def test_date_valued_codex_option_is_not_owned_and_survives_cleanup(project, tmp_path):
+    registrar, config = _codex_with_enola(tmp_path, edit="since = 2026-01-01")
+    entry = registrar.get_server("enola")
+    assert entry.extra["since"].isoformat() == "2026-01-01"
+    assert not headroom_installed_matching(registrar.name, entry)  # must not raise
+    before = config.read_bytes()
+    assert wrap._disable_enola_mcp(registrar) == "not_headroom_owned"
+    assert config.read_bytes() == before
+
+
+def test_unsupported_option_types_fingerprint_without_raising():
+    import datetime
+
+    plain = ServerSpec("enola", "/bin/enola")
+    dated = ServerSpec("enola", "/bin/enola", extra={"since": datetime.date(2026, 1, 1)})
+    other = ServerSpec("enola", "/bin/enola", extra={"since": datetime.date(2026, 1, 2)})
+    assert spec_fingerprint(dated) != spec_fingerprint(plain)
+    assert spec_fingerprint(dated) != spec_fingerprint(other)
+    assert spec_fingerprint(dated) == spec_fingerprint(
+        ServerSpec("enola", "/bin/enola", extra={"since": datetime.date(2026, 1, 1)})
+    )
+
+
 def test_enabled_specs_keep_legacy_ledger_fingerprints():
     spec = ServerSpec("enola", "/bin/enola", env={"SETTING": "value"})
     legacy = {"name": spec.name, "command": spec.command, "args": [], "env": spec.env}

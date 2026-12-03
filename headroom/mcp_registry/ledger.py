@@ -30,6 +30,19 @@ def ledger_path() -> Path:
     return paths.workspace_dir() / _LEDGER_FILE
 
 
+def _fingerprint_unsupported(value: Any) -> Any:
+    """Encode option values JSON cannot (TOML dates and times) without raising.
+
+    A recorded spec never carried such a value, so any entry that has one
+    fingerprints differently and is treated as user-managed, not adopted.
+    Values JSON already supports are unaffected, so earlier fingerprints hold.
+    """
+    iso = getattr(value, "isoformat", None)
+    if callable(iso):
+        return {"$toml": type(value).__name__, "value": iso()}
+    return {"$unsupported": type(value).__name__}
+
+
 def spec_fingerprint(spec: ServerSpec) -> str:
     """Stable fingerprint for a registered MCP server spec."""
     payload: dict[str, Any] = {
@@ -43,7 +56,9 @@ def spec_fingerprint(spec: ServerSpec) -> str:
         payload["enabled"] = False
     if spec.extra:
         payload["extra"] = spec.extra
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=_fingerprint_unsupported
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 

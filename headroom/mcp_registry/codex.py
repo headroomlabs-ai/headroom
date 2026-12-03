@@ -434,7 +434,37 @@ def _without_outside_options(spec: ServerSpec, content: str) -> ServerSpec:
         return spec
     if not isinstance(outside, dict):
         return spec
-    return replace(spec, extra={k: v for k, v in spec.extra.items() if k not in outside})
+    return replace(spec, extra=_subtract_options(spec.extra, outside))
+
+
+def _subtract_options(extra: dict[str, Any], outside: dict[str, Any]) -> dict[str, Any]:
+    """Remove only the leaf paths that ``outside`` already defines.
+
+    Sibling tables split across the markers (``tools.x`` inside, ``tools.y``
+    after) merge into one ``tools`` dict on read; dropping the whole key would
+    lose the half that lives inside the block.
+    """
+    kept: dict[str, Any] = {}
+    for key, value in extra.items():
+        if key not in outside:
+            kept[key] = value
+        elif isinstance(value, dict) and isinstance(outside[key], dict):
+            rest = _subtract_options(value, outside[key])
+            if rest:
+                kept[key] = rest
+    return kept
+
+
+def _render_table(lines: list[str], path: str, table: dict[str, Any]) -> None:
+    """Write ``table`` under its own header, nested dicts as sub-tables."""
+    subtables = {k: v for k, v in table.items() if isinstance(v, dict) and v}
+    lines.append("")
+    lines.append(f"[{path}]")
+    for k, v in table.items():
+        if k not in subtables:
+            lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
+    for k, v in subtables.items():
+        _render_table(lines, f"{path}.{_toml_key(str(k))}", v)
 
 
 def _render_block(spec: ServerSpec) -> str:
@@ -463,10 +493,7 @@ def _render_block(spec: ServerSpec) -> str:
         for k, v in spec.env.items():
             lines.append(f"{k} = {_toml_str(v)}")
     for key, table in tables.items():
-        lines.append("")
-        lines.append(f"[mcp_servers.{spec.name}.{_toml_key(key)}]")
-        for k, v in table.items():
-            lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
+        _render_table(lines, f"mcp_servers.{spec.name}.{_toml_key(key)}", table)
     lines.append(_marker_end(spec.name))
     return "\n".join(lines)
 
