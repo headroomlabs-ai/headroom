@@ -2865,28 +2865,20 @@ def _is_small_shell_result(tool_name: Any, text: Any, bash_tool_names: frozenset
 def _kompress_yield_counts(text: str, result: Any) -> tuple[int, int]:
     """Input and output tokens of one Kompress call, for the low-yield pause.
 
-    Both sides are always one unit. A call that gave up (time budget,
-    execution-slot saturation) returns the text unchanged and reports a word
-    count, so unchanged text is measured as zero saving outright. A changed
-    result is measured with the backend's own paired counts, which local and
-    remote Kompress fill in the same unit; the router's heuristic estimator
-    can misread a short marked result and understate a useful saving.
-    Without a usable pair, the estimator measures both sides.
+    The governor sums these across its window, so every call must be in one
+    unit. They are all measured with ``payload_tokens``, the counter Kompress
+    itself compares whole payloads with (and the one its marked results
+    report), never with a backend's word count or the router's heuristic
+    estimate. Unchanged text (a call that gave up on its time budget or an
+    execution slot) is measured once, as zero saving.
     """
+    from .kompress_compressor import payload_tokens
+
+    tokens_in = payload_tokens(text)
     compressed = getattr(result, "compressed", text)
-    if compressed == text:
-        tokens = _estimate_tokens(text)
-        return tokens, tokens
-    original_tokens = getattr(result, "original_tokens", None)
-    compressed_tokens = getattr(result, "compressed_tokens", None)
-    if (
-        isinstance(original_tokens, int)
-        and isinstance(compressed_tokens, int)
-        and original_tokens > 0
-        and compressed_tokens >= 0
-    ):
-        return original_tokens, compressed_tokens
-    return _estimate_tokens(text), _estimate_tokens(compressed)
+    if not isinstance(compressed, str) or compressed == text:
+        return tokens_in, tokens_in
+    return tokens_in, payload_tokens(compressed)
 
 
 @dataclass

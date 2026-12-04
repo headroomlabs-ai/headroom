@@ -245,31 +245,68 @@ class _PairedResult:
     compressed_tokens: int
 
 
-class _MarkedKompress(_Kompress):
-    """A useful marked result: the backend's paired counts save ~21 %.
+_MARKER = " [40 items compressed to 4. Retrieve more: hash=abc123def456]"
 
-    The router's heuristic estimate of the same pair saves well under 10 %,
-    as it does for a short prose block whose marker changes its classification.
+
+class _MixedKompress(_Kompress):
+    """Alternates the two shapes real Kompress returns.
+
+    Odd calls give up: the text unchanged, with its word count. Even calls
+    return a marked result keeping ``keep`` of the text, with paired counts
+    from ``payload_tokens``, as local and remote Kompress report them.
     """
 
-    def compress(self, text: str, **_kwargs: object) -> _PairedResult:
+    def __init__(self, keep: float) -> None:
+        super().__init__()
+        self.keep_marked = keep
+
+    def compress(self, text: str, **_kwargs: object) -> object:
+        from headroom.transforms.kompress_compressor import payload_tokens
+
         self.calls += 1
-        out = text[: int(len(text) * 0.95)] + " [hash=abc123]"
-        return _PairedResult(compressed=out, original_tokens=120, compressed_tokens=95)
+        if self.calls % 2:
+            return _Result(compressed=text, compressed_tokens=len(text.split()))
+        out = text[: int(len(text) * self.keep_marked)] + _MARKER
+        return _PairedResult(
+            compressed=out,
+            original_tokens=payload_tokens(text),
+            compressed_tokens=payload_tokens(out),
+        )
 
 
-def test_marked_result_is_measured_with_the_backends_paired_counts(monkeypatch) -> None:
+def _window_saving(keep: float) -> float:
+    from headroom.transforms.kompress_compressor import payload_tokens
+
+    text = _block(0)
+    tokens = payload_tokens(text)
+    saved = tokens - payload_tokens(text[: int(len(text) * keep)] + _MARKER)
+    return saved / (2 * tokens)
+
+
+def test_mixed_window_with_a_useful_marked_result_does_not_pause(monkeypatch) -> None:
+    """Unchanged + marked in one window, one unit (review on #5188)."""
     monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", "0.10")
     monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "2")
-    stub = _MarkedKompress()
+    assert _window_saving(0.7) > 0.10, "the window saves enough (the case under test)"
+    stub = _MixedKompress(keep=0.7)
     router = _router(monkeypatch, stub)
-    sample = stub.compress(_block(0)).compressed
-    stub.calls = 0
-    estimated = 1 - cr._estimate_tokens(sample) / cr._estimate_tokens(_block(0))
-    assert estimated < 0.10, "the estimator understates this saving (the case under test)"
 
     for i in range(6):
         router._try_ml_compressor(_block(i), "")
 
-    assert stub.calls == 6, "about 21 % saved per call is above the 10 % threshold"
+    assert stub.calls == 6
     assert router._kompress_yield.stats()["pauses"] == 0
+
+
+def test_mixed_window_below_the_threshold_pauses(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", "0.07")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "2")
+    assert _window_saving(0.85) < 0.07, "the window saves too little (the case under test)"
+    stub = _MixedKompress(keep=0.85)
+    router = _router(monkeypatch, stub)
+
+    for i in range(6):
+        router._try_ml_compressor(_block(i), "")
+
+    assert stub.calls == 2, "one low-yield window, then Kompress is paused"
+    assert router._kompress_yield.stats()["pauses"] == 1
