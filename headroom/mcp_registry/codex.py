@@ -462,7 +462,7 @@ def _render_table(lines: list[str], path: str, table: dict[str, Any]) -> None:
     own: the user may declare it elsewhere (after the end marker), and TOML
     rejects a table declared twice. Genuinely empty tables keep their header.
     """
-    subtables = {k: v for k, v in table.items() if isinstance(v, dict) and v}
+    subtables = {k: v for k, v in table.items() if isinstance(v, dict)}
     scalars = {k: v for k, v in table.items() if k not in subtables}
     if scalars or not subtables:
         lines.append("")
@@ -489,7 +489,7 @@ def _render_block(spec: ServerSpec) -> str:
         lines.append(f"args = [{items}]")
     if not spec.enabled:
         lines.append("enabled = false")
-    tables = {k: v for k, v in spec.extra.items() if isinstance(v, dict) and v}
+    tables = {k: v for k, v in spec.extra.items() if isinstance(v, dict)}
     for key, value in spec.extra.items():
         if key not in tables:
             lines.append(f"{_toml_key(key)} = {_toml_value(value)}")

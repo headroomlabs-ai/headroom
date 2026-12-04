@@ -786,3 +786,42 @@ def test_empty_option_tables_keep_their_header(tmp_path):
     assert tomllib.loads(block)["mcp_servers"]["headroom"]["tools"] == {"x": {}}
     assert "[mcp_servers.headroom.other]" not in block
     assert "[mcp_servers.headroom.other.a]" in block
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+def test_refresh_keeps_empty_child_table_under_parent_declared_after_markers(tmp_path, kind):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    parent = '\n[mcp_servers.headroom.tools]\ny = { approval_mode = "approve" }\n'
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace(end, "[mcp_servers.headroom.tools.x]\n" + end, 1) + parent,
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert registrar.get_server("headroom").extra["tools"]["x"] == {}  # original parses
+
+    result = _refresh(registrar, 9999)
+
+    assert result.ok and result.status == RegisterStatus.REGISTERED
+    final = config.read_text(encoding="utf-8")
+    assert final.count("[mcp_servers.headroom.tools]") == 1
+    assert final.count("[mcp_servers.headroom.tools.x]") == 1
+    data = tomllib.loads(final)["mcp_servers"]["headroom"]
+    assert data["tools"] == {"x": {}, "y": {"approval_mode": "approve"}}
+    assert data["env"] == {"HEADROOM_PROXY_URL": "http://127.0.0.1:9999"}
+    assert _refresh(registrar, 9999).ok
+
+
+def test_empty_dict_options_render_as_their_own_tables():
+    from headroom.mcp_registry.codex import _render_block
+
+    block = _render_block(ServerSpec("headroom", "/bin/x", extra={"tools": {"x": {}}, "e": {}}))
+    assert "[mcp_servers.headroom.tools.x]" in block
+    assert "[mcp_servers.headroom.tools]" not in block
+    assert "[mcp_servers.headroom.e]" in block
+    assert tomllib.loads(block)["mcp_servers"]["headroom"]["tools"] == {"x": {}}
