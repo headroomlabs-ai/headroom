@@ -291,10 +291,12 @@ def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> boo
     """
     if not sys.stdin or not sys.stdin.isatty():
         return False
-    return click.confirm(
-        f"{settings_path} has ANTHROPIC_BASE_URL={base_url}, most likely written by an "
-        "earlier `headroom init claude` before init recorded what it writes. Remove it?",
-        default=False,
+    return bool(
+        click.confirm(
+            f"{settings_path} has ANTHROPIC_BASE_URL={base_url}, most likely written by an "
+            "earlier `headroom init claude` before init recorded what it writes. Remove it?",
+            default=False,
+        )
     )
 
 
