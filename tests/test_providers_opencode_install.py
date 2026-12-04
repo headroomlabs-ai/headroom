@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -761,6 +762,265 @@ def test_legacy_relative_snapshot_beside_the_link_is_moved_before_teardown(
 
     assert json.loads(work.read_text()) == {"theme": "dark"}
     assert not backup_file.exists()
+
+
+def test_legacy_relative_snapshot_in_another_workspace_is_not_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A same-named snapshot under this run's cwd is someone else's file.
+
+    A legacy record stores a relative backup filename but not the directory it
+    was written from. Reading that name against the working directory picked
+    another workspace's snapshot as the restore source: adoption moved it and
+    removal copied it over the selected config, replacing settings of the
+    workspace the operator never named.
+    """
+    from headroom.cli import install as inst
+
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    config_file = work / "config" / "opencode.json"
+    _write_credential_config(config_file, "{env:DEEPSEEK_API_KEY}")
+    personal = tmp_path / "personal"
+    (personal / "config").mkdir(parents=True)
+    other_snapshot = personal / "config" / "opencode.json.headroom-backup"
+    other_snapshot.write_text(json.dumps({"theme": "personal"}), encoding="utf-8")
+    monkeypatch.chdir(personal)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.mutations = [
+        ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+    ]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+
+    inst._migrate_legacy_opencode_records(manifest)
+
+    expected = config_file.resolve()
+    assert [record.path for record in manifest.mutations] == [str(expected)]
+    assert [artifact.path for artifact in manifest.artifacts] == [str(expected)]
+    assert manifest.artifacts[0].metadata["backup_path"] == str(
+        expected.with_name(expected.name + ".headroom-backup")
+    )
+    assert other_snapshot.read_text(encoding="utf-8") == json.dumps({"theme": "personal"})
+    assert not expected.with_name(expected.name + ".headroom-backup").exists()
+
+    revert_provider_scope(manifest.mutations[0], manifest, restore_backup=True)
+
+    # Nothing of the personal workspace reaches the selected config.
+    assert other_snapshot.read_text(encoding="utf-8") == json.dumps({"theme": "personal"})
+    assert json.loads(config_file.read_text()) != {"theme": "personal"}
+
+
+def test_legacy_snapshot_beside_the_link_survives_a_failed_relocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot that cannot be moved is restored where it is, absolute.
+
+    The record was saved with the relative source path when the move failed,
+    and ``restore_opencode_backup`` refuses a relative path -- so removal
+    stripped the provider, restored nothing, and a retry skipped migration
+    because the config path was already absolute.
+    """
+    from headroom.cli import install as inst
+
+    target = tmp_path / "dotfiles" / "work.json"
+    target.parent.mkdir(parents=True)
+    _write_credential_config(target, "{env:DEEPSEEK_API_KEY}")
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    link_side = link.with_name(link.name + ".headroom-backup")
+    link_side.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if str(self) == str(link):
+            return target
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.mutations = [
+        ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+    ]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+
+    real_move = inst.shutil.move
+    failing = {"on": True}
+
+    def move(source: str, destination: str) -> None:
+        if failing["on"]:
+            raise OSError("read-only directory")
+        real_move(source, destination)
+
+    monkeypatch.setattr(inst.shutil, "move", move)
+
+    inst._migrate_legacy_opencode_records(manifest)
+
+    recorded = manifest.artifacts[0].metadata["backup_path"]
+    assert Path(recorded).is_absolute()
+    assert Path(recorded) == link_side
+    assert link_side.exists()
+
+    failing["on"] = False
+
+    # Final removal: revert strips the provider, then the owned snapshot goes
+    # back. The snapshot is still beside the link, so that path has to be
+    # absolute and reachable or the strip is all that happens.
+    revert_provider_scope(manifest.mutations[0], manifest, restore_backup=False)
+    inst._restore_owned_opencode_backup(manifest)
+
+    assert json.loads(target.read_text()) == {"theme": "dark"}
+    assert not link_side.exists()
+
+
+def test_legacy_migration_follows_a_symlinked_parent_directory_simulated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``..``-through-a-directory-link case, with resolution faked.
+
+    Same defect as the real-symlink regression, exercised where creating a
+    link needs elevation: the same configured spelling names the decoy beside
+    the lexical spelling under ``abspath``, and the followed directory under
+    ``resolve``.
+    """
+    from headroom.cli import install as inst
+
+    work = tmp_path / "work"
+    (work / "dotfiles").mkdir(parents=True)
+    decoy = work / "dotfiles" / "opencode.json"
+    _write_credential_config(decoy, "{env:DECOY_KEY}")
+    decoy_snapshot = decoy.with_name(decoy.name + ".headroom-backup")
+    decoy_snapshot.write_text(json.dumps({"theme": "decoy"}), encoding="utf-8")
+    followed = tmp_path / "elsewhere" / "dotfiles" / "opencode.json"
+    followed.parent.mkdir(parents=True)
+    _write_credential_config(followed, "{env:DEEPSEEK_API_KEY}")
+    snapshot = followed.with_name(followed.name + ".headroom-backup")
+    snapshot.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    spelled = work / "linked" / ".." / "dotfiles" / "opencode.json"
+    lexical = Path(os.path.abspath(str(spelled)))
+    assert lexical == decoy
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if str(self) == str(spelled):
+            return followed
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setenv("OPENCODE_CONFIG", str(spelled))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.mutations = [
+        ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+    ]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+
+    inst._migrate_legacy_opencode_records(manifest)
+
+    assert [record.path for record in manifest.mutations] == [str(followed)]
+    assert [artifact.path for artifact in manifest.artifacts] == [str(followed)]
+    assert manifest.artifacts[0].metadata["backup_path"] == str(snapshot)
+
+    revert_provider_scope(manifest.mutations[0], manifest, restore_backup=True)
+
+    assert json.loads(followed.read_text()) == {"theme": "dark"}
+    assert not snapshot.exists()
+    assert json.loads(decoy.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
+        "{env:DECOY_KEY}"
+    )
+    assert decoy_snapshot.exists()
+
+
+def test_legacy_migration_follows_a_symlinked_parent_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``..`` after a symlinked directory names the file only once followed.
+
+    ``abspath`` collapses the parent step lexically before the link is
+    followed, so migration recorded a file that normal activation never
+    writes: the decoy beside the lexical spelling would be adopted and
+    restored over a config the deployment never touched.
+    """
+    from headroom.cli import install as inst
+
+    work = tmp_path / "work"
+    (work / "dotfiles").mkdir(parents=True)
+    decoy = work / "dotfiles" / "opencode.json"
+    _write_credential_config(decoy, "{env:DECOY_KEY}")
+    decoy_snapshot = decoy.with_name(decoy.name + ".headroom-backup")
+    decoy_snapshot.write_text(json.dumps({"theme": "decoy"}), encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere" / "deep"
+    (elsewhere.parent / "dotfiles").mkdir(parents=True)
+    config_file = elsewhere.parent / "dotfiles" / "opencode.json"
+    _write_credential_config(config_file, "{env:DEEPSEEK_API_KEY}")
+    snapshot = config_file.with_name(config_file.name + ".headroom-backup")
+    snapshot.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    linked_dir = work / "linked"
+    try:
+        linked_dir.symlink_to(elsewhere)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    spelled = work / "linked" / ".." / "dotfiles" / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(spelled))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = _upstream_manifest()
+    manifest.targets = ["opencode"]
+    manifest.mutations = [
+        ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json")
+    ]
+    manifest.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path="config/opencode.json",
+            metadata={"backup_path": "config/opencode.json.headroom-backup"},
+        )
+    ]
+
+    inst._migrate_legacy_opencode_records(manifest)
+
+    resolved = config_file.resolve()
+    assert [record.path for record in manifest.mutations] == [str(resolved)]
+    assert [artifact.path for artifact in manifest.artifacts] == [str(resolved)]
+    assert manifest.artifacts[0].metadata["backup_path"] == str(snapshot.resolve())
+    # The lexical spelling's neighbour is not this deployment's snapshot.
+    assert decoy_snapshot.exists()
+    assert json.loads(decoy.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
+        "{env:DECOY_KEY}"
+    )
+
+    revert_provider_scope(manifest.mutations[0], manifest, restore_backup=True)
+
+    assert json.loads(config_file.read_text()) == {"theme": "dark"}
+    assert not snapshot.exists()
+    assert decoy_snapshot.exists()
+    assert "headroom" in json.loads(decoy.read_text())["provider"]
 
 
 def test_symlinked_config_records_the_file_the_apply_writes(

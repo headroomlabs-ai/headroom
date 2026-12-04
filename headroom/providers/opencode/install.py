@@ -260,19 +260,21 @@ def _absolute_config_path(path_text: str) -> Path:
 
 
 def configured_opencode_spelling() -> Path | None:
-    """The absolute file an explicit override names, with its links intact.
+    """The absolute file an explicit override names, with its spelling intact.
 
-    This is the path as the operator spelled it, made absolute: a symlink here
-    is a link, not the file it points at. Only an absolute override counts --
-    a relative one names a file through the current directory, which says
-    nothing about which file an older record meant.
+    Neither links nor ``..`` are collapsed here: ``link/../opencode.json`` only
+    names the file the operator meant once the directory link is followed, and
+    collapsing lexically first lands somewhere else -- a migration that picks a
+    different file than normal activation does. Only an absolute override
+    counts: a relative one names a file through the current directory, which
+    says nothing about which file an older record meant.
     """
     raw = (
         os.environ.get("OPENCODE_CONFIG", "").strip() or os.environ.get("OPENCODE_HOME", "").strip()
     )
     if not raw or not Path(raw).expanduser().is_absolute():
         return None
-    return Path(os.path.abspath(os.path.expanduser(str(opencode_config_path()))))
+    return opencode_config_path()
 
 
 def configured_opencode_path(*, require_absolute_env: bool = False) -> Path | None:

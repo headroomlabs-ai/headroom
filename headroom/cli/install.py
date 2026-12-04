@@ -354,21 +354,35 @@ def _same_opencode_file(left: str, right: str) -> bool:
 
 
 def _locate_legacy_opencode_backup(recorded: object, spelled: Path, target: Path) -> Path | None:
-    """The file a legacy relative record's snapshot actually sits at, if any.
+    """The deployment-owned snapshot a legacy relative record names, if any.
 
-    A relative record leaves two honest candidates: the ``backup_path`` it
-    wrote, read against the installing directory, and the snapshot beside the
-    override as the operator spells it -- which is beside the link when the
-    config is a symlink. Only after those, the resolved target's own backup.
+    A legacy record stores a relative backup filename but not the directory it
+    was written from. Reading that name against this run's working directory
+    makes some other workspace's snapshot the restore source: adoption moves
+    it, and final removal copies it over the selected config -- replacing the
+    settings of the workspace that was never named.
+
+    Only the config the operator named anchors ownership: the snapshot beside
+    the override as spelled (beside the link when it is one), then beside the
+    resolved target. The recorded filename may only pick within those
+    directories. A file that is the live config is not a snapshot of it.
     """
-    candidates: list[Path] = []
+    anchors = [
+        spelled.with_name(spelled.name + ".headroom-backup"),
+        target.with_name(target.name + ".headroom-backup"),
+    ]
+    candidates = list(anchors)
     if isinstance(recorded, str) and recorded:
-        candidates.append(Path(recorded).expanduser())
-    candidates.append(spelled.with_name(spelled.name + ".headroom-backup"))
-    candidates.append(target.with_name(target.name + ".headroom-backup"))
+        named = Path(recorded).expanduser().name
+        candidates.extend(anchor.with_name(named) for anchor in anchors if anchor.name != named)
     for candidate in candidates:
-        if candidate.exists():
-            return candidate
+        if not candidate.is_absolute() or not candidate.exists():
+            continue
+        if _same_opencode_file(str(candidate), str(spelled)) or _same_opencode_file(
+            str(candidate), str(target)
+        ):
+            continue
+        return candidate
     return None
 
 
@@ -376,10 +390,12 @@ def _adopt_located_opencode_backup(source: Path, backup_path: Path) -> Path:
     """Move a located snapshot to the deployment's one backup path.
 
     Returns the path the record should name: the canonical one after a move,
-    the original when the move fails, so a snapshot that cannot be relocated is
-    still restored instead of being reported as a success that restored
-    nothing.
+    the absolute location it was verified at when the move fails. A snapshot
+    that cannot be relocated is still restored from where it is, instead of
+    being reported as a success that restored nothing -- and instead of being
+    recorded by a spelling removal would refuse.
     """
+    source = source if source.is_absolute() else source.resolve()
     if _same_opencode_file(str(source), str(backup_path)) or backup_path.exists():
         return backup_path
     try:

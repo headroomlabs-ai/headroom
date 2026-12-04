@@ -2745,6 +2745,64 @@ def test_install_remove_restores_a_legacy_snapshot_that_sits_beside_the_link(
     assert load_state_manifest("default") is None
 
 
+def test_install_remove_restores_a_legacy_snapshot_beside_a_real_symlink(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A real link, a legacy relative record, and the snapshot beside the link.
+
+    The pre-install snapshot is only beside the symlink. Removal has to find
+    it there, restore it over the file the apply wrote, and consume it -- not
+    report success having stripped the provider and restored nothing.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "dotfiles" / "work.json"
+    work.parent.mkdir(parents=True)
+    target = work.resolve()
+    target.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(work)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    link_side = link.with_name(link.name + ".headroom-backup")
+    link_side.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda manifest: None)
+    monkeypatch.setattr(inst, "wait_stopped", lambda manifest: True)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert json.loads(target.read_text()) == {"theme": "dark"}
+    assert not link_side.exists()
+    assert not target.with_name(target.name + ".headroom-backup").exists()
+    assert load_state_manifest("default") is None
+
+
 def test_install_reapply_migrates_a_legacy_relative_record_with_an_absolute_override(
     monkeypatch, tmp_path: Path
 ) -> None:
