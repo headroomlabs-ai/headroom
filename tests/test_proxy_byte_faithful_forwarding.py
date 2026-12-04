@@ -1442,6 +1442,11 @@ def test_openai_responses_memory_still_reaches_trailing_user_item() -> None:
     assert sent["input"][:2] == input_items[:2]
     assert sent["input"][2]["content"][0]["text"] == "latest\n\nMEMCTX_RESP"
     proxy.memory_handler.search_and_format_context.assert_awaited_once()
+    # List input still yields a query: the latest user item plus the prior
+    # assistant turn, as on Chat Completions.
+    query = proxy.memory_handler.search_and_format_context.await_args.kwargs["query"]
+    assert query.user_text == "latest"
+    assert query.recent_assistant_turns == ("ok",)
 
 
 def test_openai_chat_memory_routes_to_user_tail_not_system() -> None:

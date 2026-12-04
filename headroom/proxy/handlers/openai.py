@@ -6821,7 +6821,6 @@ class OpenAIHandlerMixin:
         # Defaults below feed downstream telemetry and memory injection.
         # If optimization remains enabled, the Responses payload is compressed
         # later through `_compress_openai_responses_payload`.
-        optimized_messages = messages
         optimized_tokens = original_tokens
         tokens_saved = 0
         # Eligible-only denominator for the active compression ratio.
@@ -6840,6 +6839,7 @@ class OpenAIHandlerMixin:
         # (FUTURE: move context injection to post-compression for
         # uniform "memory text rides uncompressed across all
         # handlers" semantics — separate PR with cache-stability tests).
+        from headroom.proxy.gateway_responses import build_view as build_responses_view
         from headroom.proxy.helpers import get_memory_injection_mode
         from headroom.proxy.memory_decision import MemoryDecision
         from headroom.proxy.memory_query import MemoryQuery
@@ -6854,6 +6854,9 @@ class OpenAIHandlerMixin:
         if not codex_project_features_allowed:
             tags["memory_skip_reason"] = "project_unresolved"
         if responses_memory_decision.inject:
+            # `messages` holds a string input only; list input (Codex) carries the
+            # turn as items, so the memory query reads it through the chat view.
+            memory_messages = build_responses_view(body).messages
             try:
                 # Memory context now routes exclusively to the live-zone tail
                 # (latest non-frozen user item). Instructions are part of the
@@ -6870,7 +6873,7 @@ class OpenAIHandlerMixin:
                         session_id=None,
                         decision="skipped_cache_mode",
                         bytes_injected=0,
-                        query=extract_user_query(optimized_messages) or "",
+                        query=extract_user_query(memory_messages) or "",
                         tags=tags,
                     )
                 elif (
@@ -6901,9 +6904,9 @@ class OpenAIHandlerMixin:
                         memory_context = await asyncio.wait_for(
                             self.memory_handler.search_and_format_context(
                                 memory_user_id,
-                                optimized_messages,
+                                memory_messages,
                                 request_context=memory_request_ctx,
-                                query=MemoryQuery.from_messages(optimized_messages),
+                                query=MemoryQuery.from_messages(memory_messages),
                             ),
                             timeout=RESPONSES_CONTEXT_SEARCH_TIMEOUT_SECONDS,
                         )
@@ -6926,7 +6929,7 @@ class OpenAIHandlerMixin:
                         )
 
                         injection_mode = get_memory_injection_mode()
-                        user_query = extract_user_query(optimized_messages) or ""
+                        user_query = extract_user_query(memory_messages) or ""
                         if injection_mode == "disabled":
                             log_memory_injection(
                                 request_id=request_id,
@@ -8817,7 +8820,12 @@ class OpenAIHandlerMixin:
                 or getattr(self.config, "memory_project_root_override", "")
                 or None
             )
-            from headroom.proxy.helpers import get_memory_injection_mode, log_memory_injection
+            from headroom.proxy.gateway_responses import build_view as build_responses_view
+            from headroom.proxy.helpers import (
+                append_text_to_latest_user_input_item,
+                get_memory_injection_mode,
+                log_memory_injection,
+            )
             from headroom.proxy.memory_decision import MemoryDecision
             from headroom.proxy.memory_query import MemoryQuery
 
@@ -8978,13 +8986,7 @@ class OpenAIHandlerMixin:
                         from headroom.utils import extract_user_query
 
                         ws_tags["memory_skip_reason"] = "cache_mode"
-                        ws_input = ws_response_body.get("input", "")
-                        ws_instructions = ws_response_body.get("instructions")
-                        ws_msgs: list[dict[str, Any]] = []
-                        if ws_instructions:
-                            ws_msgs.append({"role": "system", "content": ws_instructions})
-                        if isinstance(ws_input, str) and ws_input:
-                            ws_msgs.append({"role": "user", "content": ws_input})
+                        ws_msgs = build_responses_view(ws_response_body).messages
                         log_memory_injection(
                             request_id=request_id,
                             session_id=session_id,
@@ -8993,20 +8995,27 @@ class OpenAIHandlerMixin:
                             query=extract_user_query(ws_msgs) or "",
                             tags=ws_tags,
                         )
+                    elif (
+                        self.memory_handler.config.inject_context
+                        and isinstance(ws_response_body.get("input"), list)
+                        and not (
+                            ws_response_body["input"]
+                            and isinstance(ws_response_body["input"][-1], dict)
+                            and ws_response_body["input"][-1].get("role") == "user"
+                        )
+                    ):
+                        # Live-zone tail only, as on the HTTP path (#4704): a
+                        # frame ending in a function call output has no current
+                        # user item, so skip the search.
+                        log_memory_injection(
+                            request_id=request_id,
+                            session_id=session_id,
+                            decision="no_eligible_user_item",
+                            bytes_injected=0,
+                            query=None,
+                        )
                     elif self.memory_handler.config.inject_context:
-                        ws_input = ws_response_body.get("input", "")
-                        ws_instructions = ws_response_body.get("instructions")
-                        ws_msgs: list[dict[str, Any]] = []
-                        if ws_instructions:
-                            ws_msgs.append({"role": "system", "content": ws_instructions})
-                        if isinstance(ws_input, str) and ws_input:
-                            ws_msgs.append({"role": "user", "content": ws_input})
-                        # PR-C5: list-typed `input` no longer feeds memory
-                        # search via the Python converter — the Rust handler
-                        # owns native item-aware processing. Memory context
-                        # for list-input WS sessions falls back to the
-                        # `instructions` system message only.
-
+                        ws_msgs = build_responses_view(ws_response_body).messages
                         try:
                             async with stage_timer.measure("memory_context"):
                                 memory_context = await asyncio.wait_for(
@@ -9056,16 +9065,24 @@ class OpenAIHandlerMixin:
                                     query=None,
                                     tags=ws_tags,
                                 )
-                            else:
-                                # List-shaped WS input is owned by the
-                                # Rust handler (per PR-C5 comment). The
-                                # Python path leaves memory un-injected
-                                # for list inputs rather than touching
-                                # instructions.
-                                logger.info(
-                                    f"[{request_id}] WS Memory: list-shaped input — "
-                                    f"injection deferred to Rust handler"
+                            elif isinstance(ws_input_for_inject, list):
+                                new_input, bytes_appended = append_text_to_latest_user_input_item(
+                                    ws_input_for_inject, memory_context
                                 )
+                                if bytes_appended > 0:
+                                    ws_response_body["input"] = new_input
+                                    logger.info(
+                                        f"[{request_id}] WS Memory: Injected {bytes_appended} chars "
+                                        f"into the latest user item"
+                                    )
+                                    log_memory_injection(
+                                        request_id=request_id,
+                                        session_id=session_id,
+                                        decision="injected_live_zone_tail_ws",
+                                        bytes_injected=bytes_appended,
+                                        query=None,
+                                        tags=ws_tags,
+                                    )
 
                     # Inject memory tools (Responses API format) — PR-A7 (P0-6).
                     # WS path uses a per-connection UUID; tracker scope is

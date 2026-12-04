@@ -476,18 +476,10 @@ async def test_memory_lookup_fails_open_when_tool_preparation_raises():
     assert f"current memory: {later_input}" in json.loads(upstream.sent[1])["response"]["input"]
 
 
-@pytest.mark.asyncio
-async def test_memory_lookup_preserves_list_shaped_later_frame_input():
-    first, _later = _issue_2059_turns()
-    list_frame = _list_turn(
-        "later turn with list payload",
-        instructions="list payload instructions",
-    )
-    expected_input = json.loads(list_frame)["response"]["input"]
+async def _run_ws_frames(frames: list[str], memory: _MemoryHandler) -> _FakeUpstream:
     upstream = _FakeUpstream([], hold_after_events=True)
-    client_ws = _FakeWebSocket(frames=[first, list_frame], hold_after_initial=True)
+    client_ws = _FakeWebSocket(frames=frames, hold_after_initial=True)
     handler = _DummyOpenAIHandler()
-    memory = _MemoryHandler()
     handler.memory_handler = memory
 
     async def _trigger() -> None:
@@ -504,10 +496,54 @@ async def test_memory_lookup_preserves_list_shaped_later_frame_input():
                 await trigger_task
             except asyncio.CancelledError:
                 pass
+    return upstream
+
+
+@pytest.mark.asyncio
+async def test_memory_lookup_injects_into_list_shaped_later_frame_input():
+    first, _later = _issue_2059_turns()
+    list_frame = _list_turn(
+        "later turn with list payload",
+        instructions="list payload instructions",
+    )
+    memory = _MemoryHandler()
+
+    upstream = await _run_ws_frames([first, list_frame], memory)
+
+    forwarded_later = json.loads(upstream.sent[1])
+    assert memory.queries[-1] == "later turn with list payload"
+    assert forwarded_later["response"]["input"][-1]["content"][0]["text"] == (
+        "later turn with list payload\n\ncurrent memory: later turn with list payload"
+    )
+
+
+@pytest.mark.asyncio
+async def test_memory_lookup_skips_list_frame_ending_in_tool_output():
+    first, _later = _issue_2059_turns()
+    tool_frame = json.dumps(
+        {
+            "type": "response.create",
+            "response": {
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "list the files"}],
+                    },
+                    {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "a.py b.py"},
+                ]
+            },
+        }
+    )
+    expected_input = json.loads(tool_frame)["response"]["input"]
+    memory = _MemoryHandler()
+
+    upstream = await _run_ws_frames([first, tool_frame], memory)
 
     forwarded_later = json.loads(upstream.sent[1])
     assert forwarded_later["response"]["input"] == expected_input
-    assert memory.queries[-1] == "list payload instructions"
+    assert "list the files" not in memory.queries
 
 
 @pytest.mark.asyncio
