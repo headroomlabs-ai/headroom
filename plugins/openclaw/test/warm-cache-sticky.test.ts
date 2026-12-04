@@ -253,8 +253,41 @@ describe("the compressed history stays put while the prompt cache is warm", () =
     const result = await e.assemble({ sessionId: "s", messages: [...t1, ...turn(60_000, "t2")], tokenBudget: 2500 });
 
     expect(mocked.compress).toHaveBeenCalledTimes(2); // near the budget, so the proxy was asked
+    // to count what the provider holds: the compressed t1, not the original.
+    expect(mocked.compress.mock.calls[1][0][2].content).toBe("[compressed]");
     expect(bytes(result.messages.slice(0, 3))).toBe(bytes(cold.messages));
     expect(result.messages[5].content).not.toEqual(COMPRESSED);
+  });
+
+  it("keeps the compressed messages when they fit the budget although the originals behind them do not", async () => {
+    mocked.compress.mockImplementation(compressing); // 2000 tokens before, 1200 after
+    const e = engine();
+    const t1 = turn(10 * MIN, "t1");
+    const cold = await e.assemble({ sessionId: "s", messages: t1 });
+
+    // A short response from a minute ago, and a proxy that would now compress the originals differently.
+    const reply = {
+      role: "assistant",
+      content: [{ type: "text", text: "Done." }],
+      api: "bedrock-converse-stream",
+      provider: "amazon-bedrock",
+      model: "claude",
+      stopReason: "stop",
+      timestamp: Date.now() - MIN,
+    };
+    mocked.compress.mockImplementation(async (messages: any[]) => ({
+      compressed: true,
+      tokensBefore: 2100,
+      tokensAfter: 1100,
+      tokensSaved: 1000,
+      messages: messages.map((m) => (m.role === "tool" ? { ...m, content: "[compressed differently]" } : m)),
+    }));
+    const result = await e.assemble({ sessionId: "s", messages: [...t1, reply], tokenBudget: 1500 });
+
+    // The proxy counted the compressed t1 as 1,200 tokens, and the reply adds a few hundred bytes at most.
+    expect(mocked.compress).toHaveBeenCalledTimes(1);
+    expect(bytes(result.messages.slice(0, 3))).toBe(bytes(cold.messages));
+    expect(result.messages.slice(3)).toEqual(normalizeAgentMessages([reply]));
   });
 
   it("is not changed by what the caller does with the messages it gets back", async () => {
@@ -344,7 +377,7 @@ describe("the compressed history stays put while the prompt cache is warm", () =
   });
 
   it("bounds a warm history by the proxy's last count plus what was appended, without asking it again", async () => {
-    mocked.compress.mockImplementation(compressing); // counts 2000 tokens
+    mocked.compress.mockImplementation(nothingToCompress); // counts 2000 tokens
     const e = engine();
     const t1 = turn(10 * MIN, "t1");
     await e.assemble({ sessionId: "s", messages: t1 });
@@ -356,7 +389,7 @@ describe("the compressed history stays put while the prompt cache is warm", () =
   });
 
   it("does not bound a warm history by a count the proxy made for another model", async () => {
-    mocked.compress.mockImplementation(compressing); // counts 2000 tokens
+    mocked.compress.mockImplementation(nothingToCompress); // counts 2000 tokens
     const e = engine();
     const t1 = turn(10 * MIN, "t1");
     await e.assemble({ sessionId: "s", messages: t1, model: "model-a" });
@@ -368,7 +401,7 @@ describe("the compressed history stays put while the prompt cache is warm", () =
   });
 
   it("asks the proxy again when the history changed under its last count", async () => {
-    mocked.compress.mockImplementation(compressing);
+    mocked.compress.mockImplementation(nothingToCompress); // counts 2000 tokens
     const e = engine();
     const t1 = turn(10 * MIN, "t1");
     await e.assemble({ sessionId: "s", messages: t1 });
@@ -379,17 +412,44 @@ describe("the compressed history stays put while the prompt cache is warm", () =
     expect(mocked.compress).toHaveBeenCalledTimes(2);
   });
 
-  it("drops an idle session's compressed view on any later assembly", async () => {
+  it("keeps a session's view while its provider calls keep the cache warm, however long since it assembled", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      mocked.compress.mockImplementation(compressing);
+      const e = engine();
+      const t1 = turn(10 * MIN, "t1");
+      const cold = await e.assemble({ sessionId: "a", messages: t1 });
+
+      // A's run goes on calling the provider without assembling again (one assembly per run),
+      // and B assembles meanwhile.
+      vi.setSystemTime(Date.now() + 6 * MIN);
+      await e.assemble({ sessionId: "b", messages: turn(MIN, "u1") });
+
+      // A's next run: its transcript ends with a response from a minute ago, so the provider
+      // still holds the compressed t1.
+      const result = await e.assemble({ sessionId: "a", messages: [...t1, ...turn(MIN, "t2")] });
+      expect(bytes(result.messages.slice(0, 3))).toBe(bytes(cold.messages));
+      expect(mocked.compress).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the views and counts of a bounded number of sessions, dropping the least recently used", async () => {
     mocked.compress.mockImplementation(compressing);
     const e = engine();
-    await e.assemble({ sessionId: "idle", messages: turn(10 * MIN, "t1") });
-    const views = (e as unknown as { compressedViews: Map<string, { usedAt: number }> }).compressedViews;
-    views.get("idle")!.usedAt -= 6 * MIN; // unused for longer than the window
+    const max = (HeadroomContextEngine as unknown as { MAX_SESSIONS_KEPT: number }).MAX_SESSIONS_KEPT;
+    const internals = e as unknown as { compressedViews: Map<string, unknown>; tokenCounts: Map<string, unknown> };
+    const t1 = turn(10 * MIN, "t1");
+    for (let i = 0; i < max; i++) await e.assemble({ sessionId: `s${i}`, messages: t1 });
 
-    // A warm turn in another session, which never reaches the proxy, still clears it out.
-    await e.assemble({ sessionId: "busy", messages: turn(60_000, "t2") });
+    // s0 replays its view, so s1 is now the least recently used when one more session compresses.
+    await e.assemble({ sessionId: "s0", messages: [...t1, ...turn(MIN, "t2")] });
+    await e.assemble({ sessionId: "new", messages: t1 });
 
-    expect(mocked.compress).toHaveBeenCalledTimes(1);
-    expect(views.has("idle")).toBe(false);
+    expect(internals.compressedViews.size).toBe(max);
+    expect(internals.compressedViews.has("s0")).toBe(true);
+    expect(internals.compressedViews.has("s1")).toBe(false);
+    expect(internals.tokenCounts.size).toBe(max);
   });
 });
