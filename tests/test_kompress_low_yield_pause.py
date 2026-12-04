@@ -236,3 +236,40 @@ def test_unchanged_text_reported_as_a_word_count_is_zero_saving(monkeypatch) -> 
         router._try_ml_compressor(_block(i), "")
 
     assert stub.calls == 5, "unchanged blocks saved nothing, whatever count Kompress reported"
+
+
+@dataclass
+class _PairedResult:
+    compressed: str
+    original_tokens: int
+    compressed_tokens: int
+
+
+class _MarkedKompress(_Kompress):
+    """A useful marked result: the backend's paired counts save ~21 %.
+
+    The router's heuristic estimate of the same pair saves well under 10 %,
+    as it does for a short prose block whose marker changes its classification.
+    """
+
+    def compress(self, text: str, **_kwargs: object) -> _PairedResult:
+        self.calls += 1
+        out = text[: int(len(text) * 0.95)] + " [hash=abc123]"
+        return _PairedResult(compressed=out, original_tokens=120, compressed_tokens=95)
+
+
+def test_marked_result_is_measured_with_the_backends_paired_counts(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", "0.10")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "2")
+    stub = _MarkedKompress()
+    router = _router(monkeypatch, stub)
+    sample = stub.compress(_block(0)).compressed
+    stub.calls = 0
+    estimated = 1 - cr._estimate_tokens(sample) / cr._estimate_tokens(_block(0))
+    assert estimated < 0.10, "the estimator understates this saving (the case under test)"
+
+    for i in range(6):
+        router._try_ml_compressor(_block(i), "")
+
+    assert stub.calls == 6, "about 21 % saved per call is above the 10 % threshold"
+    assert router._kompress_yield.stats()["pauses"] == 0
