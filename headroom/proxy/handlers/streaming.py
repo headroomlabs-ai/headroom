@@ -1164,6 +1164,7 @@ class StreamingMixin:
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1214,6 +1215,7 @@ class StreamingMixin:
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
                 output_arm_key=output_arm_key,
+                declared_context_limit=declared_context_limit,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1251,6 +1253,7 @@ class StreamingMixin:
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
         output_arm_key: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1294,7 +1297,14 @@ class StreamingMixin:
 
             try:
                 if context_guard_enabled():
-                    _guard_model_limit = self.anthropic_provider.get_context_limit(model)
+                    # The window the client declared for this model
+                    # (x-headroom-model-context) is the one compression used,
+                    # so the gauge must follow it too, not the registry's.
+                    _guard_model_limit = (
+                        declared_context_limit
+                        if declared_context_limit is not None
+                        else self.anthropic_provider.get_context_limit(model)
+                    )
                     _guard_beta = headers.get("anthropic-beta")
                     _guard_scope = credential_scope_from_headers(headers)
                     context_guard = StreamUsageGuard(

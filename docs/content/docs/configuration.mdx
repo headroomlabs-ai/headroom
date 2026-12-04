@@ -797,6 +797,21 @@ LiteLLM also resolves gateway-routed names — `azure/...`, `bedrock/...`,
 The built-in tables additionally cover installs where LiteLLM is unavailable: the
 dependency is gated `python_version < '3.14'`.
 
+#### Per-request limit (`x-headroom-model-context`)
+
+A client that knows its model's window can send it with each request as
+`x-headroom-model-context: <tokens>`. On `/v1/chat/completions` and
+`/v1/messages` the proxy uses that value in place of every lookup above, so a
+gateway alias such as OpenCode's `minimax-m3.1-flash-free` is compressed against
+its real 1M window rather than the 128K default. Send the input budget, as above.
+A value that is not a plain decimal integer between 1,024 and 100,000,000 is
+ignored and the normal lookup runs. The header is stripped before the request
+goes upstream.
+
+The OpenCode plugin sends it for every model it routes through the proxy on
+OpenCode 2.x: the model's `limit.input` when OpenCode declares one, otherwise
+`limit.context`.
+
 ### Pattern-Based Inference
 
 Models that reach step 3 and match no table entry are inferred from naming

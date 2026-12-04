@@ -314,6 +314,53 @@ def extract_tags(headers: Any) -> dict[str, str]:
     }
 
 
+MODEL_CONTEXT_HEADER = "x-headroom-model-context"
+
+# Bounds for a client-declared input budget. Below the floor a typo would make
+# every request look many times over budget and compress it as hard as
+# possible; above the ceiling the value is not a real model window.
+_MIN_CLIENT_CONTEXT_LIMIT = 1024
+_MAX_CLIENT_CONTEXT_LIMIT = 100_000_000
+
+
+def client_context_limit(headers: Any) -> int | None:
+    """Return the input budget the client declared for this request's model, or None.
+
+    Gateway aliases such as OpenCode's ``*-free`` models are unknown to the
+    built-in tables and to LiteLLM, which can also answer wrongly for them, so
+    the proxy would fall back to a 128K default for a 1M window. The client
+    already knows the window: the OpenCode plugin sends it as
+    ``x-headroom-model-context``. A value that is not a plain decimal integer
+    inside the bounds above is ignored, and the registry lookup is used.
+    """
+    if headers is None:
+        return None
+    raw = headers.get(MODEL_CONTEXT_HEADER)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value.isascii() or not value.isdigit():
+        return None
+    # Bound the length before int(): Python refuses to convert a decimal
+    # string past its digit limit (4,300 by default) and the ValueError would
+    # fail the request instead of ignoring the header.
+    significant = value.lstrip("0")
+    if len(significant) > len(str(_MAX_CLIENT_CONTEXT_LIMIT)):
+        return None
+    limit = int(significant or "0")
+    if not _MIN_CLIENT_CONTEXT_LIMIT <= limit <= _MAX_CLIENT_CONTEXT_LIMIT:
+        return None
+    return limit
+
+
+def resolve_context_limit(provider: Any, model: str, headers: Any) -> int:
+    """The model's input budget: the client-declared one when valid, else the provider's."""
+    declared = client_context_limit(headers)
+    if declared is not None:
+        return declared
+    return int(provider.get_context_limit(model))
+
+
 def _headroom_bypass_enabled(headers: Any) -> bool:
     """Return True when inbound headers request full Headroom passthrough.
 

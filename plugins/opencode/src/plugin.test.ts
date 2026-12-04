@@ -25,6 +25,7 @@ interface FakeModel {
   package?: string;
   settings?: Record<string, unknown>;
   headers?: Record<string, string>;
+  limit?: { context?: number; input?: number; output?: number };
 }
 
 interface FakeProvider {
@@ -367,6 +368,41 @@ describe("headroomSetup (OpenCode 2.x)", () => {
         "x-headroom-original-path": "/api/v1/responses",
       },
     });
+  });
+
+  it("sends each rewritten model's window so the proxy need not guess it (#4390)", async () => {
+    const models: FakeModel[] = [
+      // A gateway alias the proxy cannot look up: OpenCode knows it is 1M.
+      { id: "minimax-m3.1-flash-free", providerID: "opencode", limit: { context: 1_000_000, output: 32_768 } },
+      // A declared input limit is the proxy's budget, not the total window.
+      { id: "gpt-6-luna", providerID: "opencode", limit: { context: 1_050_000, input: 922_000, output: 128_000 } },
+      // No usable limit: no header, so the proxy keeps its own lookup.
+      { id: "big-pickle", providerID: "opencode", limit: { context: 0, output: 0 } },
+      { id: "no-limit", providerID: "opencode" },
+    ];
+    const { context } = pluginContextV2(
+      { proxyUrl: "http://127.0.0.1:8787" },
+      {
+        providers: [
+          {
+            id: "opencode",
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1" },
+          },
+        ],
+        models,
+      },
+    );
+
+    const cleanup = await headroomSetup(context);
+    await cleanup?.();
+
+    expect(models[0].headers?.["x-headroom-model-context"]).toBe("1000000");
+    expect(models[1].headers?.["x-headroom-model-context"]).toBe("922000");
+    expect(models[2].headers).toBeDefined();
+    expect(models[2].headers).not.toHaveProperty("x-headroom-model-context");
+    expect(models[3].headers).toBeDefined();
+    expect(models[3].headers).not.toHaveProperty("x-headroom-model-context");
   });
 
   it.each([
