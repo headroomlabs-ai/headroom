@@ -79,15 +79,23 @@ class TestLazyImports:
                 )
             return real_import(name, *args, **kwargs)
 
-        with patch.object(builtins, "__import__", fake_import):
-            # Must degrade, not raise.
-            assert kmod._is_pytorch_available() is False
-            assert kmod.is_kompress_available() is False
-            # Cached: a failing import is not retried per request. Python drops
-            # failed modules from sys.modules, so nothing memoises it for us.
-            for _ in range(5):
+        # The probe imports ``safetensors`` before ``torch``; without it the
+        # probe answers False before attempting torch and this test would pass
+        # vacuously (or fail) on an install that has torch but not safetensors.
+        # A stand-in keeps the OSError path the subject here.
+        import sys
+        from types import ModuleType
+
+        with patch.dict(sys.modules, {"safetensors": ModuleType("safetensors")}):
+            with patch.object(builtins, "__import__", fake_import):
+                # Must degrade, not raise.
+                assert kmod._is_pytorch_available() is False
                 assert kmod.is_kompress_available() is False
-            assert attempts["torch"] == 1
+                # Cached: a failing import is not retried per request. Python
+                # drops failed modules from sys.modules, so nothing memoises it.
+                for _ in range(5):
+                    assert kmod.is_kompress_available() is False
+                assert attempts["torch"] == 1
 
         kmod._is_onnx_available.cache_clear()
         kmod._is_pytorch_available.cache_clear()

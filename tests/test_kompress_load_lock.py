@@ -432,11 +432,13 @@ def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
     The two loaders are stubbed so this measures the probe stage only (no model
     download, no session build); the probes stay real, which is the finding.
     """
-    if paused_module in ("safetensors", "torch"):
-        # The PyTorch probe imports safetensors before the paused module; if it
-        # is absent the probe answers False before any pause and this test would
-        # fail on a missing backend rather than on the deadline.
-        pytest.importorskip("safetensors")
+    # The PyTorch probe imports ``safetensors`` before ``torch``, so that
+    # dependency has to resolve for the torch case to reach the paused
+    # initialiser at all. A stand-in module keeps this runnable on a minimal
+    # install: ``sys.modules["safetensors"] = None`` would make the probe answer
+    # False without ever attempting ``torch``, and skipping the case would leave
+    # the finding untested wherever safetensors happens to be absent.
+    primed = {"safetensors": ModuleType("safetensors")}
     monkeypatch.setenv(ENV, "0.02")
     monkeypatch.setattr(kc, "_selected_backend", lambda: "auto")
     monkeypatch.delenv("HEADROOM_KOMPRESS_BACKEND", raising=False)
@@ -465,13 +467,21 @@ def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
     kc._is_onnx_available.cache_clear()
     kc._is_pytorch_available.cache_clear()
     try:
-        with patch.dict(sys.modules, {"transformers": ModuleType("transformers")}):
+        sys_modules = {"transformers": ModuleType("transformers"), **primed}
+        with patch.dict(sys.modules, sys_modules):
             with patch.object(builtins, "__import__", guarded_import):
-                with _PausedImport(paused_module):
+                with _PausedImport(paused_module) as paused:
                     started = time.monotonic()
                     with pytest.raises(kc.KompressModelBusy):
                         kc._load_kompress(f"kompress-probe-{paused_module}")
                     elapsed = time.monotonic() - started
+                    # The deadline must have fired while the probe's import was
+                    # still blocked on the paused initialiser, not on a verdict
+                    # that arrived some other way.
+                    assert not paused.release.is_set()
+                    assert any(
+                        worker.is_alive() for worker, _box in kc._inflight_imports.values()
+                    ), f"{paused_module}: busy without an import worker still blocked"
 
         assert elapsed < 0.15, f"{paused_module} waited {elapsed:.3f}s past a 0.02s budget"
     finally:
