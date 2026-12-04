@@ -688,9 +688,7 @@ def test_offline_warm_cache_payload_tokens_works(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.network
-def test_payload_tokens_recovers_with_real_cache(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_payload_tokens_recovers_with_real_cache(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A load miss must not pin Kompress to characters; recovery uses the real cache.
 
     Distinct units: "hello world" is 11 characters but 2 cl100k tokens, so the
@@ -890,10 +888,14 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
 
     def fake_run(mode: str, name: str, deadline: float) -> dict:
         modes.append(mode)
-        return {"status": "invalid_cache"} if mode == "cache" else {
-            "status": "error",
-            "error": "connection reset",
-        }
+        return (
+            {"status": "invalid_cache"}
+            if mode == "cache"
+            else {
+                "status": "error",
+                "error": "connection reset",
+            }
+        )
 
     monkeypatch.setattr(tc, "_run_worker", fake_run)
 
