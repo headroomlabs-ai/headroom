@@ -13,7 +13,9 @@ same marker-block logic.
 from __future__ import annotations
 
 import logging
+import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +156,25 @@ class _TomlMarkerRegistrar(MCPRegistrar):
         entry = servers.get(server_name)
         if not isinstance(entry, dict):
             return None
-        return _entry_to_spec(server_name, entry)
+        return _toml_entry_to_spec(server_name, entry)
+
+    def prepare_refresh(self, spec: ServerSpec) -> ServerSpec:
+        """Keep the user's enablement and options across an automatic refresh.
+
+        Only connection settings (command, args, env) are Headroom's to
+        change; ``enabled`` and any other option on the entry are carried
+        forward, so rewrapping neither re-enables a disabled server nor drops
+        a custom timeout. Options in ``spec`` win. Explicit forced installs do
+        not call this and still replace the block.
+        """
+        existing = self.get_server(spec.name)
+        if existing is None:
+            return spec
+        return replace(
+            spec,
+            enabled=existing.enabled and spec.enabled,
+            extra={**existing.extra, **spec.extra},
+        )
 
     def register_server(self, spec: ServerSpec, *, force: bool = False) -> RegisterResult:
         existing = self.get_server(spec.name)
@@ -187,8 +207,8 @@ class _TomlMarkerRegistrar(MCPRegistrar):
                     f"{spec.name}] entry outside Headroom markers; "
                     f"{_diff_specs(existing, spec)}",
                 )
-            # Drop any prior Headroom block before re-writing.
-            self.unregister_server(spec.name)
+            # No removal here: _write_block replaces the marked block in place, so a
+            # failed rewrite leaves the existing launch command untouched.
 
         # `existing is None` here can also mean the file is present but
         # unparseable, or defines mcp_servers[.<name>] as a non-table.
@@ -295,13 +315,23 @@ class _TomlMarkerRegistrar(MCPRegistrar):
         return fsutil.read_text(self._config_file, default="")
 
     def _write_block(self, spec: ServerSpec) -> RegisterResult:
-        block = _render_block(spec)
         try:
             self._config_dir.mkdir(parents=True, exist_ok=True)
             marker_start = _marker_start(spec.name)
             marker_end = _marker_end(spec.name)
             original = self._read_text()
             content = _evict_foreign_tables(original, spec.name, marker_start, marker_end)
+            try:
+                block = _render_block(
+                    _without_outside_options(spec, content),
+                    _trailing_assignment_table(content, spec.name),
+                )
+            except ValueError as exc:
+                return RegisterResult(
+                    RegisterStatus.FAILED,
+                    f"cannot preserve an option on [mcp_servers.{spec.name}] ({exc}); "
+                    "edit the entry by hand or remove it, then re-run.",
+                )
             if marker_start in content and marker_end in content:
                 start = content.index(marker_start)
                 end = content.index(marker_end) + len(marker_end)
@@ -351,23 +381,174 @@ class CodexRegistrar(_TomlMarkerRegistrar):
 # ----------------------------------------------------------------------
 
 
-def _render_block(spec: ServerSpec) -> str:
-    """Render a Headroom-marked TOML block for ``spec``."""
-    lines: list[str] = [
-        _marker_start(spec.name),
-        f"[mcp_servers.{spec.name}]",
-        f"command = {_toml_str(spec.command)}",
-    ]
+def _toml_entry_to_spec(name: str, entry: dict[str, Any]) -> ServerSpec:
+    """Parse a Codex table, keeping ``enabled`` and options Headroom did not write.
+
+    The shared parser drops both, so a user's ``enabled = false`` or extra
+    option would compare equal to Headroom's spec and keep the ownership
+    fingerprint matching, letting cleanup delete a user-edited entry.
+    """
+    base = _entry_to_spec(name, entry)
+    return replace(
+        base,
+        enabled=entry.get("enabled") is not False,
+        extra={k: v for k, v in entry.items() if k not in {"command", "args", "env", "enabled"}},
+    )
+
+
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(key: str) -> str:
+    return key if _BARE_KEY.match(key) else _toml_str(key)
+
+
+def _toml_value(value: Any) -> str:
+    """Render a scalar, array or inline table; refuse anything else."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{ " + items + " }" if items else "{}"
+    raise ValueError(f"unsupported TOML value type {type(value).__name__}")
+
+
+def _without_outside_options(spec: ServerSpec, content: str) -> ServerSpec:
+    """Drop options the user keeps in tables outside the Headroom block.
+
+    ``get_server`` merges every ``[mcp_servers.<name>...]`` table in the file,
+    so a table after the end marker shows up in ``spec.extra``. Writing it
+    into the block as well would define the table twice, and the file would
+    no longer parse. Those tables stay where the user put them.
+    """
+    start, end = _marker_start(spec.name), _marker_end(spec.name)
+    if start in content and end in content:
+        i, j = content.index(start), content.index(end) + len(end)
+        content = content[:i] + content[j:]
+    try:
+        outside = loads_codex_config(content).get("mcp_servers", {}).get(spec.name, {})
+    except tomllib.TOMLDecodeError:
+        return spec
+    if not isinstance(outside, dict):
+        return spec
+    return replace(spec, extra=_subtract_options(spec.extra, outside))
+
+
+def _subtract_options(extra: dict[str, Any], outside: dict[str, Any]) -> dict[str, Any]:
+    """Remove only the leaf paths that ``outside`` already defines.
+
+    Sibling tables split across the markers (``tools.x`` inside, ``tools.y``
+    after) merge into one ``tools`` dict on read; dropping the whole key would
+    lose the half that lives inside the block.
+    """
+    kept: dict[str, Any] = {}
+    for key, value in extra.items():
+        if key not in outside:
+            kept[key] = value
+        elif isinstance(value, dict) and isinstance(outside[key], dict):
+            rest = _subtract_options(value, outside[key])
+            if rest:
+                kept[key] = rest
+    return kept
+
+
+_Chunk = tuple[list[str], list[str]]  # (table key path, rendered lines)
+
+
+def _render_table(chunks: list[_Chunk], parts: list[str], table: dict[str, Any]) -> None:
+    """Write ``table`` under its own header, nested dicts as sub-tables.
+
+    A parent that only exists to hold retained children gets no header of its
+    own: the user may declare it elsewhere (after the end marker), and TOML
+    rejects a table declared twice. Genuinely empty tables keep their header.
+    """
+    subtables = {k: v for k, v in table.items() if isinstance(v, dict)}
+    scalars = {k: v for k, v in table.items() if k not in subtables}
+    if scalars or not subtables:
+        lines = ["", "[" + ".".join(_toml_key(p) for p in parts) + "]"]
+        for k, v in scalars.items():
+            lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
+        chunks.append((parts, lines))
+    for k, v in subtables.items():
+        _render_table(chunks, [*parts, str(k)], v)
+
+
+def _render_block(spec: ServerSpec, tail_table: list[str] | None = None) -> str:
+    """Render a Headroom-marked TOML block for ``spec``.
+
+    ``tail_table`` is the table that was last in the block being replaced.
+    Assignments written after the end marker belong to it, so it must stay
+    last or they would silently change scope.
+
+    Raises ``ValueError`` for an option value that cannot be written back, or
+    when those trailing assignments cannot keep their table, so a rewrite
+    fails closed instead of silently changing the user's settings.
+    """
+    root = ["mcp_servers", spec.name]
+    top = [f"[mcp_servers.{spec.name}]", f"command = {_toml_str(spec.command)}"]
     if spec.args:
         items = ", ".join(_toml_str(a) for a in spec.args)
-        lines.append(f"args = [{items}]")
+        top.append(f"args = [{items}]")
+    if not spec.enabled:
+        top.append("enabled = false")
+    tables = {k: v for k, v in spec.extra.items() if isinstance(v, dict)}
+    for key, value in spec.extra.items():
+        if key not in tables:
+            top.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    chunks: list[_Chunk] = [(root, top)]
     if spec.env:
-        lines.append("")
-        lines.append(f"[mcp_servers.{spec.name}.env]")
-        for k, v in spec.env.items():
-            lines.append(f"{k} = {_toml_str(v)}")
+        env_lines = ["", f"[mcp_servers.{spec.name}.env]"]
+        env_lines += [f"{k} = {_toml_str(v)}" for k, v in spec.env.items()]
+        chunks.append(([*root, "env"], env_lines))
+    for key, table in tables.items():
+        _render_table(chunks, [*root, str(key)], table)
+    if tail_table is not None:
+        index = next((i for i, (path, _) in enumerate(chunks) if path == tail_table), None)
+        if index is None or (index == 0 and len(chunks) > 1):
+            raise ValueError(
+                "assignments after the end marker belong to "
+                f"[{'.'.join(tail_table)}], which this rewrite cannot keep last"
+            )
+        chunks.append(chunks.pop(index))
+    lines = [_marker_start(spec.name)]
+    for _, chunk_lines in chunks:
+        lines.extend(chunk_lines)
     lines.append(_marker_end(spec.name))
     return "\n".join(lines)
+
+
+def _trailing_assignment_table(content: str, server_name: str) -> list[str] | None:
+    """Table that bare ``key = value`` lines after the end marker belong to.
+
+    Returns ``None`` when the text after the marker starts with a header (or is
+    empty), so nothing depends on which table closes the block.
+    """
+    start, end = _marker_start(server_name), _marker_end(server_name)
+    if start not in content or end not in content:
+        return None
+    i, j = content.index(start), content.index(end)
+    after = next(
+        (
+            ln.strip()
+            for ln in content[j + len(end) :].splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ),
+        "",
+    )
+    if not after or after.startswith("["):
+        return None
+    last = ["mcp_servers", server_name]
+    for line in content[i:j].splitlines():
+        path = _table_path(line)
+        if path is not None:
+            last = path
+    return last
 
 
 # TOML basic strings forbid literal control characters other than tab, so a
