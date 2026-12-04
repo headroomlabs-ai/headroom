@@ -22,13 +22,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from headroom.memory.adapters.graph_models import Entity, Relationship, Subgraph
+from headroom.memory.adapters.sqlite import SQLiteMemoryStore
+from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
 from headroom.memory.models import Memory, normalize_entity_refs
 from headroom.memory.ports import MemorySearchResult
 from headroom.models.config import ML_MODEL_DEFAULTS
 
 if TYPE_CHECKING:
     from headroom.memory.adapters.graph import InMemoryGraphStore
-    from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
     from headroom.memory.core import HierarchicalMemory
 
 logger = logging.getLogger(__name__)
@@ -199,8 +200,6 @@ class LocalBackend:
 
         # Choose graph store based on config
         if self._config.graph_persist:
-            from headroom.memory.adapters.sqlite_graph import SQLiteGraphStore
-
             # Derive graph db path from main db path if not specified
             if self._config.graph_db_path:
                 graph_db_path = self._config.graph_db_path
@@ -398,25 +397,34 @@ class LocalBackend:
             entity_id_map: dict[str, str] = {}
 
             for entity_name in all_entity_names:
-                # Check if entity already exists
-                existing = await self._graph.get_entity_by_name(user_id, entity_name)
-                if existing:
-                    entity_id_map[entity_name.lower()] = existing.id
+                name_lower = entity_name.lower()
+                if not isinstance(self._graph, SQLiteGraphStore):
+                    existing = await self._graph.get_entity_by_name(user_id, entity_name)
+                    if existing is not None:
+                        entity_id_map[name_lower] = existing.id
+                        continue
+
+                entity = Entity(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    name=entity_name,
+                    entity_type=entity_types.get(name_lower, "unknown"),
+                    metadata={"source_memory_id": primary_memory.id},
+                )
+                if isinstance(self._graph, SQLiteGraphStore):
+                    entity = await self._graph.get_or_add_entity(entity)
                 else:
-                    # Create new entity with type if available
-                    entity_type = entity_types.get(entity_name.lower(), "unknown")
-                    entity = Entity(
-                        id=str(uuid.uuid4()),
-                        user_id=user_id,
-                        name=entity_name,
-                        entity_type=entity_type,
-                        metadata={"source_memory_id": primary_memory.id},
-                    )
                     await self._graph.add_entity(entity)
-                    entity_id_map[entity_name.lower()] = entity.id
+                entity_id_map[name_lower] = entity.id
 
             # Add relationships to graph
             if valid_relationships:
+                relationship_metadata: dict[str, Any] = {"source_memory_id": primary_memory.id}
+                if isinstance(self._graph, SQLiteGraphStore) and len(memories_created) > 1:
+                    # Pre-extraction provides relationships for the whole batch.
+                    relationship_metadata["source_memory_ids"] = [
+                        memory.id for memory in memories_created
+                    ]
                 for source_name, target_name, rel_type in valid_relationships:
                     source_id = entity_id_map.get(source_name)
                     target_id = entity_id_map.get(target_name)
@@ -428,7 +436,7 @@ class LocalBackend:
                             source_id=source_id,
                             target_id=target_id,
                             relation_type=rel_type,
-                            metadata={"source_memory_id": primary_memory.id},
+                            metadata=relationship_metadata,
                         )
                         await self._graph.add_relationship(relationship)
 
@@ -682,12 +690,16 @@ class LocalBackend:
         deleted = await self._hierarchical_memory.delete(memory_id)
 
         if deleted:
-            # Clean up graph references
-            # Find and delete entities that were created from this memory
-            user_entities = await self._graph.get_entities_for_user(memory.user_id)
-            for entity in user_entities:
-                if entity.metadata.get("source_memory_id") == memory_id:
-                    await self._graph.delete_entity(entity.id)
+            store = self._hierarchical_memory.store
+            if isinstance(self._graph, SQLiteGraphStore) and isinstance(store, SQLiteMemoryStore):
+                await self._graph.remove_memory_references(
+                    memory.user_id, memory_id, store.find_entity_reference_sources
+                )
+            else:
+                user_entities = await self._graph.get_entities_for_user(memory.user_id)
+                for entity in user_entities:
+                    if entity.metadata.get("source_memory_id") == memory_id:
+                        await self._graph.delete_entity(entity.id)
 
         return deleted
 
