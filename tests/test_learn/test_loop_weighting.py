@@ -511,6 +511,18 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
+    def test_command_wrapped_across_lines_is_still_masked(self):
+        loops = self._two_dir_loops("make test", "/a/test", "/a/docs")
+        rec = self._rec("Run make\ntest   once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_single_component_cwd_matching_a_command_operand_is_masked(self):
+        loops = self._two_dir_loops("pytest tests", "tests", "docs")
+        rec = self._rec("Run `pytest tests` only once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
     def test_full_path_with_trailing_separator_ends_a_sentence(self):
         loops = self._two_dir_loops("make", "/repo/App", "/repo/app")
         named = next(lp for lp in loops if lp.cwd == "/repo/App")

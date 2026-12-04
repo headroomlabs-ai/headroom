@@ -414,12 +414,15 @@ def _directory_match(text: str, cwd: str, commands: tuple[str, ...]) -> int:
     path = cwd.rstrip("/\\")
     if not path:
         return 0
-    if _names_path(path, text):
-        return 3
-    haystack = text.lower()
+    haystack = " ".join(text.lower().split())  # commands are whitespace-collapsed too
+    # A one-component path can equal a command operand, which only masking
+    # below tells apart, so full-path ranks need a separator in the path.
+    if re.search(r"[/\\]", path):
+        if _names_path(path, text):
+            return 3
+        if _names_path(path.lower(), haystack):
+            return 2
     path = path.lower()
-    if _names_path(path, haystack):
-        return 2
     for command in commands:
         if command:
             tail = r"[/\\]?(?![\w/\\-])" if " " in command else r"(?![\w/\\-])"
