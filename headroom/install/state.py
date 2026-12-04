@@ -193,7 +193,7 @@ def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> No
     retained_target = _previous_options_path(options_target)
     staged_manifest: Path | None = None
     staged_options: Path | None = None
-    retained: Path | None = None
+    staged_previous: Path | None = None
     published = False
     try:
         # Both payloads are staged before either is published, and a failure
@@ -202,16 +202,18 @@ def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> No
         staged_manifest = _stage_text(path, manifest_text)
         if options_text is not None:
             staged_options = _stage_text(options_target, options_text)
-        previous_options = (
-            options_target.read_text(encoding="utf-8") if options_target.exists() else None
-        )
-        if previous_options is not None:
-            # Retained BEFORE the store is replaced: from here on the previous
-            # store survives an interrupted publish, a failed rollback, or a
-            # process that dies between the two renames.
-            retained = _stage_text(retained_target, previous_options)
-            os.replace(retained, retained_target)
-            retained = retained_target
+        # A copy left by an earlier publication that never completed holds the
+        # store bytes the manifest still on disk belongs to. It is not replaced
+        # by the bytes read here -- those are the store of the failed publish --
+        # and it is not deleted by the cleanup below either. Only a publication
+        # that completes retires it.
+        if not retained_target.exists() and options_target.exists():
+            staged_previous = _stage_text(
+                retained_target, options_target.read_text(encoding="utf-8")
+            )
+            os.replace(staged_previous, retained_target)
+            staged_previous = None
+        recoverable = retained_target.exists()
         if staged_options is None:
             options_target.unlink(missing_ok=True)
         else:
@@ -222,12 +224,11 @@ def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> No
             staged_manifest = None
             published = True
         except BaseException as publish_error:
-            if previous_options is None:
+            if not recoverable:
                 options_target.unlink(missing_ok=True)
-            elif retained is not None:
+            else:
                 try:
-                    os.replace(retained, options_target)
-                    retained = None
+                    os.replace(retained_target, options_target)
                 except OSError as rollback_error:
                     # OSError, not a new type: non-strict callers already treat
                     # a failed publish as "keep going on the pair that is on
@@ -237,16 +238,12 @@ def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> No
                         f"after a failed manifest publish; its previous bytes are retained at "
                         f"{retained_target}"
                     ) from rollback_error
-            else:  # pragma: no cover - retention above is unconditional
-                _atomic_write_text(options_target, previous_options)
             raise publish_error
     finally:
-        for staged in (staged_manifest, staged_options):
-            if staged is not None:
-                staged.unlink(missing_ok=True)
-        if published and retained is not None:
-            retained.unlink(missing_ok=True)
-        elif not published and retained is None:
+        for staging in (staged_manifest, staged_options, staged_previous):
+            if staging is not None:
+                staging.unlink(missing_ok=True)
+        if published:
             retained_target.unlink(missing_ok=True)
 
 

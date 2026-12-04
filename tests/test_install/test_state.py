@@ -677,6 +677,90 @@ def test_failed_rollback_retains_the_previous_store_bytes(monkeypatch, tmp_path:
     assert _stray_temp_files(manifest_file) == []
 
 
+def test_a_retained_pair_survives_a_retry_that_fails_before_retention(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A retry must not retire the copy an interrupted publication retained.
+
+    The first attempt replaced the store, failed to publish the manifest and
+    could not roll back, so ``.previous`` is now the only place the store the
+    on-disk manifest belongs to still exists. A retry that fails while staging
+    -- before it reaches retention -- used to unlink that copy in cleanup,
+    leaving the new store beside the old manifest with nothing to restore from.
+    A retry that does reach retention used to overwrite it with the same
+    unpublished bytes.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    before = _manifest()
+    before.provider_options = {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    before.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(before)
+
+    after = _manifest()
+    after.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    after.mutations = []
+
+    manifest_file = manifest_path("default")
+    options_file = state._provider_options_path(manifest_file)
+    retained_file = options_file.with_name(options_file.name + ".previous")
+    real_replace = os.replace
+    publishing_failed = False
+
+    def replace_failing(src, dst, *args, **kwargs):
+        nonlocal publishing_failed
+        if Path(dst) == manifest_file:
+            publishing_failed = True
+            raise OSError("disk full")
+        if publishing_failed:
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patched, pytest.raises(OSError, match="retained at"):
+        patched.setattr(state.os, "replace", replace_failing)
+        state.save_manifest_strict(after)
+    assert json.loads(retained_file.read_text(encoding="utf-8")) == {
+        "opencode": {"apiKey": "sk-before", "_upstream_v": 2}
+    }
+
+    # Retry: the sidecar cannot be staged at all this time.
+    real_stage = state._stage_text
+
+    def staging_fails(path: Path, data: str) -> Path:
+        if Path(path) == options_file:
+            raise OSError("disk full")
+        return real_stage(path, data)
+
+    with monkeypatch.context() as patched, pytest.raises(OSError, match="disk full"):
+        patched.setattr(state, "_stage_text", staging_fails)
+        state.save_manifest_strict(after)
+
+    assert json.loads(retained_file.read_text(encoding="utf-8")) == {
+        "opencode": {"apiKey": "sk-before", "_upstream_v": 2}
+    }
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.mutations
+    assert _stray_temp_files(manifest_file) == []
+
+    # And a retry that does reach retention keeps those bytes rather than
+    # replacing them with the store the failed publish left behind.
+    with monkeypatch.context() as patched, pytest.raises(OSError, match="retained at"):
+        publishing_failed = False
+        patched.setattr(state.os, "replace", replace_failing)
+        state.save_manifest_strict(after)
+    assert json.loads(retained_file.read_text(encoding="utf-8")) == {
+        "opencode": {"apiKey": "sk-before", "_upstream_v": 2}
+    }
+
+    # The pair publishes on its own once storage recovers, and the copy goes.
+    save_manifest(after)
+    assert not retained_file.exists()
+    recovered = load_manifest("default")
+    assert recovered is not None
+    assert recovered.provider_options == {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    assert recovered.mutations == []
+
+
 def test_successful_publish_removes_the_retained_previous_store(
     monkeypatch, tmp_path: Path
 ) -> None:
