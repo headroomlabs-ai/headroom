@@ -364,11 +364,12 @@ def test_resolver_symlink_to_undecodable_name_does_not_raise(tmp_path: Path) -> 
 
 def test_resolver_realpath_returning_surrogate_does_not_raise(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     # Same case as above on any OS: realpath yields what Linux returns for a
     # symlink to a non-UTF-8 filename.
     monkeypatch.setattr(os.path, "realpath", lambda _p: "/work/\udcff-target")
-    prompt = "Primary working directory: /work/link\n"
+    prompt = f"Primary working directory: {tmp_path / 'link'}\n"
     assert ProjectResolver().resolve(_ctx(system_prompt=prompt)) is None
 
 
