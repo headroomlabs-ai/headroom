@@ -69,6 +69,42 @@ acceptance, restricted to exact advisory/path/version combinations and expiring
 on 2026-12-15. Security CI rejects other findings and expired or stale entries;
 these exceptions are not a claim that the contained packages are patched.
 
+PR #5117 additionally records the maintainer's explicit, temporary approval for
+GHSA-25mm-r35j-6hgm at exactly tar 7.5.22: this private harness's
+`node_modules/tar`, and the development-only copy at that path in
+`plugins/opencode`. The CI checker hard-caps those two tooling scopes at
+2026-12-15, checks the OpenCode entry's development flag, and requires this
+harness's exact private package identity. It does not allow other versions,
+paths, advisories, product dependencies, or an expiry extension. Tar 8 breaks
+the consumers' archive stream APIs; tar 7.5.21 reproduces the bug despite auditing
+clean. The inspected consumers use asynchronous extraction, outside the
+affected synchronous-stream API. This is a scoped exposure assessment and
+temporary risk acceptance, not a patched tar claim.
+
+On 2026-12-02 the maintainer widened that approval to every tar advisory:
+all tar advisories published that day are fixed only in tar 8 (one also in
+7.5.24, which the rest still affect), and tar 8.0.5 still fails this harness's
+OpenClaw `tar.list` stream test and pacote extraction. The `tooling_tar` entry
+in `npm-audit-exceptions.json` therefore accepts any advisory on the package
+named tar, but only at exactly 7.5.22, only at this harness's `node_modules/tar`
+and npm's bundled `node_modules/npm/node_modules/tar` (and OpenCode's dev-only
+`node_modules/tar`), and only until the same hard 2026-12-15 cutoff. Dependabot
+ignores tar 8 only for `/plugins/opencode` and `/e2e/wrap/tools`, so security
+updates cannot open PRs that break those consumers. Every other npm directory
+stays eligible for tar 8+. Remove or reassess the ignore by 2026-12-15;
+`scripts/tests/test_dependabot_config.py` fails if it spreads to other
+directories or outlives the matching `tooling_tar` exceptions.
+
+From the repository root, run the existing CI checker against its 22 boundary
+fixtures with .NET 10 and Python (no NuGet packages):
+
+```sh
+dotnet run scripts/verify-npm-audit-policy.cs -- python3
+```
+
+The harness extracts and executes the Python checker directly from
+`.github/workflows/security.yml`; it does not duplicate the decision logic.
+
 The root `allowScripts` policy approves only the exact locked install-script
 identities reviewed for this harness: `@google/genai@2.27.0` (no-op preinstall),
 `esbuild@0.28.2` (native binary validation/fallback acquisition),
