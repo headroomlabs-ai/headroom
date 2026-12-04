@@ -26,6 +26,8 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from headroom.transforms.read_lifecycle import _rejected_before_running
+
 MATURE_FLOOR = 2048  # ReadMaturationConfig.min_size_bytes
 QUIESCE_CANDIDATES = [1, 2, 3, 5, 10, 25]
 _MUTATING = ("Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -74,11 +76,14 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
     at_risk = dict.fromkeys(QUIESCE_CANDIDATES, 0)
 
     for path in sorted(root.glob("**/*.jsonl")):
-        tool_meta: dict[str, tuple[str, dict]] = {}
-        timeline: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
-        session_reads: list[tuple[str, int, int]] = []
+        tool_meta: dict[str, tuple[str, dict, int, int]] = {}
+        timeline: dict[str, list[tuple[int, int, str, int]]] = defaultdict(list)
+        session_reads: list[tuple[str, int, int, int]] = []
         seen_files: set[str] = set()
         a_idx = 0
+        calls = 0
+        assistant_ids: set[str | None] = set()
+        rejected: set[int] = set()
         try:
             with path.open(errors="replace") as f:
                 for raw in f:
@@ -89,20 +94,29 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                     msg = line.get("message") or {}
                     role, content = msg.get("role"), msg.get("content")
                     if role == "assistant" and isinstance(content, list):
-                        a_idx += 1
+                        msg_id = msg.get("id")
+                        if not msg_id or msg_id not in assistant_ids:
+                            assistant_ids.add(msg_id)
+                            a_idx += 1
                         for b in content:
                             if isinstance(b, dict) and b.get("type") == "tool_use":
+                                calls += 1
                                 name = b.get("name", "")
                                 inp = b.get("input") or {}
-                                tool_meta[b.get("id", "")] = (name, inp)
+                                tool_meta[b.get("id", "")] = (name, inp, calls, a_idx)
                                 fp = inp.get("file_path") or inp.get("path") or ""
                                 if name in _MUTATING and fp:
-                                    timeline[fp].append((a_idx, "edit", 0))
+                                    timeline[fp].append((calls, a_idx, "edit", 0))
                     if role == "user" and isinstance(content, list):
                         for b in content:
                             if not (isinstance(b, dict) and b.get("type") == "tool_result"):
                                 continue
-                            name, inp = tool_meta.get(b.get("tool_use_id", ""), ("", {}))
+                            name, inp, pos, call_turn = tool_meta.get(
+                                b.get("tool_use_id", ""), ("", {}, 0, 0)
+                            )
+                            if name in _MUTATING and b.get("is_error"):
+                                if _rejected_before_running(b.get("content")):
+                                    rejected.add(pos)
                             if name != "Read":
                                 continue
                             fp = inp.get("file_path") or inp.get("path") or ""
@@ -117,18 +131,19 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                                 if partial:
                                     r.rereads_partial += 1
                             seen_files.add(fp)
-                            timeline[fp].append((a_idx, "read", size))
-                            session_reads.append((fp, a_idx, size))
+                            timeline[fp].append((pos, call_turn, "read", size))
+                            session_reads.append((fp, calls, call_turn, size))
         except OSError:
             continue
 
         for ops in timeline.values():
+            ops[:] = [op for op in ops if op[0] not in rejected]
             ops.sort(key=lambda t: t[0])
-            for turn, kind, _size in ops:
+            for epos, turn, kind, _size in ops:
                 if kind != "edit":
                     continue
-                prev = [t for t, _, _ in ops if t < turn]
-                had_read = any(k == "read" and t <= turn for t, k, _ in ops)
+                prev = [t for p, t, _, _ in ops if p < epos]
+                had_read = any(k == "read" and p < epos for p, _, k, _ in ops)
                 if not had_read:
                     r.edits_without_prior_read += 1
                     continue
@@ -140,12 +155,12 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                         if gap > n:
                             at_risk[n] += 1
 
-        for fp, rturn, size in session_reads:
+        for fp, seen, rturn, size in session_reads:
             if size < MATURE_FLOOR:
                 continue
             r.big_reads += 1
             r.big_read_bytes += size
-            later = [t for t, _, _ in timeline[fp] if t > rturn]
+            later = [t for p, t, _, _ in timeline[fp] if t > rturn or p > seen]
             if later:
                 next_touch_gaps.append(min(later) - rturn)
             else:
