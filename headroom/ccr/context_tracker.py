@@ -144,9 +144,14 @@ def marker_occurrences(
     survives trimming unchanged, while a new conversation that produces the
     same compressed text opens its turn with a different message, so it gets a
     fresh age. Markers before any turn start share :data:`TEXT_OCCURRENCE`.
+
+    Only text that :meth:`CCRToolInjector.marker_hashes` recognises as a
+    marker counts, never a bare ``hash=<id>`` mention.
     """
-    wanted = {h: f"hash={h}" for h in hashes}
-    found: dict[str, list[str]] = {h: [] for h in wanted}
+    from .tool_injection import CCRToolInjector
+
+    scanner = CCRToolInjector()
+    found: dict[str, list[str]] = {h: [] for h in hashes}
     text_occurrence = TEXT_OCCURRENCE
     for message in messages:
         if not isinstance(message, dict):
@@ -167,8 +172,11 @@ def marker_occurrences(
                 else:
                     pieces.append((text_occurrence, _block_text([block])))
         for occurrence, text in pieces:
-            for hash_key, needle in wanted.items():
-                if needle in text and occurrence not in found[hash_key]:
+            # Only a recognised marker is an occurrence, the same test
+            # scan_for_markers applies: a later message that merely mentions
+            # `hash=<id>` must not look like a fresh compression of it.
+            for hash_key in scanner.marker_hashes(text):
+                if hash_key in found and occurrence not in found[hash_key]:
                     found[hash_key].append(occurrence)
     return found
 

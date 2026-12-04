@@ -196,12 +196,16 @@ def test_same_output_in_another_workspace_is_not_aged_by_the_first() -> None:
     assert [rec.hash_key for rec in recs] == ["h1"]
 
 
+# A real 24-hex-char CCR hash: occurrence tracking only counts real markers.
+_H = "a1b2c3d4e5f6a1b2c3d4e5f6"
+
+
 def test_marker_occurrences_use_the_tool_use_id() -> None:
     from headroom.ccr.context_tracker import marker_occurrences
 
-    found = marker_occurrences(_history("abc123", "q", tool_use_id="toolu_9"), ["abc123"])
+    found = marker_occurrences(_history(_H, "q", tool_use_id="toolu_9"), [_H])
 
-    assert found == {"abc123": ["tool:toolu_9"]}
+    assert found == {_H: ["tool:toolu_9"]}
 
 
 def test_messages_route_expands_the_same_output_in_a_new_conversation(tmp_path) -> None:
@@ -230,7 +234,7 @@ def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
     from headroom.ccr.context_tracker import marker_occurrences
     from headroom.proxy.helpers import apply_keep_last_turns
 
-    marker = "[40 items compressed to 4. Retrieve more: hash=h1]"
+    marker = f"[40 items compressed to 4. Retrieve more: hash={_H}]"
     history = [
         {"role": "user", "content": "first task"},
         {"role": "assistant", "content": "done"},
@@ -239,10 +243,10 @@ def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
         {"role": "user", "content": _QUERY},
     ]
     tracker = ContextTracker()
-    assert marker_occurrences(history, ["h1"])["h1"]
+    assert marker_occurrences(history, [_H])[_H]
     for turn in range(1, 13):  # the marker at index 3 ages out
         tracker.track_compression(
-            hash_key="h1",
+            hash_key=_H,
             turn_number=turn,
             tool_name=None,
             original_count=40,
@@ -250,14 +254,14 @@ def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
             workspace_key="ws",
             query_context="list auth middleware files",
             sample_content=_SAMPLE,
-            occurrence_keys=marker_occurrences(history, ["h1"])["h1"],
+            occurrence_keys=marker_occurrences(history, [_H])[_H],
         )
     assert _analyze(tracker, 12) == []
 
     trimmed, dropped = apply_keep_last_turns(history, 1)
-    assert dropped and "hash=h1" in str(trimmed[1]["content"]), "marker moved to index 1"
+    assert dropped and f"hash={_H}" in str(trimmed[1]["content"]), "marker moved to index 1"
     tracker.track_compression(
-        hash_key="h1",
+        hash_key=_H,
         turn_number=13,
         tool_name=None,
         original_count=40,
@@ -265,7 +269,7 @@ def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
         workspace_key="ws",
         query_context="list auth middleware files",
         sample_content=_SAMPLE,
-        occurrence_keys=marker_occurrences(trimmed, ["h1"])["h1"],
+        occurrence_keys=marker_occurrences(trimmed, [_H])[_H],
     )
 
     assert _analyze(tracker, 13) == []
@@ -275,7 +279,7 @@ def test_identical_text_output_in_a_new_conversation_starts_fresh() -> None:
     """Same compressed text, new conversation: a new occurrence (review on #5187)."""
     from headroom.ccr.context_tracker import marker_occurrences
 
-    marker = "[40 items compressed to 4. Retrieve more: hash=h1]"
+    marker = f"[40 items compressed to 4. Retrieve more: hash={_H}]"
     first = [
         {"role": "user", "content": "list the auth middleware files"},
         {"role": "assistant", "content": f"Here they are: {marker}"},
@@ -290,7 +294,7 @@ def test_identical_text_output_in_a_new_conversation_starts_fresh() -> None:
 
     def track(turn: int, history: list[dict]) -> None:
         tracker.track_compression(
-            hash_key="h1",
+            hash_key=_H,
             turn_number=turn,
             tool_name=None,
             original_count=40,
@@ -298,7 +302,7 @@ def test_identical_text_output_in_a_new_conversation_starts_fresh() -> None:
             workspace_key="ws",
             query_context="list auth middleware files",
             sample_content=_SAMPLE,
-            occurrence_keys=marker_occurrences(history, ["h1"])["h1"],
+            occurrence_keys=marker_occurrences(history, [_H])[_H],
         )
 
     for turn in range(1, 13):
@@ -307,13 +311,13 @@ def test_identical_text_output_in_a_new_conversation_starts_fresh() -> None:
 
     track(13, second)
 
-    assert _analyze(tracker, 13) == ["h1"]
+    assert _analyze(tracker, 13) == [_H]
 
 
 def test_turn_anchor_ignores_moving_cache_breakpoints() -> None:
     from headroom.ccr.context_tracker import marker_occurrences
 
-    marker = "Retrieve more: hash=h1"
+    marker = f"Retrieve more: hash={_H}"
     plain = [{"role": "user", "content": [{"type": "text", "text": f"look {marker}"}]}]
     cached = [
         {
@@ -323,4 +327,70 @@ def test_turn_anchor_ignores_moving_cache_breakpoints() -> None:
             ],
         }
     ]
-    assert marker_occurrences(plain, ["h1"]) == marker_occurrences(cached, ["h1"])
+    assert marker_occurrences(plain, [_H]) == marker_occurrences(cached, [_H])
+
+
+def test_bare_hash_mention_does_not_revive_an_expired_marker() -> None:
+    """Only a recognised marker is an occurrence (review on #5187)."""
+    from headroom.ccr.context_tracker import marker_occurrences
+
+    history = [
+        {"role": "user", "content": "list the auth middleware files"},
+        {
+            "role": "assistant",
+            "content": f"Here: [40 items compressed to 4. Retrieve more: hash={_H}]",
+        },
+        {"role": "user", "content": _QUERY},
+    ]
+    tracker = ContextTracker()
+
+    def track(turn: int, messages: list[dict]) -> None:
+        tracker.track_compression(
+            hash_key=_H,
+            turn_number=turn,
+            tool_name=None,
+            original_count=40,
+            compressed_count=4,
+            workspace_key="ws",
+            query_context="list auth middleware files",
+            sample_content=_SAMPLE,
+            occurrence_keys=marker_occurrences(messages, [_H])[_H],
+        )
+
+    for turn in range(1, 13):
+        track(turn, history)
+    assert _analyze(tracker, 12) == []
+
+    follow_up = [
+        *history,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": f"Review the auth middleware for hash={_H} again"},
+    ]
+    assert marker_occurrences(follow_up, [_H]) == marker_occurrences(history, [_H])
+    track(13, follow_up)
+
+    assert _analyze(tracker, 13) == []
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        f"[40 items compressed to 4. Retrieve more: hash={_H}]",
+        f"[120 lines compressed. hash={_H}]",
+        f"[Log output compressed for brevity hash={_H}]",
+        f"<<ccr:{_H[:12]} 30_rows_offloaded>>",
+        f"[Read content stale: file changed. Retrieve original: hash={_H}]",
+        f"[128 tokens compressed. Retrieve more: hash={_H}. Expires in 30m.]",
+    ],
+)
+def test_supported_marker_formats_are_occurrences(marker: str) -> None:
+    from headroom.ccr.context_tracker import marker_occurrences
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    hash_key = CCRToolInjector().marker_hashes(marker)[0]
+    messages = [{"role": "user", "content": f"start {marker}"}]
+
+    assert marker_occurrences(messages, [hash_key])[hash_key]
+    assert marker_occurrences(
+        [{"role": "user", "content": f"just mentioning hash={hash_key}"}], [hash_key]
+    ) == {hash_key: []}
