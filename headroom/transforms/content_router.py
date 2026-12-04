@@ -5841,7 +5841,8 @@ class ContentRouter(Transform):
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
         _yield_governor = getattr(self, "_kompress_yield", None)
-        if _yield_governor is not None and _yield_governor.paused():
+        _yield_ticket = _yield_governor.admit() if _yield_governor is not None else 0
+        if _yield_ticket is None:
             # Same unchanged-bytes passthrough as the ML budget above: the
             # router caches the verdict, so the block keeps these bytes on
             # later turns and the prompt cache holds.
@@ -5944,11 +5945,14 @@ class ContentRouter(Transform):
                             # A call that gave up on its time budget returns the
                             # block unchanged: it cost time and saved nothing,
                             # which is exactly what the governor is measuring.
+                            # One estimator for both sides: a passthrough
+                            # result reports a word count, not tokens, and
+                            # comparing that with estimated input tokens would
+                            # book savings for text nothing removed.
                             _yield_governor.record(
+                                _yield_ticket,
                                 _estimate_tokens(text_to_compress),
-                                compressed_tokens
-                                if compressed_tokens is not None
-                                else _estimate_tokens(compressed),
+                                _estimate_tokens(compressed),
                                 time.monotonic() - _ml_started,
                             )
                     except Exception as e:

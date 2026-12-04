@@ -19,6 +19,7 @@ Off unless ``HEADROOM_KOMPRESS_MIN_YIELD`` is set to a positive fraction.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -33,14 +34,35 @@ COOLDOWN_ENV = "HEADROOM_KOMPRESS_YIELD_COOLDOWN_SECONDS"
 
 DEFAULT_WINDOW = 20
 DEFAULT_COOLDOWN_SECONDS = 600.0
+MAX_WINDOW = 10_000
+MAX_COOLDOWN_SECONDS = 86_400.0
 
 
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, "").strip() or default)
-    except ValueError:
-        logger.warning("Ignoring %s=%r: not a number", name, os.environ.get(name))
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    """A finite float in ``[low, high]`` from ``name``, else ``default`` with a warning.
+
+    The router reads these settings at startup even when the pause is off, so
+    a bad value must never raise: ``nan``/``inf`` and out-of-range values fall
+    back instead of stopping the proxy.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
         return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or not low <= value <= high:
+        logger.warning(
+            "Ignoring %s=%r: expected a number from %s to %s; using %s",
+            name,
+            raw,
+            low,
+            high,
+            default,
+        )
+        return default
+    return value
 
 
 class KompressYieldGovernor:
@@ -64,36 +86,54 @@ class KompressYieldGovernor:
         self._lock = threading.Lock()
         self._calls: deque[tuple[int, int, float]] = deque(maxlen=self.window)
         self._paused_until = 0.0
+        # Bumped when a pause starts. A call admitted before the pause carries
+        # the old generation, and its result is not counted: it would seed the
+        # next window with traffic from before the cooldown and could restart
+        # the pause before Kompress is measured again.
+        self._generation = 0
         self.pauses = 0
         self.skipped_calls = 0
 
     @classmethod
     def from_env(cls) -> KompressYieldGovernor:
         return cls(
-            min_yield=_env_float(MIN_YIELD_ENV, 0.0),
-            window=int(_env_float(WINDOW_ENV, DEFAULT_WINDOW)),
-            cooldown_seconds=_env_float(COOLDOWN_ENV, DEFAULT_COOLDOWN_SECONDS),
+            min_yield=_env_float(MIN_YIELD_ENV, 0.0, 0.0, 1.0),
+            window=int(_env_float(WINDOW_ENV, DEFAULT_WINDOW, 1, MAX_WINDOW)),
+            cooldown_seconds=_env_float(
+                COOLDOWN_ENV, DEFAULT_COOLDOWN_SECONDS, 0.0, MAX_COOLDOWN_SECONDS
+            ),
         )
 
     @property
     def enabled(self) -> bool:
         return self.min_yield > 0.0
 
-    def paused(self) -> bool:
-        """Whether Kompress should be skipped now. Counts each skipped call."""
+    def admit(self) -> int | None:
+        """Admit one Kompress call: its ticket, or ``None`` while paused.
+
+        Pass the ticket to :meth:`record` when the call finishes. Counts each
+        call skipped by a pause.
+        """
         if not self.enabled:
-            return False
+            return 0
         with self._lock:
             if self._clock() < self._paused_until:
                 self.skipped_calls += 1
-                return True
-            return False
+                return None
+            return self._generation
 
-    def record(self, input_tokens: int, output_tokens: int, elapsed_seconds: float) -> None:
-        """Record one finished Kompress call; may start a pause."""
+    def record(
+        self, ticket: int, input_tokens: int, output_tokens: int, elapsed_seconds: float
+    ) -> None:
+        """Record one finished Kompress call; may start a pause.
+
+        A call admitted before the current pause started is ignored.
+        """
         if not self.enabled or input_tokens <= 0:
             return
         with self._lock:
+            if ticket != self._generation:
+                return
             saved = max(0, input_tokens - max(0, output_tokens))
             self._calls.append((input_tokens, saved, max(0.0, elapsed_seconds)))
             if len(self._calls) < self.window:
@@ -106,6 +146,7 @@ class KompressYieldGovernor:
                 return
             self._paused_until = self._clock() + self.cooldown_seconds
             self._calls.clear()
+            self._generation += 1
             self.pauses += 1
         logger.warning(
             "Kompress paused for %.0fs: its last %d calls saved %d of %d tokens (%.3f%%, "

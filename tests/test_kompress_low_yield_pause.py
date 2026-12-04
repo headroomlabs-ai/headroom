@@ -15,6 +15,8 @@ import logging
 import time
 from dataclasses import dataclass
 
+import pytest
+
 from headroom.transforms import content_router as cr
 from headroom.transforms.kompress_yield import KompressYieldGovernor
 
@@ -75,9 +77,9 @@ def test_disabled_by_default(monkeypatch) -> None:
     monkeypatch.delenv("HEADROOM_KOMPRESS_MIN_YIELD", raising=False)
     governor = KompressYieldGovernor.from_env()
     for _ in range(100):
-        governor.record(1000, 1000, 1.0)
+        governor.record(governor.admit(), 1000, 1000, 1.0)
     assert not governor.enabled
-    assert not governor.paused()
+    assert governor.admit() is not None
 
 
 def test_pauses_after_a_full_window_below_the_yield() -> None:
@@ -85,40 +87,76 @@ def test_pauses_after_a_full_window_below_the_yield() -> None:
     governor = KompressYieldGovernor(min_yield=0.05, window=4, cooldown_seconds=60, clock=clock)
 
     for _ in range(3):
-        governor.record(1000, 995, 2.0)
-        assert not governor.paused(), "a partial window must not pause"
-    governor.record(1000, 995, 2.0)  # 0.5 % saved over the window
+        governor.record(governor.admit(), 1000, 995, 2.0)
+        assert governor.admit() is not None, "a partial window must not pause"
+    governor.record(governor.admit(), 1000, 995, 2.0)  # 0.5 % saved over the window
 
-    assert governor.paused()
+    assert governor.admit() is None
     assert governor.stats()["pauses"] == 1
 
 
 def test_good_yield_never_pauses() -> None:
     governor = KompressYieldGovernor(min_yield=0.05, window=4, cooldown_seconds=60)
     for _ in range(20):
-        governor.record(1000, 500, 2.0)
-    assert not governor.paused()
+        governor.record(governor.admit(), 1000, 500, 2.0)
+    assert governor.admit() is not None
 
 
 def test_pause_ends_after_the_cooldown_and_measures_again() -> None:
     clock = _Clock()
     governor = KompressYieldGovernor(min_yield=0.05, window=2, cooldown_seconds=60, clock=clock)
-    governor.record(1000, 1000, 1.0)
-    governor.record(1000, 1000, 1.0)
-    assert governor.paused()
+    governor.record(governor.admit(), 1000, 1000, 1.0)
+    governor.record(governor.admit(), 1000, 1000, 1.0)
+    assert governor.admit() is None
 
     clock.now += 61
-    assert not governor.paused()
-    governor.record(1000, 1000, 1.0)
-    assert not governor.paused(), "the window restarts empty after a pause"
+    assert governor.admit() is not None
+    governor.record(governor.admit(), 1000, 1000, 1.0)
+    assert governor.admit() is not None, "the window restarts empty after a pause"
 
 
-def test_bad_env_values_fall_back(monkeypatch) -> None:
-    monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", "lots")
-    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "0")
+@pytest.mark.parametrize("value", ["lots", "nan", "inf", "-inf", "1e30", "-1", "0"])
+def test_bad_env_values_fall_back_without_raising(monkeypatch, value) -> None:
+    monkeypatch.delenv("HEADROOM_KOMPRESS_MIN_YIELD", raising=False)
+    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", value)
+    if value != "0":  # a zero cooldown is valid; a zero window is not
+        monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_COOLDOWN_SECONDS", value)
     governor = KompressYieldGovernor.from_env()
-    assert not governor.enabled
-    assert governor.window == 1
+    assert governor.window == 20
+    assert governor.cooldown_seconds == 600.0
+
+
+@pytest.mark.parametrize("value", ["lots", "nan", "inf", "2", "-0.1"])
+def test_bad_min_yield_leaves_the_pause_off(monkeypatch, value) -> None:
+    monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", value)
+    assert not KompressYieldGovernor.from_env().enabled
+
+
+def test_router_starts_with_a_non_finite_window(monkeypatch) -> None:
+    monkeypatch.delenv("HEADROOM_KOMPRESS_MIN_YIELD", raising=False)
+    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "nan")
+    router = cr.ContentRouter(cr.ContentRouterConfig(enable_kompress=True))
+    assert router._kompress_yield.window == 20
+
+
+def test_calls_admitted_before_a_pause_do_not_extend_it() -> None:
+    clock = _Clock()
+    governor = KompressYieldGovernor(min_yield=0.05, window=2, cooldown_seconds=60, clock=clock)
+    tickets = [governor.admit() for _ in range(4)]  # four calls already running
+
+    governor.record(tickets[0], 1000, 1000, 1.0)
+    governor.record(tickets[1], 1000, 1000, 1.0)  # fills the window: pause
+    clock.now += 10
+    governor.record(tickets[2], 1000, 1000, 1.0)  # late, from before the pause
+    governor.record(tickets[3], 1000, 1000, 1.0)
+
+    assert governor.admit() is None
+    clock.now += 51  # 61 s after the pause started
+    fresh = governor.admit()
+    assert fresh is not None, "late results must not have restarted the cooldown"
+    governor.record(fresh, 1000, 1000, 1.0)
+    assert governor.admit() is not None, "the new window holds only post-pause calls"
+    assert governor.stats()["pauses"] == 1
 
 
 # --- router ---------------------------------------------------------------
@@ -177,3 +215,24 @@ def test_paused_router_saves_the_ml_time(monkeypatch) -> None:
 
     assert stub.calls == 3
     assert elapsed < 20 * 0.05 / 2, f"expected the pause to skip most ML time, took {elapsed:.2f}s"
+
+
+class _WordCountPassthrough(_Kompress):
+    """Like local Kompress on saturation: the text unchanged, its WORD count as tokens."""
+
+    def compress(self, text: str, **_kwargs: object) -> _Result:
+        self.calls += 1
+        return _Result(compressed=text, compressed_tokens=len(text.split()))
+
+
+def test_unchanged_text_reported_as_a_word_count_is_zero_saving(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_KOMPRESS_MIN_YIELD", "0.005")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_YIELD_WINDOW", "5")
+    stub = _WordCountPassthrough()
+    router = _router(monkeypatch, stub)
+    assert len(_block(0).split()) < cr._estimate_tokens(_block(0)), "the mismatch under test"
+
+    for i in range(20):
+        router._try_ml_compressor(_block(i), "")
+
+    assert stub.calls == 5, "unchanged blocks saved nothing, whatever count Kompress reported"
