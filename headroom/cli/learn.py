@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -310,7 +311,13 @@ def learn(
                 continue
 
             click.echo(f"  Analyzing with {resolved_model}...")
-            result_data = analyzer.analyze(proj, sessions, on_progress=_on_progress)
+            # Show the analyzer the file the writer will actually update, so a
+            # custom --target keeps its earlier learnings across runs.
+            context_path = getattr(writer, "context_path", None)
+            analysis_proj = (
+                dataclasses.replace(proj, context_file=context_path(proj)) if context_path else proj
+            )
+            result_data = analyzer.analyze(analysis_proj, sessions, on_progress=_on_progress)
             total_projects += 1
             total_failures += result_data.total_failures
 

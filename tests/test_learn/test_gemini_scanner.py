@@ -1521,3 +1521,126 @@ class TestAntigravityToolArguments:
         assert run.input_summary == "npm test"
         assert run.input_data["CommandLine"] == "npm test"
         assert view.input_summary == "/src/a.py"
+
+
+class TestGeminiContextFileDefault:
+    def test_gemini_only_project_keeps_gemini_md_default(self, tmp_path):
+        project_dir = tmp_path / "app"
+        project_dir.mkdir()
+        (project_dir / "AGENTS.md").write_text("# Codex rules")
+        gemini_dir, chats_dir = _setup_gemini_dir(tmp_path)
+        _write_jsonl_session(
+            chats_dir,
+            [
+                {"type": "session_metadata", "id": "s1", "cwd": str(project_dir)},
+                {"type": "user", "parts": [{"text": "hi"}]},
+            ],
+        )
+
+        [project] = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert project.context_file is None
+        recs = [
+            Recommendation(
+                target=RecommendationTarget.CONTEXT_FILE,
+                section="Commands",
+                content="- Use pytest",
+                confidence=0.9,
+                evidence_count=2,
+            )
+        ]
+        result = GeminiWriter().write(recs, project, dry_run=True)
+        assert [p.name for p in result.content_by_file] == ["GEMINI.md"]
+
+
+class TestAntigravityResultStatus:
+    def _scan(self, tmp_path, call: dict, result_step: dict):
+        app = tmp_path / "app"
+        app.mkdir()
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        planner = {
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": call["name"], "args": {**call["args"], "Cwd": str(app)}}],
+        }
+        _write_transcript(logs_dir, [planner, result_step])
+        scanner = GeminiScanner(gemini_dir=gemini_dir)
+        [session] = scanner.scan_project(scanner.discover_projects()[0])
+        [tc] = session.tool_calls
+        return tc
+
+    def test_successful_file_read_with_error_text_is_not_a_failure(self, tmp_path):
+        tc = self._scan(
+            tmp_path,
+            {"name": "view_file", "args": {"AbsolutePath": "/src/test_a.py"}},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "assert message == 'Permission denied'",
+            },
+        )
+        assert tc.is_error is False
+
+    def test_failed_file_read_status_is_still_a_failure(self, tmp_path):
+        tc = self._scan(
+            tmp_path,
+            {"name": "view_file", "args": {"AbsolutePath": "/src/missing.py"}},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "content": "file not found",
+            },
+        )
+        assert tc.is_error is True
+
+    def test_shell_output_error_text_is_still_a_failure(self, tmp_path):
+        tc = self._scan(
+            tmp_path,
+            {"name": "run_command", "args": {"CommandLine": "cat x"}},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "content": "cat: x: Permission denied",
+            },
+        )
+        assert tc.is_error is True
+
+
+class TestAntigravityLoopIdentity:
+    def _sessions(self, tmp_path, cwds: list[str]):
+        app = tmp_path / "app"
+        app.mkdir()
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        steps: list[dict] = []
+        for i, cwd in enumerate(cwds):
+            steps.append(_run_command_step(2 * i, "npm test", Path(cwd)))
+            steps.append(
+                {"step_index": 2 * i + 1, "source": "MODEL", "type": "RUN_COMMAND", "content": "ok"}
+            )
+        _write_transcript(logs_dir, steps)
+        scanner = GeminiScanner(gemini_dir=gemini_dir)
+        return scanner.scan_project(scanner.discover_projects()[0])
+
+    def test_same_command_in_different_directories_is_not_a_loop(self, tmp_path):
+        dirs = []
+        for name in ("api", "web", "worker"):
+            d = tmp_path / name
+            d.mkdir()
+            dirs.append(str(d))
+
+        assert detect_loops(self._sessions(tmp_path, dirs)) == []
+
+    def test_same_command_in_same_directory_is_a_loop(self, tmp_path):
+        d = tmp_path / "api"
+        d.mkdir()
+
+        loops = detect_loops(self._sessions(tmp_path, [str(d)] * 3))
+
+        assert [loop.count for loop in loops] == [3]

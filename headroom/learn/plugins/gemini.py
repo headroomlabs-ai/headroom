@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Antigravity tool argument names -> the shared schema ToolCall.input_summary reads.
 _ANTIGRAVITY_ARG_ALIASES = {
     "CommandLine": "command",
+    "Cwd": "cwd",
     "AbsolutePath": "file_path",
     "DirectoryPath": "path",
 }
@@ -152,6 +153,7 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                             "data_paths": [],
                         },
                     )
+                    entry["antigravity"] = True
                     # Record the transcript itself so scan_project() need not
                     # re-detect every transcript in brain/ for each project.
                     entry["data_paths"].append(tf)
@@ -166,7 +168,9 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                 candidate_agents = proj_path / "AGENTS.md"
                 if path_exists(candidate_gemini):
                     context_file = candidate_gemini
-                elif path_exists(candidate_agents):
+                elif info.get("antigravity") and path_exists(candidate_agents):
+                    # Only Antigravity falls back to AGENTS.md; a Gemini CLI
+                    # project keeps GEMINI.md as its default context file.
                     context_file = candidate_agents
 
             data_paths = info["data_paths"]
@@ -468,7 +472,9 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                 if isinstance(content, str):
                     tc.output = content
                     tc.output_bytes = len(content.encode("utf-8", errors="replace"))
-                    if is_error_content(content):
+                    # Only shell output can carry a failure the status does not
+                    # report; file contents may legitimately contain error text.
+                    if tc.name.lower() in ("bash", "shell") and is_error_content(content):
                         is_err = True
                 if is_err:
                     tc.is_error = True

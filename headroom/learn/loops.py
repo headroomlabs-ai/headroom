@@ -169,6 +169,10 @@ def _canonical_signature(tc: ToolCall) -> str:
     if tc.name.lower() in ("bash", "shell"):
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = _INT_RE.sub("N", raw)
+        # The same command in another directory is separate work, not a retry.
+        cwd = tc.input_data.get("cwd") if isinstance(tc.input_data, dict) else None
+        if isinstance(cwd, str) and cwd.strip():
+            raw = f"{raw} @ {cwd.strip()}"
     # ``" ".join(split())`` collapses whitespace runs and strips, identically to
     # ``re.sub(r"\s+", " ", raw).strip()`` but without the regex engine walking the
     # whole input — the dominant cost now that the signature is the untruncated one.

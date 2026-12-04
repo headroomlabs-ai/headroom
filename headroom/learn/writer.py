@@ -691,6 +691,13 @@ class GeminiWriter(ContextWriter):
         """Override where CONTEXT_FILE recommendations are written."""
         self._context_target = context_target
 
+    def context_path(self, project: ProjectInfo) -> Path:
+        """Return the file CONTEXT_FILE recommendations are written to."""
+        if self._context_target is not None:
+            target = Path(self._context_target).expanduser()
+            return target if target.is_absolute() else project.project_path / target
+        return project.context_file or (project.project_path / "GEMINI.md")
+
     def write(
         self,
         recommendations: list[Recommendation],
@@ -703,11 +710,7 @@ class GeminiWriter(ContextWriter):
         if not recommendations:
             return result
 
-        if self._context_target is not None:
-            target = Path(self._context_target).expanduser()
-            target_path = target if target.is_absolute() else project.project_path / target
-        else:
-            target_path = project.context_file or (project.project_path / "GEMINI.md")
+        target_path = self.context_path(project)
 
         full_content = _merge_into_file(target_path, recommendations)
         result.add(target_path, full_content)
