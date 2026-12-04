@@ -311,6 +311,48 @@ class SQLiteBackend:
             return None
         return self._entry_from_json(row[0], hash_key)
 
+    def retrieve_with_access(
+        self, hash_key: str, query: str | None
+    ) -> tuple[CompressionEntry | None, bool]:
+        """Retrieve and record feedback atomically. Also report expired-row removal."""
+        with self._lock:
+            try:
+                conn = self._connection()
+                if (
+                    conn.execute("SELECT 1 FROM ccr_entries WHERE hash = ?", (hash_key,)).fetchone()
+                    is None
+                ):
+                    return None, False
+                with conn:
+                    # Claim the write lock before reading. A peer may renew this
+                    # entry, so feedback must not write back an older version.
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT entry_json FROM ccr_entries WHERE hash = ?", (hash_key,)
+                    ).fetchone()
+                    entry = self._entry_from_json(row[0], hash_key) if row is not None else None
+                    if entry is None:
+                        return None, False
+                    if entry.is_expired():
+                        conn.execute("DELETE FROM ccr_entries WHERE hash = ?", (hash_key,))
+                        return None, True
+                    entry.record_access(query)
+                    conn.execute(
+                        "UPDATE ccr_entries SET entry_json = ? WHERE hash = ?",
+                        (json.dumps(asdict(entry), ensure_ascii=False), hash_key),
+                    )
+                    return entry, False
+            except sqlite3.DatabaseError as e:
+                self._handle_db_error(e, f"record retrieval {safe_id(hash_key)}")
+
+        # Feedback is best-effort. A busy writer must not prevent a read of a
+        # live original that WAL can still serve.
+        entry = self.get(hash_key)
+        if entry is None or entry.is_expired():
+            return None, False
+        entry.record_access(query)
+        return entry, False
+
     def set(self, hash_key: str, entry: CompressionEntry) -> bool | None:
         """Persist ``entry``; return ``False`` if it was not.
 
