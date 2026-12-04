@@ -178,7 +178,7 @@ def _canonical_signature(tc: ToolCall) -> str:
 
 
 def _shell_cwd(tc: ToolCall) -> str:
-    """Working directory of a shell call, verbatim, or "" when it has none.
+    """Working directory of a shell call without trailing separators, or "".
 
     Kept out of the signature (which feeds fuzzy rule matching and is shown
     nowhere) and out of its case/whitespace normalization: the same command in
@@ -187,7 +187,10 @@ def _shell_cwd(tc: ToolCall) -> str:
     if tc.name.lower() not in ("bash", "shell") or not isinstance(tc.input_data, dict):
         return ""
     cwd = tc.input_data.get("cwd")
-    return cwd.strip() if isinstance(cwd, str) else ""
+    if not isinstance(cwd, str):
+        return ""
+    cwd = cwd.strip()
+    return cwd.rstrip("/\\") or cwd  # a bare root stays "/"
 
 
 def _group_key(signature: str, cwd: str = "") -> str:
@@ -371,15 +374,20 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+# A directory name ends where no word character follows, nor a dot that starts
+# an extension (``app.py`` is a file, ``app.`` ends a sentence).
+_NAME_END = r"(?![\w-]|\.[\w-])"
+
+
 def _mentions(needle: str, text: str) -> bool:
     """Whether *needle* occurs in *text* as a whole word or path."""
-    return re.search(rf"(?<![\w-]){re.escape(needle)}(?![\w-])", text) is not None
+    return re.search(rf"(?<![\w-]){re.escape(needle)}{_NAME_END}", text) is not None
 
 
 def _names_path(path: str, text: str) -> bool:
     """Whether *text* names *path* completely: a terminal separator may follow,
     but not one that continues into a child component."""
-    pattern = rf"(?<![\w-]){re.escape(path)}(?![\w-])(?![/\\](?:[\w-]|\.[\w.-]))"
+    pattern = rf"(?<![\w-]){re.escape(path)}{_NAME_END}(?![/\\](?:[\w-]|\.[\w.-]))"
     return re.search(pattern, text) is not None
 
 
@@ -450,8 +458,12 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
         ranked = [(_directory_match(text, lp.cwd, _loop_commands(lp)), lp) for lp in matches]
-        top = max((rank for rank, _ in ranked), default=0)
-        pool = [lp for rank, lp in ranked if rank == top]
+        # Directory rank narrows only among loops of the same command; loops of
+        # different commands compete on measured waste alone.
+        top: dict[str, int] = {}
+        for rank, lp in ranked:
+            top[lp.signature] = max(top.get(lp.signature, 0), rank)
+        pool = [lp for rank, lp in ranked if rank == top[lp.signature]]
         best = max(pool, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)

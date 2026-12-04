@@ -459,6 +459,53 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
+    def test_file_named_after_the_directory_is_not_a_directory_reference(self):
+        loops = self._two_dir_loops("make", "/repo/app", "/repo/web")
+        rec = self._rec("Run `make` only once after editing /repo/app.py.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_directory_rank_only_competes_within_one_command(self):
+        def calls(command: str, cwd: str | None, output: str, start: int) -> list[ToolCall]:
+            data = {"command": command} | ({"cwd": cwd} if cwd else {})
+            return [
+                ToolCall(
+                    name="Bash",
+                    tool_call_id=f"{command}-{i}",
+                    input_data=data,
+                    output=output,
+                    is_error=False,
+                    msg_index=start + i,
+                )
+                for i in range(3)
+            ]
+
+        session = SessionData(
+            session_id="s1",
+            tool_calls=calls("pytest", None, "p" * 4000, 0)
+            + calls("npm test", "/x/web", "n" * 400, 10),
+        )
+        loops = detect_loops([session])
+        pytest_loop = next(lp for lp in loops if not lp.cwd)
+        rec = self._rec("Run `pytest` only once, even after web edits.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == pytest_loop.wasted_tokens
+
+    def test_trailing_separator_does_not_split_a_loop(self):
+        calls = [
+            ToolCall(
+                name="Bash",
+                tool_call_id=str(i),
+                input_data={"command": "make", "cwd": cwd},
+                output="o" * 400,
+                is_error=False,
+                msg_index=i,
+            )
+            for i, cwd in enumerate(["/repo", "/repo/", "/repo"])
+        ]
+        loops = detect_loops([SessionData(session_id="s1", tool_calls=calls)])
+        assert [lp.count for lp in loops] == [3]
+
     def test_command_inside_a_longer_word_is_not_masked(self):
         # Masking "make" inside "makefile" would leave "file", naming /repo/file.
         loops = self._two_dir_loops("make", "/repo/file")
