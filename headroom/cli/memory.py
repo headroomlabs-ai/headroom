@@ -31,8 +31,6 @@ from ._utils.formatting import (
 from ._utils.parsers import parse_duration
 from .main import main
 
-_REINDEX_PAGE_SIZE = 1_000
-
 
 def _default_db_path() -> str:
     """Resolve the memory DB the proxy/install actually use.
@@ -1182,70 +1180,16 @@ def reindex_memories(ctx: click.Context, db_path: str) -> None:
     store = get_store(db_path)
 
     try:
-        # Page through the complete active store. A fixed cap is destructive:
-        # clearing FTS and rebuilding only the first N rows drops valid search
-        # coverage, while using the same truncated ID set for vector cleanup
-        # misclassifies later primary rows as orphans.
-        memories: list[Memory] = []
-        offset = 0
-        while True:
-            page = asyncio.run(
-                store.query(
-                    MemoryFilter(
-                        limit=_REINDEX_PAGE_SIZE,
-                        offset=offset,
-                        order_by="created_at",
-                        order_desc=False,
-                    )
-                )
-            )
-            if not page:
-                break
-            memories.extend(page)
-            offset += len(page)
-
         db = Path(db_path)
         ok = True
 
-        # --- FTS5: wipe and rebuild from primary store ---
+        # --- FTS5: atomically replace the index from the primary store ---
         from ..memory.adapters.fts5 import FTS5TextIndex
 
         # Construction initializes an absent optional FTS table. Cleanup
         # helpers, by contrast, intentionally treat an absent table as a no-op.
         fts = FTS5TextIndex(db_path=db_path)
-        try:
-            with sqlite3.connect(str(db)) as conn:
-                conn.execute("DELETE FROM memory_fts")
-                conn.commit()
-        except Exception as exc:
-            print_error(f"Failed to clear FTS5 index: {exc}")
-            sys.exit(1)
-
-        # Index a page at a time. One transaction per page instead of per record
-        # is ~100x faster, while still bounding how much the journal grows and
-        # how much a single failure can take with it. On a failed page, retry
-        # that page record by record so valid records still land and the broken
-        # one is still named -- the index was already cleared above, so a page
-        # that only rolled back would leave a silent hole in search coverage.
-        fts_indexed = 0
-        for start in range(0, len(memories), _REINDEX_PAGE_SIZE):
-            page = memories[start : start + _REINDEX_PAGE_SIZE]
-            try:
-                fts_indexed += asyncio.run(fts.index_batch_memories(page))
-                continue
-            except Exception as exc:
-                # Not a failure on its own: nothing from this page committed,
-                # and the per-record retry below still gets to index it. Exit
-                # status stays tied to whether records actually got indexed.
-                print_warning(f"FTS5: page rolled back ({exc}); retrying record by record")
-
-            for mem in page:
-                try:
-                    asyncio.run(fts.index_memory(mem))
-                    fts_indexed += 1
-                except Exception as exc:
-                    print_warning(f"FTS5: failed to index {mem.id[:8]}: {exc}")
-                    ok = False
+        fts_indexed = fts.rebuild_from_memory_store()
 
         # --- Vector: remove orphaned entries (requires sqlite-vec) ---
         vector_db = db.parent / f"{db.stem}_vectors.db"
@@ -1302,7 +1246,7 @@ def reindex_memories(ctx: click.Context, db_path: str) -> None:
                 vector_msg = f" (vector index cleanup failed: {exc})"
                 ok = False
 
-        msg = f"Re-indexed {fts_indexed}/{len(memories)} memories{vector_msg}."
+        msg = f"Re-indexed {fts_indexed}/{fts_indexed} memories{vector_msg}."
         if ok:
             print_success(msg)
         else:
