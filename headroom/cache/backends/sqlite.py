@@ -63,6 +63,7 @@ _MAX_REPORTED_UNREADABLE = 1000
 # hammering a still-broken path on every call.
 _REOPEN_BACKOFF_INITIAL = 1.0
 _REOPEN_BACKOFF_MAX = 60.0
+_IN_MEMORY_DB_PATH = Path(":memory:")
 
 
 class StoreUnavailableError(sqlite3.OperationalError):
@@ -73,18 +74,25 @@ class StoreUnavailableError(sqlite3.OperationalError):
     """
 
 
+def _anchor_db_path(path: str | Path) -> Path:
+    # Match SQLite's exact sentinel before pathlib removes a leading "./".
+    if os.fspath(path) == str(_IN_MEMORY_DB_PATH):
+        return _IN_MEMORY_DB_PATH
+    return Path(path).expanduser().absolute()
+
+
 def default_db_path() -> Path:
     """Resolve the database path (env override, else workspace root)."""
     env = os.environ.get("HEADROOM_CCR_SQLITE_PATH", "").strip()
     if env:
-        return Path(env).expanduser()
+        return _anchor_db_path(env)
     from ...paths import workspace_dir
 
-    return workspace_dir() / "ccr_store.db"
+    return (workspace_dir() / "ccr_store.db").absolute()
 
 
 class SQLiteBackend:
-    """Thread-safe SQLite storage backend (WAL mode).
+    """Thread-safe SQLite storage backend (WAL for file-backed databases).
 
     Entries are serialized as one JSON blob per row; ``created_at`` and
     ``ttl`` are duplicated into columns so expired rows can be purged
@@ -99,14 +107,16 @@ class SQLiteBackend:
     """
 
     def __init__(self, db_path: str | Path | None = None) -> None:
-        self._path = Path(db_path).expanduser() if db_path else default_db_path()
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path = _anchor_db_path(db_path) if db_path else default_db_path()
+        if self._path != _IN_MEMORY_DB_PATH:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._last_purge = 0.0
         self._unreadable_warned = WarnOnce(
             _MAX_REPORTED_UNREADABLE, "unreadable CCR SQLite entries"
         )
         self._conn: sqlite3.Connection | None = self._open()
+        self._closed = False
         self._reopen_backoff = _REOPEN_BACKOFF_INITIAL
         self._next_reopen_at = 0.0
 
@@ -125,7 +135,9 @@ class SQLiteBackend:
         ensure_private_file(path, what="CCR store")
 
     def _open(self) -> sqlite3.Connection:
-        self._ensure_private(self._path)
+        file_backed = self._path != _IN_MEMORY_DB_PATH
+        if file_backed:
+            self._ensure_private(self._path)
         conn = sqlite3.connect(self._path, check_same_thread=False)
         # Wait for competing writers instead of failing with SQLITE_BUSY —
         # multiple proxy workers share this file, and writes are frequent
@@ -145,13 +157,14 @@ class SQLiteBackend:
         conn.commit()
         # Originals can contain sensitive tool output (file contents,
         # command output) — keep the database private to the user.
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(self._path) + suffix)
-            if p.exists():
-                try:
-                    p.chmod(0o600)
-                except OSError:
-                    pass
+        if file_backed:
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(str(self._path) + suffix)
+                if p.exists():
+                    try:
+                        p.chmod(0o600)
+                    except OSError:
+                        pass
         return conn
 
     def _connection(self) -> sqlite3.Connection:
@@ -161,6 +174,8 @@ class SQLiteBackend:
         store is down: reads degrade to a miss and ``set()`` returns ``False``
         to the producer.
         """
+        if self._closed:
+            raise StoreUnavailableError(f"CCR SQLite store {self._path} is closed")
         if self._conn is not None:
             return self._conn
         now = time.monotonic()
@@ -175,6 +190,14 @@ class SQLiteBackend:
         self._next_reopen_at = 0.0
         logger.warning("CCR SQLite store %s reopened; storage is available again.", self._path)
         return self._conn
+
+    def close(self) -> None:
+        """Release this instance's handle without changing the stored entries."""
+        with self._lock:
+            self._closed = True
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _schedule_reopen(self, now: float) -> None:
         self._next_reopen_at = now + self._reopen_backoff
@@ -196,6 +219,9 @@ class SQLiteBackend:
     def _handle_db_error(self, error: sqlite3.DatabaseError, op: str) -> None:
         """Corruption → fail closed (loud). Anything else (busy/locked/io) →
         log and treat the operation as a miss; never destroy data."""
+        if self._closed:
+            logger.debug("CCR SQLite %s skipped: store is closed", op)
+            return
         if isinstance(error, StoreUnavailableError):
             logger.warning(
                 "CCR SQLite %s skipped: %s (nothing was read or persisted; "
@@ -479,10 +505,12 @@ class SQLiteBackend:
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "stats")
                 count_row = (0,)
-        try:
-            bytes_used = self._path.stat().st_size
-        except OSError:
-            bytes_used = 0
+        bytes_used = 0
+        if self._path != _IN_MEMORY_DB_PATH:
+            try:
+                bytes_used = self._path.stat().st_size
+            except OSError:
+                pass
         return {
             "backend_type": "sqlite",
             "entry_count": int(count_row[0]),
