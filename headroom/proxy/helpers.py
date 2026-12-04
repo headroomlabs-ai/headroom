@@ -338,7 +338,13 @@ def client_context_limit(headers: Any) -> int | None:
     value = str(raw).strip()
     if not value.isascii() or not value.isdigit():
         return None
-    limit = int(value)
+    # Bound the length before int(): Python refuses to convert a decimal
+    # string past its digit limit (4,300 by default) and the ValueError would
+    # fail the request instead of ignoring the header.
+    significant = value.lstrip("0")
+    if len(significant) > len(str(_MAX_CLIENT_CONTEXT_LIMIT)):
+        return None
+    limit = int(significant or "0")
     if not _MIN_CLIENT_CONTEXT_LIMIT <= limit <= _MAX_CLIENT_CONTEXT_LIMIT:
         return None
     return limit

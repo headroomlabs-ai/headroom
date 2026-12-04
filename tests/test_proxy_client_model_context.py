@@ -45,6 +45,10 @@ ALIAS = "minimax-m3.1-flash-free"
         ("abc", None),
         ("", None),
         ("١٠٠٠٠٠٠", None),  # non-ASCII digits are not a header integer
+        ("0001000000", 1_000_000),
+        # Past Python's int() digit limit: ignored, not raised.
+        pytest.param("9" * 4301, None, id="4301-nines"),
+        pytest.param("0" * 5000 + "262144", 262_144, id="5000-leading-zeros"),
     ],
 )
 def test_client_context_limit_parses_only_bounded_decimal_integers(value, expected):
@@ -394,3 +398,17 @@ def test_messages_route_guards_against_the_declared_window(
     assert resp.status_code == 200, resp.text
     usage = _message_start_usage(resp.text) if stream else resp.json()["usage"]
     assert _reported(usage) == expected
+
+
+def test_oversized_declared_window_is_ignored_not_a_500(guard_proxy):
+    """A digit string past Python's int() conversion limit must not fail the request."""
+    import respx
+
+    with respx.mock:
+        respx.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(200, json=_guard_reply(1_000))
+        )
+        resp = _post_guarded(guard_proxy, stream=False, declared="9" * 4301)
+
+    assert resp.status_code == 200, resp.text
+    assert _reported(resp.json()["usage"]) == 1_000
