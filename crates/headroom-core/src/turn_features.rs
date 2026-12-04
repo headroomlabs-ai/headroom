@@ -1,0 +1,2271 @@
+//! Content-free features of one model request ("turn"), for telemetry.
+//!
+//! A turn is one model API call. Everything the beacon reports about a turn's
+//! request is computed here, from the request body alone. The Python proxy
+//! calls it through `headroom-py`; it lives in the core so the Rust proxy can
+//! measure the same thing with the same code when it reports turns too.
+//!
+//! The output type is the privacy boundary: [`TurnFeatures`] holds counts,
+//! token estimates and closed enums only. Two fields carry data derived from
+//! the body, a retrieval hash and a content digest; both exist so the caller
+//! can match one request against another in memory, and neither may be
+//! exported. Tool names never leave this module: [`ToolCategory::of`] maps a
+//! short list of built-in harness tools to a category and everything else to
+//! `Mcp` or `Other`.
+//!
+//! Parallelism needs no response parsing. A client re-sends the previous
+//! assistant message with every request, so the tool calls of the turn that
+//! produced this request's tool results are counted from the request.
+//!
+//! Token figures use [`EstimatingCounter`], the proxy's character-density
+//! fallback, not a real tokenizer: they are for composition shares, not bills.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::tokenizer::{EstimatingCounter, Tokenizer};
+
+/// The request wire format a body is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// Anthropic `/v1/messages` (also Bedrock and Vertex Claude bodies).
+    AnthropicMessages,
+    /// OpenAI `/v1/chat/completions`.
+    OpenAiChat,
+    /// OpenAI `/v1/responses`.
+    OpenAiResponses,
+}
+
+impl Dialect {
+    /// Parse the name the Python binding passes.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "anthropic" => Some(Self::AnthropicMessages),
+            "openai_chat" => Some(Self::OpenAiChat),
+            "openai_responses" => Some(Self::OpenAiResponses),
+            _ => None,
+        }
+    }
+
+    /// Characters per token for the estimator: the Claude calibration the
+    /// Python proxy uses for Anthropic, the generic one otherwise.
+    fn chars_per_token(self) -> f64 {
+        match self {
+            Self::AnthropicMessages => 3.5,
+            Self::OpenAiChat | Self::OpenAiResponses => 4.0,
+        }
+    }
+}
+
+/// Why a body could not be read.
+///
+/// The message says where the parser stopped, never what it found there: a
+/// parser's own message quotes the text it choked on, and that text is a
+/// request body.
+#[derive(Debug, thiserror::Error)]
+pub enum TurnFeaturesError {
+    #[error(
+        "request body could not be read ({:?} error at line {} column {})",
+        .0.classify(), .0.line(), .0.column()
+    )]
+    InvalidBody(#[from] serde_json::Error),
+}
+
+/// List elements and nested objects one body may hold. A real request has a
+/// few thousand messages and blocks; past this the body is not a request
+/// worth describing, and reading on would cost memory in proportion to its
+/// element count.
+pub const MAX_NODES: usize = 100_000;
+/// Retrieval calls read from the last assistant turn. The calls themselves
+/// are all counted in [`TurnFeatures::tool_calls`].
+pub const MAX_RETRIEVALS: usize = 64;
+/// New tool results described one by one. A turn with more is still counted
+/// in full by [`TurnFeatures::new_results`].
+pub const MAX_NEW_RESULTS: usize = 256;
+/// Distinct retrieval markers read from one tool result.
+pub const MAX_MARKERS_PER_RESULT: usize = 16;
+
+/// What kind of tool a call names. A closed set: the wire carries the
+/// discriminant, never the name. Append only, so stored indices keep their
+/// meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ToolCategory {
+    Other = 0,
+    Mcp = 1,
+    Retrieve = 2,
+    Read = 3,
+    Bash = 4,
+    Grep = 5,
+    Glob = 6,
+    Edit = 7,
+    Write = 8,
+    WebFetch = 9,
+    WebSearch = 10,
+    Task = 11,
+    Todo = 12,
+}
+
+/// Names the CCR retrieval tool goes by: the injected tool and the aliases a
+/// client gives the Headroom MCP server's copy. Mirrors
+/// `headroom/ccr/tool_calls.py`.
+const RETRIEVE_TOOL_NAMES: [&str; 4] = [
+    "headroom_retrieve",
+    "headroom_headroom_retrieve",
+    "mcp__headroom__headroom_retrieve",
+    "mcp_headroom_headroom_retrieve",
+];
+
+impl ToolCategory {
+    /// Number of categories, i.e. the length of a per-category count array.
+    pub const COUNT: usize = 13;
+
+    /// Category of a tool name. Built-in harness tools match exactly; any
+    /// other name is `Mcp` (by its `mcp_` prefix) or `Other`.
+    pub fn of(name: &str) -> Self {
+        if RETRIEVE_TOOL_NAMES
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+        {
+            return Self::Retrieve;
+        }
+        match name {
+            "Read" | "read" | "read_file" | "NotebookRead" => Self::Read,
+            "Bash" | "bash" | "BashOutput" | "KillShell" | "shell" | "local_shell"
+            | "shell_command" | "exec_command" => Self::Bash,
+            "Grep" | "grep" | "grep_files" => Self::Grep,
+            "Glob" | "glob" | "LS" | "list_dir" | "list_files" => Self::Glob,
+            "Edit"
+            | "edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "str_replace_based_edit_tool" => Self::Edit,
+            "Write" | "write" | "write_file" => Self::Write,
+            "WebFetch" | "web_fetch" => Self::WebFetch,
+            "WebSearch" | "web_search" => Self::WebSearch,
+            "Task" | "Agent" | "task" => Self::Task,
+            "TodoWrite" | "update_plan" => Self::Todo,
+            _ if name.starts_with("mcp_") => Self::Mcp,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Estimated tokens by what they are. Sums to the request's estimated size,
+/// less media, which is counted in blocks because it has no text to estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextTokens {
+    pub system: u64,
+    pub tool_defs: u64,
+    /// User and assistant prose.
+    pub text: u64,
+    /// Tool call names and arguments.
+    pub tool_use: u64,
+    /// Tool output, over the whole history.
+    pub tool_result: u64,
+    /// Visible thinking or reasoning-summary text.
+    pub thinking: u64,
+    /// Thinking signatures and encrypted reasoning: opaque payloads the client
+    /// must send back, priced by the provider at a rate this cannot see.
+    pub opaque: u64,
+    /// Images, documents and other parts with no text to estimate.
+    pub media_blocks: u32,
+}
+
+/// One tool result that arrived with this request, after the last assistant
+/// turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewToolResult {
+    pub tokens: u64,
+    /// Digest of the result's text, to tell whether a forwarded copy changed.
+    /// In-memory matching only; never export.
+    pub digest: u64,
+    /// Retrieval-marker hashes found in the text. In-memory matching only;
+    /// never export.
+    pub markers: Vec<String>,
+    /// Digest of the id of the call this result answers, 0 when it names
+    /// none. Pairs a result with its forwarded copy whatever order the two
+    /// bodies list them in. In-memory matching only; never export.
+    pub call: u64,
+}
+
+/// How long the request asks the provider to keep its prompt cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum CacheTtl {
+    /// The request marks no cache breakpoint.
+    #[default]
+    None = 0,
+    /// `5m`, which is also what a breakpoint without a `ttl` means.
+    FiveMinutes = 1,
+    /// `1h`.
+    OneHour = 2,
+    /// A value this version does not know.
+    Other = 3,
+}
+
+/// Features of one request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnFeatures {
+    /// `cache_control` markers in the request.
+    pub breakpoints: u32,
+    /// The longest lifetime any of them asks for: how long some of the prefix
+    /// stays cached. A request can keep its system prompt for an hour and its
+    /// history for five minutes; whether anything is read back follows the
+    /// hour. An unknown value counts as longest, since it cannot be compared.
+    pub cache_ttl: CacheTtl,
+    /// Digest of the system prompt's text, 0 when there is none. Tells
+    /// whether two requests share it. In-memory matching only; never export.
+    pub system_digest: u64,
+    /// Digest of the tool definitions, 0 when there are none. In-memory
+    /// matching only; never export.
+    pub tools_digest: u64,
+    /// The model the body names, empty when it names none. A router may
+    /// forward another than the client asked for, and a provider's cache is
+    /// per model. In-memory matching only; never export.
+    pub model: String,
+    pub messages: u32,
+    pub context: ContextTokens,
+    /// Position of the last assistant turn in the message list, if any.
+    pub assistant_index: Option<u32>,
+    /// Tool calls the client ran for the last assistant turn.
+    pub tool_calls: u32,
+    /// The same calls by [`ToolCategory`] discriminant.
+    pub tool_categories: [u32; ToolCategory::COUNT],
+    /// One entry per retrieval call in the last assistant turn, for at most
+    /// [`MAX_RETRIEVALS`]: the hash it asked for, or empty when none could be
+    /// read. In-memory matching only; never export.
+    pub retrievals: Vec<String>,
+    /// Tool results that arrived after the last assistant turn.
+    pub new_results: u32,
+    /// The first [`MAX_NEW_RESULTS`] of them.
+    pub new_tool_results: Vec<NewToolResult>,
+}
+
+/// How a tool result changed between the client's request and the forwarded
+/// one, judged from the two texts alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FoldKind {
+    /// Forwarded as it arrived.
+    Unchanged = 0,
+    /// Changed, and the forwarded text gained a retrieval marker.
+    Retrievable = 1,
+    /// Changed with no new marker: a reformat, a cleanup, or an unmarked cut.
+    Rewritten = 2,
+}
+
+/// One new tool result, before and after the proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldOutcome {
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub kind: FoldKind,
+    /// Marker hashes the forwarded text has and the client's did not.
+    /// In-memory matching only; never export.
+    pub new_markers: Vec<String>,
+}
+
+/// How many leading messages of a request get a history digest.
+pub const MAX_HISTORY_DIGESTS: usize = 4_096;
+
+/// A running digest of the conversation a request carries: entry `i` covers
+/// its messages `0..=i`, for at most [`MAX_HISTORY_DIGESTS`] of them.
+///
+/// It lets a caller that kept the last entry of one request tell whether the
+/// next request still starts with the same history, or rewrote it. Cache
+/// breakpoints are left out, since clients and proxies move them every turn,
+/// and so is formatting: the JSON values are hashed, not the bytes.
+///
+/// Empty for a body that cannot be read, that carries no list of messages,
+/// or that names a `previous_response_id` or a `conversation` in place of
+/// its history.
+/// In-memory matching only; never export.
+pub fn history_digests(body: &[u8]) -> Vec<u64> {
+    #[derive(Deserialize)]
+    struct History<'a> {
+        #[serde(borrow, default)]
+        messages: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        input: Option<&'a RawValue>,
+        // Either one means the provider holds the conversation and `input`
+        // is only what is new.
+        #[serde(default)]
+        previous_response_id: Option<IgnoredAny>,
+        #[serde(default)]
+        conversation: Option<IgnoredAny>,
+    }
+    let Ok(history) = serde_json::from_slice::<History<'_>>(body) else {
+        return Vec::new();
+    };
+    if history.previous_response_id.is_some() || history.conversation.is_some() {
+        return Vec::new();
+    }
+    let messages = match history.messages.or(history.input) {
+        Some(messages) if messages.get().starts_with('[') => messages.get(),
+        _ => return Vec::new(),
+    };
+    let mut reader = serde_json::Deserializer::from_str(messages);
+    reader.deserialize_seq(RunningDigests).unwrap_or_default()
+}
+
+/// Visits a list, giving the digest of everything up to and including each
+/// of its elements.
+struct RunningDigests;
+
+impl<'de> Visitor<'de> for RunningDigests {
+    type Value = Vec<u64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list of messages")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut digests = Vec::new();
+        while digests.len() < MAX_HISTORY_DIGESTS {
+            let message = HashJson(&mut hasher, Unhashed::OnBlock, None);
+            if seq.next_element_seed(message)?.is_none() {
+                return Ok(digests);
+            }
+            digests.push(hasher.clone().finish());
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(digests)
+    }
+}
+
+/// Where [`HashJson`] leaves a `cache_control` member out of the digest:
+/// only where the APIs define one. Anywhere else it is content, such as a
+/// tool argument that happens to have that name.
+#[derive(Clone, Copy, PartialEq)]
+enum Unhashed {
+    /// On the object being read, and nowhere inside it: a tool definition.
+    OnDefinition,
+    /// On the object being read, and on the blocks listed under its
+    /// `content` or `tool_calls`: a message, a content block, a tool call.
+    OnBlock,
+    /// On each object of the list being read: the blocks of a message.
+    OnBlocks,
+    Nowhere,
+}
+
+/// Feeds a JSON value to a hasher as it is read, allocating nothing. The
+/// digest does not depend on whitespace or on the order of an object's
+/// members, and leaves cache breakpoints out as [`Unhashed`] says. The flag,
+/// when given, is set once a breakpoint has been left out. Every kind of
+/// value is hashed under its own tag, so `null`, `false`, `0` and `""` differ.
+struct HashJson<'h>(
+    &'h mut std::hash::DefaultHasher,
+    Unhashed,
+    Option<&'h Cell<bool>>,
+);
+
+impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HashJson<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
+        (b'b', value).hash(self.0);
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
+        (b'i', value).hash(self.0);
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
+        (b'u', value).hash(self.0);
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
+        (b'f', value.to_bits()).hash(self.0);
+        Ok(())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<(), E> {
+        (b's', value).hash(self.0);
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        b'n'.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let inside = match self.1 {
+            Unhashed::OnBlocks => Unhashed::OnBlock,
+            _ => Unhashed::Nowhere,
+        };
+        b'['.hash(self.0);
+        while seq
+            .next_element_seed(HashJson(self.0, inside, self.2))?
+            .is_some()
+        {}
+        b']'.hash(self.0);
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let breakpoint_here = matches!(self.1, Unhashed::OnDefinition | Unhashed::OnBlock);
+        // Each member is hashed on its own and the digests added up, so the
+        // order the members were written in does not matter. Keys arrive
+        // decoded, so an escaped spelling of one is the same key.
+        let mut members = 0u64;
+        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
+            if breakpoint_here && key == "cache_control" {
+                map.next_value::<IgnoredAny>()?;
+                if let Some(seen) = self.2 {
+                    seen.set(true);
+                }
+                continue;
+            }
+            let inside = match (self.1, &*key) {
+                (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
+                _ => Unhashed::Nowhere,
+            };
+            let mut member = std::hash::DefaultHasher::new();
+            key.hash(&mut member);
+            map.next_value_seed(HashJson(&mut member, inside, self.2))?;
+            members = members.wrapping_add(member.finish());
+        }
+        b'{'.hash(self.0);
+        members.hash(self.0);
+        Ok(())
+    }
+}
+
+/// Pair the new tool results of the client's request with the forwarded ones.
+///
+/// A result that names a call no other result in its request names is paired
+/// with the forwarded one that answers the same call, so the order the two
+/// bodies list them in does not matter. The rest, which name no call or share
+/// one, are paired by position among themselves.
+///
+/// `None` when the two requests do not carry the same number of new results,
+/// or do not answer the same calls: there is no honest pairing then and the
+/// caller reports no fold.
+pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<Vec<FoldOutcome>> {
+    if inbound.new_results != outbound.new_results {
+        return None;
+    }
+    let (before, after) = (&inbound.new_tool_results, &outbound.new_tool_results);
+    let known = |results: &[NewToolResult]| {
+        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for one in results {
+            *seen.entry(one.call).or_default() += 1;
+        }
+        seen.into_iter()
+            .filter(|&(call, count)| call != 0 && count == 1)
+            .map(|(call, _)| call)
+            .collect::<std::collections::HashSet<u64>>()
+    };
+    let known_calls = known(before);
+    if known_calls != known(after) {
+        return None;
+    }
+    let by_call: std::collections::HashMap<u64, &NewToolResult> = after
+        .iter()
+        .filter(|one| known_calls.contains(&one.call))
+        .map(|one| (one.call, one))
+        .collect();
+    let mut unknown = after.iter().filter(|one| !known_calls.contains(&one.call));
+    let forwarded: Vec<&NewToolResult> = before
+        .iter()
+        .map(|one| match by_call.get(&one.call) {
+            Some(&same_call) => Some(same_call),
+            None => unknown.next(),
+        })
+        .collect::<Option<_>>()?;
+    let outcomes = before
+        .iter()
+        .zip(forwarded)
+        .map(|(before, after)| {
+            let new_markers: Vec<String> = after
+                .markers
+                .iter()
+                .filter(|hash| !before.markers.contains(hash))
+                .cloned()
+                .collect();
+            let kind = if before.digest == after.digest && before.tokens == after.tokens {
+                FoldKind::Unchanged
+            } else if new_markers.is_empty() {
+                FoldKind::Rewritten
+            } else {
+                FoldKind::Retrievable
+            };
+            FoldOutcome {
+                tokens_in: before.tokens,
+                tokens_out: after.tokens,
+                kind,
+                new_markers,
+            }
+        })
+        .collect();
+    Some(outcomes)
+}
+
+/// Read the features of one request body.
+pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeaturesError> {
+    NODES_LEFT.set(MAX_NODES);
+    let body: Body<'_> = serde_json::from_slice(body)?;
+    let mut walk = Walk {
+        counter: EstimatingCounter::new(dialect.chars_per_token()),
+        features: TurnFeatures::default(),
+        system: None,
+        system_open: true,
+    };
+    walk.features.model = body.model.as_deref().unwrap_or_default().to_string();
+    if let Some(tools) = body.tools.map(RawValue::get) {
+        // Sized as text: the definitions are not deserialized, unless one of
+        // them carries a cache breakpoint to count.
+        walk.features.context.tool_defs = walk.estimate(tools);
+        let (digest, marked) = tools_digest(tools);
+        walk.features.tools_digest = digest;
+        // Asked of the keys as read, not of the text: JSON may spell a key
+        // with escapes.
+        if marked {
+            // A list too large to read fails the turn, as a body too large
+            // does: a turn described without its breakpoints would be wrong.
+            let definitions: Content<'_> = serde_json::from_str(tools)?;
+            walk.breakpoints(&definitions);
+        }
+    }
+    match dialect {
+        Dialect::AnthropicMessages => {
+            walk.system_prompt(&body.system);
+            walk.anthropic(&body.messages);
+        }
+        Dialect::OpenAiChat => walk.openai_chat(&body.messages),
+        Dialect::OpenAiResponses => {
+            walk.system_prompt(&body.instructions);
+            walk.openai_responses(&body.input);
+        }
+    }
+    // Set on the request itself, the provider places the breakpoint on the
+    // last block.
+    if let Some(automatic) = body.cache_control.as_deref() {
+        walk.cache_control(automatic);
+    }
+    if let Some(hasher) = walk.system.take() {
+        walk.features.system_digest = hasher.finish().max(1);
+    }
+    Ok(walk.features)
+}
+
+// ------------------------------------------------------------------ parsing --
+//
+// One permissive node type covers a message, a content block, a Responses
+// item and a chat tool call: each is an object with some of the same optional
+// keys. Strings borrow from the body where they hold no escapes, and tool
+// definitions and call arguments stay raw, so a body is scanned rather than
+// rebuilt. A key of an unexpected JSON type reads as absent instead of failing
+// the body: telemetry must describe odd requests too.
+
+thread_local! {
+    /// What is left of [`MAX_NODES`] for the body being read on this thread.
+    /// Set by [`extract`], spent wherever a node is read: each list element,
+    /// and each object under a key.
+    static NODES_LEFT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Take one node from the budget, or fail the body.
+fn spend_node<E: serde::de::Error>() -> Result<(), E> {
+    let left = NODES_LEFT.get();
+    if left == 0 {
+        return Err(E::custom("more elements than MAX_NODES"));
+    }
+    NODES_LEFT.set(left - 1);
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+struct Body<'a> {
+    #[serde(borrow, default)]
+    system: Content<'a>,
+    #[serde(borrow, default)]
+    instructions: Content<'a>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    model: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    messages: Content<'a>,
+    #[serde(borrow, default)]
+    input: Content<'a>,
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    cache_control: Option<Box<Node<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct Node<'a> {
+    #[serde(rename = "type", borrow, default, deserialize_with = "lenient_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    signature: Option<Cow<'a, str>>,
+    /// `redacted_thinking` payload.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    data: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    encrypted_content: Option<Cow<'a, str>>,
+    /// A cache breakpoint on this block, tool or message.
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    cache_control: Option<Box<Node<'a>>>,
+    /// Inside `cache_control`: how long to keep the cache.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    ttl: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    content: Content<'a>,
+    /// Responses tool output.
+    #[serde(borrow, default)]
+    output: Content<'a>,
+    /// Responses reasoning summary.
+    #[serde(borrow, default)]
+    summary: Content<'a>,
+    /// Anthropic tool call arguments.
+    #[serde(borrow, default)]
+    input: Option<&'a RawValue>,
+    /// OpenAI tool call arguments, a JSON document inside a string.
+    #[serde(borrow, default)]
+    arguments: Option<&'a RawValue>,
+    /// The call a tool result answers, as each dialect names it.
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "lenient_str")]
+    call_id: Option<Cow<'a, str>>,
+    /// Responses built-in shell call: the command.
+    #[serde(borrow, default)]
+    action: Option<&'a RawValue>,
+    /// Responses built-in patch call: the diff.
+    #[serde(borrow, default)]
+    operation: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    tool_calls: Content<'a>,
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    function: Option<Box<Node<'a>>>,
+    /// Chat Completions before `tool_calls`: one call, on the message.
+    #[serde(borrow, default, deserialize_with = "lenient_node")]
+    function_call: Option<Box<Node<'a>>>,
+}
+
+/// A `content`-like value: a string, a list of nodes, or nothing usable.
+#[derive(Default)]
+enum Content<'a> {
+    #[default]
+    Empty,
+    Text(Cow<'a, str>),
+    Nodes(Vec<Node<'a>>),
+}
+
+impl<'a> Content<'a> {
+    fn nodes(&self) -> &[Node<'a>] {
+        match self {
+            Self::Nodes(nodes) => nodes,
+            _ => &[],
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Content<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for ContentVisitor<'a> {
+            type Value = Content<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string, a list of objects, or any other value")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(value)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut nodes = Vec::new();
+                while let Some(element) = seq.next_element::<Element<'a>>()? {
+                    spend_node::<A::Error>()?;
+                    if let Element::Node(node) = element {
+                        nodes.push(*node);
+                    }
+                }
+                Ok(Content::Nodes(nodes))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Content::Empty)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Content::Empty)
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor(PhantomData))
+    }
+}
+
+/// A list element: a node, a bare string (read as a text node), or skipped.
+enum Element<'a> {
+    Node(Box<Node<'a>>),
+    Skipped,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Element<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ElementVisitor<'a>(PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for ElementVisitor<'a> {
+            type Value = Element<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object, a string, or any other value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let node = Node::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Element::Node(Box::new(node)))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(text_element(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(text_element(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Element::Skipped)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Element::Skipped)
+            }
+        }
+
+        deserializer.deserialize_any(ElementVisitor(PhantomData))
+    }
+}
+
+fn text_element(text: Cow<'_, str>) -> Element<'_> {
+    Element::Node(Box::new(Node {
+        kind: Some(Cow::Borrowed("text")),
+        text: Some(text),
+        ..Node::default()
+    }))
+}
+
+/// A string, or `None` for a key holding anything else.
+fn lenient_str<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    Ok(match Content::deserialize(deserializer)? {
+        Content::Text(text) => Some(text),
+        _ => None,
+    })
+}
+
+/// An object, or `None` for a key holding anything else.
+fn lenient_node<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Node<'a>>>, D::Error> {
+    spend_node::<D::Error>()?;
+    Ok(match Element::deserialize(deserializer)? {
+        Element::Node(node) if node.kind.as_deref() != Some("text") => Some(node),
+        _ => None,
+    })
+}
+
+// ------------------------------------------------------------------ walking --
+
+/// Retrieval markers the compressors emit, each capturing its hash. Mirrors
+/// `CCRToolInjector._marker_patterns` in `headroom/ccr/tool_injection.py`.
+static MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"<<ccr:([a-f0-9]{12,24})\b",
+        r"|Retrieve (?:more|original): hash=([a-f0-9]{12,24})",
+        r"|\[[^\[\]\n]{0,200}?compressed[^\[\]\n]{0,200}?hash=([a-f0-9]{24})\]",
+    ))
+    .expect("marker pattern is a valid regex")
+});
+
+fn push_markers(text: &str, markers: &mut Vec<String>) {
+    if !text.contains("hash=") && !text.contains("<<ccr:") {
+        return;
+    }
+    for captures in MARKER_RE.captures_iter(text) {
+        if markers.len() >= MAX_MARKERS_PER_RESULT {
+            return;
+        }
+        let hash = captures
+            .iter()
+            .skip(1)
+            .flatten()
+            .next()
+            .map(|group| group.as_str());
+        if let Some(hash) = hash {
+            if !markers.iter().any(|known| known == hash) {
+                markers.push(hash.to_owned());
+            }
+        }
+    }
+}
+
+/// The hash a retrieval call asks for, read from its arguments.
+fn retrieval_hash(arguments: Option<&RawValue>) -> String {
+    #[derive(Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow, default, deserialize_with = "lenient_str")]
+        hash: Option<Cow<'a, str>>,
+    }
+
+    let Some(raw) = arguments.map(RawValue::get) else {
+        return String::new();
+    };
+    // OpenAI carries the arguments as a JSON document inside a string.
+    let unwrapped: Option<String> = if raw.starts_with('"') {
+        serde_json::from_str(raw).ok()
+    } else {
+        None
+    };
+    let document = unwrapped.as_deref().unwrap_or(raw);
+    let hash = serde_json::from_str::<Arguments<'_>>(document)
+        .ok()
+        .and_then(|arguments| arguments.hash.map(Cow::into_owned))
+        .unwrap_or_default();
+    let well_formed = (12..=24).contains(&hash.len())
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if well_formed {
+        hash
+    } else {
+        String::new()
+    }
+}
+
+const RESPONSES_CLIENT_CALLS: [&str; 6] = [
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "shell_call",
+    "apply_patch_call",
+    "computer_call",
+];
+
+struct Walk {
+    counter: EstimatingCounter,
+    features: TurnFeatures,
+    /// Running digest of the system prompt, once any of it has been seen.
+    system: Option<std::hash::DefaultHasher>,
+    /// No message other than a system one has been seen yet. Only the
+    /// system messages that lead the conversation are its system prompt: a
+    /// reminder injected later is history, and must not read as a new prompt.
+    system_open: bool,
+}
+
+/// Digest of the tool definitions, or 0 for none, and whether any of them
+/// carries a cache breakpoint. The digest is the same wherever a breakpoint
+/// sits on a definition and however the JSON is laid out.
+fn tools_digest(tools: &str) -> (u64, bool) {
+    struct Definitions<'m>(&'m Cell<bool>);
+
+    impl<'de> Visitor<'de> for Definitions<'_> {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a list of tool definitions")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
+            let mut hasher = std::hash::DefaultHasher::new();
+            let mut any = false;
+            while seq
+                .next_element_seed(HashJson(&mut hasher, Unhashed::OnDefinition, Some(self.0)))?
+                .is_some()
+            {
+                any = true;
+            }
+            Ok(if any { hasher.finish().max(1) } else { 0 })
+        }
+    }
+
+    let marked = Cell::new(false);
+    let mut reader = serde_json::Deserializer::from_str(tools);
+    let digest = reader
+        .deserialize_seq(Definitions(&marked))
+        .unwrap_or_else(|_| {
+            // Not a list: hashed as the text it is.
+            let mut hasher = std::hash::DefaultHasher::new();
+            tools.trim().hash(&mut hasher);
+            hasher.finish().max(1)
+        });
+    (digest, marked.get())
+}
+
+impl Walk {
+    /// Count the cache breakpoint on `node`, if it carries one.
+    fn breakpoint(&mut self, node: &Node<'_>) {
+        if let Some(control) = node.cache_control.as_deref() {
+            self.cache_control(control);
+        }
+    }
+
+    /// Count the cache breakpoints on the parts of `content`.
+    fn breakpoints(&mut self, content: &Content<'_>) {
+        for part in content.nodes() {
+            self.breakpoint(part);
+        }
+    }
+
+    fn cache_control(&mut self, control: &Node<'_>) {
+        self.features.breakpoints += 1;
+        let asked = match control.ttl.as_deref() {
+            None | Some("5m") => CacheTtl::FiveMinutes,
+            Some("1h") => CacheTtl::OneHour,
+            Some(_) => CacheTtl::Other,
+        };
+        self.features.cache_ttl = self.features.cache_ttl.max(asked);
+    }
+
+    /// Record system-prompt content: its tokens, its digest, its breakpoints.
+    fn system_prompt(&mut self, content: &Content<'_>) {
+        self.features.context.system += self.content_text_tokens(content);
+        let texts: Vec<&str> = match content {
+            Content::Empty => Vec::new(),
+            Content::Text(text) => vec![text],
+            Content::Nodes(nodes) => {
+                self.breakpoints(content);
+                nodes
+                    .iter()
+                    .filter_map(|node| node.text.as_deref())
+                    .collect()
+            }
+        };
+        if self.system_open && !texts.is_empty() {
+            let hasher = self
+                .system
+                .get_or_insert_with(std::hash::DefaultHasher::new);
+            texts.iter().for_each(|text| text.hash(hasher));
+        }
+    }
+
+    fn estimate(&self, text: &str) -> u64 {
+        if text.is_empty() {
+            return 0;
+        }
+        // ASCII has no dense-script characters and one byte per character, so
+        // the estimator's answer is a division; skip its two decoding passes.
+        if text.is_ascii() {
+            let tokens = (text.len() as f64 / self.counter.chars_per_token() + 0.5) as u64;
+            return tokens.max(1);
+        }
+        self.counter.count_text(text) as u64
+    }
+
+    fn estimate_opt(&self, text: &Option<Cow<'_, str>>) -> u64 {
+        text.as_deref().map_or(0, |text| self.estimate(text))
+    }
+
+    fn estimate_raw(&self, raw: Option<&RawValue>) -> u64 {
+        raw.map_or(0, |raw| self.estimate(raw.get()))
+    }
+
+    /// Tokens of the text in a string or in the text parts of a list.
+    fn content_text_tokens(&self, content: &Content<'_>) -> u64 {
+        match content {
+            Content::Empty => 0,
+            Content::Text(text) => self.estimate(text),
+            Content::Nodes(nodes) => nodes.iter().map(|node| self.estimate_opt(&node.text)).sum(),
+        }
+    }
+
+    fn count_media(&mut self, content: &Content<'_>) {
+        let media = content
+            .nodes()
+            .iter()
+            .filter(|node| node.text.is_none() && node.kind.is_some())
+            .count();
+        self.features.context.media_blocks += media as u32;
+    }
+
+    /// Record one tool output: its tokens everywhere, and its identity when
+    /// it arrived after the last assistant turn.
+    fn tool_result(&mut self, content: &Content<'_>, call: &Option<Cow<'_, str>>, is_new: bool) {
+        let tokens = self.content_text_tokens(content);
+        self.features.context.tool_result += tokens;
+        self.count_media(content);
+        if !is_new {
+            return;
+        }
+        self.features.new_results += 1;
+        if self.features.new_tool_results.len() >= MAX_NEW_RESULTS {
+            return;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        let mut markers = Vec::new();
+        match content {
+            Content::Empty => {}
+            Content::Text(text) => {
+                text.hash(&mut hasher);
+                push_markers(text, &mut markers);
+            }
+            Content::Nodes(nodes) => {
+                for text in nodes.iter().filter_map(|node| node.text.as_deref()) {
+                    text.hash(&mut hasher);
+                    push_markers(text, &mut markers);
+                }
+            }
+        }
+        self.features.new_tool_results.push(NewToolResult {
+            tokens,
+            digest: hasher.finish(),
+            markers,
+            call: call.as_deref().map_or(0, |id| {
+                let mut hasher = std::hash::DefaultHasher::new();
+                id.hash(&mut hasher);
+                hasher.finish().max(1)
+            }),
+        });
+    }
+
+    /// Record one tool call: its tokens everywhere, and its category when the
+    /// client ran it for the last assistant turn.
+    fn tool_call(&mut self, name: Option<&str>, arguments: Option<&RawValue>, in_last_turn: bool) {
+        self.features.context.tool_use +=
+            name.map_or(0, |name| self.estimate(name)) + self.estimate_raw(arguments);
+        if !in_last_turn {
+            return;
+        }
+        let category = ToolCategory::of(name.unwrap_or_default());
+        self.features.tool_calls += 1;
+        self.features.tool_categories[category as usize] += 1;
+        if category == ToolCategory::Retrieve && self.features.retrievals.len() < MAX_RETRIEVALS {
+            self.features.retrievals.push(retrieval_hash(arguments));
+        }
+    }
+
+    fn anthropic(&mut self, messages: &Content<'_>) {
+        let messages = messages.nodes();
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message.role.as_deref() == Some("assistant"));
+        self.features.messages = messages.len() as u32;
+        self.features.assistant_index = last_assistant.map(|index| index as u32);
+        for (index, message) in messages.iter().enumerate() {
+            let in_last_turn = Some(index) == last_assistant;
+            let after_last_turn = last_assistant.is_some_and(|last| index > last);
+            let blocks = match &message.content {
+                Content::Nodes(blocks) => blocks,
+                other => {
+                    self.features.context.text += self.content_text_tokens(other);
+                    continue;
+                }
+            };
+            for block in blocks {
+                self.breakpoint(block);
+                match block.kind.as_deref().unwrap_or_default() {
+                    "tool_use" => {
+                        self.tool_call(block.name.as_deref(), block.input, in_last_turn);
+                    }
+                    "tool_result" => {
+                        self.breakpoints(&block.content);
+                        self.tool_result(&block.content, &block.tool_use_id, after_last_turn);
+                    }
+                    "thinking" | "redacted_thinking" => {
+                        self.features.context.thinking += self.estimate_opt(&block.thinking);
+                        self.features.context.opaque +=
+                            self.estimate_opt(&block.signature) + self.estimate_opt(&block.data);
+                    }
+                    "image" | "document" => self.features.context.media_blocks += 1,
+                    // Tools the provider runs itself: context, not a client call.
+                    kind if kind.ends_with("_tool_use") => {
+                        self.tool_call(block.name.as_deref(), block.input, false);
+                    }
+                    kind if kind.ends_with("_tool_result") => {
+                        self.features.context.tool_result +=
+                            self.content_text_tokens(&block.content);
+                    }
+                    _ => self.features.context.text += self.estimate_opt(&block.text),
+                }
+            }
+        }
+    }
+
+    fn openai_chat(&mut self, messages: &Content<'_>) {
+        let messages = messages.nodes();
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message.role.as_deref() == Some("assistant"));
+        self.features.messages = messages.len() as u32;
+        self.features.assistant_index = last_assistant.map(|index| index as u32);
+        for (index, message) in messages.iter().enumerate() {
+            let in_last_turn = Some(index) == last_assistant;
+            let after_last_turn = last_assistant.is_some_and(|last| index > last);
+            let role = message.role.as_deref().unwrap_or_default();
+            self.system_open &= matches!(role, "system" | "developer");
+            // Gateways that speak Chat Completions to a caching provider
+            // carry its breakpoints on messages of any role, on their parts
+            // and on tool-call entries.
+            self.breakpoint(message);
+            for call in message.tool_calls.nodes() {
+                self.breakpoint(call);
+            }
+            match role {
+                "system" | "developer" => self.system_prompt(&message.content),
+                "tool" | "function" => {
+                    self.breakpoints(&message.content);
+                    self.tool_result(&message.content, &message.tool_call_id, after_last_turn);
+                }
+                _ => {
+                    self.breakpoints(&message.content);
+                    self.features.context.text += self.content_text_tokens(&message.content);
+                    self.count_media(&message.content);
+                    let calls = message.tool_calls.nodes().iter();
+                    let functions = calls.map(|call| call.function.as_deref());
+                    for function in functions.chain(message.function_call.as_deref().map(Some)) {
+                        self.tool_call(
+                            function.and_then(|function| function.name.as_deref()),
+                            function.and_then(|function| function.arguments),
+                            in_last_turn,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn openai_responses(&mut self, input: &Content<'_>) {
+        let items = match input {
+            Content::Nodes(items) => items,
+            other => {
+                self.features.context.text += self.content_text_tokens(other);
+                self.features.messages = u32::from(matches!(other, Content::Text(_)));
+                return;
+            }
+        };
+        self.features.messages = items.len() as u32;
+        let is_output = |item: &Node<'_>| {
+            item.kind
+                .as_deref()
+                .is_some_and(|kind| kind.ends_with("_output"))
+        };
+        let is_model_item = |item: &Node<'_>| {
+            let kind = item.kind.as_deref().unwrap_or("message");
+            kind == "reasoning"
+                || kind.ends_with("_call")
+                || (kind == "message" && item.role.as_deref() == Some("assistant"))
+        };
+        // The last model turn is the last run of model items, and the outputs
+        // after it are new, whether or not a user message follows them. A
+        // request that carries no model item continues a stored response:
+        // everything in it is new.
+        let outputs_start = items
+            .iter()
+            .rposition(is_model_item)
+            .map_or(0, |last| last + 1);
+        let turn_start = outputs_start
+            - items[..outputs_start]
+                .iter()
+                .rev()
+                .take_while(|item| is_model_item(item))
+                .count();
+        if turn_start < outputs_start {
+            self.features.assistant_index = Some(turn_start as u32);
+        }
+        for (index, item) in items.iter().enumerate() {
+            let kind = item.kind.as_deref().unwrap_or("message");
+            self.system_open &= matches!(item.role.as_deref(), Some("system" | "developer"));
+            if is_output(item) {
+                self.tool_result(&item.output, &item.call_id, index >= outputs_start);
+            } else if kind.ends_with("_call") {
+                let client_ran = RESPONSES_CLIENT_CALLS.contains(&kind);
+                let in_last_turn = client_ran && (turn_start..outputs_start).contains(&index);
+                // The built-in shell and patch calls carry no name: their
+                // item type is the tool.
+                let name = item.name.as_deref().or(match kind {
+                    "local_shell_call" | "shell_call" => Some("shell"),
+                    "apply_patch_call" => Some("apply_patch"),
+                    _ => None,
+                });
+                let arguments = item.arguments.or(item.input);
+                self.tool_call(
+                    name,
+                    arguments.or(item.action).or(item.operation),
+                    in_last_turn,
+                );
+            } else if kind == "reasoning" || kind == "compaction" {
+                self.features.context.thinking += self.content_text_tokens(&item.summary);
+                self.features.context.opaque += self.estimate_opt(&item.encrypted_content);
+            } else if matches!(item.role.as_deref(), Some("system" | "developer")) {
+                self.system_prompt(&item.content);
+            } else {
+                self.features.context.text += self.content_text_tokens(&item.content);
+                self.count_media(&item.content);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn features(body: serde_json::Value, dialect: Dialect) -> TurnFeatures {
+        extract(body.to_string().as_bytes(), dialect).expect("body parses")
+    }
+
+    fn anthropic_tool_turn() -> serde_json::Value {
+        json!({
+            "model": "claude-test",
+            "system": [{"type": "text", "text": "You are a careful assistant."}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}, {"name": "Bash"}],
+            "metadata": {"user_id": "user_canary"},
+            "messages": [
+                {"role": "user", "content": "find the bug"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "look at the file", "signature": "c2ln"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "/src/a.py"}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls -la"}},
+                    {"type": "tool_use", "id": "toolu_3", "name": "mcp__jira__get_issue", "input": {}},
+                    {"type": "tool_use", "id": "toolu_4", "name": "secret_internal_tool", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "line one\nline two"},
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                        {"type": "text", "text": "total 0"},
+                        {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+                    ]},
+                    {"type": "tool_result", "tool_use_id": "toolu_3", "content": "issue body"},
+                    {"type": "tool_result", "tool_use_id": "toolu_4", "content": "ok"},
+                ]},
+            ],
+        })
+    }
+
+    #[test]
+    fn anthropic_counts_the_tool_calls_of_the_resent_assistant_turn() {
+        let found = features(anthropic_tool_turn(), Dialect::AnthropicMessages);
+
+        assert_eq!(found.messages, 3);
+        assert_eq!(found.assistant_index, Some(1));
+        assert_eq!(found.tool_calls, 4);
+        assert_eq!(found.tool_categories[ToolCategory::Read as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Mcp as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Other as usize], 1);
+        assert_eq!(found.new_results, 4);
+        assert_eq!(found.new_tool_results.len(), 4);
+        assert_eq!(found.context.media_blocks, 1);
+        assert!(found.context.system > 0);
+        assert!(found.context.tool_defs > 0);
+        assert!(found.context.thinking > 0);
+        assert!(found.context.opaque > 0);
+        assert!(found.context.tool_use > 0);
+        assert!(found.context.tool_result > 0);
+        assert!(found.retrievals.is_empty());
+    }
+
+    #[test]
+    fn a_new_user_prompt_has_no_tool_turn() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                {"role": "user", "content": "next question"},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.tool_calls, 0);
+        assert!(found.new_tool_results.is_empty());
+        assert_eq!(found.assistant_index, Some(1));
+    }
+
+    #[test]
+    fn a_retrieval_riding_with_another_call_is_reported_with_its_hash() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "mcp__headroom__headroom_retrieve",
+                     "input": {"hash": "0123456789abcdef01234567"}},
+                    {"type": "tool_use", "id": "b", "name": "Grep", "input": {"pattern": "x"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "original rows"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "match"},
+                ]},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(
+            found.retrievals,
+            vec!["0123456789abcdef01234567".to_string()]
+        );
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Retrieve as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Grep as usize], 1);
+    }
+
+    #[test]
+    fn a_retrieval_with_an_unreadable_hash_is_still_counted() {
+        let found = features(
+            json!({"messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "headroom_retrieve",
+                     "input": {"hash": "../../etc/passwd"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "miss"},
+                ]},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.retrievals, vec![String::new()]);
+    }
+
+    #[test]
+    fn every_marker_shape_yields_its_hash_once() {
+        let mut markers = Vec::new();
+        push_markers(
+            concat!(
+                "rows <<ccr:aaaaaaaaaaaa 40_rows_offloaded>> ",
+                "[100 items compressed to 10. Retrieve more: hash=bbbbbbbbbbbbbbbbbbbbbbbb] ",
+                "[Read content stale. Retrieve original: hash=cccccccccccc] ",
+                "[5 lines compressed. hash=dddddddddddddddddddddddd] ",
+                "again <<ccr:aaaaaaaaaaaa,blob,12>>",
+            ),
+            &mut markers,
+        );
+
+        assert_eq!(
+            markers,
+            vec![
+                "aaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbb",
+                "cccccccccccc",
+                "dddddddddddddddddddddddd",
+            ]
+        );
+    }
+
+    #[test]
+    fn fold_outcomes_classify_each_new_result_by_how_it_changed() {
+        let client = anthropic_tool_turn();
+        let mut forwarded = client.clone();
+        let results = forwarded["messages"][2]["content"]
+            .as_array_mut()
+            .expect("tool results");
+        results[0]["content"] = json!("line one <<ccr:abcdefabcdef 1_rows_offloaded>>");
+        results[2]["content"] = json!("issue");
+        let inbound = features(client, Dialect::AnthropicMessages);
+        let outbound = features(forwarded, Dialect::AnthropicMessages);
+
+        let outcomes = fold_outcomes(&inbound, &outbound).expect("same number of results");
+
+        let kinds: Vec<FoldKind> = outcomes.iter().map(|outcome| outcome.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                FoldKind::Retrievable,
+                FoldKind::Unchanged,
+                FoldKind::Rewritten,
+                FoldKind::Unchanged,
+            ]
+        );
+        assert_eq!(outcomes[0].new_markers, vec!["abcdefabcdef".to_string()]);
+        assert!(outcomes[2].tokens_out <= outcomes[2].tokens_in);
+    }
+
+    #[test]
+    fn fold_outcomes_refuse_to_pair_requests_with_different_result_counts() {
+        let inbound = features(anthropic_tool_turn(), Dialect::AnthropicMessages);
+        let outbound = features(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(fold_outcomes(&inbound, &outbound), None);
+    }
+
+    #[test]
+    fn openai_chat_reads_tool_calls_and_tool_messages() {
+        let found = features(
+            json!({
+                "tools": [{"type": "function", "function": {"name": "shell"}}],
+                "messages": [
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": [{"type": "text", "text": "list files"},
+                                                 {"type": "image_url", "image_url": {"url": "data:x"}}]},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function",
+                         "function": {"name": "shell", "arguments": "{\"command\":[\"ls\"]}"}},
+                        {"id": "c2", "type": "function",
+                         "function": {"name": "headroom_retrieve",
+                                      "arguments": "{\"hash\":\"0123456789ab\"}"}},
+                    ]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "a.txt"},
+                    {"role": "tool", "tool_call_id": "c2", "content": "rows"},
+                ],
+            }),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.retrievals, vec!["0123456789ab".to_string()]);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.context.media_blocks, 1);
+        assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn openai_responses_reads_the_last_model_turn_and_its_outputs() {
+        let found = features(
+            json!({
+                "instructions": "be brief",
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "run both"}]},
+                    {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan"}],
+                     "encrypted_content": "b3BhcXVl"},
+                    {"type": "function_call", "name": "shell", "call_id": "c1",
+                     "arguments": "{\"command\":[\"ls\"]}"},
+                    // The built-in patch tool: its item carries no name.
+                    {"type": "apply_patch_call", "call_id": "c2", "operation": {"type": "update_file"}},
+                    {"type": "web_search_call", "id": "ws1"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+                    {"type": "apply_patch_call_output", "call_id": "c2", "output": "done"},
+                ],
+            }),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.tool_calls, 2);
+        assert_eq!(found.tool_categories[ToolCategory::Bash as usize], 1);
+        assert_eq!(found.tool_categories[ToolCategory::Edit as usize], 1);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.assistant_index, Some(1));
+        assert!(found.context.thinking > 0);
+        assert!(found.context.opaque > 0);
+        assert!(found.context.system > 0);
+    }
+
+    #[test]
+    fn a_responses_request_ending_in_a_user_message_still_finds_the_model_turn() {
+        let found = features(
+            json!({"input": [
+                {"role": "user", "content": "run it"},
+                {"type": "function_call", "name": "shell", "call_id": "c1", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+                {"role": "user", "content": "and now explain"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.assistant_index, Some(1));
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.new_results, 1);
+    }
+
+    #[test]
+    fn responses_native_calls_and_compaction_count_their_payloads() {
+        let tokens = |item: serde_json::Value| {
+            features(json!({"input": [item]}), Dialect::OpenAiResponses).context
+        };
+        let command = "cargo test --workspace --no-fail-fast -- --nocapture ".repeat(20);
+        let bare = tokens(json!({"type": "local_shell_call", "call_id": "c1"}));
+        let shell = tokens(json!({"type": "local_shell_call", "call_id": "c1",
+                                  "action": {"type": "exec", "command": [command]}}));
+        let patch = tokens(json!({"type": "apply_patch_call", "call_id": "c1",
+                                  "operation": {"type": "update_file", "diff": command}}));
+        let compaction = tokens(json!({"type": "compaction", "encrypted_content": command}));
+
+        assert!(shell.tool_use > bare.tool_use + 100);
+        assert!(patch.tool_use > 100);
+        assert!(compaction.opaque > 100);
+    }
+
+    #[test]
+    fn a_legacy_chat_function_call_is_a_tool_call() {
+        let found = features(
+            json!({"messages": [
+                {"role": "user", "content": "fetch it"},
+                {"role": "assistant", "content": null, "function_call": {
+                    "name": "headroom_retrieve", "arguments": "{\"hash\":\"0123456789ab\"}"}},
+                {"role": "function", "name": "headroom_retrieve", "content": "rows"},
+            ]}),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.retrievals, vec!["0123456789ab".to_string()]);
+        assert_eq!(found.new_results, 1);
+    }
+
+    #[test]
+    fn tool_arguments_nested_past_the_parser_depth_limit_do_not_cost_the_turn() {
+        // Arguments are skipped, not parsed, so their depth is not the
+        // reader's concern, for an ordinary call or a retrieval.
+        let deep = format!("{}1{}", "[".repeat(5_000), "]".repeat(5_000));
+        for name in ["Read", "headroom_retrieve"] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"assistant","content":[{{"type":"tool_use","name":"{name}","input":{deep}}}]}}]}}"#
+            );
+            let found = extract(body.as_bytes(), Dialect::AnthropicMessages).expect("body reads");
+            assert_eq!(found.tool_calls, 1);
+        }
+    }
+
+    #[test]
+    fn responses_outputs_without_their_calls_still_count_as_new_results() {
+        let found = features(
+            json!({"previous_response_id": "resp_1", "input": [
+                {"type": "function_call_output", "call_id": "c1", "output": "a"},
+                {"type": "function_call_output", "call_id": "c2", "output": "b"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.tool_calls, 0);
+        assert_eq!(found.new_tool_results.len(), 2);
+        assert_eq!(found.assistant_index, None);
+    }
+
+    #[test]
+    fn a_stored_response_continuation_counts_outputs_sent_before_user_text() {
+        let found = features(
+            json!({"previous_response_id": "resp_1", "input": [
+                {"type": "function_call_output", "call_id": "c1", "output": "a"},
+                {"role": "user", "content": "and also check the logs"},
+            ]}),
+            Dialect::OpenAiResponses,
+        );
+
+        assert_eq!(found.new_results, 1);
+        assert_eq!(found.assistant_index, None);
+    }
+
+    #[test]
+    fn cache_breakpoints_are_counted_and_the_longest_sets_the_lifetime() {
+        let body = |history_ttl: serde_json::Value| {
+            json!({
+                "tools": [{"name": "Read"}, {"name": "Bash", "cache_control": {"type": "ephemeral"}}],
+                "system": [{"type": "text", "text": "rules", "cache_control": history_ttl.clone()}],
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}},
+                ]}],
+            })
+        };
+        let hour = features(
+            body(json!({"type": "ephemeral", "ttl": "1h"})),
+            Dialect::AnthropicMessages,
+        );
+        let default = features(
+            body(json!({"type": "ephemeral"})),
+            Dialect::AnthropicMessages,
+        );
+        let unknown = features(
+            body(json!({"type": "ephemeral", "ttl": "6h"})),
+            Dialect::AnthropicMessages,
+        );
+        let none = features(
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+        let automatic = features(
+            json!({"cache_control": {"type": "ephemeral", "ttl": "1h"},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!((hour.breakpoints, hour.cache_ttl), (3, CacheTtl::OneHour));
+        assert_eq!(default.cache_ttl, CacheTtl::FiveMinutes);
+        assert_eq!(unknown.cache_ttl, CacheTtl::Other);
+        assert_eq!((none.breakpoints, none.cache_ttl), (0, CacheTtl::None));
+        assert_eq!(
+            (automatic.breakpoints, automatic.cache_ttl),
+            (1, CacheTtl::OneHour)
+        );
+    }
+
+    #[test]
+    fn the_system_and_tools_digests_say_which_part_two_requests_share() {
+        let request = |system: &str, tool: &str, prompt: &str| {
+            features(
+                json!({"system": system, "tools": [{"name": tool}],
+                       "messages": [{"role": "user", "content": prompt}]}),
+                Dialect::AnthropicMessages,
+            )
+        };
+        let first = request("rules", "Read", "one");
+        let other_prompt = request("rules", "Read", "two");
+        let other_system = request("other rules", "Read", "one");
+        let other_tools = request("rules", "Bash", "one");
+        let bare = features(json!({"messages": []}), Dialect::AnthropicMessages);
+
+        assert_eq!(first.system_digest, other_prompt.system_digest);
+        assert_eq!(first.tools_digest, other_prompt.tools_digest);
+        assert_ne!(first.system_digest, other_system.system_digest);
+        assert_eq!(first.tools_digest, other_system.tools_digest);
+        assert_ne!(first.tools_digest, other_tools.tools_digest);
+        assert_eq!((bare.system_digest, bare.tools_digest), (0, 0));
+
+        let chat = |system: &str| {
+            features(
+                json!({"messages": [{"role": "system", "content": system},
+                                    {"role": "user", "content": "hi"}]}),
+                Dialect::OpenAiChat,
+            )
+            .system_digest
+        };
+        assert_eq!(chat("rules"), chat("rules"));
+        assert_ne!(chat("rules"), chat("other rules"));
+    }
+
+    #[test]
+    fn a_system_message_in_the_middle_of_the_history_is_not_the_system_prompt() {
+        let reminder = json!({"role": "system", "content": "reminder: be brief"});
+        let digest = |dialect: Dialect, key: &str, later: &[serde_json::Value]| {
+            let mut messages = vec![
+                json!({"role": "system", "content": "rules"}),
+                json!({"role": "developer", "content": "more rules"}),
+                json!({"role": "user", "content": "hi"}),
+            ];
+            messages.extend_from_slice(later);
+            features(json!({ key: messages }), dialect).system_digest
+        };
+        for (dialect, key) in [
+            (Dialect::OpenAiChat, "messages"),
+            (Dialect::OpenAiResponses, "input"),
+        ] {
+            let plain = digest(dialect, key, &[]);
+            assert_ne!(plain, 0);
+            assert_eq!(plain, digest(dialect, key, std::slice::from_ref(&reminder)));
+        }
+        let lead = features(
+            json!({"messages": [{"role": "system", "content": "rules"}, reminder,
+                                {"role": "user", "content": "hi"}]}),
+            Dialect::OpenAiChat,
+        );
+        assert_ne!(
+            lead.system_digest,
+            digest(Dialect::OpenAiChat, "messages", &[])
+        );
+        assert!(lead.context.system > 0);
+    }
+
+    #[test]
+    fn a_history_digest_survives_a_moved_breakpoint_and_not_a_rewrite() {
+        let digests = |messages: serde_json::Value| {
+            history_digests(&serde_json::to_vec(&json!({ "messages": messages })).unwrap())
+        };
+        let block = |text: &str, cached: bool| {
+            let mut block = json!({"type": "text", "text": text});
+            if cached {
+                block["cache_control"] = json!({"type": "ephemeral"});
+            }
+            json!({"role": "user", "content": [block]})
+        };
+        let first = digests(json!([block("one", false), block("two", true)]));
+        let next = digests(json!([
+            block("one", false),
+            block("two", false),
+            block("three", true)
+        ]));
+        let rewritten = digests(json!([
+            block("one", false),
+            block("2", false),
+            block("three", true)
+        ]));
+
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            next[..2],
+            first[..],
+            "a breakpoint that moved on is not a rewrite"
+        );
+        assert_eq!(rewritten[0], first[0]);
+        assert_ne!(rewritten[1], first[1]);
+        assert_ne!(first[0], first[1]);
+
+        // Formatting is not content, and a body without its history has none.
+        let spaced =
+            br#"{ "messages" : [ {"role":"user",  "content":[{"type":"text","text":"one"}]} ] }"#;
+        assert_eq!(history_digests(spaced)[0], first[0]);
+        let incremental =
+            br#"{"previous_response_id": "r1", "input": [{"role": "user", "content": "hi"}]}"#;
+        assert!(history_digests(incremental).is_empty());
+        assert!(history_digests(br#"{"input": "hi"}"#).is_empty());
+        assert!(history_digests(b"not json").is_empty());
+
+        let long = json!((0..MAX_HISTORY_DIGESTS + 5)
+            .map(|n| json!({"n": n}))
+            .collect::<Vec<_>>());
+        assert_eq!(digests(long).len(), MAX_HISTORY_DIGESTS);
+    }
+
+    #[test]
+    fn chat_breakpoints_are_counted_on_messages_of_every_role_and_tool_calls() {
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        let five = json!({"type": "ephemeral"});
+        let found = features(
+            json!({"model": "gpt-x", "messages": [
+                {"role": "system", "content": "rules", "cache_control": five},
+                {"role": "system", "content": [{"type": "text", "text": "more", "cache_control": five}]},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "cache_control": five,
+                     "function": {"name": "shell", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "cache_control": five,
+                 "content": [{"type": "text", "text": "out", "cache_control": hour}]},
+            ]}),
+            Dialect::OpenAiChat,
+        );
+
+        assert_eq!((found.breakpoints, found.cache_ttl), (5, CacheTtl::OneHour));
+        assert_eq!(found.model, "gpt-x");
+    }
+
+    #[test]
+    fn a_breakpoint_inside_an_anthropic_tool_result_is_counted() {
+        let found = features(
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "out",
+                     "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!((found.breakpoints, found.cache_ttl), (1, CacheTtl::OneHour));
+    }
+
+    #[test]
+    fn the_tools_digest_is_zero_for_no_tools_and_ignores_layout() {
+        let digest = |body: &str| {
+            extract(body.as_bytes(), Dialect::OpenAiResponses)
+                .unwrap()
+                .tools_digest
+        };
+        let tools = digest(r#"{"tools": [{"name": "a", "parameters": {"x": 1, "y": [2]}}]}"#);
+
+        assert_eq!(digest(r#"{"input": "hi"}"#), 0);
+        assert_eq!(digest(r#"{"tools": []}"#), 0);
+        assert_eq!(digest(r#"{"tools": [ ]}"#), 0);
+        assert_ne!(tools, 0);
+        assert_eq!(
+            tools,
+            digest(r#"{"tools":[ { "parameters":{"y":[2],"x":1},  "name":"a" } ]}"#)
+        );
+        assert_ne!(
+            tools,
+            digest(r#"{"tools": [{"name": "a", "parameters": {"x": 1, "y": [3]}}]}"#)
+        );
+        assert_ne!(
+            digest(r#"{"tools": [{"name": "a"}, {"name": "b"}]}"#),
+            digest(r#"{"tools": [{"name": "b"}, {"name": "a"}]}"#),
+            "the order of the tools is part of the prefix"
+        );
+    }
+
+    #[test]
+    fn a_marked_tool_list_too_large_to_read_fails_the_turn() {
+        let tool = r#"{"name": "t", "cache_control": {"type": "ephemeral"}}"#;
+        let tools = vec![tool; MAX_NODES].join(",");
+        let body = format!(r#"{{"tools": [{tools}], "messages": []}}"#);
+
+        assert!(extract(body.as_bytes(), Dialect::AnthropicMessages).is_err());
+    }
+
+    fn history_of(messages: serde_json::Value) -> Vec<u64> {
+        history_digests(&serde_json::to_vec(&json!({ "messages": messages })).unwrap())
+    }
+
+    #[test]
+    fn null_and_false_do_not_share_a_history_digest() {
+        let digest =
+            |value: serde_json::Value| history_of(json!([{"role": "user", "flag": value}]));
+
+        let all = [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ];
+        for (index, one) in all.iter().enumerate() {
+            for other in &all[index + 1..] {
+                assert_ne!(
+                    digest(one.clone()),
+                    digest(other.clone()),
+                    "{one} and {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_argument_named_cache_control_changes_the_history_digest() {
+        let call = |argument: &str, marked: bool| {
+            let mut block = json!({"type": "tool_use", "id": "t1", "name": "set",
+                                   "input": {"cache_control": argument, "nested": {"cache_control": argument}}});
+            if marked {
+                block["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "assistant", "content": [block]}]))
+        };
+        assert_ne!(
+            call("on", false),
+            call("off", false),
+            "an argument is content"
+        );
+        assert_eq!(
+            call("on", false),
+            call("on", true),
+            "a breakpoint on the block is not"
+        );
+
+        let chat = |arguments: &str, marked: bool| {
+            let mut entry = json!({"id": "c1", "type": "function",
+                                   "function": {"name": "set", "cache_control": arguments}});
+            if marked {
+                entry["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "assistant", "tool_calls": [entry]}]))
+        };
+        assert_ne!(chat("on", false), chat("off", false));
+        assert_eq!(chat("on", false), chat("on", true));
+
+        let result = |marked: bool| {
+            let mut part = json!({"type": "text", "text": "out"});
+            if marked {
+                part["cache_control"] = json!({"type": "ephemeral"});
+            }
+            history_of(json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [part]}]}]))
+        };
+        assert_eq!(
+            result(false),
+            result(true),
+            "a breakpoint inside a tool result"
+        );
+    }
+
+    #[test]
+    fn a_stored_conversation_delta_has_no_history_digests() {
+        let input = r#""input": [{"role": "user", "content": "hi"}]"#;
+        let digests = |extra: &str| history_digests(format!("{{{extra}{input}}}").as_bytes());
+
+        assert_eq!(digests("").len(), 1);
+        assert!(digests(r#""previous_response_id": "resp_1", "#).is_empty());
+        assert!(digests(r#""conversation": "conv_1", "#).is_empty());
+        assert!(digests(r#""conversation": {"id": "conv_1"}, "#).is_empty());
+        assert_eq!(
+            digests(r#""conversation": null, "previous_response_id": null, "#).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_escaped_cache_control_key_is_counted_and_left_out_of_the_tools_digest() {
+        let read = |key: &str, schema: &str| {
+            let body = format!(
+                r#"{{"tools": [{{"name": "Read", {key}"input_schema": {schema}}}], "messages": []}}"#
+            );
+            let found = extract(body.as_bytes(), Dialect::AnthropicMessages).unwrap();
+            (found.breakpoints, found.cache_ttl, found.tools_digest)
+        };
+        let plain = read(
+            r#""cache_control": {"type": "ephemeral", "ttl": "1h"}, "#,
+            "{}",
+        );
+        let escaped = read(
+            r#""cache\u005fcontrol": {"type": "ephemeral", "ttl": "1h"}, "#,
+            "{}",
+        );
+        let unmarked = read("", "{}");
+
+        assert_eq!((plain.0, plain.1), (1, CacheTtl::OneHour));
+        assert_eq!(escaped, plain, "an escaped key is the same key");
+        assert_eq!(
+            unmarked.2, plain.2,
+            "a breakpoint is not part of the definitions"
+        );
+        // The text alone is not a breakpoint: here it is a parameter's name.
+        let parameter = read(
+            "",
+            r#"{"properties": {"cache_control": {"type": "string"}}}"#,
+        );
+        assert_eq!(parameter.0, 0);
+        assert_ne!(parameter.2, unmarked.2);
+    }
+
+    #[test]
+    fn reordered_results_are_paired_by_the_call_they_answer() {
+        // Each request opens with the model's turn, so the results are new.
+        let request = |dialect: Dialect, results: serde_json::Value| {
+            let mut results = results.as_array().unwrap().clone();
+            let body = match dialect {
+                Dialect::AnthropicMessages => json!({"messages": [
+                    {"role": "assistant", "content": "running"},
+                    {"role": "user", "content": results}]}),
+                Dialect::OpenAiChat => {
+                    results.insert(0, json!({"role": "assistant", "content": "running"}));
+                    json!({ "messages": results })
+                }
+                Dialect::OpenAiResponses => {
+                    results.insert(
+                        0,
+                        json!({"type": "function_call", "name": "shell",
+                                             "call_id": "a", "arguments": "{}"}),
+                    );
+                    json!({ "input": results })
+                }
+            };
+            features(body, dialect)
+        };
+        let result = |dialect: Dialect, id: &str, text: &str| match dialect {
+            Dialect::AnthropicMessages => {
+                json!({"type": "tool_result", "tool_use_id": id, "content": text})
+            }
+            Dialect::OpenAiChat => json!({"role": "tool", "tool_call_id": id, "content": text}),
+            Dialect::OpenAiResponses => {
+                json!({"type": "function_call_output", "call_id": id, "output": text})
+            }
+        };
+        for dialect in [
+            Dialect::AnthropicMessages,
+            Dialect::OpenAiChat,
+            Dialect::OpenAiResponses,
+        ] {
+            let one = |id: &str, text: &str| result(dialect, id, text);
+            let client = request(
+                dialect,
+                json!([one("a", "first"), one("b", "second "), one("c", "third")]),
+            );
+            // The same three, in another order, the second one rewritten.
+            let forwarded = request(
+                dialect,
+                json!([one("c", "third"), one("a", "first"), one("b", "2nd")]),
+            );
+            let kinds: Vec<FoldKind> = fold_outcomes(&client, &forwarded)
+                .unwrap()
+                .iter()
+                .map(|fold| fold.kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    FoldKind::Unchanged,
+                    FoldKind::Rewritten,
+                    FoldKind::Unchanged
+                ],
+                "{dialect:?}"
+            );
+
+            // Results that answer other calls are not the same results.
+            let others = request(
+                dialect,
+                json!([one("a", "first"), one("b", "second"), one("z", "third")]),
+            );
+            assert!(fold_outcomes(&client, &others).is_none(), "{dialect:?}");
+        }
+
+        // With no call named, position is all there is.
+        let unnamed = |texts: [&str; 2]| {
+            request(
+                Dialect::AnthropicMessages,
+                json!([{"type": "tool_result", "content": texts[0]},
+                       {"type": "tool_result", "content": texts[1]}]),
+            )
+        };
+        let folds = fold_outcomes(&unnamed(["x", "y"]), &unnamed(["x", "y"])).unwrap();
+        assert!(folds.iter().all(|fold| fold.kind == FoldKind::Unchanged));
+    }
+
+    #[test]
+    fn a_named_result_is_never_paired_with_one_that_answers_another_call() {
+        let request = |id: &str| {
+            features(
+                json!({"messages": [
+                    {"role": "assistant", "content": "running"},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": id, "content": "same"},
+                        {"type": "tool_result", "content": "also same"}]}]}),
+                Dialect::AnthropicMessages,
+            )
+        };
+        assert_eq!(fold_outcomes(&request("a"), &request("b")), None);
+
+        // The call both requests name still pairs, and the unnamed rest by position.
+        let folds = fold_outcomes(&request("a"), &request("a")).unwrap();
+        assert_eq!(folds.len(), 2);
+        assert!(folds.iter().all(|fold| fold.kind == FoldKind::Unchanged));
+    }
+
+    #[test]
+    fn moving_a_cache_breakpoint_does_not_change_the_tools_digest() {
+        let tools = |first: serde_json::Value, second: serde_json::Value| {
+            features(
+                json!({"tools": [first, second], "messages": []}),
+                Dialect::AnthropicMessages,
+            )
+            .tools_digest
+        };
+        let control = json!({"type": "ephemeral"});
+        let plain = tools(json!({"name": "Read"}), json!({"name": "Bash"}));
+
+        assert_eq!(
+            plain,
+            tools(
+                json!({"name": "Read", "cache_control": control}),
+                json!({"name": "Bash"})
+            )
+        );
+        assert_eq!(
+            plain,
+            tools(
+                json!({"name": "Read"}),
+                json!({"name": "Bash", "cache_control": control})
+            )
+        );
+        assert_ne!(
+            plain,
+            tools(json!({"name": "Read"}), json!({"name": "Grep"}))
+        );
+        // A parameter that happens to be called `cache_control` is a definition.
+        assert_ne!(
+            tools(
+                json!({"name": "Read", "input_schema": {"cache_control": 1}}),
+                json!({})
+            ),
+            tools(json!({"name": "Read", "input_schema": {}}), json!({}))
+        );
+    }
+
+    #[test]
+    fn keys_of_an_unexpected_type_read_as_absent() {
+        let found = features(
+            json!({
+                "system": 7,
+                "tools": {"not": "a list"},
+                "messages": [
+                    {"role": "user", "content": {"unexpected": "object"}},
+                    {"role": "assistant", "content": [
+                        "bare string",
+                        17,
+                        {"type": "tool_use", "name": 5, "input": "not an object"},
+                        {"type": ["text"], "text": null},
+                    ]},
+                ],
+            }),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.messages, 2);
+        assert_eq!(found.tool_calls, 1);
+        assert_eq!(found.tool_categories[ToolCategory::Other as usize], 1);
+    }
+
+    #[test]
+    fn ascii_text_is_estimated_exactly_as_the_estimator_would() {
+        let walk = Walk {
+            counter: EstimatingCounter::new(3.5),
+            features: TurnFeatures::default(),
+            system: None,
+            system_open: true,
+        };
+
+        for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {
+            assert_eq!(walk.estimate(text), walk.counter.count_text(text) as u64);
+        }
+        assert_eq!(walk.estimate("héllo 世界"), 3);
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_an_error() {
+        assert!(extract(b"not json", Dialect::AnthropicMessages).is_err());
+    }
+
+    #[test]
+    fn an_error_says_where_the_body_broke_and_quotes_none_of_it() {
+        let error = extract(
+            br#""zq7canary in a body that is one string""#,
+            Dialect::OpenAiChat,
+        )
+        .expect_err("a string is not a request");
+
+        let message = error.to_string();
+        assert!(message.contains("line 1"), "{message}");
+        assert!(!message.contains("zq7canary"), "{message}");
+    }
+
+    #[test]
+    fn a_body_with_more_elements_than_the_budget_is_an_error() {
+        let within = format!(r#"{{"messages":[{}]}}"#, vec!["{}"; MAX_NODES].join(","));
+        let over = format!(
+            r#"{{"messages":[{}]}}"#,
+            vec!["{}"; MAX_NODES + 1].join(",")
+        );
+
+        let found = extract(within.as_bytes(), Dialect::AnthropicMessages).expect("within budget");
+        assert_eq!(found.messages as usize, MAX_NODES);
+        assert!(extract(over.as_bytes(), Dialect::AnthropicMessages).is_err());
+        // The budget is per body: the next one starts with all of it.
+        assert!(extract(within.as_bytes(), Dialect::AnthropicMessages).is_ok());
+
+        // Objects nested under a key are nodes too, not only list elements.
+        let chain = format!("{}{{}}{}", r#"{"function":"#.repeat(100), "}".repeat(100));
+        let nested = format!(
+            r#"{{"messages":[{}]}}"#,
+            vec![chain.as_str(); MAX_NODES / 100].join(",")
+        );
+        assert!(extract(nested.as_bytes(), Dialect::OpenAiChat).is_err());
+    }
+
+    #[test]
+    fn a_turn_with_many_results_counts_all_and_describes_a_bounded_number() {
+        let results: Vec<_> = (0..MAX_NEW_RESULTS + 5)
+            .map(|n| json!({"type": "tool_result", "tool_use_id": n.to_string(), "content": "ok"}))
+            .collect();
+        let markers: String = (0..MAX_MARKERS_PER_RESULT + 5)
+            .map(|n| format!("<<ccr:{n:024x}>> "))
+            .collect();
+        let found = features(
+            json!({"messages": [
+                {"role": "assistant", "content": [{"type": "text", "text": "running"}]},
+                {"role": "user", "content": [{"type": "tool_result", "content": markers}]},
+                {"role": "user", "content": results},
+            ]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.new_results as usize, MAX_NEW_RESULTS + 6);
+        assert_eq!(found.new_tool_results.len(), MAX_NEW_RESULTS);
+        assert_eq!(
+            found.new_tool_results[0].markers.len(),
+            MAX_MARKERS_PER_RESULT
+        );
+    }
+
+    #[test]
+    fn a_turn_with_many_retrievals_counts_all_and_reads_a_bounded_number() {
+        let calls: Vec<_> = (0..MAX_RETRIEVALS + 5)
+            .map(|n| {
+                json!({"type": "tool_use", "name": "headroom_retrieve",
+                       "input": {"hash": format!("{n:024x}")}})
+            })
+            .collect();
+        let found = features(
+            json!({"messages": [{"role": "assistant", "content": calls}]}),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!(found.tool_calls as usize, MAX_RETRIEVALS + 5);
+        assert_eq!(found.retrievals.len(), MAX_RETRIEVALS);
+    }
+
+    #[test]
+    fn tool_names_map_to_a_closed_set() {
+        assert_eq!(ToolCategory::of("Read"), ToolCategory::Read);
+        assert_eq!(ToolCategory::of("Agent"), ToolCategory::Task);
+        assert_eq!(
+            ToolCategory::of("HEADROOM_RETRIEVE"),
+            ToolCategory::Retrieve
+        );
+        assert_eq!(
+            ToolCategory::of("mcp__github__create_issue"),
+            ToolCategory::Mcp
+        );
+        assert_eq!(ToolCategory::of("read"), ToolCategory::Read);
+        assert_eq!(
+            ToolCategory::of("mcp_github_create_issue"),
+            ToolCategory::Mcp
+        );
+        assert_eq!(ToolCategory::of("Reader"), ToolCategory::Other);
+        assert_eq!(ToolCategory::of(""), ToolCategory::Other);
+        assert_eq!(ToolCategory::Todo as usize + 1, ToolCategory::COUNT);
+    }
+}
