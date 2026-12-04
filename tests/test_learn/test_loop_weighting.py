@@ -378,8 +378,9 @@ class TestShellLoopsInSeparateDirectories:
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
     @staticmethod
-    def _two_dir_loops(command: str, cheap_dir: str) -> list[LoopPattern]:
-        # The cheap loop's directory shares its name with a word of the command.
+    def _two_dir_loops(
+        command: str, cheap_dir: str, costly_dir: str = "/repo/frontend"
+    ) -> list[LoopPattern]:
         calls = [
             ToolCall(
                 name="Bash",
@@ -391,7 +392,7 @@ class TestShellLoopsInSeparateDirectories:
             )
             for cwd, output, start in (
                 (cheap_dir, "t" * 400, 0),
-                ("/repo/frontend", "f" * 4000, 10),
+                (costly_dir, "f" * 4000, 10),
             )
             for i in range(3)
         ]
@@ -418,6 +419,18 @@ class TestShellLoopsInSeparateDirectories:
         rec = self._rec("Run `make` once in `make/`.")
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == make_dir.wasted_tokens
+
+    @pytest.mark.parametrize(
+        ("cheap_dir", "costly_dir"),
+        [("/a/app", "/b/app"), ("/repo/App", "/repo/app")],
+        ids=["same-basename-other-parent", "case-differing-paths"],
+    )
+    def test_exact_full_path_wins_over_looser_matches(self, cheap_dir, costly_dir):
+        loops = self._two_dir_loops("make", cheap_dir, costly_dir)
+        named = next(lp for lp in loops if lp.cwd == cheap_dir)
+        rec = self._rec(f"Run `make` once in {cheap_dir}.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
 
     def test_command_inside_a_longer_word_is_not_masked(self):
         # Masking "make" inside "makefile" would leave "file", naming /repo/file.

@@ -371,21 +371,34 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
-def _names_directory(haystack: str, cwd: str, command: str) -> bool:
-    """Whether lowercased rule text names *cwd* by full path or last component.
+def _mentions(needle: str, text: str) -> bool:
+    """Whether *needle* occurs in *text* as a whole word or path."""
+    return re.search(rf"(?<![\w-]){re.escape(needle)}(?![\w-])", text) is not None
 
-    Standalone mentions of the loop's own *command* are masked before the last
-    component is looked for, so ``make test`` does not name a directory called
-    ``test``. A mention followed by a path separator (``make/``) is a directory
-    reference and stays, as does one inside a longer word (``makefile``).
+
+def _directory_match(text: str, cwd: str, command: str) -> int:
+    """How specifically rule *text* names *cwd*, most specific highest.
+
+    3: the full path as written; 2: the full path ignoring case; 1: only its
+    last component; 0: not at all. Before the last component is looked for,
+    standalone mentions of the loop's own *command* are masked, so ``make test``
+    does not name a directory called ``test``. A mention followed by a path
+    separator (``make/``) is a directory reference and stays, as does one
+    inside a longer word (``makefile``).
     """
-    path = cwd.rstrip("/\\").lower()
-    base = re.split(r"[/\\]", path)[-1]
-    if path and path in haystack:
-        return True
+    path = cwd.rstrip("/\\")
+    if not path:
+        return 0
+    if _mentions(path, text):
+        return 3
+    haystack = text.lower()
+    path = path.lower()
+    if _mentions(path, haystack):
+        return 2
     if command:
         haystack = re.sub(rf"(?<![\w-]){re.escape(command)}(?![\w/\\-])", " ", haystack)
-    return bool(base) and re.search(rf"(?<![\w-]){re.escape(base)}(?![\w-])", haystack) is not None
+    base = re.split(r"[/\\]", path)[-1]
+    return 1 if base and _mentions(base, haystack) else 0
 
 
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
@@ -399,12 +412,14 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     without trusting the LLM to have weighted them correctly.
 
     When the same shell command loops in several directories, a rule that
-    names one of them is credited with that directory's loop only.
+    names one of them is credited with that directory's loop only; an exact
+    full path outranks a case-folded one, which outranks a bare last component.
     """
     if not loops:
         return
     for rec in recommendations:
-        haystack = f"{rec.section} {rec.content}".lower()
+        text = f"{rec.section} {rec.content}"
+        haystack = text.lower()
         matches: list[LoopPattern] = []
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
@@ -415,12 +430,12 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-        named = [
-            lp
-            for lp in matches
-            if lp.cwd and _names_directory(haystack, lp.cwd, lp.signature.partition("::")[2])
+        ranked = [
+            (_directory_match(text, lp.cwd, lp.signature.partition("::")[2]), lp) for lp in matches
         ]
-        best = max(named or matches, key=lambda lp: lp.wasted_tokens, default=None)
+        top = max((rank for rank, _ in ranked), default=0)
+        pool = [lp for rank, lp in ranked if rank == top]
+        best = max(pool, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True
