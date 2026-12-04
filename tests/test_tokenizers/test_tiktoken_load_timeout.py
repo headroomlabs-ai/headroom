@@ -75,7 +75,6 @@ def _reset_encoding_state():
 
     def reset() -> None:
         _CACHED_GET_ENCODING.cache_clear()
-        tc._download_failed.clear()
         tc._cooldown_until.clear()
         tiktoken.registry.ENCODINGS.clear()
         # A counter cached by an earlier test would answer instead of load_encoding.
@@ -487,7 +486,6 @@ def test_online_download_times_out_with_empty_cache_dir(
         tc.load_encoding("cl100k_base")
     assert time.perf_counter() - start < 2.5
     assert modes.read_text().split() == ["cache", "download"], "did not take the download path"
-    assert tc._download_failed == set(), "a timeout is not a download failure"
     assert tc._cooldown_until["cl100k_base"] > time.monotonic()
 
     with pytest.raises(tc.TiktokenLoadError, match="retrying after cooldown"):
@@ -714,7 +712,6 @@ def test_payload_tokens_recovers_with_real_cache(
     tiktoken.registry.ENCODINGS.clear()
     tc._get_encoding.cache_clear()
     tc._cooldown_until.clear()
-    tc._download_failed.clear()
     kc._payload_encoder = None
 
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
@@ -776,12 +773,12 @@ def test_payload_tokens_pair_resolves_one_unit_so_fallback_cannot_show_saving(
 def test_download_failure_does_not_block_disk_probe(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A download error suppresses the network retry, not the local-cache probe.
+    """A download error backs off the network retry, not the local-cache probe.
 
-    After a miss + an ordinary download error the encoding stays in
-    ``_download_failed``, but a vocabulary that reaches disk must still be found
-    once the miss cooldown expires. The old early check raised before probing the
-    cache, so a network failure blocked local recovery until process restart.
+    After a miss + an ordinary download error the cooldown is armed, but a
+    vocabulary that reaches disk must still be found once it expires: a recovery
+    through the cache must not need a process restart, and the error must not be
+    remembered for the life of the process.
 
     Requires network: the vocab is copied from a pre-populated cache, or the
     real cl100k_base is fetched from the CDN into a scratch ``TIKTOKEN_CACHE_DIR``
@@ -797,7 +794,6 @@ def test_download_failure_does_not_block_disk_probe(
     cache_path.unlink()
     tiktoken.registry.ENCODINGS.clear()
     tc._get_encoding.cache_clear()
-    tc._download_failed.clear()
     tc._cooldown_until.clear()
 
     # Miss on cache, ordinary error on download (connection reset, not a timeout).
@@ -812,7 +808,7 @@ def test_download_failure_does_not_block_disk_probe(
     monkeypatch.setattr(tc, "_run_worker", fake_run)
     with pytest.raises(tc.TiktokenLoadError, match="download failed"):
         tc.load_encoding("cl100k_base")
-    assert "cl100k_base" in tc._download_failed
+    assert tc._cooldown_until["cl100k_base"] > time.monotonic()
 
     # The vocabulary arrives on disk; the miss cooldown expires.
     cache_path.write_bytes(saved)
@@ -823,7 +819,55 @@ def test_download_failure_does_not_block_disk_probe(
     enc = tc.load_encoding("cl100k_base")
     assert isinstance(enc, tiktoken.Encoding)
     assert enc.encode("hello world") == [15339, 1917]
-    assert "cl100k_base" not in tc._download_failed  # a disk load cleared it
+
+
+def test_download_failure_is_retryable_after_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient download error backs off, then a later window retries and loads.
+
+    TIKTOKEN_CACHE_DIR='' in online mode: the cache worker reports a miss and the
+    first download fails with a connection reset. The failure used to be kept for
+    the life of the process, so every later call raised without reaching the
+    network and the encoding never loaded; it must back off instead and succeed
+    once the network recovers.
+    """
+    import tiktoken
+
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
+    monkeypatch.setattr(tc, "_COOLDOWN_SECONDS", 0.05)
+
+    modes: list[str] = []
+    downloads: list[str] = []
+
+    def fake_run(mode: str, name: str, deadline: float) -> dict:
+        modes.append(mode)
+        if mode == "cache":
+            return {"status": "not_cached"}
+        downloads.append(name)
+        if len(downloads) == 1:
+            return {"status": "error", "error": "connection reset"}
+        return _synthetic_payload(name)
+
+    monkeypatch.setattr(tc, "_run_worker", fake_run)
+
+    with pytest.raises(tc.TiktokenLoadError, match="download failed"):
+        tc.load_encoding("cl100k_base")
+    assert modes == ["cache", "download"]
+
+    # Inside the backoff window the call fails fast, without another child.
+    with pytest.raises(tc.TiktokenLoadError, match="retrying after cooldown"):
+        tc.load_encoding("cl100k_base")
+    assert modes == ["cache", "download"], "the backoff spawned another child"
+
+    # The next window probes disk first and retries the download, which now works.
+    time.sleep(0.06)
+    enc = tc.load_encoding("cl100k_base")
+    assert isinstance(enc, tiktoken.Encoding)
+    assert enc.name == "cl100k_base"
+    assert modes == ["cache", "download", "cache", "download"]
+    assert len(downloads) == 2
 
 
 def test_corrupt_cache_repair_failure_backs_off_then_recovers(
@@ -857,7 +901,6 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
     with pytest.raises(tc.TiktokenLoadError, match="download failed"):
         tc.load_encoding("corrupt-enc")
     assert modes == ["cache", "download"]
-    assert "corrupt-enc" in tc._download_failed
     assert tc._cooldown_until["corrupt-enc"] > time.monotonic()
 
     # Within the cooldown: immediate fallback, no further subprocess.
@@ -866,16 +909,16 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
             tc.load_encoding("corrupt-enc")
     assert modes == ["cache", "download"], "cooldown did not stop extra probes"
 
-    # After the cooldown expires, a still-corrupt cache is probed once and the
-    # backoff re-arms: never one subprocess per call.
+    # After the cooldown expires the corrupt entry is probed again and the repair
+    # download is retried; that error re-arms the backoff, so a still-broken CDN
+    # costs one attempt per window, never one per call.
     tc._cooldown_until.clear()
-    with pytest.raises(tc.TiktokenLoadError, match="previously failed to download"):
+    with pytest.raises(tc.TiktokenLoadError, match="download failed"):
         tc.load_encoding("corrupt-enc")
-    assert modes == ["cache", "download", "cache"]
+    assert modes == ["cache", "download", "cache", "download"]
     assert tc._cooldown_until["corrupt-enc"] > time.monotonic()
 
-    # A valid cache arrives; once the cooldown clears it is picked up and the
-    # permanent download block is dropped.
+    # A valid cache arrives; once the cooldown clears it is picked up.
     tc._cooldown_until.clear()
     tc._get_encoding.cache_clear()
     payload = _synthetic_payload("corrupt-enc")
@@ -888,8 +931,7 @@ def test_corrupt_cache_repair_failure_backs_off_then_recovers(
 
     enc = tc.load_encoding("corrupt-enc")
     assert isinstance(enc, tiktoken.Encoding)
-    assert modes == ["cache", "download", "cache", "cache"]
-    assert "corrupt-enc" not in tc._download_failed
+    assert modes == ["cache", "download", "cache", "download", "cache"]
     assert "corrupt-enc" not in tc._cooldown_until
 
 
@@ -979,7 +1021,6 @@ def test_disk_load_miss_retryable_offline(monkeypatch: pytest.MonkeyPatch) -> No
         with pytest.raises(tc.TiktokenLoadError) as exc_info:
             tc.load_encoding("cl100k_base")
         assert "not in local cache and HEADROOM_OFFLINE=1" in str(exc_info.value)
-        assert "cl100k_base" not in tc._download_failed
         assert tc._cooldown_until["cl100k_base"] > time.monotonic()
 
         cache_path.write_bytes(saved)  # the vocabulary lands on disk again

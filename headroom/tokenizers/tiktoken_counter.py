@@ -41,14 +41,12 @@ class TiktokenLoadError(RuntimeError):
     """
 
 
-# _download_failed: download errored out (not a timeout) - blocks retries
-_download_failed: set[str] = set()
-
 # After any failed or missed load, back off per encoding instead of paying for a
 # fresh subprocess on every request (gpt-4o and gpt-4o-mini are both o200k_base,
 # and an offline miss would otherwise spawn one child per request). The window
 # expires, so a vocabulary that appears on disk later is picked up without a
-# restart.
+# restart, and a download error is retried in a later window instead of being
+# blocked for the life of the process (GH #956).
 _COOLDOWN_SECONDS = 60.0
 _cooldown_until: dict[str, float] = {}
 
@@ -212,7 +210,6 @@ def _register(encoding_name: str, payload: dict[str, Any]) -> Any:
     )
     tiktoken.registry.ENCODINGS[encoding_name] = enc
     _cooldown_until.pop(encoding_name, None)
-    _download_failed.discard(encoding_name)  # a load from disk clears a past download failure
     return enc
 
 
@@ -281,14 +278,6 @@ def _get_encoding(encoding_name: str):
             f"tiktoken encoding {encoding_name!r} not in local cache and HEADROOM_OFFLINE=1"
         )
 
-    if encoding_name in _download_failed:
-        # A past download error only suppresses another network attempt; the disk
-        # probe above already ran, so a vocabulary copied into the cache recovers.
-        # Back off too, so a still-corrupt cache is not re-probed on every call.
-        raise _cooldown_error(
-            encoding_name, f"tiktoken encoding {encoding_name!r} previously failed to download"
-        )
-
     result = _run_worker("download", encoding_name, deadline)
     if result["status"] == "ok":
         _check_deadline(encoding_name, deadline)
@@ -296,7 +285,8 @@ def _get_encoding(encoding_name: str):
     if result["status"] == "offline_blocked":
         raise OfflineEgressBlocked("tiktoken encoding download", encoding_name)
 
-    _download_failed.add(encoding_name)
+    # An ordinary error (a reset, a 5xx) is transient: arm the cooldown and let a
+    # later window retry, after the disk probe that runs on every call.
     raise _cooldown_error(
         encoding_name,
         f"tiktoken encoding {encoding_name!r} download failed: {result.get('error')}",
