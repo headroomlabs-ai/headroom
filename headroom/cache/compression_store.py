@@ -689,9 +689,18 @@ class CompressionStore:
         alone. A key-only ``live`` probe reports that itself; the
         ``get`` fallback asks ``available`` after the lookups, so its state
         reflects whether they actually reached the store.
+
+        An original that :meth:`import_entries` is holding back counts as live
+        until the backend has accepted it: it is still served by ``retrieve``,
+        so a probe that reopens the backend and finds no row must not report
+        it missing.
         """
+        self._retry_deferred()
         with self._lock:
             for hash_key in hash_keys:
+                held = self._deferred.get(hash_key)
+                if held is not None and not held.is_expired():
+                    continue
                 # ``live`` is the key-only probe: the entry's original can be
                 # megabytes, and only its presence and TTL matter here. The
                 # probe answers ``None`` when it could not run, which is
