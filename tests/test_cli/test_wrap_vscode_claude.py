@@ -56,6 +56,33 @@ def test_wrap_vscode_claude_no_configure_prints_settings(tmp_path: Path) -> None
     assert "ENABLE_TOOL_SEARCH" in result.output
 
 
+def test_wrap_vscode_claude_no_configure_prints_the_configured_env(tmp_path: Path) -> None:
+    # Pasting the --no-configure lines must give the same env that the default
+    # path writes, including ENABLE_TOOL_SEARCH=false for the webview (#2028).
+    path = tmp_path / "settings.json"
+
+    def fake_watcher(**kwargs):  # noqa: ANN003, ANN202
+        kwargs["print_setup_lines"](8787)
+
+    with patch("headroom.cli.wrap._run_proxy_only_watcher", side_effect=fake_watcher):
+        printed = CliRunner().invoke(
+            main,
+            ["wrap", "vscode-claude", "--no-configure", "--settings-file", str(path)],
+        )
+        written = CliRunner().invoke(main, ["wrap", "vscode-claude", "--settings-file", str(path)])
+
+    assert printed.exit_code == 0, printed.output
+    assert written.exit_code == 0, written.output
+    env_lines = [
+        line.strip().rstrip(",")
+        for line in printed.output.splitlines()
+        if line.strip().startswith(('"ANTHROPIC_BASE_URL"', '"ENABLE_TOOL_SEARCH"'))
+    ]
+    printed_env = json.loads("{" + ",".join(env_lines) + "}")
+    assert printed_env == json.loads(path.read_text(encoding="utf-8"))["env"]
+    assert printed_env["ENABLE_TOOL_SEARCH"] == "false"
+
+
 def test_wrap_vscode_claude_1m_persists_model(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     path.write_text(
@@ -117,7 +144,7 @@ def test_wrap_vscode_claude_no_configure_1m_is_write_free(tmp_path: Path) -> Non
     assert result.exit_code == 0, result.output
     assert '"model": "claude-opus-5[1m]"' in result.output
     assert (
-        '  "ENABLE_TOOL_SEARCH": "true"\n'
+        '  "ENABLE_TOOL_SEARCH": "false"\n'
         f"  Add this top-level setting to {path}:\n"
         '  "model": "claude-opus-5[1m]"'
     ) in result.output
@@ -145,11 +172,11 @@ def test_wrap_vscode_claude_no_configure_1m_falls_back_for_invalid_settings(
 
     assert result.exit_code == 0, result.output
     assert (
-        '  "ENABLE_TOOL_SEARCH": "true"\n'
+        '  "ENABLE_TOOL_SEARCH": "false"\n'
         f"  Add this top-level setting to {path}:\n"
         '  "model": "claude-opus-5[1m]"'
     ) in result.output
-    assert '  "ENABLE_TOOL_SEARCH": "true",\n' not in result.output
+    assert '  "ENABLE_TOOL_SEARCH": "false",\n' not in result.output
     assert path.read_text(encoding="utf-8") == contents
     assert state_path.read_text(encoding="utf-8") == '{"sentinel":true}'
 
