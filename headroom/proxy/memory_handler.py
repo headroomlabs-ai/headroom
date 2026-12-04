@@ -43,6 +43,7 @@ from headroom.memory.storage_router import (
     BackendRouter,
     BackendRouterConfig,
     MemoryStorageMode,
+    ProjectKeyStrategy,
     RequestContext,
     ResolvedScope,
 )
@@ -163,6 +164,11 @@ class MemoryConfig:
     storage_mode: MemoryStorageMode = MemoryStorageMode.PROJECT
     storage_root: str = ""  # Defaults to dirname(db_path)/memories
     project_root_override: str = ""  # CLI ``--memory-project-root``
+    # GH #4712: ``cwd`` (default) keys a project on its directory — today's
+    # behaviour. ``git`` keys it on the repository's common git dir so
+    # linked worktrees and subdirectories of one repository share one
+    # memory DB. CLI ``--memory-project-key``.
+    project_key_strategy: ProjectKeyStrategy = field(default_factory=ProjectKeyStrategy)
     # PR-B6: Memory injection mode. AUTO_TAIL (default) auto-appends retrieved
     # memory to the latest user message tail. TOOL disables auto-injection;
     # the model must call ``memory_search`` to retrieve. Configurable per
@@ -187,6 +193,24 @@ class MemoryConfig:
     bridge_export_path: str = ""
 
 
+def _default_storage_root(config: MemoryConfig) -> Path:
+    """Root for the per-project stores when the operator named none.
+
+    The git strategy keys a project by its repository, so its files have to live
+    where every launch on this host agrees: a launch-local root would put one
+    repository's key under two different directories and two sessions in
+    different worktrees would not see each other's memories. The cwd strategy
+    keeps the launch-local layout, which is what its key already models.
+
+    An explicit ``--memory-db-path`` or ``--memory-storage-root`` is applied by
+    the caller (``helpers.memory_storage_root_from_config``) and lands in
+    ``config.storage_root``, so it never reaches this function.
+    """
+    if config.project_key_strategy.mode == "git":
+        return Path.home() / ".headroom" / "memory"
+    return Path(config.db_path).resolve().parent / "memories"
+
+
 class MemoryHandler:
     """Unified handler for memory operations in the proxy.
 
@@ -209,15 +233,14 @@ class MemoryHandler:
         self.agent_type = agent_type
         self._backend: LocalBackend | Any = None
         storage_root = (
-            Path(config.storage_root)
-            if config.storage_root
-            else (Path(config.db_path).resolve().parent / "memories")
+            Path(config.storage_root) if config.storage_root else _default_storage_root(config)
         )
         self._router = BackendRouter(
             BackendRouterConfig(
                 mode=config.storage_mode,
                 root_dir=storage_root,
                 global_db_path=Path(config.db_path).resolve(),
+                project_key_strategy=config.project_key_strategy,
             )
         )
         self._initialized = False
