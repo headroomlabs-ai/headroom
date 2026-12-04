@@ -430,3 +430,66 @@ def test_explicit_port_on_no_routing_rerun_wins(init_env, monkeypatch) -> None:
     env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
     assert "ANTHROPIC_BASE_URL" not in env  # still the URL init recorded
     assert _manifest(init_cli).port == 18790
+
+
+def test_cancelled_legacy_prompt_leaves_runtime_and_settings_unchanged(
+    init_env, monkeypatch
+) -> None:
+    import dataclasses
+
+    import click
+
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18787", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+    before_settings = settings.read_text(encoding="utf-8")
+    before_manifest = dataclasses.asdict(_manifest(init_cli))
+    changed: list[str] = []
+    real_ensure = init_cli._ensure_runtime_manifest
+    monkeypatch.setattr(
+        init_cli,
+        "_ensure_runtime_manifest",
+        lambda **kw: changed.append("runtime") or real_ensure(**kw),
+    )
+
+    def cancel(url: str, path: object) -> bool:
+        raise click.Abort()  # what Ctrl+C at click.confirm raises
+
+    monkeypatch.setattr(init_cli, "_legacy_routing_removal_confirmed", cancel)
+
+    result = runner.invoke(fake_main, ["init", "--port", "18790", "claude", "--no-routing"])
+
+    assert result.exit_code != 0
+    assert changed == [], "the runtime must not be touched before the answer"
+    assert settings.read_text(encoding="utf-8") == before_settings
+    assert dataclasses.asdict(_manifest(init_cli)) == before_manifest
+
+
+def test_noninteractive_legacy_run_still_lets_a_later_run_confirm(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18788", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+
+    # Automation: no terminal, so the URL is kept and nothing is claimed.
+    first = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+    assert first.exit_code == 0, first.output
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18788"
+
+    # Then an operator in a terminal confirms.
+    asked: list[str] = []
+    monkeypatch.setattr(
+        init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda url, path: asked.append(url) or True,
+    )
+    second = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert second.exit_code == 0, second.output
+    assert asked == ["http://127.0.0.1:18788"]
+    env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    assert "ANTHROPIC_BASE_URL" not in env

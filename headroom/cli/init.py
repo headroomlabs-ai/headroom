@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
@@ -300,30 +301,54 @@ def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> boo
     )
 
 
+# Recorded for a settings file whose pre-record routing URL could not be
+# confirmed (no terminal). It grants no ownership, and keeps the file eligible
+# for the confirmation on a later interactive run.
+_LEGACY_ROUTING_PENDING = "legacy-unconfirmed"
+
+
+@dataclass(frozen=True)
+class _ClaudeRoutingOwnership:
+    """What a ``--no-routing`` init may remove from one Claude settings file."""
+
+    base_url: str | None = None
+    # A pre-record loopback URL is present but was not confirmed.
+    legacy_pending: bool = False
+
+
 def _claude_owned_routing(
     profile: str,
     previous: DeploymentManifest | None,
     settings_path: Path,
-) -> str | None:
+) -> _ClaudeRoutingOwnership:
     """The ANTHROPIC_BASE_URL in ``settings_path`` that init may remove, if any.
 
     With ownership records, only the URL recorded for this exact file: a
     record for another settings file (another ``CLAUDE_CONFIG_DIR``) or none
     at all authorises nothing. A profile from before the records existed is
     resolved explicitly: a loopback URL in a scope where Claude was set up
-    before is removed only if the user confirms it.
+    before is removed only if the user confirms it. Without a terminal it is
+    kept and stays pending, so a later interactive run still asks.
+
+    Called before the runtime manifest changes, so cancelling the question
+    leaves the deployment and the settings as they were.
     """
     records = _claude_routing_records(profile)
-    if records is not None:
-        return records.get(str(settings_path))
-    if previous is None or "claude" not in previous.targets:
-        return None
+    recorded = records.get(str(settings_path)) if records is not None else None
+    if records is not None and recorded != _LEGACY_ROUTING_PENDING:
+        return _ClaudeRoutingOwnership(base_url=recorded)
+    if recorded != _LEGACY_ROUTING_PENDING and (
+        previous is None or "claude" not in previous.targets
+    ):
+        return _ClaudeRoutingOwnership()
     env = _json_file(settings_path).get("env")
     current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
     if not current or loopback_port(str(current)) is None:
-        return None
+        return _ClaudeRoutingOwnership()
     current = str(current)
-    return current if _legacy_routing_removal_confirmed(current, settings_path) else None
+    if _legacy_routing_removal_confirmed(current, settings_path):
+        return _ClaudeRoutingOwnership(base_url=current)
+    return _ClaudeRoutingOwnership(legacy_pending=True)
 
 
 def _ensure_claude_hooks(
@@ -1168,9 +1193,9 @@ def _init_claude(
     profile: str,
     port: int,
     routing: bool = True,
-    previous_manifest: DeploymentManifest | None = None,
+    ownership: _ClaudeRoutingOwnership | None = None,
 ) -> None:
-    """Configure Claude Code; ``previous_manifest`` is the scope's manifest before this run."""
+    """Configure Claude Code; ``ownership`` is resolved before the manifest changes."""
     settings_path = _claude_scope_path(global_scope)
     scope = "user" if global_scope else "local"
     if routing:
@@ -1183,9 +1208,10 @@ def _init_claude(
             profile,
             port,
             routing=False,
-            owned_base_url=_claude_owned_routing(profile, previous_manifest, settings_path),
+            owned_base_url=(ownership or _ClaudeRoutingOwnership()).base_url,
         )
-        _record_claude_routing(profile, settings_path, None)
+        pending = bool(ownership and ownership.legacy_pending and retained)
+        _record_claude_routing(profile, settings_path, _LEGACY_ROUTING_PENDING if pending else None)
     _install_claude_marketplace(scope)
     if not routing:
         click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
@@ -1285,6 +1311,17 @@ def _run_init_targets(
     )
     runtime_targets = [target for target in targets if target != "openclaw"]
     previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
+    # Resolve what hook-only Claude init may remove before anything changes:
+    # it can ask, and cancelling must leave the runtime and settings as they were.
+    claude_ownership = (
+        _claude_owned_routing(
+            _runtime_profile(global_scope),
+            previous_manifest,
+            _claude_scope_path(global_scope),
+        )
+        if "claude" in targets and not claude_routing
+        else None
+    )
     profile = _ensure_runtime_manifest(
         global_scope=global_scope,
         targets=runtime_targets,
@@ -1303,7 +1340,7 @@ def _run_init_targets(
                 profile=profile,
                 port=port,
                 routing=claude_routing,
-                previous_manifest=previous_manifest,
+                ownership=claude_ownership,
             )
         elif target == "copilot":
             _init_copilot(global_scope=global_scope, profile=profile, port=port, backend=backend)
