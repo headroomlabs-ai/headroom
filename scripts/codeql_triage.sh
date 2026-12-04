@@ -127,8 +127,12 @@ fi
   echo
   echo "All open alerts: https://github.com/$REPO/security/code-scanning"
 } > body.md
+# Vanta's SOC 2 tests need every open `security` issue to carry a priority
+# label (P0-P3) and close P3s within the SLA: open alerts make the week's
+# triage P1, an all-clear review P3.
+if [ "$count" -gt 0 ]; then priority=P1; else priority=P3; fi
 gh issue create --repo "$REPO" \
   --title "CodeQL triage: week of $week_start ($count critical/high open)" \
   --body-file body.md \
   --assignee "$TRIAGE_ASSIGNEE" \
-  --label security
+  --label "security,$priority"
