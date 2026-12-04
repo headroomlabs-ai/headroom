@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
-from headroom.log_safety import describe_exception, safe_id
+from headroom.log_safety import describe_exception, redact_url, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
@@ -509,12 +509,12 @@ def _resolve_openai_handler_path(
 def _openai_base_url_candidate(request_headers: dict[str, str]) -> tuple[str, str] | None:
     """Return ``(raw, normalized)`` for an ``x-headroom-base-url`` override, before the guard."""
     raw_base_url = _header_get(request_headers, _OPENAI_BASE_URL_HEADER)
-    if raw_base_url is None:
+    if raw_base_url is None or not raw_base_url.strip():
         return None
 
     normalized = _normalize_origin(raw_base_url)
     if normalized is None:
-        return None
+        _reject_unsafe_openai_override(raw_base_url)
 
     # _normalize_origin drops the path; re-attach it so a custom upstream served
     # from a sub-path (e.g. https://host/api/v1) is preserved rather than routed
@@ -524,7 +524,7 @@ def _openai_base_url_candidate(request_headers: dict[str, str]) -> tuple[str, st
         normalized = f"{normalized}{path}"
 
     if urlparse(normalized).scheme not in {"http", "https"}:
-        return None
+        _reject_unsafe_openai_override(raw_base_url)
     return raw_base_url, normalized
 
 
@@ -539,17 +539,18 @@ def _resolve_openai_upstream_base(request_headers: dict[str, str]) -> str | None
 
 
 def _reject_unsafe_openai_override(raw_base_url: str) -> NoReturn:
-    """Refuse an ``x-headroom-base-url`` that resolves to a non-public address.
+    """Refuse an ``x-headroom-base-url`` that is not a usable public http(s) URL.
 
     Client-supplied upstream resolves to a private/loopback/link-local or
-    cloud-metadata address. Refuse, as the other routes do: falling back to
+    cloud-metadata address, or is not an http(s) URL at all (no scheme, ``ws://``,
+    a typo). Refuse, as the other routes do: falling back to
     the configured upstream would send the prompt and the Authorization
     meant for the named gateway to a host the client did not choose. Set
     HEADROOM_ALLOWED_BASE_URLS to permit specific internal endpoints.
     """
     from fastapi import HTTPException
 
-    logger.warning("rejecting unsafe x-headroom-base-url: %r", raw_base_url)
+    logger.warning("rejecting unsafe x-headroom-base-url: %s", redact_url(raw_base_url))
     raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
 
 
