@@ -3280,6 +3280,14 @@ class AnthropicHandlerMixin:
                     # `feedback_no_silent_fallbacks`.
                     if self.ccr_context_tracker and ccr_workspace_key:
                         self._turn_counter += 1
+                        from headroom.ccr.context_tracker import marker_occurrences
+
+                        # Age a context by where its marker sits, not by
+                        # its content hash alone: identical output in
+                        # another conversation is a new occurrence (#709).
+                        ccr_occurrences = marker_occurrences(
+                            optimized_messages, injector.detected_hashes
+                        )
                         for hash_key in injector.detected_hashes:
                             # Get compression metadata from store
                             store = get_compression_store()
@@ -3304,6 +3312,7 @@ class AnthropicHandlerMixin:
                                     workspace_key=ccr_workspace_key,
                                     query_context=entry.get("query_context", ""),
                                     sample_content=entry.get("compressed_content", "")[:500],
+                                    occurrence_keys=ccr_occurrences.get(hash_key) or None,
                                 )
                     elif self.ccr_context_tracker and not ccr_workspace_key:
                         logger.info(
