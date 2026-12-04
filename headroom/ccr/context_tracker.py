@@ -128,6 +128,12 @@ class ContextTrackerConfig:
     # Maximum items to proactively expand per turn
     max_proactive_expansions: int = 2
 
+    # Maximum distance, in compressing turns, between a context's first
+    # tracking and the query (#709). Wall-clock age alone lets a fast agentic
+    # session re-inject output from many turns back; this gates on how far the
+    # conversation has moved instead. 0 disables the turn gate.
+    max_turn_distance: int = 10
+
 
 class ContextTracker:
     """Tracks compressed contexts across conversation turns.
@@ -203,10 +209,16 @@ class ContextTracker:
             )
             return
 
+        # Every request re-sends the history, so the same hash is tracked again
+        # on each turn it stays in the conversation. Keep the turn and time it
+        # was first tracked: refreshing them made a context that never left the
+        # history look new forever, so neither the age gate nor the turn gate
+        # in analyze_query could ever fire (#709).
+        previous = self._contexts.get(hash_key)
         context = CompressedContext(
             hash_key=hash_key,
-            turn_number=turn_number,
-            timestamp=time.time(),
+            turn_number=previous.turn_number if previous else turn_number,
+            timestamp=previous.timestamp if previous else time.time(),
             tool_name=tool_name,
             original_item_count=original_count,
             compressed_item_count=compressed_count,
@@ -301,12 +313,24 @@ class ContextTracker:
             if age > self.config.max_context_age_seconds:
                 continue
 
+            # Check conversational distance (#709): in a fast agentic session
+            # many compressing turns fit inside the wall-clock window.
+            turn_distance = max(0, self._current_turn - context.turn_number)
+            max_turns = self.config.max_turn_distance
+            if max_turns > 0 and turn_distance > max_turns:
+                continue
+
             # Calculate relevance
             relevance = self._calculate_relevance(query, context)
 
             # Age discount: older contexts get lower scores
             age_factor = 1.0 - (age / self.config.max_context_age_seconds) * 0.5
             relevance *= age_factor
+
+            # Turn discount, same shape: up to 50% off at the distance limit,
+            # so a context near the limit needs a strong match to survive.
+            if max_turns > 0:
+                relevance *= 1.0 - (turn_distance / max_turns) * 0.5
 
             if relevance >= self.config.relevance_threshold:
                 recommendations.append(

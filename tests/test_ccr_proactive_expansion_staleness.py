@@ -1,0 +1,157 @@
+"""Regression for #709: proactive expansion must age by conversation turns.
+
+Every request re-sends the whole history, and the handler re-tracks every CCR
+marker in it. That re-tracking used to overwrite the context's turn number and
+timestamp with the current ones, so a compression that stayed in the history
+never aged: the 300 s wall-clock gate could not fire, and a context from many
+turns back kept being re-injected whenever a later query shared keywords with
+it. The tracker now keeps the turn and time a context was first tracked, and
+also drops contexts more than ``max_turn_distance`` compressing turns old.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+from headroom.ccr.context_tracker import ContextTracker, ContextTrackerConfig
+from headroom.proxy.server import ProxyConfig, create_app
+from tests.test_ccr_expansion_conversation_scope import (
+    _EXPANSION_TAG,
+    _LEAD_QUERY,
+    _forwarded_blob,
+    _forwarded_request,
+    _track_lead_compression,
+)
+
+_SAMPLE = '["src/auth/middleware.py", "src/auth/session.py", "src/auth/login.py"]'
+_QUERY = "fix the auth middleware session handling"
+
+
+def _track(tracker: ContextTracker, turn: int, hash_key: str = "h1") -> None:
+    tracker.track_compression(
+        hash_key=hash_key,
+        turn_number=turn,
+        tool_name="Bash",
+        original_count=100,
+        compressed_count=10,
+        workspace_key="ws",
+        query_context="list auth middleware files",
+        sample_content=_SAMPLE,
+    )
+
+
+def _analyze(tracker: ContextTracker, turn: int) -> list[str]:
+    return [rec.hash_key for rec in tracker.analyze_query(_QUERY, turn, workspace_key="ws")]
+
+
+def test_retracking_keeps_the_turn_and_time_first_seen(monkeypatch) -> None:
+    clock = iter([1000.0, 1250.0])
+    monkeypatch.setattr("headroom.ccr.context_tracker.time.time", lambda: next(clock))
+    tracker = ContextTracker()
+
+    _track(tracker, 1)
+    _track(tracker, 7)
+
+    ctx = tracker._contexts["h1"]
+    assert ctx.turn_number == 1
+    assert ctx.timestamp == 1000.0
+
+
+def test_context_still_in_history_expires_after_max_age(monkeypatch) -> None:
+    now = {"t": 1000.0}
+    monkeypatch.setattr("headroom.ccr.context_tracker.time.time", lambda: now["t"])
+    tracker = ContextTracker(ContextTrackerConfig(max_turn_distance=0))
+
+    _track(tracker, 1)
+    assert _analyze(tracker, 1) == ["h1"]
+    # Re-sent with the history on every later request, as the handler does.
+    for turn in range(2, 6):
+        now["t"] += 100.0
+        _track(tracker, turn)
+
+    assert _analyze(tracker, 5) == []  # first tracked 400 s ago
+
+
+def test_context_many_turns_back_is_not_expanded() -> None:
+    tracker = ContextTracker()
+
+    for turn in range(1, 13):
+        _track(tracker, turn)  # still in the history on every request
+
+    assert _analyze(tracker, 12) == []
+
+
+def test_context_within_turn_distance_is_still_expanded() -> None:
+    tracker = ContextTracker()
+
+    for turn in range(1, 5):
+        _track(tracker, turn)
+
+    assert _analyze(tracker, 4) == ["h1"]
+
+
+def test_turn_distance_lowers_relevance_before_the_cutoff() -> None:
+    tracker = ContextTracker()
+    _track(tracker, 1)
+    near = tracker.analyze_query(_QUERY, 1, workspace_key="ws")[0].relevance_score
+    far = tracker.analyze_query(_QUERY, 8, workspace_key="ws")
+    assert not far or far[0].relevance_score < near
+
+
+def test_zero_turn_distance_disables_the_turn_gate() -> None:
+    tracker = ContextTracker(ContextTrackerConfig(max_turn_distance=0))
+    _track(tracker, 1)
+
+    assert _analyze(tracker, 500) == ["h1"]
+
+
+def test_proxy_config_sets_the_turn_distance() -> None:
+    config = ProxyConfig(ccr_context_tracking=True, ccr_max_turn_distance=3)
+    app = create_app(config)
+    assert app.state.proxy.ccr_context_tracker.config.max_turn_distance == 3
+
+
+def _history(hash_key: str, query: str) -> list[dict]:
+    return [
+        {"role": "user", "content": _LEAD_QUERY},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": f"[40 items compressed to 4. Retrieve more: hash={hash_key}]",
+                }
+            ],
+        },
+        {"role": "assistant", "content": "Listed them."},
+        {"role": "user", "content": query},
+    ]
+
+
+def test_messages_route_stops_reinjecting_an_old_compression(tmp_path) -> None:
+    from tests.test_ccr_expansion_conversation_scope import _client
+
+    cwd = str(tmp_path)
+    with _client() as client:
+        hash_key = _track_lead_compression(client.app.state.proxy, cwd)
+        query = "review the auth middleware session handling"
+
+        first = _forwarded_blob(_forwarded_request(client, cwd, _history(hash_key, query)))
+        assert _EXPANSION_TAG in first
+
+        # The same conversation keeps going: every request carries the marker.
+        for i in range(12):
+            _forwarded_request(client, cwd, _history(hash_key, f"unrelated step {i}"))
+
+        late = _forwarded_blob(_forwarded_request(client, cwd, _history(hash_key, query)))
+
+    assert _EXPANSION_TAG not in late
