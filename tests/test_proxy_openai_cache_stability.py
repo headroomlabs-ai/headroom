@@ -57,7 +57,7 @@ class _FakePrefixTracker:
 def _make_proxy_client(**config_overrides) -> TestClient:  # noqa: ANN003
     config = ProxyConfig(
         optimize=False,
-        cache_enabled=False,
+        cache_enabled=config_overrides.pop("cache_enabled", False),
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
         log_requests=False,
@@ -1327,3 +1327,159 @@ def test_openai_chat_custom_base_flood_cannot_grow_the_provider_set(
         }
     finally:
         reset_otel_metrics()
+
+
+@pytest.mark.parametrize("drop_frozen", [True, False], ids=["drop-frozen", "rewrite-frozen"])
+def test_cache_mode_does_not_duplicate_surviving_frozen_messages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, drop_frozen: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "frozen request"},
+        {"role": "assistant", "content": "frozen response"},
+        {"role": "user", "content": "live request"},
+    ]
+    captured = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content)["messages"])
+        return _provider_reply(request)
+
+    def shorten_messages(**kwargs):  # noqa: ANN001, ANN003, ANN202
+        result = _compress_unfrozen_tool_results(**kwargs)
+        if drop_frozen:
+            result.messages = result.messages[1:]
+        else:
+            result.messages = result.messages[:-1]
+            result.messages[1] = {**result.messages[1], "content": "rewritten frozen request"}
+        return result
+
+    with _make_proxy_client() as client:
+        proxy = client.app.state.proxy
+        proxy.config.optimize = True
+        proxy.config.mode = "cache"
+        _install_tracker(proxy, _FakePrefixTracker(frozen_count=3))
+        proxy.openai_pipeline.apply = shorten_messages
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"authorization": "Bearer test-key"},
+            json={"model": "gpt-4o-mini", "messages": history},
+        )
+        assert response.status_code == 200
+
+    assert captured == [history]
+
+
+@pytest.mark.parametrize("keep_turns", [0, 1])
+@pytest.mark.parametrize("warm_cache", [False, True], ids=["cold", "warm"])
+def test_cache_mode_respects_requested_history_trim(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    keep_turns: int,
+    warm_cache: bool,
+) -> None:
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "content": "old response"},
+        {"role": "user", "content": "recent request"},
+        {"role": "assistant", "content": "recent response"},
+        {"role": "user", "content": "live request"},
+    ]
+    expected = [history[0], *history[5 - 2 * keep_turns :]]
+    previous = history[:-1] if warm_cache else []
+    captured = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        assert "x-headroom-keep-last-turns" not in request.headers
+        captured.append(json.loads(request.content)["messages"])
+        return _provider_reply(request)
+
+    with _make_proxy_client() as client:
+        proxy = client.app.state.proxy
+        proxy.config.optimize = True
+        proxy.config.mode = "cache"
+        _install_tracker(proxy, _FakePrefixTracker(0, previous, previous))
+        proxy.openai_pipeline.apply = _compress_unfrozen_tool_results
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        response = client.post(
+            "/v1/chat/completions",
+            headers={
+                "authorization": "Bearer test-key",
+                "x-headroom-keep-last-turns": str(keep_turns),
+            },
+            json={"model": "gpt-4o-mini", "messages": history},
+        )
+        assert response.status_code == 200
+
+    assert captured == [expected]
+
+
+def test_response_cache_partitions_normalized_history_limits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("HEADROOM_REQUIRE_RUST_CORE", "false")
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "content": "old response"},
+        {"role": "user", "content": "recent request"},
+        {"role": "assistant", "content": "recent response"},
+        {"role": "user", "content": "live request"},
+    ]
+    captured = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        captured.append(messages)
+        reply = _provider_reply(request).json()
+        reply["choices"][0]["message"]["content"] = f"forwarded-{len(messages)}"
+        return httpx.Response(200, json=reply)
+
+    cases = [
+        ("0", False, 2),
+        ("00", False, 2),
+        (None, False, 6),
+        ("invalid", False, 6),
+        ("-1", False, 6),
+        ("1", False, 4),
+        ("+01", False, 4),
+        ("0", True, 6),
+    ]
+    with _make_proxy_client(cache_enabled=True) as client:
+        proxy = client.app.state.proxy
+        proxy.config.optimize = True
+        proxy.config.mode = "cache"
+        _install_tracker(proxy, _FakePrefixTracker(0))
+        proxy.openai_pipeline.apply = _compress_unfrozen_tool_results
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(provider))
+        for limit, bypass, expected_count in cases:
+            headers = {"authorization": "Bearer test-key"}
+            if limit is not None:
+                headers["x-headroom-keep-last-turns"] = limit
+            if bypass:
+                headers["x-headroom-bypass"] = "true"
+            response = client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "gpt-4o-mini", "messages": history},
+            )
+            assert response.status_code == 200
+            assert (
+                response.json()["choices"][0]["message"]["content"] == f"forwarded-{expected_count}"
+            )
+
+    assert captured == [
+        [history[0], history[-1]],
+        history,
+        [history[0], *history[3:]],
+    ]
