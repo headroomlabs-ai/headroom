@@ -57,7 +57,14 @@ from headroom.install.runtime import (
 from headroom.install.state import ManifestError, load_manifest, save_manifest
 from headroom.install.supervisors import start_supervisor
 from headroom.providers.claude import TOOL_SEARCH_DEFAULT, TOOL_SEARCH_ENV
-from headroom.providers.claude.runtime import TOOL_SEARCH_FOUNDRY_DEFAULT
+from headroom.providers.claude.runtime import (
+    REMOTE_CONTROL_BASE_URL_ENV,
+    TOOL_SEARCH_FOUNDRY_DEFAULT,
+    detect_claude_code_version,
+    remote_control_applies_to_auth,
+    remote_control_gate_active,
+    remote_control_gate_message,
+)
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
     root_assignment_lines,
@@ -215,23 +222,40 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
-def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
-    logger.debug("ensure claude hooks: %s (profile=%s, port=%s)", path, profile, port)
+def _claude_proxy_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def _ensure_claude_hooks(path: Path, profile: str, port: int, *, routing: bool = True) -> None:
+    """Write Headroom's Claude Code hooks, and its provider routing unless ``routing`` is off.
+
+    Without routing (#4950) Claude Code keeps talking to api.anthropic.com, so
+    Remote Control stays available; the hooks still keep the proxy running for
+    the MCP tools. A routing URL an earlier ``init`` wrote for this port is
+    removed, and any other ``ANTHROPIC_BASE_URL`` is left alone.
+    """
+    logger.debug(
+        "ensure claude hooks: %s (profile=%s, port=%s, routing=%s)", path, profile, port, routing
+    )
     payload = _json_file(path)
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-    env_map["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
-    # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
-    # Claude Code stops deferring MCP/system tool schemas and materializes them
-    # all into its context window — overflowing it (breaks sub-agent spawns,
-    # forces constant compaction). Keep deferral on; respect a user-set value.
-    # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
-    tool_search_default = (
-        TOOL_SEARCH_FOUNDRY_DEFAULT
-        if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
-        else TOOL_SEARCH_DEFAULT
-    )
-    env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
-    payload["env"] = env_map
+    if routing:
+        env_map["ANTHROPIC_BASE_URL"] = _claude_proxy_url(port)
+        # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
+        # Claude Code stops deferring MCP/system tool schemas and materializes them
+        # all into its context window — overflowing it (breaks sub-agent spawns,
+        # forces constant compaction). Keep deferral on; respect a user-set value.
+        # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
+        tool_search_default = (
+            TOOL_SEARCH_FOUNDRY_DEFAULT
+            if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
+            else TOOL_SEARCH_DEFAULT
+        )
+        env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
+    elif env_map.get("ANTHROPIC_BASE_URL") == _claude_proxy_url(port):
+        del env_map["ANTHROPIC_BASE_URL"]
+    if env_map or "env" in payload:
+        payload["env"] = env_map
 
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
     command = _hook_command("--profile", profile)
@@ -1004,10 +1028,53 @@ def _format_empty_detection_error(global_scope: bool) -> str:
     return "\n".join(lines)
 
 
-def _init_claude(*, global_scope: bool, profile: str, port: int) -> None:
-    _ensure_claude_hooks(_claude_scope_path(global_scope), profile, port)
+def _claude_remote_control_warning(settings_path: Path, port: int) -> str | None:
+    """Remote Control notice for a Claude Code that ``init`` just routed (#4950).
+
+    Same rules as ``wrap`` and ``doctor`` (#1779): only for an auth mode that
+    has Remote Control (no API key or cloud IAM, read from the shell over the
+    settings ``env`` just written) and a Claude Code at or past the gated
+    version, or one whose version is unknown.
+    """
+    settings_env = _json_file(settings_path).get("env")
+    effective_env: dict[str, object] = {
+        **(settings_env if isinstance(settings_env, dict) else {}),
+        **os.environ,
+    }
+    if not remote_control_applies_to_auth(effective_env):
+        return None
+    base_url = _claude_proxy_url(port)
+    version = detect_claude_code_version()
+    if not remote_control_gate_active(base_url, effective_env, version):
+        return None
+    return remote_control_gate_message(
+        f"{REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}", version=version
+    )
+
+
+def _init_claude(*, global_scope: bool, profile: str, port: int, routing: bool = True) -> None:
+    settings_path = _claude_scope_path(global_scope)
+    _ensure_claude_hooks(settings_path, profile, port, routing=routing)
     _install_claude_marketplace("user" if global_scope else "local")
-    click.echo(f"Configured Claude Code ({'user' if global_scope else 'local'} scope).")
+    scope = "user" if global_scope else "local"
+    scope_flag = " -g" if global_scope else ""
+    if not routing:
+        click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
+        click.echo(
+            "Claude Code talks to api.anthropic.com directly, so Remote Control stays "
+            "available; Headroom does not compress its requests. The hooks keep the "
+            "proxy running for the Headroom MCP tools."
+        )
+        click.echo("Restart Claude Code to activate Headroom hooks.")
+        return
+    click.echo(f"Configured Claude Code ({scope} scope).")
+    warning = _claude_remote_control_warning(settings_path, port)
+    if warning:
+        click.echo(f"Warning: {warning}")
+        click.echo(
+            f"  To keep Remote Control, run `headroom init{scope_flag} claude --no-routing` "
+            "(hooks and MCP tools only, no compression of Claude Code's requests)."
+        )
     click.echo("Restart Claude Code to activate Headroom hooks and provider routing.")
 
 
@@ -1062,6 +1129,7 @@ def _run_init_targets(
     anyllm_provider: str | None,
     region: str | None,
     memory: bool,
+    claude_routing: bool = True,
 ) -> None:
     logger.debug(
         "run_init_targets: targets=%s global_scope=%s port=%s backend=%s memory=%s",
@@ -1085,7 +1153,9 @@ def _run_init_targets(
     for target in targets:
         logger.debug("run_init_targets: dispatching -> %s", target)
         if target == "claude":
-            _init_claude(global_scope=global_scope, profile=profile, port=port)
+            _init_claude(
+                global_scope=global_scope, profile=profile, port=port, routing=claude_routing
+            )
         elif target == "copilot":
             _init_copilot(global_scope=global_scope, profile=profile, port=port, backend=backend)
         elif target == "codex":
@@ -1223,10 +1293,20 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
 
 
 @init.command("claude")
+@click.option(
+    "--no-routing",
+    is_flag=True,
+    help=(
+        "Install the hooks and MCP tools without pointing Claude Code at the proxy "
+        "(no ANTHROPIC_BASE_URL). Keeps Remote Control available; Claude Code's "
+        "requests are not compressed."
+    ),
+)
 @click.pass_context
-def init_claude(ctx: click.Context) -> None:
+def init_claude(ctx: click.Context, no_routing: bool) -> None:
     """Install Claude Code durable hooks and provider routing."""
     _run_init_targets(
+        claude_routing=not no_routing,
         targets=["claude"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
         port=int(_ctx_value(ctx, "port") or 8787),
