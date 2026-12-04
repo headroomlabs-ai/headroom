@@ -1644,3 +1644,50 @@ class TestAntigravityLoopIdentity:
         loops = detect_loops(self._sessions(tmp_path, [str(d)] * 3))
 
         assert [loop.count for loop in loops] == [3]
+
+
+class TestShellLoopDirectoryIdentity:
+    def _calls(self, cwds: list[str]) -> list:
+        from headroom.learn.models import ErrorCategory, ToolCall
+
+        return [
+            ToolCall(
+                name="Bash",
+                tool_call_id=f"c{i}",
+                input_data={"command": "npm test", "cwd": cwd},
+                output="x" * 4000,
+                is_error=False,
+                error_category=ErrorCategory.UNKNOWN,
+                msg_index=i,
+            )
+            for i, cwd in enumerate(cwds)
+        ]
+
+    def test_directories_differing_only_by_case_are_not_merged(self):
+        from headroom.learn.models import SessionData
+
+        calls = self._calls(["/work/repo/API", "/work/repo/API", "/work/repo/api"])
+
+        loops = detect_loops([SessionData(session_id="s", tool_calls=calls, events=[])])
+
+        assert [loop.count for loop in loops] == []
+
+    def test_signature_stays_command_only_so_rule_weighting_still_matches(self):
+        from headroom.learn.loops import apply_loop_weighting
+        from headroom.learn.models import SessionData
+
+        calls = self._calls(["/home/alice/src/monorepo/backend"] * 3)
+        loops = detect_loops([SessionData(session_id="s", tool_calls=calls, events=[])])
+        rec = Recommendation(
+            target=RecommendationTarget.CONTEXT_FILE,
+            section="Commands",
+            content="Avoid rerunning npm test before changing the implementation",
+            confidence=0.9,
+            evidence_count=3,
+            estimated_tokens_saved=1,
+        )
+
+        apply_loop_weighting([rec], loops)
+
+        assert "monorepo" not in loops[0].signature
+        assert rec.estimated_tokens_saved >= loops[0].wasted_tokens

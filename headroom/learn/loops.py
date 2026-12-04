@@ -169,10 +169,6 @@ def _canonical_signature(tc: ToolCall) -> str:
     if tc.name.lower() in ("bash", "shell"):
         raw = _PAGINATION_RE.sub(" ", raw)
         raw = _INT_RE.sub("N", raw)
-        # The same command in another directory is separate work, not a retry.
-        cwd = tc.input_data.get("cwd") if isinstance(tc.input_data, dict) else None
-        if isinstance(cwd, str) and cwd.strip():
-            raw = f"{raw} @ {cwd.strip()}"
     # ``" ".join(split())`` collapses whitespace runs and strips, identically to
     # ``re.sub(r"\s+", " ", raw).strip()`` but without the regex engine walking the
     # whole input — the dominant cost now that the signature is the untruncated one.
@@ -180,14 +176,29 @@ def _canonical_signature(tc: ToolCall) -> str:
     return f"{tc.name.lower()}::{raw}"
 
 
-def _group_key(signature: str) -> str:
-    """Fixed-size grouping key for a canonical signature.
+def _shell_cwd(tc: ToolCall) -> str:
+    """Working directory of a shell call, verbatim, or "" when it has none.
+
+    Kept out of the signature (which feeds fuzzy rule matching and is shown
+    nowhere) and out of its case/whitespace normalization: the same command in
+    another directory is separate work, and directories can differ by case.
+    """
+    if tc.name.lower() not in ("bash", "shell") or not isinstance(tc.input_data, dict):
+        return ""
+    cwd = tc.input_data.get("cwd")
+    return cwd.strip() if isinstance(cwd, str) else ""
+
+
+def _group_key(signature: str, cwd: str = "") -> str:
+    """Fixed-size grouping key for a canonical signature and working directory.
 
     The signature is lossless, so it can be as large as the tool input itself.
     Hashing keeps the grouping tables bounded regardless of input size; the
-    digest is never surfaced, only used to bucket identical signatures.
+    digest is never surfaced, only used to bucket identical signatures. The
+    NUL separator keeps the two fields from running into each other.
     """
-    return hashlib.blake2b(signature.encode("utf-8", "replace"), digest_size=16).hexdigest()
+    material = f"{signature}\x00{cwd}" if cwd else signature
+    return hashlib.blake2b(material.encode("utf-8", "replace"), digest_size=16).hexdigest()
 
 
 def _fuzzy_signature(signature: str) -> str:
@@ -267,7 +278,7 @@ def detect_loops(
         per_session: dict[str, list[ToolCall]] = {}
         for tc in session.tool_calls:
             sig = _canonical_signature(tc)
-            key = _group_key(sig)
+            key = _group_key(sig, _shell_cwd(tc))
             signatures.setdefault(key, sig)
             per_session.setdefault(key, []).append(tc)
         # Merge each session's qualifying groups into the global view keyed by

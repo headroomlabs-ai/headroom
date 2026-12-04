@@ -310,13 +310,17 @@ def learn(
                 click.echo("  No conversation data found.")
                 continue
 
-            click.echo(f"  Analyzing with {resolved_model}...")
             # Show the analyzer the file the writer will actually update, so a
             # custom --target keeps its earlier learnings across runs.
             context_path = getattr(writer, "context_path", None)
-            analysis_proj = (
-                dataclasses.replace(proj, context_file=context_path(proj)) if context_path else proj
-            )
+            analysis_proj = proj
+            if context_path:
+                target_file = context_path(proj)
+                if target_file.exists() and not target_file.is_file():
+                    click.echo(f"  Skipping (context target is not a file): {target_file}")
+                    continue
+                analysis_proj = dataclasses.replace(proj, context_file=target_file)
+            click.echo(f"  Analyzing with {resolved_model}...")
             result_data = analyzer.analyze(analysis_proj, sessions, on_progress=_on_progress)
             total_projects += 1
             total_failures += result_data.total_failures
