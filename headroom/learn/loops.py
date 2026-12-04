@@ -91,6 +91,7 @@ class LoopPattern:
     is_error_loop: bool
     wasted_tokens: int
     msg_indices: list[int] = field(default_factory=list)
+    cwd: str = ""  # Working directory of a shell loop, "" when it has none
 
     @property
     def kind(self) -> str:
@@ -315,6 +316,7 @@ def detect_loops(
                 is_error_loop=is_error_loop,
                 wasted_tokens=wasted,
                 msg_indices=sorted(c.msg_index for c in calls),
+                cwd=_shell_cwd(calls[0]),
             )
         )
 
@@ -348,8 +350,9 @@ def format_loops_for_digest(loops: list[LoopPattern], max_chars: int | None = No
     used = sum(len(ln) + 1 for ln in header)  # each line plus its newline
     entries: list[str] = []
     for lp in loops:
+        where = f" (in {lp.cwd})" if lp.cwd else ""
         entry = (
-            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}" '
+            f'- [{lp.kind}] {lp.tool}: "{lp.sample_input[:_SAMPLE_INPUT_CHARS]}"{where} '
             f"repeated {lp.count}x, ~{lp.wasted_tokens:,} tokens wasted "
             f"(messages {lp.msg_indices[:_DIGEST_MAX_INDICES]})"
         )
@@ -368,6 +371,15 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
+def _names_directory(haystack: str, cwd: str) -> bool:
+    """Whether lowercased rule text names *cwd* by full path or last component."""
+    path = cwd.rstrip("/\\").lower()
+    base = re.split(r"[/\\]", path)[-1]
+    if path and path in haystack:
+        return True
+    return bool(base) and re.search(rf"(?<![\w-]){re.escape(base)}(?![\w-])", haystack) is not None
+
+
 def apply_loop_weighting(recommendations: list[Recommendation], loops: list[LoopPattern]) -> None:
     """Boost recommendations that address a detected loop, in place.
 
@@ -377,12 +389,15 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     tokens and tag it as loop-derived. Because measured loop waste aggregates
     many repetitions, this reliably lifts loop guardrails above one-off rules
     without trusting the LLM to have weighted them correctly.
+
+    When the same shell command loops in several directories, a rule that
+    names one of them is credited with that directory's loop only.
     """
     if not loops:
         return
     for rec in recommendations:
         haystack = f"{rec.section} {rec.content}".lower()
-        best: LoopPattern | None = None
+        matches: list[LoopPattern] = []
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
@@ -391,8 +406,9 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # Require a majority of the signature's salient tokens to appear so
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
-                if best is None or lp.wasted_tokens > best.wasted_tokens:
-                    best = lp
+                matches.append(lp)
+        named = [lp for lp in matches if lp.cwd and _names_directory(haystack, lp.cwd)]
+        best = max(named or matches, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)
             rec.is_loop_guardrail = True

@@ -316,6 +316,73 @@ class TestApplyLoopWeighting:
         assert recs[0].is_loop_guardrail is False
 
 
+class TestShellLoopsInSeparateDirectories:
+    """The same command looping in two directories is two loops, and a rule
+    naming one directory is credited with that directory's loop only."""
+
+    @staticmethod
+    def _loops() -> list[LoopPattern]:
+        def calls(cwd: str, n: int, output: str, start: int) -> list[ToolCall]:
+            return [
+                ToolCall(
+                    name="Bash",
+                    tool_call_id=f"{cwd}-{i}",
+                    input_data={"command": "make", "cwd": cwd},
+                    output=output,
+                    is_error=False,
+                    msg_index=start + i,
+                )
+                for i in range(n)
+            ]
+
+        session = SessionData(
+            session_id="s1",
+            tool_calls=calls("/apps/frontend", 3, "f" * 400, 0)
+            + calls("/apps/Backend", 5, "b" * 4000, 10),
+        )
+        loops = detect_loops([session])
+        assert sorted(lp.count for lp in loops) == [3, 5]
+        return loops
+
+    @staticmethod
+    def _rec(content: str) -> Recommendation:
+        return Recommendation(
+            target=RecommendationTarget.CONTEXT_FILE,
+            section="make loop",
+            content=content,
+            estimated_tokens_saved=1,
+        )
+
+    def test_rule_naming_a_directory_gets_that_directorys_loop(self):
+        loops = self._loops()
+        frontend = next(lp for lp in loops if lp.cwd == "/apps/frontend")
+        rec = self._rec("Avoid rerunning make in frontend; read its output once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.is_loop_guardrail is True
+        assert rec.loop_occurrences == 3
+        assert rec.estimated_tokens_saved == frontend.wasted_tokens
+
+    def test_directory_match_ignores_case(self):
+        loops = self._loops()
+        backend = next(lp for lp in loops if lp.cwd == "/apps/Backend")
+        rec = self._rec("Avoid rerunning make in backend; read its output once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.loop_occurrences == 5
+        assert rec.estimated_tokens_saved == backend.wasted_tokens
+
+    def test_rule_naming_no_directory_gets_the_costliest_loop(self):
+        loops = self._loops()
+        rec = self._rec("Avoid rerunning make; read its output once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.loop_occurrences == 5
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_digest_shows_each_loops_directory(self):
+        digest = _build_digest(_project(), [], loops=self._loops())
+        assert "(in /apps/frontend)" in digest
+        assert "(in /apps/Backend)" in digest
+
+
 # =============================================================================
 # end-to-end analyze() with mocked LLM
 # =============================================================================
