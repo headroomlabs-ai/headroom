@@ -452,6 +452,65 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
+    @staticmethod
+    def _loops_by_command(*specs: tuple[str, str, int]) -> list[LoopPattern]:
+        """Loops from (command, cwd, output bytes) specs, three calls each."""
+        calls = [
+            ToolCall(
+                name="Bash",
+                tool_call_id=f"{cwd}-{command}-{i}",
+                input_data={"command": command, "cwd": cwd},
+                output="o" * size,
+                is_error=False,
+                msg_index=n * 10 + i,
+            )
+            for n, (command, cwd, size) in enumerate(specs)
+            for i in range(3)
+        ]
+        loops = detect_loops([SessionData(session_id="s1", tool_calls=calls)])
+        assert len(loops) == len(specs)
+        return loops
+
+    def test_pagination_variants_share_one_masking_set(self):
+        # Both samples normalize to one signature; the rule quotes only one.
+        loops = self._loops_by_command(
+            ("head -n 50 logs", "/repo/api/logs", 8000),
+            ("head -n 100 logs", "/repo/web/logs", 400),
+        )
+        costly = next(lp for lp in loops if lp.cwd == "/repo/api/logs")
+        rec = self._rec("Run `head -n 50 logs` only once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == costly.wasted_tokens
+
+    def test_pagination_variants_keep_an_explicit_directory_mention(self):
+        loops = self._loops_by_command(
+            ("head -n 50 logs", "/repo/api/logs", 8000),
+            ("head -n 100 logs", "/repo/web/logs", 400),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web/logs")
+        rec = self._rec("Run `head -n 50 logs` only once in /repo/web/logs.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_rule_naming_one_command_is_not_credited_with_a_sibling_command(self):
+        loops = self._loops_by_command(
+            ("npm test", "/repo/web", 400),
+            ("npm install", "/repo/api", 4000),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `npm test` only once in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_rule_naming_both_commands_takes_the_costliest(self):
+        loops = self._loops_by_command(
+            ("npm test", "/repo/web", 400),
+            ("npm install", "/repo/api", 4000),
+        )
+        rec = self._rec("Run `npm test` and `npm install` only once each.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
     def test_full_path_with_trailing_separator_ends_a_sentence(self):
         loops = self._two_dir_loops("make", "/repo/App", "/repo/app")
         named = next(lp for lp in loops if lp.cwd == "/repo/App")

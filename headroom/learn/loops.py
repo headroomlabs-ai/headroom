@@ -448,6 +448,7 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
         text = f"{rec.section} {rec.content}"
         haystack = text.lower()
         matches: list[LoopPattern] = []
+        complete: list[LoopPattern] = []
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
@@ -457,7 +458,20 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-        ranked = [(_directory_match(text, lp.cwd, _loop_commands(lp)), lp) for lp in matches]
+                if overlap == len(sig_tokens):
+                    complete.append(lp)
+        # A rule that spells out a loop's whole command is about that command,
+        # not about a sibling sharing one word (``npm test`` vs ``npm install``).
+        matches = complete or matches
+        # Loops sharing a signature are variants of one command (pagination,
+        # integers), so each is masked with every variant's rendering.
+        variants: dict[str, set[str]] = {}
+        for lp in matches:
+            variants.setdefault(lp.signature, set()).update(_loop_commands(lp))
+        masks = {
+            sig: tuple(sorted(forms, key=len, reverse=True)) for sig, forms in variants.items()
+        }
+        ranked = [(_directory_match(text, lp.cwd, masks[lp.signature]), lp) for lp in matches]
         # Directory rank narrows only among loops of the same command; loops of
         # different commands compete on measured waste alone.
         top: dict[str, int] = {}
