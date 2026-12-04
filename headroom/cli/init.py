@@ -30,6 +30,7 @@ from click.core import ParameterSource
 from headroom.cli.port_discovery import (
     DEFAULT_PROXY_PORT,
     env_port,
+    loopback_port,
     reconcile_default_port,
     warn_codex_provider_port_change,
 )
@@ -37,7 +38,6 @@ from headroom.install.models import (
     ConfigScope,
     DeploymentManifest,
     InstallPreset,
-    ManagedMutation,
     RuntimeKind,
     SupervisorKind,
 )
@@ -47,6 +47,7 @@ from headroom.install.paths import (
     codex_home_dir,
     codex_hooks_path,
     codex_project_config_path,
+    profile_root,
     validate_profile_name,
 )
 from headroom.install.planner import build_manifest
@@ -234,10 +235,13 @@ def _claude_proxy_url(port: int) -> str:
     return f"http://127.0.0.1:{port}"
 
 
-# Records, in the scope's runtime manifest, which ANTHROPIC_BASE_URL `init claude`
-# wrote into which settings file (#4950). `data["ANTHROPIC_BASE_URL"]` is None
-# after a `--no-routing` init: init then owns no routing in that file.
-_CLAUDE_ROUTING_MUTATION = "init-claude-routing"
+# Which ANTHROPIC_BASE_URL `init claude` wrote into which Claude settings file
+# (#4950), kept in its own file beside the profile's manifest:
+# {"<settings path>": "<url>" | null}. Null after a `--no-routing` init: init
+# owns no routing in that file. Not a manifest mutation: those are replayed by
+# `install stop`/`remove` through the Claude reverter, which would read this
+# record as saved settings to restore and delete the user's own values.
+_CLAUDE_ROUTING_FILE = "claude-routing.json"
 
 
 def _load_manifest_quietly(profile: str) -> DeploymentManifest | None:
@@ -247,59 +251,77 @@ def _load_manifest_quietly(profile: str) -> DeploymentManifest | None:
         return None
 
 
-def _claude_routing_record(
-    manifest: DeploymentManifest | None, settings_path: Path
-) -> ManagedMutation | None:
-    for mutation in manifest.mutations if manifest else []:
-        if (
-            mutation.target == "claude"
-            and mutation.kind == _CLAUDE_ROUTING_MUTATION
-            and mutation.path == str(settings_path)
-        ):
-            return mutation
-    return None
+def _claude_routing_records_path(profile: str) -> Path:
+    return profile_root(profile) / _CLAUDE_ROUTING_FILE
 
 
-def _claude_owned_routing(previous: DeploymentManifest | None, settings_path: Path) -> str | None:
-    """The ANTHROPIC_BASE_URL an earlier ``init claude`` wrote to ``settings_path``.
+def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
+    """Recorded routing per settings file, or None for a profile without records.
 
-    A recorded value is authoritative. An install from before the record
-    existed has none; every such ``init claude`` routed, and wrote exactly the
-    URL for its manifest's port, so that state establishes ownership. With no
-    earlier Claude init in this scope, init owns nothing: a matching port alone
-    does not make a hand-written URL Headroom's.
+    None means the profile predates ownership records (or never set up
+    Claude): the caller cannot tell what init wrote. A file that exists but
+    cannot be read is treated as empty, so nothing is claimed from it.
     """
-    record = _claude_routing_record(previous, settings_path)
-    if record is not None:
-        value = record.data.get("ANTHROPIC_BASE_URL")
-        return str(value) if value else None
-    if previous is not None and "claude" in previous.targets:
-        return _claude_proxy_url(previous.port)
-    return None
+    path = _claude_routing_records_path(profile)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {str(key): (str(value) if value else None) for key, value in payload.items()}
 
 
 def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
-    manifest = _load_manifest_quietly(profile)
-    if manifest is None:
-        return
-    manifest.mutations = [
-        mutation
-        for mutation in manifest.mutations
-        if not (
-            mutation.target == "claude"
-            and mutation.kind == _CLAUDE_ROUTING_MUTATION
-            and mutation.path == str(settings_path)
-        )
-    ]
-    manifest.mutations.append(
-        ManagedMutation(
-            target="claude",
-            kind=_CLAUDE_ROUTING_MUTATION,
-            path=str(settings_path),
-            data={"ANTHROPIC_BASE_URL": base_url},
-        )
+    records = _claude_routing_records(profile) or {}
+    records[str(settings_path)] = base_url
+    path = _claude_routing_records_path(profile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
+
+
+def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> bool:
+    """Ask before removing routing from an install that predates ownership records.
+
+    Such an install did write a loopback URL, but the scope's shared runtime
+    port may have moved since (another agent's init updates it), so the URL
+    cannot be matched safely. Only an interactive user can confirm it.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    return click.confirm(
+        f"{settings_path} has ANTHROPIC_BASE_URL={base_url}, most likely written by an "
+        "earlier `headroom init claude` before init recorded what it writes. Remove it?",
+        default=False,
     )
-    save_manifest(manifest)
+
+
+def _claude_owned_routing(
+    profile: str,
+    previous: DeploymentManifest | None,
+    settings_path: Path,
+) -> str | None:
+    """The ANTHROPIC_BASE_URL in ``settings_path`` that init may remove, if any.
+
+    With ownership records, only the URL recorded for this exact file: a
+    record for another settings file (another ``CLAUDE_CONFIG_DIR``) or none
+    at all authorises nothing. A profile from before the records existed is
+    resolved explicitly: a loopback URL in a scope where Claude was set up
+    before is removed only if the user confirms it.
+    """
+    records = _claude_routing_records(profile)
+    if records is not None:
+        return records.get(str(settings_path))
+    if previous is None or "claude" not in previous.targets:
+        return None
+    env = _json_file(settings_path).get("env")
+    current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    if not current or loopback_port(str(current)) is None:
+        return None
+    current = str(current)
+    return current if _legacy_routing_removal_confirmed(current, settings_path) else None
 
 
 def _ensure_claude_hooks(
@@ -1159,7 +1181,7 @@ def _init_claude(
             profile,
             port,
             routing=False,
-            owned_base_url=_claude_owned_routing(previous_manifest, settings_path),
+            owned_base_url=_claude_owned_routing(profile, previous_manifest, settings_path),
         )
         _record_claude_routing(profile, settings_path, None)
     _install_claude_marketplace(scope)
@@ -1167,9 +1189,9 @@ def _init_claude(
         click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
         if retained:
             click.echo(
-                f"Kept ANTHROPIC_BASE_URL={retained} in {settings_path}: Headroom did not "
-                "write it, so it was left in place and Claude Code still sends its "
-                "requests there."
+                f"Kept ANTHROPIC_BASE_URL={retained} in {settings_path}: Headroom has no "
+                "record of writing it, so it was left in place and Claude Code still "
+                "sends its requests there."
             )
             if is_custom_anthropic_base_url(retained):
                 click.echo(
@@ -1319,9 +1341,11 @@ def _resolve_init_port(ctx: click.Context, port: int) -> int:
     """Honor ``--port``; otherwise ``HEADROOM_PORT``; otherwise reconcile with a live proxy.
 
     Skipped for the internal ``init hook`` group: hooks run non-interactively
-    on every session start and must stay silent and fast.
+    on every session start and must stay silent and fast. Deferred for
+    ``init claude``, which resolves its port after reading ``--no-routing``
+    (see :func:`_claude_init_port`).
     """
-    if ctx.invoked_subcommand == "hook":
+    if ctx.invoked_subcommand in ("hook", "claude"):
         return port
     if ctx.get_parameter_source("port") is not ParameterSource.DEFAULT:
         return port
@@ -1389,10 +1413,7 @@ def init(
         ctx.obj = {
             "global_scope": global_scope,
             "port": port,
-            "port_explicit": (
-                ctx.get_parameter_source("port") is not ParameterSource.DEFAULT
-                or env_port() is not None
-            ),
+            "port_flag_given": ctx.get_parameter_source("port") is not ParameterSource.DEFAULT,
             "backend": backend,
             "anyllm_provider": anyllm_provider,
             "region": region,
@@ -1421,6 +1442,26 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
     return (ctx.obj or {}).get(key)
 
 
+def _claude_init_port(port: int, *, flag_given: bool, no_routing: bool, global_scope: bool) -> int:
+    """Port for ``init claude``: ``--port``, then ``HEADROOM_PORT``, then the rest.
+
+    Undoing routing must not move the proxy, so ``--no-routing`` on a scope
+    that is already set up keeps its saved port and skips live-proxy discovery
+    and its prompt, rather than asking and then overriding the answer.
+    Otherwise this is :func:`_resolve_init_port`'s order.
+    """
+    if flag_given:
+        return port
+    configured = env_port()
+    if configured is not None:
+        return configured
+    if no_routing:
+        previous = _load_manifest_quietly(_runtime_profile(global_scope))
+        if previous is not None:
+            return int(previous.port)
+    return reconcile_default_port(port)
+
+
 @init.command("claude")
 @click.option(
     "--no-routing",
@@ -1435,13 +1476,12 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
 def init_claude(ctx: click.Context, no_routing: bool) -> None:
     """Install Claude Code durable hooks and provider routing."""
     global_scope = bool(_ctx_value(ctx, "global_scope"))
-    port = int(_ctx_value(ctx, "port") or 8787)
-    if no_routing and not _ctx_value(ctx, "port_explicit"):
-        # Undoing routing must not move the proxy: without --port or
-        # HEADROOM_PORT, keep the port this scope is already set up for.
-        previous = _load_manifest_quietly(_runtime_profile(global_scope))
-        if previous is not None:
-            port = int(previous.port)
+    port = _claude_init_port(
+        int(_ctx_value(ctx, "port") or DEFAULT_PROXY_PORT),
+        flag_given=bool(_ctx_value(ctx, "port_flag_given")),
+        no_routing=no_routing,
+        global_scope=global_scope,
+    )
     _run_init_targets(
         claude_routing=not no_routing,
         targets=["claude"],

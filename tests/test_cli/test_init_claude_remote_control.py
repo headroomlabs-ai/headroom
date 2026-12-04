@@ -256,21 +256,166 @@ def test_url_changed_after_routed_init_is_kept(init_env, monkeypatch) -> None:
     assert "Kept ANTHROPIC_BASE_URL=http://127.0.0.1:9999" in result.output
 
 
-def test_routing_written_before_ownership_was_recorded_is_removed(init_env, monkeypatch) -> None:
+def _make_legacy(init_cli) -> None:
+    """Turn the scope into an install from before ownership records existed."""
+    records = init_cli._claude_routing_records_path(init_cli._runtime_profile(False))
+    records.unlink()
+
+
+def test_legacy_routing_is_kept_and_reported_without_confirmation(init_env, monkeypatch) -> None:
     init_cli, fake_main, settings = init_env
     _set_version(monkeypatch, init_cli, GATED)
     runner = CliRunner()
     assert runner.invoke(fake_main, ["init", "--port", "18788", "claude"]).exit_code == 0
-    # An install from before routing was recorded: same manifest, no record.
-    manifest = _manifest(init_cli)
-    manifest.mutations = []
-    init_cli.save_manifest(manifest)
+    _make_legacy(init_cli)
+
+    result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18788"
+    assert "Kept ANTHROPIC_BASE_URL=http://127.0.0.1:18788" in result.output
+
+
+def test_legacy_routing_is_removed_once_the_user_confirms(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18788", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+    asked: list[str] = []
+    monkeypatch.setattr(
+        init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda url, path: asked.append(url) or True,
+    )
 
     result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
 
     assert result.exit_code == 0, result.output
     env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
     assert "ANTHROPIC_BASE_URL" not in env
+    assert asked == ["http://127.0.0.1:18788"]
+
+
+def test_legacy_routing_after_a_codex_port_change_is_offered_by_its_url(
+    init_env, monkeypatch
+) -> None:
+    """The shared runtime port moved (Codex init); the URL Claude has is what counts."""
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18787", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+    manifest = _manifest(init_cli)
+    manifest.port = 18790  # what a later Codex-only init in this scope leaves
+    init_cli.save_manifest(manifest)
+    monkeypatch.setattr(init_cli, "_legacy_routing_removal_confirmed", lambda url, path: True)
+
+    result = runner.invoke(fake_main, ["init", "--port", "18787", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+def test_hook_only_profile_stop_keeps_the_users_settings(init_env, monkeypatch) -> None:
+    from headroom.install.providers import revert_mutations
+
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                    "ENABLE_TOOL_SEARCH": "true",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert CliRunner().invoke(fake_main, ["init", "claude", "--no-routing"]).exit_code == 0
+
+    # What `headroom install stop` / `remove` replay for the profile.
+    revert_mutations(_manifest(init_cli), restore_backup=False)
+
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env == {
+        "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+        "ENABLE_TOOL_SEARCH": "true",
+    }
+
+
+def test_routed_profile_stop_does_not_touch_settings_either(init_env, monkeypatch) -> None:
+    from headroom.install.providers import revert_mutations
+
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    assert CliRunner().invoke(fake_main, ["init", "claude"]).exit_code == 0
+    before = settings.read_text(encoding="utf-8")
+
+    revert_mutations(_manifest(init_cli), restore_backup=False)
+
+    assert settings.read_text(encoding="utf-8") == before
+    assert _manifest(init_cli).mutations == []
+
+
+def test_record_for_one_settings_dir_does_not_claim_another(
+    init_env, monkeypatch, tmp_path
+) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    dir_a, dir_b = tmp_path / "claude-a", tmp_path / "claude-b"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(dir_a))
+    assert runner.invoke(fake_main, ["init", "-g", "--port", "18787", "claude"]).exit_code == 0
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(dir_b))
+    dir_b.mkdir()
+    (dir_b / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18787"}}), encoding="utf-8"
+    )
+    result = runner.invoke(fake_main, ["init", "-g", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    env_b = json.loads((dir_b / "settings.json").read_text(encoding="utf-8"))["env"]
+    assert env_b["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18787"
+    env_a = json.loads((dir_a / "settings.json").read_text(encoding="utf-8"))["env"]
+    assert env_a["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18787", "A was not touched"
+
+
+def test_no_routing_rerun_skips_the_live_proxy_prompt(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18787", "claude"]).exit_code == 0
+    offered: list[int] = []
+    # A different live proxy on 18790 would be offered, and accepted.
+    monkeypatch.setattr(
+        init_cli, "reconcile_default_port", lambda port, **kwargs: offered.append(port) or 18790
+    )
+
+    result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    assert offered == [], "no prompt whose answer would then be ignored"
+    assert _manifest(init_cli).port == 18787
+    env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+def test_routed_init_still_offers_a_live_proxy(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    monkeypatch.setattr(init_cli, "reconcile_default_port", lambda port, **kwargs: 18790)
+
+    result = CliRunner().invoke(fake_main, ["init", "claude"])
+
+    assert result.exit_code == 0, result.output
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18790"
 
 
 def test_explicit_port_on_no_routing_rerun_wins(init_env, monkeypatch) -> None:
