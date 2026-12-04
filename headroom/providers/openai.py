@@ -37,7 +37,9 @@ _PRICING_STALE_DAYS = 60  # Warn if pricing data is older than this
 _PRICING_WARNING_SHOWN = False
 _UNKNOWN_MODEL_WARNINGS: set[str] = set()
 # Models whose price came from the built-in table rather than LiteLLM.
-_PRICING_FALLBACK_WARNINGS: set[str] = set()
+# Its dedup guard is defined beside the unknown-pricing one below: both are
+# bounded ``WarnOnce`` guards, because a plain set retains every distinct
+# client-supplied name for the life of the proxy (#3825 re-review).
 # Models that fell through every price source to the unknown-model default
 # (issue #3732). A cost computed from one of these is a guess, not a lookup.
 # Dedup is the bounded ``WarnOnce`` guard: at most
@@ -48,6 +50,9 @@ _PRICING_FALLBACK_WARNINGS: set[str] = set()
 # the tracker's per-model maps (``MAX_TRACKED_MODELS``).
 _MAX_WARNED_UNKNOWN_PRICING_MODELS = 200
 _UNKNOWN_PRICING_WARNINGS = WarnOnce(_MAX_WARNED_UNKNOWN_PRICING_MODELS, "models without pricing")
+_PRICING_FALLBACK_WARNINGS = WarnOnce(
+    _MAX_WARNED_UNKNOWN_PRICING_MODELS, "models priced from the built-in table"
+)
 
 TIKTOKEN_AVAILABLE = importlib.util.find_spec("tiktoken") is not None
 
@@ -868,10 +873,15 @@ class OpenAIProvider(Provider):
         )
 
     def _warn_pricing_fallback(self, model: str) -> None:
-        """Warn once per model that pricing came from the built-in table."""
-        if model in _PRICING_FALLBACK_WARNINGS:
+        """Warn once per model that pricing came from the built-in table.
+
+        Deduped through the bounded ``WarnOnce`` guard, not a plain set:
+        model names are client-supplied, and the set kept every distinct
+        name for the life of the proxy, so a caller could grow it without
+        bound by sending fresh names (#3825 re-review).
+        """
+        if not _PRICING_FALLBACK_WARNINGS.first(model, logger):
             return
-        _PRICING_FALLBACK_WARNINGS.add(model)
         stale = _check_pricing_staleness()
         logger.debug(
             "No LiteLLM pricing for '%s'; using built-in estimate.%s",

@@ -474,6 +474,17 @@ def _resolve_outcome_pricing(
         PRICE_BASIS_ESTIMATED,
         PRICE_BASIS_MEASURED,
     )
+    from headroom.proxy.passthrough import CUSTOM_BASE_PROVIDER
+
+    # ``custom`` is the reporting label for OpenAI-compatible chat traffic on
+    # a custom base URL (``x-headroom-base-url``); no provider registers under
+    # it, so the lookup below found nothing and the request booked catalog or
+    # fallback rates instead of the operator's configured price. The request
+    # was served by the OpenAI pipeline, so its pricing lives on the OpenAI
+    # provider -- resolve through it (#3825 re-review). The outcome keeps the
+    # ``custom`` label everywhere else; only this lookup is remapped.
+    if provider_name == CUSTOM_BASE_PROVIDER:
+        provider_name = "openai"
 
     provider = None
     runtime = getattr(handler, "provider_runtime", None)

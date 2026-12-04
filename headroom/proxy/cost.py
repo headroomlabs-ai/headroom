@@ -366,7 +366,20 @@ def build_prefix_cache_stats(
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
         pricing_source = "provider_default"
-        if cache_prices and input_price_per_token:
+        if input_price_per_token and model_name in getattr(
+            cost_tracker, "_fixed_pricing_by_model", {}
+        ):
+            # The selected price is a fixed (operator/provider-resolved) rate,
+            # not the catalog's, so the ratios must come from the same source:
+            # booking prices a fixed rate's cache reads at 50% and writes at
+            # list (``_get_cache_prices``). Pairing the fixed rate with the
+            # catalog's native ratios instead (GPT-5's 90% read discount)
+            # overstated the dollars saved against what the ledger booked
+            # (#3825 re-review).
+            read_mult = 0.5
+            write_mult = 1.0
+            pricing_source = "provider_resolved"
+        elif cache_prices and input_price_per_token:
             _cr_price = cache_prices.read
             _cw5_price = cache_prices.write_5m
             _cw1h_price = cache_prices.write_1h
@@ -384,9 +397,7 @@ def build_prefix_cache_stats(
                 _blended_write = (_w_cost / _w_all) if _w_all > 0 else _cw5_price
                 if cache_prices.write_is_catalog:
                     write_mult = _blended_write / _uncached_price
-                if model_name in getattr(cost_tracker, "_fixed_pricing_by_model", {}):
-                    pricing_source = "provider_resolved"
-                elif cache_prices.read_is_catalog and (cache_prices.write_is_catalog or not _w_all):
+                if cache_prices.read_is_catalog and (cache_prices.write_is_catalog or not _w_all):
                     pricing_source = "catalog"
                 elif cache_prices.read_is_catalog or cache_prices.write_is_catalog:
                     pricing_source = "mixed"
@@ -1000,6 +1011,17 @@ class CostTracker:
         # estimated. Tracked as its own aggregate (rather than summing the two
         # buckets) so a record estimated on both dimensions counts once.
         self._budget_non_authoritative_usd = 0.0
+        # The ``block`` policy's predicate is this COUNT, not the float above:
+        # repeated add/subtract of the same charges can leave a positive
+        # floating-point residue (~1e-19) after every record has expired,
+        # which kept the budget blocked on an empty ledger (#3825 re-review).
+        self._budget_non_authoritative_records = 0
+        # Authoritative spend maintained directly (the complement of
+        # non-authoritative, updated on the same insert/evict paths) so the
+        # ``ignore`` policy never derives it as total-minus-non-authoritative:
+        # that subtraction rounds authoritative spend DOWN at the exact limit
+        # and reopens an exhausted budget (#3825 re-review).
+        self._budget_authoritative_usd = 0.0
 
         # Token savings per model (exact, no dollar estimation)
         self._tokens_saved_by_model: dict[str, int] = {}
@@ -1085,6 +1107,8 @@ class CostTracker:
         self._budget_price_estimated_usd = 0.0
         self._budget_price_estimated_records = 0
         self._budget_non_authoritative_usd = 0.0
+        self._budget_non_authoritative_records = 0
+        self._budget_authoritative_usd = 0.0
         self._tokens_saved_by_model.clear()
         self._fixed_pricing_by_model.clear()
         self._input_spend_by_model.clear()
@@ -1612,6 +1636,10 @@ class CostTracker:
             self._budget_price_estimated_records -= 1
         if self._is_non_authoritative(entry):
             self._budget_non_authoritative_usd -= entry.cost_usd
+            if entry.cost_usd > 0:
+                self._budget_non_authoritative_records -= 1
+        else:
+            self._budget_authoritative_usd -= entry.cost_usd
 
     @staticmethod
     def _is_non_authoritative(entry: CostEntry) -> bool:
@@ -1629,6 +1657,23 @@ class CostTracker:
         while self._budget_costs and self._budget_costs[0].timestamp < cutoff:
             self._subtract_budget_cost(self._budget_costs.popleft())
 
+        if not self._budget_costs:
+            # The window is empty, so every aggregate is zero BY CONSTRUCTION.
+            # Zero them outright instead of only clamping negative residue:
+            # repeated add/subtract of the same charges can also leave a tiny
+            # POSITIVE residue (~1e-19), which the ``block`` policy read as
+            # live guessed spend and kept refusing traffic on an empty ledger
+            # (#3825 re-review).
+            self._budget_measured_usd = 0.0
+            self._budget_estimated_usd = 0.0
+            self._budget_estimated_records = 0
+            self._budget_price_estimated_usd = 0.0
+            self._budget_price_estimated_records = 0
+            self._budget_non_authoritative_usd = 0.0
+            self._budget_non_authoritative_records = 0
+            self._budget_authoritative_usd = 0.0
+            return
+
         # Repeated floating-point additions/subtractions can leave a tiny
         # negative residue after a complete window rollover.
         self._budget_measured_usd = max(0.0, self._budget_measured_usd)
@@ -1637,6 +1682,8 @@ class CostTracker:
         self._budget_price_estimated_usd = max(0.0, self._budget_price_estimated_usd)
         self._budget_price_estimated_records = max(0, self._budget_price_estimated_records)
         self._budget_non_authoritative_usd = max(0.0, self._budget_non_authoritative_usd)
+        self._budget_non_authoritative_records = max(0, self._budget_non_authoritative_records)
+        self._budget_authoritative_usd = max(0.0, self._budget_authoritative_usd)
 
     def _record_budget_cost(self, entry: CostEntry) -> None:
         """Add one entry to the current-period aggregate in amortized O(1)."""
@@ -1652,6 +1699,10 @@ class CostTracker:
             self._budget_price_estimated_records += 1
         if self._is_non_authoritative(entry):
             self._budget_non_authoritative_usd += entry.cost_usd
+            if entry.cost_usd > 0:
+                self._budget_non_authoritative_records += 1
+        else:
+            self._budget_authoritative_usd += entry.cost_usd
 
     def get_period_cost(self, basis: str | None = None) -> float:
         """Get cost for current budget period.
@@ -1691,6 +1742,8 @@ class CostTracker:
         price_estimated_usd = self._budget_price_estimated_usd
         price_estimated_records = self._budget_price_estimated_records
         non_authoritative_usd = self._budget_non_authoritative_usd
+        non_authoritative_records = self._budget_non_authoritative_records
+        authoritative_usd = self._budget_authoritative_usd
 
         total_usd = measured_usd + estimated_usd
         return {
@@ -1705,6 +1758,8 @@ class CostTracker:
             "price_estimated_usd": price_estimated_usd,
             "price_estimated_records": price_estimated_records,
             "non_authoritative_usd": non_authoritative_usd,
+            "non_authoritative_records": non_authoritative_records,
+            "authoritative_usd": authoritative_usd,
         }
 
     def check_budget(self) -> tuple[bool, float]:
@@ -1729,12 +1784,16 @@ class CostTracker:
 
         if (
             self.estimated_basis_policy == BUDGET_BASIS_BLOCK
-            and breakdown["non_authoritative_usd"] > 0
+            and breakdown["non_authoritative_records"] > 0
         ):
             return False, 0.0
 
         if self.estimated_basis_policy == BUDGET_BASIS_IGNORE:
-            period_cost = breakdown["total_usd"] - breakdown["non_authoritative_usd"]
+            # Authoritative spend is maintained directly, never derived as
+            # total-minus-non-authoritative: the subtraction can round the
+            # authoritative figure down at the exact limit and admit another
+            # paid request against an exhausted budget (#3825 re-review).
+            period_cost = breakdown["authoritative_usd"]
         else:
             period_cost = breakdown["total_usd"]
 
@@ -1755,7 +1814,7 @@ class CostTracker:
 
         if (
             self.estimated_basis_policy == BUDGET_BASIS_BLOCK
-            and breakdown["non_authoritative_usd"] > 0
+            and breakdown["non_authoritative_records"] > 0
         ):
             reasons = []
             if estimated_usd > 0:

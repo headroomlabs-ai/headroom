@@ -50,6 +50,10 @@ def test_budget_aggregate_preserves_basis_totals_and_policy() -> None:
         "price_estimated_usd": 0.0,
         "price_estimated_records": 0,
         "non_authoritative_usd": 20.0,
+        # The block predicate's record count and the ignore policy's directly
+        # maintained authoritative aggregate (#3825 re-review).
+        "non_authoritative_records": 1,
+        "authoritative_usd": 3.0,
     }
     assert tracker.check_budget() == (True, 7.0)
 
