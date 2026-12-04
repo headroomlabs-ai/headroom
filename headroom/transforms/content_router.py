@@ -3400,6 +3400,11 @@ class ContentRouter(Transform):
         except ValueError:
             self._kompress_max_tokens = 50000
         self._kompress_gate_fires: int = 0
+        # #5105: pause Kompress while its recent calls keep saving almost
+        # nothing (opt-in, HEADROOM_KOMPRESS_MIN_YIELD).
+        from .kompress_yield import KompressYieldGovernor
+
+        self._kompress_yield = KompressYieldGovernor.from_env()
         # Phase 2 (#1171): when enabled, the size-gate routes oversized text to
         # the fast extractive TextCrusher (real prose savings) instead of the
         # LogCompressor (~0 savings on prose). Opt-in, default off.
@@ -5835,6 +5840,13 @@ class ContentRouter(Transform):
         # thread on a 274MB download that races the compression timeout and
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
+        _yield_governor = getattr(self, "_kompress_yield", None)
+        if _yield_governor is not None and _yield_governor.paused():
+            # Same unchanged-bytes passthrough as the ML budget above: the
+            # router caches the verdict, so the block keeps these bytes on
+            # later turns and the prompt cache holds.
+            return content, _estimate_tokens(content)
+
         if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
             compressor = self._get_kompress()
             if compressor:
@@ -5928,6 +5940,17 @@ class ContentRouter(Transform):
                             self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
+                        if _yield_governor is not None and _yield_governor.enabled:
+                            # A call that gave up on its time budget returns the
+                            # block unchanged: it cost time and saved nothing,
+                            # which is exactly what the governor is measuring.
+                            _yield_governor.record(
+                                _estimate_tokens(text_to_compress),
+                                compressed_tokens
+                                if compressed_tokens is not None
+                                else _estimate_tokens(compressed),
+                                time.monotonic() - _ml_started,
+                            )
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
 
