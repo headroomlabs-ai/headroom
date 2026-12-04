@@ -269,3 +269,58 @@ def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
     )
 
     assert _analyze(tracker, 13) == []
+
+
+def test_identical_text_output_in_a_new_conversation_starts_fresh() -> None:
+    """Same compressed text, new conversation: a new occurrence (review on #5187)."""
+    from headroom.ccr.context_tracker import marker_occurrences
+
+    marker = "[40 items compressed to 4. Retrieve more: hash=h1]"
+    first = [
+        {"role": "user", "content": "list the auth middleware files"},
+        {"role": "assistant", "content": f"Here they are: {marker}"},
+        {"role": "user", "content": _QUERY},
+    ]
+    second = [
+        {"role": "user", "content": "show me where sessions are validated"},
+        {"role": "assistant", "content": f"Here they are: {marker}"},
+        {"role": "user", "content": _QUERY},
+    ]
+    tracker = ContextTracker()
+
+    def track(turn: int, history: list[dict]) -> None:
+        tracker.track_compression(
+            hash_key="h1",
+            turn_number=turn,
+            tool_name=None,
+            original_count=40,
+            compressed_count=4,
+            workspace_key="ws",
+            query_context="list auth middleware files",
+            sample_content=_SAMPLE,
+            occurrence_keys=marker_occurrences(history, ["h1"])["h1"],
+        )
+
+    for turn in range(1, 13):
+        track(turn, first)
+    assert _analyze(tracker, 12) == []
+
+    track(13, second)
+
+    assert _analyze(tracker, 13) == ["h1"]
+
+
+def test_turn_anchor_ignores_moving_cache_breakpoints() -> None:
+    from headroom.ccr.context_tracker import marker_occurrences
+
+    marker = "Retrieve more: hash=h1"
+    plain = [{"role": "user", "content": [{"type": "text", "text": f"look {marker}"}]}]
+    cached = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"look {marker}", "cache_control": {"type": "ephemeral"}}
+            ],
+        }
+    ]
+    assert marker_occurrences(plain, ["h1"]) == marker_occurrences(cached, ["h1"])

@@ -20,6 +20,7 @@ Example:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import time
@@ -28,6 +29,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
+from ..cache.compression_cache import _is_tool_result_message
 from ..cache.compression_store import get_compression_store
 
 logger = logging.getLogger(__name__)
@@ -106,8 +108,22 @@ def _block_text(content: Any) -> str:
     return ""
 
 
-#: Occurrence shared by every marker outside a tool result (see marker_occurrences).
+#: Occurrence of a marker outside a tool result when no turn anchors it (see marker_occurrences).
 TEXT_OCCURRENCE = "text"
+
+
+def _turn_anchor(message: dict[str, Any]) -> str | None:
+    """Identity of the turn ``message`` starts, or None if it starts none.
+
+    A turn starts at a user message that is not a tool-result continuation,
+    the same boundary ``apply_keep_last_turns`` trims on, so trimming keeps or
+    drops a turn whole and never changes the anchor of a turn it keeps. Only
+    the text is hashed: ``cache_control`` breakpoints move between requests.
+    """
+    if message.get("role") != "user" or _is_tool_result_message(message):
+        return None
+    text = _block_text(message.get("content"))
+    return "text:" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def marker_occurrences(
@@ -121,20 +137,25 @@ def marker_occurrences(
     content hash (#709): identical output in another conversation is the same
     hash but a different occurrence.
 
-    A marker anywhere else has no stable identity: its message index moves
-    when history is trimmed (``apply_keep_last_turns``), and a moved index
-    would look like a new occurrence and revive an expired context. Those all
-    share :data:`TEXT_OCCURRENCE`, so they keep the age they already have.
+    A marker anywhere else is identified by the user message that started its
+    turn. Its message index would not do: the index moves when history is
+    trimmed (``apply_keep_last_turns``), and a moved index looks like a new
+    occurrence and revives an expired context. The turn's opening message
+    survives trimming unchanged, while a new conversation that produces the
+    same compressed text opens its turn with a different message, so it gets a
+    fresh age. Markers before any turn start share :data:`TEXT_OCCURRENCE`.
     """
     wanted = {h: f"hash={h}" for h in hashes}
     found: dict[str, list[str]] = {h: [] for h in wanted}
+    text_occurrence = TEXT_OCCURRENCE
     for message in messages:
         if not isinstance(message, dict):
             continue
+        text_occurrence = _turn_anchor(message) or text_occurrence
         content = message.get("content")
         pieces: list[tuple[str, str]] = []
         if isinstance(content, str):
-            pieces.append((TEXT_OCCURRENCE, content))
+            pieces.append((text_occurrence, content))
         elif isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
@@ -144,7 +165,7 @@ def marker_occurrences(
                         (f"tool:{block['tool_use_id']}", _block_text(block.get("content")))
                     )
                 else:
-                    pieces.append((TEXT_OCCURRENCE, _block_text([block])))
+                    pieces.append((text_occurrence, _block_text([block])))
         for occurrence, text in pieces:
             for hash_key, needle in wanted.items():
                 if needle in text and occurrence not in found[hash_key]:
