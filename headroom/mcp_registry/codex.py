@@ -322,7 +322,10 @@ class _TomlMarkerRegistrar(MCPRegistrar):
             original = self._read_text()
             content = _evict_foreign_tables(original, spec.name, marker_start, marker_end)
             try:
-                block = _render_block(_without_outside_options(spec, content))
+                block = _render_block(
+                    _without_outside_options(spec, content),
+                    _trailing_assignment_table(content, spec.name),
+                )
             except ValueError as exc:
                 return RegisterResult(
                     RegisterStatus.FAILED,
@@ -455,7 +458,10 @@ def _subtract_options(extra: dict[str, Any], outside: dict[str, Any]) -> dict[st
     return kept
 
 
-def _render_table(lines: list[str], path: str, table: dict[str, Any]) -> None:
+_Chunk = tuple[list[str], list[str]]  # (table key path, rendered lines)
+
+
+def _render_table(chunks: list[_Chunk], parts: list[str], table: dict[str, Any]) -> None:
     """Write ``table`` under its own header, nested dicts as sub-tables.
 
     A parent that only exists to hold retained children gets no header of its
@@ -465,43 +471,84 @@ def _render_table(lines: list[str], path: str, table: dict[str, Any]) -> None:
     subtables = {k: v for k, v in table.items() if isinstance(v, dict)}
     scalars = {k: v for k, v in table.items() if k not in subtables}
     if scalars or not subtables:
-        lines.append("")
-        lines.append(f"[{path}]")
+        lines = ["", "[" + ".".join(_toml_key(p) for p in parts) + "]"]
         for k, v in scalars.items():
             lines.append(f"{_toml_key(str(k))} = {_toml_value(v)}")
+        chunks.append((parts, lines))
     for k, v in subtables.items():
-        _render_table(lines, f"{path}.{_toml_key(str(k))}", v)
+        _render_table(chunks, [*parts, str(k)], v)
 
 
-def _render_block(spec: ServerSpec) -> str:
+def _render_block(spec: ServerSpec, tail_table: list[str] | None = None) -> str:
     """Render a Headroom-marked TOML block for ``spec``.
 
-    Raises ``ValueError`` for an option value that cannot be written back, so
-    a rewrite fails closed instead of silently dropping a user's setting.
+    ``tail_table`` is the table that was last in the block being replaced.
+    Assignments written after the end marker belong to it, so it must stay
+    last or they would silently change scope.
+
+    Raises ``ValueError`` for an option value that cannot be written back, or
+    when those trailing assignments cannot keep their table, so a rewrite
+    fails closed instead of silently changing the user's settings.
     """
-    lines: list[str] = [
-        _marker_start(spec.name),
-        f"[mcp_servers.{spec.name}]",
-        f"command = {_toml_str(spec.command)}",
-    ]
+    root = ["mcp_servers", spec.name]
+    top = [f"[mcp_servers.{spec.name}]", f"command = {_toml_str(spec.command)}"]
     if spec.args:
         items = ", ".join(_toml_str(a) for a in spec.args)
-        lines.append(f"args = [{items}]")
+        top.append(f"args = [{items}]")
     if not spec.enabled:
-        lines.append("enabled = false")
+        top.append("enabled = false")
     tables = {k: v for k, v in spec.extra.items() if isinstance(v, dict)}
     for key, value in spec.extra.items():
         if key not in tables:
-            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+            top.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    chunks: list[_Chunk] = [(root, top)]
     if spec.env:
-        lines.append("")
-        lines.append(f"[mcp_servers.{spec.name}.env]")
-        for k, v in spec.env.items():
-            lines.append(f"{k} = {_toml_str(v)}")
+        env_lines = ["", f"[mcp_servers.{spec.name}.env]"]
+        env_lines += [f"{k} = {_toml_str(v)}" for k, v in spec.env.items()]
+        chunks.append(([*root, "env"], env_lines))
     for key, table in tables.items():
-        _render_table(lines, f"mcp_servers.{spec.name}.{_toml_key(key)}", table)
+        _render_table(chunks, [*root, str(key)], table)
+    if tail_table is not None:
+        index = next((i for i, (path, _) in enumerate(chunks) if path == tail_table), None)
+        if index is None or (index == 0 and len(chunks) > 1):
+            raise ValueError(
+                "assignments after the end marker belong to "
+                f"[{'.'.join(tail_table)}], which this rewrite cannot keep last"
+            )
+        chunks.append(chunks.pop(index))
+    lines = [_marker_start(spec.name)]
+    for _, chunk_lines in chunks:
+        lines.extend(chunk_lines)
     lines.append(_marker_end(spec.name))
     return "\n".join(lines)
+
+
+def _trailing_assignment_table(content: str, server_name: str) -> list[str] | None:
+    """Table that bare ``key = value`` lines after the end marker belong to.
+
+    Returns ``None`` when the text after the marker starts with a header (or is
+    empty), so nothing depends on which table closes the block.
+    """
+    start, end = _marker_start(server_name), _marker_end(server_name)
+    if start not in content or end not in content:
+        return None
+    i, j = content.index(start), content.index(end)
+    after = next(
+        (
+            ln.strip()
+            for ln in content[j + len(end) :].splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ),
+        "",
+    )
+    if not after or after.startswith("["):
+        return None
+    last = ["mcp_servers", server_name]
+    for line in content[i:j].splitlines():
+        path = _table_path(line)
+        if path is not None:
+            last = path
+    return last
 
 
 # TOML basic strings forbid literal control characters other than tab, so a

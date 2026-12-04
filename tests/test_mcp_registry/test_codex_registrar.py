@@ -825,3 +825,56 @@ def test_empty_dict_options_render_as_their_own_tables():
     assert "[mcp_servers.headroom.tools]" not in block
     assert "[mcp_servers.headroom.e]" in block
     assert tomllib.loads(block)["mcp_servers"]["headroom"]["tools"] == {"x": {}}
+
+
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+@pytest.mark.parametrize("new_port", [8787, 9999], ids=["same-port", "changed-port"])
+def test_refresh_keeps_the_scope_of_assignments_after_the_end_marker(tmp_path, kind, new_port):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    assert registrar.register_server(_retrieval(8787)).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    text = text.replace("[mcp_servers.headroom]\n", "[mcp_servers.headroom]\ntools = {}\n", 1)
+    config.write_text(
+        text.replace(end, end + '\nCUSTOM_LABEL = "keep"', 1), encoding="utf-8", newline="\n"
+    )
+    before = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]
+    assert before["env"]["CUSTOM_LABEL"] == "keep" and before["tools"] == {}
+
+    result = _refresh(registrar, new_port)
+
+    assert result.ok
+    data = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]
+    assert data["env"] == {
+        "HEADROOM_PROXY_URL": f"http://127.0.0.1:{new_port}",
+        "CUSTOM_LABEL": "keep",
+    }
+    assert data["tools"] == {}
+    assert _refresh(registrar, new_port).ok
+
+
+def test_refresh_refuses_when_trailing_assignments_cannot_keep_their_table(tmp_path):
+    from dataclasses import replace
+
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar("codex", tmp_path)
+    bare = ServerSpec(name="headroom", command="/usr/bin/python", args=_RESOLVED_ARGS)
+    assert registrar.register_server(bare).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace(end, end + '\nLABEL = "keep"', 1), encoding="utf-8", newline="\n"
+    )
+    before = config.read_text(encoding="utf-8")
+    assert tomllib.loads(before)["mcp_servers"]["headroom"]["LABEL"] == "keep"
+
+    # The label belongs to the top table; adding an option table would move it.
+    result = registrar.register_server(replace(bare, extra={"tools": {}}), force=True)
+
+    assert result.status == RegisterStatus.FAILED
+    assert config.read_text(encoding="utf-8") == before
