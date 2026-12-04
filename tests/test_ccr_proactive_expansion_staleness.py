@@ -223,3 +223,49 @@ def test_messages_route_expands_the_same_output_in_a_new_conversation(tmp_path) 
         )
 
     assert _EXPANSION_TAG in fresh
+
+
+def test_trimmed_history_does_not_revive_an_expired_text_marker() -> None:
+    """A text marker has no tool_use_id; trimming moves its index (review on #5187)."""
+    from headroom.ccr.context_tracker import marker_occurrences
+    from headroom.proxy.helpers import apply_keep_last_turns
+
+    marker = "[40 items compressed to 4. Retrieve more: hash=h1]"
+    history = [
+        {"role": "user", "content": "first task"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "list the auth middleware files"},
+        {"role": "assistant", "content": f"Here they are: {marker}"},
+        {"role": "user", "content": _QUERY},
+    ]
+    tracker = ContextTracker()
+    assert marker_occurrences(history, ["h1"])["h1"]
+    for turn in range(1, 13):  # the marker at index 3 ages out
+        tracker.track_compression(
+            hash_key="h1",
+            turn_number=turn,
+            tool_name=None,
+            original_count=40,
+            compressed_count=4,
+            workspace_key="ws",
+            query_context="list auth middleware files",
+            sample_content=_SAMPLE,
+            occurrence_keys=marker_occurrences(history, ["h1"])["h1"],
+        )
+    assert _analyze(tracker, 12) == []
+
+    trimmed, dropped = apply_keep_last_turns(history, 1)
+    assert dropped and "hash=h1" in str(trimmed[1]["content"]), "marker moved to index 1"
+    tracker.track_compression(
+        hash_key="h1",
+        turn_number=13,
+        tool_name=None,
+        original_count=40,
+        compressed_count=4,
+        workspace_key="ws",
+        query_context="list auth middleware files",
+        sample_content=_SAMPLE,
+        occurrence_keys=marker_occurrences(trimmed, ["h1"])["h1"],
+    )
+
+    assert _analyze(tracker, 13) == []

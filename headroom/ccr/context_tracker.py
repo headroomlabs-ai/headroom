@@ -106,6 +106,10 @@ def _block_text(content: Any) -> str:
     return ""
 
 
+#: Occurrence shared by every marker outside a tool result (see marker_occurrences).
+TEXT_OCCURRENCE = "text"
+
+
 def marker_occurrences(
     messages: list[dict[str, Any]], hashes: Collection[str]
 ) -> dict[str, list[str]]:
@@ -113,20 +117,24 @@ def marker_occurrences(
 
     A marker inside a ``tool_result`` is identified by its ``tool_use_id``,
     which is unique per tool call and unchanged every time the client replays
-    the history. Elsewhere the message index stands in, which holds while the
-    history only grows. Used to age a tracked context by occurrence rather than
-    by content hash (#709): identical output in another conversation is the
-    same hash but a different occurrence.
+    the history. Used to age a tracked context by occurrence rather than by
+    content hash (#709): identical output in another conversation is the same
+    hash but a different occurrence.
+
+    A marker anywhere else has no stable identity: its message index moves
+    when history is trimmed (``apply_keep_last_turns``), and a moved index
+    would look like a new occurrence and revive an expired context. Those all
+    share :data:`TEXT_OCCURRENCE`, so they keep the age they already have.
     """
     wanted = {h: f"hash={h}" for h in hashes}
     found: dict[str, list[str]] = {h: [] for h in wanted}
-    for index, message in enumerate(messages):
+    for message in messages:
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         pieces: list[tuple[str, str]] = []
         if isinstance(content, str):
-            pieces.append((f"m{index}", content))
+            pieces.append((TEXT_OCCURRENCE, content))
         elif isinstance(content, list):
             for block in content:
                 if not isinstance(block, dict):
@@ -136,7 +144,7 @@ def marker_occurrences(
                         (f"tool:{block['tool_use_id']}", _block_text(block.get("content")))
                     )
                 else:
-                    pieces.append((f"m{index}", _block_text([block])))
+                    pieces.append((TEXT_OCCURRENCE, _block_text([block])))
         for occurrence, text in pieces:
             for hash_key, needle in wanted.items():
                 if needle in text and occurrence not in found[hash_key]:
