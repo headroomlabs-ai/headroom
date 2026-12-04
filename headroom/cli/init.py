@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
@@ -30,16 +31,24 @@ from click.core import ParameterSource
 from headroom.cli.port_discovery import (
     DEFAULT_PROXY_PORT,
     env_port,
+    loopback_port,
     reconcile_default_port,
     warn_codex_provider_port_change,
 )
-from headroom.install.models import ConfigScope, InstallPreset, RuntimeKind, SupervisorKind
+from headroom.install.models import (
+    ConfigScope,
+    DeploymentManifest,
+    InstallPreset,
+    RuntimeKind,
+    SupervisorKind,
+)
 from headroom.install.paths import (
     claude_settings_path,
     codex_config_path,
     codex_home_dir,
     codex_hooks_path,
     codex_project_config_path,
+    profile_root,
     validate_profile_name,
 )
 from headroom.install.planner import build_manifest
@@ -57,7 +66,15 @@ from headroom.install.runtime import (
 from headroom.install.state import ManifestError, load_manifest, save_manifest
 from headroom.install.supervisors import start_supervisor
 from headroom.providers.claude import TOOL_SEARCH_DEFAULT, TOOL_SEARCH_ENV
-from headroom.providers.claude.runtime import TOOL_SEARCH_FOUNDRY_DEFAULT
+from headroom.providers.claude.runtime import (
+    REMOTE_CONTROL_BASE_URL_ENV,
+    TOOL_SEARCH_FOUNDRY_DEFAULT,
+    detect_claude_code_version,
+    is_custom_anthropic_base_url,
+    remote_control_applies_to_auth,
+    remote_control_gate_active,
+    remote_control_gate_message,
+)
 from headroom.providers.codex.config_toml import (
     loads_codex_config,
     root_assignment_lines,
@@ -215,23 +232,171 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     fsutil.write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
-def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
-    logger.debug("ensure claude hooks: %s (profile=%s, port=%s)", path, profile, port)
+def _claude_proxy_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+# Which ANTHROPIC_BASE_URL `init claude` wrote into which Claude settings file
+# (#4950), kept in its own file beside the profile's manifest:
+# {"<settings path>": "<url>" | null}. Null after a `--no-routing` init: init
+# owns no routing in that file. Not a manifest mutation: those are replayed by
+# `install stop`/`remove` through the Claude reverter, which would read this
+# record as saved settings to restore and delete the user's own values.
+_CLAUDE_ROUTING_FILE = "claude-routing.json"
+
+
+def _load_manifest_quietly(profile: str) -> DeploymentManifest | None:
+    try:
+        return load_manifest(profile)
+    except ManifestError:
+        return None
+
+
+def _claude_routing_records_path(profile: str) -> Path:
+    return profile_root(profile) / _CLAUDE_ROUTING_FILE
+
+
+def _claude_routing_records(profile: str) -> dict[str, str | None] | None:
+    """Recorded routing per settings file, or None for a profile without records.
+
+    None means the profile predates ownership records (or never set up
+    Claude): the caller cannot tell what init wrote. A file that exists but
+    cannot be read is treated as empty, so nothing is claimed from it.
+    """
+    path = _claude_routing_records_path(profile)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {str(key): (str(value) if value else None) for key, value in payload.items()}
+
+
+def _record_claude_routing(profile: str, settings_path: Path, base_url: str | None) -> None:
+    records = _claude_routing_records(profile) or {}
+    records[str(settings_path)] = base_url
+    path = _claude_routing_records_path(profile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
+
+
+def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> bool:
+    """Ask before removing routing from an install that predates ownership records.
+
+    Such an install did write a loopback URL, but the scope's shared runtime
+    port may have moved since (another agent's init updates it), so the URL
+    cannot be matched safely. Only an interactive user can confirm it.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    return bool(
+        click.confirm(
+            f"{settings_path} has ANTHROPIC_BASE_URL={base_url}, most likely written by an "
+            "earlier `headroom init claude` before init recorded what it writes. Remove it?",
+            default=False,
+        )
+    )
+
+
+# Prefix of the record for a settings file whose pre-record routing URL could
+# not be confirmed (no terminal), followed by that exact URL. It grants no
+# ownership; a later interactive run asks only while the file still holds
+# that same URL, so a value another tool wrote since is never offered.
+_LEGACY_ROUTING_PENDING = "legacy-unconfirmed:"
+
+
+@dataclass(frozen=True)
+class _ClaudeRoutingOwnership:
+    """What a ``--no-routing`` init may remove from one Claude settings file."""
+
+    base_url: str | None = None
+    # The pre-record loopback URL that is present but was not confirmed.
+    pending_url: str | None = None
+
+
+def _claude_owned_routing(
+    profile: str,
+    previous: DeploymentManifest | None,
+    settings_path: Path,
+) -> _ClaudeRoutingOwnership:
+    """The ANTHROPIC_BASE_URL in ``settings_path`` that init may remove, if any.
+
+    With ownership records, only the URL recorded for this exact file: a
+    record for another settings file (another ``CLAUDE_CONFIG_DIR``) or none
+    at all authorises nothing. A profile from before the records existed is
+    resolved explicitly: a loopback URL in a scope where Claude was set up
+    before is removed only if the user confirms it. Without a terminal it is
+    kept and stays pending, so a later interactive run still asks.
+
+    Called before the runtime manifest changes, so cancelling the question
+    leaves the deployment and the settings as they were.
+    """
+    records = _claude_routing_records(profile)
+    recorded = records.get(str(settings_path)) if records is not None else None
+    pending = (
+        recorded[len(_LEGACY_ROUTING_PENDING) :]
+        if recorded and recorded.startswith(_LEGACY_ROUTING_PENDING)
+        else None
+    )
+    if records is not None and pending is None:
+        return _ClaudeRoutingOwnership(base_url=recorded)
+    if pending is None and (previous is None or "claude" not in previous.targets):
+        return _ClaudeRoutingOwnership()
+    env = _json_file(settings_path).get("env")
+    current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
+    if not current or loopback_port(str(current)) is None:
+        return _ClaudeRoutingOwnership()
+    current = str(current)
+    if pending is not None and current != pending:
+        # Replaced since it was deferred: not the URL the old init wrote.
+        return _ClaudeRoutingOwnership()
+    if _legacy_routing_removal_confirmed(current, settings_path):
+        return _ClaudeRoutingOwnership(base_url=current)
+    return _ClaudeRoutingOwnership(pending_url=current)
+
+
+def _ensure_claude_hooks(
+    path: Path,
+    profile: str,
+    port: int,
+    *,
+    routing: bool = True,
+    owned_base_url: str | None = None,
+) -> str | None:
+    """Write Headroom's Claude Code hooks, and its provider routing unless ``routing`` is off.
+
+    Without routing (#4950) Claude Code keeps talking to api.anthropic.com, so
+    Remote Control stays available; the hooks still keep the proxy running for
+    the MCP tools. ``ANTHROPIC_BASE_URL`` is removed only when it still equals
+    ``owned_base_url``, the value an earlier ``init`` wrote. Returns the
+    ``ANTHROPIC_BASE_URL`` left in place, if any, when routing is off.
+    """
+    logger.debug(
+        "ensure claude hooks: %s (profile=%s, port=%s, routing=%s)", path, profile, port, routing
+    )
     payload = _json_file(path)
     env_map = dict(payload.get("env") or {}) if isinstance(payload.get("env"), dict) else {}
-    env_map["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
-    # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
-    # Claude Code stops deferring MCP/system tool schemas and materializes them
-    # all into its context window — overflowing it (breaks sub-agent spawns,
-    # forces constant compaction). Keep deferral on; respect a user-set value.
-    # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
-    tool_search_default = (
-        TOOL_SEARCH_FOUNDRY_DEFAULT
-        if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
-        else TOOL_SEARCH_DEFAULT
-    )
-    env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
-    payload["env"] = env_map
+    if routing:
+        env_map["ANTHROPIC_BASE_URL"] = _claude_proxy_url(port)
+        # GH #746: with a custom ANTHROPIC_BASE_URL and ENABLE_TOOL_SEARCH unset,
+        # Claude Code stops deferring MCP/system tool schemas and materializes them
+        # all into its context window — overflowing it (breaks sub-agent spawns,
+        # forces constant compaction). Keep deferral on; respect a user-set value.
+        # Shares the TOOL_SEARCH_* constants with `wrap` and `install`.
+        tool_search_default = (
+            TOOL_SEARCH_FOUNDRY_DEFAULT
+            if os.environ.get("CLAUDE_CODE_USE_FOUNDRY")
+            else TOOL_SEARCH_DEFAULT
+        )
+        env_map.setdefault(TOOL_SEARCH_ENV, tool_search_default)
+    elif owned_base_url and env_map.get("ANTHROPIC_BASE_URL") == owned_base_url:
+        del env_map["ANTHROPIC_BASE_URL"]
+    if env_map or "env" in payload:
+        payload["env"] = env_map
+    retained_base_url = None if routing else env_map.get("ANTHROPIC_BASE_URL")
 
     hooks = dict(payload.get("hooks") or {}) if isinstance(payload.get("hooks"), dict) else {}
     command = _hook_command("--profile", profile)
@@ -272,6 +437,7 @@ def _ensure_claude_hooks(path: Path, profile: str, port: int) -> None:
         hooks[event] = retained
     payload["hooks"] = hooks
     _write_json(path, payload)
+    return retained_base_url
 
 
 def _ensure_copilot_hooks(path: Path, profile: str) -> None:
@@ -1004,10 +1170,94 @@ def _format_empty_detection_error(global_scope: bool) -> str:
     return "\n".join(lines)
 
 
-def _init_claude(*, global_scope: bool, profile: str, port: int) -> None:
-    _ensure_claude_hooks(_claude_scope_path(global_scope), profile, port)
-    _install_claude_marketplace("user" if global_scope else "local")
-    click.echo(f"Configured Claude Code ({'user' if global_scope else 'local'} scope).")
+def _claude_remote_control_warning(settings_path: Path, port: int) -> str | None:
+    """Remote Control notice for a Claude Code that ``init`` just routed (#4950).
+
+    Same rules as ``wrap`` and ``doctor`` (#1779): only for an auth mode that
+    has Remote Control (no API key or cloud IAM, read from the shell over the
+    settings ``env`` just written) and a Claude Code at or past the gated
+    version, or one whose version is unknown.
+    """
+    settings_env = _json_file(settings_path).get("env")
+    effective_env: dict[str, object] = {
+        **(settings_env if isinstance(settings_env, dict) else {}),
+        **os.environ,
+    }
+    if not remote_control_applies_to_auth(effective_env):
+        return None
+    base_url = _claude_proxy_url(port)
+    version = detect_claude_code_version()
+    if not remote_control_gate_active(base_url, effective_env, version):
+        return None
+    return remote_control_gate_message(
+        f"{REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}", version=version
+    )
+
+
+def _init_claude(
+    *,
+    global_scope: bool,
+    profile: str,
+    port: int,
+    routing: bool = True,
+    ownership: _ClaudeRoutingOwnership | None = None,
+) -> None:
+    """Configure Claude Code; ``ownership`` is resolved before the manifest changes."""
+    settings_path = _claude_scope_path(global_scope)
+    scope = "user" if global_scope else "local"
+    if routing:
+        base_url = _claude_proxy_url(port)
+        _ensure_claude_hooks(settings_path, profile, port)
+        _record_claude_routing(profile, settings_path, base_url)
+    else:
+        retained = _ensure_claude_hooks(
+            settings_path,
+            profile,
+            port,
+            routing=False,
+            owned_base_url=(ownership or _ClaudeRoutingOwnership()).base_url,
+        )
+        pending_url = ownership.pending_url if ownership else None
+        _record_claude_routing(
+            profile,
+            settings_path,
+            f"{_LEGACY_ROUTING_PENDING}{retained}"
+            if pending_url and retained == pending_url
+            else None,
+        )
+    _install_claude_marketplace(scope)
+    if not routing:
+        click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
+        if retained:
+            click.echo(
+                f"Kept ANTHROPIC_BASE_URL={retained} in {settings_path}: Headroom has no "
+                "record of writing it, so it was left in place and Claude Code still "
+                "sends its requests there."
+            )
+            if is_custom_anthropic_base_url(retained):
+                click.echo(
+                    "  Remote Control stays off while it names a host other than "
+                    "api.anthropic.com. Remove that entry yourself if you want Remote Control."
+                )
+        else:
+            click.echo(
+                "Claude Code talks to api.anthropic.com directly, so Remote Control stays "
+                "available; Headroom does not compress its requests. The hooks keep the "
+                "proxy running for the Headroom MCP tools."
+            )
+        click.echo("Restart Claude Code to activate Headroom hooks.")
+        return
+    click.echo(f"Configured Claude Code ({scope} scope).")
+    warning = _claude_remote_control_warning(settings_path, port)
+    if warning:
+        options = " -g" if global_scope else ""
+        if port != DEFAULT_PROXY_PORT:
+            options += f" --port {port}"
+        click.echo(f"Warning: {warning}")
+        click.echo(
+            f"  To keep Remote Control, run `headroom init{options} claude --no-routing` "
+            "(hooks and MCP tools only, no compression of Claude Code's requests)."
+        )
     click.echo("Restart Claude Code to activate Headroom hooks and provider routing.")
 
 
@@ -1062,6 +1312,7 @@ def _run_init_targets(
     anyllm_provider: str | None,
     region: str | None,
     memory: bool,
+    claude_routing: bool = True,
 ) -> None:
     logger.debug(
         "run_init_targets: targets=%s global_scope=%s port=%s backend=%s memory=%s",
@@ -1072,6 +1323,18 @@ def _run_init_targets(
         memory,
     )
     runtime_targets = [target for target in targets if target != "openclaw"]
+    previous_manifest = _load_manifest_quietly(_runtime_profile(global_scope))
+    # Resolve what hook-only Claude init may remove before anything changes:
+    # it can ask, and cancelling must leave the runtime and settings as they were.
+    claude_ownership = (
+        _claude_owned_routing(
+            _runtime_profile(global_scope),
+            previous_manifest,
+            _claude_scope_path(global_scope),
+        )
+        if "claude" in targets and not claude_routing
+        else None
+    )
     profile = _ensure_runtime_manifest(
         global_scope=global_scope,
         targets=runtime_targets,
@@ -1085,7 +1348,13 @@ def _run_init_targets(
     for target in targets:
         logger.debug("run_init_targets: dispatching -> %s", target)
         if target == "claude":
-            _init_claude(global_scope=global_scope, profile=profile, port=port)
+            _init_claude(
+                global_scope=global_scope,
+                profile=profile,
+                port=port,
+                routing=claude_routing,
+                ownership=claude_ownership,
+            )
         elif target == "copilot":
             _init_copilot(global_scope=global_scope, profile=profile, port=port, backend=backend)
         elif target == "codex":
@@ -1124,9 +1393,11 @@ def _resolve_init_port(ctx: click.Context, port: int) -> int:
     """Honor ``--port``; otherwise ``HEADROOM_PORT``; otherwise reconcile with a live proxy.
 
     Skipped for the internal ``init hook`` group: hooks run non-interactively
-    on every session start and must stay silent and fast.
+    on every session start and must stay silent and fast. Deferred for
+    ``init claude``, which resolves its port after reading ``--no-routing``
+    (see :func:`_claude_init_port`).
     """
-    if ctx.invoked_subcommand == "hook":
+    if ctx.invoked_subcommand in ("hook", "claude"):
         return port
     if ctx.get_parameter_source("port") is not ParameterSource.DEFAULT:
         return port
@@ -1194,6 +1465,7 @@ def init(
         ctx.obj = {
             "global_scope": global_scope,
             "port": port,
+            "port_flag_given": ctx.get_parameter_source("port") is not ParameterSource.DEFAULT,
             "backend": backend,
             "anyllm_provider": anyllm_provider,
             "region": region,
@@ -1222,14 +1494,51 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
     return (ctx.obj or {}).get(key)
 
 
+def _claude_init_port(port: int, *, flag_given: bool, no_routing: bool, global_scope: bool) -> int:
+    """Port for ``init claude``: ``--port``, then ``HEADROOM_PORT``, then the rest.
+
+    Undoing routing must not move the proxy, so ``--no-routing`` on a scope
+    that is already set up keeps its saved port and skips live-proxy discovery
+    and its prompt, rather than asking and then overriding the answer.
+    Otherwise this is :func:`_resolve_init_port`'s order.
+    """
+    if flag_given:
+        return port
+    configured = env_port()
+    if configured is not None:
+        return configured
+    if no_routing:
+        previous = _load_manifest_quietly(_runtime_profile(global_scope))
+        if previous is not None:
+            return int(previous.port)
+    return reconcile_default_port(port)
+
+
 @init.command("claude")
+@click.option(
+    "--no-routing",
+    is_flag=True,
+    help=(
+        "Install the hooks and MCP tools without pointing Claude Code at the proxy "
+        "(no ANTHROPIC_BASE_URL). Keeps Remote Control available; Claude Code's "
+        "requests are not compressed."
+    ),
+)
 @click.pass_context
-def init_claude(ctx: click.Context) -> None:
+def init_claude(ctx: click.Context, no_routing: bool) -> None:
     """Install Claude Code durable hooks and provider routing."""
+    global_scope = bool(_ctx_value(ctx, "global_scope"))
+    port = _claude_init_port(
+        int(_ctx_value(ctx, "port") or DEFAULT_PROXY_PORT),
+        flag_given=bool(_ctx_value(ctx, "port_flag_given")),
+        no_routing=no_routing,
+        global_scope=global_scope,
+    )
     _run_init_targets(
+        claude_routing=not no_routing,
         targets=["claude"],
-        global_scope=bool(_ctx_value(ctx, "global_scope")),
-        port=int(_ctx_value(ctx, "port") or 8787),
+        global_scope=global_scope,
+        port=port,
         backend=str(_ctx_value(ctx, "backend") or "anthropic"),
         anyllm_provider=_ctx_value(ctx, "anyllm_provider"),
         region=_ctx_value(ctx, "region"),
