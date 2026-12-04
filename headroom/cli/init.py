@@ -301,10 +301,11 @@ def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> boo
     )
 
 
-# Recorded for a settings file whose pre-record routing URL could not be
-# confirmed (no terminal). It grants no ownership, and keeps the file eligible
-# for the confirmation on a later interactive run.
-_LEGACY_ROUTING_PENDING = "legacy-unconfirmed"
+# Prefix of the record for a settings file whose pre-record routing URL could
+# not be confirmed (no terminal), followed by that exact URL. It grants no
+# ownership; a later interactive run asks only while the file still holds
+# that same URL, so a value another tool wrote since is never offered.
+_LEGACY_ROUTING_PENDING = "legacy-unconfirmed:"
 
 
 @dataclass(frozen=True)
@@ -312,8 +313,8 @@ class _ClaudeRoutingOwnership:
     """What a ``--no-routing`` init may remove from one Claude settings file."""
 
     base_url: str | None = None
-    # A pre-record loopback URL is present but was not confirmed.
-    legacy_pending: bool = False
+    # The pre-record loopback URL that is present but was not confirmed.
+    pending_url: str | None = None
 
 
 def _claude_owned_routing(
@@ -335,20 +336,26 @@ def _claude_owned_routing(
     """
     records = _claude_routing_records(profile)
     recorded = records.get(str(settings_path)) if records is not None else None
-    if records is not None and recorded != _LEGACY_ROUTING_PENDING:
+    pending = (
+        recorded[len(_LEGACY_ROUTING_PENDING) :]
+        if recorded and recorded.startswith(_LEGACY_ROUTING_PENDING)
+        else None
+    )
+    if records is not None and pending is None:
         return _ClaudeRoutingOwnership(base_url=recorded)
-    if recorded != _LEGACY_ROUTING_PENDING and (
-        previous is None or "claude" not in previous.targets
-    ):
+    if pending is None and (previous is None or "claude" not in previous.targets):
         return _ClaudeRoutingOwnership()
     env = _json_file(settings_path).get("env")
     current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
     if not current or loopback_port(str(current)) is None:
         return _ClaudeRoutingOwnership()
     current = str(current)
+    if pending is not None and current != pending:
+        # Replaced since it was deferred: not the URL the old init wrote.
+        return _ClaudeRoutingOwnership()
     if _legacy_routing_removal_confirmed(current, settings_path):
         return _ClaudeRoutingOwnership(base_url=current)
-    return _ClaudeRoutingOwnership(legacy_pending=True)
+    return _ClaudeRoutingOwnership(pending_url=current)
 
 
 def _ensure_claude_hooks(
@@ -1210,8 +1217,14 @@ def _init_claude(
             routing=False,
             owned_base_url=(ownership or _ClaudeRoutingOwnership()).base_url,
         )
-        pending = bool(ownership and ownership.legacy_pending and retained)
-        _record_claude_routing(profile, settings_path, _LEGACY_ROUTING_PENDING if pending else None)
+        pending_url = ownership.pending_url if ownership else None
+        _record_claude_routing(
+            profile,
+            settings_path,
+            f"{_LEGACY_ROUTING_PENDING}{retained}"
+            if pending_url and retained == pending_url
+            else None,
+        )
     _install_claude_marketplace(scope)
     if not routing:
         click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")

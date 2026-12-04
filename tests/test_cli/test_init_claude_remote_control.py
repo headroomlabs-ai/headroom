@@ -493,3 +493,35 @@ def test_noninteractive_legacy_run_still_lets_a_later_run_confirm(init_env, monk
     assert asked == ["http://127.0.0.1:18788"]
     env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
     assert "ANTHROPIC_BASE_URL" not in env
+
+
+def test_replaced_pending_url_is_kept_without_a_prompt(init_env, monkeypatch) -> None:
+    """Another tool replaced the deferred URL: it is not the old init's (review on #5186)."""
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18788", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+    assert runner.invoke(fake_main, ["init", "claude", "--no-routing"]).exit_code == 0
+
+    # e.g. `headroom wrap vscode-claude` writes a project endpoint in its place.
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:8787/p/my-project"
+    settings.write_text(json.dumps(payload), encoding="utf-8")
+    asked: list[str] = []
+    monkeypatch.setattr(
+        init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda url, path: asked.append(url) or True,
+    )
+
+    result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    assert asked == [], "the replacement must not be offered for removal"
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787/p/my-project"
+
+    # The deferral is cleared: a later run does not ask about it either.
+    assert runner.invoke(fake_main, ["init", "claude", "--no-routing"]).exit_code == 0
+    assert asked == []
