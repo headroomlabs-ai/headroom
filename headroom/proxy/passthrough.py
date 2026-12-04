@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from urllib.parse import urlparse
 
 OPENCODE_ZEN_HOSTS = {"opencode.ai", "www.opencode.ai"}
@@ -47,6 +48,30 @@ CUSTOM_BASE_CHAT_PROVIDERS = {
 
 # Fixed label for chat traffic on any other custom base.
 CUSTOM_BASE_PROVIDER = "custom"
+
+
+def is_openai_compatible_passthrough(provider: str | None, headers: Mapping[str, str]) -> bool:
+    """Return whether a passthrough request targets an OpenAI-compatible API.
+
+    An unlabelled request is native only on a header that native clients alone
+    send: ``x-goog-api-key``, ``anthropic-version``, an ``sk-ant-`` bearer or a
+    Claude Code user agent. A bare ``x-api-key`` is also how OpenAI-compatible
+    gateways authenticate, and both protocols serve ``/v1/files``, so it keeps
+    the versioned-base join that ``main`` applies to every route.
+    """
+    if provider == "openai":
+        return True
+    if provider and (provider in {"anthropic", "gemini"} or provider.startswith("vertex:")):
+        return False
+    from headroom.providers.registry import _is_claude_code_client
+
+    authorization = headers.get("authorization") or ""
+    return not (
+        headers.get("x-goog-api-key")
+        or headers.get("anthropic-version")
+        or authorization.startswith("Bearer sk-ant-")
+        or _is_claude_code_client(headers.get("user-agent") or "")
+    )
 
 
 def is_opencode_zen_base(base_url: str | None) -> bool:

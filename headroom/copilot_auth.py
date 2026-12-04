@@ -1432,8 +1432,13 @@ def _ends_in_version_segment(base_url: str) -> bool:
     return re.search(r"/v[0-9]+$", urlparse(base_url).path) is not None
 
 
-def build_copilot_upstream_url(base_url: str, path: str) -> str:
-    """Build an upstream URL, respecting versioned bases and Copilot's path layout."""
+def build_copilot_upstream_url(base_url: str, path: str, *, openai_compatible: bool = True) -> str:
+    """Build an upstream URL, respecting versioned bases and Copilot's path layout.
+
+    Pass ``openai_compatible=False`` for native Anthropic, Gemini and Vertex paths:
+    their ``/v1`` is literal under any other version the base ends in, and is
+    dropped only when the base already ends in ``/v1``.
+    """
 
     normalized_base = base_url.rstrip("/")
     normalized_path = path if path.startswith("/") else f"/{path}"
@@ -1464,7 +1469,12 @@ def build_copilot_upstream_url(base_url: str, path: str) -> str:
         # Custom OpenAI-compatible bases can already carry a vendor API version.
         # Checked only here: a Copilot override such as GITHUB_COPILOT_API_URL may
         # end in /vN, and its native paths above must reach it unchanged.
-        if _ends_in_version_segment(normalized_base) and normalized_path.startswith("/v1/"):
+        # A native path is literal under ``/api/v3``, but a base that already
+        # ends in ``/v1`` (``x-headroom-base-url: https://gw/v1``) gets no second one.
+        if normalized_path.startswith("/v1/") and (
+            urlparse(normalized_base).path.endswith("/v1")
+            or (openai_compatible and _ends_in_version_segment(normalized_base))
+        ):
             normalized_path = normalized_path[3:]
     return f"{normalized_base}{normalized_path}"
 
