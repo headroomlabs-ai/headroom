@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
@@ -97,6 +98,52 @@ class CompressedContext:
     workspace_key: str  # Stable per-project identity (see ProjectResolver in storage_router)
 
 
+def _block_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return ""
+
+
+def marker_occurrences(
+    messages: list[dict[str, Any]], hashes: Collection[str]
+) -> dict[str, list[str]]:
+    """Where each CCR hash's marker sits in ``messages``, as stable identities.
+
+    A marker inside a ``tool_result`` is identified by its ``tool_use_id``,
+    which is unique per tool call and unchanged every time the client replays
+    the history. Elsewhere the message index stands in, which holds while the
+    history only grows. Used to age a tracked context by occurrence rather than
+    by content hash (#709): identical output in another conversation is the
+    same hash but a different occurrence.
+    """
+    wanted = {h: f"hash={h}" for h in hashes}
+    found: dict[str, list[str]] = {h: [] for h in wanted}
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        pieces: list[tuple[str, str]] = []
+        if isinstance(content, str):
+            pieces.append((f"m{index}", content))
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_result" and block.get("tool_use_id"):
+                    pieces.append(
+                        (f"tool:{block['tool_use_id']}", _block_text(block.get("content")))
+                    )
+                else:
+                    pieces.append((f"m{index}", _block_text([block])))
+        for occurrence, text in pieces:
+            for hash_key, needle in wanted.items():
+                if needle in text and occurrence not in found[hash_key]:
+                    found[hash_key].append(occurrence)
+    return found
+
+
 @dataclass
 class ExpansionRecommendation:
     """Recommendation to expand compressed context."""
@@ -169,6 +216,11 @@ class ContextTracker:
         self.config = config or ContextTrackerConfig()
         self._contexts: dict[str, CompressedContext] = {}
         self._turn_order: list[str] = []  # For LRU
+        # (hash, workspace, occurrence) -> (turn, timestamp) of first tracking.
+        # Age belongs to an occurrence of a marker, not to the content hash:
+        # identical output compressed in another conversation shares the hash
+        # but is a new occurrence and starts a fresh age (#709).
+        self._first_seen: OrderedDict[tuple[str, str, str], tuple[int, float]] = OrderedDict()
         self._current_turn: int = 0
 
     def track_compression(
@@ -182,6 +234,7 @@ class ContextTracker:
         workspace_key: str,
         query_context: str = "",
         sample_content: str = "",
+        occurrence_keys: Collection[str] | None = None,
     ) -> None:
         """Track a compression event.
 
@@ -198,6 +251,11 @@ class ContextTracker:
                 explicitly exercise the no-scoping path.
             query_context: The user query when compression happened.
             sample_content: Sample of the content for relevance matching.
+            occurrence_keys: Stable identities of where this hash's marker
+                sits in the request (see :func:`marker_occurrences`). A
+                replayed occurrence keeps the age of its first tracking; a
+                new one starts fresh. ``None`` treats the workspace as the
+                only occurrence.
         """
         if not self.config.enabled:
             return
@@ -214,11 +272,15 @@ class ContextTracker:
         # was first tracked: refreshing them made a context that never left the
         # history look new forever, so neither the age gate nor the turn gate
         # in analyze_query could ever fire (#709).
-        previous = self._contexts.get(hash_key)
+        # The youngest occurrence in this request sets the age, so a fresh
+        # compression is never aged by an older one of the same output.
+        first_turn, first_time = self._first_seen_for(
+            hash_key, workspace_key, occurrence_keys, turn_number
+        )
         context = CompressedContext(
             hash_key=hash_key,
-            turn_number=previous.turn_number if previous else turn_number,
-            timestamp=previous.timestamp if previous else time.time(),
+            turn_number=first_turn,
+            timestamp=first_time,
             tool_name=tool_name,
             original_item_count=original_count,
             compressed_item_count=compressed_count,
@@ -237,6 +299,8 @@ class ContextTracker:
         while len(self._contexts) > self.config.max_tracked_contexts:
             oldest = self._turn_order.pop(0)
             del self._contexts[oldest]
+            for key in [key for key in self._first_seen if key[0] == oldest]:
+                del self._first_seen[key]
 
         self._current_turn = max(self._current_turn, turn_number)
 
@@ -244,6 +308,33 @@ class ContextTracker:
             f"CCR Tracker: Tracked compression {hash_key} "
             f"({original_count} -> {compressed_count} items)"
         )
+
+    def _first_seen_for(
+        self,
+        hash_key: str,
+        workspace_key: str,
+        occurrence_keys: Collection[str] | None,
+        turn_number: int,
+    ) -> tuple[int, float]:
+        now = time.time()
+        occurrences = list(occurrence_keys) if occurrence_keys else [""]
+        youngest: tuple[int, float] | None = None
+        for occurrence in occurrences:
+            key = (hash_key, workspace_key, occurrence)
+            seen = self._first_seen.get(key)
+            if seen is None:
+                seen = (turn_number, now)
+                self._first_seen[key] = seen
+            else:
+                self._first_seen.move_to_end(key)
+            if youngest is None or seen[1] > youngest[1]:
+                youngest = seen
+        # Bounded like the contexts: one hash can recur many times.
+        limit = self.config.max_tracked_contexts * 20
+        while len(self._first_seen) > limit:
+            self._first_seen.popitem(last=False)
+        assert youngest is not None
+        return youngest
 
     def analyze_query(
         self,
@@ -638,6 +729,7 @@ class ContextTracker:
         """Clear all tracked contexts."""
         self._contexts.clear()
         self._turn_order.clear()
+        self._first_seen.clear()
         self._current_turn = 0
 
 

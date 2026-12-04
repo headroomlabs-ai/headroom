@@ -42,6 +42,22 @@ def _track(tracker: ContextTracker, turn: int, hash_key: str = "h1") -> None:
     )
 
 
+def _track_at(
+    tracker: ContextTracker, turn: int, occurrences: list[str], workspace: str = "ws"
+) -> None:
+    tracker.track_compression(
+        hash_key="h1",
+        turn_number=turn,
+        tool_name="Bash",
+        original_count=100,
+        compressed_count=10,
+        workspace_key=workspace,
+        query_context="list auth middleware files",
+        sample_content=_SAMPLE,
+        occurrence_keys=occurrences,
+    )
+
+
 def _analyze(tracker: ContextTracker, turn: int) -> list[str]:
     return [rec.hash_key for rec in tracker.analyze_query(_QUERY, turn, workspace_key="ws")]
 
@@ -113,13 +129,13 @@ def test_proxy_config_sets_the_turn_distance() -> None:
     assert app.state.proxy.ccr_context_tracker.config.max_turn_distance == 3
 
 
-def _history(hash_key: str, query: str) -> list[dict]:
+def _history(hash_key: str, query: str, tool_use_id: str = "t1") -> list[dict]:
     return [
         {"role": "user", "content": _LEAD_QUERY},
         {
             "role": "assistant",
             "content": [
-                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
+                {"type": "tool_use", "id": tool_use_id, "name": "Bash", "input": {"command": "ls"}}
             ],
         },
         {
@@ -127,7 +143,7 @@ def _history(hash_key: str, query: str) -> list[dict]:
             "content": [
                 {
                     "type": "tool_result",
-                    "tool_use_id": "t1",
+                    "tool_use_id": tool_use_id,
                     "content": f"[40 items compressed to 4. Retrieve more: hash={hash_key}]",
                 }
             ],
@@ -155,3 +171,55 @@ def test_messages_route_stops_reinjecting_an_old_compression(tmp_path) -> None:
         late = _forwarded_blob(_forwarded_request(client, cwd, _history(hash_key, query)))
 
     assert _EXPANSION_TAG not in late
+
+
+def test_same_output_in_a_new_occurrence_starts_a_fresh_age() -> None:
+    tracker = ContextTracker()
+
+    for turn in range(1, 13):
+        _track_at(tracker, turn, ["tool:a"])
+    assert _analyze(tracker, 12) == []  # occurrence a has aged out
+
+    # Identical output, so the same hash, compressed again for a new tool call.
+    _track_at(tracker, 13, ["tool:a", "tool:b"])
+    assert _analyze(tracker, 13) == ["h1"]
+
+
+def test_same_output_in_another_workspace_is_not_aged_by_the_first() -> None:
+    tracker = ContextTracker()
+    for turn in range(1, 13):
+        _track_at(tracker, turn, ["tool:a"])
+
+    _track_at(tracker, 13, ["tool:a"], workspace="ws-2")
+
+    recs = tracker.analyze_query(_QUERY, 13, workspace_key="ws-2")
+    assert [rec.hash_key for rec in recs] == ["h1"]
+
+
+def test_marker_occurrences_use_the_tool_use_id() -> None:
+    from headroom.ccr.context_tracker import marker_occurrences
+
+    found = marker_occurrences(_history("abc123", "q", tool_use_id="toolu_9"), ["abc123"])
+
+    assert found == {"abc123": ["tool:toolu_9"]}
+
+
+def test_messages_route_expands_the_same_output_in_a_new_conversation(tmp_path) -> None:
+    from tests.test_ccr_expansion_conversation_scope import _client
+
+    cwd = str(tmp_path)
+    query = "review the auth middleware session handling"
+    with _client() as client:
+        hash_key = _track_lead_compression(client.app.state.proxy, cwd)
+        for i in range(13):  # the first conversation ages its marker out
+            _forwarded_request(client, cwd, _history(hash_key, f"unrelated step {i}"))
+        assert _EXPANSION_TAG not in _forwarded_blob(
+            _forwarded_request(client, cwd, _history(hash_key, query))
+        )
+
+        # Another conversation gets the identical output: same hash, new tool call.
+        fresh = _forwarded_blob(
+            _forwarded_request(client, cwd, _history(hash_key, query, tool_use_id="t2"))
+        )
+
+    assert _EXPANSION_TAG in fresh
