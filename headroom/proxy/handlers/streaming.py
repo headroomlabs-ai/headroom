@@ -51,6 +51,7 @@ from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamOverflowError,
 )
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -1440,13 +1441,15 @@ class StreamingMixin:
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
-        streaming_client = self._select_streaming_client(url)
         try:
             retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             upstream_response = None
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                # Resolved per attempt: a watchdog expiry may have swapped the
+                # clients, and the retry belongs on the fresh one.
+                streaming_client = self._select_streaming_client(url)
                 request_trace = RequestWriteTrace()
                 try:
                     _upstream_req = streaming_client.build_request(
@@ -1559,7 +1562,7 @@ class StreamingMixin:
             self._cleanup_mid_turn_stream(session_key)
             return StreamingResponse(
                 _error_gen(),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="text/event-stream",
             )
 
