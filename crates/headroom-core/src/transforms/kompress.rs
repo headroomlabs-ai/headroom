@@ -2007,9 +2007,73 @@ mod tests {
     /// requested. Building the session needs the real 261 MB artifact, so the
     /// load is expected to fail — after the weight request, which is the
     /// ordering under test.
+    /// Read up to the end of an HTTP request line. Returns `None` when the
+    /// stream ends or fails before a newline arrives, so a partial request is
+    /// never mistaken for a complete one.
+    fn read_request_line(reader: &mut impl std::io::Read) -> Option<String> {
+        let mut request_bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        while !request_bytes.contains(&b'\n') {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => request_bytes.extend_from_slice(&buf[..n]),
+            }
+        }
+        let end = request_bytes.iter().position(|&b| b == b'\n')?;
+        Some(String::from_utf8_lossy(&request_bytes[..end]).into_owned())
+    }
+
+    /// A reader that hands out its input one chunk per `read` call, the way a
+    /// socket can deliver a request in pieces.
+    struct ChunkedReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: &[&str]) -> Self {
+            Self {
+                chunks: chunks.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            }
+        }
+    }
+
+    impl std::io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.chunks.push_front(chunk[n..].to_vec());
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stub_hub_skips_a_request_cut_off_before_its_newline() {
+        let mut reader = ChunkedReader::new(&["GET /chopratejas/kompress-v2-base/resolve/"]);
+        assert_eq!(read_request_line(&mut reader), None);
+    }
+
+    #[test]
+    fn stub_hub_reads_a_request_line_that_arrives_in_pieces() {
+        let mut reader = ChunkedReader::new(&[
+            "GET /chopratejas/kom",
+            "press-v2-base/resolve/main/model.onnx HT",
+            "TP/1.1\r\nhost: 127.0.0.1\r\n\r\n",
+        ]);
+        let line = read_request_line(&mut reader).expect("the request line completes");
+        assert_eq!(
+            line.split_whitespace().nth(1),
+            Some("/chopratejas/kompress-v2-base/resolve/main/model.onnx")
+        );
+    }
+
     #[test]
     fn cached_tokenizer_is_reused_when_only_the_weights_need_fetching() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::sync::{Arc, Mutex};
 
         let _guard = crate::test_support::env_lock();
@@ -2057,10 +2121,30 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 };
-                let mut buf = [0u8; 8192];
-                let Ok(n) = conn.read(&mut buf) else { continue };
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                // On macOS and the BSDs an accepted socket inherits the
+                // listener's non-blocking mode, so a read that comes before
+                // the request bytes fails with `WouldBlock` and the client
+                // sees a dropped connection. Read in blocking mode, with a
+                // timeout so a stalled client cannot hang the test, until the
+                // request line is in.
+                if conn.set_nonblocking(false).is_err()
+                    || conn
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .is_err()
+                {
+                    continue;
+                }
+                // A connection that ends before its request line is complete
+                // is not a request: skip it, so a cut-off path cannot count
+                // as evidence below.
+                let Some(request_line) = read_request_line(&mut conn) else {
+                    continue;
+                };
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
                 seen_in_server.lock().unwrap().push(path.clone());
                 let status = if path.contains("tokenizer.json") {
                     // A Hub that cannot serve the tokenizer must not be asked.
