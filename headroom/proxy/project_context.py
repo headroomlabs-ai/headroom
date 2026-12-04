@@ -45,8 +45,14 @@ _current_registered_cwd: ContextVar[str | None] = ContextVar(
 
 
 def set_current_project(project: str | None) -> None:
-    """Bind the active request's project for downstream outcome recording."""
-    _current_project.set(sanitize_project_name(project))
+    """Bind the active request's project for downstream outcome recording.
+
+    ``project`` is already decoded: :func:`classify_project` decodes the
+    header and the ASGI server decodes a ``/p/<name>`` prefix, so it is only
+    cleaned here. Decoding is not idempotent (``%2541`` becomes ``%41``, then
+    ``A``), so a second decode would book another project.
+    """
+    _current_project.set(sanitize_project_name(project, decode=False))
 
 
 def get_current_project() -> str | None:

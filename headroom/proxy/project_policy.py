@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from headroom.proxy.savings_tracker import sanitize_project_name
 
@@ -22,12 +22,17 @@ def classify_project(headers: Mapping[str, Any] | Any) -> str | None:
 
 
 def split_project_path(path: str) -> tuple[str | None, str]:
-    """Split ``/p/<name>/rest`` into ``(name, /rest)``."""
+    """Split ``/p/<name>/rest`` into ``(name, /rest)``.
+
+    ``path`` is the ASGI ``scope["path"]``, which the server has already
+    percent-decoded, so the name is not decoded again: ``/p/release%2541`` on
+    the wire names ``release%41``, not ``releaseA``.
+    """
     if not path.startswith(PROJECT_PATH_PREFIX):
         return None, path
     remainder = path[len(PROJECT_PATH_PREFIX) :]
     segment, sep, rest = remainder.partition("/")
-    project = sanitize_project_name(unquote(segment)) if segment else None
+    project = sanitize_project_name(segment, decode=False) if segment else None
     if project is None:
         return None, path
     return project, ("/" + rest) if sep else "/"
