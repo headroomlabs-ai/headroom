@@ -68,6 +68,20 @@ def _provider_options_path(path: Path) -> Path:
     return path.with_name(path.name + ".provider-options.json")
 
 
+# The store's bytes before a publication replaced them. A publish renames the
+# store into place first, so a manifest rename that fails -- or a process that
+# dies between the two -- leaves the previous store only here. Restoring it is a
+# rename, not another write, so a rollback cannot fail for the reason the
+# publish did; when even that fails the file stays put and the pair is still
+# recoverable by hand.
+_PREVIOUS_OPTIONS_SUFFIX = ".previous"
+
+
+def _previous_options_path(options_target: Path) -> Path:
+    """Where the store's pre-publication bytes are retained during a commit."""
+    return options_target.with_name(options_target.name + _PREVIOUS_OPTIONS_SUFFIX)
+
+
 def _manifest_json(manifest: DeploymentManifest) -> str:
     """Serialize the manifest in the on-disk format older CLIs can still read.
 
@@ -167,30 +181,73 @@ def _commit_pair(path: Path, manifest_text: str, options_text: str | None) -> No
     silently wrong. Both payloads are staged first, then renamed store-first. A
     failed manifest rename puts the store back to the bytes that were there, so
     every interruption leaves the previous complete pair on disk.
+
+    The rollback is a rename of bytes copied aside before the store was
+    replaced, not a second write: the usual reason a publish fails -- a full or
+    read-only filesystem -- is also the reason a rollback write would fail, and
+    a rollback that fails leaves the previous store nowhere. If even the rename
+    fails, the copy stays at ``<store>.previous`` beside the manifest that was
+    never replaced, which is the previous pair recoverable by hand.
     """
     options_target = _provider_options_path(path)
-    staged_manifest = _stage_text(path, manifest_text)
-    staged_options = _stage_text(options_target, options_text) if options_text is not None else None
+    retained_target = _previous_options_path(options_target)
+    staged_manifest: Path | None = None
+    staged_options: Path | None = None
+    retained: Path | None = None
+    published = False
     try:
+        # Both payloads are staged before either is published, and a failure
+        # while staging the second must not strand the first: the temp files are
+        # cleaned in the same ``finally`` that cleans a failed publish.
+        staged_manifest = _stage_text(path, manifest_text)
+        if options_text is not None:
+            staged_options = _stage_text(options_target, options_text)
         previous_options = (
             options_target.read_text(encoding="utf-8") if options_target.exists() else None
         )
+        if previous_options is not None:
+            # Retained BEFORE the store is replaced: from here on the previous
+            # store survives an interrupted publish, a failed rollback, or a
+            # process that dies between the two renames.
+            retained = _stage_text(retained_target, previous_options)
+            os.replace(retained, retained_target)
+            retained = retained_target
         if staged_options is None:
             options_target.unlink(missing_ok=True)
         else:
             os.replace(staged_options, options_target)
+            staged_options = None
         try:
             os.replace(staged_manifest, path)
-        except BaseException:
+            staged_manifest = None
+            published = True
+        except BaseException as publish_error:
             if previous_options is None:
                 options_target.unlink(missing_ok=True)
-            else:
+            elif retained is not None:
+                try:
+                    os.replace(retained, options_target)
+                    retained = None
+                except OSError as rollback_error:
+                    # OSError, not a new type: non-strict callers already treat
+                    # a failed publish as "keep going on the pair that is on
+                    # disk", and that pair is still recoverable from here.
+                    raise OSError(
+                        f"the OpenCode option store at {options_target} could not be restored "
+                        f"after a failed manifest publish; its previous bytes are retained at "
+                        f"{retained_target}"
+                    ) from rollback_error
+            else:  # pragma: no cover - retention above is unconditional
                 _atomic_write_text(options_target, previous_options)
-            raise
+            raise publish_error
     finally:
-        staged_manifest.unlink(missing_ok=True)
-        if staged_options is not None:
-            staged_options.unlink(missing_ok=True)
+        for staged in (staged_manifest, staged_options):
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        if published and retained is not None:
+            retained.unlink(missing_ok=True)
+        elif not published and retained is None:
+            retained_target.unlink(missing_ok=True)
 
 
 def _manifest_options_text(manifest: DeploymentManifest) -> str | None:
@@ -320,7 +377,12 @@ def delete_recovery_manifest(profile: str = "default") -> None:
 
     path = recovery_manifest_path(profile)
     path.unlink(missing_ok=True)
-    _provider_options_path(path).unlink(missing_ok=True)
+    options_path = _provider_options_path(path)
+    options_path.unlink(missing_ok=True)
+    # A commit that failed after replacing the store leaves the previous bytes
+    # beside it; that copy holds the same credential and must not outlive the
+    # record it belonged to.
+    _previous_options_path(options_path).unlink(missing_ok=True)
 
 
 # The Docker image org moved from a personal repo to the project org. The old

@@ -25,6 +25,18 @@ from headroom.install.state import (
 )
 
 
+def _stray_temp_files(manifest_file: Path) -> list[str]:
+    """Temp files a commit left beside the manifest: staging is not publish."""
+    directory = manifest_file.parent
+    if not directory.exists():
+        return []
+    return sorted(
+        path.name
+        for path in directory.iterdir()
+        if path.name.startswith(".") and path.name.endswith(".tmp")
+    )
+
+
 def _manifest() -> DeploymentManifest:
     return DeploymentManifest(
         profile="default",
@@ -302,6 +314,31 @@ def test_save_manifest_narrows_a_profile_directory_created_before_this_change(
     assert root.stat().st_mode & 0o777 == 0o700
 
 
+def test_delete_recovery_manifest_removes_every_store_beside_it(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A deleted snapshot takes its option store and rollback copy with it.
+
+    Both hold the captured credential. A recovery snapshot deleted after a
+    failed publish used to leave the previous store behind, readable.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    snapshot = _manifest()
+    snapshot.provider_options = {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
+    save_recovery_manifest(snapshot)
+
+    options_file = state._provider_options_path(recovery_manifest_path("default"))
+    retained_file = options_file.with_name(options_file.name + ".previous")
+    retained_file.write_text(options_file.read_text(encoding="utf-8"), encoding="utf-8")
+    assert retained_file.exists()
+
+    delete_recovery_manifest("default")
+
+    assert not recovery_manifest_path("default").exists()
+    assert not options_file.exists()
+    assert not retained_file.exists()
+
+
 def test_delete_manifest_propagates_removal_failure(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     root = tmp_path / ".headroom" / "deploy" / "default"
@@ -451,6 +488,11 @@ def test_failed_option_store_write_publishes_nothing(
     # The pair on disk is the one that was saved together, not a mix.
     assert loaded.mutations
     assert loaded.provider_options == {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    # The first payload was already staged when the second failed. Its temp file
+    # is not part of the pair, so leaving it behind was a leak: the caller saw
+    # the save refused and the deployment directory kept a stray copy of the
+    # manifest that had not been published.
+    assert _stray_temp_files(manifest_path("default")) == []
 
 
 def test_restore_recovery_manifest_restores_the_credential(monkeypatch, tmp_path: Path) -> None:
@@ -578,6 +620,87 @@ def test_restore_recovery_manifest_keeps_the_active_pair_on_a_failed_publish(
     restored = load_manifest("default")
     assert restored is not None
     assert restored.provider_options == {"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}}
+
+
+def test_failed_rollback_retains_the_previous_store_bytes(monkeypatch, tmp_path: Path) -> None:
+    """A publish that fails AND cannot roll back must not lose the old store.
+
+    Publication replaces the sidecar before the manifest, so the rollback is
+    another write. When that write fails too -- the disk is still full -- the
+    previous store used to exist only in memory, and the process exiting left a
+    new store beside the old manifest with nothing to restore from. Retaining
+    the bytes before the replace means the previous pair is still recoverable
+    from disk.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    before = _manifest()
+    before.provider_options = {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    before.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(before)
+
+    after = _manifest()
+    after.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    after.mutations = []
+
+    manifest_file = manifest_path("default")
+    options_file = state._provider_options_path(manifest_file)
+    # Spelled out rather than imported from the module under test: a missing
+    # helper would make this test red for the wrong reason.
+    retained_file = options_file.with_name(options_file.name + ".previous")
+    real_replace = os.replace
+    publishing_failed = False
+
+    def replace(src, dst, *args, **kwargs):
+        nonlocal publishing_failed
+        # The manifest publish fails because the disk is full, and it is still
+        # full when the rollback tries to put the previous store back -- the case
+        # where a rollback that is itself a write has nothing left to restore.
+        if Path(dst) == manifest_file:
+            publishing_failed = True
+            raise OSError("disk full")
+        if publishing_failed:
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patched, pytest.raises(OSError, match="retained at"):
+        patched.setattr(state.os, "replace", replace)
+        # Strict, so the retention message surfaces: the non-strict path logs a
+        # warning and continues, which is the caller behaviour around a stop.
+        state.save_manifest_strict(after)
+
+    assert load_manifest("default").mutations
+    # The previous store survives at its retained path, byte for byte, and is
+    # what an operator or a recovery can put back.
+    assert json.loads(retained_file.read_text(encoding="utf-8")) == {
+        "opencode": {"apiKey": "sk-before", "_upstream_v": 2}
+    }
+    assert _stray_temp_files(manifest_file) == []
+
+
+def test_successful_publish_removes_the_retained_previous_store(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Retention is per commit: a published pair leaves no rollback copy behind."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    before = _manifest()
+    before.provider_options = {"opencode": {"apiKey": "sk-before", "_upstream_v": 2}}
+    before.mutations = [ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))]
+    save_manifest(before)
+
+    after = _manifest()
+    after.provider_options = {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    after.mutations = []
+    save_manifest(after)
+
+    manifest_file = manifest_path("default")
+    options_file = state._provider_options_path(manifest_file)
+    retained_file = options_file.with_name(options_file.name + ".previous")
+    assert not retained_file.exists()
+    assert _stray_temp_files(manifest_file) == []
+    loaded = load_manifest("default")
+    assert loaded is not None
+    assert loaded.provider_options == {"opencode": {"apiKey": "sk-after", "_upstream_v": 2}}
+    assert loaded.mutations == []
 
 
 def test_restore_recovery_manifest_refuses_a_corrupt_snapshot(monkeypatch, tmp_path: Path) -> None:
