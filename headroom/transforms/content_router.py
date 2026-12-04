@@ -2862,6 +2862,25 @@ def _is_small_shell_result(tool_name: Any, text: Any, bash_tool_names: frozenset
     return name in bash_tool_names and len(text) < _shell_result_min_chars()
 
 
+def _kompress_yield_counts(text: str, result: Any) -> tuple[int, int]:
+    """Input and output tokens of one Kompress call, for the low-yield pause.
+
+    The governor sums these across its window, so every call must be in one
+    unit. They are all measured with ``payload_tokens``, the counter Kompress
+    itself compares whole payloads with (and the one its marked results
+    report), never with a backend's word count or the router's heuristic
+    estimate. Unchanged text (a call that gave up on its time budget or an
+    execution slot) is measured once, as zero saving.
+    """
+    from .kompress_compressor import payload_tokens
+
+    tokens_in = payload_tokens(text)
+    compressed = getattr(result, "compressed", text)
+    if not isinstance(compressed, str) or compressed == text:
+        return tokens_in, tokens_in
+    return tokens_in, payload_tokens(compressed)
+
+
 @dataclass
 class ContentRouterConfig:
     """Configuration for intelligent content routing.
@@ -3400,6 +3419,11 @@ class ContentRouter(Transform):
         except ValueError:
             self._kompress_max_tokens = 50000
         self._kompress_gate_fires: int = 0
+        # #5105: pause Kompress while its recent calls keep saving almost
+        # nothing (opt-in, HEADROOM_KOMPRESS_MIN_YIELD).
+        from .kompress_yield import KompressYieldGovernor
+
+        self._kompress_yield = KompressYieldGovernor.from_env()
         # Phase 2 (#1171): when enabled, the size-gate routes oversized text to
         # the fast extractive TextCrusher (real prose savings) instead of the
         # LogCompressor (~0 savings on prose). Opt-in, default off.
@@ -5835,6 +5859,14 @@ class ContentRouter(Transform):
         # thread on a 274MB download that races the compression timeout and
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
+        _yield_governor = getattr(self, "_kompress_yield", None)
+        _yield_ticket = _yield_governor.admit() if _yield_governor is not None else 0
+        if _yield_ticket is None:
+            # Same unchanged-bytes passthrough as the ML budget above: the
+            # router caches the verdict, so the block keeps these bytes on
+            # later turns and the prompt cache holds.
+            return content, _estimate_tokens(content)
+
         if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
             compressor = self._get_kompress()
             if compressor:
@@ -5928,6 +5960,12 @@ class ContentRouter(Transform):
                             self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
+                        if _yield_governor is not None and _yield_governor.enabled:
+                            _yield_governor.record(
+                                _yield_ticket,
+                                *_kompress_yield_counts(text_to_compress, result),
+                                time.monotonic() - _ml_started,
+                            )
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
 
