@@ -371,12 +371,18 @@ def _signature_tokens(signature: str) -> set[str]:
     return {t for t in re.split(r"[^a-z0-9]+", body) if len(t) > 2}
 
 
-def _names_directory(haystack: str, cwd: str) -> bool:
-    """Whether lowercased rule text names *cwd* by full path or last component."""
+def _names_directory(haystack: str, cwd: str, command: str) -> bool:
+    """Whether lowercased rule text names *cwd* by full path or last component.
+
+    The loop's own *command* text is removed before the last component is
+    looked for, so ``make test`` does not name a directory called ``test``.
+    """
     path = cwd.rstrip("/\\").lower()
     base = re.split(r"[/\\]", path)[-1]
     if path and path in haystack:
         return True
+    if command:
+        haystack = haystack.replace(command, " ")
     return bool(base) and re.search(rf"(?<![\w-]){re.escape(base)}(?![\w-])", haystack) is not None
 
 
@@ -407,7 +413,11 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-        named = [lp for lp in matches if lp.cwd and _names_directory(haystack, lp.cwd)]
+        named = [
+            lp
+            for lp in matches
+            if lp.cwd and _names_directory(haystack, lp.cwd, lp.signature.partition("::")[2])
+        ]
         best = max(named or matches, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)

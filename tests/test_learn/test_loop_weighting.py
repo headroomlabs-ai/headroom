@@ -377,6 +377,41 @@ class TestShellLoopsInSeparateDirectories:
         assert rec.loop_occurrences == 5
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
+    @staticmethod
+    def _make_test_loops() -> list[LoopPattern]:
+        # The cheap loop's directory shares its name with the command argument.
+        calls = [
+            ToolCall(
+                name="Bash",
+                tool_call_id=f"{cwd}-{i}",
+                input_data={"command": "make test", "cwd": cwd},
+                output=output,
+                is_error=False,
+                msg_index=start + i,
+            )
+            for cwd, output, start in (
+                ("/repo/test", "t" * 400, 0),
+                ("/repo/frontend", "f" * 4000, 10),
+            )
+            for i in range(3)
+        ]
+        loops = detect_loops([SessionData(session_id="s1", tool_calls=calls)])
+        assert len(loops) == 2
+        return loops
+
+    def test_command_argument_is_not_a_directory_reference(self):
+        loops = self._make_test_loops()
+        rec = self._rec("Run `make test` only once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_directory_named_beside_a_matching_command_argument(self):
+        loops = self._make_test_loops()
+        test_dir = next(lp for lp in loops if lp.cwd == "/repo/test")
+        rec = self._rec("Run `make test` only once in the test directory.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == test_dir.wasted_tokens
+
     def test_digest_shows_each_loops_directory(self):
         digest = _build_digest(_project(), [], loops=self._loops())
         assert "(in /apps/frontend)" in digest
