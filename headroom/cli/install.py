@@ -25,7 +25,7 @@ from headroom.install.models import (
     RuntimeKind,
     SupervisorKind,
 )
-from headroom.install.paths import opencode_config_path, recovery_manifest_path
+from headroom.install.paths import recovery_manifest_path
 from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
@@ -45,6 +45,7 @@ from headroom.install.state import (
     delete_recovery_manifest,
     list_manifests,
     load_manifest,
+    restore_recovery_manifest,
     save_manifest,
     save_manifest_strict,
     save_recovery_manifest,
@@ -55,7 +56,18 @@ from headroom.install.supervisors import (
     start_supervisor,
     stop_supervisor,
 )
-from headroom.providers.opencode.install import restore_opencode_backup
+from headroom.providers.opencode.config import extra_models_from_env
+from headroom.providers.opencode.install import (
+    _binding_matches,
+    _capture_options,
+    _managed_config_path,
+    _recorded_config_path,
+    _upstream_identity,
+    _upstream_url,
+    configured_opencode_path,
+    configured_opencode_spelling,
+    restore_opencode_backup,
+)
 
 from .main import main
 
@@ -242,6 +254,11 @@ def _deactivate_deployment_mutations(
     persist_manifest: bool = True,
     restore_backup: bool = False,
 ) -> None:
+    _migrate_legacy_opencode_records(manifest)
+    # Legacy relative records cannot be followed from this directory: with an
+    # absolute override they move first, so teardown reaches the file the
+    # deployment owns instead of refusing -- or worse, stopping the proxy with
+    # the records still unreadable.
     if not manifest.mutations:
         return
     revert_mutations(manifest, restore_backup=restore_backup)
@@ -319,6 +336,131 @@ def pending_tool_envs(manifest: DeploymentManifest) -> dict[str, dict[str, str]]
     return pending
 
 
+def _same_opencode_file(left: str, right: str) -> bool:
+    """True when two spellings name the same config file on disk.
+
+    A deployment applied through a symlinked ``OPENCODE_CONFIG`` records one
+    spelling for the file the provider was written into and may carry another
+    in an older backup artifact. Comparing the strings alone reads the link as
+    retired while it and the target are the same file, and cleanup then
+    restores the pre-install config over the provider it just wrote.
+    """
+    if left == right:
+        return True
+    try:
+        return os.path.realpath(left) == os.path.realpath(right)
+    except OSError:
+        return False
+
+
+def _locate_legacy_opencode_backup(recorded: object, spelled: Path, target: Path) -> Path | None:
+    """The deployment-owned snapshot a legacy relative record names, if any.
+
+    A legacy record stores a relative backup filename but not the directory it
+    was written from. Reading that name against this run's working directory
+    makes some other workspace's snapshot the restore source: adoption moves
+    it, and final removal copies it over the selected config -- replacing the
+    settings of the workspace that was never named.
+
+    Only the config the operator named anchors ownership: the snapshot beside
+    the override as spelled (beside the link when it is one), then beside the
+    resolved target. The recorded filename may only pick within those
+    directories. A file that is the live config is not a snapshot of it.
+    """
+    anchors = [
+        spelled.with_name(spelled.name + ".headroom-backup"),
+        target.with_name(target.name + ".headroom-backup"),
+    ]
+    candidates = list(anchors)
+    if isinstance(recorded, str) and recorded:
+        named = Path(recorded).expanduser().name
+        candidates.extend(anchor.with_name(named) for anchor in anchors if anchor.name != named)
+    for candidate in candidates:
+        if not candidate.is_absolute() or not candidate.exists():
+            continue
+        if _same_opencode_file(str(candidate), str(spelled)) or _same_opencode_file(
+            str(candidate), str(target)
+        ):
+            continue
+        return candidate
+    return None
+
+
+def _adopt_located_opencode_backup(source: Path, backup_path: Path) -> Path:
+    """Move a located snapshot to the deployment's one backup path.
+
+    Returns the path the record should name: the canonical one after a move,
+    the absolute location it was verified at when the move fails. A snapshot
+    that cannot be relocated is still restored from where it is, instead of
+    being reported as a success that restored nothing -- and instead of being
+    recorded by a spelling removal would refuse.
+    """
+    source = source if source.is_absolute() else source.resolve()
+    if _same_opencode_file(str(source), str(backup_path)) or backup_path.exists():
+        return backup_path
+    try:
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(backup_path))
+    except OSError:
+        return source
+    return backup_path
+
+
+def _migrate_legacy_opencode_records(manifest: DeploymentManifest) -> None:
+    """Move stored relative OpenCode records onto the file now named absolutely.
+
+    A record written from a relative override only named a file through the
+    directory that install ran in, and nothing on disk records what that was.
+    A later stop, remove or recovery refuses it rather than write into whatever
+    directory it happens to be in -- but an absolute ``OPENCODE_CONFIG`` or
+    ``OPENCODE_HOME`` is the operator saying which file it is, so both records
+    move with it: the mutation, so teardown stops refusing, and the owned
+    backup artifact beside it, so cleanup restores the same file the provider
+    was written into. A relative override is a statement about the current
+    directory only, so it never migrates anything.
+    """
+    spelled = configured_opencode_spelling()
+    if spelled is None:
+        return
+    target = configured_opencode_path(require_absolute_env=True)
+    if target is None:
+        return
+    backup_path = target.with_name(target.name + ".headroom-backup")
+    migrated = False
+    for mutation in getattr(manifest, "mutations", []) or ():
+        if (
+            mutation.target == "opencode"
+            and mutation.path
+            and not Path(mutation.path).expanduser().is_absolute()
+        ):
+            mutation.path = str(target)
+            migrated = True
+    for artifact in getattr(manifest, "artifacts", []) or ():
+        if artifact.kind != "opencode-config-backup" or not artifact.path:
+            continue
+        if Path(artifact.path).expanduser().is_absolute():
+            continue
+        recorded = artifact.metadata.get("backup_path")
+        source = _locate_legacy_opencode_backup(recorded, spelled, target)
+        artifact.path = str(target)
+        if source is not None:
+            # The snapshot moves to the deployment's one backup path. If it
+            # cannot, the record names where it actually is: either way removal
+            # restores the file the provider was written into.
+            artifact.metadata["backup_path"] = str(
+                _adopt_located_opencode_backup(source, backup_path)
+            )
+        elif isinstance(recorded, str):
+            artifact.metadata["backup_path"] = str(backup_path)
+        migrated = True
+    if not migrated:
+        return
+    click.echo(
+        f"Migrated the OpenCode config record for deployment '{manifest.profile}' to {target}."
+    )
+    _save_apply_manifest(manifest)
+
+
 def _track_opencode_backup(manifest: DeploymentManifest, *, activating: bool = False) -> None:
     if getattr(manifest, "scope", None) != ConfigScope.PROVIDER.value or "opencode" not in getattr(
         manifest, "targets", []
@@ -333,10 +475,16 @@ def _track_opencode_backup(manifest: DeploymentManifest, *, activating: bool = F
         if mutation.target == "opencode" and mutation.path
     }
     if activating:
-        paths.add(str(opencode_config_path()))
+        # The file this activation writes, spelled exactly as the provider
+        # records it: ownership and the mutation have to name one file, or
+        # cleanup reads one of the two as retired.
+        paths.add(str(_managed_config_path(manifest)))
     changed = False
     for path in sorted(paths):
-        if any(item.kind == "opencode-config-backup" and item.path == path for item in artifacts):
+        if any(
+            item.kind == "opencode-config-backup" and _same_opencode_file(item.path, path)
+            for item in artifacts
+        ):
             continue
         config_path = Path(path)
         backup_path = config_path.with_name(config_path.name + ".headroom-backup")
@@ -383,6 +531,20 @@ def _save_apply_manifest(manifest: DeploymentManifest) -> None:
         save_manifest(manifest)
 
 
+def _capture_live_opencode_options(manifest: DeploymentManifest) -> None:
+    """Refresh the live OpenCode credential into ``manifest`` before it is snapshotted.
+
+    The manifest records the credential as it was at the last apply; the tool
+    config is what the user actually edits, so the config is authoritative here.
+    """
+    for mutation in getattr(manifest, "mutations", []):
+        if mutation.target == "opencode" and mutation.path:
+            # Resolved, and refused when legacy relative: reading a credential
+            # from whatever file the current directory happens to name would
+            # store the wrong key over the one the deployment owns.
+            _capture_options(_recorded_config_path(mutation.path), manifest)
+
+
 def _save_recovery_snapshot(manifest: DeploymentManifest, profile: str | None = None) -> None:
     if isinstance(manifest, DeploymentManifest):
         snapshot = deepcopy(manifest)
@@ -409,7 +571,8 @@ def _restore_owned_opencode_backup(
         return
     for artifact in artifacts:
         if artifact.kind != "opencode-config-backup" or (
-            preserve_paths is not None and artifact.path in preserve_paths
+            preserve_paths is not None
+            and any(_same_opencode_file(artifact.path, path) for path in preserve_paths)
         ):
             continue
         backup_path = artifact.metadata.get("backup_path")
@@ -419,7 +582,10 @@ def _restore_owned_opencode_backup(
         artifact
         for artifact in artifacts
         if artifact.kind != "opencode-config-backup"
-        or (preserve_paths is not None and artifact.path in preserve_paths)
+        or (
+            preserve_paths is not None
+            and any(_same_opencode_file(artifact.path, path) for path in preserve_paths)
+        )
     ]
 
 
@@ -669,6 +835,10 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             click.echo(f"Warning: {e}; overwriting.")
         if existing is not None:
             click.echo(f"Updating existing deployment profile '{profile}'...")
+            # Before the capture and the snapshot: both read the stored record,
+            # and a legacy relative one has to name the file the operator just
+            # named absolutely before either runs.
+            _migrate_legacy_opencode_records(existing)
             _track_opencode_backup(existing)
             existing_opencode_paths = {
                 artifact.path
@@ -680,9 +850,38 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
                 for artifact in getattr(existing, "artifacts", [])
                 if artifact.kind == "opencode-config-backup" and artifact not in manifest.artifacts
             )
+            # Before the snapshot and before deactivation rewrites the tool
+            # config: a credential rotated by hand in the config since the last
+            # apply exists only there, so a snapshot taken after the rewrite
+            # would restore the stale value from the previous save.
+            _capture_live_opencode_options(existing)
             _save_recovery_snapshot(existing, profile)
             recovery_saved = True
             _remove_deployment(existing)
+            # A provider credential is deployment state, not command-line state:
+            # the deactivate above rewrote the tool config without it, and the
+            # new manifest is built from the flags. Carry it over -- but only
+            # when the upstream identity matches, so credentials stay bound to
+            # their destination. Legacy untagged state is treated as bound to
+            # the existing manifest's upstream.
+            existing_upstream = _upstream_identity(existing)
+            new_upstream = _upstream_identity(manifest)
+            for target, options in (existing.provider_options or {}).items():
+                if target == "opencode":
+                    # Older state is first bound to the existing deployment's own
+                    # destination: a v1 binding was lowercased, so it is trusted
+                    # only when the existing URL lost nothing to that. Only a
+                    # binding re-established as v2 is compared with the new one.
+                    if options.get("_upstream_v") != 2:
+                        if not _binding_matches(
+                            options, existing_upstream, _upstream_url(existing)
+                        ):
+                            continue
+                        options = {**options, "_upstream": existing_upstream, "_upstream_v": 2}
+                    if _binding_matches(options, new_upstream):
+                        manifest.provider_options.setdefault(target, options)
+                else:
+                    manifest.provider_options.setdefault(target, options)
 
     except Exception as exc:
         recovery_detail = (
@@ -734,7 +933,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
                     f"Failed to install deployment '{profile}': {exc}; "
                     f"previous deployment restoration also failed: {restore_error}; "
                     f"recovery snapshot: {recovery_manifest_path(profile)}; "
-                    "restore it after resolving the failure"
+                    f"run `headroom install recover --profile {profile}` after resolving "
+                    "the failure"
                 ) from exc
             _delete_recovery_snapshot(profile)
 
@@ -742,7 +942,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
             if recovery_saved:
                 return (
                     f"; recovery snapshot: {recovery_manifest_path(profile)}; "
-                    "remove the new owner before restoring the snapshot"
+                    f"run `headroom install recover --profile {profile}` after removing "
+                    "the new owner"
                 )
             return ""
 
@@ -773,7 +974,8 @@ def _apply_manifest(manifest: DeploymentManifest) -> None:
         if mutation.target == "opencode" and mutation.path
     }
     if any(
-        artifact.kind == "opencode-config-backup" and artifact.path not in active_opencode_paths
+        artifact.kind == "opencode-config-backup"
+        and not any(_same_opencode_file(artifact.path, path) for path in active_opencode_paths)
         for artifact in manifest.artifacts
     ):
         try:
@@ -995,6 +1197,12 @@ def install_apply(
     # supervised runner forwards to the same gateway the interactive proxy would
     # (#2240). Explicit --env wins, so merge the captured vars underneath.
     combined_env = {**_capture_passthrough_env(os.environ), **parsed_env}
+    # Extra OpenCode model specs are parsed when provider config is applied,
+    # which runs after the new runtime starts, so reject a bad one up front.
+    try:
+        extra_models_from_env(combined_env)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--env") from exc
 
     manifest = _build_deployment_manifest(
         profile=profile,
@@ -1249,6 +1457,62 @@ def install_restart(profile: str) -> None:
     _start_deployment(manifest)
     _activate_deployment_mutations(manifest)
     click.echo(f"Restarted deployment '{profile}'.")
+
+
+@install.command("recover")
+@click.option("--profile", default="default", show_default=True, help="Deployment profile name.")
+def install_recover(profile: str) -> None:
+    """Restore the retained recovery snapshot after a failed apply.
+
+    Restores the manifest and the provider option store it was saved with, so
+    OpenCode credentials come back with it: the snapshot's credential lives in
+    a sidecar beside it, and copying the manifest alone restored a deployment
+    with no key. Stop any owner the failed apply left behind first.
+    """
+
+    try:
+        restored = restore_recovery_manifest(profile)
+    except (ManifestError, OSError) as exc:
+        raise click.ClickException(
+            f"Failed to restore deployment '{profile}' from its recovery snapshot: {exc}. "
+            "The active manifest was left untouched."
+        ) from None
+    if not restored:
+        raise click.ClickException(
+            f"No recovery snapshot for deployment '{profile}' at {recovery_manifest_path(profile)}."
+        )
+
+    # A failed apply removed the supervisor and stripped the provider config
+    # from the tool files before it bailed, so the restored manifest alone is
+    # not startable: `install start` would look for a service that is gone.
+    # Put the supervisor and every provider back before the snapshot is spent,
+    # and keep it when any of that fails -- it is then the only complete copy.
+    try:
+        manifest = load_manifest(profile)
+        if manifest is None:
+            raise ManifestError(f"deployment profile '{profile}' is missing after restore")
+        _reject_task_lifecycle(manifest, "recover")
+        manifest.artifacts = [
+            artifact for artifact in manifest.artifacts if artifact.kind == "opencode-config-backup"
+        ] + install_supervisor(manifest, start=False)
+        _save_apply_manifest(manifest)
+        _activate_deployment_mutations(manifest)
+    except Exception as exc:
+        raise click.ClickException(
+            f"Restored deployment '{profile}' from {recovery_manifest_path(profile)} but could "
+            f"not make it startable: {exc}. The recovery snapshot was retained; resolve the "
+            "failure and retry."
+        ) from None
+
+    # The snapshot is spent only once the profile is startable again: leaving it
+    # behind would let a later recovery restore a manifest the operator has
+    # since moved away from.
+    _delete_recovery_snapshot(profile)
+    click.echo(
+        f"Restored deployment '{profile}' from {recovery_manifest_path(profile)}, "
+        "including its provider credential; start it with "
+        f"`headroom install start --profile {profile}`."
+    )
 
 
 @install.command("remove")
