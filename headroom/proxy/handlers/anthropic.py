@@ -2397,9 +2397,16 @@ class AnthropicHandlerMixin:
                 )
             if _decision.should_compress and not _skip_compression_for_backpressure:
                 try:
-                    from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
+                    from headroom.proxy.helpers import (
+                        COMPRESSION_TIMEOUT_SECONDS,
+                        resolve_context_limit,
+                    )
 
-                    context_limit = self.anthropic_provider.get_context_limit(model)
+                    # ``headers`` is the outbound copy with x-headroom-* stripped;
+                    # the client-declared window is on the inbound request.
+                    context_limit = resolve_context_limit(
+                        self.anthropic_provider, model, request.headers
+                    )
                     # Context pressure must be computed against the window the
                     # request is really subject to: raised to 1M when the
                     # client sent a context-1m beta (a 1M session is NOT 5x
