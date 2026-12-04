@@ -183,3 +183,214 @@ def test_unusable_declared_window_falls_back_to_the_registry(path, pipeline_attr
     assert seen, "the compression pipeline never ran"
     # An alias the registry does not know resolves to the conservative default.
     assert {call["model_limit"] for call in seen} == {128_000}
+
+
+# ── Response guards follow the declared window ─────────────────────────────
+#
+# The Anthropic context guard nudges reported usage up near the model's window
+# so a client compacts before a prompt-too-long error. It must use the same
+# window compression used: with a 200K registry budget and a 1M declared one,
+# 185K input is nowhere near the wall and must reach the client unchanged.
+
+GUARD_MODEL = "kimi-k3"
+REGISTRY_LIMIT = 200_000
+DECLARED_LIMIT = 1_000_000
+
+
+def _guard_reply(input_total: int) -> dict:
+    return {
+        "id": "msg_guard",
+        "type": "message",
+        "role": "assistant",
+        "model": GUARD_MODEL,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 300,
+            "output_tokens": 7,
+            "cache_read_input_tokens": input_total - 300,
+            "cache_creation_input_tokens": 0,
+        },
+    }
+
+
+def _reported(usage: dict) -> int:
+    return (
+        usage["input_tokens"]
+        + usage.get("cache_read_input_tokens", 0)
+        + usage.get("cache_creation_input_tokens", 0)
+    )
+
+
+@pytest.fixture
+def guard_proxy(monkeypatch):
+    from headroom.proxy.context_guard import reset_learned_limits
+    from headroom.proxy.loopback_guard import require_loopback
+
+    reset_learned_limits()
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            log_requests=False,
+        )
+    )
+    app.dependency_overrides[require_loopback] = lambda: None
+    monkeypatch.setattr(
+        app.state.proxy.anthropic_provider, "get_context_limit", lambda _m: REGISTRY_LIMIT
+    )
+    yield app
+    reset_learned_limits()
+
+
+def test_buffered_guard_leaves_usage_below_the_declared_window(guard_proxy):
+    payload = _guard_reply(185_000)
+    changed = guard_proxy.state.proxy._context_guard_nudge_message(
+        payload,
+        model=GUARD_MODEL,
+        headers={"x-api-key": "sk-test"},
+        request_id="guard-below",
+        client_beta="",
+        declared_context_limit=DECLARED_LIMIT,
+    )
+    assert not changed
+    assert _reported(payload["usage"]) == 185_000
+
+
+def test_buffered_guard_without_a_declared_window_still_uses_the_registry(guard_proxy):
+    from headroom.proxy.context_guard import REPORT_FRACTION
+
+    payload = _guard_reply(185_000)
+    changed = guard_proxy.state.proxy._context_guard_nudge_message(
+        payload,
+        model=GUARD_MODEL,
+        headers={"x-api-key": "sk-test"},
+        request_id="guard-registry",
+        client_beta="",
+    )
+    assert changed
+    assert _reported(payload["usage"]) == int(REGISTRY_LIMIT * REPORT_FRACTION)
+
+
+def test_buffered_guard_nudges_near_the_declared_window(guard_proxy):
+    from headroom.proxy.context_guard import REPORT_FRACTION
+
+    payload = _guard_reply(920_000)
+    changed = guard_proxy.state.proxy._context_guard_nudge_message(
+        payload,
+        model=GUARD_MODEL,
+        headers={"x-api-key": "sk-test"},
+        request_id="guard-near",
+        client_beta="",
+        declared_context_limit=DECLARED_LIMIT,
+    )
+    assert changed
+    assert _reported(payload["usage"]) == int(DECLARED_LIMIT * REPORT_FRACTION)
+
+
+def test_buffered_guard_keeps_the_learned_cap_on_a_declared_window(guard_proxy):
+    """A prompt-too-long lesson still caps the window the guard triggers at."""
+    from headroom.proxy.context_guard import (
+        credential_scope,
+        note_prompt_too_long,
+    )
+
+    note_prompt_too_long(
+        GUARD_MODEL,
+        None,
+        "prompt is too long: 213021 tokens > 200000 maximum",
+        scope=credential_scope("sk-test"),
+    )
+    payload = _guard_reply(185_000)
+    changed = guard_proxy.state.proxy._context_guard_nudge_message(
+        payload,
+        model=GUARD_MODEL,
+        headers={"x-api-key": "sk-test"},
+        request_id="guard-learned",
+        client_beta="",
+        declared_context_limit=DECLARED_LIMIT,
+    )
+    # Past 90% of the learned 200K wall, so the gauge moves (to 95% of the
+    # declared window the client believes in).
+    assert changed
+    assert _reported(payload["usage"]) > 185_000
+
+
+def test_buffered_guard_keeps_the_1m_beta_on_a_declared_window(guard_proxy):
+    """context-1m raises a smaller declared window, as it does a registry one."""
+    payload = _guard_reply(185_000)
+    beta = "context-1m-2025-08-07"
+    changed = guard_proxy.state.proxy._context_guard_nudge_message(
+        payload,
+        model=GUARD_MODEL,
+        headers={"x-api-key": "sk-test", "anthropic-beta": beta},
+        request_id="guard-beta",
+        client_beta=beta,
+        declared_context_limit=REGISTRY_LIMIT,
+    )
+    assert not changed
+    assert _reported(payload["usage"]) == 185_000
+
+
+def _post_guarded(app, *, stream: bool, declared: str | None):
+    headers = {"x-api-key": "sk-test"}
+    if declared is not None:
+        headers[MODEL_CONTEXT_HEADER] = declared
+    body: dict = {
+        "model": GUARD_MODEL,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if stream:
+        body["stream"] = True
+    with TestClient(app) as client:
+        return client.post("/v1/messages", json=body, headers=headers)
+
+
+def _message_start_usage(sse_text: str) -> dict:
+    import json
+
+    start = next(
+        json.loads(line[len("data:") :])
+        for line in sse_text.splitlines()
+        if line.startswith("data:") and '"message_start"' in line
+    )
+    return start["message"]["usage"]
+
+
+@pytest.mark.parametrize(
+    ("input_total", "expected"),
+    [
+        pytest.param(185_000, 185_000, id="below-declared-unchanged"),
+        pytest.param(920_000, 950_000, id="near-declared-nudged"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+def test_messages_route_guards_against_the_declared_window(
+    guard_proxy, stream, input_total, expected
+):
+    import respx
+
+    from headroom.proxy.anthropic_wire import render_anthropic_sse_response
+
+    reply = _guard_reply(input_total)
+    with respx.mock:
+        if stream:
+            respx.post("https://api.anthropic.com/v1/messages").mock(
+                return_value=httpx.Response(
+                    200,
+                    content=b"".join(render_anthropic_sse_response(reply)),
+                    headers={"content-type": "text/event-stream"},
+                )
+            )
+        else:
+            respx.post("https://api.anthropic.com/v1/messages").mock(
+                return_value=httpx.Response(200, json=reply)
+            )
+        resp = _post_guarded(guard_proxy, stream=stream, declared=str(DECLARED_LIMIT))
+
+    assert resp.status_code == 200, resp.text
+    usage = _message_start_usage(resp.text) if stream else resp.json()["usage"]
+    assert _reported(usage) == expected

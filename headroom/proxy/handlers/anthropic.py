@@ -1701,6 +1701,11 @@ class AnthropicHandlerMixin:
             # any Headroom-owned state.
             client_anthropic_version = request.headers.get("anthropic-version")
             client_anthropic_beta = request.headers.get("anthropic-beta")
+            # x-headroom-model-context is stripped from the outbound headers
+            # the response guards see, so resolve it once here and pass it on.
+            from headroom.proxy.helpers import client_context_limit
+
+            declared_context_limit = client_context_limit(request.headers)
             safeguard_capable_request = is_safeguard_capable_request(body, client_anthropic_beta)
             raw_model = body.get("model") or model_override or "unknown"
             model = (
@@ -4831,6 +4836,7 @@ class AnthropicHandlerMixin:
                         server_memory_tool_names=server_memory_tool_names,
                         client_beta=client_anthropic_beta or "",
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
+                        declared_context_limit=declared_context_limit,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5858,6 +5864,7 @@ class AnthropicHandlerMixin:
                                             headers=headers,
                                             request_id=request_id,
                                             client_beta=client_anthropic_beta or "",
+                                            declared_context_limit=declared_context_limit,
                                         ),
                                         status_code=response.status_code,
                                         headers=response_headers,
@@ -5988,6 +5995,7 @@ class AnthropicHandlerMixin:
                                 headers=headers,
                                 request_id=request_id,
                                 client_beta=client_anthropic_beta or "",
+                                declared_context_limit=declared_context_limit,
                             )
                             try:
                                 sse_events = self._response_to_sse(resp_json, "anthropic")
@@ -6027,6 +6035,7 @@ class AnthropicHandlerMixin:
                                 headers=headers,
                                 request_id=request_id,
                                 client_beta=client_anthropic_beta or "",
+                                declared_context_limit=declared_context_limit,
                             ),
                             status_code=response.status_code,
                             headers=response_headers,
@@ -6177,6 +6186,7 @@ class AnthropicHandlerMixin:
         headers: dict[str, str],
         request_id: str,
         client_beta: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> bytes:
         """Apply the context guard to a buffered (non-streaming) message body.
 
@@ -6203,6 +6213,7 @@ class AnthropicHandlerMixin:
             headers=headers,
             request_id=request_id,
             client_beta=client_beta,
+            declared_context_limit=declared_context_limit,
         ):
             return content
         return json.dumps(payload).encode()
@@ -6215,6 +6226,7 @@ class AnthropicHandlerMixin:
         headers: dict[str, str],
         request_id: str,
         client_beta: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> bool:
         """Nudge a parsed message's usage in place; True when it changed.
 
@@ -6223,6 +6235,10 @@ class AnthropicHandlerMixin:
         the streaming guard. ``client_beta`` is the beta the client itself
         sent (its gauge follows it; session-sticky merging can add context-1m
         to the outbound header); None falls back to the outbound header.
+        ``declared_context_limit`` is the window the client declared with
+        ``x-headroom-model-context``; it replaces the registry lookup so the
+        gauge matches the budget compression used. Beta and learned-limit
+        handling apply to it as they do to the registry value.
         """
         try:
             from headroom.proxy.context_guard import (
@@ -6237,7 +6253,11 @@ class AnthropicHandlerMixin:
                 return False
             if not isinstance(payload, dict) or payload.get("type") != "message":
                 return False
-            model_limit = self.anthropic_provider.get_context_limit(model)
+            model_limit = (
+                declared_context_limit
+                if declared_context_limit is not None
+                else self.anthropic_provider.get_context_limit(model)
+            )
             beta_header = headers.get("anthropic-beta")
             return bool(
                 nudge_response_usage(
