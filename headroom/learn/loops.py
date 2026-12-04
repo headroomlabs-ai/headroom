@@ -376,27 +376,46 @@ def _mentions(needle: str, text: str) -> bool:
     return re.search(rf"(?<![\w-]){re.escape(needle)}(?![\w-])", text) is not None
 
 
-def _directory_match(text: str, cwd: str, command: str) -> int:
+def _names_path(path: str, text: str) -> bool:
+    """Whether *text* names *path* completely: a terminal separator may follow,
+    but not one that continues into a child component."""
+    pattern = rf"(?<![\w-]){re.escape(path)}(?![\w-])(?![/\\](?:[\w-]|\.[\w.-]))"
+    return re.search(pattern, text) is not None
+
+
+def _loop_commands(lp: LoopPattern) -> tuple[str, str]:
+    """A loop's command as its signature normalized it and as the digest showed
+    it, both lowercased and whitespace-collapsed, for masking in rule text."""
+    sample = lp.sample_input.removesuffix("...")
+    return lp.signature.partition("::")[2], " ".join(sample.split()).lower()
+
+
+def _directory_match(text: str, cwd: str, commands: tuple[str, ...]) -> int:
     """How specifically rule *text* names *cwd*, most specific highest.
 
-    3: the full path as written; 2: the full path ignoring case; 1: only its
-    last component; 0: not at all. Before the last component is looked for,
-    standalone mentions of the loop's own *command* are masked, so ``make test``
-    does not name a directory called ``test``. A mention followed by a path
-    separator (``make/``) is a directory reference and stays, as does one
-    inside a longer word (``makefile``).
+    3: the complete path as written; 2: the complete path ignoring case; 1:
+    only its last component; 0: not at all. Before the last component is
+    looked for, standalone mentions of the loop's own *commands* (its
+    signature body and the sample the digest showed) are masked, so
+    ``make test`` does not name a directory called ``test``. A multiword
+    command is masked with an optional trailing separator on its last operand
+    (``ls -l logs/``); a one-word command followed by a separator (``make/``)
+    is a directory reference and stays, as does one inside a longer word
+    (``makefile``).
     """
     path = cwd.rstrip("/\\")
     if not path:
         return 0
-    if _mentions(path, text):
+    if _names_path(path, text):
         return 3
     haystack = text.lower()
     path = path.lower()
-    if _mentions(path, haystack):
+    if _names_path(path, haystack):
         return 2
-    if command:
-        haystack = re.sub(rf"(?<![\w-]){re.escape(command)}(?![\w/\\-])", " ", haystack)
+    for command in commands:
+        if command:
+            tail = r"[/\\]?(?![\w/\\-])" if " " in command else r"(?![\w/\\-])"
+            haystack = re.sub(rf"(?<![\w-]){re.escape(command)}{tail}", " ", haystack)
     base = re.split(r"[/\\]", path)[-1]
     return 1 if base and _mentions(base, haystack) else 0
 
@@ -430,9 +449,7 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-        ranked = [
-            (_directory_match(text, lp.cwd, lp.signature.partition("::")[2]), lp) for lp in matches
-        ]
+        ranked = [(_directory_match(text, lp.cwd, _loop_commands(lp)), lp) for lp in matches]
         top = max((rank for rank, _ in ranked), default=0)
         pool = [lp for rank, lp in ranked if rank == top]
         best = max(pool, key=lambda lp: lp.wasted_tokens, default=None)

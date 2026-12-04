@@ -432,6 +432,33 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
+    def test_parent_path_prefix_does_not_displace_the_named_child(self):
+        loops = self._two_dir_loops("npm test", r"C:\repo\src", r"C:\repo\src\Tests")
+        rec = self._rec(r"Run `npm test` only once in C:\repo\src\tests.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_operand_with_trailing_separator_is_part_of_the_command(self):
+        loops = self._two_dir_loops("ls -l logs", "/repo/logs", "/repo/backend")
+        rec = self._rec("Run `ls -l logs/` only once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_command_quoted_as_run_is_masked_despite_signature_normalization(self):
+        # The signature collapses integers and drops pagination; the rule quotes
+        # the command as the digest showed it.
+        loops = self._two_dir_loops("head -n 50 logs", "/repo/logs", "/repo/backend")
+        rec = self._rec("Run `head -n 50 logs` only once per session.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
+    def test_full_path_with_trailing_separator_ends_a_sentence(self):
+        loops = self._two_dir_loops("make", "/repo/App", "/repo/app")
+        named = next(lp for lp in loops if lp.cwd == "/repo/App")
+        rec = self._rec("Run `make` once in /repo/App/.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
     def test_command_inside_a_longer_word_is_not_masked(self):
         # Masking "make" inside "makefile" would leave "file", naming /repo/file.
         loops = self._two_dir_loops("make", "/repo/file")
