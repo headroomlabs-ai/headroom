@@ -3678,6 +3678,9 @@ class OpenAIHandlerMixin:
 
         start_time = time.time()
         request_id = await self._next_request_id()
+        # Re-bind the project in this request's context: the middleware's
+        # contextvar does not survive into the handler's task.
+        set_current_project(classify_project(dict(request.headers)) or get_current_project())
 
         # Phase F PR-F1: classify auth mode at request entry. The result
         # is stored on `request.state` so downstream handlers (cache
