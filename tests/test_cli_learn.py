@@ -1129,3 +1129,92 @@ def test_activate_output_shaper_uses_resolved_proxy_port(
 
     assert _activate_output_shaper() == ("live", 8788, {})
     assert requested_urls == ["http://127.0.0.1:8788/admin/runtime-env"]
+
+
+class ContextPathWriter(FakeWriter):
+    """A writer that exposes the file it will write, like GeminiWriter."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self._path = path
+
+    def set_context_target(self, target: str | None) -> None:
+        pass
+
+    def context_path(self, project):  # noqa: ANN001, ANN201
+        return self._path
+
+
+def test_learn_analyzes_the_writers_context_file(
+    monkeypatch: pytest.MonkeyPatch, runner: CliRunner, tmp_path: Path
+) -> None:
+    from headroom.learn.models import ProjectInfo
+
+    project_path = tmp_path / "proj"
+    project_path.mkdir()
+    notes = project_path / "notes.md"
+    proj = ProjectInfo(
+        name="proj", project_path=project_path, data_path=project_path, context_file=None
+    )
+    plugin = FakePlugin("gemini", "Gemini", [proj])
+    plugin.writer = ContextPathWriter(notes)
+    analyzers: list[FakeAnalyzer] = []
+
+    def make_analyzer(model: str | None = None) -> FakeAnalyzer:
+        analyzers.append(FakeAnalyzer(model))
+        return analyzers[-1]
+
+    monkeypatch.setattr("headroom.learn.analyzer._detect_default_model", lambda: "gpt-4o")
+    monkeypatch.setattr("headroom.learn.registry.get_plugin", lambda name: plugin)
+    monkeypatch.setattr("headroom.learn.analyzer.SessionAnalyzer", make_analyzer)
+
+    result = runner.invoke(
+        main,
+        ["learn", "--agent", "gemini", "--project", str(project_path), "--target", "notes.md"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    [(analyzed, _)] = analyzers[0].calls
+    assert analyzed.context_file == notes
+
+
+def test_learn_skips_project_whose_context_target_is_a_directory(
+    monkeypatch: pytest.MonkeyPatch, runner: CliRunner, tmp_path: Path
+) -> None:
+    from headroom.learn.models import ProjectInfo
+
+    bad = tmp_path / "bad"
+    good = tmp_path / "good"
+    (bad / "notes.md").mkdir(parents=True)
+    good.mkdir()
+    projects = [
+        ProjectInfo(name=p.name, project_path=p, data_path=p, context_file=None)
+        for p in (bad, good)
+    ]
+    plugin = FakePlugin("gemini", "Gemini", projects)
+
+    class PerProjectWriter(ContextPathWriter):
+        def context_path(self, project):  # noqa: ANN001, ANN201
+            return project.project_path / "notes.md"
+
+    plugin.writer = PerProjectWriter(tmp_path)
+    analyzers: list[FakeAnalyzer] = []
+
+    def make_analyzer(model: str | None = None) -> FakeAnalyzer:
+        analyzers.append(FakeAnalyzer(model))
+        return analyzers[-1]
+
+    monkeypatch.setattr("headroom.learn.analyzer._detect_default_model", lambda: "gpt-4o")
+    monkeypatch.setattr("headroom.learn.registry.get_plugin", lambda name: plugin)
+    monkeypatch.setattr("headroom.learn.analyzer.SessionAnalyzer", make_analyzer)
+
+    result = runner.invoke(
+        main,
+        ["learn", "--agent", "gemini", "--all", "--target", "notes.md"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "context target is not a file" in result.output
+    assert [p.project_path for p, _ in analyzers[0].calls] == [good]
