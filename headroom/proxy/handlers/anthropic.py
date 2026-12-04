@@ -90,6 +90,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -1940,6 +1941,19 @@ class AnthropicHandlerMixin:
                 "thinking": body.get("thinking"),
                 "output_config": body.get("output_config"),
             }
+            # Structured-output schemas, MCP servers, skill containers and
+            # context-editing strategies change the reply as much as tools or
+            # thinking do; without them a request asking for another schema or
+            # MCP server is answered from the previous caller's entry. Only keyed
+            # when sent, so requests without these fields keep their old keys.
+            for _shaping_field in (
+                "output_format",
+                "mcp_servers",
+                "container",
+                "context_management",
+            ):
+                if body.get(_shaping_field) is not None:
+                    cache_key_fields[_shaping_field] = body[_shaping_field]
             # Snapshot the lookup messages too. `messages` is the primary cache
             # key component, but it is reassigned below by the security scan, the
             # pre_compress hook, and image compression, so caching the response
@@ -2084,14 +2098,17 @@ class AnthropicHandlerMixin:
                         )
                     logger.warning(f"[{request_id}] Security scan error: {e}")
 
-            # Hook: pre_compress — let hooks modify messages before compression
-
+            # Hook: pre_compress — let hooks modify messages before compression.
+            # Cache mode skips the hooks that rewrite or steer messages (they
+            # would bust the provider's prefix cache), but post_compress only
+            # observes, so the user query it reports is captured in both modes.
+            _hook_user_query = extract_user_query(messages) if self.config.hooks else ""
             if self.config.hooks and not is_cache_mode(self.config.mode):
                 from headroom.hooks import CompressContext
 
                 _hook_ctx = CompressContext(
                     model=model,
-                    user_query=extract_user_query(messages),
+                    user_query=_hook_user_query,
                     provider=provider_name,
                 )
                 try:
@@ -3086,9 +3103,16 @@ class AnthropicHandlerMixin:
                             compression_ratio=tokens_saved / original_tokens
                             if original_tokens > 0
                             else 0,
-                            transforms_applied=transforms_applied,
+                            # A snapshot: later passes (tool-schema compaction,
+                            # routing repairs) keep appending to the live list,
+                            # but this event's counts stop here.
+                            transforms_applied=list(transforms_applied),
                             model=model,
-                            user_query=_hook_ctx.user_query if self.config.hooks else "",
+                            # The context carries a pre_compress rewrite of the
+                            # query; cache mode has no context, only the capture.
+                            user_query=_hook_ctx.user_query
+                            if _hook_ctx is not None
+                            else _hook_user_query,
                             provider=provider_name,
                         )
                     )
@@ -6104,6 +6128,13 @@ class AnthropicHandlerMixin:
                 log_request_failure(
                     request_id, "Request", e, provider=provider_name, model=locals().get("model")
                 )
+                if is_watchdog_timeout(e):
+                    return JSONResponse(
+                        status_code=504,
+                        content=public_errors.anthropic_error_body(
+                            public_errors.UPSTREAM_TIMEOUT, request_id=str(request_id)
+                        ),
+                    )
 
                 # An untrusted TLS-inspection root is the one failure worth
                 # spelling out: it is environmental, never transient, and the
