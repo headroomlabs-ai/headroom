@@ -649,6 +649,108 @@ def test_install_status_probes_live_health_response(
     assert ".invalid" not in result.output
 
 
+@pytest.mark.parametrize("env_threshold", [None, "", "11"])
+@pytest.mark.parametrize("saved_threshold", [None, 7])
+@pytest.mark.parametrize("runtime", ["python", "docker"])
+def test_install_status_reports_effective_memory_options(
+    monkeypatch, env_threshold, saved_threshold, runtime
+) -> None:
+    runner = CliRunner()
+
+    class Manifest:
+        profile = "default"
+        preset = "persistent-service"
+        runtime_kind = runtime
+        supervisor_kind = "service"
+        scope = "user"
+        port = 8787
+        backend = "anthropic"
+        health_url = "http://127.0.0.1:8787/readyz"
+        proxy_mode = None
+        memory_enabled = True
+        learn_enabled = False
+        memory_storage_mode = "global"
+        base_env = {} if env_threshold is None else {"HEADROOM_MIN_EVIDENCE": env_threshold}
+        traffic_learning_min_evidence = saved_threshold
+        memory_project_root = "/tmp/scratch-project"
+
+    monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: Manifest())
+    monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "running")
+    monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
+    monkeypatch.setattr("headroom.cli.install.probe_json", lambda url: {"config": {}})
+
+    result = runner.invoke(main, ["install", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert "Mode:       runtime default" in result.output
+    assert "Memory:     enabled" in result.output
+    assert "Learning:   disabled" in result.output
+    assert "Storage:    global" in result.output
+    label = "Min evidence (configured)" if runtime == "docker" else "Min evidence"
+    assert f"{label}: {env_threshold or saved_threshold or 'runtime default'}" in result.output
+    assert "Project root: /tmp/scratch-project" in result.output
+
+
+@pytest.mark.parametrize("command", ["apply", "start", "restart", "ensure"])
+@pytest.mark.parametrize("source", ["host", "manifest"])
+@pytest.mark.parametrize("value", ["0", "-1", "invalid", " "])
+def test_invalid_docker_evidence_override_preserves_existing_deployment(
+    monkeypatch, tmp_path, command, source, value
+) -> None:
+    from headroom import settings_store
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(settings_store, "_SEEDED_ENV", {})
+    monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", value if source == "host" else "11")
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        traffic_learning_min_evidence=7,
+        proxy_args=["--host", "127.0.0.1", "--min-evidence", "7"],
+        base_env={"HEADROOM_MIN_EVIDENCE": value} if source == "manifest" else {},
+    )
+    save_manifest_strict(manifest)
+    saved = load_state_manifest("default")
+    calls = []
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(inst.shutil, "which", lambda name: "/fake/docker")
+    monkeypatch.setattr(inst, "probe_ready", lambda url: False)
+    monkeypatch.setattr(inst, "runtime_status", lambda current: "running")
+    monkeypatch.setattr(inst, "wait_ready", lambda *args, **kwargs: False)
+    monkeypatch.setattr(inst, "wait_stopped", lambda current: True)
+    for name in (
+        "_deactivate_deployment_mutations",
+        "_activate_deployment_mutations",
+        "_remove_deployment",
+        "_save_recovery_snapshot",
+        "_save_apply_manifest",
+        "stop_runtime",
+        "start_persistent_docker",
+    ):
+        monkeypatch.setattr(inst, name, lambda *args, _name=name, **kwargs: calls.append(_name))
+    monkeypatch.setattr(inst, "install_supervisor", lambda *args, **kwargs: [])
+
+    if command == "apply":
+        with pytest.raises(click.ClickException, match="HEADROOM_MIN_EVIDENCE"):
+            inst._apply_manifest(manifest)
+    else:
+        args = ["install", "agent", "ensure"] if command == "ensure" else ["install", command]
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code != 0
+        assert "HEADROOM_MIN_EVIDENCE" in result.output
+
+    assert calls == []
+    assert load_state_manifest("default") == saved
+
+
 def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
     runner = CliRunner()
     calls: list[str] = []
@@ -2005,7 +2107,9 @@ def test_install_agent_ensure_propagates_start_deployment_failure(monkeypatch) -
     assert "simulated start failure" in result.output
 
 
-def test_install_start_reconciles_a_healthy_deployment(monkeypatch) -> None:
+@pytest.mark.parametrize("runtime", ["python", "docker"])
+@pytest.mark.parametrize("override", [None, "0"])
+def test_install_start_reconciles_a_healthy_deployment(monkeypatch, runtime, override) -> None:
     """The regression this whole change exists for.
 
     ``install start`` activated mutations only when the deployment had NONE
@@ -2023,17 +2127,27 @@ def test_install_start_reconciles_a_healthy_deployment(monkeypatch) -> None:
         # Pre-#746: base URL written, tool search never enabled.
         tool_envs = {"claude": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}
         profile = "default"
-        preset = "persistent-service"
-        runtime_kind = "python"
-        supervisor_kind = "service"
+        preset = "persistent-docker" if runtime == "docker" else "persistent-service"
+        runtime_kind = runtime
+        supervisor_kind = "none" if runtime == "docker" else "service"
         scope = "user"
         health_url = "http://127.0.0.1:8787/readyz"
         mutations = [object()]  # healthy AND already mutated: the skipped case
         artifacts = []
 
     manifest = Manifest()
+    if override is not None:
+        monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", override)
+    else:
+        monkeypatch.delenv("HEADROOM_MIN_EVIDENCE", raising=False)
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: manifest)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
+    monkeypatch.setattr(inst, "runtime_status", lambda m: "running")
+    monkeypatch.setattr(inst.shutil, "which", lambda name: "/fake/docker")
+    monkeypatch.setattr(inst, "stop_runtime", lambda m: pytest.fail("Healthy proxy was stopped"))
+    monkeypatch.setattr(
+        inst, "start_persistent_docker", lambda m: pytest.fail("Healthy proxy was replaced")
+    )
     monkeypatch.setattr(
         "headroom.cli.install.apply_mutations", lambda m: applied.append("apply") or []
     )

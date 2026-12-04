@@ -716,6 +716,194 @@ def _powershell_executable() -> str | None:
     return shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
 
 
+@pytest.mark.parametrize(
+    "shell",
+    [
+        "bash",
+        "pwsh",
+        pytest.param(
+            "powershell.exe",
+            marks=pytest.mark.skipif(
+                os.name != "nt", reason="Windows PowerShell 5.1 is Windows-only"
+            ),
+        ),
+    ],
+)
+def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    image = "headroom:test-image"
+    env["HEADROOM_DOCKER_IMAGE"] = image
+    evidence_env = "HEADROOM_MIN_EVIDENCE"
+    env.pop(evidence_env, None)
+    env.pop(evidence_env.lower(), None)
+    project = tmp_path / "café project root=demo="
+    project.mkdir()
+    cdpath = tmp_path / "cdpath"
+    (cdpath / project.name).mkdir(parents=True)
+    env["CDPATH"] = str(cdpath)
+    profile_path = home / ".headroom" / "deploy" / "learning"
+
+    if shell == "bash":
+        if os.name == "nt" or not _bash_supports_4_3():
+            pytest.skip("Docker-native Bash installer requires Bash >= 4.3 on Unix")
+        command = ["bash"]
+        installer = "install.sh"
+        wrapper = home / ".local" / "bin" / "headroom"
+        wrapper_command = [str(wrapper)]
+        state_path = profile_path / "docker-native.env"
+    else:
+        powershell = shutil.which(shell)
+        if powershell is None:
+            pytest.skip(f"{shell} is unavailable")
+        command = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        installer = "install.ps1"
+        wrapper = home / ".local" / "bin" / "headroom.ps1"
+        wrapper_command = [*command, str(wrapper)]
+        state_path = profile_path / "docker-native.json"
+
+    def apply(*options: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return _run(
+            [
+                *wrapper_command,
+                "install",
+                "apply",
+                "--profile",
+                "learning",
+                "--port",
+                str(port),
+                *options,
+            ],
+            cwd=tmp_path,
+            env=env,
+            check=check,
+        )
+
+    def launched_args() -> list[str]:
+        call = next(
+            call
+            for call in reversed(_read_fake_docker_log(env))
+            if call[:2] == ["run", "-d"] and "headroom-learning" in call
+        )
+        return call[call.index(image) + 1 :]
+
+    manifest_path = profile_path / "manifest.json"
+    other_cwd = tmp_path / "another directory"
+    other_cwd.mkdir()
+    restart_command = [*wrapper_command, "install", "restart", "--profile", "learning"]
+    port = _free_port()
+
+    def assert_learning_launch(override: str | None) -> dict:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["memory_enabled"] is True
+        assert manifest["learn_enabled"] is True
+        assert manifest["memory_storage_mode"] == "user"
+        assert manifest["traffic_learning_min_evidence"] == 7
+        assert Path(manifest["memory_project_root"]) == project.resolve()
+        assert b"\r" not in manifest_path.read_bytes()
+        assert b"\r" not in state_path.read_bytes()
+        launch = launched_args()
+        expected_launch = ["--host", "0.0.0.0", *manifest["proxy_args"][2:]]
+        assert "--min-evidence" in expected_launch, "manifest must keep the saved threshold"
+        threshold_index = expected_launch.index("--min-evidence")
+        assert expected_launch[threshold_index + 1] == "7"
+        if override:
+            del expected_launch[threshold_index : threshold_index + 2]
+        assert launch == expected_launch, f"{evidence_env}={override!r}"
+        assert "--learn" in launch
+        assert launch[launch.index("--memory-storage") + 1] == "user"
+        assert launch[launch.index("--memory-project-root") + 1] == manifest["memory_project_root"]
+        forwarded = _persistent_container_env(env, "learning")
+        if override == "":
+            assert not forwarded.get(evidence_env)
+        else:
+            assert forwarded.get(evidence_env) == override
+        return manifest
+
+    try:
+        _run([*command, str(REPO_ROOT / "scripts" / installer)], env=env)
+        for option, value, error in (
+            ("--memory-storage", "invalid", "Invalid memory storage"),
+            ("--min-evidence", "0", "Invalid value"),
+        ):
+            result = apply(option, value, check=False)
+            assert result.returncode != 0
+            assert error in result.stderr
+        assert not profile_path.exists()
+
+        max_evidence = " +9_" + "9" * 4299 + " "
+        for override in (None, "", "11", " +0_11 ", max_evidence):
+            if override is not None:
+                env[evidence_env] = override
+            apply(
+                "--learn",
+                "--memory-storage=USER",
+                "--min-evidence",
+                "007",
+                f"--memory-project-root={project.name}",
+            )
+            manifest = assert_learning_launch(override)
+            state = state_path.read_bytes()
+            _run(restart_command, cwd=other_cwd, env=env)
+            assert assert_learning_launch(override) == manifest
+            assert state_path.read_bytes() == state
+
+        env.pop(evidence_env)
+        _run(restart_command, cwd=other_cwd, env=env)
+        assert assert_learning_launch(None) == manifest
+        assert state_path.read_bytes() == state
+
+        if shell != "bash":
+            lowercase_env = evidence_env.lower()
+            env[lowercase_env] = "0"
+            _run(restart_command, cwd=other_cwd, env=env)
+            assert_learning_launch(None)
+            assert _persistent_container_env(env, "learning")[lowercase_env] == "0"
+            del env[lowercase_env]
+
+        docker_calls = _read_fake_docker_log(env)
+        manifest_bytes = manifest_path.read_bytes()
+        container_state_path = Path(env["FAKE_DOCKER_STATE"])
+        container_state = container_state_path.read_bytes()
+        start_command = [*wrapper_command, "install", "start", "--profile", "learning"]
+        apply_command = [
+            *wrapper_command,
+            "install",
+            "apply",
+            "--profile",
+            "learning",
+            "--port",
+            str(port),
+        ]
+        for invalid in ("0", "-1", "not-an-integer", "9" * 4301):
+            env[evidence_env] = invalid
+            for command_to_run in (apply_command, start_command, restart_command):
+                result = _run(command_to_run, cwd=other_cwd, env=env, check=False)
+                assert _read_fake_docker_log(env) == docker_calls
+                assert result.returncode != 0
+                assert evidence_env in result.stderr
+                assert manifest_path.read_bytes() == manifest_bytes
+                assert state_path.read_bytes() == state
+                assert container_state_path.read_bytes() == container_state
+
+        env[evidence_env] = "11"
+        apply("--memory", "--no-learn")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["learn_enabled"] is False
+        assert manifest["traffic_learning_min_evidence"] is None
+        assert "--no-learn" in launched_args()
+        assert "--learn" not in launched_args()
+        assert "--min-evidence" not in launched_args()
+        assert _persistent_container_env(env, "learning")[evidence_env] == "11"
+        launch = launched_args()
+        _run(restart_command, cwd=other_cwd, env=env)
+        assert launched_args() == launch
+        assert json.loads(manifest_path.read_text(encoding="utf-8")) == manifest
+    finally:
+        _cleanup_fake_docker(env)
+
+
 def _read_user_path_entry() -> tuple[str, int] | None:
     """Read the raw ``HKCU\\Environment`` PATH value and its registry kind, if it exists.
 
