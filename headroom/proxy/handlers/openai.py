@@ -3680,7 +3680,8 @@ class OpenAIHandlerMixin:
         request_id = await self._next_request_id()
         # Re-bind the project in this request's context: the middleware's
         # contextvar does not survive into the handler's task.
-        set_current_project(classify_project(dict(request.headers)) or get_current_project())
+        project = classify_project(dict(request.headers)) or get_current_project()
+        set_current_project(project)
 
         # Phase F PR-F1: classify auth mode at request entry. The result
         # is stored on `request.state` so downstream handlers (cache
@@ -3767,6 +3768,8 @@ class OpenAIHandlerMixin:
         # if httpx lacks brotli support the response body is undecipherable → 502.
         headers.pop("accept-encoding", None)
         tags = extract_tags(headers)
+        if project:
+            tags["project"] = project
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)

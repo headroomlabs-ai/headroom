@@ -242,6 +242,16 @@ class RequestOutcome:
     tags: dict[str, Any] = field(default_factory=dict)
     client: str | None = None
     project: str | None = field(default_factory=_default_project)
+    def __post_init__(self) -> None:
+        """Promote a project tagged by the request when no field was set.
+
+        Streaming finalizers construct the outcome outside the HTTP middleware's
+        context, so the tags dict is the only channel that survives.
+        """
+        if self.project is None:
+            tagged = (self.tags or {}).get("project")
+            if isinstance(tagged, str) and tagged:
+                object.__setattr__(self, "project", tagged)
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 

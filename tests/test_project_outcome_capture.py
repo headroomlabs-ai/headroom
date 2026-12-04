@@ -31,3 +31,9 @@ def test_outcome_explicit_project_wins():
         assert _outcome(project="explicit/project").project == "explicit/project"
     finally:
         set_current_project(None)
+
+
+def test_outcome_promotes_tagged_project():
+    set_current_project(None)
+    outcome = _outcome(tags={"project": "tagged/project"})
+    assert outcome.project == "tagged/project"
