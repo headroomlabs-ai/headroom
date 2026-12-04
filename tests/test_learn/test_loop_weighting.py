@@ -378,19 +378,19 @@ class TestShellLoopsInSeparateDirectories:
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
     @staticmethod
-    def _make_test_loops() -> list[LoopPattern]:
-        # The cheap loop's directory shares its name with the command argument.
+    def _two_dir_loops(command: str, cheap_dir: str) -> list[LoopPattern]:
+        # The cheap loop's directory shares its name with a word of the command.
         calls = [
             ToolCall(
                 name="Bash",
                 tool_call_id=f"{cwd}-{i}",
-                input_data={"command": "make test", "cwd": cwd},
+                input_data={"command": command, "cwd": cwd},
                 output=output,
                 is_error=False,
                 msg_index=start + i,
             )
             for cwd, output, start in (
-                ("/repo/test", "t" * 400, 0),
+                (cheap_dir, "t" * 400, 0),
                 ("/repo/frontend", "f" * 4000, 10),
             )
             for i in range(3)
@@ -400,17 +400,31 @@ class TestShellLoopsInSeparateDirectories:
         return loops
 
     def test_command_argument_is_not_a_directory_reference(self):
-        loops = self._make_test_loops()
+        loops = self._two_dir_loops("make test", "/repo/test")
         rec = self._rec("Run `make test` only once per session.")
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
     def test_directory_named_beside_a_matching_command_argument(self):
-        loops = self._make_test_loops()
+        loops = self._two_dir_loops("make test", "/repo/test")
         test_dir = next(lp for lp in loops if lp.cwd == "/repo/test")
         rec = self._rec("Run `make test` only once in the test directory.")
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == test_dir.wasted_tokens
+
+    def test_relative_path_named_like_the_command_is_a_directory_reference(self):
+        loops = self._two_dir_loops("make", "/repo/make")
+        make_dir = next(lp for lp in loops if lp.cwd == "/repo/make")
+        rec = self._rec("Run `make` once in `make/`.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == make_dir.wasted_tokens
+
+    def test_command_inside_a_longer_word_is_not_masked(self):
+        # Masking "make" inside "makefile" would leave "file", naming /repo/file.
+        loops = self._two_dir_loops("make", "/repo/file")
+        rec = self._rec("Run `make` once after editing the makefile.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
     def test_digest_shows_each_loops_directory(self):
         digest = _build_digest(_project(), [], loops=self._loops())

@@ -374,15 +374,17 @@ def _signature_tokens(signature: str) -> set[str]:
 def _names_directory(haystack: str, cwd: str, command: str) -> bool:
     """Whether lowercased rule text names *cwd* by full path or last component.
 
-    The loop's own *command* text is removed before the last component is
-    looked for, so ``make test`` does not name a directory called ``test``.
+    Standalone mentions of the loop's own *command* are masked before the last
+    component is looked for, so ``make test`` does not name a directory called
+    ``test``. A mention followed by a path separator (``make/``) is a directory
+    reference and stays, as does one inside a longer word (``makefile``).
     """
     path = cwd.rstrip("/\\").lower()
     base = re.split(r"[/\\]", path)[-1]
     if path and path in haystack:
         return True
     if command:
-        haystack = haystack.replace(command, " ")
+        haystack = re.sub(rf"(?<![\w-]){re.escape(command)}(?![\w/\\-])", " ", haystack)
     return bool(base) and re.search(rf"(?<![\w-]){re.escape(base)}(?![\w-])", haystack) is not None
 
 
