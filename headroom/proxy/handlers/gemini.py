@@ -133,8 +133,22 @@ class GeminiHandlerMixin:
             or user_agent.startswith("antigravity/")
         )
 
-    def _resolve_cloudcode_base_url(self, is_antigravity: bool) -> str:
-        """Resolve upstream base URL for Pi Cloud Code Assist / Antigravity traffic."""
+    def _resolve_cloudcode_base_url(
+        self, is_antigravity: bool, upstream_override: str | None = None
+    ) -> str:
+        """Resolve upstream base URL for Pi Cloud Code Assist / Antigravity traffic.
+
+        ``upstream_override`` comes from the ``x-headroom-cloudcode-upstream``
+        header that ``headroom wrap agy``'s local front sets to the host agy
+        originally called (e.g. ``https://daily-cloudcode-pa.googleapis.com``).
+        It is honored only for https Cloud Code Assist origins.
+        """
+        if upstream_override:
+            from headroom.providers.antigravity.mitm import is_allowed_cloudcode_upstream
+
+            if is_allowed_cloudcode_upstream(upstream_override):
+                return upstream_override.rstrip("/")
+            logger.warning("Ignoring non-Cloud-Code upstream override: %r", upstream_override)
         if is_antigravity:
             return ANTIGRAVITY_DAILY_API_URL
         return getattr(self, "CLOUDCODE_API_URL", DEFAULT_CLOUDCODE_API_URL).rstrip("/")
@@ -372,6 +386,121 @@ class GeminiHandlerMixin:
                         messages.append({"role": "tool", "content": payload})
 
         return messages, preserved_indices
+
+    # functionResponse string fields shorter than this are left alone.
+    _FUNCTION_RESPONSE_MIN_CHARS = 1500
+
+    def _compress_function_responses(
+        self,
+        contents: list[Any],
+        model: str,
+        context_limit: int,
+        query: str,
+        tokenizer: Any,
+    ) -> tuple[int, int, list[str], list[tuple[dict, str, str]]]:
+        """Compress large string fields of functionResponse parts.
+
+        Agent clients such as the Antigravity CLI send tool results (file
+        reads, shell output, search hits) as ``functionResponse`` parts, which
+        the text pipeline preserves verbatim, so on agent traffic it finds
+        almost nothing to compress. This pass converts the conversation to
+        OpenAI messages (``assistant`` tool calls + ``tool`` results, in order)
+        so the pipeline's own tool-output policies apply (recent-code and
+        recent-read protection, content routing). Only the compressed tool
+        results are returned, as ``(response_dict, key, new_value)``
+        replacements for the caller to apply; nothing is mutated here, so a
+        timed-out run in the executor cannot change a request mid-flight.
+        Every other part, including ``functionCall``/``thoughtSignature``,
+        stays byte-identical.
+
+        Returns ``(tokens_before, tokens_after, transforms, replacements)`` for
+        the qualifying fields only; ``(0, 0, [], [])`` when nothing qualified.
+        """
+        messages: list[dict[str, Any]] = []
+        targets: dict[str, tuple[dict, str]] = {}
+        call_args: dict[str, dict] = {}
+        counter = 0
+
+        for content in contents:
+            role = content.get("role", "user") if isinstance(content, dict) else "user"
+            for part in self._dict_parts(content):
+                text = part.get("text")
+                if isinstance(text, str) and text and not part.get("thought"):
+                    messages.append(
+                        {"role": "assistant" if role == "model" else "user", "content": text}
+                    )
+                call = part.get("functionCall", part.get("function_call"))
+                if isinstance(call, dict) and isinstance(call.get("id"), str):
+                    args = call.get("args")
+                    call_args[call["id"]] = args if isinstance(args, dict) else {}
+                fr = part.get("functionResponse", part.get("function_response"))
+                if not isinstance(fr, dict):
+                    continue
+                response = fr.get("response")
+                if not isinstance(response, dict):
+                    continue
+                name = fr.get("name") if isinstance(fr.get("name"), str) else "tool"
+                for key, value in response.items():
+                    if not isinstance(value, str) or len(value) < self._FUNCTION_RESPONSE_MIN_CHARS:
+                        continue
+                    counter += 1
+                    fr_id = fr.get("id") if isinstance(fr.get("id"), str) else None
+                    tool_call_id = f"{fr_id or 'fr'}#{counter}"
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": tool_call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(
+                                            call_args.get(fr_id or "", {}), default=str
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tool_call_id, "content": value}
+                    )
+                    targets[tool_call_id] = (response, key)
+
+        if not targets:
+            return 0, 0, [], []
+
+        result = self.openai_pipeline.apply(
+            messages=messages,
+            model=model,
+            model_limit=context_limit,
+            context=query,
+            **proxy_pipeline_kwargs(self.config),
+        )
+
+        before = after = 0
+        replacements: list[tuple[dict, str, str]] = []
+        for msg in result.messages:
+            if msg.get("role") != "tool":
+                continue
+            target = targets.get(msg.get("tool_call_id", ""))
+            new_value = msg.get("content")
+            if target is None or not isinstance(new_value, str):
+                continue
+            response, key = target
+            old_value = response[key]
+            old_tokens = tokenizer.count_text(old_value)
+            new_tokens = tokenizer.count_text(new_value)
+            before += old_tokens
+            if new_value != old_value and new_tokens < old_tokens:
+                replacements.append((response, key, new_value))
+                after += new_tokens
+            else:
+                after += old_tokens
+        transforms = list(result.transforms_applied) if replacements else []
+        return before, after, transforms, replacements
 
     @staticmethod
     def _function_response_text(function_response: dict) -> str:
@@ -1345,6 +1474,7 @@ class GeminiHandlerMixin:
         # Note: streaming handlers delegate to _stream_response, which
         # does its own classify_client. No need to compute here.
         is_antigravity = self._is_cloudcode_antigravity_request(body, headers)
+        cloudcode_upstream_override = headers.get("x-headroom-cloudcode-upstream")
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound headers
         # AFTER `_extract_tags` and `is_cloudcode_antigravity` reads.
         from headroom.proxy.helpers import _strip_internal_headers, log_outbound_headers
@@ -1404,6 +1534,37 @@ class GeminiHandlerMixin:
             logger.info(
                 f"[{request_id}] Compression skipped: reason={_decision.passthrough_reason}"
             )
+        fr_tokens_before = fr_tokens_after = 0
+        fr_transforms: list[str] = []
+        if _decision.should_compress and isinstance(contents, list):
+            # Tool results (functionResponse) carry most of an agent's context
+            # and the text pipeline below preserves them verbatim; compress them
+            # in place first. Fails open: any error leaves them untouched.
+            try:
+                fr_context_limit = self.openai_provider.get_context_limit(model)
+                fr_query = extract_user_query(messages)
+                (
+                    fr_tokens_before,
+                    fr_tokens_after,
+                    fr_transforms,
+                    fr_replacements,
+                ) = await self._run_compression_in_executor(
+                    lambda: self._compress_function_responses(
+                        contents, model, fr_context_limit, fr_query, tokenizer
+                    ),
+                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                )
+                for fr_response, fr_key, fr_value in fr_replacements:
+                    fr_response[fr_key] = fr_value
+                if fr_tokens_before:
+                    logger.info(
+                        f"[{request_id}] Cloud Code functionResponse compression: "
+                        f"{fr_tokens_before} -> {fr_tokens_after} tokens"
+                    )
+            except Exception as e:
+                fr_tokens_before = fr_tokens_after = 0
+                fr_transforms = []
+                logger.warning(f"[{request_id}] functionResponse compression failed: {e}")
         if _decision.should_compress:
             try:
                 context_limit = self.openai_provider.get_context_limit(model)
@@ -1476,9 +1637,16 @@ class GeminiHandlerMixin:
                 elif "systemInstruction" in request_payload:
                     del request_payload["systemInstruction"]
 
+        if fr_tokens_before:
+            # functionResponse fields are outside ``messages``; add their
+            # before/after so savings and the dashboard reflect them.
+            original_tokens += fr_tokens_before
+            optimized_tokens += fr_tokens_after
+            transforms_applied = [*transforms_applied, *fr_transforms]
+
         tokens_saved = original_tokens - optimized_tokens
         optimization_latency = (time.time() - start_time) * 1000
-        base_url = self._resolve_cloudcode_base_url(is_antigravity)
+        base_url = self._resolve_cloudcode_base_url(is_antigravity, cloudcode_upstream_override)
         stream_url = f"{base_url}/v1internal:streamGenerateContent"
         if request.url.query:
             stream_url = f"{stream_url}?{request.url.query}"
