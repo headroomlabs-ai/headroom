@@ -29,6 +29,7 @@ from .models import (
 # cannot close the block early (see headroom.managed_block).
 _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
+_BLOCK_HEADING = "## Headroom Learned Patterns"  # the line _build_section writes after the start
 
 
 # A list item marker followed by content. A fence may open on the item's first line
@@ -57,9 +58,12 @@ class _FenceTracker:
     ``lenient`` is a second reading of the same lines that ignores the paragraph rule
     and, when the opener sits on a continuation line of a list item (its content
     indent is unknown), accepts a closing fence at any indent and ends the fence at
-    an unindented line. ``wary`` is a third reading that does not take a fence on the
-    first line of an indented (possibly nested) list item as an opener. Readings that
-    disagree mean the text is ambiguous, see ``_close_open_fence``.
+    an unindented line. That holds only for an opener indented at least as far as the
+    content of the outermost open list item (``root_pad``): a fence indented less is
+    outside every list, so all readings take it as a top-level fence. ``wary`` is a
+    third reading that does not take a fence on the first line of an indented (possibly
+    nested) list item as an opener. Readings that disagree mean the text is ambiguous,
+    see ``_close_open_fence``.
 
     shortcut: only fences at the top level or on a list item's first line (content
     indent up to 3 columns) are tracked. Blockquotes, nested lists and continuation
@@ -79,6 +83,7 @@ class _FenceTracker:
         self.wary = wary
         self.item_pad = 0  # content indent of the list item the lines are in, else 0
         self.listy = False  # a list item, of any depth, may still enclose the lines
+        self.root_pad = 0  # content indent of the outermost list item that may enclose the lines
 
     def advance(self, line: str) -> bool:
         """Consume one line; return whether it is a fence delimiter."""
@@ -119,7 +124,10 @@ class _FenceTracker:
                     fence = " " * pad + stripped[0] * n
                     self.closer = " " * (pad + lead) + stripped[0] * n
                     self.opened = self.lines
-                    self.loose = indent if item is None and self.listy else 0
+                    # a fence indented less than the outermost item's content is outside it
+                    self.loose = (
+                        indent if item is None and self.listy and indent >= self.root_pad else 0
+                    )
             else:
                 bare_fence = fence.lstrip(" ")
                 if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
@@ -128,6 +136,8 @@ class _FenceTracker:
             _ATX_HEADING.match(bare) or _THEMATIC.match(bare) or (self.text and _SETEXT.match(bare))
         )
         if item is not None:
+            if not self.listy or indent < self.root_pad:
+                self.root_pad = item.end()  # not a child of the current outermost item
             self.item_pad = item.end()
             self.listy = True
         elif (
@@ -137,7 +147,7 @@ class _FenceTracker:
         ):
             # only paragraph text can lazily continue a list item
             self.item_pad = 0
-            self.listy = self.listy and indent > 0
+            self.listy = self.listy and indent >= self.root_pad
         self.text = (
             fence is None
             and not delimiter
@@ -162,7 +172,8 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     the one opened on the same line. A line that only one reading takes as an opener,
     such as a numbered item that may or may not continue a paragraph, leaves the text
     as it is: at worst a truly unclosed fence in an odd document stays open, but a
-    balanced body never gains a stray fence line.
+    balanced body never gains a stray fence line. Text left as it is stays findable: the
+    strict reading may still take its fence as open, which ``_find_managed_block`` allows for.
     """
     readings = [
         _FenceTracker(after_paragraph),
@@ -191,9 +202,19 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     this module uses this one span, so the block that is parsed is the block
     that is replaced (#4339). ``end`` stops after the end marker, before its
     line break.
+
+    One exception keeps a re-apply from appending a second block. A body whose
+    fence the readings of ``_close_open_fence`` disagree on is written as it is,
+    and this strict reading may then take its fence as open up to the end marker.
+    A visible start marker that the generated heading follows, with no visible end
+    marker after it, therefore ends at the first end marker line after it, fenced
+    or not. A fenced example of a block starts inside the fence, so it never
+    qualifies.
     """
     offset = 0
     start: int | None = None
+    signed = False  # the generated heading follows the pending start marker
+    hidden_end: int | None = None  # first end marker line after it that a fence hides
     tracker = _FenceTracker()
     for line in text.splitlines(keepends=True):
         bare = line.rstrip()
@@ -201,9 +222,15 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
         if not is_fence_line and tracker.fence is None:
             if bare == _MARKER_START:
                 start = offset
+                signed = text.startswith(_BLOCK_HEADING, offset + len(line))
+                hidden_end = None
             elif bare == _MARKER_END and start is not None:
                 return start, offset + len(bare)
+        elif bare == _MARKER_END and signed and hidden_end is None:
+            hidden_end = offset + len(bare)
         offset += len(line)
+    if start is not None and signed and hidden_end is not None:
+        return start, hidden_end
     return None
 
 
@@ -272,7 +299,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
-        "## Headroom Learned Patterns",
+        _BLOCK_HEADING,
         f"*Auto-generated by `headroom learn` on {now} — do not edit manually*",
         "",
     ]

@@ -74,54 +74,122 @@ _OPEN_FENCES = [
 def _markdown_body(rng: random.Random, saved: bool, unclosed: bool) -> tuple[str, str]:
     """Build a small Markdown body from a grammar; return it and the closer it needs.
 
-    The grammar only puts a fence where CommonMark reads it as one (checked once against
-    a CommonMark parser), so a balanced body has no open fence and an unclosed one has
-    exactly one, at its end. ``saved`` says a paragraph (the savings line) precedes it.
+    The grammar only puts a fence where CommonMark reads it as one (``_open_fence_at_end``
+    checks every body against a CommonMark parser where one is installed), so a balanced
+    body has no open fence and an unclosed one has exactly one, at its end. ``saved`` says a
+    paragraph (the savings line) precedes it. A fence indented 1-3 columns is at the top
+    level when it is indented less than the content of the open list item, if there is one.
     """
     lines: list[str] = []
     para = saved  # a paragraph is open: a numbered item other than "1." would be prose
     in_list = False
+    item_pad = 0  # content indent of the list item the next line may still belong to
 
     def open_item(first: str) -> str:
         return "1." + first[2:] if para and first.startswith("2.") else first
 
+    def indented_fence() -> tuple[str, str]:
+        indent = " " * rng.randint(1, min(3, item_pad - 1) if item_pad else 3)
+        return indent + rng.choice(["```sh", "~~~"]), indent
+
     for _ in range(rng.randint(1, 7)):
         kind = rng.choice(
             ["prose", "inline", "bullet", "ordered", "lazy", "setext", "atx", "fence", "blank"]
+            + ["indented"] * 2
         )
         blank = lines[-1:] == [""]
         if kind in ("prose", "inline"):
             lines.append("Plain text." if kind == "prose" else "```Use `uv` for deps.```")
             lazy = in_list and not blank  # continues the paragraph of the last list item
             para, in_list = not lazy, lazy
+            item_pad = item_pad if lazy else 0
         elif kind in ("bullet", "ordered"):
             number = "1" if para else rng.choice("12")
             lines.append("- first" if kind == "bullet" else f"{number}. first")
             if rng.random() < 0.5:
                 lines.append("   continuation")
-            para, in_list = False, True
+            para, in_list, item_pad = False, True, 2 if kind == "bullet" else 3
         elif kind == "lazy" and in_list and not blank:
             lines.append("lazy text")
         elif kind == "setext":
             lines += ["", "Heading", rng.choice(["=======", "-------"])]
-            para, in_list = False, False
+            para, in_list, item_pad = False, False, 0
         elif kind == "atx":
             lines.append("## Title")
-            para, in_list = False, False
+            para, in_list, item_pad = False, False, 0
         elif kind == "fence":
             choice = rng.choice(_FENCED_BLOCKS)
             lines += [open_item(choice[0]), *choice[1:]]
             para = False
             in_list = False  # after a fence the next line is no lazy continuation
+            item_pad = {"-": 2, "*": 2, "1": 3, "2": 3}.get(choice[0][0], 0)
+        elif kind == "indented":
+            opener, indent = indented_fence()
+            lines += [opener, "uv run x", indent + opener.lstrip()[0] * 3]  # unindented content
+            para, in_list, item_pad = False, False, 0
         elif kind == "blank":
             lines.append("")
             para = False
 
     closing = ""
     if unclosed:
-        tail, closing = rng.choice(_OPEN_FENCES)
+        if rng.random() < 0.4:
+            opener, indent = indented_fence()
+            tail, closing = [opener, "uv run x"], indent + opener.lstrip()[0] * 3
+        else:
+            tail, closing = rng.choice(_OPEN_FENCES)
         lines += [open_item(tail[0]), *tail[1:]]
     return "\n".join(lines), closing
+
+
+def _open_fence_at_end(body: str, saved: bool) -> bool | None:
+    """Whether CommonMark leaves *body* inside a code fence at its end; None without a parser."""
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError:  # the oracle is optional: markdown-it-py is not a dependency
+        return None
+    text = (("*~7 tokens/session saved*\n" if saved else "") + body).rstrip()
+    lines = text.split("\n")
+    fences = [t for t in MarkdownIt("commonmark").parse(text) if t.type == "fence"]
+    if not fences or fences[-1].map[1] < len(lines):
+        return False
+    first, last = fences[-1].map
+    closing, markup = lines[last - 1].strip(), fences[-1].markup
+    closed = last - first >= 2 and set(closing) == {markup[0]} and len(closing) >= len(markup)
+    return not closed
+
+
+def _apply_thrice(context_file: Path, recommendations: list[Recommendation]) -> list[str]:
+    """Apply the recommendations to the file three times; return the file after each apply."""
+    applied = []
+    for _ in range(3):
+        context_file.write_text(_merge_into_file(context_file, recommendations))
+        applied.append(context_file.read_text())
+    return applied
+
+
+def _assert_reapply_is_idempotent(applied: list[str], label: object) -> None:
+    """The invariant: one managed block, and the file stops changing after the first apply."""
+    assert applied[2].count(_MARKER_START) == 1, label
+    assert applied[2].count(_MARKER_END) == 1, label
+    assert applied[1] == applied[2], label
+
+
+# Lines for the arbitrary-soup property: every construct the fence tracker reads or skips.
+_SOUP = [
+    *["Plain text.", "", "", "- Use uv", "- Use uv", "* item", "+ item", "1. first", "2. second"],
+    *["10) tenth", "  continuation", "   continuation", "    four-space text", "\tuv run x"],
+    *["- ```sh", "* ~~~", "1. ```sh", "2. ```sh", "  - nested", "    - deeper", "  - ```sh"],
+    *["```sh", "```", "~~~", "````md", "````", " ```sh", " ```", "  ```sh", "  ```", "   ```sh"],
+    *["   ```", "    ```sh", "\t```sh", " ~~~", "  ~~~", "   ~~~", "uv run x", "uv run x"],
+    *["  uv run x", "   uv run x", "> quote", "> ```sh", "> code", "Heading", "=======", "-------"],
+    *["## Title", "```Use `uv` for deps.```", "`code`", "***", "- ", "1.", "<div>", "    ```"],
+    *["-   wide item"],
+]
+
+
+def _soup_body(rng: random.Random) -> str:
+    return "\n".join(rng.choice(_SOUP) for _ in range(rng.randint(1, 9)))
 
 
 class TestClaudeCodeWriter:
@@ -691,44 +759,162 @@ class TestClaudeCodeWriter:
     @pytest.mark.parametrize("saved", [0, 7])
     def test_generated_balanced_bodies_are_never_changed(self, tmp_path, saved):
         """Differential property: a balanced body is kept byte for byte, and stable on re-apply."""
-        for seed in range(250):
+        for seed in range(400):
             body, _ = _markdown_body(random.Random(seed), saved > 0, unclosed=False)
+            assert _open_fence_at_end(body, saved > 0) in (False, None), (seed, body)
             assert _close_open_fence(body, saved > 0) == body, (seed, body)
-            if seed % 5:
+            if seed % 4:
                 continue
             context_file = tmp_path / f"{saved}-{seed}.md"
             recommendations = [
                 _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
                 _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
             ]
-            applied = []
-            for _ in range(3):
-                context_file.write_text(_merge_into_file(context_file, recommendations))
-                applied.append(context_file.read_text())
+            applied = _apply_thrice(context_file, recommendations)
             assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
             assert applied[0] == applied[1] == applied[2], (seed, body)
+            _assert_reapply_is_idempotent(applied, (seed, body))
 
     @pytest.mark.parametrize("saved", [0, 7])
     def test_generated_unclosed_bodies_are_closed_exactly_once(self, tmp_path, saved):
-        for seed in range(250):
+        for seed in range(400):
             body, closing = _markdown_body(random.Random(seed), saved > 0, unclosed=True)
             closed = f"{body}\n{closing}"
+            assert _open_fence_at_end(body, saved > 0) in (True, None), (seed, body)
             assert _close_open_fence(body, saved > 0) == closed, (seed, body)
             assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
-            if seed % 5:
+            if seed % 4:
                 continue
             context_file = tmp_path / f"{saved}-{seed}.md"
             recommendations = [
                 _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
                 _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
             ]
-            applied = []
-            for _ in range(3):
-                context_file.write_text(_merge_into_file(context_file, recommendations))
-                applied.append(context_file.read_text())
+            applied = _apply_thrice(context_file, recommendations)
             assert f"\n{closed}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
             assert applied[0] == applied[1] == applied[2], (seed, body)
-            assert applied[2].count(_MARKER_START) == 1, (seed, body)
+            _assert_reapply_is_idempotent(applied, (seed, body))
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            # the exact case from review: a top-level fence indented 1 column after a bullet
+            ("- Use uv\n ```sh\nuv run x", " ```"),
+            ("- Use uv\n ~~~\nuv run x", " ~~~"),
+            ("1. Use uv\n  ```sh\nuv run x", "  ```"),
+            ("- Use uv\n\n ```sh\nuv run x", " ```"),
+            ("- Use uv\n  continuation\n ```sh\nuv run x", " ```"),
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_fence_indented_less_than_the_list_item_is_top_level(
+        self, tmp_path, body, closing, saved
+    ):
+        """It sits outside the list, so the unindented command is inside it and gets closed."""
+        closed = f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(closed, saved > 0) == closed
+        assert _open_fence_at_end(body, saved > 0) in (True, None)
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text("# mine\n")
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_thrice(context_file, recommendations)
+
+        assert f"\n{closed}\n\n### Second\n- plain bullet" in applied[0]
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "- Use uv\n ```sh\nuv run x\n ```",
+            "- Use uv\n ```sh\n uv run x\n ```",
+            "1. Use uv\n  ~~~\nuv run x\n  ~~~",
+            # in the item: indented at its content, so a fence inside the list
+            "- Use uv\n  ```sh\n  uv run x\n  ```",
+            "- Use uv\n  - nested\n  ```sh\n  uv run x\n  ```",
+        ],
+    )
+    def test_balanced_fence_after_a_list_item_gets_no_extra_fence(self, tmp_path, body):
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_thrice(context_file, recommendations)
+
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0]
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # strict reading: fence open to the end. Lenient: the dedent ended it.
+            "=======\n* item\n   ```sh\n> ```sh",
+            "- ```sh\n  ```\n  ```sh\n  ~~~\n- Use uv",
+            # every reading ends inside a fence, but not the same one
+            "    ```sh\n   uv run x\n* item\n  ```sh\n ~~~\n  - ```sh\n+ item\n ```sh",
+            "- Use uv\n    - deeper\n=======\n  continuation\n  ~~~\nuv run x\n ```sh",
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_an_ambiguous_fence_is_left_alone_and_the_block_is_still_found(
+        self, tmp_path, body, saved
+    ):
+        """No fence line is added, and the strict reading still ends the block at its marker."""
+        assert _close_open_fence(body, saved > 0) == body
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text("# mine\n")
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_thrice(context_file, recommendations)
+
+        _assert_reapply_is_idempotent(applied, body)
+        assert f"\n{body}\n\n### Second\n- plain bullet\n\n{_MARKER_END}" in applied[0]
+
+    def test_a_generated_block_quoted_in_a_fenced_example_is_not_the_block(self, tmp_path):
+        """The fallback needs a visible start marker: an example's is inside its fence."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        example = (
+            f"```markdown\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
+            f"### Example\n- EXAMPLE_SENTINEL\n\n{_MARKER_END}\n```\n"
+        )
+        context_file.write_text(f"How the managed block looks:\n\n{example}")
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        applied = _apply_thrice(context_file, [recommendation])
+
+        assert example in applied[2]
+        assert applied[2].count(_MARKER_START) == 2  # the example's, plus one real block
+        assert applied[1] == applied[2]
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_arbitrary_line_soup_reapplies_to_exactly_one_block(self, tmp_path, saved):
+        """Invariant for ANY body: the file stops changing after the first apply.
+
+        The soup mixes every construct the tracker reads or skips (indented and nested fences,
+        tabs, blockquotes, setext, inline code, empty items), so most bodies are ambiguous.
+        """
+        context_file = tmp_path / "CLAUDE.local.md"
+        for seed in range(200):
+            body = _soup_body(random.Random(seed))
+            closed = _close_open_fence(body, saved > 0)
+            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            context_file.write_text("# mine\n")
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            _assert_reapply_is_idempotent(
+                _apply_thrice(context_file, recommendations), (seed, body)
+            )
 
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
