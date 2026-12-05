@@ -61,9 +61,6 @@ export class SharedContext {
     content: string,
     options?: { agent?: string },
   ): Promise<ContextEntry> {
-    this.evictExpired();
-    this.evictIfFull();
-
     const messages = [{ role: "user" as const, content }];
     let result: CompressResult;
     try {
@@ -104,6 +101,11 @@ export class SharedContext {
           : 0,
     };
 
+    // Evict immediately before inserting, after the await above, so the size
+    // check and the insert are one synchronous step: concurrent puts cannot
+    // all pass the check and then overflow the bound. An update does not grow
+    // the map, so it must not evict an unrelated entry.
+    this.evictIfFull(key);
     this.entries.set(key, entry);
     return entry;
   }
@@ -185,11 +187,24 @@ export class SharedContext {
     }
   }
 
-  private evictIfFull(): void {
+  private evictIfFull(incomingKey?: string): void {
+    this.evictExpired();
+    if (incomingKey !== undefined && this.entries.has(incomingKey)) {
+      return;
+    }
     while (this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest === undefined) break; // nothing left to evict
-      this.entries.delete(oldest);
+      // Evict the entry written longest ago, like the Python implementation,
+      // not the first key inserted: re-writing a key keeps its Map position.
+      let oldestKey: string | undefined;
+      let oldestTimestamp = Infinity;
+      for (const [key, entry] of this.entries) {
+        if (entry.timestamp < oldestTimestamp) {
+          oldestTimestamp = entry.timestamp;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === undefined) break; // nothing left to evict
+      this.entries.delete(oldestKey);
     }
   }
 }
