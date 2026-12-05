@@ -467,7 +467,9 @@ def _touch_segment(observation: TurnObservation, arrived: float, refreshed: floa
     )
     with _conversations_lock:
         last = _segments.get(key)
-        remember_bounded(_segments, key, refreshed, MAX_SEGMENTS)
+        # Outcomes arrive in completion order, not refresh order: keep the newest.
+        newest = refreshed if last is None else max(last, refreshed)
+        remember_bounded(_segments, key, newest, MAX_SEGMENTS)
     return None if last is None else max(arrived - last, 0.0)
 
 
@@ -829,7 +831,9 @@ def fold_turn(
     shared = None
     if kind not in _FAILED_KINDS:
         shared = _touch_segment(observation, arrived, arrived + waited)
-        state.last_seen = arrived + waited
+        # Requests overlap and complete out of order: a long stream that
+        # finishes last may have refreshed the cache before one that did not.
+        state.last_seen = max(state.last_seen, arrived + waited)
         state.described = True
         state.model, state.endpoint = observation.model, observation.endpoint
         state.system_digest, state.tools_digest = (
