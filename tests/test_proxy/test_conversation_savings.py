@@ -1013,12 +1013,13 @@ async def test_a_credited_matured_read_is_not_booked_again(
 
 
 @pytest.mark.asyncio
-async def test_a_debt_adjusted_read_recovering_an_offset_is_not_priced_as_new() -> None:
-    """The handler's ``tokens_saved`` has the matured Read's replay debt taken
-    off, while both running totals keep it. Temporary added context offsets 350
-    of the Read, then goes away: that recovery is booked, but as replay."""
+async def test_a_read_recovering_an_offset_is_priced_as_replay() -> None:
+    """Each request reports its wire removal, the replayed Read included.
+    Temporary added context offsets 350 of the Read, then goes away: the
+    recovery is in that request's total, but priced as replay, since the Read
+    was already credited as new input on the turn it matured."""
     handler = _Handler()
-    for turn, total, saved in [((1, None), 600, 600), ((2, 1), 250, 0), ((3, 2), 600, 0)]:
+    for turn, total, saved in [((1, None), 600, 600), ((2, 1), 250, 250), ((3, 2), 600, 600)]:
         await emit_request_outcome(
             handler,
             _anthropic_outcome(
@@ -1028,7 +1029,7 @@ async def test_a_debt_adjusted_read_recovering_an_offset_is_not_priced_as_new() 
             ),
         )
 
-    assert _totals(handler) == [600, 0, 350]
+    assert _totals(handler) == [600, 250, 600]
     assert _novel(handler) == [600, 0, 0]
 
 

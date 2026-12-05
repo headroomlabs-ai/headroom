@@ -671,9 +671,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             otherwise=novel_tokens_saved,
         )
         if from_parent is not None:
-            # Not capped at ``tokens_saved``: a matured Read's replay debt is
-            # already off that figure, so a booked recovery of an offset Read
-            # can exceed it and would otherwise be priced as new again.
+            # Only moves tokens within the booked total (``limit`` above): a
+            # Read already credited to a turn this one extends is priced as
+            # replay even when its removal recovers from an offset.
             novel_tokens_saved = from_parent
             replayed_tokens_saved = booked_tokens_saved - from_parent
 

@@ -1325,10 +1325,13 @@ def _docstring_mode_inputs() -> list[str]:
 def _varied_kompress_inputs() -> list[str]:
     """≥20 varied prose/log/mixed inputs for the Kompress ML compressor.
 
-    Spans short passthrough (<10 words), single-chunk prose, multi-chunk
-    bodies (>350 words), whitespace-irregular text, and log/error-like
-    content so the recorded fixtures cover chunking, max-score-per-word
-    reduction, the >0.5 threshold, and the passthrough short-circuit.
+    Spans short passthrough (<10 and 10-63 words), single-chunk prose,
+    multi-chunk bodies (>350 words), chunks that tokenize past 512 tokens,
+    multi-line and tabular output, must-keep tokens, whitespace-irregular
+    text, and log/error-like content so the recorded fixtures cover
+    windowing, max-score-per-word reduction, the >0.5 threshold, line
+    preservation, tabular and must-keep protection, and the passthrough
+    short-circuit. All synthetic: no captured tool output.
     """
     fox = "The quick brown fox jumps over the lazy dog. "
     engineer = (
@@ -1384,6 +1387,43 @@ def _varied_kompress_inputs() -> list[str]:
         "Performance benchmarks on the reference hardware show the int8 weight "
         "only model matching the full precision baseline within one tenth of a "
         "percent on the held out evaluation split across five hundred samples. " * 3,
+        # 10-63 words: passes through under min_input_words=64
+        fox * 2 + engineer,
+        (fox * 7).strip(),
+        # exactly 64 words: the first size that compresses
+        " ".join((fox * 8).split()[:64]),
+        # multi-line: kept words must keep their line breaks
+        "\n".join(
+            f"step {i}: the worker picked up the queued job and wrote its result "
+            "to the shared bucket before releasing the lease it held"
+            for i in range(8)
+        ),
+        "first paragraph of the release notes describes the new cache layer\r\n"
+        "\r\n" + "second paragraph explains how the cache is warmed on startup and "
+        "evicted under memory pressure without blocking requests\x1f again\n" * 4,
+        # tabular: rows of a fixed-width listing are kept whole
+        "The directory listing below was produced by the build step.\n"
+        + "".join(
+            f"-rw-r--r--  1  builder  staff  {1000 + i * 37:>6}  Nov {i + 1:2d} 10:0{i}  artifact_{i}.tar\n"
+            for i in range(6)
+        )
+        + "Every artifact above is uploaded to the release bucket once the "
+        "checksums have been verified by the signing service and the tag exists.",
+        # must-keep: numbers, hex, paths, flags, CamelCase, negation, connectives
+        "The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib "
+        "after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless "
+        "the IndexError or the TimeoutError clears, and never skip the 2.5 second "
+        "backoff without approval from the on-call engineer. " * 3,
+        # >512 tokens in one 350-word chunk: later words go to the next window
+        "Requests were sent to "
+        + " ".join(
+            f"https://svc{i}.example.internal/v2/items/{i * 7919:08x}?trace=a{i:04d}b"
+            for i in range(120)
+        )
+        + " "
+        + engineer * 6,
+        # a single word longer than the whole 512-token window
+        engineer * 2 + "x9f3k2" * 700 + " " + engineer * 2,
     ]
     return inputs
 

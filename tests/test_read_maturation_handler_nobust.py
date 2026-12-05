@@ -233,11 +233,11 @@ def _drive_session(
     n_turns: int,
     session_id: str,
     saved_out: list[int] | None = None,
+    fresh_out: list[int] | None = None,
     convo=_convo,
     cache_hits: bool = True,
     tools: list[dict] | None = None,
     totals_out: list[int] | None = None,
-    novel_out: list[int] | None = None,
 ) -> list[list[dict]]:
     """Drive ``n_turns`` cumulative turns of ``convo`` through the real handler
     with a mocked upstream; return the forwarded message arrays per turn. When
@@ -245,7 +245,7 @@ def _drive_session(
     appended to it. The upstream caches up to the handler's breakpoint, or
     reports no cache at all when ``cache_hits`` is False. When ``totals_out`` is
     given, the funnel's running ``tokens_saved_total`` is appended after each
-    turn, and ``novel_out`` likewise gets its running novel
+    turn, and ``fresh_out`` likewise gets its running new-input
     (``new_input_saved_tokens_total``) figure."""
     app = create_app(config)
     forwarded: list[list[dict]] = []
@@ -305,8 +305,8 @@ def _drive_session(
                     saved_out.append(int(r.headers.get("x-headroom-tokens-saved", 0)))
                 if totals_out is not None:
                     totals_out.append(int(proxy.metrics.tokens_saved_total))
-                if novel_out is not None:
-                    novel_out.append(int(proxy.metrics.new_input_saved_tokens_total))
+                if fresh_out is not None:
+                    fresh_out.append(int(proxy.metrics.new_input_saved_tokens_total))
         finally:
             proxy._retry_request = original_retry
     return forwarded
@@ -591,16 +591,13 @@ def test_read_maturation_env_cannot_bypass_stable_rollout(monkeypatch):
     assert cfg.rollout.decision("read_maturation").reason.value == "blocked_by_channel"
 
 
-def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
-    """The savings a request EMITS must be first-appearance.
+def test_a_replayed_marker_counts_every_turn_but_is_new_input_once(monkeypatch):
+    """A matured Read follows the same rule as every other removal.
 
-    Subtracting the replay debt inside the maturation block is not enough on
-    its own: the handler recomputes ``tokens_saved`` from the plain
-    original-vs-optimized diff twice more before the outcome is recorded (the
-    pre-send hook recount and the consistency recount), and either one throws
-    the adjustment away — so every replay turn re-books a removal that was
-    already booked when the Read matured. Assert on the emitted header, which
-    is the same figure the outcome and PERF line carry, not on the manager.
+    Later turns forward the marker instead of the verbatim Read, so each of
+    those requests really is that much smaller and emits the saving again. But
+    it is the SAME removal: only the turn that matured it is compression of
+    new input; on the others the funnel prices it as replayed history.
     """
     from headroom.cache.compression_store import reset_compression_store
 
@@ -618,8 +615,14 @@ def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
         log_requests=False,
     )
     saved: list[int] = []
+    fresh: list[int] = []
     forwarded = _drive_session(
-        config, n_turns=5, session_id="first-appearance-1", saved_out=saved, cache_hits=False
+        config,
+        n_turns=5,
+        session_id="first-appearance-1",
+        saved_out=saved,
+        fresh_out=fresh,
+        cache_hits=False,
     )
 
     first = _first_matured_turn(forwarded)
@@ -627,13 +630,17 @@ def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
     replays = saved[first + 1 :]
     assert replays, "expected at least one replay turn after maturation"
 
-    # The turn that matures the Read books its removal, once.
     assert saved[first] > 0, "the maturing turn booked nothing"
-    # Later turns forward the same marker instead of the verbatim Read, so the
-    # wire diff is just as large — but it is the SAME removal, already booked.
-    assert max(replays) < saved[first] * 0.2, (
-        f"replayed marker re-booked through the final accounting path: "
-        f"matured turn saved {saved[first]}, replay turns saved {replays}"
+    assert min(replays) >= saved[first] * 0.8, (
+        f"replay turns stopped counting the marker: matured turn saved {saved[first]}, "
+        f"replay turns saved {replays}"
+    )
+    matured_as_new_input = fresh[first] - (fresh[first - 1] if first else 0)
+    assert matured_as_new_input >= saved[first] * 0.8, (
+        f"the maturing turn was not booked as compression of new input: {fresh}"
+    )
+    assert fresh[-1] - fresh[first] < saved[first] * 0.2, (
+        f"replay turns were booked as compression of new input again: {fresh}"
     )
 
 
@@ -684,14 +691,12 @@ def _matured_turn(forwarded: list[list[dict]], tool_use_id: str) -> int | None:
 
 
 def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
-    """Two Reads maturing on consecutive requests both reach the running total.
+    """Two Reads maturing on consecutive requests are each new input once.
 
-    The emitted per-request saving is first-appearance (the replay debt drops
-    the first marker on the second request), but the conversation ledger
-    differences the lineage's running total. Fed the debt-adjusted figure, it
-    subtracted the first Read's removal a second time and booked the second
-    Read as roughly zero (#5069 follow-up). Asserted on the funnel's real
-    running total, with optimization on and no outcome spy.
+    The second request replays the first Read's marker and matures the second
+    Read; only the second Read is new input there, and replay turns after both
+    add about nothing (#5069 follow-up). Asserted on the funnel's real running
+    totals, with optimization on and no outcome spy.
     """
     from headroom.cache.compression_store import reset_compression_store
     from headroom.proxy.conversation_savings import reset_conversation_savings
@@ -721,7 +726,7 @@ def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
         convo=_two_reads_convo,
         cache_hits=False,
         totals_out=totals,
-        novel_out=novel,
+        fresh_out=novel,
     )
 
     # Request totals are each request's own saving.
@@ -748,9 +753,10 @@ def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch
 
     A client can arrive with a transcript whose Read is already quiet, so it
     matures right away. An exact resend has no parent turn either, so it is
-    measured from zero again, but the marker it replays was already booked and
-    must not raise the running total. The turn that extends the transcript is
-    still measured from the full total.
+    measured from zero again. It still removes the Read on the wire, so its
+    request total is that removal, but the Read was already credited as new
+    input and is priced as replay. The turn that extends the transcript is
+    measured from the full total.
     """
     from headroom.cache.compression_store import reset_compression_store
     from headroom.proxy.conversation_savings import reset_conversation_savings
@@ -780,16 +786,17 @@ def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch
         convo=lambda n: _convo(3 if n < 2 else 4),
         cache_hits=cache_hits,
         totals_out=totals,
-        novel_out=novel,
+        fresh_out=novel,
     )
 
     assert _matured_turn(forwarded, READ_ID) == 0, "setup: the Read must mature at once"
     assert _matured_turn(forwarded[1:], READ_ID) == 0, "setup: the resend must replay it"
     assert saved[0] > 0 and totals[0] == saved[0], (saved, totals)
-    assert saved[1] < saved[0] * 0.2, f"setup: the resend removes nothing new: {saved}"
+    # Each request reports its actual wire removal, the replayed marker included.
+    assert min(saved[1:]) >= saved[0] * 0.8, f"a replay turn stopped counting the Read: {saved}"
     assert [totals[0], totals[1] - totals[0], totals[2] - totals[1]] == saved, (saved, totals)
     assert novel[0] == saved[0], (saved, novel)
-    assert novel[1] - novel[0] <= saved[1], f"resend counted the Read as new: {novel}"
+    assert novel[1] - novel[0] < saved[0] * 0.2, f"resend counted the Read as new: {novel}"
     assert novel[2] == novel[1], f"the continuation counted the prefix as new: {novel}"
 
 
@@ -861,7 +868,7 @@ def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, con
         convo=lambda n: convo(requests[n]),
         cache_hits=False,
         totals_out=totals,
-        novel_out=novel,
+        fresh_out=novel,
     )
 
     # The resend keeps its own request total; only the split says it is replay.
