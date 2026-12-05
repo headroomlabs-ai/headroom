@@ -260,8 +260,7 @@ Python proxy trusts loopback callers (no token needed, and access to
   together with the front: a front without relay-proof support sends the
   reserved `Host` but no proof, so an upgraded Python proxy that has a
   token configured answers its remote HTTP callers 403 until the front is
-  upgraded too. Do both in one maintenance window, or leave the Python
-  token unset until the front sends the proof.
+  upgraded too. Do both in one maintenance window.
 - A non-loopback `--listen` with no token refuses to start. Set
   `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` only when something else
   already restricts who can reach the port.
