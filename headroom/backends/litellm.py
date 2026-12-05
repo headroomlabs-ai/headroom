@@ -1925,10 +1925,13 @@ class LiteLLMBackend(Backend):
                                         for ev in _release_held(block_idx):
                                             yield ev
                                     continue
-                                # Not a replay: the held arguments, then what followed.
                                 held_arguments.pop(block_idx)
                                 replayed.pop(block_idx, None)
-                                arguments = held + so_far
+                                # A finished replay with more after it (e.g. trailing
+                                # whitespace): the held arguments, then only the rest.
+                                # Not a replay: the held arguments, then what followed.
+                                rest = so_far[len(held) :] if so_far.startswith(held) else so_far
+                                arguments = held + rest
                             yield StreamEvent(
                                 event_type="content_block_delta",
                                 data={

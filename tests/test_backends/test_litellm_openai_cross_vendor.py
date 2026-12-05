@@ -235,6 +235,8 @@ def _call(arguments: str, *, opening: bool) -> SimpleNamespace:
     [
         # GPT-6 through litellm's Responses bridge: whole arguments, then a replay.
         ('{"city":"Paris"}', ['{"cit', 'y":"P', 'aris"', "}"]),
+        # A replay whose last chunk runs past the arguments: one object, then the rest.
+        ('{"city":"Paris"}', ['{"cit', 'y":"Paris"} ']),
         # Whole arguments and nothing after: sent once, before the block closes.
         ('{"city":"Paris"}', []),
         # Whole arguments, then a fragment that is not a replay: both, in order.
