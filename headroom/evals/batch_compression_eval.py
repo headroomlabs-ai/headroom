@@ -46,7 +46,7 @@ from headroom.evals.metrics import (
     compute_rouge_l,
     compute_semantic_similarity,
 )
-from headroom.offline import OfflineEgressBlocked, guard_egress
+from headroom.offline import guard_egress
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
 logger = logging.getLogger(__name__)
@@ -1353,17 +1353,14 @@ def evaluate_token_counting_accuracy(
         # the actual token count from the response. For now, we compare
         # against a reference tokenizer.
         try:
-            import tiktoken
+            from headroom.tokenizers.tiktoken_counter import load_encoding
 
-            from headroom.tokenizers.tiktoken_counter import _needs_download
-
-            if _needs_download("cl100k_base"):
-                guard_egress("load tiktoken encoding", destination="tiktoken encoding cl100k_base")
-            enc = tiktoken.get_encoding("cl100k_base")
+            enc = load_encoding("cl100k_base")
             actual = len(enc.encode(text))
-        except (ImportError, OfflineEgressBlocked):
-            # No reference tokenizer available (not installed, or offline with no
-            # cached vocab): fall back to the estimate instead of aborting the run.
+        except Exception:
+            # No reference tokenizer available (tiktoken missing, or offline with
+            # no cached vocab, which load_encoding reports as TiktokenLoadError):
+            # fall back to the estimate instead of aborting the run.
             actual = len(text) // 4
 
         error_percent = abs(estimated - actual) / max(actual, 1) * 100

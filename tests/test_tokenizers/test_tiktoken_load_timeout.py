@@ -83,37 +83,35 @@ def test_registry_falls_back_to_estimator_on_stall(monkeypatch: pytest.MonkeyPat
 
 # --- HEADROOM_OFFLINE: guard the download, not a local vocabulary (GH #4989) ---
 
+CL100K_URL = "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+O200K_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+
 
 def _no_network(*_args, **_kwargs):
-    raise AssertionError("tiktoken tried to download a vocabulary")
+    raise AssertionError("tiktoken read a vocabulary over the network")
 
 
-def _seed_vocab_cache(cache_dir: str, encoding_name: str) -> None:
-    """Write the placeholder files tiktoken's cache lookup looks for.
+def _downloading_loader(monkeypatch: pytest.MonkeyPatch, encoding_name: str, url: str) -> list:
+    """Make tiktoken's loader behave like a cache miss: read the blob over HTTP.
 
-    The names are what ``tiktoken.load.read_file_cached`` computes: sha1 of the
-    blob URL. Contents don't matter here — tiktoken's loader is stubbed out, the
-    point is only that the file is present, so the load needs no download.
+    The list it appends to records whether the original ``read_file`` was ever
+    reached, which is what separates "refused before the socket" from "refused
+    after opening one".
     """
-    import hashlib
-    import os
-
-    from tiktoken_ext.openai_public import ENCODING_CONSTRUCTORS
-
-    consts = ENCODING_CONSTRUCTORS[encoding_name].__code__.co_consts
-    for url in (c for c in consts if isinstance(c, str) and "://" in c):
-        with open(os.path.join(cache_dir, hashlib.sha1(url.encode()).hexdigest()), "wb"):
-            pass
-
-
-def test_offline_warm_cache_loads_without_network(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    """A cached vocabulary must stay usable with HEADROOM_OFFLINE=1."""
     import tiktoken
 
-    _seed_vocab_cache(str(tmp_path), "cl100k_base")
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    reached: list = []
+    monkeypatch.setattr(
+        tiktoken.load, "read_file", lambda path, *a, **k: reached.append(path) or b""
+    )
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: tiktoken.load.read_file(url))
+    return reached
+
+
+def test_offline_cached_vocabulary_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A load that never reads the network must work with HEADROOM_OFFLINE=1."""
+    import tiktoken
+
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
     monkeypatch.setattr(tiktoken.load, "read_file", _no_network)
 
@@ -123,68 +121,78 @@ def test_offline_warm_cache_loads_without_network(
     assert tc.load_encoding("cl100k_base") is sentinel
 
 
-def test_offline_cold_cache_refuses_before_downloading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    """No cached vocabulary + offline: refuse, without ever starting a download."""
-    import tiktoken
-
+def test_offline_download_is_refused_before_the_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cache miss is refused at read_file, not after a hanging request."""
     from headroom.offline import OfflineEgressBlocked
 
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))  # empty dir
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
-    monkeypatch.setattr(tiktoken.load, "read_file", _no_network)
-
-    started: list[str] = []
-    monkeypatch.setattr(tiktoken, "get_encoding", lambda name: started.append(name) or object())
+    reached = _downloading_loader(monkeypatch, "cl100k_base", CL100K_URL)
 
     with pytest.raises(tc.TiktokenLoadError) as excinfo:
         tc.load_encoding("cl100k_base")
 
     # Callers fall back on TiktokenLoadError; the air-gap refusal is the cause.
     assert isinstance(excinfo.value.__cause__, OfflineEgressBlocked)
-    assert started == []
+    assert reached == []
 
 
-def test_offline_disabled_cache_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    """TIKTOKEN_CACHE_DIR="" disables caching, so every load is a download."""
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
+def test_offline_corrupt_cache_repair_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A hash-mismatched cache file is deleted and re-downloaded: still refused."""
+    import os
+
+    from headroom.offline import OfflineEgressBlocked
+
+    corrupt = tmp_path / "cl100k-cache-entry"
+    corrupt.write_bytes(b"not the real vocabulary")
+
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    reached = _downloading_loader(monkeypatch, "cl100k_base", CL100K_URL)
 
-    with pytest.raises(tc.TiktokenLoadError):
-        tc.load_encoding("o200k_base")
-
-
-def test_offline_encoding_without_blob_url_is_not_preempted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Encodings that load from a local path are never refused (o200k_harmony)."""
     import tiktoken
 
+    def loader(_name):  # the delete-then-download branch of read_file_cached
+        os.remove(corrupt)
+        return tiktoken.load.read_file(CL100K_URL)
+
+    monkeypatch.setattr(tiktoken, "get_encoding", loader)
+
+    with pytest.raises(tc.TiktokenLoadError) as excinfo:
+        tc.load_encoding("cl100k_base")
+
+    assert isinstance(excinfo.value.__cause__, OfflineEgressBlocked)
+    assert reached == []
+    assert not corrupt.exists()
+
+
+def test_offline_harmony_download_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """o200k_harmony() calls o200k_base(), so it downloads the o200k vocabulary."""
+    from headroom.offline import OfflineEgressBlocked
+
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
-    sentinel = object()
-    monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: sentinel)
+    reached = _downloading_loader(monkeypatch, "o200k_harmony", O200K_URL)
 
-    assert tc.load_encoding("o200k_harmony") is sentinel
+    with pytest.raises(tc.TiktokenLoadError) as excinfo:
+        tc.load_encoding("o200k_harmony")
+
+    assert isinstance(excinfo.value.__cause__, OfflineEgressBlocked)
+    assert reached == []
 
 
-def test_registry_falls_back_to_estimator_when_offline(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+def test_registry_falls_back_to_estimator_when_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    _downloading_loader(monkeypatch, "cl100k_base", CL100K_URL)
 
     counter = TokenizerRegistry()._create_tiktoken("gpt-4")
     assert isinstance(counter, EstimatingTokenCounter)
 
 
 def test_kompress_payload_tokens_falls_back_to_chars_when_offline(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from headroom.transforms import kompress_compressor as kc
 
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    _downloading_loader(monkeypatch, "cl100k_base", CL100K_URL)
     monkeypatch.setattr(kc, "_payload_encoder", None)
 
     text = "hello world"

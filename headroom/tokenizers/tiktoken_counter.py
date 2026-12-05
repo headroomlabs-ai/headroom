@@ -10,10 +10,9 @@ It supports multiple encodings:
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
 import logging
 import os
-import tempfile
 import threading
 from functools import lru_cache
 from typing import Any
@@ -37,6 +36,9 @@ class TiktokenLoadError(RuntimeError):
 
 # Encoding names whose bounded load already timed out — don't block on them again.
 _load_failed: set[str] = set()
+
+# Guards the read_file patch window so concurrent loads cannot race on it.
+_download_guard_lock = threading.Lock()
 
 
 def _load_timeout_seconds() -> float:
@@ -107,36 +109,31 @@ MODEL_TO_ENCODING = {
 DEFAULT_ENCODING = "cl100k_base"
 
 
-def _needs_download(encoding_name: str) -> bool:
-    """True only when this vocab is a downloadable file that is not on disk.
+@contextlib.contextmanager
+def _refuse_vocab_downloads():
+    """Refuse any network read of a vocabulary while this context is active.
 
-    Mirrors ``tiktoken.load.read_file_cached``: the cache file is named by the
-    sha1 of the blob URL, under TIKTOKEN_CACHE_DIR, DATA_GYM_CACHE_DIR or the
-    temp default, and an explicitly empty cache dir disables caching entirely.
-    Encodings with no blob URL (``o200k_harmony``, third-party plugins) load
-    from a local path, so they are never preempted. Guarding on anything less
-    exact makes a local vocabulary unusable offline (GH #4989).
+    Guards the download itself instead of predicting a cache miss. tiktoken
+    serves a cached file without going near this path, deletes a file whose
+    hash does not match and re-downloads it, and ``o200k_harmony`` downloads
+    through ``o200k_base`` — a cache-existence check gets all three wrong: it
+    refuses a valid local vocabulary, and lets a corrupt one or harmony through
+    (GH #4989).
     """
+    import tiktoken.load
+
+    original = tiktoken.load.read_file
+
+    def guarded(blobpath, *args, **kwargs):
+        if "://" in blobpath:
+            guard_egress("load tiktoken encoding", destination=blobpath)
+        return original(blobpath, *args, **kwargs)
+
+    tiktoken.load.read_file = guarded
     try:
-        from tiktoken_ext.openai_public import ENCODING_CONSTRUCTORS
-    except ImportError:
-        return False
-    code = getattr(ENCODING_CONSTRUCTORS.get(encoding_name), "__code__", None)
-    urls = [c for c in getattr(code, "co_consts", ()) if isinstance(c, str) and "://" in c]
-    if not urls:
-        return False
-    if "TIKTOKEN_CACHE_DIR" in os.environ:
-        cache_dir = os.environ["TIKTOKEN_CACHE_DIR"]
-    elif "DATA_GYM_CACHE_DIR" in os.environ:
-        cache_dir = os.environ["DATA_GYM_CACHE_DIR"]
-    else:
-        cache_dir = os.path.join(tempfile.gettempdir(), "data-gym-cache")
-    if cache_dir == "":
-        return True
-    return not all(
-        os.path.exists(os.path.join(cache_dir, hashlib.sha1(url.encode()).hexdigest()))
-        for url in urls
-    )
+        yield
+    finally:
+        tiktoken.load.read_file = original
 
 
 @lru_cache(maxsize=8)
@@ -159,13 +156,10 @@ def _get_encoding(encoding_name: str):
 
     def _load() -> None:
         try:
-            # Guard the download, not the load: a vocab already on disk loads
-            # with no network, and refusing it broke offline local vocabularies.
-            if _needs_download(encoding_name):
-                guard_egress(
-                    "load tiktoken encoding", destination=f"tiktoken encoding {encoding_name}"
-                )
-            box["enc"] = tiktoken.get_encoding(encoding_name)
+            # Serialize the patch window so one load cannot restore read_file
+            # while another is still inside get_encoding.
+            with _download_guard_lock, _refuse_vocab_downloads():
+                box["enc"] = tiktoken.get_encoding(encoding_name)
         except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
             box["err"] = exc
 
