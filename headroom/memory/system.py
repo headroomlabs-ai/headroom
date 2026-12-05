@@ -384,10 +384,17 @@ class MemorySystem:
             return {"success": False, "error": str(e), "message": str(e)}
 
         if trust_fields:
-            # Stamp the decay origin so half-life decay works for SDK saves; a
-            # caller's own usable timestamp still wins.
+            # Stamp a decay origin only when the caller gave none. Scoring prefers
+            # `trust_asserted_at_utc` and falls back to `created_at_utc`, so a
+            # backdated creation time must keep its age instead of being reset.
+            # Mem0's adapter unwraps explicit `custom_metadata`, so a timestamp
+            # nested there counts too; a flat stamp would outrank it.
             stamped = dict(metadata) if metadata else {}
-            if parse_memory_created_at(stamped.get("trust_asserted_at_utc")) is None:
+            nested = stamped.get("custom_metadata")
+            origins = [stamped.get("trust_asserted_at_utc"), stamped.get("created_at_utc")]
+            if isinstance(nested, dict):
+                origins += [nested.get("trust_asserted_at_utc"), nested.get("created_at_utc")]
+            if all(parse_memory_created_at(origin) is None for origin in origins):
                 stamped["trust_asserted_at_utc"] = datetime.now(timezone.utc).isoformat()
             metadata = stamped
 

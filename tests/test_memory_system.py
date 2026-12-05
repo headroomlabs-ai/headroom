@@ -38,6 +38,7 @@ from headroom.memory.adapters.graph_models import (
     RelationshipDirection,
     Subgraph,
 )
+from headroom.memory.backends.mem0_system_adapter import _as_custom_metadata
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult as PortsMemorySearchResult
 from headroom.memory.system import MemorySearchResult, MemorySystem
@@ -2399,6 +2400,58 @@ class TestTrustMetadataStorageBoundary:
         assert stored_junk.metadata["trust_asserted_at_utc"] != "not-a-date"
 
     @pytest.mark.asyncio
+    async def test_handle_memory_save_keeps_a_backdated_creation_time_unaged(
+        self, memory_system, mock_backend
+    ):
+        """A backdated ``created_at_utc`` must not be reset to a fresh assertion.
+
+        A default ``trust_asserted_at_utc`` would outrank it in
+        ``memory_trust_score``, so an old fact would score as if just asserted.
+        """
+        created = "2026-05-01T00:00:00+00:00"
+        result = await memory_system.handle_memory_save(
+            content="Week-old fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "created_at_utc": created,
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert "trust_asserted_at_utc" not in stored.metadata
+        assert memory_trust_score(
+            metadata=stored.metadata, now=datetime(2026, 5, 8, tzinfo=timezone.utc)
+        ) == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_honors_a_nested_mem0_assertion(
+        self, memory_system, mock_backend
+    ):
+        """Mem0's adapter unwraps ``custom_metadata``, so a flat stamp would win."""
+        asserted = "2026-05-01T00:00:00+00:00"
+        result = await memory_system.handle_memory_save(
+            content="Nested assertion fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "custom_metadata": {"trust_asserted_at_utc": asserted},
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert "trust_asserted_at_utc" not in stored.metadata
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["trust_asserted_at_utc"] == asserted
+        assert memory_trust_score(
+            metadata=searched, now=datetime(2026, 5, 8, tzinfo=timezone.utc)
+        ) == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
     async def test_handle_memory_save_stamps_decay_origin_for_sdk_trust(
         self, memory_system, mock_backend
     ):
@@ -2428,7 +2481,7 @@ class TestTrustMetadataStorageBoundary:
 
     @pytest.mark.asyncio
     async def test_handle_memory_save_stamps_decay_origin_from_top_level_args(self, mock_backend):
-        """MCP path via ``_handle_save`` also stamps ``trust_asserted_at_utc``."""
+        """MCP path via ``_handle_save`` keeps the dispatcher's creation stamp."""
         system = MemorySystem(mock_backend, user_id="alice", session_id="session-1")
         result = await system._handle_save(
             {
@@ -2442,5 +2495,5 @@ class TestTrustMetadataStorageBoundary:
 
         stored = await mock_backend.get_memory(result["memory_id"])
         assert stored is not None
-        assert "trust_asserted_at_utc" in stored.metadata
         assert "created_at_utc" in stored.metadata
+        assert "trust_asserted_at_utc" not in stored.metadata
