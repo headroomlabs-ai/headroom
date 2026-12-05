@@ -884,3 +884,78 @@ def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, con
     assert booked[resend:] == [0] * (len(requests) - resend), (
         f"counted the Read as new again: {novel}"
     )
+
+
+def test_a_matured_read_recovering_from_an_offset_is_not_new_input(monkeypatch):
+    """A credited Read stays credited while something else offsets it.
+
+    A turn hook adds a tool for one turn after the Read matured. That request
+    removes less on the wire, so it books less. The next request recovers the
+    difference in its total, but the Read was already new input once, so the
+    recovery is priced as replay.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy import turn_hooks
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+    offset_turn = 3
+    added: list[int] = []
+
+    class _TemporaryTool:
+        name = "temporary-tool"
+        turn = 0
+
+        def on_request(self, ctx):
+            if self.turn == offset_turn:
+                tools = [
+                    *ctx.tools,
+                    {
+                        "name": "note",
+                        "description": "temporary note " * 1500,
+                        "input_schema": {"type": "object"},
+                    },
+                ]
+                added.append(ctx.count_tools(tools) - ctx.count_tools(ctx.tools))
+                ctx.tools = tools
+            self.turn += 1
+
+    monkeypatch.setattr(turn_hooks, "_hooks", [_TemporaryTool()])
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=True,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=6,
+        session_id="offset-recovery-1",
+        saved_out=saved,
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    matured = _first_matured_turn(forwarded)
+    assert matured == offset_turn - 1, ("setup", matured, saved)
+    # The Read is still a marker on the offset turn and after it.
+    assert all(_matured_turn([msgs], READ_ID) == 0 for msgs in forwarded[matured:])
+    full = saved[matured]
+    assert added and 0 < added[0] < full, ("setup: partial offset", added, full)
+    # Each request reports its own wire removal: less by exactly the added tool,
+    # then the whole Read again.
+    assert saved[matured:] == [full, full - added[0], full, full], saved
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
+    assert booked[matured] == full, booked
+    assert booked[matured + 1 :] == [0, 0, 0], f"counted the Read as new again: {booked}"
