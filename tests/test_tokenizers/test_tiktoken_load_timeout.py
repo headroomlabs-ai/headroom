@@ -244,3 +244,7 @@ def test_benchmark_reports_no_cases_without_a_reference_tokenizer(
 
     assert result.test_cases == 0
     assert result.results == []
+    # The CLI prints this before writing JSON: zero cases must render, not divide.
+    summary = result.summary()
+    assert "Test cases: 0" in summary
+    assert "Unmeasured" in summary

@@ -1307,7 +1307,11 @@ class TokenCountAccuracyResult:
     results: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> str:
-        """Generate summary."""
+        """Generate summary. Zero cases means unmeasured, not 0% exact."""
+        if not self.test_cases:
+            return f"""=== Token Counting Accuracy ({self.model}) ===
+Test cases: 0
+Unmeasured: no reference tokenizer was available, so no accuracy was computed"""
         return f"""=== Token Counting Accuracy ({self.model}) ===
 Test cases: {self.test_cases}
 Exact matches: {self.exact_matches} ({self.exact_matches / self.test_cases:.1%})
