@@ -174,3 +174,49 @@ def test_a_hook_rewriting_the_system_prompt_is_forwarded_and_booked(
     )
     assert out["tokens_saved"] + out["tool_tokens_saved"] == expected > 0
     assert "turn_hook:system" in out["transforms_applied"]
+
+
+def test_steering_appended_to_a_hooked_system_prompt_is_netted_from_its_credit(
+    make_headroom_client, outcome_spy, monkeypatch
+) -> None:
+    """Output shaping on, zero holdout: the gateway appends its steering block
+    to the system prompt AFTER the hook's cut was measured. The headline and the
+    hook's ledger row are the original prompt minus the forwarded one, steering
+    included, not the unshaped cut."""
+    from headroom.proxy.savings_attribution import from_tags
+    from headroom.proxy.tool_schema_savings_policy import headline_tokens_saved
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    monkeypatch.delenv("HEADROOM_VERBOSITY_LEVEL", raising=False)
+    register_turn_hook(_ShortenSystem())
+    client = make_headroom_client(optimize=False)
+    outcomes = outcome_spy(client)
+    system = [{"type": "text", "text": _STYLE, "cache_control": {"type": "ephemeral"}}]
+    body = {
+        "model": "claude-sonnet-4-5",
+        "system": system,
+        "messages": [{"role": "user", "content": "hi"}],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    resp = compress(client, body)
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    forwarded = out["body"]["system"]
+    assert forwarded[0]["text"] == "Use the house style."
+    assert len(forwarded) > 1, "the steering block was not appended"
+    assert any(str(t).startswith("output_shaper:verbosity:") for t in out["transforms_applied"])
+    count = get_tokenizer("claude-sonnet-4-5").count_messages
+    original = count([{"role": "system", "content": system}])
+    sent = count([{"role": "system", "content": forwarded}])
+    unshaped = count([{"role": "system", "content": forwarded[:1]}])
+    steering = sent - unshaped
+    assert steering > 0
+    expected = original - sent
+    assert 0 < expected < original - unshaped
+    outcome = outcomes[-1]
+    assert headline_tokens_saved(outcome.tokens_saved, outcome.tags) == expected
+    assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
+    (entry,) = from_tags(outcome.tags)
+    assert entry["tokens"] == expected

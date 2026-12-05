@@ -50,6 +50,8 @@ from headroom.proxy.gateway_turn import (
     shape_gateway_body,
 )
 from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.tool_schema_savings_policy import debit_system_credit
+from headroom.proxy.turn_hooks import count_system_tokens
 
 log = logging.getLogger(__name__)
 
@@ -246,6 +248,7 @@ class GatewayTurn:
             else:
                 self._fields["body"]["system"] = result.system
         if not self.native_shape:
+            system_before_shaping = self._fields["body"].get("system")
             shape_gateway_body(
                 self._fields["body"],
                 provider=self.provider,
@@ -254,6 +257,7 @@ class GatewayTurn:
                 input_tokens=tokens_before,
                 transforms=transforms,
             )
+            self._net_steering_from_system_credit(system_before_shaping)
         if not (self.responses_shape or self.native_shape) and "anthropic" in (
             self.provider,
             provider_for_model(self.model_name),
@@ -290,6 +294,24 @@ class GatewayTurn:
             transforms=transforms,
             messages=self._fields["body"].get("messages", messages),
         )
+
+    def _net_steering_from_system_credit(self, system_before: Any) -> None:
+        """A hook's system-prompt credit was booked before the steering block
+        was appended to that prompt: take the block's tokens back off it."""
+        system_after = self._fields["body"].get("system") if self._fields else None
+        if (
+            self.provider != "anthropic"
+            or self._transformer is None
+            or self._transformer.system_tokens_before <= self._transformer.system_tokens_after
+            or system_after is system_before
+        ):
+            return
+        result = self._transformer.result
+        count = result.ctx.count_messages if result is not None and result.ctx else None
+        before = count_system_tokens(count, system_before)
+        after = count_system_tokens(count, system_after)
+        if before is not None and after is not None:
+            debit_system_credit(self.tags, after - before)
 
     def commit(
         self,

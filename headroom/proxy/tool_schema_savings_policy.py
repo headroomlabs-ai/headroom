@@ -456,6 +456,25 @@ def tool_schema_saved_from_tags(tags: object) -> int:
     return total
 
 
+def accumulate_tool_schema_tags(pending: dict[str, int], tags: object) -> None:
+    """Add one request's tool-schema savings tags into ``pending``, key by key.
+
+    For transports that book several compressed frames on one outcome (the
+    Responses WebSocket): each frame fills its own tag dict, and the summed
+    tags ride on the turn's outcome so :func:`tool_schema_saved_from_tags`
+    sees them. Only :data:`TOOL_SCHEMA_SAVINGS_TAGS` are carried.
+    """
+    if not isinstance(tags, dict):
+        return
+    for key in TOOL_SCHEMA_SAVINGS_TAGS:
+        try:
+            value = int(tags.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value:
+            pending[key] = pending.get(key, 0) + value
+
+
 def net_hook_tool_saving(
     raw_saved: int, tags: object, hook_tool_saved: int, *, proxy_cost: int = 0
 ) -> int:
@@ -516,26 +535,29 @@ def net_hook_tool_saving(
     return max(0, raw)
 
 
+def debit_system_credit(tags: object, cost: int) -> int:
+    """Take ``cost`` proxy-added system tokens (output steering) off the hooks'
+    system-prompt credit and their ledger rows; return what was taken.
+
+    The credit is the hooks' cut measured before the proxy appended its own
+    block, so the headline must not keep the part the proxy sent back.
+    """
+    if not isinstance(tags, dict):
+        return 0
+    credit = max(0, int(tags.get(TURN_HOOK_SYSTEM_SAVED_TAG, 0) or 0))
+    take = min(max(0, int(cost or 0)), credit)
+    if take:
+        tags[TURN_HOOK_SYSTEM_SAVED_TAG] = credit - take
+        _debit_hook_rows(tags, take)
+    return take
+
+
 def _deferral_credit(tags: dict[str, Any]) -> int:
     """The tool-search deferral credit on ``tags``, 0 when absent or unreadable."""
     try:
         return max(0, int(tags.get("tool_search_deferred_tokens") or 0))
     except (TypeError, ValueError):
         return 0
-
-
-def accumulate_tool_schema_saved(into: dict[str, int], tags: object) -> None:
-    """Add one request's ``TOOL_SCHEMA_SAVINGS_TAGS`` into ``into``, for a
-    transport that books several requests' savings on one later outcome."""
-    if not isinstance(tags, dict):
-        return
-    for key in TOOL_SCHEMA_SAVINGS_TAGS:
-        try:
-            amount = int(tags.get(key, 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if amount > 0:
-            into[key] = into.get(key, 0) + amount
 
 
 def headline_tokens_saved(tokens_saved: object, tags: object) -> int:
