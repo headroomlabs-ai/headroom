@@ -614,7 +614,10 @@ python_functions = ["test_*"]
 # "-m 'not live'": tests marked live call real provider APIs with the developer's
 # keys, so they never run by default. Opt in with `pytest -m live <file>` (a later
 # -m replaces this one).
-addopts = "-v --tb=short -m 'not live'"
+# "-m 'not network'": tests marked network fetch a real tiktoken vocab from the
+# CDN (or need a pre-populated TIKTOKEN_CACHE_DIR), so they never run by default
+# either. Opt in with `pytest -m network <file>`.
+addopts = "-v --tb=short -m 'not live and not network'"
 asyncio_mode = "auto"
 filterwarnings = [
     # pyo3 Unsendable parsers emit an unraisable warning when GC drops them on a
@@ -626,6 +629,7 @@ markers = [
     "slow: slow tests (model loads, large fixtures)",
     "real_llm: tests that hit real LLM APIs; skipped unless explicitly enabled",
     "live: opt-in multi-turn tests that hit real upstream APIs; require provider keys",
+    "network: require network (real tiktoken vocab from the CDN or a pre-populated TIKTOKEN_CACHE_DIR); excluded by default",
     "proxy_dependency_gate: exercises ensure_proxy_dependencies() without mocking",
     "proxy_port_preflight: exercises the proxy busy-port check against real sockets",
     "windows_newline: newline-contract tests (#3698); also run on windows-latest in CI",
