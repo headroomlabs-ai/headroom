@@ -625,8 +625,8 @@ def _sequence(*steps):
     return stats
 
 
-def _fold(now, **observed):
-    outcome = {"cache_read_tokens": 0, "total_latency_ms": 0.0}
+def _fold(now, outcome=None, **observed):
+    outcome = {"cache_read_tokens": 0, "total_latency_ms": 0.0, **(outcome or {})}
 
     def step(stats):
         T.fold_turn(
@@ -674,3 +674,19 @@ def test_a_model_switch_after_a_dropped_capture_is_not_an_early_eviction():
     assert stats.gap_ratio[1] == [1, 0, 0, 0, 0, 0], "the miss is still counted"
     assert stats.gap_ratio[2] == [0] * 6, "but not as early"
     assert stats.cold == [1, 1, 0, 0, 0, 0, 0], "first_turn, then no event"
+
+
+def test_a_long_stream_completing_last_does_not_turn_the_cache_clocks_back():
+    """Two overlapping requests: B arrives at 10300 and refreshes the cache at
+    10310; A arrived at 10000, refreshed it at 10010, and completes after B.
+    The next request arrives at 10420, 110 s after the newest refresh."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "tools_digest": 2}
+    stats = _sequence(
+        _fold(10_320.0, {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}, **same),
+        _fold(10_400.0, {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}, **same),
+        _fold(10_420.0, **same),
+    )
+
+    in_60_to_120_s = T.TURN_GAP_EDGES_S.index(120.0)
+    assert stats.gap_misses[in_60_to_120_s] == 1
+    assert stats.shared_misses[in_60_to_120_s] == 1
