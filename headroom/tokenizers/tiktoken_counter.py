@@ -159,7 +159,11 @@ def _get_encoding(encoding_name: str):
             # Serialize the patch window so one load cannot restore read_file
             # while another is still inside get_encoding.
             with _download_guard_lock, _refuse_vocab_downloads():
-                box["enc"] = tiktoken.get_encoding(encoding_name)
+                enc = tiktoken.get_encoding(encoding_name)
+            # A load that completes after its timeout succeeded: un-stick the
+            # fast-fail so callers recover instead of falling back forever.
+            _load_failed.discard(encoding_name)
+            box["enc"] = enc
         except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
             box["err"] = exc
 

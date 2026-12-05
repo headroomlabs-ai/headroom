@@ -197,3 +197,50 @@ def test_kompress_payload_tokens_falls_back_to_chars_when_offline(
 
     text = "hello world"
     assert kc.payload_tokens(text) == len(text)
+
+
+def test_kompress_recovers_after_a_late_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A download that finishes after its timeout must not downgrade Kompress forever."""
+    import tiktoken
+
+    from headroom.transforms import kompress_compressor as kc
+
+    calls: list[str] = []
+
+    class _Enc:
+        def encode(self, _text, **_kwargs):
+            return [1, 2, 3]
+
+    def slow_then_fast(name: str):
+        calls.append(name)
+        if len(calls) == 1:
+            time.sleep(2.0)  # exceeds the bound below, then succeeds
+        return _Enc()
+
+    monkeypatch.setattr(tiktoken, "get_encoding", slow_then_fast)
+    monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.2")
+    monkeypatch.setattr(kc, "_payload_encoder", None)
+
+    text = "hello world"
+    assert kc.payload_tokens(text) == len(text)  # timed out: character counts
+    assert kc._payload_encoder is None  # left unset, not latched off
+
+    time.sleep(2.2)  # the late worker lands and un-sticks the fast-fail
+    assert kc.payload_tokens(text) == 3  # measured in tokens again
+
+
+def test_benchmark_reports_no_cases_without_a_reference_tokenizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never score character estimates as if they were reference token counts."""
+    from headroom.evals import batch_compression_eval as bench
+
+    def unavailable(_name: str):
+        raise tc.TiktokenLoadError("reference vocabulary unavailable")
+
+    monkeypatch.setattr(tc, "load_encoding", unavailable)
+
+    result = bench.evaluate_token_counting_accuracy("gpt-4")
+
+    assert result.test_cases == 0
+    assert result.results == []

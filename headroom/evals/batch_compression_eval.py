@@ -1346,22 +1346,31 @@ def evaluate_token_counting_accuracy(
     results = []
     errors = []
 
+    # One reference encoder for the whole run. Without it there is no "actual"
+    # count to measure against: scoring the character estimate as if it were a
+    # reference would report accuracy numbers that mean nothing, so report none.
+    try:
+        from headroom.tokenizers.tiktoken_counter import load_encoding
+
+        reference = load_encoding("cl100k_base")
+    except Exception as exc:
+        logger.warning("no reference tokenizer for token accuracy (%s); 0 cases measured", exc)
+        return TokenCountAccuracyResult(
+            model=model,
+            test_cases=0,
+            exact_matches=0,
+            avg_error_percent=0.0,
+            max_error_percent=0.0,
+            results=[],
+        )
+
     for text in test_texts:
         estimated = token_counter.count_text(text)
 
         # Note: In a real implementation, we would call the API and check
         # the actual token count from the response. For now, we compare
         # against a reference tokenizer.
-        try:
-            from headroom.tokenizers.tiktoken_counter import load_encoding
-
-            enc = load_encoding("cl100k_base")
-            actual = len(enc.encode(text))
-        except Exception:
-            # No reference tokenizer available (tiktoken missing, or offline with
-            # no cached vocab, which load_encoding reports as TiktokenLoadError):
-            # fall back to the estimate instead of aborting the run.
-            actual = len(text) // 4
+        actual = len(reference.encode(text))
 
         error_percent = abs(estimated - actual) / max(actual, 1) * 100
         errors.append(error_percent)
