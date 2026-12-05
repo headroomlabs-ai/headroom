@@ -336,6 +336,12 @@ def build_prefix_cache_stats(
         # hardcoded per provider and can't express a model's or context tier's
         # actual published cache rates.
         cache_prices = None
+        # Whether the selected model's price is a fixed (operator/provider-
+        # resolved) rate. Captured WITH the price below: the loop variable
+        # ``model_name`` keeps moving after the winner is chosen, so checking
+        # it after the loop tested whichever model happened to be iterated
+        # last, not the highest-volume one (#3825 re-review).
+        selected_is_fixed = False
         if cost_tracker:
             best_tokens = -1
             for model_name, tokens_sent in cost_tracker._tokens_sent_by_model.items():
@@ -352,6 +358,9 @@ def build_prefix_cache_stats(
                     price_per_1m = cost_tracker._get_list_price(model_name)
                     if price_per_1m:
                         input_price_per_token = price_per_1m / 1_000_000
+                        selected_is_fixed = model_name in getattr(
+                            cost_tracker, "_fixed_pricing_by_model", {}
+                        )
                         try:
                             from headroom.pricing.counterfactual import resolve_rates
 
@@ -366,9 +375,7 @@ def build_prefix_cache_stats(
         # Catalog rates win; the provider ratio table is the fallback for a model
         # that publishes no cache pricing.
         pricing_source = "provider_default"
-        if input_price_per_token and model_name in getattr(
-            cost_tracker, "_fixed_pricing_by_model", {}
-        ):
+        if input_price_per_token and selected_is_fixed:
             # The selected price is a fixed (operator/provider-resolved) rate,
             # not the catalog's, so the ratios must come from the same source:
             # booking prices a fixed rate's cache reads at 50% and writes at

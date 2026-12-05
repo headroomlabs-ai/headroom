@@ -1842,11 +1842,25 @@ class SavingsTracker:
         """Return frontend-friendly historical data for `/stats-history`."""
         snapshot = self.snapshot()
         raw_history = snapshot["history"]
+        # Cache-read tokens at the moment cache-read dollars started being
+        # booked (0 on a fresh install; None when coverage cannot be proven).
+        # The rollup needs it to tell a fresh first checkpoint -- whose
+        # booked dollars cover its whole read count -- from a retained one
+        # whose reads include pre-coverage legacy reads (#3825 re-review).
+        baseline_tokens = self._state["lifetime"].get("cache_read_cost_baseline_tokens", 0)
         series = {
-            "hourly": self._build_rollup(raw_history, bucket="hour"),
-            "daily": self._build_rollup(raw_history, bucket="day"),
-            "weekly": self._build_rollup(raw_history, bucket="week"),
-            "monthly": self._build_rollup(raw_history, bucket="month"),
+            "hourly": self._build_rollup(
+                raw_history, bucket="hour", cache_read_cost_baseline_tokens=baseline_tokens
+            ),
+            "daily": self._build_rollup(
+                raw_history, bucket="day", cache_read_cost_baseline_tokens=baseline_tokens
+            ),
+            "weekly": self._build_rollup(
+                raw_history, bucket="week", cache_read_cost_baseline_tokens=baseline_tokens
+            ),
+            "monthly": self._build_rollup(
+                raw_history, bucket="month", cache_read_cost_baseline_tokens=baseline_tokens
+            ),
         }
         history = self._history_for_response(raw_history, mode=history_mode)
         return {
@@ -1951,6 +1965,15 @@ class SavingsTracker:
                 "tool_schema_savings_usd": 0.0,
                 "cache_read_tokens": 0,
                 "cache_read_cost_usd": 0.0,
+                # Cache-read tokens at the moment cache-read dollars started
+                # being booked (0 on a fresh install: every read is covered).
+                # The rollup diffs the first retained checkpoint's booked
+                # dollars from zero, which is only honest when the
+                # checkpoint's reads all postdate this baseline (#3825
+                # re-review). ``None`` means coverage cannot be established
+                # (a state written before the baseline was persisted whose
+                # legacy checkpoints retention already dropped).
+                "cache_read_cost_baseline_tokens": 0,
                 "cache_savings_usd": 0.0,
                 "total_input_tokens": 0,
                 "total_input_cost_usd": 0.0,
@@ -2154,6 +2177,38 @@ class SavingsTracker:
                 migrated_at = _to_utc_iso(_utc_now())
                 self._needs_schema_save = True
 
+        # Cache-read cost coverage baseline (#3825 re-review). The
+        # cumulative cache-read dollars only cover reads booked since cost
+        # tracking began, so the rollup cannot diff the first retained
+        # checkpoint's read cost from zero when that checkpoint's reads
+        # include pre-coverage reads. The baseline is the cache-read token
+        # count at the moment cost tracking began:
+        # - a state that already persists one keeps it (restart-safe);
+        # - a legacy state has no booked dollars yet, so every read it holds
+        #   predates coverage -- baseline is its read total, taking the max
+        #   with the last legacy checkpoint in case the lifetime block is
+        #   behind the history;
+        # - a state written before the baseline was persisted recovers it
+        #   from the last retained legacy checkpoint (no post-upgrade request
+        #   writes a checkpoint without the booked figure), or None when
+        #   retention already dropped them all -- coverage then cannot be
+        #   proven, so the first bucket reports unknown.
+        if isinstance(lifetime_raw, dict) and "cache_read_cost_baseline_tokens" in lifetime_raw:
+            raw_baseline = lifetime_raw.get("cache_read_cost_baseline_tokens")
+            baseline_tokens: int | None = (
+                None if raw_baseline is None else _coerce_int(raw_baseline)
+            )
+        else:
+            legacy_reads = [
+                _coerce_int(item.get("cache_read_tokens"))
+                for item in normalized_history
+                if "cache_read_cost_usd" not in item
+            ]
+            if isinstance(lifetime_raw, dict) and "cache_read_cost_usd" in lifetime_raw:
+                baseline_tokens = max(legacy_reads) if legacy_reads else None
+            else:
+                baseline_tokens = max(lifetime_cache_read_tokens, max(legacy_reads, default=0))
+
         state = {
             "schema_version": SCHEMA_VERSION,
             "lifetime": {
@@ -2167,6 +2222,7 @@ class SavingsTracker:
                 "tool_schema_savings_usd": round(lifetime_tool_savings_usd, 6),
                 "cache_read_tokens": lifetime_cache_read_tokens,
                 "cache_read_cost_usd": round(lifetime_cache_read_cost_usd, 6),
+                "cache_read_cost_baseline_tokens": baseline_tokens,
                 "cache_savings_usd": round(lifetime_cache_savings_usd, 6),
                 "total_input_tokens": lifetime_input_tokens,
                 "total_input_cost_usd": round(lifetime_input_cost_usd, 6),
@@ -2450,6 +2506,8 @@ class SavingsTracker:
         self,
         history: list[dict[str, Any]],
         bucket: str,
+        *,
+        cache_read_cost_baseline_tokens: int | None = 0,
     ) -> list[dict[str, Any]]:
         if not history:
             return []
@@ -2484,8 +2542,15 @@ class SavingsTracker:
         # poisons the next checkpoint's interval too (its booked predecessor
         # is missing), so those intervals report the read cost as unknown
         # rather than reconstructed. Like the input-dollar diff above, a
-        # fresh history's cumulative starts from zero.
+        # fresh history's cumulative starts from zero -- but only a history
+        # whose reads all postdate ``cache_read_cost_baseline_tokens`` (0
+        # on a fresh install) is fresh in that sense. When retention has
+        # dropped the legacy checkpoints, the first retained checkpoint's
+        # booked dollars cover only its post-baseline reads while its input
+        # bill still carries the whole lifetime total, so its read cost is
+        # unknown too; diffs between retained checkpoints stay covered.
         prev_cache_read_cost_usd: float | None = 0.0
+        first_point = True
 
         def _add_cache(
             target: dict[str, Any], reads: int, discount: float, cost: float | None
@@ -2552,10 +2617,26 @@ class SavingsTracker:
                 delta_cache_read_cost_usd = max(
                     point_cache_read_cost_usd - prev_cache_read_cost_usd, 0.0
                 )
+            # First retained checkpoint: diffing its booked dollars from
+            # zero is only honest when its reads all postdate the coverage
+            # baseline. A baseline above zero (or an unprovable one, None)
+            # means the checkpoint's reads include pre-coverage reads whose
+            # cost was never booked, so reporting the post-coverage dollars
+            # as the bucket's whole read cost would misclassify the rest of
+            # the lifetime input bill as uncached (#3825 re-review). The
+            # predecessor for the NEXT interval is still this checkpoint's
+            # booked figure, so subsequent diffs stay covered.
+            if (
+                first_point
+                and delta_cache_read_tokens > 0
+                and (cache_read_cost_baseline_tokens is None or cache_read_cost_baseline_tokens > 0)
+            ):
+                delta_cache_read_cost_usd = None
             if point_cache_read_cost_usd is not None:
                 prev_cache_read_cost_usd = point_cache_read_cost_usd
             elif delta_cache_read_tokens > 0:
                 prev_cache_read_cost_usd = None
+            first_point = False
 
             prev_total_tokens = total_tokens_saved
             prev_total_usd = total_usd
