@@ -746,6 +746,16 @@ def _is_anthropic_server_tool(tool: Any) -> bool:
     return isinstance(kind, str) and kind.startswith(_ANTHROPIC_SERVER_TOOL_PREFIXES)
 
 
+# ``tools`` entries that describe tools rather than define one: a hosted MCP
+# server Anthropic connects to, and a reference to a tool loaded by search
+# (whose definition, when the client has it, is a separate entry).
+_ANTHROPIC_TOOL_METADATA_TYPES = frozenset({"mcp_toolset", "tool_reference"})
+
+
+def _is_anthropic_tool_metadata(tool: Any) -> bool:
+    return isinstance(tool, dict) and tool.get("type") in _ANTHROPIC_TOOL_METADATA_TYPES
+
+
 def _with_builtin_schema(tool: Any) -> Any:
     """``tool`` with parameters for a client-executed built-in that has none."""
     kind = tool.get("type") if isinstance(tool, dict) else None
@@ -776,7 +786,9 @@ def _translated_tool_kwargs(
         if cross_vendor:
             dropped = {str(t.get("name")) for t in tools_in if _is_anthropic_server_tool(t)}
             tools_in = [
-                _with_builtin_schema(t) for t in tools_in if not _is_anthropic_server_tool(t)
+                _with_builtin_schema(t)
+                for t in tools_in
+                if not _is_anthropic_server_tool(t) and not _is_anthropic_tool_metadata(t)
             ]
         # Bedrock Converse API hard-rejects tool names over 64 chars.
         # Claude Code injects every globally-added claude.ai MCP connector

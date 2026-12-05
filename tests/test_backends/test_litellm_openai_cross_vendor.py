@@ -351,6 +351,27 @@ async def test_client_builtins_stay_with_parameters_and_server_tools_go(stream: 
     assert sent["str_replace_based_edit_tool"]["parameters"]["required"] == ["command", "path"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_tool_metadata_is_not_sent_as_a_function(stream: bool) -> None:
+    # An MCP toolset and a loaded-tool reference describe tools; neither is one.
+    body = {
+        "model": "gpt-6-luna",
+        "tools": [
+            _tool("lookup"),
+            {"type": "mcp_toolset", "mcp_server_name": "docs"},
+            {"type": "tool_reference", "name": "lookup"},
+        ],
+        "tool_choice": {"type": "tool", "name": "lookup"},
+        "messages": [USER_TURN],
+    }
+    upstream, _ = await _send(body, stream=stream)
+
+    sent = upstream.call_args.kwargs["tools"]
+    assert [t["function"]["name"] for t in sent] == ["lookup"]
+    assert upstream.call_args.kwargs["tool_choice"]["function"]["name"] == "lookup"
+
+
 @pytest.mark.asyncio
 async def test_a_claude_target_keeps_its_tools_as_sent() -> None:
     # Only another vendor's model loses server tools or gains built-in parameters.
