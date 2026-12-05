@@ -84,3 +84,39 @@ def test_tool_schema_layer_carries_its_dollar_value(tmp_path, monkeypatch):
     assert layer["tokens"] >= 0  # window-scoped; the dollars are lifetime
     assert "usd" not in layer
     assert layer["lifetime_usd"] >= 0.0
+
+
+def test_stats_marks_a_cost_weighted_rate_it_cannot_measure(tmp_path, monkeypatch):
+    """Tool savings on a model the price table lacks have no spend to divide by.
+
+    ``cost_weighted_savings_percent`` still reads 0.0 for compatibility, so the
+    availability flag is what tells it apart from a session that saved nothing.
+    """
+    with _make_client(tmp_path, monkeypatch) as client:
+        client.app.state.proxy.cost_tracker.record_tokens(
+            "claude-not-yet-in-catalog-9",
+            0,
+            150_500,
+            cache_read_tokens=150_000,
+            uncached_tokens=500,
+            tool_schema_saved=100_000,
+        )
+        tokens = client.get("/stats").json()["tokens"]
+
+    assert tokens["cost_weighted_savings_percent"] == 0.0
+    assert tokens["cost_weighted_savings_percent_available"] is False
+
+
+def test_stats_reports_a_measured_zero_cost_weighted_rate_as_available(tmp_path, monkeypatch):
+    with _make_client(tmp_path, monkeypatch) as client:
+        client.app.state.proxy.cost_tracker.record_tokens(
+            "claude-sonnet-4-5",
+            0,
+            150_500,
+            cache_read_tokens=150_000,
+            uncached_tokens=500,
+        )
+        tokens = client.get("/stats").json()["tokens"]
+
+    assert tokens["cost_weighted_savings_percent"] == 0.0
+    assert tokens["cost_weighted_savings_percent_available"] is True
