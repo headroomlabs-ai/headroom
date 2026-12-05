@@ -43,6 +43,7 @@ fallback. Build it locally with `scripts/build_rust_extension.sh`
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import os
@@ -87,6 +88,43 @@ CCR_SENTINEL_KEY = "_ccr_dropped"
 # arrays keep a uniform element type.
 SCALAR_SENTINEL_PREFIX = "… "
 SCALAR_SENTINEL_INFIX = " more items "
+
+
+# The exact marker text Rust writes (`crusher.rs`): a dict array's drop sentinel
+# carries `<<ccr:HASH N_rows_offloaded>>`, a scalar array's `… N more items
+# <<ccr:HASH N_items_offloaded>>`. HASH is lowercase hex.
+_ROWS_DROP_MARKER = re.compile(r"<<ccr:[0-9a-f]+ \d+_rows_offloaded>>")
+_ITEMS_DROP_MARKER = re.compile(r"… \d+ more items <<ccr:[0-9a-f]+ \d+_items_offloaded>>")
+
+
+def _is_rust_drop_sentinel(item: Any) -> bool:
+    """True only for the exact entry Rust appends when it drops rows.
+
+    Stricter than `is_ccr_sentinel` (a consumer-side filter that accepts any
+    dict with the key): a row of the caller's own data may carry a
+    ``_ccr_dropped`` field, and only the one-key dict with Rust's marker
+    text, or the scalar marker string, is metadata.
+    """
+    if isinstance(item, dict):
+        marker = item.get(CCR_SENTINEL_KEY)
+        return (
+            item.keys() == {CCR_SENTINEL_KEY}
+            and isinstance(marker, str)
+            and _ROWS_DROP_MARKER.fullmatch(marker) is not None
+        )
+    return isinstance(item, str) and _ITEMS_DROP_MARKER.fullmatch(item) is not None
+
+
+def _is_rust_constants_sentinel(item: Any) -> bool:
+    """True only for the exact leading entry Rust writes when it factors out
+    constants: a dict whose one key is ``_constant_fields`` holding a
+    non-empty dict. A caller's row with other keys is payload."""
+    return (
+        isinstance(item, dict)
+        and item.keys() == {"_constant_fields"}
+        and isinstance(item["_constant_fields"], dict)
+        and bool(item["_constant_fields"])
+    )
 
 
 def is_ccr_sentinel(item: Any) -> bool:
@@ -531,14 +569,23 @@ class SmartCrusher(Transform):
             if lossless_only is None or bool(lossless_only) == self._lossless_only
             else self._build_rust(bool(lossless_only))
         )
+        protected = self._scan_protected_rows(content)
         r = rust.crush(content, query, bias)
+        compressed, was_modified, strategy = r.compressed, r.was_modified, r.strategy
+        if protected:
+            # ContentRouter reaches the crusher only through crush(), so
+            # audit_safe (#1705) has to hold here as well as in
+            # `_smart_crush_content()`.
+            compressed, was_modified, strategy = self._apply_audit_safe_protection_to_content(
+                protected, content, compressed, was_modified, strategy
+            )
         # Bridge any CCR markers emitted by the Rust crusher into the
         # Python compression_store so /v1/retrieve resolves them; a marker
         # the store did not take points nowhere, so keep the input instead.
         # See `_mirror_ccr_to_python_store` for full rationale.
         if not self._mirror_ccr_to_python_store(
-            rendered=r.compressed,
-            strategy=r.strategy,
+            rendered=compressed,
+            strategy=strategy,
             query_context=query,
             tool_name=None,
         ):
@@ -553,19 +600,19 @@ class SmartCrusher(Transform):
         # Record actual transformations with a non-passthrough strategy.
         # Rust preserves original bytes when the parsed value is unchanged,
         # including no-op decisions that retain diagnostic strategy info.
-        if record_toin and r.was_modified and r.strategy != "passthrough":
+        if record_toin and was_modified and strategy != "passthrough":
             self._record_to_toin(
                 original=content,
-                compressed=r.compressed,
-                strategy=r.strategy,
+                compressed=compressed,
+                strategy=strategy,
                 query_context=query,
                 tool_name=None,
             )
         return CrushResult(
-            compressed=r.compressed,
+            compressed=compressed,
             original=r.original,
-            was_modified=r.was_modified,
-            strategy=r.strategy,
+            was_modified=was_modified,
+            strategy=strategy,
         )
 
     # ─── Audit-safe protection (#1705) ─────────────────────────────────
@@ -658,6 +705,204 @@ class SmartCrusher(Transform):
         lost = sum(max(0, count - surviving[key]) for key, count in needed.items())
         return kept, lost
 
+    @staticmethod
+    def _source_rows(text: str) -> list[Any] | None:
+        """The rows of a JSON array string, or `None` when it is not one."""
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, list) else None
+
+    @staticmethod
+    def _is_positional_rewrite(kept: Any, source: Any) -> bool:
+        """Whether `kept` can be Rust's in-place rewrite of the `source` entry.
+
+        This is everything the recursive path can do to one array slot:
+        leave it alone, rewrite an object's values (keys are never dropped),
+        rewrite a nested array (rows dropped, or compacted into a string) or
+        a string (stringified JSON re-rendered, or an opaque blob replaced by
+        a marker). Scalars are never touched. Rust's scalar drop sentinel is
+        its own appended entry, never one slot's rewrite (unless it is the
+        source entry itself).
+        """
+        if SmartCrusher._canon(kept) == SmartCrusher._canon(source):
+            return True
+        if isinstance(kept, str) and _ITEMS_DROP_MARKER.fullmatch(kept):
+            return False
+        if isinstance(source, dict):
+            return isinstance(kept, dict) and kept.keys() == source.keys()
+        if isinstance(source, list):
+            return isinstance(kept, (list, str))
+        return isinstance(source, str) and isinstance(kept, str)
+
+    @staticmethod
+    def _constants_fit(constants: dict[str, Any], source: list[Any]) -> bool:
+        """Whether `constants` could have been factored out of `source`, by
+        Rust's own rule (`analyzer.rs`): every object row holds one string form
+        of the field (a missing key and null both read ``None``), and the
+        constant is the first non-null value. A row with a different value of
+        the same form (null next to ``"None"``) is simply left unstripped."""
+        rows = [row for row in source if isinstance(row, dict)]
+
+        def form(v: Any) -> str:
+            if isinstance(v, str):
+                return v
+            if v is None or isinstance(v, bool):
+                return str(v)
+            # shortcut: a float in exponent form may spell differently than
+            # serde does; only matters for such a float used as a constant
+            return json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+        for k, v in constants.items():
+            first = next((row[k] for row in rows if row.get(k) is not None), None)
+            if first is None or SmartCrusher._canon(first) != SmartCrusher._canon(v):
+                return False
+            if {form(row.get(k)) for row in rows} != {form(v)}:
+                return False
+        return True
+
+    def _restore_protected_in_source_order(
+        self, source: list[Any], kept: list[Any]
+    ) -> list[Any] | None:
+        """`kept` with every protected `source` row present verbatim, once,
+        at its source position; `None` when positions cannot be established.
+
+        Rust emits exactly two shapes, told apart by its own metadata entries
+        and never by what a row looks like:
+
+        * Positional: no metadata entry and one entry per source row. Slot
+          ``i`` is Rust's rewrite of source row ``i`` (see
+          `_is_positional_rewrite`), so a protected row is swapped back in
+          its slot, whatever Rust did to its neighbours.
+        * Row-drop: a subsequence of the source rows, behind a leading
+          `_constant_fields` entry when constants were factored out and
+          before a trailing drop sentinel (or alone, with markers off). A
+          dropped protected row goes back between its retained neighbours.
+
+        An edge entry is metadata only when it is exactly what Rust writes
+        (`_is_rust_constants_sentinel`, `_is_rust_drop_sentinel`; a leading
+        one also needs three or more entries, since Rust factors constants
+        only out of two or more kept rows, and only constants its analyzer
+        would pick, `_constants_fit`) and does not equal the source row at that
+        edge. A row that merely carries such a key is payload. When
+        an edge entry could be either, both readings are tried: they must
+        place the rows identically, else `None`. `None` is also the answer
+        for reordered rows, an entry no rewrite can produce, and a
+        subsequence that can be laid over the source in two ways that place a
+        protected row differently. The caller keeps the input, so a protected
+        row is never moved, duplicated or lost.
+        """
+        wanted = {i for i, row in enumerate(source) if self._row_matches_protected(row)}
+        if not wanted:
+            return kept
+        canon_source = [self._canon(row) for row in source]
+
+        lead_reads: list[Any] = [None]
+        if (
+            len(kept) >= 3
+            and _is_rust_constants_sentinel(kept[0])
+            and self._canon(kept[0]) != canon_source[0]
+            and self._constants_fit(kept[0]["_constant_fields"], source)
+        ):
+            lead_reads.append(kept[0])
+        tail_reads: list[Any] = [None]
+        if kept and _is_rust_drop_sentinel(kept[-1]) and self._canon(kept[-1]) != canon_source[-1]:
+            tail_reads.append(kept[-1])
+
+        placements = []
+        for lead in lead_reads:
+            for tail in tail_reads:
+                body = kept[(lead is not None) : len(kept) - (tail is not None)]
+                placed = self._place_protected(source, canon_source, wanted, body, lead, tail)
+                if placed is not None:
+                    placements.append(placed)
+        if not placements:
+            return None
+        shape = [self._canon(r) for r in placements[0]]
+        if any([self._canon(r) for r in other] != shape for other in placements[1:]):
+            return None
+        return placements[0]
+
+    def _place_protected(
+        self,
+        source: list[Any],
+        canon_source: list[str],
+        wanted: set[int],
+        body: list[Any],
+        lead: Any,
+        tail: Any,
+    ) -> list[Any] | None:
+        """One reading of `_restore_protected_in_source_order`: `body` is the
+        kept rows between `lead` and `tail` (either may be `None`)."""
+        if lead is None and tail is None and len(body) == len(source):
+            if not all(
+                self._is_positional_rewrite(k, s) for k, s in zip(body, source, strict=True)
+            ):
+                return None
+            return [source[i] if i in wanted else k for i, k in enumerate(body)]
+
+        if len(body) > len(source):
+            return None
+        match_source = canon_source
+        if lead is not None:
+            # Factored rows lost the constant keys; strip the source the same way.
+            constants = {k: self._canon(v) for k, v in lead["_constant_fields"].items()}
+            match_source = [
+                self._canon(
+                    {k: v for k, v in row.items() if constants.get(k) != self._canon(v)}
+                    if isinstance(row, dict)
+                    else row
+                )
+                for row in source
+            ]
+        canon_body = [self._canon(row) for row in body]
+        at: dict[str, list[int]] = {}
+        for i, c in enumerate(match_source):
+            at.setdefault(c, []).append(i)
+
+        def lay(backward: bool) -> list[Any] | None:
+            """Lay the retained rows over the source, earliest or latest match first."""
+            slots: list[int] = []
+            bound = len(source) if backward else -1
+            for c in reversed(canon_body) if backward else canon_body:
+                hits = at.get(c, [])
+                j = (
+                    bisect.bisect_left(hits, bound) - 1
+                    if backward
+                    else bisect.bisect_right(hits, bound)
+                )
+                if not 0 <= j < len(hits):
+                    return None
+                bound = hits[j]
+                slots.append(bound)
+            slots.sort()
+            placed = dict(zip(slots, body, strict=True))
+            placed.update({i: source[i] for i in wanted})
+            rows = [placed[i] for i in sorted(placed)]
+            return [
+                *([lead] if lead is not None else []),
+                *rows,
+                *([tail] if tail is not None else []),
+            ]
+
+        first, last = lay(False), lay(True)
+        if first is None or last is None:
+            return None
+        if [self._canon(r) for r in first] != [self._canon(r) for r in last]:
+            return None
+        return first
+
+    @staticmethod
+    def _log_positions_unknown(source_rows: int, kept_rows: int) -> None:
+        """Debug line for the fail-closed fork: counts only, never row text."""
+        logger.debug(
+            "SmartCrusher audit_safe: could not place %d kept row(s) against %d source row(s); "
+            "keeping the input uncompressed.",
+            kept_rows,
+            source_rows,
+        )
+
     def _apply_audit_safe_protection(
         self,
         protected: list[Any],
@@ -685,9 +930,23 @@ class SmartCrusher(Transform):
         except (json.JSONDecodeError, ValueError):
             kept = []
 
-        before_count = len(kept)
+        before = kept
+        source = self._source_rows(original_items_json)
+        if source is not None:
+            restored = self._restore_protected_in_source_order(source, kept)
+            if restored is None:
+                self._log_positions_unknown(len(source), len(kept))
+                return {
+                    "items": original_items_json,
+                    "ccr_hash": None,
+                    "dropped_summary": "",
+                    "strategy_info": "audit_safe:fail_closed",
+                    "compacted": None,
+                    "compaction_kind": None,
+                }
+            kept = restored
         kept, lost = self._splice_missing_protected(protected, kept)
-        if len(kept) != before_count:
+        if kept != before:
             # Only reserialize when something was actually spliced in —
             # an unmodified `kept` stays byte-identical to Rust's output.
             # ensure_ascii=False matches serde_json (which never escapes
@@ -746,12 +1005,18 @@ class SmartCrusher(Transform):
             parsed = None
 
         if isinstance(parsed, list):
-            kept, lost = self._splice_missing_protected(protected, parsed)
+            kept = parsed
+            source = self._source_rows(original_content)
+            if source is not None:
+                restored = self._restore_protected_in_source_order(source, kept)
+                if restored is None:
+                    self._log_positions_unknown(len(source), len(kept))
+                    return original_content, False, "audit_safe:fail_closed"
+                kept = restored
+            kept, lost = self._splice_missing_protected(protected, kept)
             # Only reserialize when something was actually spliced in —
             # see the matching comment in `_apply_audit_safe_protection`.
-            candidate = (
-                json.dumps(kept, ensure_ascii=False) if len(kept) != len(parsed) else crushed
-            )
+            candidate = json.dumps(kept, ensure_ascii=False) if kept != parsed else crushed
         else:
             lost = sum(
                 max(0, len(p.findall(original_content)) - len(p.findall(crushed)))
