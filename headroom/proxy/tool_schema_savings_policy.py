@@ -535,23 +535,6 @@ def net_hook_tool_saving(
     return max(0, raw)
 
 
-def debit_system_credit(tags: object, cost: int) -> int:
-    """Take ``cost`` proxy-added system tokens (output steering) off the hooks'
-    system-prompt credit and their ledger rows; return what was taken.
-
-    The credit is the hooks' cut measured before the proxy appended its own
-    block, so the headline must not keep the part the proxy sent back.
-    """
-    if not isinstance(tags, dict):
-        return 0
-    credit = max(0, int(tags.get(TURN_HOOK_SYSTEM_SAVED_TAG, 0) or 0))
-    take = min(max(0, int(cost or 0)), credit)
-    if take:
-        tags[TURN_HOOK_SYSTEM_SAVED_TAG] = credit - take
-        _debit_hook_rows(tags, take)
-    return take
-
-
 def _deferral_credit(tags: dict[str, Any]) -> int:
     """The tool-search deferral credit on ``tags``, 0 when absent or unreadable."""
     try:

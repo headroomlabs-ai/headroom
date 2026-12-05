@@ -220,3 +220,58 @@ def test_steering_appended_to_a_hooked_system_prompt_is_netted_from_its_credit(
     assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
     (entry,) = from_tags(outcome.tags)
     assert entry["tokens"] == expected
+
+
+class _TrimSystemDropTools:
+    name = savings_source = "trim_all"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.system = [
+            {**block, "text": _STYLE[: -3 * len("Follow the house style guide in every answer. ")]}
+            for block in ctx.system
+        ]
+        ctx.tools = []
+
+
+def test_steering_beyond_the_system_cut_comes_off_the_tool_saving(
+    make_headroom_client, outcome_spy, monkeypatch
+) -> None:
+    """A hook trims the system prompt by less than the steering block adds and
+    removes the tools: the excess steering is netted from the tool saving too,
+    so the headline is the original request minus the forwarded one."""
+    from headroom.proxy.tool_schema_savings_policy import headline_tokens_saved
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    monkeypatch.delenv("HEADROOM_VERBOSITY_LEVEL", raising=False)
+    register_turn_hook(_TrimSystemDropTools())
+    client = make_headroom_client(optimize=False)
+    outcomes = outcome_spy(client)
+    system = [{"type": "text", "text": _STYLE}]
+    body = {
+        "model": "claude-sonnet-4-5",
+        "system": system,
+        "tools": [dict(_ADDED_TOOL)],
+        "messages": [{"role": "user", "content": "hi"}],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    resp = compress(client, body)
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    forwarded = out["body"]["system"]
+    assert len(forwarded) > 1, "the steering block was not appended"
+    tok = get_tokenizer("claude-sonnet-4-5")
+    count = tok.count_messages
+    original = count([{"role": "system", "content": system}])
+    sent = count([{"role": "system", "content": forwarded}])
+    trimmed = count([{"role": "system", "content": forwarded[:1]}])
+    assert sent > original, "steering must exceed the hook's system cut"
+    tools = tok.count_text(json.dumps([_ADDED_TOOL], default=str))
+    expected = tools + original - sent
+    assert 0 < expected < tools
+    outcome = outcomes[-1]
+    assert headline_tokens_saved(outcome.tokens_saved, outcome.tags) == expected
+    assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
+    assert trimmed < original

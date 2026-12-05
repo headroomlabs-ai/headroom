@@ -50,7 +50,6 @@ from headroom.proxy.gateway_turn import (
     shape_gateway_body,
 )
 from headroom.proxy.outcome import RequestOutcome
-from headroom.proxy.tool_schema_savings_policy import debit_system_credit
 from headroom.proxy.turn_hooks import count_system_tokens
 
 log = logging.getLogger(__name__)
@@ -247,6 +246,7 @@ class GatewayTurn:
                 self._fields["body"].pop("system", None)
             else:
                 self._fields["body"]["system"] = result.system
+        steering_tokens = 0
         if not self.native_shape:
             system_before_shaping = self._fields["body"].get("system")
             shape_gateway_body(
@@ -257,7 +257,7 @@ class GatewayTurn:
                 input_tokens=tokens_before,
                 transforms=transforms,
             )
-            self._net_steering_from_system_credit(system_before_shaping)
+            steering_tokens = self._steering_tokens(system_before_shaping)
         if not (self.responses_shape or self.native_shape) and "anthropic" in (
             self.provider,
             provider_for_model(self.model_name),
@@ -293,25 +293,31 @@ class GatewayTurn:
             fields=self._fields,
             transforms=transforms,
             messages=self._fields["body"].get("messages", messages),
+            proxy_cost_tokens=steering_tokens,
         )
 
-    def _net_steering_from_system_credit(self, system_before: Any) -> None:
-        """A hook's system-prompt credit was booked before the steering block
-        was appended to that prompt: take the block's tokens back off it."""
+    def _steering_tokens(self, system_before: Any) -> int:
+        """Tokens output steering added to a system prompt a hook rewrote.
+
+        Its savings were settled before the steering block was appended to
+        that prompt, so the handler takes the block's tokens back off them."""
         system_after = self._fields["body"].get("system") if self._fields else None
+        transformer = self._transformer
+        result = transformer.result if transformer is not None else None
         if (
             self.provider != "anthropic"
-            or self._transformer is None
-            or self._transformer.system_tokens_before <= self._transformer.system_tokens_after
+            or transformer is None
+            or result is None
+            or transformer.system_tokens_before <= transformer.system_tokens_after
             or system_after is system_before
         ):
-            return
-        result = self._transformer.result
-        count = result.ctx.count_messages if result is not None and result.ctx else None
+            return 0
+        count = result.ctx.count_messages if result.ctx else None
         before = count_system_tokens(count, system_before)
         after = count_system_tokens(count, system_after)
-        if before is not None and after is not None:
-            debit_system_credit(self.tags, after - before)
+        if before is None or after is None:
+            return 0
+        return max(0, after - before)
 
     def commit(
         self,

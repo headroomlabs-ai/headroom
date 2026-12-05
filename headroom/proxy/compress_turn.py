@@ -66,6 +66,10 @@ class FinishedTurn:
     transforms: list[str] = field(default_factory=list)
     #: The messages to return; ``None`` keeps the handler's.
     messages: list[dict[str, Any]] | None = None
+    #: Tokens the turn added to the forwarded request after the handler settled
+    #: ``tokens_saved`` (a gateway's output steering). The handler nets them
+    #: from the saving, as it does a retrieve tool the proxy declared.
+    proxy_cost_tokens: int = 0
 
 
 @runtime_checkable

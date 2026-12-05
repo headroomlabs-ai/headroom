@@ -12223,6 +12223,14 @@ class OpenAIHandlerMixin:
                 _transforms_applied = list(_finished.transforms)
                 if _finished.messages is not None:
                     final_messages = _finished.messages
+                if _finished.proxy_cost_tokens:
+                    # Added after the saving was settled: net it the same way.
+                    tokens_saved = net_hook_tool_saving(
+                        tokens_saved - _finished.proxy_cost_tokens,
+                        tags,
+                        _hook_tool_saved,
+                        proxy_cost=_finished.proxy_cost_tokens,
+                    )
             _outcome = RequestOutcome(
                 request_id=(
                     await self._next_request_id()
