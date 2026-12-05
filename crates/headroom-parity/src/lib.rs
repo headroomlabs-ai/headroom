@@ -786,6 +786,9 @@ impl TransformComparator for CodeCompressorComparator {
                 .unwrap_or(defaults.ccr_ttl),
         };
 
+        // The process-wide syntax breaker would make results depend on
+        // fixture order; the recorder runs with it off too.
+        std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
         let compressor = CodeAwareCompressor::new(cfg);
         let result = compressor.compress(content);
 
