@@ -3280,6 +3280,24 @@ def _reversibility_gated(gated: bool) -> Iterator[None]:
         _REVERSIBILITY_GATED.reset(token)
 
 
+#: True while ``compress()`` runs for a block admitted below the lossy
+#: ``min_chars`` floor only because it has a lossless fold. The floor guards
+#: the lossy compressors, so STAGE 0 then ships the fold, however weak, instead
+#: of letting the lossy compressor compete with it. Set with
+#: :func:`_below_lossy_floor`.
+_BELOW_LOSSY_FLOOR: ContextVar[bool] = ContextVar("headroom_below_lossy_floor", default=False)
+
+
+@contextmanager
+def _below_lossy_floor(below: bool) -> Iterator[None]:
+    """Mark the ``compress()`` calls inside as below the lossy size floor."""
+    token = _BELOW_LOSSY_FLOOR.set(below)
+    try:
+        yield
+    finally:
+        _BELOW_LOSSY_FLOOR.reset(token)
+
+
 # Monotonic counter so each ContentRouter instance gets a uniquely named
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
@@ -5273,7 +5291,9 @@ class ContentRouter(Transform):
             # Except a search fold of rows with clocks (git blame, Java logs,
             # `ts=14:10:10`): it is what keeps those records out of the search
             # and log compressors, which drop them, so it ships however weak
-            # it is (#5041).
+            # it is (#5041). And except a block admitted below the lossy
+            # min_chars floor only for its fold: the floor keeps the lossy
+            # compressor off it.
             clock_rows = (
                 strategy in (CompressionStrategy.SEARCH, CompressionStrategy.LOG)
                 and _ll_label == "lossless_search"
@@ -5282,6 +5302,7 @@ class ContentRouter(Transform):
             if (
                 not _fold_is_final
                 and not clock_rows
+                and not _BELOW_LOSSY_FLOOR.get()
                 and len(_ll_content) > _LOSSLESS_TARGET_RATIO * len(content)
             ):
                 lossy = self._apply_strategy_to_content(
@@ -9197,6 +9218,7 @@ class ContentRouter(Transform):
                         details_prefix="tool",
                         enforce_reversibility=True,
                         compression_store=compression_store,
+                        below_lossy_floor=len(tool_text) <= min_chars,
                     )
                     if compressed_content is not None:
                         new_blocks.append(
@@ -9327,6 +9349,7 @@ class ContentRouter(Transform):
                         details_prefix="text",
                         enforce_reversibility=enforce_reversibility,
                         compression_store=compression_store,
+                        below_lossy_floor=len(text_content) <= min_chars,
                     )
                     if compressed_content is not None:
                         new_blocks.append({**block, "text": compressed_content})
@@ -9360,6 +9383,7 @@ class ContentRouter(Transform):
         details_prefix: str,
         enforce_reversibility: bool = False,
         compression_store: Any = None,
+        below_lossy_floor: bool = False,
     ) -> tuple[str | None, bool]:
         """Apply two-tier cache lookup + compression to a single content string.
 
@@ -9380,6 +9404,9 @@ class ContentRouter(Transform):
             compressed_details: Optional list mutated with compression details.
             strategy_label: Transform label prefix (e.g. ``"tool_result"``).
             details_prefix: Compressed-details prefix (e.g. ``"tool"``).
+            below_lossy_floor: The block is admitted below the lossy
+                ``min_chars`` floor only for its lossless fold, so the fold
+                ships without a lossy compressor competing with it.
 
         Returns:
             Tuple of ``(compressed_content_or_None, was_compressed)``.
@@ -9473,7 +9500,7 @@ class ContentRouter(Transform):
             getattr(_blk_ccr_store, "write_seq", None) if _blk_ccr_store is not None else None
         )
         t0 = time.perf_counter()
-        with _reversibility_gated(enforce_reversibility):
+        with _reversibility_gated(enforce_reversibility), _below_lossy_floor(below_lossy_floor):
             result = self.compress(content, context=context, bias=bias)
         _blk_store_wrote = (
             _blk_write_seq_before is not None

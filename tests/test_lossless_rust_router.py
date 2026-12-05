@@ -544,3 +544,50 @@ def test_structural_diff_keeps_its_bytes_under_a_non_diff_strategy(monkeypatch, 
     )
     assert (out, chain) == (folded, [label])
     assert calls == []
+
+
+# A non-shell tool result well below the lossy size floor, admitted only because
+# its trailing blank lines fold losslessly; the fold keeps most of its bytes.
+SMALL_WEAK_FOLD = "status: ok\nindexed 42 files in 0.8s\nwarnings: none\n" + "\n" * 30
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_weak_fold_below_the_size_floor_ships_without_a_lossy_pass(
+    monkeypatch, tokenizer, ccr: bool
+) -> None:
+    # The size floor keeps the lossy compressor off small blocks; the lossless
+    # bypass must not let it back in through the weak-fold competition.
+    from headroom.transforms.content_router import CompressionStrategy
+
+    config = ContentRouterConfig(lossless_then_lossy=False)
+    config.ccr_enabled = config.ccr_inject_marker = ccr
+    router = ContentRouter(config)
+    folded, label = router._lossless_first(SMALL_WEAK_FOLD, CompressionStrategy.TEXT)
+    assert label is not None
+    assert len(SMALL_WEAK_FOLD) <= config.min_chars_for_block_compression
+    assert len(folded) > len(SMALL_WEAK_FOLD) / 2  # a weak fold
+
+    lossy_calls: list[str] = []
+    apply_strategy = router._apply_strategy_to_content
+
+    def stub_lossy(content, strategy, *args, **kwargs):
+        if kwargs.get("_lossless_stage") is False:
+            lossy_calls.append(content)
+            return "status ok\n", 3, ["kompress"], False
+        return apply_strategy(content, strategy, *args, **kwargs)
+
+    monkeypatch.setattr(router, "_apply_strategy_to_content", stub_lossy)
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "index_repo", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": SMALL_WEAK_FOLD}],
+        },
+    ]
+    result = router.apply(messages, tokenizer, compress_user_messages=True)
+
+    assert result.messages[1]["content"][0]["content"] == folded
+    assert lossy_calls == []
