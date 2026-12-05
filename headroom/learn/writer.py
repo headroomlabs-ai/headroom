@@ -36,15 +36,30 @@ _MARKER_END = "<!-- headroom:learn:end -->"
 # fence, as CommonMark specifies. Group 1 is the number of an ordered item.
 _LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|(\d{1,9})[.)]) {1,4}(?=\S)")
 _ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+# A thematic break interrupts a paragraph. A setext underline only ends one: with no
+# paragraph before it, or on a lazy continuation line, it is plain text.
+_THEMATIC = re.compile(r"^ {0,3}([-*_])(?: *\1){2,} *$")
+_SETEXT = re.compile(r"^ {0,3}(?:=+|-+) *$")
 
 
 class _FenceTracker:
     """Track Markdown code fences line by line (CommonMark, tabs counted to 4 columns).
 
     ``fence`` is the open fence's run (e.g. ``"```"``), prefixed by the list item's
-    content indent when it opened on a list item, or None. ``paragraph`` is whether
-    the previous line was paragraph text: a numbered item can interrupt a paragraph
-    only when it starts at 1, so "2. ```sh" after prose is not a list item.
+    content indent when it opened on a list item, or None. ``text`` is whether the
+    previous line is paragraph text. A numbered item that does not start at 1 cannot
+    interrupt a paragraph ("2. ```sh" after prose is not a list item), but it can
+    follow the paragraph of a list item, a heading, a setext underline or a blank line.
+
+    ``closer`` is the line that closes the open fence: the run at the opener's own
+    indent, which closes it at the top level and inside a list item alike.
+
+    ``lenient`` is a second reading of the same lines that ignores the paragraph rule
+    and, when the opener sits on a continuation line of a list item (its content
+    indent is unknown), accepts a closing fence at any indent and ends the fence at
+    an unindented line. ``wary`` is a third reading that does not take a fence on the
+    first line of an indented (possibly nested) list item as an opener. Readings that
+    disagree mean the text is ambiguous, see ``_close_open_fence``.
 
     shortcut: only fences at the top level or on a list item's first line (content
     indent up to 3 columns) are tracked. Blockquotes, nested lists and continuation
@@ -52,28 +67,48 @@ class _FenceTracker:
     closed; upgrade if recommendations start carrying them.
     """
 
-    def __init__(self, after_paragraph: bool = False) -> None:
+    def __init__(
+        self, after_paragraph: bool = False, lenient: bool = False, wary: bool = False
+    ) -> None:
         self.fence: str | None = None
-        self.paragraph = after_paragraph
+        self.closer = ""
+        self.lines = self.opened = 0  # lines seen, and the line that opened the open fence
+        self.loose = 0  # indent of a fence that may sit in a list item of unknown content indent
+        self.text = after_paragraph
+        self.lenient = lenient
+        self.wary = wary
+        self.item_pad = 0  # content indent of the list item the lines are in, else 0
+        self.listy = False  # a list item, of any depth, may still enclose the lines
 
     def advance(self, line: str) -> bool:
         """Consume one line; return whether it is a fence delimiter."""
+        self.lines += 1
         bare = line.rstrip().expandtabs(4)
+        indent = len(bare) - len(bare.lstrip(" "))
         fence, pad = self.fence, 0
         if fence is not None:
             pad = len(fence) - len(fence.lstrip(" "))
-            if pad and bare and len(bare) - len(bare.lstrip(" ")) < pad:
+            if bare and (indent < pad or (self.lenient and indent < self.loose)):
                 fence, pad = None, 0  # dedent ends the list item, and its fence with it
         item = None
         if fence is None and (m := _LIST_MARKER.match(bare)) is not None:
             number = m.group(1)
-            if not (self.paragraph and number is not None and int(number) != 1):
+            if _THEMATIC.match(bare) is None and not (
+                self.text
+                and not self.item_pad
+                and number is not None
+                and int(number) != 1
+                and not self.lenient
+            ):
                 item = m
-                if bare.startswith(("```", "~~~"), m.end()):
+                if bare.startswith(("```", "~~~"), m.end()) and not (self.wary and indent):
                     pad = m.end()
         rest = bare[pad:]
         stripped = rest.lstrip(" ")
-        delimiter = len(rest) - len(stripped) <= 3 and stripped[:3] in ("```", "~~~")
+        lead = len(rest) - len(stripped)
+        delimiter = stripped[:3] in ("```", "~~~") and (
+            lead <= 3 or (self.lenient and fence is not None and self.loose)
+        )
         if delimiter:
             n = len(stripped) - len(stripped.lstrip(stripped[0]))
             if fence is None:
@@ -82,18 +117,35 @@ class _FenceTracker:
                     delimiter = False
                 else:
                     fence = " " * pad + stripped[0] * n
+                    self.closer = " " * (pad + lead) + stripped[0] * n
+                    self.opened = self.lines
+                    self.loose = indent if item is None and self.listy else 0
             else:
                 bare_fence = fence.lstrip(" ")
                 if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
                     fence = None
-        self.fence = fence
-        self.paragraph = (
+        block = bool(
+            _ATX_HEADING.match(bare) or _THEMATIC.match(bare) or (self.text and _SETEXT.match(bare))
+        )
+        if item is not None:
+            self.item_pad = item.end()
+            self.listy = True
+        elif (
+            bare
+            and indent < max(self.item_pad, 1)
+            and (not self.text or delimiter or _ATX_HEADING.match(bare) or _THEMATIC.match(bare))
+        ):
+            # only paragraph text can lazily continue a list item
+            self.item_pad = 0
+            self.listy = self.listy and indent > 0
+        self.text = (
             fence is None
             and not delimiter
-            and item is None
             and bool(bare)
-            and _ATX_HEADING.match(bare) is None
+            and not block
+            and (item is not None or indent < 4 or self.text)  # 4+ columns after none: code
         )
+        self.fence = fence
         return delimiter
 
 
@@ -104,11 +156,27 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     ``_find_managed_block`` inside a code block up to the end marker, so the
     block would not be found and every apply would append another one.
     ``after_paragraph`` says the line before *text* in the file is paragraph text.
+
+    Never closes on a doubtful line: the text is read three ways (see ``_FenceTracker``)
+    and a fence is appended only when every reading ends inside the same open fence,
+    the one opened on the same line. A line that only one reading takes as an opener,
+    such as a numbered item that may or may not continue a paragraph, leaves the text
+    as it is: at worst a truly unclosed fence in an odd document stays open, but a
+    balanced body never gains a stray fence line.
     """
-    tracker = _FenceTracker(after_paragraph)
+    readings = [
+        _FenceTracker(after_paragraph),
+        _FenceTracker(after_paragraph, lenient=True),
+        _FenceTracker(after_paragraph, wary=True),
+    ]
     for line in text.splitlines():
-        tracker.advance(line)
-    return text if tracker.fence is None else f"{text}\n{tracker.fence}"
+        for reading in readings:
+            reading.advance(line)
+    if any(r.fence is None for r in readings):
+        return text
+    if len({(r.opened, r.closer) for r in readings}) != 1:
+        return text  # the readings open different fences
+    return f"{text}\n{readings[0].closer}"
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:

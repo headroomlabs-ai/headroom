@@ -1,5 +1,6 @@
 """Tests for recommendation writer — marker-based file updates."""
 
+import random
 import subprocess
 from pathlib import Path
 
@@ -35,10 +36,92 @@ def _project(tmp_path: Path) -> ProjectInfo:
     )
 
 
-def _rec(target: RecommendationTarget, section: str, content: str) -> Recommendation:
+def _rec(
+    target: RecommendationTarget, section: str, content: str, saved: int = 0
+) -> Recommendation:
     return Recommendation(
-        target=target, section=section, content=content, confidence=0.8, evidence_count=5
+        target=target,
+        section=section,
+        content=content,
+        confidence=0.8,
+        evidence_count=5,
+        estimated_tokens_saved=saved,
     )
+
+
+# Balanced fenced blocks, as lines. A numbered opener other than "1." is a list item only
+# when no paragraph is open, so the generator swaps it for "1." after prose.
+_FENCED_BLOCKS = [
+    ["```sh", "uv run x", "```"],
+    ["~~~", "uv run x", "~~~"],
+    ["````md", "```", "x", "````"],
+    ["- ```sh", "  uv run x", "  ```"],
+    ["- ```sh", "\tuv run x", "  ```"],
+    ["* ~~~", "  uv run x", "  ~~~"],
+    ["1. ```sh", "   uv run x", "   ```"],
+    ["2. ```sh", "   uv run x", "   ```"],
+]
+# An unclosed fence and the line that closes it.
+_OPEN_FENCES = [
+    (["```sh", "uv run x"], "```"),
+    (["~~~", "uv run x"], "~~~"),
+    (["- ```sh", "  uv run x"], "  ```"),
+    (["1. ```sh", "   uv run x"], "   ```"),
+    (["2. ```sh", "   uv run x"], "   ```"),
+]
+
+
+def _markdown_body(rng: random.Random, saved: bool, unclosed: bool) -> tuple[str, str]:
+    """Build a small Markdown body from a grammar; return it and the closer it needs.
+
+    The grammar only puts a fence where CommonMark reads it as one (checked once against
+    a CommonMark parser), so a balanced body has no open fence and an unclosed one has
+    exactly one, at its end. ``saved`` says a paragraph (the savings line) precedes it.
+    """
+    lines: list[str] = []
+    para = saved  # a paragraph is open: a numbered item other than "1." would be prose
+    in_list = False
+
+    def open_item(first: str) -> str:
+        return "1." + first[2:] if para and first.startswith("2.") else first
+
+    for _ in range(rng.randint(1, 7)):
+        kind = rng.choice(
+            ["prose", "inline", "bullet", "ordered", "lazy", "setext", "atx", "fence", "blank"]
+        )
+        blank = lines[-1:] == [""]
+        if kind in ("prose", "inline"):
+            lines.append("Plain text." if kind == "prose" else "```Use `uv` for deps.```")
+            lazy = in_list and not blank  # continues the paragraph of the last list item
+            para, in_list = not lazy, lazy
+        elif kind in ("bullet", "ordered"):
+            number = "1" if para else rng.choice("12")
+            lines.append("- first" if kind == "bullet" else f"{number}. first")
+            if rng.random() < 0.5:
+                lines.append("   continuation")
+            para, in_list = False, True
+        elif kind == "lazy" and in_list and not blank:
+            lines.append("lazy text")
+        elif kind == "setext":
+            lines += ["", "Heading", rng.choice(["=======", "-------"])]
+            para, in_list = False, False
+        elif kind == "atx":
+            lines.append("## Title")
+            para, in_list = False, False
+        elif kind == "fence":
+            choice = rng.choice(_FENCED_BLOCKS)
+            lines += [open_item(choice[0]), *choice[1:]]
+            para = False
+            in_list = False  # after a fence the next line is no lazy continuation
+        elif kind == "blank":
+            lines.append("")
+            para = False
+
+    closing = ""
+    if unclosed:
+        tail, closing = rng.choice(_OPEN_FENCES)
+        lines += [open_item(tail[0]), *tail[1:]]
+    return "\n".join(lines), closing
 
 
 class TestClaudeCodeWriter:
@@ -551,6 +634,101 @@ class TestClaudeCodeWriter:
     def test_numbered_item_interrupts_a_paragraph_only_at_one(self, text, after_paragraph, closed):
         """The fence is closed only where Markdown reads it as open."""
         assert (_close_open_fence(text, after_paragraph) != text) is closed
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # a continuation line is part of the item, so "2." is its sibling, not prose
+            "1. first\n   continuation\n2. ```sh\n   uv run x\n   ```",
+            # a setext underline ends the paragraph
+            "Heading\n=======\n2. ```sh\n   uv run x\n   ```",
+            "Heading\n-------\n2. ```sh\n   uv run x\n   ```",
+            "- first\nlazy text\n2. ```sh\n   uv run x\n   ```",
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_balanced_ordered_list_fence_body_is_unchanged(self, tmp_path, body, saved):
+        """No stray fence line lands before the next recommendation (exact body, not counts)."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+        assert f"\n{body}\n\n### Second\n- plain bullet" in final
+
+        applied = []
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, recommendations))
+            applied.append(context_file.read_text())
+        assert applied[0] == applied[1] == applied[2]
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[2]
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("1. first\n   continuation\n2. ```sh\n   uv run x", "   ```"),
+            ("Heading\n=======\n2. ```sh\n   uv run x", "   ```"),
+        ],
+    )
+    def test_unclosed_ordered_list_fence_is_closed_once(self, body, closing):
+        assert _close_open_fence(body) == f"{body}\n{closing}"
+        assert _close_open_fence(f"{body}\n{closing}") == f"{body}\n{closing}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "text\n2. ```sh\n   uv run x",  # prose: not a list item, so no fence at all
+            "1. a\n   ```sh\n   x\n    ```",  # a closer may sit one column deeper in an item
+            "- a\n  - ```sh\n    x",  # a nested list item: its content indent is not tracked
+        ],
+    )
+    def test_an_ambiguous_fence_is_never_closed(self, text):
+        """The readings disagree, so nothing is appended."""
+        assert _close_open_fence(text) == text
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_generated_balanced_bodies_are_never_changed(self, tmp_path, saved):
+        """Differential property: a balanced body is kept byte for byte, and stable on re-apply."""
+        for seed in range(250):
+            body, _ = _markdown_body(random.Random(seed), saved > 0, unclosed=False)
+            assert _close_open_fence(body, saved > 0) == body, (seed, body)
+            if seed % 5:
+                continue
+            context_file = tmp_path / f"{saved}-{seed}.md"
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            applied = []
+            for _ in range(3):
+                context_file.write_text(_merge_into_file(context_file, recommendations))
+                applied.append(context_file.read_text())
+            assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
+            assert applied[0] == applied[1] == applied[2], (seed, body)
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_generated_unclosed_bodies_are_closed_exactly_once(self, tmp_path, saved):
+        for seed in range(250):
+            body, closing = _markdown_body(random.Random(seed), saved > 0, unclosed=True)
+            closed = f"{body}\n{closing}"
+            assert _close_open_fence(body, saved > 0) == closed, (seed, body)
+            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            if seed % 5:
+                continue
+            context_file = tmp_path / f"{saved}-{seed}.md"
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            applied = []
+            for _ in range(3):
+                context_file.write_text(_merge_into_file(context_file, recommendations))
+                applied.append(context_file.read_text())
+            assert f"\n{closed}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
+            assert applied[0] == applied[1] == applied[2], (seed, body)
+            assert applied[2].count(_MARKER_START) == 1, (seed, body)
 
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
