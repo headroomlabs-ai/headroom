@@ -10,13 +10,16 @@ It supports multiple encodings:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import tempfile
 import threading
 from functools import lru_cache
 from typing import Any
 
-from headroom.offline import guard_egress
+from headroom.offline import OfflineEgressBlocked, guard_egress
+
 from .base import BaseTokenizer, TokenCountCache, coerce_countable_text
 
 logger = logging.getLogger(__name__)
@@ -104,6 +107,38 @@ MODEL_TO_ENCODING = {
 DEFAULT_ENCODING = "cl100k_base"
 
 
+def _needs_download(encoding_name: str) -> bool:
+    """True only when this vocab is a downloadable file that is not on disk.
+
+    Mirrors ``tiktoken.load.read_file_cached``: the cache file is named by the
+    sha1 of the blob URL, under TIKTOKEN_CACHE_DIR, DATA_GYM_CACHE_DIR or the
+    temp default, and an explicitly empty cache dir disables caching entirely.
+    Encodings with no blob URL (``o200k_harmony``, third-party plugins) load
+    from a local path, so they are never preempted. Guarding on anything less
+    exact makes a local vocabulary unusable offline (GH #4989).
+    """
+    try:
+        from tiktoken_ext.openai_public import ENCODING_CONSTRUCTORS
+    except ImportError:
+        return False
+    code = getattr(ENCODING_CONSTRUCTORS.get(encoding_name), "__code__", None)
+    urls = [c for c in getattr(code, "co_consts", ()) if isinstance(c, str) and "://" in c]
+    if not urls:
+        return False
+    if "TIKTOKEN_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["TIKTOKEN_CACHE_DIR"]
+    elif "DATA_GYM_CACHE_DIR" in os.environ:
+        cache_dir = os.environ["DATA_GYM_CACHE_DIR"]
+    else:
+        cache_dir = os.path.join(tempfile.gettempdir(), "data-gym-cache")
+    if cache_dir == "":
+        return True
+    return not all(
+        os.path.exists(os.path.join(cache_dir, hashlib.sha1(url.encode()).hexdigest()))
+        for url in urls
+    )
+
+
 @lru_cache(maxsize=8)
 def _get_encoding(encoding_name: str):
     """Get a tiktoken encoding, cached for performance.
@@ -124,7 +159,12 @@ def _get_encoding(encoding_name: str):
 
     def _load() -> None:
         try:
-            guard_egress("load tiktoken encoding", destination=f"tiktoken encoding {encoding_name}")
+            # Guard the download, not the load: a vocab already on disk loads
+            # with no network, and refusing it broke offline local vocabularies.
+            if _needs_download(encoding_name):
+                guard_egress(
+                    "load tiktoken encoding", destination=f"tiktoken encoding {encoding_name}"
+                )
             box["enc"] = tiktoken.get_encoding(encoding_name)
         except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
             box["err"] = exc
@@ -144,7 +184,15 @@ def _get_encoding(encoding_name: str):
         )
         raise TiktokenLoadError(f"tiktoken encoding {encoding_name!r} load timed out")
     if "err" in box:
-        raise box["err"]
+        err = box["err"]
+        if isinstance(err, OfflineEgressBlocked):
+            # Translate at the boundary that owns the degradation, the way the
+            # Kompress and embedding loaders do: callers know TiktokenLoadError
+            # and fall back to estimation, not an air-gap type they never saw.
+            raise TiktokenLoadError(
+                f"tiktoken encoding {encoding_name!r} is not cached and downloads are blocked offline"
+            ) from err
+        raise err
     return box["enc"]
 
 

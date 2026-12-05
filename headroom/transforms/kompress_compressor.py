@@ -1683,9 +1683,12 @@ def payload_tokens(text: str) -> int:
         try:
             import tiktoken
 
-            guard_egress("load tiktoken encoding", destination="tiktoken encoding cl100k_base")
+            from headroom.tokenizers.tiktoken_counter import _needs_download
+
+            if _needs_download("cl100k_base"):
+                guard_egress("load tiktoken encoding", destination="tiktoken encoding cl100k_base")
             _payload_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
+        except (Exception, OfflineEgressBlocked):
             _payload_encoder = False
     if _payload_encoder:
         try:
