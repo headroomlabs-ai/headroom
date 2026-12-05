@@ -3,11 +3,12 @@
     "chunk_words": 350,
     "device": "auto",
     "enable_ccr": false,
+    "min_input_words": 64,
     "model_id": "chopratejas/kompress-v2-base",
     "score_threshold": 0.5
   },
   "input": "only nine words here so it passes through cleanly",
-  "input_sha256": "96fbac155a26ca59e2f81c6fd1ac0e45c11ad41c87225ac73d881c652be18b60",
+  "input_sha256": "7c7f9eb634cd33738527141b442acc333db8e1863e11a12b7bc66577d0d8983a",
   "output": {
     "cache_key": null,
     "compressed": "only nine words here so it passes through cleanly",
@@ -17,6 +18,6 @@
     "original": "only nine words here so it passes through cleanly",
     "original_tokens": 9
   },
-  "recorded_at": "2026-06-18T23:18:19.224096+00:00",
+  "recorded_at": "2026-11-30T22:17:09.709588+00:00",
   "transform": "kompress"
 }
