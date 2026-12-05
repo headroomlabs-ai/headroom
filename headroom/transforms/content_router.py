@@ -2651,7 +2651,42 @@ class CompressionStrategy(Enum):
     TABULAR = "tabular"
     CONFIG = "config"
     MIXED = "mixed"
+    # A byte/data-lossless fold was the only thing that ran (see
+    # ``ContentRouter._lossless_first``); ``strategy_chain`` names the fold.
+    LOSSLESS = "lossless"
     PASSTHROUGH = "passthrough"
+
+
+# Strategies whose format-native lossless fold shares their name
+# (``lossless_<value>``); see ``ContentRouter._lossless_first``.
+_FOLD_NATIVE_STRATEGIES = frozenset(
+    {
+        CompressionStrategy.SEARCH,
+        CompressionStrategy.LOG,
+        CompressionStrategy.DIFF,
+        CompressionStrategy.CONFIG,
+    }
+)
+
+
+def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> CompressionStrategy:
+    """Name the strategy that actually ran, given the executed ``chain``.
+
+    ``requested`` is what content detection picked. The dispatch can return
+    before that compressor is ever reached (JSON minify, a lossless fold, the
+    lossless-mode passthrough), and metrics, the result cache and logs must not
+    credit a compressor that did not run (#5158). SEARCH/LOG/DIFF/CONFIG keep
+    their name for their own fold, which is that strategy's first stage.
+    """
+    if chain == [CompressionStrategy.JSON_MINIFIER.value]:
+        return CompressionStrategy.JSON_MINIFIER
+    if chain == [CompressionStrategy.PASSTHROUGH.value]:
+        return CompressionStrategy.PASSTHROUGH
+    if chain and all(step.startswith("lossless_") for step in chain):
+        if requested in _FOLD_NATIVE_STRATEGIES and chain == [f"lossless_{requested.value}"]:
+            return requested
+        return CompressionStrategy.LOSSLESS
+    return requested
 
 
 @dataclass
@@ -4294,8 +4329,7 @@ class ContentRouter(Transform):
                     bias=bias,
                 )
             )
-            if _section_chain == [CompressionStrategy.JSON_MINIFIER.value]:
-                strategy = CompressionStrategy.JSON_MINIFIER
+            strategy = _executed_strategy(strategy, _section_chain)
 
             if (
                 compressed_content != section.content
@@ -4381,8 +4415,10 @@ class ContentRouter(Transform):
         compressed, compressed_tokens, strategy_chain, reversible = self._apply_strategy_to_content(
             content, strategy, context, question=question, bias=bias
         )
-        if strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]:
-            strategy = CompressionStrategy.JSON_MINIFIER
+        # The routing decision keeps the detected content type; only the
+        # strategy is narrowed to what ran.
+        content_type = self._content_type_from_strategy(strategy)
+        strategy = _executed_strategy(strategy, strategy_chain)
 
         return RouterCompressionResult(
             compressed=compressed,
@@ -4392,7 +4428,7 @@ class ContentRouter(Transform):
             unrecoverable_sections=not reversible and "embedded_json" in strategy_chain,
             routing_log=[
                 RoutingDecision(
-                    content_type=self._content_type_from_strategy(strategy),
+                    content_type=content_type,
                     strategy=strategy,
                     original_tokens=original_tokens,
                     compressed_tokens=compressed_tokens,
