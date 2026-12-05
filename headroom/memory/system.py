@@ -375,14 +375,17 @@ class MemorySystem:
             }
 
         # Trust fields also reach storage through the caller's metadata, which the
-        # MCP path merges with its own validated fields. Validate the view search
-        # scores: Mem0's adapter unwraps an explicit `custom_metadata`, and flat
-        # keys win there, so mirror that order. Reject values that could not be
-        # scored once stored (non-finite half-life, out-of-range confidence)
-        # instead of writing a record the ranker then ignores.
+        # MCP path merges with its own validated fields. A backend whose search
+        # decodes an explicit `custom_metadata` (Mem0's adapter) scores trust given
+        # there, and flat keys win in that merge, so validate that view for those
+        # backends only; elsewhere `custom_metadata` is opaque caller metadata.
+        # Reject values that could not be scored once stored (non-finite
+        # half-life, out-of-range confidence) instead of writing a record the
+        # ranker then ignores.
         stamped = dict(metadata) if metadata else {}
         nested = stamped.get("custom_metadata")
-        effective = {**nested, **stamped} if isinstance(nested, dict) else stamped
+        unwraps = getattr(self._backend, "unwraps_custom_metadata_for_search", False)
+        effective = {**nested, **stamped} if unwraps and isinstance(nested, dict) else stamped
         try:
             trust_fields = trust_metadata_from_args(effective)
         except ValueError as e:

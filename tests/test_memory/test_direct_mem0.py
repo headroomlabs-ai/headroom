@@ -826,13 +826,25 @@ async def test_sdk_plain_edit_of_nested_confidence_through_real_mem0(
     adapter._backend._client = mem0_memory
     system = MemorySystem(adapter, user_id="bob")
 
-    saved = await system.handle_memory_save(
-        content="deploy target is staging",
-        importance=0.5,
-        metadata={"custom_metadata": {"confidence": confidence}},
-    )
+    if scored:
+        saved = await system.handle_memory_save(
+            content="deploy target is staging",
+            importance=0.5,
+            metadata={"custom_metadata": {"confidence": confidence}},
+        )
+        memory_id = saved["memory_id"]
+    else:
+        # A legacy record whose nested confidence is unusable: the save boundary
+        # rightly refuses it, so seed storage the way the old adapter did.
+        seeded = mem0_memory.add(
+            "deploy target is staging",
+            user_id="bob",
+            metadata={"importance": 0.5, "custom_metadata": {"confidence": confidence}},
+        )
+        memory_id = seeded["results"][0]["id"]
+
     edited = await system.handle_memory_update(
-        memory_id=saved["memory_id"], new_content="deploy target is production", reason="moved"
+        memory_id=memory_id, new_content="deploy target is production", reason="moved"
     )
     assert edited["success"] is True
     assert ("Trust reset" in edited["message"]) is scored

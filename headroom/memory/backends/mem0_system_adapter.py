@@ -126,6 +126,11 @@ class Mem0SystemAdapter:
         )
     """
 
+    # Search decodes caller metadata from ``custom_metadata``, so trust fields an
+    # SDK caller nests there are scored even though they never reach the top
+    # level. ``MemorySystem`` reads this to validate the view search actually sees.
+    unwraps_custom_metadata_for_search = True
+
     def __init__(self, config: Mem0Config | None = None) -> None:
         """Initialize the adapter.
 

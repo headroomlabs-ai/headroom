@@ -998,6 +998,16 @@ class MockBackend:
         return True
 
 
+class UnwrappingMockBackend(MockBackend):
+    """A backend whose search decodes caller metadata from ``custom_metadata``.
+
+    Mem0's adapter behaves this way, so trust nested there is scored; the plain
+    mock keeps ``custom_metadata`` opaque, as ``LocalBackend`` does.
+    """
+
+    unwraps_custom_metadata_for_search = True
+
+
 @pytest.fixture
 def mock_backend():
     """Create a mock backend for testing."""
@@ -2427,11 +2437,11 @@ class TestTrustMetadataStorageBoundary:
         ) == pytest.approx(0.4, abs=1e-9)
 
     @pytest.mark.asyncio
-    async def test_handle_memory_save_honors_a_nested_mem0_assertion(
-        self, memory_system, mock_backend
-    ):
+    async def test_handle_memory_save_honors_a_nested_mem0_assertion(self):
         """Mem0's adapter unwraps ``custom_metadata``, so a flat stamp would win."""
         asserted = "2026-05-01T00:00:00+00:00"
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
         result = await memory_system.handle_memory_save(
             content="Nested assertion fact",
             importance=0.5,
@@ -2443,7 +2453,7 @@ class TestTrustMetadataStorageBoundary:
         )
         assert result["success"] is True
 
-        stored = await mock_backend.get_memory(result["memory_id"])
+        stored = await backend.get_memory(result["memory_id"])
         assert "trust_asserted_at_utc" not in stored.metadata
         searched = _as_custom_metadata(dict(stored.metadata))
         assert searched["trust_asserted_at_utc"] == asserted
@@ -2452,15 +2462,15 @@ class TestTrustMetadataStorageBoundary:
         ) == pytest.approx(0.4, abs=1e-9)
 
     @pytest.mark.asyncio
-    async def test_handle_memory_save_validates_and_stamps_nested_only_trust(
-        self, memory_system, mock_backend
-    ):
+    async def test_handle_memory_save_validates_and_stamps_nested_only_trust(self):
         """Trust supplied only under ``custom_metadata`` is scored, so it is stamped.
 
         The adapter unwraps that mapping for search, so without an origin the
         nested half-life never decays and a nested confidence of 0.8 still
         scores 0.8 a week later. Unscorable nested values are rejected too.
         """
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
         result = await memory_system.handle_memory_save(
             content="Nested-only trust fact",
             importance=0.5,
@@ -2468,7 +2478,7 @@ class TestTrustMetadataStorageBoundary:
         )
         assert result["success"] is True
 
-        stored = await mock_backend.get_memory(result["memory_id"])
+        stored = await backend.get_memory(result["memory_id"])
         asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
         searched = _as_custom_metadata(dict(stored.metadata))
         assert searched["confidence"] == 0.8
@@ -2491,10 +2501,33 @@ class TestTrustMetadataStorageBoundary:
             assert "memory_id" not in rejected
 
     @pytest.mark.asyncio
-    async def test_handle_memory_save_nested_trust_leaves_flat_keys_in_charge(
+    async def test_handle_memory_save_keeps_opaque_custom_metadata(
         self, memory_system, mock_backend
     ):
+        """Backends that do not unwrap ``custom_metadata`` keep it untouched.
+
+        ``LocalBackend`` stores that mapping as ordinary caller metadata, so a
+        nested non-trust ``verification`` must save exactly as given and start
+        no trust stamping.
+        """
+        nested = {"verification": "passed"}
+        result = await memory_system.handle_memory_save(
+            content="Opaque metadata fact",
+            importance=0.5,
+            metadata={"custom_metadata": nested},
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored.metadata["custom_metadata"] == nested
+        assert "trust_asserted_at_utc" not in stored.metadata
+        assert "confidence" not in stored.metadata
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_nested_trust_leaves_flat_keys_in_charge(self):
         """Flat metadata wins over nested entries, as the adapter's merge does."""
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
         result = await memory_system.handle_memory_save(
             content="Flat precedence fact",
             importance=0.5,
@@ -2506,7 +2539,7 @@ class TestTrustMetadataStorageBoundary:
         )
         assert result["success"] is True
 
-        stored = await mock_backend.get_memory(result["memory_id"])
+        stored = await backend.get_memory(result["memory_id"])
         searched = _as_custom_metadata(dict(stored.metadata))
         assert searched["confidence"] == 0.6
         asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
