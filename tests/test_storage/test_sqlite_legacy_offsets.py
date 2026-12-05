@@ -2,6 +2,7 @@
 
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import PureWindowsPath
 
 import pytest
 
@@ -78,6 +79,17 @@ def test_rollback_missing_db_does_not_create_it(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         rollback_timestamps(db_path)
     assert not db_path.exists()
+
+
+def test_rollback_uri_keeps_windows_unc_authority_in_the_path():
+    from headroom.storage.sqlite_rollback import _sqlite_rw_uri
+
+    assert _sqlite_rw_uri(PureWindowsPath(r"\\fileserver\share\metrics #?.db")) == (
+        "file:////fileserver/share/metrics%20%23%3F.db?mode=rw"
+    )
+    assert _sqlite_rw_uri(PureWindowsPath(r"D:\metrics #?.db")) == (
+        "file:///D:/metrics%20%23%3F.db?mode=rw"
+    )
 
 
 def test_failed_rollback_restores_timestamp_and_marker(tmp_path):

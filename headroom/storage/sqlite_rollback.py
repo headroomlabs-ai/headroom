@@ -3,7 +3,15 @@
 import argparse
 import sqlite3
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
+
+
+def _sqlite_rw_uri(path: PurePath) -> str:
+    """Keep UNC hosts in the path: SQLite commonly rejects URI authorities."""
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://") :]
+    return uri + "?mode=rw"
 
 
 def rollback_timestamps(db_path: str | Path) -> int:
@@ -12,7 +20,7 @@ def rollback_timestamps(db_path: str | Path) -> int:
     All Headroom processes must be stopped and the database backed up first.
     The database must already exist and have been opened by the upgraded code.
     """
-    uri = Path(db_path).resolve().as_uri() + "?mode=rw"
+    uri = _sqlite_rw_uri(Path(db_path).resolve())
     conn = sqlite3.connect(uri, uri=True, isolation_level=None)
     try:
         conn.execute("BEGIN IMMEDIATE")
