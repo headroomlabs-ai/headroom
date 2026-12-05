@@ -1,7 +1,13 @@
 """Format-native, reversible lossless compaction for no-CCR proxy mode.
 
-Every helper here is pure stdlib and keeps its output *looking like its own
-type* — grep stays grep, logs stay logs, diffs stay diffs. No retrieval
+Every helper keeps its output *looking like its own type* — grep stays grep,
+logs stay logs, diffs stay diffs. The run collapse and the grep directory
+heading fold (with their inverses) run in Rust
+(``crates/headroom-core/src/transforms/pipeline/reformats``), byte-identical
+to the Python bodies they replaced for ASCII digits and whitespace. The grep
+file heading (with its ``clocks`` mode), the path-listing fold (with its
+``backslash`` mode), the block fold, the diff index strip and ``strip_ansi``
+are still Python. No retrieval
 marker (``<<ccr:…>>`` / ``Retrieve …``) is ever emitted, so the proxy needs
 no MCP retrieve round-trip to stay recoverable.
 
@@ -17,8 +23,10 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable
 from functools import partial
+from typing import cast
 
 __all__ = [
     "strip_ansi",
@@ -33,6 +41,10 @@ __all__ = [
     "search_dir_unheading",
     "diff_strip_index",
     "compact_lossless",
+    "rust_lossless_pass",
+    "terminal_cleanup",
+    "command_allows_cleanup",
+    "has_clock",
 ]
 
 from ..exceptions import CompressionError
@@ -40,8 +52,8 @@ from ..log_safety import describe_exception, safe_id
 
 logger = logging.getLogger(__name__)
 
-# ANSI CSI SGR (color/style) escape sequences: ESC [ ... m. Color is
-# non-semantic, so stripping it is a safe (one-way) lossless-of-meaning op.
+# ANSI CSI SGR (color/style) escape sequences: ESC [ ... m. Stripping them is
+# one-way, so no fold in this module does it (see ``terminal_cleanup``).
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 # syslog-style run-collapse marker. The count is captured for exact inversion.
@@ -102,6 +114,11 @@ _TIMESTAMP_ROW_RE = re.compile(
 # cut as on main.
 _CLOCK_HEADING_RE = re.compile(r"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[=\x22])$")
 _CLOCK_ROW_RE = re.compile(r"\d{1,2}:[0-5]\d:[0-5]\d(?!\d)")
+
+
+def has_clock(text: str) -> bool:
+    """True when ``text`` holds an ``H:MM:SS`` clock (see ``_CLOCK_ROW_RE``)."""
+    return _CLOCK_ROW_RE.search(text) is not None
 
 
 def _opens_a_clock(text: str) -> bool:
@@ -183,25 +200,13 @@ def collapse_runs(text: str) -> str:
 
     A run of N (N>=2) identical lines becomes the line once followed by
     ``... (repeated N times)``. Exact inverse: :func:`expand_runs`.
+    Runs in Rust (``reformats::line_runs``).
     """
-    lines, had_trailing = _split_keep_trailing(text)
-    if not lines:
+    if not _crosses_into_rust(text):
         return text
-    out: list[str] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        j = i
-        while j + 1 < n and lines[j + 1] == lines[i]:
-            j += 1
-        run_len = j - i + 1
-        if run_len >= 2:
-            out.append(lines[i])
-            out.append(f"... (repeated {run_len} times)")
-        else:
-            out.append(lines[i])
-        i = j + 1
-    return _join(out, had_trailing)
+    from headroom._core import lossless_collapse_runs
+
+    return cast(str, lossless_collapse_runs(text))
 
 
 class _ExpansionLimitExceeded(CompressionError):
@@ -238,30 +243,36 @@ def expand_runs(text: str, max_chars: int | None = None) -> str:
     """Exact inverse of :func:`collapse_runs`.
 
     Repeat counts are read from the text itself, so a marker line already in
-    the input can ask for any amount of output. With ``max_chars`` set, a line
-    or marker that would take the output past it raises before allocating.
+    the input can ask for any amount of output. With ``max_chars`` set, an
+    expansion that would take the output past it raises before allocating.
+    Runs in Rust, whose bound is in bytes: for non-ASCII text the bound is
+    widened to ``4 * max_chars`` (a character is at most four UTF-8 bytes),
+    which caps the allocation, and the character count is checked after.
+    Only ASCII-digit counts that fit a machine word are markers; any other
+    ``... (repeated N times)`` line is ordinary text and kept as is.
+    Text Rust cannot read (see :func:`_crosses_into_rust`) was never folded
+    and is returned as is, within the same ``max_chars`` limit.
     """
-    lines, had_trailing = _split_keep_trailing(text)
-    if not lines:
+    if not _crosses_into_rust(text):
+        if max_chars is not None and len(text) > max_chars:
+            raise _ExpansionLimitExceeded(
+                "Lossless inverse would exceed its size limit",
+                details={"max_chars": max_chars, "requested": len(text)},
+            )
         return text
-    budget = _OutputBudget(max_chars, had_trailing)
-    out: list[str] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        line = lines[i]
-        if i + 1 < n:
-            m = _RUN_MARKER_RE.match(lines[i + 1])
-            if m:
-                count = int(m.group(1))
-                budget.take(count * (len(line) + 1))
-                out.extend([line] * count)
-                i += 2
-                continue
-        budget.take(len(line) + 1)
-        out.append(line)
-        i += 1
-    return _join(out, had_trailing)
+    from headroom._core import lossless_expand_runs
+
+    if max_chars is None:
+        limit = sys.maxsize
+    else:
+        limit = max_chars if text.isascii() else 4 * max_chars
+    expanded = lossless_expand_runs(text, limit)
+    if expanded is None or (max_chars is not None and len(expanded) > max_chars):
+        raise _ExpansionLimitExceeded(
+            "Lossless inverse would exceed its size limit",
+            details={"max_chars": max_chars},
+        )
+    return cast(str, expanded)
 
 
 def is_run_collapsed(text: str) -> bool:
@@ -453,79 +464,31 @@ def search_unheading(text: str, *, clocks: bool = False) -> str:
     return _join(out, had_trailing)
 
 
-# A dir-heading data row: ``<base>:<line>:<content>`` where base has no '/'.
-_DIR_DATA_RE = re.compile(r"^(?P<base>[^/\n:]+):(?P<line>\d+):(?P<content>.*)$")
-
-
 def search_dir_heading(text: str, *, backslash: bool = False) -> str:
     """Fold grep ``path:line:content`` rows by DIRECTORY.
 
     Consecutive rows whose path shares a parent directory collapse to that
     directory once (a header ending in ``/``), then ``base:line:content`` rows
-    beneath it. Complements :func:`search_heading` (which factors a repeated
-    *file*): this factors a repeated *directory* across distinct files — the
-    common ``grep -rn`` case where each file has a single match, so file-heading
-    saves nothing but the shared directory repeats on every row. Rows whose path
-    has no ``/`` pass through untouched. Exactly reversed by
-    :func:`search_dir_unheading`; ``compact_lossless`` verifies the round-trip.
-
-    With ``backslash=True`` a ``\\`` also ends a directory, as in the paths that
-    Windows tools print (ripgrep, Claude Code's Grep). Pass the same flag to
-    :func:`search_dir_unheading`.
+    beneath it. Complements :func:`search_heading` for the ``grep -rn`` case
+    where each file has one match. Exactly reversed by
+    :func:`search_dir_unheading`. With ``backslash=True`` a ``\\`` also ends a
+    directory (Windows tool output); pass the same flag to the inverse.
+    Runs in Rust.
     """
-    separators = "/\\" if backslash else "/"
-    lines, had_trailing = _split_keep_trailing(text)
-    if not lines:
+    if not _crosses_into_rust(text):
         return text
-    out: list[str] = []
-    current_dir: str | None = None
-    for line in lines:
-        m = None if _TIMESTAMP_ROW_RE.match(line) else _GREP_ROW_RE.match(line)
-        path = m.group("path") if m else ""
-        cut = max(path.rfind(sep) for sep in separators) + 1
-        if m and cut:
-            dir_part, base = path[:cut], path[cut:]
-            if dir_part != current_dir:
-                out.append(dir_part)
-                current_dir = dir_part
-            out.append(f"{base}:{m.group('line')}:{m.group('content')}")
-        else:
-            out.append(line)
-            current_dir = None
-    return _join(out, had_trailing)
+    from headroom._core import lossless_search_dir_heading
+
+    return cast(str, lossless_search_dir_heading(text, backslash))
 
 
 def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
-    """Exact inverse of :func:`search_dir_heading`.
-
-    A *header* is a line ending in ``/`` immediately followed by a
-    ``base:line:content`` data row; it is consumed and re-prefixed onto each
-    following data row until a non-data line appears. ``backslash`` must match
-    the flag the fold was made with (a header may then also end in ``\\``).
-    """
-    header_ends = ("/", "\\") if backslash else ("/",)
-    lines, had_trailing = _split_keep_trailing(text)
-    if not lines:
+    """Exact inverse of :func:`search_dir_heading` (same ``backslash`` flag)."""
+    if not _crosses_into_rust(text):
         return text
-    out: list[str] = []
-    current_dir: str | None = None
-    n = len(lines)
-    i = 0
-    while i < n:
-        line = lines[i]
-        data = _DIR_DATA_RE.match(line)
-        if current_dir is not None and data:
-            out.append(f"{current_dir}{line}")
-            i += 1
-            continue
-        if line.endswith(header_ends) and i + 1 < n and _DIR_DATA_RE.match(lines[i + 1]):
-            current_dir = line
-            i += 1
-            continue
-        current_dir = None
-        out.append(line)
-        i += 1
-    return _join(out, had_trailing)
+    from headroom._core import lossless_search_dir_unheading
+
+    return cast(str, lossless_search_dir_unheading(text, backslash))
 
 
 def diff_strip_index(text: str) -> str:
@@ -559,8 +522,8 @@ _PATH_ROW_BACKSLASH_RE = re.compile(
 
 def path_heading(text: str, *, backslash: bool = False) -> str:
     """Fold a *pure* file-path listing (``find`` / ``ls -1`` / ``rg -l`` output)
-    into ripgrep-heading form: each parent directory printed once on its own
-    line (ending in ``/``), then the bare basenames beneath it.
+    into heading form: each parent directory once on its own line (ending in
+    ``/``), then the bare basenames beneath it.
 
     Every non-blank line must be a path row, and there must be >=2 of them.
     Text that merely holds path-shaped lines (a template's ``{{/if}}``
@@ -637,6 +600,68 @@ def path_unheading(text: str, max_chars: int | None = None, *, backslash: bool =
     return _join(out, had_trailing)
 
 
+def rust_lossless_pass(content: str, content_type: str) -> tuple[str, str | None]:
+    """The Rust live zone's lossless pass for ``content_type``.
+
+    The exact folds chained (or, for a JSON array, the verified csv-schema
+    table); no terminal cleanup. Returns ``(text, strategy)``, or
+    ``(content, None)`` when nothing applies or
+    ``HEADROOM_LOSSLESS_COMPACTION`` is off.
+    """
+    if not content or not _lossless_compaction_enabled() or not _crosses_into_rust(content):
+        return content, None
+    from headroom._core import compact_lossless as _rust_compact_lossless
+
+    out, strategy = _rust_compact_lossless(content, content_type)
+    return cast(str, out), cast("str | None", strategy)
+
+
+def terminal_cleanup(content: str) -> str | None:
+    """``content`` without the colour codes, titles and cursor toggles a
+    terminal never shows, or ``None`` when nothing changes, the input holds
+    an effect the cleanup does not model (a bare ``\\r``, backspace, cursor
+    movement), or ``HEADROOM_LOSSLESS_COMPACTION`` is off. Runs in Rust.
+
+    Not lossless: the removed bytes cannot be restored. Callers run it only
+    on output of a shell command that :func:`command_allows_cleanup` allows,
+    and never in byte-exact mode (``HEADROOM_LOSSLESS``). The router does so
+    only for small shell results: its large path compresses through a
+    content-keyed cache that never sees the command, so it keeps colour
+    codes there. The Rust live zone, which has the command, cleans at any
+    size."""
+    if not content or not _lossless_compaction_enabled() or not _crosses_into_rust(content):
+        return None
+    from headroom._core import terminal_cleanup as _rust_terminal_cleanup
+
+    return cast("str | None", _rust_terminal_cleanup(content))
+
+
+def command_allows_cleanup(command: str) -> bool:
+    """Whether the output of shell ``command`` may get :func:`terminal_cleanup`:
+    an allowlisted build, test or lint run (``cargo build``, ``pytest``, ...)
+    whose later pipe stages only filter it. The rule lives in Rust
+    (``transforms::terminal_command``), shared with the live zone."""
+    if not _crosses_into_rust(command):
+        return False
+    from headroom._core import terminal_command_allows_cleanup
+
+    return bool(terminal_command_allows_cleanup(command))
+
+
+def _crosses_into_rust(text: str) -> bool:
+    """Whether ``text`` can be passed to a Rust step. A lone surrogate (which
+    ``json.loads`` keeps from an escaped ``\\ud800`` in tool arguments or
+    output) is not valid UTF-8, so the binding would raise; such text is left
+    as it is instead."""
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _smaller(candidate: str, original: str) -> bool:
     return len(candidate) < len(original)
 
@@ -658,10 +683,9 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     """Dispatch format-native lossless compaction by ``kind``.
 
     ``kind`` in {'log', 'search', 'diff', 'text', 'config'}. For reversible kinds the
-    round-trip is verified internally (modulo the intentionally-dropped
-    non-semantic bits, e.g. ANSI color for logs); if verification fails or the
-    result is not smaller, the original content is returned unchanged. Never
-    raises; unknown kinds pass through.
+    round-trip is verified internally; if verification fails or the result is
+    not smaller, the original content is returned unchanged. Never raises;
+    unknown kinds pass through.
 
     ``listing=True`` says the content is known to be a file listing (the command
     printed one), which lets the ``paths`` fold read ``\\`` as a separator.
@@ -677,11 +701,10 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
         return content
     try:
         if kind == "log":
-            # ANSI is non-semantic and dropped one-way; run-collapse must be
-            # exactly reversible against the de-ANSI'd baseline.
-            baseline = strip_ansi(content)
-            candidate = collapse_runs(baseline)
-            if expand_runs(candidate, len(baseline)) != baseline:
+            # Exact run-collapse only: colour codes stay (a log read from a
+            # file may hold them as content; see ``terminal_cleanup``).
+            candidate = collapse_runs(content)
+            if expand_runs(candidate, len(content)) != content:
                 return content
             return candidate if _smaller(candidate, content) else content
 
