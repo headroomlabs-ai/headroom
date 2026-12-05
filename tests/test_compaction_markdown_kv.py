@@ -52,10 +52,10 @@ def test_markdown_kv_renders_kv_lines() -> None:
     result = crusher.crush(_tabular_json(), "", 1.0)
     assert result.was_modified
     assert "lossless" in result.strategy
-    # Columns are schema-sorted, so `email` opens each row and `id`
-    # renders as a continuation line.
-    assert "- email: user_0@example.com" in result.compressed
-    assert "id: 0" in result.compressed
+    # Columns follow the rows' key order, so `id` opens each row and
+    # `email` renders as a continuation line.
+    assert "- id: 0" in result.compressed
+    assert "  email: user_0@example.com" in result.compressed
     assert "name: user_1" in result.compressed
     # Declaration line survives (shared with the CSV formatter).
     assert "[50]{" in result.compressed
@@ -128,7 +128,7 @@ def test_end_to_end_crush_emits_markdown_kv() -> None:
     crusher = SmartCrusher(config=config, compaction_format="markdown-kv")
     result = crusher.crush(_tabular_json())
     assert result.was_modified
-    assert "- email: user_0@example.com" in result.compressed
+    assert "  email: user_0@example.com" in result.compressed
     assert "[50]{" in result.compressed
 
 
