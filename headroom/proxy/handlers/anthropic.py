@@ -1941,6 +1941,19 @@ class AnthropicHandlerMixin:
                 "thinking": body.get("thinking"),
                 "output_config": body.get("output_config"),
             }
+            # Structured-output schemas, MCP servers, skill containers and
+            # context-editing strategies change the reply as much as tools or
+            # thinking do; without them a request asking for another schema or
+            # MCP server is answered from the previous caller's entry. Only keyed
+            # when sent, so requests without these fields keep their old keys.
+            for _shaping_field in (
+                "output_format",
+                "mcp_servers",
+                "container",
+                "context_management",
+            ):
+                if body.get(_shaping_field) is not None:
+                    cache_key_fields[_shaping_field] = body[_shaping_field]
             # Snapshot the lookup messages too. `messages` is the primary cache
             # key component, but it is reassigned below by the security scan, the
             # pre_compress hook, and image compression, so caching the response

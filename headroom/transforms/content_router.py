@@ -2228,7 +2228,12 @@ def content_cache_key(
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
 # "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks"
+# "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
+# lines, `table` columns and key-order-preserving columns; older renders of
+# the same input differ and some no longer decode.
+# "split-beats-fold": a relevance split ships only when it has fewer tokens
+# than the lossless fold; a split cached before that may be the weaker one.
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold"
 
 
 def _config_namespace(config: Any) -> str:
@@ -5033,9 +5038,10 @@ class ContentRouter(Transform):
         # Stage B/C — prompt-conditioned relevance split for LOG/SEARCH: keep the
         # high-relevance records byte-verbatim (lossless-folded) and send only the
         # low-value tail to the lossy compressor (Kompress; CCR-marked and thus
-        # recoverable when markers are on). It self-gates on beating the whole-
-        # block fold, so when it fires it is strictly smaller than the STAGE 0
-        # floor; otherwise it returns None and we keep the fold below. DIFF is
+        # recoverable when markers are on). The split only checks itself against
+        # `compact_lossless` of the block, which can be weaker than the STAGE 0
+        # fold (a search fold of clock rows), so it is adopted only when it has
+        # fewer tokens than the fold; otherwise we keep the fold below. DIFF is
         # excluded — Kompressing hunks breaks `git apply`.
         if self.config.relevance_split and strategy in (
             CompressionStrategy.LOG,
@@ -5043,10 +5049,12 @@ class ContentRouter(Transform):
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
             split = self._relevance_split_compress(content, kind, context)
-            if split is not None:
+            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
+                _ll_content
+            ):
                 return (
                     split,
-                    _estimate_tokens(split),
+                    split_tokens,
                     [kind, "relevance_split"],
                     bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
                 )

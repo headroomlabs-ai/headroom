@@ -46,6 +46,11 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 /// Supported programming languages. `value()` matches the Python
 /// `CodeLanguage` enum `.value` strings (used in the serialized result).
+///
+/// `Perl`, `Csharp`, `Php` and `Bash` are recognized (detection, hints) but
+/// have no grammar in this port: Perl and Bash are returned unchanged exactly
+/// as the Python reference does, and C#/PHP fall back to passthrough because
+/// their tree-sitter grammars are not linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeLanguage {
     Python,
@@ -56,6 +61,10 @@ pub enum CodeLanguage {
     Java,
     C,
     Cpp,
+    Perl,
+    Csharp,
+    Php,
+    Bash,
     Unknown,
 }
 
@@ -70,13 +79,17 @@ impl CodeLanguage {
             CodeLanguage::Java => "java",
             CodeLanguage::C => "c",
             CodeLanguage::Cpp => "cpp",
+            CodeLanguage::Perl => "perl",
+            CodeLanguage::Csharp => "csharp",
+            CodeLanguage::Php => "php",
+            CodeLanguage::Bash => "bash",
             CodeLanguage::Unknown => "unknown",
         }
     }
 
-    /// Parse from a lowercase language name. `None` for unrecognized
-    /// (Python raises `ValueError`; callers that need that semantics check
-    /// for `None`).
+    /// Parse from a canonical lowercase language name (the `value()`
+    /// strings). `None` for anything else; see [`coerce_language`] for
+    /// aliases and fence tags.
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s {
             "python" => CodeLanguage::Python,
@@ -87,12 +100,17 @@ impl CodeLanguage {
             "java" => CodeLanguage::Java,
             "c" => CodeLanguage::C,
             "cpp" => CodeLanguage::Cpp,
+            "perl" => CodeLanguage::Perl,
+            "csharp" => CodeLanguage::Csharp,
+            "php" => CodeLanguage::Php,
+            "bash" => CodeLanguage::Bash,
             "unknown" => CodeLanguage::Unknown,
             _ => return None,
         })
     }
 
-    /// The tree-sitter grammar for this language, or `None` for `Unknown`.
+    /// The tree-sitter grammar for this language, or `None` when this port
+    /// links no grammar for it.
     fn grammar(self) -> Option<Language> {
         Some(match self {
             CodeLanguage::Python => tree_sitter_python::LANGUAGE.into(),
@@ -103,8 +121,35 @@ impl CodeLanguage {
             CodeLanguage::Java => tree_sitter_java::LANGUAGE.into(),
             CodeLanguage::C => tree_sitter_c::LANGUAGE.into(),
             CodeLanguage::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            CodeLanguage::Unknown => return None,
+            CodeLanguage::Perl
+            | CodeLanguage::Csharp
+            | CodeLanguage::Php
+            | CodeLanguage::Bash
+            | CodeLanguage::Unknown => return None,
         })
+    }
+}
+
+/// Map a language hint or markdown fence tag to a [`CodeLanguage`].
+/// Mirrors Python `coerce_language`: canonical names and common aliases
+/// (`js`/`ts`/`py`/`sh`...) map to their language; anything else is
+/// `Unknown`, so the caller falls back to content detection.
+pub fn coerce_language(value: &str) -> CodeLanguage {
+    let key = value.trim().to_lowercase();
+    if let Some(lang) = CodeLanguage::from_name(&key) {
+        return lang;
+    }
+    match key.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "node" => CodeLanguage::Javascript,
+        "ts" | "tsx" => CodeLanguage::Typescript,
+        "py" | "python3" => CodeLanguage::Python,
+        "golang" => CodeLanguage::Go,
+        "rs" => CodeLanguage::Rust,
+        "c++" | "cxx" | "cc" | "hpp" => CodeLanguage::Cpp,
+        "pl" => CodeLanguage::Perl,
+        "phtml" | "php5" | "php7" | "php8" => CodeLanguage::Php,
+        "shell" | "sh" | "zsh" | "shellscript" => CodeLanguage::Bash,
+        _ => CodeLanguage::Unknown,
     }
 }
 
@@ -333,7 +378,11 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             prefix_wrapper_node_types: &["template_declaration"],
             source_ordered: true,
         },
-        CodeLanguage::Unknown => return None,
+        CodeLanguage::Perl
+        | CodeLanguage::Csharp
+        | CodeLanguage::Php
+        | CodeLanguage::Bash
+        | CodeLanguage::Unknown => return None,
     })
 }
 
@@ -790,7 +839,9 @@ mod prefilter {
     use super::CodeLanguage;
 
     /// (language, patterns) in the Python `_LANGUAGE_PREFILTER` insertion
-    /// order — that order is the stable tie-break for detection.
+    /// order — that order is the stable tie-break for detection. Leading
+    /// indentation is `[^\S\n]*` (whitespace except newline), as in the
+    /// reference, so a line-anchored match never spans blank lines.
     pub fn patterns() -> &'static [(CodeLanguage, Vec<Regex>)] {
         static P: OnceLock<Vec<(CodeLanguage, Vec<Regex>)>> = OnceLock::new();
         P.get_or_init(|| {
@@ -799,69 +850,325 @@ mod prefilter {
                 (
                     CodeLanguage::Python,
                     vec![
-                        c(r"(?m)^\s*(def|class|import|from|async def)\s+\w+"),
-                        c(r"(?m)^\s*@\w+"),
-                        c(r#"(?m)^\s*""""#),
-                        c(r"(?m)^\s*if __name__\s*=="),
+                        c(r"(?m)^[^\S\n]*(def|class|import|from|async def)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*@\w+"),
+                        c(r#"(?m)^[^\S\n]*""""#),
+                        c(r"(?m)^[^\S\n]*if __name__\s*=="),
                     ],
                 ),
                 (
                     CodeLanguage::Javascript,
                     vec![
-                        c(r"(?m)^\s*(function|const|let|var|class|export)\s+\w+"),
-                        c(r"(?m)^\s*async\s+(function|=>)"),
-                        c(r"(?m)^\s*module\.exports"),
-                        c(r#"(?m)^\s*(import|export)\s+.*\s+from\s+['"]"#),
+                        c(r"(?m)^[^\S\n]*(function|const|let|var|class|export)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*async\s+(function|=>)"),
+                        c(r"(?m)^[^\S\n]*module\.exports"),
+                        c(r#"(?m)^[^\S\n]*(import|export)\s+.*\s+from\s+['"]"#),
                     ],
                 ),
                 (
                     CodeLanguage::Typescript,
                     vec![
-                        c(r"(?m)^\s*(interface|type|enum|namespace)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(interface|type|enum|namespace)\s+\w+"),
                         c(r"(?m):\s*(string|number|boolean|any|void|Promise)\b"),
                     ],
                 ),
                 (
                     CodeLanguage::Go,
                     vec![
-                        c(r"(?m)^\s*(func|type|package|import)\s+"),
-                        c(r"(?m)^\s*func\s+\([^)]+\)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(func|type|package|import)\s+"),
+                        c(r"(?m)^[^\S\n]*func\s+\([^)]+\)\s+\w+"),
                         c(r"(?m)\bstruct\s*\{"),
                     ],
                 ),
                 (
                     CodeLanguage::Rust,
                     vec![
-                        c(r"(?m)^\s*(fn|struct|enum|impl|mod|use|pub)\s+"),
-                        c(r"(?m)^\s*#\["),
+                        c(r"(?m)^[^\S\n]*(fn|struct|enum|impl|mod|use|pub)\s+"),
+                        c(r"(?m)^[^\S\n]*#\["),
                     ],
                 ),
                 (
                     CodeLanguage::Java,
                     vec![
-                        c(r"(?m)^\s*(public|private|protected)\s+(class|interface|enum)"),
-                        c(r"(?m)^\s*package\s+[\w.]+;"),
+                        c(r"(?m)^[^\S\n]*(public|private|protected)\s+(class|interface|enum)"),
+                        c(r"(?m)^[^\S\n]*package\s+[\w.]+;"),
                     ],
                 ),
                 (
                     CodeLanguage::C,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
-                        c(r"(?m)^\s*(int|void|char|float|double)\s+\w+\s*\("),
-                        c(r"(?m)^\s*typedef\s+"),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
+                        c(r"(?m)^[^\S\n]*(int|void|char|float|double)\s+\w+\s*\("),
+                        c(r"(?m)^[^\S\n]*typedef\s+"),
                     ],
                 ),
                 (
                     CodeLanguage::Cpp,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
                         c(r"(?m)\bnamespace\s+\w+"),
                         c(r"(?m)::\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Perl,
+                    vec![
+                        c(r"(?m)^[^\S\n]*(sub|package|use|require)\s+[\w:]+"),
+                        c(r"(?m)^[^\S\n]*(my|our|local)\s+[\$@%]"),
+                        c(r"(?m)[\$@%]\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Csharp,
+                    vec![
+                        c(r"(?m)^[^\S\n]*using\s+[\w.]+\s*;"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w.]+"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(public|private|protected|internal|sealed|static|abstract|partial)\s+",
+                            r"(class|struct|record|interface|enum)\b"
+                        )),
+                        c(r"(?m)\bget;\s*set;"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Php,
+                    vec![
+                        c(r"<\?php\b"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w\\]+\s*;"),
+                        c(r"(?m)^[^\S\n]*use\s+[\w\\]+(\s+as\s+\w+)?\s*;"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(?:(public|private|protected|static|abstract|final)[^\S\n]*)?",
+                            r"function\s+\w+\s*\("
+                        )),
+                        c(r"(?m)\$this->|->\w+\s*\("),
+                    ],
+                ),
+                (
+                    CodeLanguage::Bash,
+                    vec![
+                        c(r"(?m)^[^\S\n]*#!.*\b(?:bash|sh|zsh)\b"),
+                        c(r"(?m)^[^\S\n]*(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|select)\b"),
+                        c(r"(?m)^[^\S\n]*(?:export|source|shopt|declare|local|alias|set|readonly|typeset)\b"),
+                        c(r"(?m)\[\[.*\]\]|\$\{[^}]+\}|\$\([^)]+\)"),
                     ],
                 ),
             ]
         })
     }
+}
+
+fn php_open_tag() -> &'static regex::Regex {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| regex::Regex::new(r"(?m)^\x{feff}?<\?php(?:\s|$)").expect("valid regex"))
+}
+
+/// A recognized language without a linked grammar whose own marker is in
+/// `sample`, with the byte offsets of each marker occurrence: a `<?php` open
+/// tag opening the file or a line, or a C# `using X;` directive or
+/// auto-property (`get; set;`). Bash is decided earlier, by its shebang.
+fn unlinked_language_marker(
+    sample: &str,
+    candidates: &[(CodeLanguage, i64)],
+) -> Option<(CodeLanguage, Vec<usize>)> {
+    let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
+    // Offset of the first non-blank character of each match.
+    let starts = |re: &regex::Regex| -> Vec<usize> {
+        re.find_iter(sample)
+            .map(|m| m.start() + (m.as_str().len() - m.as_str().trim_start().len()))
+            .collect()
+    };
+    if has(CodeLanguage::Php) {
+        let at = starts(php_open_tag());
+        if !at.is_empty() {
+            return Some((CodeLanguage::Php, at));
+        }
+    }
+    if has(CodeLanguage::Csharp) {
+        let csharp = prefilter::patterns()
+            .iter()
+            .find(|(l, _)| *l == CodeLanguage::Csharp)
+            .map(|(_, p)| p)
+            .expect("prefilter table covers C#");
+        let mut at = starts(&csharp[0]);
+        at.extend(starts(&csharp[3]));
+        if !at.is_empty() {
+            return Some((CodeLanguage::Csharp, at));
+        }
+    }
+    None
+}
+
+/// What a shebang opening the input says about its interpreter.
+#[derive(Debug, PartialEq, Eq)]
+enum Shebang {
+    /// No `#!` line.
+    Absent,
+    /// The basename of the program it runs (`bash`, `deno`, `python3`).
+    Program(String),
+    /// A form whose program cannot be read with confidence: it may neither
+    /// label the input nor let another grammar rewrite it.
+    Ambiguous,
+}
+
+/// The bytes newer GNU env `-S` splits on: space, tab, newline, vertical
+/// tab, form feed and carriage return. coreutils 8.32 splits only on space,
+/// tab and newline and keeps the other three inside a word, so a `-S`
+/// string holding one reads differently by version.
+const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// Split an `env -S` string as GNU env does, conservatively: space, tab and
+/// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
+/// carriage return anywhere (the splitting depends on the coreutils
+/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
+/// not modelled, so they yield `None`.
+fn split_env_string(s: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (_, '\u{b}' | '\u{c}' | '\r') => return None,
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\' | '$') => return None,
+            (Some(_), c) => word.get_or_insert_with(String::new).push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+            }
+            (None, '\\' | '$') => return None,
+            (None, '#') if word.is_none() => return None,
+            (None, ' ' | '\t' | '\n') => words.extend(word.take()),
+            (None, c) => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// Read the shebang opening `sample`. A direct interpreter path names its
+/// basename. For `env`, options are parsed as GNU env does: `-S` /
+/// `--split-string` splits the rest with quotes, `-i`/`-0`/`-v` flags are
+/// skipped, `-u NAME`, `-C DIR`, `--unset=NAME` and `--chdir=DIR` take a
+/// value, and `VAR=value` assignments precede the program. Anything else
+/// makes the shebang ambiguous.
+fn read_shebang(sample: &str) -> Shebang {
+    let Some(rest) = sample
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("#!"))
+    else {
+        return Shebang::Absent;
+    };
+    let rest = rest.trim();
+    let (path, args) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
+    // A word outside `-S` holding a quote, escape, `$` or a byte only `-S`
+    // would split on (vertical tab, form feed, carriage return) cannot be
+    // read with confidence.
+    let unquoted =
+        |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
+    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
+    if path.is_empty() || !unquoted(path) {
+        return Shebang::Ambiguous;
+    }
+    if base(path) != "env" {
+        return Shebang::Program(base(path));
+    }
+    // Tokens before `-S` are plain words; `-S` splits everything after it.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut remaining = args.trim_start();
+    while !remaining.is_empty() {
+        let (word, tail) = remaining.split_once([' ', '\t']).unwrap_or((remaining, ""));
+        let split = word
+            .strip_prefix("--split-string=")
+            .or_else(|| (word == "--split-string").then_some(""))
+            .or_else(|| word.strip_prefix("-S"));
+        if let Some(attached) = split {
+            let Some(words) = split_env_string(&format!("{attached} {tail}")) else {
+                return Shebang::Ambiguous;
+            };
+            tokens.extend(words);
+            break;
+        }
+        if !unquoted(word) {
+            return Shebang::Ambiguous;
+        }
+        tokens.push(word.to_string());
+        remaining = tail.trim_start();
+    }
+    let mut tokens = tokens.into_iter();
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                if tokens.next().is_none() {
+                    return Shebang::Ambiguous;
+                }
+            }
+            t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
+            t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
+            t if t.starts_with('-') => return Shebang::Ambiguous,
+            t if t.contains('=') => {}
+            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
+            t => return Shebang::Program(base(t)),
+        }
+    }
+    Shebang::Ambiguous
+}
+
+fn is_shell(program: &str) -> bool {
+    matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
+}
+
+/// True when the shebang forbids rewriting `code` as `language`: it is
+/// ambiguous, or it names a shell and `language` is not Bash. Shell bytes
+/// rewritten by another grammar lose commands.
+fn shebang_blocks_rewrite(code: &str, language: CodeLanguage) -> bool {
+    match read_shebang(code) {
+        Shebang::Absent => false,
+        Shebang::Ambiguous => true,
+        Shebang::Program(p) => is_shell(&p) && language != CodeLanguage::Bash,
+    }
+}
+
+/// True when `code` holds a PHP open tag anywhere: `<?php` followed by an
+/// ASCII space, tab, CR or LF (the only separators PHP's lexer accepts; a
+/// no-break space is not one) or the end of the input, or the echo tag `<?=` (always on
+/// since PHP 5.4). PHP processes these before any other language sees the
+/// text, even inside that language's strings. `<?php-stylesheet` is an XML
+/// processing instruction, not a tag: PHP's lexer requires the whitespace,
+/// and with `short_open_tag` off (the recommended php.ini setting) `<?`
+/// alone opens nothing.
+fn contains_php_tag(code: &str) -> bool {
+    code.contains("<?=")
+        || code.match_indices("<?php").any(|(i, tag)| {
+            code[i + tag.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        })
+}
+
+/// True when byte `pos` lies in literal text of `root`'s parse: a string,
+/// comment, regex literal or JSX text, where another language's keywords are
+/// data rather than code.
+fn inside_literal_text(root: Node, pos: usize) -> bool {
+    let mut node = root.descendant_for_byte_range(pos, pos + 1);
+    while let Some(n) = node {
+        let kind = n.kind();
+        if kind.contains("string")
+            || kind.contains("comment")
+            || kind.contains("regex")
+            || kind == "jsx_text"
+        {
+            return true;
+        }
+        node = n.parent();
+    }
+    false
 }
 
 /// Detect the language of `code`. Mirrors `detect_language`: regex prefilter
@@ -917,12 +1224,47 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         }
     }
 
+    // Disambiguation: PHP's sigil variables overlap Perl's prefilter; an
+    // explicit `<?php` open tag is unambiguous.
+    if get(&candidates, CodeLanguage::Php).is_some() && sample.contains("<?php") {
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
+    // Perl dominance guard: Perl is not compressed, so a Perl-looking input
+    // is Unknown rather than mis-detected as something that would be.
+    if let Some(perl_score) = get(&candidates, CodeLanguage::Perl) {
+        let best_non_perl = candidates
+            .iter()
+            .filter(|(l, _)| *l != CodeLanguage::Perl)
+            .map(|(_, s)| *s)
+            .max()
+            .unwrap_or(0);
+        if perl_score > best_non_perl {
+            return (CodeLanguage::Unknown, 0.0);
+        }
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
+    // Bash has no linked grammar; a shebang naming it decides, even when
+    // the body also parses as another language (bare commands are valid
+    // JavaScript statements).
+    match read_shebang(&sample) {
+        Shebang::Program(p) if is_shell(&p) => return (CodeLanguage::Bash, 1.0),
+        // The label cannot come from it, and nothing may rewrite it.
+        Shebang::Ambiguous => return (CodeLanguage::Unknown, 0.0),
+        _ => {}
+    }
+    // Checked against the parse phase below (see the marker check there).
+    let marker = unlinked_language_marker(&sample, &candidates);
+
     // Phase 2: tree-sitter, fewest errors then most top-level children.
-    // (tree-sitter is always available in the Rust port.)
+    // The remaining grammar-less candidates are skipped, as the reference
+    // skips a grammar its parser cannot load.
     let code_bytes_src = char_prefix(code, 10000);
     let mut best_lang = CodeLanguage::Unknown;
     let mut min_errors = i64::MAX;
     let mut best_node_count: i64 = 0;
+    let mut best_tree = None;
 
     // Sort candidates by score desc, stable (preserves enum order on ties).
     let mut sorted_candidates = candidates.clone();
@@ -942,6 +1284,22 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
             min_errors = error_count;
             best_lang = *lang;
             best_node_count = node_count;
+            best_tree = Some(tree);
+        }
+    }
+
+    // C# and PHP have no linked grammar, so the race above cannot weigh
+    // them and a competing grammar would win (PHP read as JavaScript, C# as
+    // Java, which also accepts `using System;`). Their marker wins unless
+    // every occurrence is literal text (a string, comment, regex or JSX
+    // text) in the winning grammar's parse. A clean parse alone does not identify the language.
+    if let Some((lang, at)) = marker {
+        let quoted = best_tree.as_ref().is_some_and(|t: &Tree| {
+            at.iter()
+                .all(|&pos| inside_literal_text(t.root_node(), pos))
+        });
+        if !quoted {
+            return (lang, 1.0);
         }
     }
 
@@ -1018,33 +1376,47 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0);
         }
 
-        // Detect or use specified language.
-        let (detected_lang, confidence) = if let Some(lang) = language {
-            match CodeLanguage::from_name(&lang.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else if let Some(hint) = &self.config.language_hint {
-            match CodeLanguage::from_name(&hint.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else {
-            detect_language(code)
+        // Detect or use the specified language. A hint may be an alias or
+        // unrecognized; unknown hints fall back to content detection.
+        let hint = language.filter(|l| !l.is_empty()).or(self
+            .config
+            .language_hint
+            .as_deref()
+            .filter(|l| !l.is_empty()));
+        let (detected_lang, confidence) = match hint.map(coerce_language) {
+            Some(lang) if lang != CodeLanguage::Unknown => (lang, 1.0),
+            _ => detect_language(code),
         };
 
-        // Unknown language → fallback (Kompress) or passthrough.
-        if detected_lang == CodeLanguage::Unknown {
-            // The Rust engine does not own the Kompress model, so this is
-            // always the passthrough branch (fixtures are recorded with
-            // fallback_to_kompress=False). The live-zone dispatcher leaves
-            // the declined block unchanged too: code is never handed to the
+        match detected_lang {
+            // Unknown → fallback (Kompress) or passthrough. The Rust engine
+            // does not own the Kompress model, and the live-zone dispatcher
+            // leaves a declined block unchanged: code is never handed to the
             // prose model, which drops keywords (#4214).
-            return CodeCompressionResult {
-                language: CodeLanguage::Unknown,
-                language_confidence: 0.0,
-                ..passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
-            };
+            CodeLanguage::Unknown => {
+                return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
+            }
+            // Perl's parser is quarantined; Perl is never rewritten.
+            // Bash control flow uses anonymous delimiters (`then`/`fi`,
+            // `do`/`done`) a generic reassembler cannot preserve, so shell is
+            // returned byte-for-byte. The reference validates it first; with
+            // no Bash grammar linked there is nothing to validate against,
+            // which it reports as valid too.
+            CodeLanguage::Perl | CodeLanguage::Bash => {
+                return passthrough_result(code, original_tokens, detected_lang, confidence)
+            }
+            _ => {}
+        }
+
+        // A rewrite must not drop or alter bytes of a language its grammar
+        // does not understand. PHP processes its tags before any other
+        // language sees the text (inside that language's strings too), so
+        // with a PHP tag present no other grammar may rewrite the input,
+        // whatever the hint or detection says. Likewise a shebang naming a
+        // shell (when the grammar is not Bash) or one that cannot be read
+        // with confidence: when signals conflict, pass through.
+        if contains_php_tag(code) || shebang_blocks_rewrite(code, detected_lang) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // Parse + compress (tree-sitter always available here).
@@ -2943,6 +3315,458 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert_eq!(r.compressed, "def f(): pass"); // < min_tokens → passthrough
         assert_eq!(r.compression_ratio, 1.0);
         assert_eq!(r.language, CodeLanguage::Unknown);
+    }
+
+    // ─── Language hints and detection ported from the Python reference ──
+
+    fn eager() -> CodeAwareCompressor {
+        CodeAwareCompressor::new(CodeCompressorConfig {
+            min_tokens_for_compression: 1,
+            enable_ccr: false,
+            fallback_to_kompress: false,
+            ..CodeCompressorConfig::default()
+        })
+    }
+
+    /// A function long enough to be truncated at the default 5-line budget.
+    fn long_python_fn(name: &str) -> String {
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        format!("def {name}(x):\n{body}    return x\n")
+    }
+
+    #[test]
+    fn language_aliases_and_unknown_hints() {
+        let code = long_python_fn("f");
+        let r = eager().compress_with(&code, Some("py"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+        // An unrecognized hint falls back to detection instead of Unknown.
+        let r = eager().compress_with(&code, Some("text"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+    }
+
+    #[test]
+    fn shell_and_perl_are_returned_unchanged() {
+        let sh = "#!/bin/bash\nset -euo pipefail\nfor f in *.txt; do\n  if [ -s \"$f\" ]; then\n    echo \"$f\"\n  fi\ndone\n";
+        let r = eager().compress_with(sh, Some("sh"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh)
+        );
+        let pl = "use strict;\nmy $x = 1;\nsub add {\n  my ($a, $b) = @_;\n  return $a + $b;\n}\n";
+        let r = eager().compress_with(pl, Some("perl"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Perl, pl)
+        );
+    }
+
+    fn perl_script() -> String {
+        let subs: String = (0..6)
+            .map(|i| {
+                format!(
+                    "sub handler_{i} {{\n    my ($path, $opts) = @_;\n    my $count = 0;\n    \
+                     for my $line (split /\\n/, $path) {{\n        $count++ if $line =~ /x{i}/;\n    }}\n    \
+                     return $count;\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/usr/bin/perl\nuse strict;\nuse warnings;\n\nmy %seen;\n\n{subs}")
+    }
+
+    fn bash_script() -> String {
+        let fns: String = (0..6)
+            .map(|i| {
+                format!(
+                    "deploy_{i}() {{\n  local target=\"${{1:-prod}}\"\n  if [[ -z \"$target\" ]]; then\n    \
+                     return 1\n  fi\n  for f in ./build/{i}/*; do\n    cp \"$f\" \"/srv/$target/\"\n  \
+                     done\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/bin/bash\nset -euo pipefail\n\n{fns}")
+    }
+
+    #[test]
+    fn undetected_perl_and_detected_bash_are_returned_unchanged() {
+        // No hint: the live-zone dispatcher calls `compress` without one.
+        let perl = perl_script();
+        let r = eager().compress(&perl);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Unknown, perl.as_str())
+        );
+        let sh = bash_script();
+        let r = eager().compress(&sh);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh.as_str())
+        );
+    }
+
+    #[test]
+    fn unambiguous_unlinked_languages_win_detection_and_pass_through() {
+        // PHP and C# have no linked grammar; a competing grammar
+        // (JavaScript, Java) must not be selected over their own markers.
+        let php = "<?php\nfunction greet() { return \"hello\"; }\n";
+        let cs = "using System;\nnamespace Example {\n    public class Greeter {\n        \
+                  public int Value { get; set; }\n    }\n}\n";
+        for (code, lang) in [(php, CodeLanguage::Php), (cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code));
+        }
+    }
+
+    #[test]
+    fn markers_inside_well_parsed_code_do_not_override_its_grammar() {
+        // A PHP tag, shell shebang or C# accessor quoted inside a file that a
+        // linked grammar parses cleanly must not label it PHP/Bash/C# (which
+        // would pass the whole file through uncompressed).
+        let funcs: String = (0..4)
+            .map(|i| long_python_fn(&format!("render{i}")))
+            .collect();
+        for (embedded, label) in [
+            ("<?php\necho 'hi';\n", "php tag"),
+            ("#!/bin/bash\nset -e\necho ok\n", "shebang"),
+            ("public int Value { get; set; }\n", "c# accessor"),
+            ("using System;\nnamespace Example {\n}\n", "c# using"),
+        ] {
+            let py = format!("\"\"\"Template:\n{embedded}\"\"\"\n\n{funcs}");
+            assert_eq!(detect_language(&py).0, CodeLanguage::Python, "{label}");
+            let r = eager().compress(&py);
+            if label == "php tag" {
+                // Labelled Python, but a PHP tag is never rewritten around.
+                assert_eq!(r.compressed, py, "{label}");
+            } else {
+                assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+            }
+        }
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        let js = format!("const tag = `\n<?php echo 1; ?>\n`;\n\n{js_fns}");
+        assert_eq!(detect_language(&js).0, CodeLanguage::Javascript);
+        // A shebang only counts at the very start of the input.
+        let sh = "#!/bin/bash\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n";
+        assert_eq!(detect_language(sh), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
+    fn unlinked_languages_that_also_parse_cleanly_elsewhere_pass_through() {
+        // Bare shell commands are valid JavaScript expression statements and
+        // `using System;` is a valid Java declaration, but a JavaScript or
+        // Java rewrite would corrupt them (a `//` marker is not a Bash
+        // comment). The reference labels both bash / csharp too.
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        let sh = format!(
+            "#!/bin/bash\nfunction diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        );
+        let calls: String = (0..12)
+            .map(|i| format!("        Console.WriteLine(\"line {i}\");\n"))
+            .collect();
+        let cs = format!(
+            "using System;\n\npublic class Greeter {{\n    public void Run() {{\n{calls}    }}\n}}\n"
+        );
+        for (code, lang) in [(&sh, CodeLanguage::Bash), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code.as_str()));
+        }
+    }
+
+    #[test]
+    fn bash_without_a_shebang_and_c_follow_the_reference() {
+        // Shell functions without a shebang are not rewritten; the
+        // reference (which labels this PHP) is no guide here, so the Rust
+        // port must at least not corrupt it.
+        let cmds: String = (0..12).map(|i| format!("  echo step{i};\n")).collect();
+        let sh = format!(
+            "function diagnostics() {{\n  pwd;\n{cmds}}}\n\nfunction report() {{\n{cmds}}}\n"
+        );
+        assert_eq!(eager().compress(&sh).compressed, sh);
+        // C is compressed by a C-family grammar (the reference may pick
+        // C++, which accepts it), never by an unrelated one.
+        let body: String = (0..12)
+            .map(|i| format!("    total += values[{i}] * {i};\n"))
+            .collect();
+        let c: String = std::iter::once("#include <stdio.h>\n\n".to_string())
+            .chain((0..3).map(|k| {
+                format!("static int sum{k}(const int *values) {{\n    int total = 0;\n{body}    return total;\n}}\n\n")
+            }))
+            .collect();
+        assert!(matches!(
+            detect_language(&c).0,
+            CodeLanguage::C | CodeLanguage::Cpp
+        ));
+        let r = eager().compress(&c);
+        assert!(r.syntax_valid && r.compressed != c);
+    }
+
+    fn long_js_helpers() -> String {
+        (0..3)
+            .map(|k| {
+                let body: String = (0..12)
+                    .map(|i| format!("  const w{i} = x + {i};\n"))
+                    .collect();
+                format!("function helper{k}(x) {{\n{body}  return x;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn php_tags_are_never_rewritten_by_another_grammar() {
+        // PHP processes `<?php` / `<?=` before the JavaScript engine sees the
+        // text, even inside a JavaScript string. A JavaScript rewrite that
+        // omits statements could drop them, so the input passes through,
+        // with or without a hint. The reference labels this PHP.
+        let stmts: String = (0..8)
+            .map(|i| format!("  const v{i} = {i} * 2;\n"))
+            .collect();
+        let code = format!(
+            "function renderLabels() {{\n{stmts}  const tpl = `\n<?php foreach ($labels as $l): ?>\n`;\n  \
+             return <?= json_encode($labels) ?>;\n}}\n\n{}",
+            long_js_helpers()
+        );
+        for hint in [None, Some("javascript")] {
+            assert_eq!(
+                eager().compress_with(&code, hint, "").compressed,
+                code,
+                "{hint:?}"
+            );
+        }
+        // `"<?php"` is not a tag (PHP needs whitespace after it), so plain
+        // JavaScript quoting it still compresses, as in the reference.
+        let quoted = format!("const tag = \"<?php\";\n\n{}", long_js_helpers());
+        assert_ne!(eager().compress(&quoted).compressed, quoted);
+    }
+
+    #[test]
+    fn only_real_php_open_tags_block_a_rewrite() {
+        // `<?php` opens a tag only when followed by whitespace or the end of
+        // the input; `<?php-stylesheet` is an XML processing instruction.
+        let pi = format!(
+            "const header = `<?php-stylesheet href=\"a.css\"?>`;\n\n{}",
+            long_js_helpers()
+        );
+        assert_ne!(eager().compress(&pi).compressed, pi);
+        for tag in ["<?php ", "<?php\n", "<?php\t", "<?= "] {
+            let js = format!("const t = `{tag}x`;\n\n{}", long_js_helpers());
+            assert_eq!(eager().compress(&js).compressed, js, "{tag:?}");
+        }
+        let at_end = format!("{}const t = `\n<?php", long_js_helpers());
+        assert!(contains_php_tag(&at_end));
+        // Only ASCII space, tab, CR and LF end the tag; a no-break space
+        // (U+00A0) does not.
+        assert!(!contains_php_tag("const t = `<?php\u{a0}x`;"));
+        assert!(contains_php_tag("const t = `<?php\rx`;"));
+    }
+
+    /// Shell functions of bare commands: valid JavaScript too, so a wrong
+    /// label would let the JavaScript compressor drop commands and insert a
+    /// `//` marker Bash does not treat as a comment.
+    fn js_parseable_shell_body() -> String {
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        format!(
+            "function diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        )
+    }
+
+    #[test]
+    fn env_shebangs_are_split_like_gnu_env() {
+        let body = js_parseable_shell_body();
+        // Without a shebang the body really is rewritten as JavaScript.
+        assert_ne!(
+            eager()
+                .compress_with(&body, Some("javascript"), "")
+                .compressed,
+            body
+        );
+        for shebang in [
+            "#!/usr/bin/env -S \"bash\"",
+            "#!/usr/bin/env -S 'bash' -e",
+            "#!/usr/bin/env -S -C /tmp bash",
+            "#!/usr/bin/env -S --chdir=/tmp bash",
+            "#!/usr/bin/env -S -u X bash",
+            "#!/usr/bin/env -S -i FOO=\"a b\" bash",
+        ] {
+            let sh = format!("{shebang}\n{body}");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+            assert_eq!(eager().compress(&sh).compressed, sh, "{shebang}");
+        }
+        // Quoted arguments after the program do not change it.
+        let deno = format!(
+            "#!/usr/bin/env -S \"deno\" run --allow-run=\"sh\"\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+    }
+
+    #[test]
+    fn env_split_string_separators_depend_on_the_coreutils_version() {
+        // coreutils 8.32 keeps vertical tab, form feed and carriage return
+        // inside a word; newer GNU env splits on them. A `-S` string holding
+        // one has no single reading, so the shebang is ambiguous and the
+        // input passes through byte for byte, with no hint or a JavaScript
+        // hint, as does a word outside -S holding one. Space, tab and
+        // newline still separate.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env -S bash\u{b}-e",
+            "#!/usr/bin/env -S bash\u{c}-e",
+            "#!/usr/bin/env -S bash\r-e",
+            "#!/usr/bin/env -S\u{b}bash",
+            "#!/usr/bin/env -S X=a\u{b}node bash",
+            "#!/usr/bin/env -S X=a\u{c}node bash",
+            "#!/usr/bin/env -S X=a\rnode bash",
+            "#!/usr/bin/env -S \"X=a\u{b}node\" bash",
+            "#!/usr/bin/env bash\u{b}-e",
+            "#!/bin/bash\u{b}-e",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang:?} {hint:?}"
+                );
+            }
+        }
+        let tab = format!("#!/usr/bin/env -S X=a\tbash -e\n{body}");
+        assert_eq!(detect_language(&tab), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
+    fn an_ambiguous_shebang_passes_the_input_through() {
+        // Forms whose interpreter cannot be read with confidence: an
+        // unknown env option, an unbalanced quote, a variable, a program
+        // name with a space (`-S "deno run"` looks for a program called
+        // `deno run`). None may label the input, and no grammar rewrites
+        // it, even with a hint.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env --frobnicate bash",
+            "#!/usr/bin/env -S \"bash",
+            "#!/usr/bin/env -S ${SHELL}",
+            "#!/usr/bin/env -S \"deno run\"",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang} {hint:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shebang_names_bash_only_through_its_interpreter() {
+        // `sh` here is a Deno permission argument, not the interpreter.
+        let deno = format!(
+            "#!/usr/bin/env -S deno run --allow-run=sh\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+        for shebang in [
+            "#!/bin/bash",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S bash -e",
+            "#!/bin/sh -eu",
+            "#!/usr/bin/env FOO=1 zsh",
+        ] {
+            let sh = format!("{shebang}\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+        }
+    }
+
+    #[test]
+    fn csharp_markers_in_javascript_literals_do_not_count() {
+        // A regex literal and JSX text are literal context, like strings.
+        for prefix in [
+            "const accessor = /get; set;/;\n\n",
+            "const snippet = (\n  <pre>\nusing System;\n  </pre>\n);\n\n",
+        ] {
+            let js = format!("{prefix}{}", long_js_helpers());
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+            assert_ne!(eager().compress(&js).compressed, js, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_php_open_tag_settles_detection() {
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        // `<?php` quoted inside JavaScript is not an open tag.
+        for prefix in ["const tag = \"<?php\";\n\n", "const tag = '<?php ';\n\n"] {
+            let js = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+        }
+        // A tag opening the file, or a line after a shebang, is.
+        for prefix in ["<?php\n", "#!/usr/bin/env php\n<?php\n"] {
+            let php = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&php), (CodeLanguage::Php, 1.0), "{prefix}");
+        }
+    }
+
+    /// Send `code` as a tool_result through the real live-zone dispatcher
+    /// (the route the proxy uses).
+    fn live_zone_outcome(code: &str) -> crate::transforms::live_zone::LiveZoneOutcome {
+        use crate::transforms::live_zone::{compress_anthropic_live_zone, AuthMode};
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_live", "content": code,
+            }]}],
+        }))
+        .unwrap();
+        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
+            .expect("dispatcher accepts the body")
+    }
+
+    #[test]
+    fn php_and_csharp_reach_the_code_compressor_and_pass_through_on_the_live_route() {
+        use crate::transforms::live_zone::{BlockAction, LiveZoneOutcome};
+        let php: String = std::iter::once("<?php\n".to_string())
+            .chain((0..30).map(|i| {
+                format!("function greet{i}($name) {{\n    $greeting = \"hello \" . $name;\n    return $greeting;\n}}\n\n")
+            }))
+            .collect();
+        let classes: String = (0..20)
+            .map(|i| {
+                format!(
+                    "    public class Greeter{i} {{\n        public int Value {{ get; set; }}\n        \
+                     public string Name {{ get; set; }}\n    }}\n"
+                )
+            })
+            .collect();
+        let cs = format!("using System;\nnamespace Example {{\n{classes}}}\n");
+        for (code, lang) in [(&php, CodeLanguage::Php), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code).0, lang);
+            match live_zone_outcome(code) {
+                LiveZoneOutcome::NoChange { manifest } => assert!(
+                    matches!(
+                        manifest.block_outcomes[0].action,
+                        BlockAction::NoCompressionApplied { ref content_type } if content_type == "source_code"
+                    ),
+                    "{lang:?}: {:?}",
+                    manifest.block_outcomes[0].action
+                ),
+                other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
     }
 
     // ─── Wrapper nodes (mirrors tests/test_code_compressor_wrapper_nodes.py) ──
