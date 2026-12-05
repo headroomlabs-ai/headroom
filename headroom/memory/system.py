@@ -375,11 +375,16 @@ class MemorySystem:
             }
 
         # Trust fields also reach storage through the caller's metadata, which the
-        # MCP path merges with its own validated fields. Reject values that could
-        # not be scored once stored (non-finite half-life, out-of-range
-        # confidence) instead of writing a record the ranker then ignores.
+        # MCP path merges with its own validated fields. Validate the view search
+        # scores: Mem0's adapter unwraps an explicit `custom_metadata`, and flat
+        # keys win there, so mirror that order. Reject values that could not be
+        # scored once stored (non-finite half-life, out-of-range confidence)
+        # instead of writing a record the ranker then ignores.
+        stamped = dict(metadata) if metadata else {}
+        nested = stamped.get("custom_metadata")
+        effective = {**nested, **stamped} if isinstance(nested, dict) else stamped
         try:
-            trust_fields = trust_metadata_from_args(metadata or {})
+            trust_fields = trust_metadata_from_args(effective)
         except ValueError as e:
             return {"success": False, "error": str(e), "message": str(e)}
 
@@ -387,13 +392,9 @@ class MemorySystem:
             # Stamp a decay origin only when the caller gave none. Scoring prefers
             # `trust_asserted_at_utc` and falls back to `created_at_utc`, so a
             # backdated creation time must keep its age instead of being reset.
-            # Mem0's adapter unwraps explicit `custom_metadata`, so a timestamp
-            # nested there counts too; a flat stamp would outrank it.
-            stamped = dict(metadata) if metadata else {}
-            nested = stamped.get("custom_metadata")
-            origins = [stamped.get("trust_asserted_at_utc"), stamped.get("created_at_utc")]
-            if isinstance(nested, dict):
-                origins += [nested.get("trust_asserted_at_utc"), nested.get("created_at_utc")]
+            # A flat stamp is enough: the adapter merges it over the unwrapped
+            # `custom_metadata`, which is the view search scores.
+            origins = [effective.get("trust_asserted_at_utc"), effective.get("created_at_utc")]
             if all(parse_memory_created_at(origin) is None for origin in origins):
                 stamped["trust_asserted_at_utc"] = datetime.now(timezone.utc).isoformat()
             metadata = stamped

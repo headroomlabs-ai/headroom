@@ -2452,6 +2452,69 @@ class TestTrustMetadataStorageBoundary:
         ) == pytest.approx(0.4, abs=1e-9)
 
     @pytest.mark.asyncio
+    async def test_handle_memory_save_validates_and_stamps_nested_only_trust(
+        self, memory_system, mock_backend
+    ):
+        """Trust supplied only under ``custom_metadata`` is scored, so it is stamped.
+
+        The adapter unwraps that mapping for search, so without an origin the
+        nested half-life never decays and a nested confidence of 0.8 still
+        scores 0.8 a week later. Unscorable nested values are rejected too.
+        """
+        result = await memory_system.handle_memory_save(
+            content="Nested-only trust fact",
+            importance=0.5,
+            metadata={"custom_metadata": {"confidence": 0.8, "decay_half_life_days": 7}},
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["confidence"] == 0.8
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=7)
+        ) == pytest.approx(0.4, abs=1e-6)
+
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=14)
+        ) == pytest.approx(0.2, abs=1e-6)
+
+        for bad in (
+            {"custom_metadata": {"confidence": 2.0}},
+            {"custom_metadata": {"decay_half_life_days": float("inf")}},
+        ):
+            rejected = await memory_system.handle_memory_save(
+                content="Unscorable nested trust", importance=0.5, metadata=bad
+            )
+            assert rejected["success"] is False
+            assert "memory_id" not in rejected
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_nested_trust_leaves_flat_keys_in_charge(
+        self, memory_system, mock_backend
+    ):
+        """Flat metadata wins over nested entries, as the adapter's merge does."""
+        result = await memory_system.handle_memory_save(
+            content="Flat precedence fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.6,
+                "decay_half_life_days": 7,
+                "custom_metadata": {"confidence": 0.1},
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["confidence"] == 0.6
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=7)
+        ) == pytest.approx(0.3, abs=1e-6)
+
+    @pytest.mark.asyncio
     async def test_handle_memory_save_stamps_decay_origin_for_sdk_trust(
         self, memory_system, mock_backend
     ):
