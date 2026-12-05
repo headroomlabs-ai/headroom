@@ -763,8 +763,8 @@ def _translated_tool_kwargs(
     """The ``tools`` and ``tool_choice`` kwargs for ``body``, and an error.
 
     The error is set when a request for another vendor's model forces a tool
-    that cannot be sent there (an Anthropic server tool), or demands a tool
-    when none is left: sending the choice anyway would name a function that
+    that is not among the tools sent there (an Anthropic server tool, or a name
+    never defined), or demands a tool when none is left: sending the choice anyway would name a function that
     does not exist, which the target rejects. A choice that does not force a
     tool is left out when no tool is left, since it cannot stand alone.
     """
@@ -797,6 +797,13 @@ def _translated_tool_kwargs(
                 f"tool_choice forces {name!r}, a tool only Anthropic runs, so it cannot be "
                 "sent to a model from another vendor. Send this request to a Claude model, "
                 "or do not force that tool."
+            )
+        sent_names = {t.get("name") for t in remaining or [] if isinstance(t, dict)}
+        if kind == "tool" and name not in sent_names:
+            return kwargs, (
+                f"tool_choice forces {name!r}, but no tool by that name is left to send to "
+                "a model from another vendor (tools only Anthropic runs are removed). "
+                "Define that tool in tools, or do not force it."
             )
         if kind == "any" and remaining is not None and not remaining:
             return kwargs, (

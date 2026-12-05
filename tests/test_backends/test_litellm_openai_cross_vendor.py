@@ -347,6 +347,10 @@ async def test_a_claude_target_keeps_its_tools_as_sent() -> None:
     [
         ([*SERVER_TOOLS, _tool("get_weather")], {"type": "tool", "name": "web_search"}),
         (SERVER_TOOLS, {"type": "any"}),
+        # A forced name that was never defined is as unanswerable as a dropped one.
+        ([], {"type": "tool", "name": "lookup"}),
+        (SERVER_TOOLS, {"type": "tool", "name": "lookup"}),
+        ([_tool("get_weather")], {"type": "tool", "name": "lookup"}),
     ],
 )
 @pytest.mark.asyncio
