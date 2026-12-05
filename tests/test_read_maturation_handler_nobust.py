@@ -233,6 +233,7 @@ def _drive_session(
     n_turns: int,
     session_id: str,
     saved_out: list[int] | None = None,
+    fresh_out: list[int] | None = None,
     convo=_convo,
     cache_hits: bool = True,
     tools: list[dict] | None = None,
@@ -298,6 +299,8 @@ def _drive_session(
                 assert r.status_code == 200, f"turn {n}: {r.text[:300]}"
                 if saved_out is not None:
                     saved_out.append(int(r.headers.get("x-headroom-tokens-saved", 0)))
+                if fresh_out is not None:
+                    fresh_out.append(proxy.metrics.new_input_saved_tokens_total)
         finally:
             proxy._retry_request = original_retry
     return forwarded
@@ -582,16 +585,13 @@ def test_read_maturation_env_cannot_bypass_stable_rollout(monkeypatch):
     assert cfg.rollout.decision("read_maturation").reason.value == "blocked_by_channel"
 
 
-def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
-    """The savings a request EMITS must be first-appearance.
+def test_a_replayed_marker_counts_every_turn_but_is_new_input_once(monkeypatch):
+    """A matured Read follows the same rule as every other removal.
 
-    Subtracting the replay debt inside the maturation block is not enough on
-    its own: the handler recomputes ``tokens_saved`` from the plain
-    original-vs-optimized diff twice more before the outcome is recorded (the
-    pre-send hook recount and the consistency recount), and either one throws
-    the adjustment away — so every replay turn re-books a removal that was
-    already booked when the Read matured. Assert on the emitted header, which
-    is the same figure the outcome and PERF line carry, not on the manager.
+    Later turns forward the marker instead of the verbatim Read, so each of
+    those requests really is that much smaller and emits the saving again. But
+    it is the SAME removal: only the turn that matured it is compression of
+    new input; on the others the funnel prices it as replayed history.
     """
     from headroom.cache.compression_store import reset_compression_store
 
@@ -609,8 +609,14 @@ def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
         log_requests=False,
     )
     saved: list[int] = []
+    fresh: list[int] = []
     forwarded = _drive_session(
-        config, n_turns=5, session_id="first-appearance-1", saved_out=saved, cache_hits=False
+        config,
+        n_turns=5,
+        session_id="first-appearance-1",
+        saved_out=saved,
+        fresh_out=fresh,
+        cache_hits=False,
     )
 
     first = _first_matured_turn(forwarded)
@@ -618,11 +624,15 @@ def test_replayed_marker_is_not_rebooked_in_the_emitted_savings(monkeypatch):
     replays = saved[first + 1 :]
     assert replays, "expected at least one replay turn after maturation"
 
-    # The turn that matures the Read books its removal, once.
     assert saved[first] > 0, "the maturing turn booked nothing"
-    # Later turns forward the same marker instead of the verbatim Read, so the
-    # wire diff is just as large — but it is the SAME removal, already booked.
-    assert max(replays) < saved[first] * 0.2, (
-        f"replayed marker re-booked through the final accounting path: "
-        f"matured turn saved {saved[first]}, replay turns saved {replays}"
+    assert min(replays) >= saved[first] * 0.8, (
+        f"replay turns stopped counting the marker: matured turn saved {saved[first]}, "
+        f"replay turns saved {replays}"
+    )
+    matured_as_new_input = fresh[first] - (fresh[first - 1] if first else 0)
+    assert matured_as_new_input >= saved[first] * 0.8, (
+        f"the maturing turn was not booked as compression of new input: {fresh}"
+    )
+    assert fresh[-1] - fresh[first] < saved[first] * 0.2, (
+        f"replay turns were booked as compression of new input again: {fresh}"
     )
