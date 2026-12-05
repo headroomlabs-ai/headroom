@@ -1207,16 +1207,18 @@ class CostTracker:
         billed_prompt = max(0, cache_read_tokens) + write_eff + max(0, uncached_tokens)
         threshold = _long_context_threshold(model)
         # Spend is billed by the provider's tier, set by its own count.
-        long_context = max(billed_prompt, tokens_sent) > threshold
-        # Savings take the larger of that and Headroom's local count, as the
-        # savings tracker does, so the session summary and telemetry value the
-        # same removed tokens at the same tier.
-        forwarded_prompt = max(billed_prompt, tokens_sent, local_tokens)
-        savings_long_context = forwarded_prompt > threshold
-        # Compression that kept the prompt under the threshold: the removed
-        # tokens would have billed at the long card, and so would everything
-        # forwarded (see `_tier_crossing_by_model`).
-        crossed = not savings_long_context and forwarded_prompt + tokens_saved > threshold
+        billed_forwarded = max(billed_prompt, tokens_sent)
+        long_context = billed_forwarded > threshold
+        # Removed tokens are valued at the larger of that and Headroom's local
+        # count, as the savings tracker does, so the session summary and
+        # telemetry price them at the same tier.
+        savings_long_context = max(billed_forwarded, local_tokens) > threshold
+        # Compression that kept the BILLED prompt under the threshold: the
+        # removed tokens would have billed at the long card, and so would
+        # everything forwarded (see `_tier_crossing_by_model`). Decided on the
+        # billed count, because the provider's tier is what the premium is
+        # avoided against; a local count over the cutoff must not rule it out.
+        crossed = not long_context and billed_forwarded + tokens_saved > threshold
         if crossed:
             w1h = min(write_1h_eff, write_eff)
             row = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)

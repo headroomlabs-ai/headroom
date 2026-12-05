@@ -614,9 +614,14 @@ def estimate_request_savings_usd(
     # Compression that kept the prompt under the threshold avoided the long
     # card on the whole request: the removed tokens are priced at that card,
     # and the forwarded input and generated output premiums are added on top.
-    forwarded = max(mix.billed, max(_coerce_int(local_input_tokens), 0))
+    # Decided on the billed count where the provider reported one, since its
+    # tier is what the premium is avoided against; the local count stands in
+    # only without a breakdown. A local count already over the threshold must
+    # not rule out a crossing the billed prompt made.
+    forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
     crossed = (
-        not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
+        forwarded <= threshold
+        and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
     def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:

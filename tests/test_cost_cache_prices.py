@@ -618,3 +618,55 @@ def test_pricing_error_never_logs_its_text_at_any_level(monkeypatch: pytest.Monk
     rendered = [formatter.format(r) for r in capture.records if r.levelno >= logging.DEBUG]
     assert any("Failed to get pricing for model 'gpt-4o'" in line for line in rendered)
     assert all("sk-canary" not in line for line in rendered), rendered
+
+
+def test_avoided_long_context_premium_follows_the_billed_count(monkeypatch):
+    """Billed and local forwarded counts straddle the cutoff.
+
+    The provider billed 198,000 tokens at the base card; with the 5,000 removed
+    tokens it would have billed 203,000 at the long card. Headroom's own count
+    (201,000) is already over the cutoff, and it used to rule the crossing out,
+    dropping the avoided premium on the forwarded input from both the session
+    summary and telemetry.
+    """
+    from headroom.pricing.counterfactual import long_context_threshold
+    from headroom.proxy.savings_tracker import estimate_request_savings_usd
+
+    _patch_litellm(
+        monkeypatch,
+        {
+            "m": {
+                "input_cost_per_token": 3e-6,
+                "input_cost_per_token_above_200k_tokens": 6e-6,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+                "litellm_provider": "anthropic",
+            }
+        },
+    )
+    long_context_threshold.cache_clear()
+    tracker = CostTracker()
+    tracker.record_tokens(
+        "m",
+        tokens_saved=5_000,
+        tokens_sent=198_000,
+        provider_reported=True,
+        uncached_tokens=198_000,
+        local_tokens=201_000,
+    )
+    stats = tracker.stats()
+    telemetry = estimate_request_savings_usd(
+        "m",
+        compression_tokens_saved=5_000,
+        uncached_input_tokens=198_000,
+        local_input_tokens=201_000,
+    )
+    long_context_threshold.cache_clear()
+
+    # 5,000 removed at the long card, plus the long card's premium avoided on
+    # the 198,000 forwarded tokens.
+    expected = 5_000 * 6e-6 + 198_000 * (6e-6 - 3e-6)
+    assert stats["cache_aware_savings_usd"] == pytest.approx(expected)
+    assert telemetry["compression"] == pytest.approx(expected)
+    # Spend stays at the base card the provider billed.
+    assert stats["cost_with_headroom_usd"] == pytest.approx(198_000 * 3e-6)
