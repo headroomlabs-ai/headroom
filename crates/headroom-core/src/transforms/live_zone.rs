@@ -116,9 +116,14 @@ use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
 use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
+use super::pipeline::reformats::{
+    csv_schema_table, lossless_pass, TerminalCleanup, LOSSLESS_STRATEGIES, STRATEGY_CSV_SCHEMA,
+};
 use super::pipeline::JsonMinifier;
+use super::pipeline::ReformatTransform;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
 use super::smart_crusher::{SmartCrusher, SmartCrusherConfig};
+use super::terminal_command::cleanable_tool_use_ids;
 use crate::ccr::{compute_key, marker_for, CcrStore};
 use crate::tokenizer::get_tokenizer;
 
@@ -138,6 +143,40 @@ const STRATEGY_CODE_COMPRESSOR: &str = "code_compressor";
 /// the `ml` build has a Kompress arm to emit it.
 #[cfg(feature = "ml")]
 const STRATEGY_KOMPRESS: &str = "kompress";
+
+/// A lossless rewrite at or below this fraction of the input's bytes is
+/// enough on its own: the lossy arm is skipped. Same value as the
+/// pipeline's `reformat_target_ratio` default (`pipeline/config.rs`).
+const LOSSLESS_TARGET_RATIO: f64 = 0.5;
+
+/// Env kill switch shared with Python's `lossless_compaction`
+/// (`HEADROOM_LOSSLESS_COMPACTION=0|false|no|off` disables every lossless
+/// reformat and terminal cleanup). Read per call, like the Python side, so a runtime env
+/// update applies without a restart.
+const LOSSLESS_COMPACTION_ENV: &str = "HEADROOM_LOSSLESS_COMPACTION";
+
+fn lossless_compaction_enabled() -> bool {
+    std::env::var(LOSSLESS_COMPACTION_ENV).map_or(true, |raw| {
+        !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Byte-exact mode, shared with Python (`HEADROOM_LOSSLESS=1|true|yes|on`):
+/// no step may change bytes it cannot restore, so terminal cleanup is off.
+/// Read per call, like [`LOSSLESS_COMPACTION_ENV`].
+const BYTE_EXACT_ENV: &str = "HEADROOM_LOSSLESS";
+
+fn byte_exact_mode() -> bool {
+    std::env::var(BYTE_EXACT_ENV).is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// Empty query context passed to compressors that take a relevance
 /// query string. PR-B3 dispatcher does not yet plumb the user's last
@@ -1066,6 +1105,10 @@ fn compress_anthropic_live_zone_since(
     // produced compressed output; the byte-threshold gate filters
     // sub-threshold content first.
     let tokenizer = get_tokenizer(model);
+    // Tool results that may get terminal cleanup: output of a known build
+    // or test command (see `terminal_command`). Everything else, including
+    // file reads and blocks with no matching call, keeps its bytes.
+    let cleanable = cleanable_tool_use_ids(messages);
 
     for slot in plan {
         let outcome = match slot.kind {
@@ -1081,8 +1124,11 @@ fn compress_anthropic_live_zone_since(
                 block_type,
                 content_text,
                 content_byte_range,
+                tool_use_id,
             } => {
                 let detected = detect_content_type(&content_text);
+                let terminal_cleanup = block_type == "tool_result"
+                    && tool_use_id.is_some_and(|id| cleanable.contains(&id));
                 let outcome: BlockOutcome = compress_one_block(
                     &content_text,
                     detected.content_type,
@@ -1093,6 +1139,7 @@ fn compress_anthropic_live_zone_since(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    terminal_cleanup,
                     request_started,
                 );
                 outcome
@@ -1112,6 +1159,7 @@ fn compress_anthropic_live_zone_since(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    false,
                     request_started,
                 )
             }
@@ -1176,6 +1224,9 @@ fn compress_anthropic_live_zone_since(
 ///    original_tokens` keep the original and tag `RejectedNotSmaller`
 ///    (note: tokens, not bytes, drive the gate).
 /// 4. Otherwise record the replacement and tag `Compressed`.
+///
+/// `terminal_cleanup` is true only for the result of a known build or
+/// test command; it lets [`TerminalCleanup`] strip colour codes first.
 #[allow(clippy::too_many_arguments)]
 fn compress_one_block(
     content_text: &str,
@@ -1187,26 +1238,65 @@ fn compress_one_block(
     tokenizer: &dyn crate::tokenizer::Tokenizer,
     replacements: &mut Vec<Replacement>,
     ccr_store: Option<&dyn CcrStore>,
+    terminal_cleanup: bool,
     request_started: Instant,
 ) -> BlockOutcome {
     // 1. Byte-threshold gate. Empty content always falls through to
     //    `dispatch_compressor` (which short-circuits on empty), so
     //    only check when the slot has real bytes — this preserves
     //    the existing "tool_result with no inner content" pathway.
+    //    The threshold is for the lossy compressors only: lossless steps
+    //    and terminal cleanup have no minimum size, so a small block still
+    //    gets them when the result is strictly smaller in tokens, and is
+    //    left as it is otherwise. No CCR marker, nothing stored.
     if !content_text.is_empty() && content_text.len() < threshold_for(content_type) {
-        return BlockOutcome {
-            message_index,
-            block_index,
-            block_type,
-            action: BlockAction::BelowByteThreshold {
+        let shrunk = marker_free_below_threshold(content_text, content_type, terminal_cleanup)
+            .and_then(|(compressed, strategy)| {
+                let original_tokens = tokenizer.count_text(content_text);
+                let compressed_tokens = tokenizer.count_text(&compressed);
+                (compressed_tokens < original_tokens).then_some((
+                    compressed,
+                    strategy,
+                    original_tokens,
+                    compressed_tokens,
+                ))
+            });
+        let action = match shrunk {
+            Some((compressed, strategy, original_tokens, compressed_tokens)) => {
+                let action = BlockAction::Compressed {
+                    strategy,
+                    original_bytes: content_text.len(),
+                    compressed_bytes: compressed.len(),
+                    original_tokens,
+                    compressed_tokens,
+                };
+                replacements.push(Replacement {
+                    range: content_byte_range,
+                    replacement: serde_json::to_vec(&compressed)
+                        .expect("string is always JSON-encodable"),
+                });
+                action
+            }
+            None => BlockAction::BelowByteThreshold {
                 content_type: content_type.as_str(),
                 byte_count: content_text.len(),
                 threshold_bytes: threshold_for(content_type),
             },
         };
+        return BlockOutcome {
+            message_index,
+            block_index,
+            block_type,
+            action,
+        };
     }
 
-    match dispatch_compressor(content_text, content_type, request_started) {
+    match dispatch_compressor(
+        content_text,
+        content_type,
+        terminal_cleanup,
+        request_started,
+    ) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
             block_index,
@@ -1233,7 +1323,7 @@ fn compress_one_block(
             // stays honest — the marker costs ~6 tokens and we'd
             // rather forward the original than ship a bigger payload
             // for a 5-byte block.
-            let (compressed_for_replacement, ccr_hash_emitted) = if strategy == "json_minifier" {
+            let (compressed_for_replacement, ccr_hash_emitted) = if is_marker_free(strategy) {
                 (compressed, None)
             } else {
                 maybe_inject_ccr_marker(content_text, &compressed, ccr_store)
@@ -1340,6 +1430,8 @@ struct BlockHeader<'a> {
     r#type: Option<&'a str>,
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
+    #[serde(default)]
+    tool_use_id: Option<String>,
 }
 
 /// Per-block dispatch slot the planner emits.
@@ -1354,6 +1446,8 @@ enum SlotKind {
         block_type: String,
         content_text: String,
         content_byte_range: (usize, usize),
+        /// A `tool_result`'s `tool_use_id`, to find the call that made it.
+        tool_use_id: Option<String>,
     },
     /// String-shaped message content (Anthropic legacy shape: the
     /// whole message's `content` is a JSON string, no per-block
@@ -1485,6 +1579,7 @@ fn plan_block_replacements(
                             block_type,
                             content_text: String::new(),
                             content_byte_range: (block_offset_in_body, block_offset_in_body),
+                            tool_use_id: None,
                         },
                     });
                     continue;
@@ -1508,6 +1603,7 @@ fn plan_block_replacements(
                             block_type,
                             content_text: String::new(),
                             content_byte_range: (block_offset_in_body, block_offset_in_body),
+                            tool_use_id: None,
                         },
                     });
                     continue;
@@ -1526,6 +1622,7 @@ fn plan_block_replacements(
                         block_type,
                         content_text: String::new(),
                         content_byte_range: (block_offset_in_body, block_offset_in_body),
+                        tool_use_id: None,
                     },
                 });
                 continue;
@@ -1544,6 +1641,7 @@ fn plan_block_replacements(
                     block_type,
                     content_text: String::new(),
                     content_byte_range: (block_offset_in_body, block_offset_in_body),
+                    tool_use_id: None,
                 },
             });
             continue;
@@ -1560,6 +1658,7 @@ fn plan_block_replacements(
                 block_type,
                 content_text: unescaped,
                 content_byte_range: (inner_field_start_in_body, inner_field_end_in_body),
+                tool_use_id: header.tool_use_id,
             },
         });
     }
@@ -1697,6 +1796,7 @@ enum DispatchResult {
 fn dispatch_compressor(
     text: &str,
     content_type: ContentType,
+    terminal_cleanup: bool,
     request_started: Instant,
 ) -> DispatchResult {
     if text.is_empty() {
@@ -1715,6 +1815,135 @@ fn dispatch_compressor(
         };
     }
 
+    // Marker-free steps run first: terminal cleanup when the caller
+    // allows it, then the lossless reformats (see `pipeline::reformats`).
+    // When they alone reach the pipeline's reformat target ratio, the
+    // block ships without a lossy compressor and without a retrieval
+    // marker. Otherwise the lossy arm runs on the cleaned text (never on
+    // the folded text: a line-dropping compressor must not separate a
+    // fold's header from its rows), and the marker-free rewrite is the
+    // fallback when that arm declines.
+    let (cleaned, best) = marker_free_pass(text, content_type, terminal_cleanup);
+    let Some((folded, strategy)) = best else {
+        return dispatch_lossy_or_table(text, content_type, request_started);
+    };
+    // Grep keeps its lossy SearchCompressor routing for now: lossless is
+    // only its fallback when that compressor declines. Setting this to
+    // `false` is what would let a heading fold replace it.
+    let lossy_first = content_type == ContentType::SearchResults;
+    let sufficient =
+        !lossy_first && folded.len() as f64 <= LOSSLESS_TARGET_RATIO * text.len() as f64;
+    let lossless = |folded| DispatchResult::Compressed {
+        strategy,
+        compressed: folded,
+    };
+    if sufficient {
+        return lossless(folded);
+    }
+    let base = cleaned.as_deref().unwrap_or(text);
+    match dispatch_lossy(base, content_type, request_started) {
+        DispatchResult::NoOp { .. } => lossless(folded),
+        // A lossy rewrite no smaller than the lossless one buys nothing
+        // for its retrieval marker. Grep's compressor keeps first choice
+        // unless its rewrite grew the text (an omission summary on few
+        // rows), which the token gate would reject, losing the fold too.
+        DispatchResult::Compressed { compressed, .. }
+            if compressed.len() >= folded.len()
+                && (!lossy_first || compressed.len() >= base.len()) =>
+        {
+            lossless(folded)
+        }
+        other => other,
+    }
+}
+
+/// Strategies that ship without a retrieval marker: the lossless ones,
+/// whose output carries everything, and terminal cleanup, whose removed
+/// colour codes are not information the model needs (nothing is stored).
+fn is_marker_free(strategy: &str) -> bool {
+    LOSSLESS_STRATEGIES.contains(&strategy) || strategy == TerminalCleanup.name()
+}
+
+/// Terminal cleanup (only when `terminal_cleanup` is set, outside
+/// byte-exact mode), then the [`lossless_pass`] on its output. Returns the
+/// cleaned text, if cleanup changed anything, and the best marker-free
+/// rewrite. A rewrite that includes cleanup is tagged `terminal_cleanup`,
+/// never a lossless strategy, even when a fold ran after it.
+fn marker_free_pass(
+    text: &str,
+    content_type: ContentType,
+    terminal_cleanup: bool,
+) -> (Option<String>, Option<(String, &'static str)>) {
+    if !lossless_compaction_enabled() {
+        return (None, None);
+    }
+    let cleaned = (terminal_cleanup
+        && !byte_exact_mode()
+        && TerminalCleanup.applies_to().contains(&content_type))
+    .then(|| TerminalCleanup.normalize(text))
+    .flatten();
+    let folded = lossless_pass(cleaned.as_deref().unwrap_or(text), content_type);
+    let best = match (&cleaned, folded) {
+        (Some(_), Some((out, _))) => Some((out, TerminalCleanup.name())),
+        (Some(c), None) => Some((c.clone(), TerminalCleanup.name())),
+        (None, folded) => folded,
+    };
+    (cleaned, best)
+}
+
+/// The marker-free rewrite of a block below its lossy byte threshold: the
+/// verified csv-schema table for a JSON array (above the threshold
+/// SmartCrusher already tries it first), the [`marker_free_pass`]
+/// otherwise.
+fn marker_free_below_threshold(
+    text: &str,
+    content_type: ContentType,
+    terminal_cleanup: bool,
+) -> Option<(String, &'static str)> {
+    if arm_disabled(content_type) || !lossless_compaction_enabled() {
+        return None;
+    }
+    if content_type == ContentType::JsonArray {
+        return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
+    }
+    marker_free_pass(text, content_type, terminal_cleanup).1
+}
+
+/// [`dispatch_lossy`], with the verified csv-schema table for a JSON
+/// array the lossy arm left unchanged or only minified: SmartCrusher
+/// tries the table itself only from `min_items_to_analyze` rows.
+fn dispatch_lossy_or_table(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
+    let result = dispatch_lossy(text, content_type, request_started);
+    if content_type != ContentType::JsonArray || !lossless_compaction_enabled() {
+        return result;
+    }
+    let lossy_len = match &result {
+        DispatchResult::NoOp { .. } => text.len(),
+        DispatchResult::Compressed {
+            strategy: "json_minifier",
+            compressed,
+        } => compressed.len(),
+        _ => return result,
+    };
+    match csv_schema_table(text) {
+        Some(table) if table.len() < lossy_len => DispatchResult::Compressed {
+            strategy: STRATEGY_CSV_SCHEMA,
+            compressed: table,
+        },
+        _ => result,
+    }
+}
+
+/// The per-content-type compressor table behind [`dispatch_compressor`].
+fn dispatch_lossy(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     match content_type {
         ContentType::JsonArray => {
             // The detector classifies arrays-of-scalars as JsonArray
@@ -2461,7 +2690,8 @@ pub fn compress_openai_chat_live_zone(
             slot.block_type,
             tokenizer.as_ref(),
             &mut replacements,
-            None, // PR-C2: no CCR store yet on the OpenAI path.
+            None,  // PR-C2: no CCR store yet on the OpenAI path.
+            false, // no command signal on this path: no terminal cleanup
             request_started,
         );
         block_outcomes.push(outcome);
@@ -2973,7 +3203,8 @@ pub fn compress_openai_responses_live_zone(
             slot.block_type,
             tokenizer.as_ref(),
             &mut replacements,
-            None, // PR-C3: no CCR store on the Responses path yet.
+            None,  // PR-C3: no CCR store on the Responses path yet.
+            false, // no command signal on this path: no terminal cleanup
             request_started,
         );
         block_outcomes.push(outcome);

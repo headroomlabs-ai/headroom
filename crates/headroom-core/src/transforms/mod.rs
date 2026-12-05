@@ -33,6 +33,7 @@ pub mod safety;
 pub mod search_compressor;
 pub mod smart_crusher;
 pub mod tag_protector;
+pub mod terminal_command;
 pub mod text_crusher;
 pub mod unidiff_detector;
 

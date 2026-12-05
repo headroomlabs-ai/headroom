@@ -52,10 +52,11 @@ fn first_tool_result_action(out: &LiveZoneOutcome) -> BlockAction {
 
 #[test]
 fn below_threshold_no_compression_attempted() {
-    // 200 bytes of homogeneous JSON dicts — well below the 512 B
-    // JsonArray threshold. The dispatcher must record
-    // `BelowByteThreshold` and emit `NoChange`; no compressor runs.
-    let small_array: Vec<Value> = (0..3).map(|i| json!({"id": i, "v": "x"})).collect();
+    // A small JSON array below the 512 B JsonArray threshold that no
+    // lossless step can shrink (no two items share keys, so there is no
+    // table to make). The dispatcher must record `BelowByteThreshold` and
+    // emit `NoChange`; no lossy compressor runs below its threshold.
+    let small_array: Vec<Value> = vec![json!({"a": 1}), json!({"b": 2}), json!({"c": 3})];
     let payload = serde_json::to_string(&small_array).unwrap();
     assert!(
         payload.len() < 512,
@@ -125,5 +126,40 @@ fn above_threshold_compression_attempted() {
         other => panic!(
             "expected Compressed or RejectedNotSmaller after byte-threshold pass, got {other:?}"
         ),
+    }
+}
+
+#[test]
+fn a_json_array_with_a_serde_private_key_is_forwarded_byte_for_byte() {
+    // serde_json reads an object keyed `$serde_json::private::Number` as a
+    // number, so any table made from the parsed rows would flatten each
+    // such object into a scalar. The block must pass through unchanged,
+    // whether the key is written literally or with an escape, below and
+    // above the JSON-array byte threshold.
+    use headroom_core::transforms::live_zone::threshold_for;
+    use headroom_core::transforms::{detect_content_type, ContentType};
+    let threshold = threshold_for(ContentType::JsonArray);
+    for key in [
+        r"$serde_json::private::Number",
+        r"\u0024serde_json::private::Number",
+    ] {
+        for rows in [5, 8] {
+            let row = format!(
+                r#"{{"measurement_status":{{"{key}":"1"}},"environment_name":"production"}}"#
+            );
+            let payload = format!("[{}]", vec![row; rows].join(","));
+            assert_eq!(rows > 5, payload.len() >= threshold, "{}", payload.len());
+            assert_eq!(
+                detect_content_type(&payload).content_type,
+                ContentType::JsonArray
+            );
+            let body = body_with_tool_result(&payload);
+            let out = dispatch(&body);
+            assert!(
+                matches!(out, LiveZoneOutcome::NoChange { .. }),
+                "{key} x{rows}: {:?}",
+                first_tool_result_action(&out)
+            );
+        }
     }
 }

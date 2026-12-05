@@ -1,0 +1,546 @@
+[
+ {
+  "command": "cargo build",
+  "allow": true
+ },
+ {
+  "command": "cargo test --no-fail-fast",
+  "allow": true
+ },
+ {
+  "command": "cargo +nightly clippy --all-targets",
+  "allow": true
+ },
+ {
+  "command": "cargo check",
+  "allow": true
+ },
+ {
+  "command": "cargo fmt --check",
+  "allow": true
+ },
+ {
+  "command": "cd /repo && cargo test --no-fail-fast 2>&1 | tail -40",
+  "allow": true
+ },
+ {
+  "command": "cargo test 2>&1 | tail -n 50",
+  "allow": true
+ },
+ {
+  "command": "cargo build | head -20",
+  "allow": true
+ },
+ {
+  "command": "cargo build 2>&1 | grep -n warning",
+  "allow": true
+ },
+ {
+  "command": "pytest -q | rg -i failed",
+  "allow": true
+ },
+ {
+  "command": "RUST_LOG=debug cargo test",
+  "allow": true
+ },
+ {
+  "command": "timeout 600 npm test",
+  "allow": true
+ },
+ {
+  "command": "npm ci",
+  "allow": true
+ },
+ {
+  "command": "pnpm install",
+  "allow": true
+ },
+ {
+  "command": "yarn build",
+  "allow": true
+ },
+ {
+  "command": "go test ./...",
+  "allow": true
+ },
+ {
+  "command": "go vet ./...",
+  "allow": true
+ },
+ {
+  "command": "pytest -q tests/a.py",
+  "allow": true
+ },
+ {
+  "command": "/usr/local/bin/pytest -q",
+  "allow": true
+ },
+ {
+  "command": "python -m pytest -x",
+  "allow": true
+ },
+ {
+  "command": "uv run pytest &> out.log",
+  "allow": true
+ },
+ {
+  "command": "poetry run mypy headroom",
+  "allow": true
+ },
+ {
+  "command": "uv sync",
+  "allow": true
+ },
+ {
+  "command": "uv pip install -e .",
+  "allow": true
+ },
+ {
+  "command": "pip install -r requirements.txt",
+  "allow": true
+ },
+ {
+  "command": "tsc --noEmit",
+  "allow": true
+ },
+ {
+  "command": "eslint src",
+  "allow": true
+ },
+ {
+  "command": "ruff check .",
+  "allow": true
+ },
+ {
+  "command": "ruff format --check .",
+  "allow": true
+ },
+ {
+  "command": "mypy headroom",
+  "allow": true
+ },
+ {
+  "command": "make",
+  "allow": true
+ },
+ {
+  "command": "make test",
+  "allow": true
+ },
+ {
+  "command": "make lint; make test",
+  "allow": true
+ },
+ {
+  "command": "time make all",
+  "allow": true
+ },
+ {
+  "command": "cat app.log",
+  "allow": false
+ },
+ {
+  "command": "sed -n 1,80p src/main.rs",
+  "allow": false
+ },
+ {
+  "command": "head -50 a.log",
+  "allow": false
+ },
+ {
+  "command": "tail -n 20 build.log",
+  "allow": false
+ },
+ {
+  "command": "git show HEAD:src/a.rs",
+  "allow": false
+ },
+ {
+  "command": "git diff",
+  "allow": false
+ },
+ {
+  "command": "rg -n foo src",
+  "allow": false
+ },
+ {
+  "command": "grep -r foo .",
+  "allow": false
+ },
+ {
+  "command": "ls -la",
+  "allow": false
+ },
+ {
+  "command": "xxd f.bin",
+  "allow": false
+ },
+ {
+  "command": "od -c f",
+  "allow": false
+ },
+ {
+  "command": "jq -C . f.json",
+  "allow": false
+ },
+ {
+  "command": "awk 1 a.py",
+  "allow": false
+ },
+ {
+  "command": "python script.py",
+  "allow": false
+ },
+ {
+  "command": "ls --color=always",
+  "allow": false
+ },
+ {
+  "command": "svn diff",
+  "allow": false
+ },
+ {
+  "command": "cat a.py | tee /tmp/x",
+  "allow": false
+ },
+ {
+  "command": "find . | xargs cat",
+  "allow": false
+ },
+ {
+  "command": "make && git diff",
+  "allow": false
+ },
+ {
+  "command": "git --no-pager diff",
+  "allow": false
+ },
+ {
+  "command": "git -C r show",
+  "allow": false
+ },
+ {
+  "command": "git -c color.ui=always log -p",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x a.py",
+  "allow": false
+ },
+ {
+  "command": "cargo test | tail -n 50 app.log",
+  "allow": false
+ },
+ {
+  "command": "make | rg TODO src",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x < a.py",
+  "allow": false
+ },
+ {
+  "command": "cargo build < input.txt",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep -r x",
+  "allow": false
+ },
+ {
+  "command": "cargo build | tee build.log",
+  "allow": false
+ },
+ {
+  "command": "cargo build | cat",
+  "allow": false
+ },
+ {
+  "command": "cargo build && cat build.log",
+  "allow": false
+ },
+ {
+  "command": "cargo build & cat x.log",
+  "allow": false
+ },
+ {
+  "command": "cargo run",
+  "allow": false
+ },
+ {
+  "command": "cargo run --bin x",
+  "allow": false
+ },
+ {
+  "command": "go run main.go",
+  "allow": false
+ },
+ {
+  "command": "npm run lint",
+  "allow": false
+ },
+ {
+  "command": "npm exec foo",
+  "allow": false
+ },
+ {
+  "command": "npx eslint src",
+  "allow": false
+ },
+ {
+  "command": "pnpm dlx foo",
+  "allow": false
+ },
+ {
+  "command": "yarn dlx foo",
+  "allow": false
+ },
+ {
+  "command": "bun x foo",
+  "allow": false
+ },
+ {
+  "command": "bunx foo",
+  "allow": false
+ },
+ {
+  "command": "docker run img",
+  "allow": false
+ },
+ {
+  "command": "docker exec c ls",
+  "allow": false
+ },
+ {
+  "command": "terraform show",
+  "allow": false
+ },
+ {
+  "command": "terraform output",
+  "allow": false
+ },
+ {
+  "command": "uv run cat a.log",
+  "allow": false
+ },
+ {
+  "command": "uv run python script.py",
+  "allow": false
+ },
+ {
+  "command": "poetry run python x.py",
+  "allow": false
+ },
+ {
+  "command": "make show",
+  "allow": false
+ },
+ {
+  "command": "make -C sub test",
+  "allow": false
+ },
+ {
+  "command": "prettier src/a.ts",
+  "allow": false
+ },
+ {
+  "command": "black --diff a.py",
+  "allow": false
+ },
+ {
+  "command": "cd repo",
+  "allow": false
+ },
+ {
+  "command": "npm test $(cat args)",
+  "allow": false
+ },
+ {
+  "command": "echo \"; cargo build\"",
+  "allow": false
+ },
+ {
+  "command": "cargo test -- 'a;b'",
+  "allow": false
+ },
+ {
+  "command": "",
+  "allow": false
+ },
+ {
+  "command": "make test lint",
+  "allow": true
+ },
+ {
+  "command": "make -j8 build",
+  "allow": true
+ },
+ {
+  "command": "make -k -s test",
+  "allow": true
+ },
+ {
+  "command": "make test show-config",
+  "allow": false
+ },
+ {
+  "command": "make build print-file",
+  "allow": false
+ },
+ {
+  "command": "make -f other.mk test",
+  "allow": false
+ },
+ {
+  "command": "make -fother.mk test",
+  "allow": false
+ },
+ {
+  "command": "make VAR=1 test",
+  "allow": false
+ },
+ {
+  "command": "make -j 4 test",
+  "allow": false
+ },
+ {
+  "command": "make -DSHOW_LOG test",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep warn*",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x *.py",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x src/a.py",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep error?",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep [ab]rror",
+  "allow": false
+ },
+ {
+  "command": "cargo build | grep x ~",
+  "allow": false
+ },
+ {
+  "command": "pytest tests/test_*.py",
+  "allow": false
+ },
+ {
+  "command": "npm --prefix test --silent run show",
+  "allow": false
+ },
+ {
+  "command": "npm --prefix test run show",
+  "allow": false
+ },
+ {
+  "command": "npm -C test run show",
+  "allow": false
+ },
+ {
+  "command": "npm --workspace test run show",
+  "allow": false
+ },
+ {
+  "command": "npm -w test run show",
+  "allow": false
+ },
+ {
+  "command": "pnpm --filter test run show",
+  "allow": false
+ },
+ {
+  "command": "pnpm -C test run show",
+  "allow": false
+ },
+ {
+  "command": "yarn --cwd test run show",
+  "allow": false
+ },
+ {
+  "command": "cargo --manifest-path test run",
+  "allow": false
+ },
+ {
+  "command": "cargo --config test run",
+  "allow": false
+ },
+ {
+  "command": "cargo -Z test run",
+  "allow": false
+ },
+ {
+  "command": "cargo --color always build",
+  "allow": false
+ },
+ {
+  "command": "go -C test run ./show",
+  "allow": false
+ },
+ {
+  "command": "ruff --config test format x",
+  "allow": false
+ },
+ {
+  "command": "pip --log test show pkg",
+  "allow": false
+ },
+ {
+  "command": "uv --directory test run show",
+  "allow": false
+ },
+ {
+  "command": "uv pip --directory install list",
+  "allow": false
+ },
+ {
+  "command": "mvn test exec:java",
+  "allow": false
+ },
+ {
+  "command": "mvn -f other.xml test",
+  "allow": false
+ },
+ {
+  "command": "mvn -pl test exec:java",
+  "allow": false
+ },
+ {
+  "command": "gradle test showConfig",
+  "allow": false
+ },
+ {
+  "command": "gradle -p test run",
+  "allow": false
+ },
+ {
+  "command": "npm --silent test",
+  "allow": true
+ },
+ {
+  "command": "cargo -q build --release",
+  "allow": true
+ },
+ {
+  "command": "cargo test -p headroom-core --features x",
+  "allow": true
+ },
+ {
+  "command": "mvn -B -DskipTests package",
+  "allow": true
+ },
+ {
+  "command": "gradle --offline test check",
+  "allow": true
+ }
+]
