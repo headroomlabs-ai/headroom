@@ -316,6 +316,9 @@ async def test_funnel_passes_canonical_record_tokens_shape() -> None:
         # Places a model its name does not identify in a cache-pricing family
         # when the tool savings are priced, as metrics.record_request does.
         "provider": "anthropic",
+        # Headroom's own count of the forwarded prompt, apart from the billed
+        # count above, so the savings tier matches metrics.record_request.
+        "local_tokens": 300,
     }
 
 

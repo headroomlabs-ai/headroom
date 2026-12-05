@@ -268,7 +268,7 @@
                             <span x-text="'Of new input: ' + (stats.tokens?.new_input_savings_percent || 0).toFixed(2) + '%'" title="Savings as a fraction of the tokens that newly entered context (uncached + cache write), which is what compression can touch. The headline above recounts the session's cached history on every turn, so it reads low on a long session even when compression is working."></span>
                         </div>
                         <div class="mt-1 text-xs text-gray-600 leading-relaxed">
-                            <span x-text="'Cost-weighted: ' + (stats.tokens?.cost_weighted_savings_percent || 0).toFixed(1) + '%'" title="The same saving in money. Lower than the token share because most removed tokens would have been cheap prefix-cache reads."></span>
+                            <span x-text="'Cost-weighted: ' + (stats.tokens?.cost_weighted_savings_percent_available === false ? 'N/A' : (stats.tokens?.cost_weighted_savings_percent || 0).toFixed(1) + '%')" title="The same saving in money. Lower than the token share because most removed tokens would have been cheap prefix-cache reads."></span>
                         </div>
                         <div class="mt-2 h-8">
                             <svg class="w-full h-full" viewBox="0 0 100 32" preserveAspectRatio="none" role="img"
@@ -298,8 +298,8 @@
                                   x-text="'$' + formatCurrency(stats.summary?.cost?.total_saved_usd || 0)"
                                   title="Dollars Headroom kept off the bill: message compression and tool-schema deferral, priced at what those tokens would actually have been billed given each request's cache mix."></span>
                             <span class="text-sm text-emerald-400"
-                                  x-text="(stats.summary?.cost?.savings_pct || 0).toFixed(1) + '%'"
-                                  title="Total saved as a fraction of the without-Headroom baseline"></span>
+                                  x-text="stats.summary?.cost?.savings_pct_available === false ? 'N/A' : (stats.summary?.cost?.savings_pct || 0).toFixed(1) + '%'"
+                                  :title="stats.summary?.cost?.savings_pct_available === false ? 'No rate: some of the spend could not be priced, so there is no baseline to divide by' : 'Total saved as a fraction of the without-Headroom baseline'"></span>
                         </div>
                         <div class="mt-1 text-xs text-gray-500 leading-relaxed"
                              x-text="'Measured $' + formatCurrency(stats.summary?.cost?.measured_saved_usd || 0) + ' · projected $' + formatCurrency(stats.summary?.cost?.projected_saved_usd || 0)"

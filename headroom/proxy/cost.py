@@ -851,7 +851,10 @@ def build_session_summary(
             "total_saved_usd": total_saved_usd,
             "measured_saved_usd": round(measured_saved, 2),
             "projected_saved_usd": round(ext_projected_usd, 2),
+            # 0.0 when no rate can be measured; ``savings_pct_available`` tells
+            # that apart from a session that genuinely saved nothing.
             "savings_pct": savings_pct_cost,
+            "savings_pct_available": _baseline_is_meaningful,
             # Provider-side, NOT part of total_saved_usd: the discount the
             # provider gives on cache reads, which Headroom helps land but does
             # not create. Already reflected in with_headroom_usd.
@@ -1130,6 +1133,7 @@ class CostTracker:
         provider_reported: bool = False,
         provider: str | None = None,
         replayed_saved: int = 0,
+        local_tokens: int = 0,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
 
@@ -1164,6 +1168,11 @@ class CostTracker:
                 this conversation already removed. It prices as cached-prefix
                 content instead of live zone, and only when the request
                 reported a cache breakdown.
+            local_tokens: Headroom's own count of the forwarded prompt, passed
+                apart from ``tokens_sent`` because that is the billed count
+                when ``provider_reported``. It takes part in choosing the
+                long-context tier the savings are valued at, exactly as the
+                savings tracker uses it, and never in what was spent.
         """
         # Post-guard invariant (all providers): Headroom never forwards a request
         # larger than the original (handlers revert any inflation before sending),
@@ -1197,12 +1206,17 @@ class CostTracker:
         write_1h_eff = 0 if cache_inferred else max(0, cache_write_1h_tokens)
         billed_prompt = max(0, cache_read_tokens) + write_eff + max(0, uncached_tokens)
         threshold = _long_context_threshold(model)
-        forwarded_prompt = max(billed_prompt, tokens_sent)
-        long_context = forwarded_prompt > threshold
+        # Spend is billed by the provider's tier, set by its own count.
+        long_context = max(billed_prompt, tokens_sent) > threshold
+        # Savings take the larger of that and Headroom's local count, as the
+        # savings tracker does, so the session summary and telemetry value the
+        # same removed tokens at the same tier.
+        forwarded_prompt = max(billed_prompt, tokens_sent, local_tokens)
+        savings_long_context = forwarded_prompt > threshold
         # Compression that kept the prompt under the threshold: the removed
         # tokens would have billed at the long card, and so would everything
         # forwarded (see `_tier_crossing_by_model`).
-        crossed = not long_context and forwarded_prompt + tokens_saved > threshold
+        crossed = not savings_long_context and forwarded_prompt + tokens_saved > threshold
         if crossed:
             w1h = min(write_1h_eff, write_eff)
             row = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)
@@ -1237,7 +1251,7 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="live_zone",
             )
-            wkey = (key, long_context or crossed)
+            wkey = (key, savings_long_context or crossed)
             self._saved_write_5m_by_tier[wkey] = self._saved_write_5m_by_tier.get(wkey, 0.0) + c_w5m
             self._saved_write_1h_by_tier[wkey] = self._saved_write_1h_by_tier.get(wkey, 0.0) + c_w1h
             self._saved_list_by_tier[wkey] = self._saved_list_by_tier.get(wkey, 0.0) + c_list
@@ -1251,7 +1265,7 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="history",
             )
-            rkey = (key, long_context or crossed)
+            rkey = (key, savings_long_context or crossed)
             for bucket, part in (
                 (self._saved_read_by_tier, r_read),
                 (self._saved_write_5m_by_tier, r_w5m),
@@ -1285,7 +1299,7 @@ class CostTracker:
                     cache_inferred=cache_inferred,
                 ),
                 region=Region.PREFIX,
-                local_tokens=tokens_sent,
+                long_context=savings_long_context,
                 provider=provider,
                 fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
             )
@@ -1321,7 +1335,7 @@ class CostTracker:
             self._book_folded_usd(
                 model,
                 long_context=long_context,
-                savings_long_context=long_context or crossed,
+                savings_long_context=savings_long_context or crossed,
                 tokens_saved=fresh_saved,
                 replayed_saved=replayed_saved,
                 tokens_sent=tokens_sent,

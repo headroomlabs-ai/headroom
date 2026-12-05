@@ -794,6 +794,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             provider_reported=input_provider_reported,
             # Prices the tool savings as metrics.record_request does above.
             provider=outcome.provider,
+            # The savings tier follows the local count too, as it does for
+            # metrics.record_request; spend stays on the billed count above.
+            local_tokens=outcome.optimized_tokens,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
