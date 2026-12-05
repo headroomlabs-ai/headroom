@@ -256,7 +256,12 @@ Python proxy trusts loopback callers (no token needed, and access to
   handshake (loopback peer, loopback upstream `Host`) as local. The front
   has already required the token from that caller, but the Python side
   grants it local treatment, so upgrade the Python proxy first when
-  WebSocket clients reach the front remotely.
+  WebSocket clients reach the front remotely. Upgrade Python first only
+  together with the front: a front without relay-proof support sends the
+  reserved `Host` but no proof, so an upgraded Python proxy that has a
+  token configured answers its remote HTTP callers 403 until the front is
+  upgraded too. Do both in one maintenance window, or leave the Python
+  token unset until the front sends the proof.
 - A non-loopback `--listen` with no token refuses to start. Set
   `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` only when something else
   already restricts who can reach the port.
