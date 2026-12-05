@@ -215,6 +215,47 @@ def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, toke
     assert [c for c in clocks if c not in out] == []
 
 
+class _KeepEveryWordKompress:
+    """A loaded Kompress whose pass keeps every word: it drops only the final
+    newline of what it is given."""
+
+    def is_ready(self) -> bool:
+        return True
+
+    def is_loading(self) -> bool:
+        return False
+
+    def compress(self, content, *args, **kwargs):
+        from headroom.transforms.kompress_compressor import KompressResult
+
+        kept = content.rstrip("\n")
+        return KompressResult(kept, content, len(content), len(kept), 1.0)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_a_relevance_split_weaker_than_the_fold_does_not_displace_it(ccr, tokenizer, monkeypatch):
+    # `cat` output goes through the strategy dispatch, where the relevance
+    # split sends the low-relevance records to Kompress. For these logfmt rows
+    # its candidate beats `compact_lossless` of the block, which does not fold
+    # them, but saves less than the search fold, so the fold must ship.
+    row = _PREFIXED_CLOCKS["logfmt-iso"]
+    candidates: list[str | None] = []
+    split = ContentRouter._relevance_split_compress
+
+    def spy(self, content, kind, query):
+        candidates.append(split(self, content, kind, query))
+        return candidates[-1]
+
+    monkeypatch.setattr(ContentRouter, "_get_kompress", lambda self: _KeepEveryWordKompress())
+    monkeypatch.setattr(ContentRouter, "_relevance_split_compress", spy)
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route("cat app.log", text, ccr, tokenizer)
+    assert [c for c in candidates if c is not None], "no split candidate was made"
+    assert any(t.endswith(":lossless_search") for t in transforms), transforms
+    assert search_unheading(out, clocks=True) == text
+
+
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 @pytest.mark.parametrize("path", ["results,14", "my notes 14", "ts=14", "x[14"])
 def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(path, ccr, tokenizer):
