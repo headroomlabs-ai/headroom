@@ -722,10 +722,14 @@ class SmartCrusher(Transform):
         leave it alone, rewrite an object's values (keys are never dropped),
         rewrite a nested array (rows dropped, or compacted into a string) or
         a string (stringified JSON re-rendered, or an opaque blob replaced by
-        a marker). Scalars are never touched.
+        a marker). Scalars are never touched. Rust's scalar drop sentinel is
+        its own appended entry, never one slot's rewrite (unless it is the
+        source entry itself).
         """
         if SmartCrusher._canon(kept) == SmartCrusher._canon(source):
             return True
+        if isinstance(kept, str) and _ITEMS_DROP_MARKER.fullmatch(kept):
+            return False
         if isinstance(source, dict):
             return isinstance(kept, dict) and kept.keys() == source.keys()
         if isinstance(source, list):
@@ -734,14 +738,29 @@ class SmartCrusher(Transform):
 
     @staticmethod
     def _constants_fit(constants: dict[str, Any], source: list[Any]) -> bool:
-        """Whether `constants` could have been factored out of `source`: Rust
-        only factors a field that every object row holds with one value."""
-        return all(
-            k in row and SmartCrusher._canon(row[k]) == SmartCrusher._canon(v)
-            for row in source
-            if isinstance(row, dict)
-            for k, v in constants.items()
-        )
+        """Whether `constants` could have been factored out of `source`, by
+        Rust's own rule (`analyzer.rs`): every object row holds one string form
+        of the field (a missing key and null both read ``None``), and the
+        constant is the first non-null value. A row with a different value of
+        the same form (null next to ``"None"``) is simply left unstripped."""
+        rows = [row for row in source if isinstance(row, dict)]
+
+        def form(v: Any) -> str:
+            if isinstance(v, str):
+                return v
+            if v is None or isinstance(v, bool):
+                return str(v)
+            # shortcut: a float in exponent form may spell differently than
+            # serde does; only matters for such a float used as a constant
+            return json.dumps(v, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+        for k, v in constants.items():
+            first = next((row[k] for row in rows if row.get(k) is not None), None)
+            if first is None or SmartCrusher._canon(first) != SmartCrusher._canon(v):
+                return False
+            if {form(row.get(k)) for row in rows} != {form(v)}:
+                return False
+        return True
 
     def _restore_protected_in_source_order(
         self, source: list[Any], kept: list[Any]
@@ -764,8 +783,9 @@ class SmartCrusher(Transform):
         An edge entry is metadata only when it is exactly what Rust writes
         (`_is_rust_constants_sentinel`, `_is_rust_drop_sentinel`; a leading
         one also needs three or more entries, since Rust factors constants
-        only out of two or more kept rows, and constants every object row
-        holds) and does not equal the source row at that edge. A row that merely carries such a key is payload. When
+        only out of two or more kept rows, and only constants its analyzer
+        would pick, `_constants_fit`) and does not equal the source row at that
+        edge. A row that merely carries such a key is payload. When
         an edge entry could be either, both readings are tried: they must
         place the rows identically, else `None`. `None` is also the answer
         for reordered rows, an entry no rewrite can produce, and a

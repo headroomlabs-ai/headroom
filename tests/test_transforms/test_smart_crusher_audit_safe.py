@@ -866,3 +866,117 @@ def test_restore_protected_fails_closed_when_an_edge_entry_reads_two_ways() -> N
     other = {"_ccr_dropped": "<<ccr:bbbbbbbbbbbb 1_rows_offloaded>>"}
 
     assert crusher._restore_protected_in_source_order([row, lookalike], [row, other]) is None
+
+
+def _log_lines() -> list[str]:
+    """Nine equal-length log strings, the fifth the only non-error one."""
+    lines = [f"error {i:04d} xxxxxxxx" for i in range(9)]
+    lines[4] = "ready 0004 xxxxxxxx"
+    return lines
+
+
+def test_crush_keeps_log_compression_when_one_interior_string_is_dropped() -> None:
+    """Rust drops one string and appends one scalar drop sentinel, so the output
+    is as long as the source. The sentinel is metadata, never the protected last
+    string's rewrite: the compressed result ships with that line verbatim."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    lines = _log_lines()
+    content = json.dumps(lines)
+    plain = json.loads(
+        SmartCrusher(SmartCrusherConfig(max_items_after_crush=3)).crush(content).compressed
+    )
+    assert len(plain) == len(lines)  # the shape this regression needs
+    assert "ready 0004 xxxxxxxx" not in plain and "more items" in plain[-1]
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["0008"], max_items_after_crush=3)
+    )
+    result = crusher.crush(content)
+    assert result.strategy != "audit_safe:fail_closed"
+    out = json.loads(result.compressed)
+    assert out == plain
+    assert out.count(lines[-1]) == 1
+    assert out[-1].startswith("… 1 more items <<ccr:")
+
+
+def test_crush_restores_a_dropped_log_line_before_the_scalar_drop_sentinel() -> None:
+    """Same shape, but the protected line is the one Rust dropped: it returns
+    verbatim at its source position and the sentinel stays last."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    lines = _log_lines()
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["ready"], max_items_after_crush=3)
+    )
+    result = crusher.crush(json.dumps(lines))
+    assert result.strategy != "audit_safe:fail_closed"
+    out = json.loads(result.compressed)
+    assert out.count("ready 0004 xxxxxxxx") == 1
+    assert out.index("ready 0004 xxxxxxxx") == 4
+    assert out[-1].startswith("… 1 more items <<ccr:")
+
+
+def test_scalar_drop_sentinel_is_never_a_same_slot_string_rewrite() -> None:
+    """Only Rust's exact scalar marker is excluded; a stringified table is still
+    rewritten string-to-string in place, and an unchanged string still fits."""
+    from headroom.transforms.smart_crusher import SmartCrusher
+
+    marker = "… 1 more items <<ccr:0123456789ab 1_items_offloaded>>"
+    fits = SmartCrusher._is_positional_rewrite
+    assert not fits(marker, "error 0008 xxxxxxxx")
+    assert not fits(marker, ["nested"])
+    assert fits(marker, marker)  # the source entry itself is not metadata
+    assert fits("[compacted table]", json.dumps(_table()))
+    assert fits("… 1 more items <<ccr:plain text>>", "error 0008 xxxxxxxx")  # not Rust's marker
+
+
+def test_crush_keeps_compression_of_a_nullable_factored_column() -> None:
+    """Rust's analyzer counts JSON null and the string "None" as one value, takes
+    the first non-null one as the constant and strips only exactly equal values.
+    That metadata is real: compression survives and the protected rows return
+    verbatim, the null one keeping its own `owner`."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    rows = [{"id": i, "kind": "heartbeat", "owner": "None"} for i in range(40)]
+    rows[7]["owner"] = None
+    content = json.dumps(rows)
+    cfg = {
+        "factor_out_constants": True,
+        "lossless_min_savings_ratio": 0.99,
+        "max_items_after_crush": 8,
+    }
+    plain = json.loads(SmartCrusher(SmartCrusherConfig(**cfg)).crush(content).compressed)
+    assert plain[0] == {"_constant_fields": {"kind": "heartbeat", "owner": "None"}}
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=[r'"id": (7|20),'], **cfg)
+    )
+    result = crusher.crush(content)
+    assert result.strategy != "audit_safe:fail_closed"
+    out = json.loads(result.compressed)
+    assert out[0] == plain[0]
+    assert out.count(rows[7]) == 1 and out.count(rows[20]) == 1
+    assert out.index(rows[7]) < out.index(rows[20])
+    assert len(out) < len(rows)
+
+
+def test_constants_fit_follows_rusts_notion_of_a_constant_column() -> None:
+    """`_constants_fit` accepts what Rust's analyzer treats as constant (one
+    string form across every object row, the first non-null value as the
+    constant) and rejects anything else."""
+    from headroom.transforms.smart_crusher import SmartCrusher
+
+    fit = SmartCrusher._constants_fit
+    rows = lambda *vals: [{"id": i, "owner": v} for i, v in enumerate(vals)]  # noqa: E731
+
+    assert fit({"owner": "None"}, rows("None", None, "None"))  # null reads as "None"
+    assert fit({"owner": "None"}, rows(None, "None"))  # first non-null is the constant
+    assert fit({"owner": 1}, rows(1, "1"))  # same string form
+    assert fit({"owner": "a"}, [*rows("a", "a"), "not a row", 3])  # non-object entries skipped
+    assert not fit({"owner": None}, rows(None, None))  # Rust never reports an all-null constant
+    assert not fit({"owner": "x"}, rows("x", None))  # null is "None", not "x"
+    assert not fit({"owner": "x"}, rows("x", "y"))
+    assert not fit({"owner": "y"}, rows("x", "x"))
+    assert not fit({"owner": "x"}, [{"id": 0, "owner": "x"}, {"id": 1}])  # a missing key reads null
+    assert not fit({"owner": "x"}, [1, "row"])  # no object row, nothing was factored
