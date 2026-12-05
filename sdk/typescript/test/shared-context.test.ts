@@ -244,6 +244,29 @@ describe("SharedContext eviction", () => {
     expect(keys).toEqual(["a", "c"]);
   });
 
+  it("breaks a same-millisecond tie by write order, not Map position", async () => {
+    mockFetch.mockResolvedValue(mockCompressResponse("data"));
+
+    const ctx = new SharedContext({
+      baseUrl: "http://test:8787",
+      maxEntries: 2,
+    });
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(1_000_000);
+    await ctx.put("a", "data");
+    now.mockReturnValue(1_000_100);
+    await ctx.put("b", "data");
+    // The rewrite of "a" lands in the millisecond of "b"'s write, and Map.set
+    // keeps "a" in first position: the tie must not read as "a is older".
+    await ctx.put("a", "data");
+    now.mockReturnValue(1_000_200);
+    await ctx.put("c", "data"); // should evict "b"
+    const keys = ctx.keys();
+    now.mockRestore();
+
+    expect(keys).toEqual(["a", "c"]);
+  });
+
   it("holds the bound when puts run concurrently", async () => {
     mockFetch.mockImplementation(async () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
