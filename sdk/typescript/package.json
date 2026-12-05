@@ -1,6 +1,6 @@
 {
   "name": "headroom-ai",
-  "version": "0.44.0",
+  "version": "0.45.0",
   "description": "Compress tool outputs, logs, JSON and chat history before each LLM call. Fewer input tokens, same answers. Adapters for OpenAI, Anthropic, Gemini and the Vercel AI SDK. Runs against the local Headroom proxy (pip install \"headroom-ai[proxy]\").",
   "keywords": [
     "llm",
@@ -120,17 +120,17 @@
     }
   },
   "devDependencies": {
-    "@ai-sdk/anthropic": "^4.0.99",
-    "@ai-sdk/openai": "^4.0.111",
-    "@ai-sdk/provider": "^4.0.37",
-    "@anthropic-ai/sdk": "^1.6.0",
-    "@types/node": "^26.6.6",
-    "ai": "^7.0.166",
+    "@ai-sdk/anthropic": "^4.0.111",
+    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/provider": "^4.0.39",
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@types/node": "^26.6.11",
+    "ai": "^7.0.184",
     "dotenv": "^18.0.10",
-    "openai": "^7.53.0",
+    "openai": "^7.65.0",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "esbuild": "^0.28.2"

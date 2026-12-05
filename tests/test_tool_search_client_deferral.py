@@ -299,7 +299,7 @@ def test_resident_set_is_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
     """So deferring built-ins can be measured instead of guessed."""
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash,read")
 
-    assert resolved_core_tools() == frozenset({"bash", "read", "toolsearch", "workflow"})
+    assert resolved_core_tools() == frozenset({"bash", "read", "toolsearch"})
 
     tools = [
         {"name": "bash", "input_schema": {}},
@@ -617,14 +617,14 @@ def test_legacy_env_var_is_honoured(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE", "bash,read")
 
-    assert resolved_core_tools() == frozenset({"bash", "read", "toolsearch", "workflow"})
+    assert resolved_core_tools() == frozenset({"bash", "read", "toolsearch"})
 
 
 def test_canonical_env_var_wins_over_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE", "bash,read")
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "grep")
 
-    assert resolved_core_tools() == frozenset({"grep", "toolsearch", "workflow"})
+    assert resolved_core_tools() == frozenset({"grep", "toolsearch"})
 
 
 def test_neither_set_keeps_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -639,7 +639,7 @@ def test_empty_override_defers_everything_non_typed(monkeypatch: pytest.MonkeyPa
     """An explicit empty set is a real instruction, not an unset variable."""
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "")
 
-    assert resolved_core_tools() == frozenset({"toolsearch", "workflow"})
+    assert resolved_core_tools() == frozenset({"toolsearch"})
 
 
 def test_the_override_tolerates_spaces_after_commas(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -652,7 +652,7 @@ def test_the_override_tolerates_spaces_after_commas(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash, read , terminal")
 
     assert resolved_core_tools() == frozenset(
-        {"bash", "read", "terminal", "toolsearch", "workflow"}
+        {"bash", "read", "terminal", "toolsearch"}
     )
 
 
@@ -749,6 +749,55 @@ def test_a_recognized_search_tool_is_not_an_orphan(caplog: pytest.LogCaptureFixt
         assert request_already_defers_tools(tools) is True
 
     assert [r for r in caplog.records if "tool_search_deferred_orphan" in r.getMessage()] == []
+
+
+def test_claude_code_toolsearch_resolving_its_deferred_tools_is_not_an_orphan(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Claude Code's own deferral: its client-side ``ToolSearch`` resolves the marks.
+
+    While Claude Code defers, every request carries ``ToolSearch`` next to a
+    deferred ``DeferredToolPlaceholder`` and any tools it has loaded, still
+    marked. ``ToolSearch`` is the resolver, so this is a coherent request and
+    the hourly orphan warning (which tells operators an intermediary may have
+    stripped the search tool) must stay quiet. Standing down is still right.
+    """
+    reset_deferred_orphan_warn_state()
+    tools = [
+        {"name": "Read", "input_schema": {"type": "object"}},
+        CLAUDE_CODE_TOOL_SEARCH,
+        {
+            "name": "DeferredToolPlaceholder",
+            "input_schema": {"type": "object"},
+            "defer_loading": True,
+        },
+        {"name": "Monitor", "input_schema": {"type": "object"}, "defer_loading": True},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        assert request_already_defers_tools(tools) is True
+
+    assert [r for r in caplog.records if "tool_search_deferred_orphan" in r.getMessage()] == []
+
+
+def test_toolsearch_without_deferred_marks_still_reports_eager_schemas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pairing ``ToolSearch`` with marks must not make the bare name a signal.
+
+    Claude Code carries ``ToolSearch`` even when it inlines its whole catalog,
+    and that is exactly what the eager-schema hint (#746) exists to report.
+    ``HEADROOM_CLIENT_TOOL_SEARCH_NAMES=ToolSearch`` opts into the opposite on
+    purpose, so the test must not inherit it from the shell.
+    """
+    monkeypatch.delenv("HEADROOM_CLIENT_TOOL_SEARCH_NAMES", raising=False)
+    tools = [CLAUDE_CODE_TOOL_SEARCH, *_mcp(3)]
+
+    assert request_already_defers_tools(tools) is False
+    assert (
+        claude_code_tool_search_inactive(client="claude-code", tools=tools, anthropic_beta=None)
+        is True
+    )
 
 
 def test_the_orphan_warning_is_throttled(caplog: pytest.LogCaptureFixture) -> None:

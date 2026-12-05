@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from headroom.agent_savings import proxy_pipeline_kwargs
 from headroom.copilot_auth import build_copilot_upstream_url
+from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.compression_decision import CompressionDecision
 from headroom.proxy.handlers._failure_logging import log_request_failure
@@ -33,6 +34,7 @@ from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 
 logger = logging.getLogger("headroom.proxy")
 
@@ -107,6 +109,17 @@ class GeminiHandlerMixin:
             session_id, "gemini", messages=messages
         )
         return tracker, tracker.get_frozen_message_count()
+
+    @staticmethod
+    def _gemini_conversation_key(tracker) -> str | None:  # noqa: ANN001
+        """Lineage under which a Gemini turn's ``tokens_saved`` is a running total.
+
+        The client re-sends the raw ``contents`` every turn, so the
+        whole-transcript diff repeats every earlier removal; the outcome
+        funnel differences it per lineage (#5069).
+        """
+        savings_key = getattr(tracker, "savings_key", None)
+        return f"gemini:{savings_key}" if isinstance(savings_key, str) else None
 
     def _is_cloudcode_antigravity_request(
         self, body: dict[str, Any], headers: dict[str, str]
@@ -821,6 +834,10 @@ class GeminiHandlerMixin:
                 optimized_tokens = _final.tokens
 
         tokens_saved = original_tokens - optimized_tokens
+        # None on a bypassed turn: its 0 is not the running total. A failed
+        # compression still replays the frozen prefix, so its diff is.
+        conversation_key = self._gemini_conversation_key(gemini_prefix_tracker)
+        conversation_tokens_saved = max(0, tokens_saved) if _decision.should_compress else None
         optimization_latency = (time.time() - start_time) * 1000
 
         # Memory: inject context for Gemini requests.
@@ -1013,6 +1030,8 @@ class GeminiHandlerMixin:
                     outcome_provider=provider_name,
                     prefix_tracker=gemini_prefix_tracker,
                     original_messages=messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
@@ -1206,6 +1225,8 @@ class GeminiHandlerMixin:
                     provider_input_tokens=provider_prompt_tokens,
                     output_tokens=output_tokens,
                     tokens_saved=tokens_saved,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                     attempted_input_tokens=total_input_tokens + tokens_saved,
                     cache_read_tokens=cache_read_tokens,
                     uncached_input_tokens=uncached_input_tokens,
@@ -1221,11 +1242,13 @@ class GeminiHandlerMixin:
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] Gemini {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] Gemini {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens)"
                     )
                 else:
-                    logger.info(f"[{request_id}] Gemini {model}: {original_tokens:,} tokens")
+                    logger.info(
+                        f"[{request_id}] Gemini {safe_id(model)}: {original_tokens:,} tokens"
+                    )
 
                 # Remove transport framing headers (the body is re-framed here)
                 # and inject Headroom compression metrics (for SaaS metering).
@@ -1259,12 +1282,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini request", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=502,
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )
@@ -1474,6 +1498,9 @@ class GeminiHandlerMixin:
             optimization_latency,
             prefix_tracker=gemini_prefix_tracker,
             original_messages=messages,
+            conversation_key=self._gemini_conversation_key(gemini_prefix_tracker),
+            # None on a bypassed turn: its 0 is not the running total.
+            conversation_tokens_saved=(max(0, tokens_saved) if _decision.should_compress else None),
         )
 
     async def handle_gemini_stream_generate_content(
@@ -1711,12 +1738,12 @@ class GeminiHandlerMixin:
 
             if tokens_saved > 0:
                 logger.info(
-                    f"[{request_id}] Gemini countTokens {model}: {original_tokens:,} → {compressed_tokens:,} "
+                    f"[{request_id}] Gemini countTokens {safe_id(model)}: {original_tokens:,} → {compressed_tokens:,} "
                     f"(saved {tokens_saved:,} tokens, transforms: {transforms_applied})"
                 )
             else:
                 logger.info(
-                    f"[{request_id}] Gemini countTokens {model}: {compressed_tokens:,} tokens"
+                    f"[{request_id}] Gemini countTokens {safe_id(model)}: {compressed_tokens:,} tokens"
                 )
 
             # Remove transport framing headers (the body is re-framed here).
@@ -1732,12 +1759,13 @@ class GeminiHandlerMixin:
             log_request_failure(
                 request_id, "Gemini countTokens", e, provider=provider_name, model=model
             )
+            status_code = gateway_timeout_status(e, 502)
             return JSONResponse(
-                status_code=502,
+                status_code=status_code,
                 content={
                     "error": {
                         "message": "An error occurred while processing your request. Please try again.",
-                        "code": 502,
+                        "code": status_code,
                     }
                 },
             )
