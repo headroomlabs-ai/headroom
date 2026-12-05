@@ -90,6 +90,43 @@ SCALAR_SENTINEL_PREFIX = "… "
 SCALAR_SENTINEL_INFIX = " more items "
 
 
+# The exact marker text Rust writes (`crusher.rs`): a dict array's drop sentinel
+# carries `<<ccr:HASH N_rows_offloaded>>`, a scalar array's `… N more items
+# <<ccr:HASH N_items_offloaded>>`. HASH is lowercase hex.
+_ROWS_DROP_MARKER = re.compile(r"<<ccr:[0-9a-f]+ \d+_rows_offloaded>>")
+_ITEMS_DROP_MARKER = re.compile(r"… \d+ more items <<ccr:[0-9a-f]+ \d+_items_offloaded>>")
+
+
+def _is_rust_drop_sentinel(item: Any) -> bool:
+    """True only for the exact entry Rust appends when it drops rows.
+
+    Stricter than `is_ccr_sentinel` (a consumer-side filter that accepts any
+    dict with the key): a row of the caller's own data may carry a
+    ``_ccr_dropped`` field, and only the one-key dict with Rust's marker
+    text, or the scalar marker string, is metadata.
+    """
+    if isinstance(item, dict):
+        marker = item.get(CCR_SENTINEL_KEY)
+        return (
+            item.keys() == {CCR_SENTINEL_KEY}
+            and isinstance(marker, str)
+            and _ROWS_DROP_MARKER.fullmatch(marker) is not None
+        )
+    return isinstance(item, str) and _ITEMS_DROP_MARKER.fullmatch(item) is not None
+
+
+def _is_rust_constants_sentinel(item: Any) -> bool:
+    """True only for the exact leading entry Rust writes when it factors out
+    constants: a dict whose one key is ``_constant_fields`` holding a
+    non-empty dict. A caller's row with other keys is payload."""
+    return (
+        isinstance(item, dict)
+        and item.keys() == {"_constant_fields"}
+        and isinstance(item["_constant_fields"], dict)
+        and bool(item["_constant_fields"])
+    )
+
+
 def is_ccr_sentinel(item: Any) -> bool:
     """True if `item` is a CCR-dropped sentinel.
 
@@ -695,6 +732,17 @@ class SmartCrusher(Transform):
             return isinstance(kept, (list, str))
         return isinstance(source, str) and isinstance(kept, str)
 
+    @staticmethod
+    def _constants_fit(constants: dict[str, Any], source: list[Any]) -> bool:
+        """Whether `constants` could have been factored out of `source`: Rust
+        only factors a field that every object row holds with one value."""
+        return all(
+            k in row and SmartCrusher._canon(row[k]) == SmartCrusher._canon(v)
+            for row in source
+            if isinstance(row, dict)
+            for k, v in constants.items()
+        )
+
     def _restore_protected_in_source_order(
         self, source: list[Any], kept: list[Any]
     ) -> list[Any] | None:
@@ -713,33 +761,60 @@ class SmartCrusher(Transform):
           before a trailing drop sentinel (or alone, with markers off). A
           dropped protected row goes back between its retained neighbours.
 
-        An entry equal to the source row at that edge is that row, not
-        metadata. Anything else (reordered rows, an entry no rewrite can
-        produce, a subsequence that can be laid over the source in two ways
-        that place a protected row differently) returns `None`: the caller
-        keeps the input, so a protected row is never moved or lost.
+        An edge entry is metadata only when it is exactly what Rust writes
+        (`_is_rust_constants_sentinel`, `_is_rust_drop_sentinel`; a leading
+        one also needs three or more entries, since Rust factors constants
+        only out of two or more kept rows, and constants every object row
+        holds) and does not equal the source row at that edge. A row that merely carries such a key is payload. When
+        an edge entry could be either, both readings are tried: they must
+        place the rows identically, else `None`. `None` is also the answer
+        for reordered rows, an entry no rewrite can produce, and a
+        subsequence that can be laid over the source in two ways that place a
+        protected row differently. The caller keeps the input, so a protected
+        row is never moved, duplicated or lost.
         """
         wanted = {i for i, row in enumerate(source) if self._row_matches_protected(row)}
         if not wanted:
             return kept
         canon_source = [self._canon(row) for row in source]
 
-        body, lead, tail = kept, None, None
+        lead_reads: list[Any] = [None]
         if (
-            body
-            and isinstance(body[0], dict)
-            and body[0].keys() == {"_constant_fields"}
-            and isinstance(body[0]["_constant_fields"], dict)
-            and (not source or self._canon(body[0]) != canon_source[0])
+            len(kept) >= 3
+            and _is_rust_constants_sentinel(kept[0])
+            and self._canon(kept[0]) != canon_source[0]
+            and self._constants_fit(kept[0]["_constant_fields"], source)
         ):
-            lead, body = body[0], body[1:]
-        if (
-            body
-            and is_ccr_sentinel(body[-1])
-            and (not source or self._canon(body[-1]) != canon_source[-1])
-        ):
-            body, tail = body[:-1], body[-1]
+            lead_reads.append(kept[0])
+        tail_reads: list[Any] = [None]
+        if kept and _is_rust_drop_sentinel(kept[-1]) and self._canon(kept[-1]) != canon_source[-1]:
+            tail_reads.append(kept[-1])
 
+        placements = []
+        for lead in lead_reads:
+            for tail in tail_reads:
+                body = kept[(lead is not None) : len(kept) - (tail is not None)]
+                placed = self._place_protected(source, canon_source, wanted, body, lead, tail)
+                if placed is not None:
+                    placements.append(placed)
+        if not placements:
+            return None
+        shape = [self._canon(r) for r in placements[0]]
+        if any([self._canon(r) for r in other] != shape for other in placements[1:]):
+            return None
+        return placements[0]
+
+    def _place_protected(
+        self,
+        source: list[Any],
+        canon_source: list[str],
+        wanted: set[int],
+        body: list[Any],
+        lead: Any,
+        tail: Any,
+    ) -> list[Any] | None:
+        """One reading of `_restore_protected_in_source_order`: `body` is the
+        kept rows between `lead` and `tail` (either may be `None`)."""
         if lead is None and tail is None and len(body) == len(source):
             if not all(
                 self._is_positional_rewrite(k, s) for k, s in zip(body, source, strict=True)

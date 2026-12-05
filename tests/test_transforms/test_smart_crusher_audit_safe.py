@@ -719,3 +719,150 @@ def test_crush_fails_closed_without_logging_row_text(monkeypatch, caplog) -> Non
     assert result.was_modified is False
     assert result.strategy == "audit_safe:fail_closed"
     assert "SECRET-ROW" not in caplog.text
+
+
+# ─── Records that merely look like Rust's metadata entries ───────────────
+#
+# Rust's own metadata is a one-key `{"_ccr_dropped": "<<ccr:...>>"}` at the end
+# and a one-key `{"_constant_fields": {...}}` at the front. A record of the
+# caller's data may carry the same keys; it is payload, and must come back once.
+
+
+def _events() -> list[dict]:
+    return [{"ts": i, "kind": "login", "ok": True, "ip": "10.0.0.1"} for i in range(300)]
+
+
+def _canon(value: object) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def _metadata_shaped_sources() -> dict[str, tuple[list, int]]:
+    """Source arrays (and the index of the protected record) whose edge record
+    carries a metadata-shaped key; every record holds a nested table Rust
+    compacts in place, so the edge entry Rust returns differs from the source."""
+    flag = {"note": "FLAG", "events": _events()}
+    return {
+        "last-ccr_dropped-bool": (
+            [{"id": 1}, {"_ccr_dropped": False, **flag}],
+            1,
+        ),
+        "last-ccr_dropped-text": (
+            [{"id": 1}, {"_ccr_dropped": "<<ccr:0123456789ab 4_rows_offloaded>>", **flag}],
+            1,
+        ),
+        "first-ccr_dropped": ([{"_ccr_dropped": False, **flag}, {"id": 2}], 0),
+        "first-constant_fields-two-records": ([{"_constant_fields": flag}, {"id": 2}], 0),
+        "first-constant_fields-payload": (
+            [{"_constant_fields": flag}, {"id": 2}, {"id": 3}],
+            0,
+        ),
+        "last-constant_fields-payload": (
+            [{"id": 1}, {"id": 2}, {"_constant_fields": flag}],
+            2,
+        ),
+        "both-edges": (
+            [{"_constant_fields": flag}, {"id": 2}, {"_ccr_dropped": False, **flag}],
+            0,
+        ),
+    }
+
+
+@pytest.mark.parametrize("name", list(_metadata_shaped_sources()))
+@pytest.mark.parametrize("lossless_only", [None, True])
+def test_crush_keeps_a_protected_record_with_a_metadata_shaped_key_once(
+    name: str, lossless_only: bool | None
+) -> None:
+    """A protected record whose own field is `_ccr_dropped` or `_constant_fields`
+    is a record, not Rust metadata: the output has one entry per source record,
+    the protected record verbatim exactly once, or the input is kept as it was
+    (fail closed), never a duplicate or a drop."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    source, at = _metadata_shaped_sources()[name]
+    content = json.dumps(source)
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]))
+
+    result = crusher.crush(content, lossless_only=lossless_only)
+
+    out = json.loads(result.compressed)
+    assert isinstance(out, list)
+    assert len(out) == len(source)
+    protected = [i for i, row in enumerate(source) if "FLAG" in _canon(row)]
+    assert protected  # the fixture protects at least the record under test
+    for i in protected:
+        assert [_canon(r) for r in out].count(_canon(source[i])) == 1
+    assert _canon(out[at]) == _canon(source[at])  # still in its own slot
+
+
+def test_crush_with_a_metadata_shaped_edge_still_compacts_the_unprotected_rows() -> None:
+    """Treating the edge record as payload must not switch compression off for
+    the records around it (the two-record case from review: expected two)."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    flag = {"_ccr_dropped": False, "note": "FLAG", "events": _events()}
+    source = [{"id": 1, "events": _events()}, flag]
+    crusher = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]))
+
+    for lossless_only in (None, True):
+        out = json.loads(crusher.crush(json.dumps(source), lossless_only=lossless_only).compressed)
+        assert len(out) == 2
+        assert out[1] == flag
+        assert out[0]["events"] != source[0]["events"]  # compacted, as without audit-safe
+
+
+def test_restore_protected_reads_only_the_exact_rust_metadata_as_metadata() -> None:
+    """Direct unit test of the discriminator: Rust's real drop sentinel and real
+    `_constant_fields` entry keep their ends; a protected record that merely
+    carries those keys is restored once, in its own slot."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["FLAG"]), with_compaction=False
+    )
+    restore = crusher._restore_protected_in_source_order
+    flag = {"id": 1, "note": "FLAG", "c": "k"}
+
+    # Rust's own shapes
+    source = [{"id": 0, "c": "k"}, flag, {"id": 2, "c": "k"}]
+    tail = {"_ccr_dropped": "<<ccr:0123456789ab 1_rows_offloaded>>"}
+    assert restore(source, [source[0], source[2], tail]) == [*source, tail]
+    lead = {"_constant_fields": {"c": "k"}}
+    assert restore(source, [lead, {"id": 0}, {"id": 2}]) == [lead, {"id": 0}, flag, {"id": 2}]
+
+    # a protected record carrying the same keys, rewritten in place by Rust
+    last = {"_ccr_dropped": False, "note": "FLAG", "log": "raw"}
+    assert restore([{"id": 0}, last], [{"id": 0}, {**last, "log": "[compacted]"}]) == [
+        {"id": 0},
+        last,
+    ]
+    first = {"_constant_fields": {"note": "FLAG", "log": "raw"}}
+    rewritten = {"_constant_fields": {"note": "FLAG", "log": "[compacted]"}}
+    rows = [{"id": 1}, {"id": 2}]
+    assert restore([first, *rows], [rewritten, *rows]) == [first, *rows]
+    # lookalikes are never metadata: extra key, non-marker text, empty constants
+    for odd in (
+        {"_ccr_dropped": "<<ccr:0123456789ab 1_rows_offloaded>>", "id": 9},
+        {"_ccr_dropped": "plain text"},
+        {"_constant_fields": {}},
+    ):
+        src = [{"id": 0}, flag, {"id": 2}, odd]
+        assert restore(src, [*src[:3], {**odd, "x": 1}]) is None  # not a rewrite of `odd`
+        assert restore(src, list(src)) == src
+
+
+def test_restore_protected_fails_closed_when_an_edge_entry_reads_two_ways() -> None:
+    """A protected source row shaped exactly like Rust's drop sentinel, with a
+    kept last entry shaped the same but different: it is either that row
+    rewritten in place (two entries) or Rust's sentinel after a dropped row
+    (three). Both fit, they place the rows differently, so: `None`."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["rows_offloaded"]),
+        with_compaction=False,
+    )
+    row = {"id": 0}
+    lookalike = {"_ccr_dropped": "<<ccr:aaaaaaaaaaaa 1_rows_offloaded>>"}
+    other = {"_ccr_dropped": "<<ccr:bbbbbbbbbbbb 1_rows_offloaded>>"}
+
+    assert crusher._restore_protected_in_source_order([row, lookalike], [row, other]) is None
