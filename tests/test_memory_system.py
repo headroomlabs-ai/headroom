@@ -17,7 +17,7 @@ import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from headroom.memory.tools import (
     get_memory_tools,
     get_tool_names,
 )
+from headroom.proxy.memory_rank_policy import memory_trust_score
 
 # =============================================================================
 # Fixtures
@@ -2360,3 +2361,86 @@ class TestTrustMetadataStorageBoundary:
         )
 
         assert result["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_preserves_an_explicit_decay_origin(
+        self, memory_system, mock_backend
+    ):
+        """A caller's usable ``trust_asserted_at_utc`` is not overwritten."""
+        explicit = "2026-05-01T00:00:00+00:00"
+        result = await memory_system.handle_memory_save(
+            content="Explicitly dated fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "trust_asserted_at_utc": explicit,
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored.metadata["trust_asserted_at_utc"] == explicit
+
+        # Seven days after the caller's assertion: 0.8 * 0.5 = 0.4
+        score = memory_trust_score(
+            metadata=stored.metadata,
+            now=datetime(2026, 5, 8, tzinfo=timezone.utc),
+        )
+        assert score == pytest.approx(0.4, abs=1e-9)
+
+        # An unusable timestamp is replaced, so decay still has an origin.
+        junk = await memory_system.handle_memory_save(
+            content="Badly dated fact",
+            importance=0.5,
+            metadata={"confidence": 0.8, "trust_asserted_at_utc": "not-a-date"},
+        )
+        stored_junk = await mock_backend.get_memory(junk["memory_id"])
+        assert stored_junk.metadata["trust_asserted_at_utc"] != "not-a-date"
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_stamps_decay_origin_for_sdk_trust(
+        self, memory_system, mock_backend
+    ):
+        """SDK saves with metadata-level trust stamp ``trust_asserted_at_utc``.
+
+        Without it, ``memory_trust_score`` has no decay origin and the half-life
+        is ignored, so a memory scored after seven days still reports the full
+        confidence rather than the correct decayed value.
+        """
+        result = await memory_system.handle_memory_save(
+            content="Decaying fact",
+            importance=0.5,
+            metadata={"confidence": 0.8, "decay_half_life_days": 7},
+        )
+        assert result["success"] is True
+
+        memory_id = result["memory_id"]
+        stored = await mock_backend.get_memory(memory_id)
+        assert stored is not None
+        assert stored.metadata.get("trust_asserted_at_utc") is not None
+
+        # Score one half-life later: 0.8 * 0.5^(7/7) = 0.4
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        future = asserted_at + timedelta(days=7)
+        score = memory_trust_score(metadata=stored.metadata, now=future)
+        assert score == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_stamps_decay_origin_from_top_level_args(self, mock_backend):
+        """MCP path via ``_handle_save`` also stamps ``trust_asserted_at_utc``."""
+        system = MemorySystem(mock_backend, user_id="alice", session_id="session-1")
+        result = await system._handle_save(
+            {
+                "content": "MCP fact",
+                "importance": 0.5,
+                "confidence": 0.9,
+                "decay_half_life_days": 10,
+            }
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored is not None
+        assert "trust_asserted_at_utc" in stored.metadata
+        assert "created_at_utc" in stored.metadata

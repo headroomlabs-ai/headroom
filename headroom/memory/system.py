@@ -19,6 +19,7 @@ from headroom.memory.tools import MEMORY_TOOLS, MEMORY_TOOLS_OPTIMIZED
 from headroom.proxy.memory_rank_policy import (
     has_trust_score,
     memory_trust_score,
+    parse_memory_created_at,
     parse_min_trust,
     trust_metadata_for_update,
     trust_metadata_from_args,
@@ -378,9 +379,17 @@ class MemorySystem:
         # not be scored once stored (non-finite half-life, out-of-range
         # confidence) instead of writing a record the ranker then ignores.
         try:
-            trust_metadata_from_args(metadata or {})
+            trust_fields = trust_metadata_from_args(metadata or {})
         except ValueError as e:
             return {"success": False, "error": str(e), "message": str(e)}
+
+        if trust_fields:
+            # Stamp the decay origin so half-life decay works for SDK saves; a
+            # caller's own usable timestamp still wins.
+            stamped = dict(metadata) if metadata else {}
+            if parse_memory_created_at(stamped.get("trust_asserted_at_utc")) is None:
+                stamped["trust_asserted_at_utc"] = datetime.now(timezone.utc).isoformat()
+            metadata = stamped
 
         # Build kwargs for save_memory - only include pre-extraction fields if supported
         save_kwargs: dict[str, Any] = {
