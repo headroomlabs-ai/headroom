@@ -32,6 +32,74 @@ def seed_legacy_db(db_path, rows):
         )
 
 
+def test_upgrade_then_rollback_restores_old_reader_inclusive_bound(tmp_path):
+    from headroom.storage.sqlite_rollback import rollback_timestamps
+
+    db_path = tmp_path / "metrics.db"
+    seed_legacy_db(
+        db_path, [("whole", "2026-01-02T00:00:00Z"), ("fraction", "2026-01-02T00:00:00.000001Z")]
+    )
+    bound = "2026-01-02T00:00:00Z"  # old format_timestamp for a whole second
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute("SELECT count(*) FROM requests WHERE timestamp >= ?", (bound,)).fetchone()[
+                0
+            ]
+            == 1
+        )
+    storage = SQLiteStorage(str(db_path))
+    assert storage.count(start_time=datetime(2026, 1, 2)) == 2
+    storage.close()
+    assert rollback_timestamps(db_path) == 1
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute("SELECT timestamp FROM requests WHERE id = 'whole'").fetchone()[0] == bound
+        )
+        assert (
+            conn.execute("SELECT timestamp FROM requests WHERE id = 'fraction'").fetchone()[0]
+            == "2026-01-02T00:00:00.000001Z"
+        )
+        assert (
+            conn.execute("SELECT count(*) FROM requests WHERE timestamp >= ?", (bound,)).fetchone()[
+                0
+            ]
+            == 1
+        )
+        assert conn.execute("SELECT count(*) FROM headroom_sqlite_migrations").fetchone()[0] == 0
+    storage = SQLiteStorage(str(db_path))
+    assert storage.count(start_time=datetime(2026, 1, 2)) == 2
+    storage.close()
+
+
+def test_rollback_missing_db_does_not_create_it(tmp_path):
+    from headroom.storage.sqlite_rollback import rollback_timestamps
+
+    db_path = tmp_path / "missing.db"
+    with pytest.raises(sqlite3.OperationalError):
+        rollback_timestamps(db_path)
+    assert not db_path.exists()
+
+
+def test_failed_rollback_restores_timestamp_and_marker(tmp_path):
+    from headroom.storage.sqlite_rollback import rollback_timestamps
+
+    db_path = tmp_path / "metrics.db"
+    seed_legacy_db(db_path, [("whole", "2026-01-02T00:00:00Z")])
+    storage = SQLiteStorage(str(db_path))
+    storage.close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""CREATE TRIGGER block_downgrade BEFORE UPDATE OF timestamp ON requests
+                        BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="blocked"):
+        rollback_timestamps(db_path)
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute("SELECT timestamp FROM requests").fetchone()[0]
+            == "2026-01-02T00:00:00.000000Z"
+        )
+        assert conn.execute("SELECT count(*) FROM headroom_sqlite_migrations").fetchone()[0] == 1
+
+
 def test_legacy_offsets_filter_and_order_by_utc_instant(tmp_path):
     db_path = tmp_path / "metrics.db"
     seed_legacy_db(
