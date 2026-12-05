@@ -1941,6 +1941,19 @@ class AnthropicHandlerMixin:
                 "thinking": body.get("thinking"),
                 "output_config": body.get("output_config"),
             }
+            # Structured-output schemas, MCP servers, skill containers and
+            # context-editing strategies change the reply as much as tools or
+            # thinking do; without them a request asking for another schema or
+            # MCP server is answered from the previous caller's entry. Only keyed
+            # when sent, so requests without these fields keep their old keys.
+            for _shaping_field in (
+                "output_format",
+                "mcp_servers",
+                "container",
+                "context_management",
+            ):
+                if body.get(_shaping_field) is not None:
+                    cache_key_fields[_shaping_field] = body[_shaping_field]
             # Snapshot the lookup messages too. `messages` is the primary cache
             # key component, but it is reassigned below by the security scan, the
             # pre_compress hook, and image compression, so caching the response
@@ -3032,11 +3045,6 @@ class AnthropicHandlerMixin:
             # state (matured markers) rides on the prefix tracker — same
             # affinity and TTL cleanup as the freeze state. Advisory:
             # must never fail the request.
-            # Bound when maturation runs, so the final accounting step below
-            # can charge this request's replayed-marker debt. Every earlier
-            # `tokens_saved` assignment is overwritten by that recount, so the
-            # adjustment belongs there and nowhere else.
-            _maturation_mgr = None
             if self.config.read_maturation and not _bypass:
                 try:
                     from headroom.config import ReadMaturationConfig
@@ -3058,7 +3066,6 @@ class AnthropicHandlerMixin:
                         if state is not None:
                             prefix_tracker.restored_maturation_state = None
                             maturation_mgr.restore_state(state)
-                    _maturation_mgr = maturation_mgr
                     # Never below the floor finalize_turn just replayed: the
                     # pipeline's freeze is clamped to what the local compression
                     # cache can byte-replay, which stops at the first tool_result
@@ -4091,34 +4098,11 @@ class AnthropicHandlerMixin:
                     optimized_tokens += _tool_tokens_after
                 # A tool a turn hook added is sent too: it reduces the saving.
                 optimized_tokens += _th_tool_growth
-                # First-appearance accounting for matured Reads. The client
-                # re-sends the raw conversation every turn, so this diff would
-                # otherwise re-book a matured Read's removal on every request
-                # until end of session. Charged here, on the request's real
-                # endpoints, because after maturation the marker usually
-                # reaches the wire through the cached-prefix replay rather than
-                # through the maturation pass — and because every earlier
-                # `tokens_saved` assignment is overwritten right here.
-                # tok_before/tok_after stay the honest wire counts; only the
-                # booked saving is first-appearance.
-                _replay_debt = 0
-                if _maturation_mgr is not None:
-                    try:
-                        _replay_debt = _maturation_mgr.replayed_token_debt(
-                            _orig_snapshot, optimized_messages, tokenizer.count_text
-                        )
-                    except Exception:
-                        # Advisory, like the maturation pass itself: a failure
-                        # here must not skip the recount around it.
-                        logger.debug("maturation replay debt skipped", exc_info=True)
                 # Signed, then clamped once: message text a hook added offsets
                 # the tool definitions it removed (booked on the tag above).
                 tokens_saved = net_hook_tool_saving(
-                    original_tokens - optimized_tokens - _replay_debt, tags, _th_saved
+                    original_tokens - optimized_tokens, tags, _th_saved
                 )
-                # Without the replay debt: differencing the running total is
-                # already first-appearance, and subtracting the debt as well
-                # would hide new compression behind a matured Read.
                 _conversation_saved = max(0, original_tokens - optimized_tokens)
                 # Attribute the fold to the hook ONLY when the hook itself reduced
                 # tokens (same-tokenizer pre vs post) — not when the recount above
