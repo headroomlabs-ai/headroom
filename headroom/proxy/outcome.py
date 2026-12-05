@@ -466,7 +466,11 @@ def _resolve_outcome_pricing(
     Asks the handler's provider object for its own per-lookup resolution so
     explicit pricing overrides and the built-in table keep their measured
     provenance, and only the unknown-model default is flagged estimated
-    (#3732). Anything missing or raising degrades to ``(None, measured, False)``:
+    (#3732). On the ``custom`` route the model name is operator-chosen, so
+    the OpenAI provider's family-prefix guess is not a price for that model:
+    the custom-route lookup stamps prefix/family guesses estimated while
+    keeping explicit overrides and catalog pricing measured (#3825 re-review).
+    Anything missing or raising degrades to ``(None, measured, False)``:
     the cost tracker then applies its generic fallback, stamped estimated.
     Bookkeeping must never break a response, so every step is defensive.
     """
@@ -483,7 +487,8 @@ def _resolve_outcome_pricing(
     # was served by the OpenAI pipeline, so its pricing lives on the OpenAI
     # provider -- resolve through it (#3825 re-review). The outcome keeps the
     # ``custom`` label everywhere else; only this lookup is remapped.
-    if provider_name == CUSTOM_BASE_PROVIDER:
+    is_custom_route = provider_name == CUSTOM_BASE_PROVIDER
+    if is_custom_route:
         provider_name = "openai"
 
     provider = None
@@ -495,7 +500,16 @@ def _resolve_outcome_pricing(
             provider = None
     if provider is None:
         provider = getattr(handler, f"{provider_name}_provider", None)
-    resolve = getattr(provider, "resolve_pricing_for_ledger", None)
+    # Custom-route traffic resolves through the provider's custom-route
+    # lookup when it offers one, so an unconfigured private model (``gpt-4-local``)
+    # books the OpenAI family-prefix guess as estimated, not authoritative;
+    # explicit overrides and catalog pricing stay measured. Providers without
+    # the lookup keep the ledger one.
+    resolve = None
+    if is_custom_route:
+        resolve = getattr(provider, "resolve_pricing_for_custom_route", None)
+    if not callable(resolve):
+        resolve = getattr(provider, "resolve_pricing_for_ledger", None)
     if not callable(resolve):
         return None, PRICE_BASIS_MEASURED, False
     try:

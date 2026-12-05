@@ -8,7 +8,10 @@ ignored -- a model configured at $100/$200 per 1M booked the $0.61
 unknown-model fallback for 200k input + 1k output instead of $20.20. The
 request was served by the OpenAI pipeline, so its pricing lives on the OpenAI
 provider; these tests pin the lookup remapping (the outcome keeps the
-``custom`` label everywhere else).
+``custom`` label everywhere else). The remap is scoped, not blanket: an
+unconfigured private model (``gpt-4-local``) must book the OpenAI
+family-prefix guess as estimated, not authoritative, while explicit
+overrides and actual catalog pricing stay measured (#3825 re-review).
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import json
 
 import pytest
 
-from headroom.proxy.budget_basis_policy import PRICE_BASIS_MEASURED
+from headroom.proxy.budget_basis_policy import PRICE_BASIS_ESTIMATED, PRICE_BASIS_MEASURED
 from headroom.proxy.outcome import RequestOutcome, emit_request_outcome
 
 
@@ -81,3 +84,95 @@ def test_custom_route_books_configured_openai_pricing(monkeypatch):
     assert basis["total_usd"] == pytest.approx(20.20)
     assert basis["price_estimated_records"] == 0
     assert tracker.check_budget() == (False, 0.0)
+
+
+def test_custom_route_unconfigured_model_prefix_guess_is_estimated(monkeypatch):
+    """An unconfigured custom model must not book the family-prefix guess.
+
+    #3825 re-review: ``gpt-4-local`` is a private OpenAI-compatible model
+    with no override and no LiteLLM entry, so the OpenAI provider's $30/$60
+    ``gpt-4*`` prefix guess is a guess about a model that is not gpt-4, not
+    a price for it. The funnel still books the $3.06 figure (100k input +
+    1k output at the guessed rate) so the spend stays visible, but stamped
+    estimated: under ``estimated_basis_policy=ignore`` it contributes zero
+    authoritative spend and the $1 budget stays open.
+    """
+    from headroom.providers.openai import OpenAIProvider
+
+    monkeypatch.delenv("HEADROOM_MODEL_LIMITS", raising=False)
+    tracker = _tracker(budget_limit_usd=1.0, estimated_basis_policy="ignore")
+    handler = _Handler(tracker, OpenAIProvider())
+
+    asyncio.run(
+        emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="custom-unconfigured-3825",
+                tokens_saved=0,
+                attempted_input_tokens=100_000,
+                provider="custom",
+                model="gpt-4-local",
+                original_tokens=100_000,
+                optimized_tokens=100_000,
+                provider_input_tokens=100_000,
+                uncached_input_tokens=100_000,
+                cache_read_tokens=0,
+                output_tokens=1_000,
+            ),
+        )
+    )
+
+    basis = tracker.stats()["budget_basis"]
+    # 100k input at $30/1M + 1k output at $60/1M, booked but price-estimated.
+    assert basis["total_usd"] == pytest.approx(3.06)
+    assert basis["authoritative_usd"] == pytest.approx(0.0)
+    assert basis["price_estimated_records"] == 1
+    assert tracker.check_budget() == (True, 1.0)
+    # The custom-route lookup itself stamps the guess estimated.
+    assert handler.openai_provider.resolve_pricing_for_custom_route("gpt-4-local") == (
+        (30.0, 60.0),
+        PRICE_BASIS_ESTIMATED,
+    )
+
+
+def test_custom_route_catalog_model_stays_measured():
+    """Actual catalog pricing on the custom route stays authoritative.
+
+    The re-stamping above is scoped to guesses: a model LiteLLM actually
+    prices (``gpt-4o`` at $2.50/$10) still books measured through the same
+    funnel, so the budget enforces against it.
+    """
+    from headroom.providers.openai import OpenAIProvider
+
+    tracker = _tracker(budget_limit_usd=10.0, estimated_basis_policy="ignore")
+    handler = _Handler(tracker, OpenAIProvider())
+    assert handler.openai_provider.resolve_pricing_for_custom_route("gpt-4o") == (
+        (2.5, 10.0),
+        PRICE_BASIS_MEASURED,
+    )
+
+    asyncio.run(
+        emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="custom-catalog-3825",
+                tokens_saved=0,
+                attempted_input_tokens=100_000,
+                provider="custom",
+                model="gpt-4o",
+                original_tokens=100_000,
+                optimized_tokens=100_000,
+                provider_input_tokens=100_000,
+                uncached_input_tokens=100_000,
+                cache_read_tokens=0,
+                output_tokens=1_000,
+            ),
+        )
+    )
+
+    basis = tracker.stats()["budget_basis"]
+    # 100k input at $2.50/1M + 1k output at $10/1M, authoritative.
+    assert basis["total_usd"] == pytest.approx(0.26)
+    assert basis["authoritative_usd"] == pytest.approx(0.26)
+    assert basis["price_estimated_records"] == 0
+    assert tracker.check_budget() == (True, pytest.approx(9.74))

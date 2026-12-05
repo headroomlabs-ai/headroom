@@ -845,6 +845,59 @@ class OpenAIProvider(Provider):
             return None, PRICE_BASIS_MEASURED
         return pricing, (PRICE_BASIS_ESTIMATED if is_estimated else PRICE_BASIS_MEASURED)
 
+    def resolve_pricing_for_custom_route(
+        self, model: str
+    ) -> tuple[tuple[float, float] | None, str]:
+        """Per-1M price and provenance for OpenAI-compatible ``custom`` traffic.
+
+        The custom route serves operator-chosen models on a private base URL,
+        so a name that merely shares a prefix with a catalog model
+        (``gpt-4-local``) is not that model: the built-in table's family-prefix
+        guess ($30/$60 for ``gpt-4*``) must not book as authoritative spend.
+        Explicit overrides and actual catalog pricing (LiteLLM, alias-aware,
+        or an exact built-in table entry) keep their measured provenance;
+        anything else -- prefix match, family-pattern match, unknown default --
+        comes back flagged estimated, so ``estimated_basis_policy=ignore``
+        excludes it from the budget and ``block`` refuses on it like any other
+        guess (#3825 re-review). The price itself is unchanged: the $30/$60
+        figure is still booked, only re-stamped. Never raises: a provider
+        hiccup degrades to the tracker's generic fallback.
+        """
+        # Local import: headroom.proxy must not become a load-time dependency
+        # of the provider package.
+        from headroom.proxy.budget_basis_policy import (
+            PRICE_BASIS_ESTIMATED,
+            PRICE_BASIS_MEASURED,
+        )
+
+        try:
+            pricing, is_estimated = self._resolve_pricing(model)
+        except Exception:  # noqa: BLE001 -- ledger bookkeeping must never break a response
+            return None, PRICE_BASIS_MEASURED
+        if pricing is None:
+            return None, PRICE_BASIS_MEASURED
+        if is_estimated or not self._is_catalog_pricing(model):
+            return pricing, PRICE_BASIS_ESTIMATED
+        return pricing, PRICE_BASIS_MEASURED
+
+    def _is_catalog_pricing(self, model: str) -> bool:
+        """True when ``model``'s price is a lookup, not a family-prefix guess.
+
+        Explicit operator configuration, a LiteLLM catalog hit (alias-aware,
+        so a configured ``HEADROOM_MODEL_ALIAS_MAP`` entry counts), or an
+        exact built-in table entry. A name that only matches a table entry by
+        prefix (``gpt-4-local`` vs ``gpt-4``) or a family pattern is a guess
+        about a private model, not a price for it.
+        """
+        if model in self._pricing_overrides or model in self._pricing:
+            return True
+        from headroom.pricing.litellm_pricing import pricing_per_1m
+
+        try:
+            return pricing_per_1m(model) is not None
+        except Exception:  # noqa: BLE001 -- a catalog hiccup is a guess, not a lookup
+            return False
+
     def _warn_unknown_pricing(self, model: str) -> None:
         """Warn once per model priced at the unknown-model default (issue #3732).
 
