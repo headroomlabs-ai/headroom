@@ -10,11 +10,14 @@ It supports multiple encodings:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
 from functools import lru_cache
 from typing import Any
+
+from headroom.offline import OfflineEgressBlocked, guard_egress
 
 from .base import BaseTokenizer, TokenCountCache, coerce_countable_text
 
@@ -33,6 +36,9 @@ class TiktokenLoadError(RuntimeError):
 
 # Encoding names whose bounded load already timed out — don't block on them again.
 _load_failed: set[str] = set()
+
+# Guards the read_file patch window so concurrent loads cannot race on it.
+_download_guard_lock = threading.Lock()
 
 
 def _load_timeout_seconds() -> float:
@@ -103,6 +109,33 @@ MODEL_TO_ENCODING = {
 DEFAULT_ENCODING = "cl100k_base"
 
 
+@contextlib.contextmanager
+def _refuse_vocab_downloads():
+    """Refuse any network read of a vocabulary while this context is active.
+
+    Guards the download itself instead of predicting a cache miss. tiktoken
+    serves a cached file without going near this path, deletes a file whose
+    hash does not match and re-downloads it, and ``o200k_harmony`` downloads
+    through ``o200k_base`` — a cache-existence check gets all three wrong: it
+    refuses a valid local vocabulary, and lets a corrupt one or harmony through
+    (GH #4989).
+    """
+    import tiktoken.load
+
+    original = tiktoken.load.read_file
+
+    def guarded(blobpath, *args, **kwargs):
+        if "://" in blobpath:
+            guard_egress("load tiktoken encoding", destination=blobpath)
+        return original(blobpath, *args, **kwargs)
+
+    tiktoken.load.read_file = guarded
+    try:
+        yield
+    finally:
+        tiktoken.load.read_file = original
+
+
 @lru_cache(maxsize=8)
 def _get_encoding(encoding_name: str):
     """Get a tiktoken encoding, cached for performance.
@@ -123,7 +156,14 @@ def _get_encoding(encoding_name: str):
 
     def _load() -> None:
         try:
-            box["enc"] = tiktoken.get_encoding(encoding_name)
+            # Serialize the patch window so one load cannot restore read_file
+            # while another is still inside get_encoding.
+            with _download_guard_lock, _refuse_vocab_downloads():
+                enc = tiktoken.get_encoding(encoding_name)
+            # A load that completes after its timeout succeeded: un-stick the
+            # fast-fail so callers recover instead of falling back forever.
+            _load_failed.discard(encoding_name)
+            box["enc"] = enc
         except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
             box["err"] = exc
 
@@ -142,7 +182,15 @@ def _get_encoding(encoding_name: str):
         )
         raise TiktokenLoadError(f"tiktoken encoding {encoding_name!r} load timed out")
     if "err" in box:
-        raise box["err"]
+        err = box["err"]
+        if isinstance(err, OfflineEgressBlocked):
+            # Translate at the boundary that owns the degradation, the way the
+            # Kompress and embedding loaders do: callers know TiktokenLoadError
+            # and fall back to estimation, not an air-gap type they never saw.
+            raise TiktokenLoadError(
+                f"tiktoken encoding {encoding_name!r} is not cached and downloads are blocked offline"
+            ) from err
+        raise err
     return box["enc"]
 
 

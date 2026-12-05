@@ -1681,11 +1681,17 @@ def payload_tokens(text: str) -> int:
     global _payload_encoder
     if _payload_encoder is None:
         try:
-            import tiktoken
+            from headroom.tokenizers.tiktoken_counter import load_encoding
 
-            _payload_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
+            _payload_encoder = load_encoding("cl100k_base")
+        except OfflineEgressBlocked:
+            # Deterministic: no cached vocabulary and no network. Latch it.
             _payload_encoder = False
+        except Exception:
+            # Transient (a slow download, an unreadable cache): leave it unset so
+            # the next payload is measured in tokens once the load succeeds,
+            # instead of downgrading the marker gate to character counts forever.
+            pass
     if _payload_encoder:
         try:
             return len(_payload_encoder.encode(text, disallowed_special=()))
