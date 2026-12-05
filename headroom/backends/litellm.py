@@ -22,7 +22,12 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from headroom.offline import pin_litellm_cost_map_local
+from headroom.offline import (
+    OfflineEgressBlocked,
+    guard_egress,
+    note_refusal,
+    pin_litellm_cost_map_local,
+)
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
@@ -265,7 +270,8 @@ def _fetch_bedrock_inference_profiles(
 
     If the API call fails (wrong credentials, network error, permission
     denied, etc.) the function logs a warning and returns a static
-    fallback map so the proxy can still start.
+    fallback map so the proxy can still start. Under ``HEADROOM_OFFLINE`` the
+    call is not made at all and the same static map is returned.
 
     Args:
         region: AWS region (e.g., "us-east-1", "eu-central-1")
@@ -299,6 +305,13 @@ def _fetch_bedrock_inference_profiles(
         return model_map
 
     try:
+        # Discovery is a request Headroom makes on its own, to a host it derived
+        # from the region, so HEADROOM_OFFLINE refuses it (#5143). Forwarding
+        # the caller's requests to Bedrock is user traffic and is not guarded.
+        guard_egress(
+            "Bedrock inference-profile discovery",
+            f"the Bedrock API in {region} (the static model map is used instead)",
+        )
         session = boto3.Session(profile_name=profile_name) if profile_name else boto3.Session()
         bedrock_client = session.client("bedrock", region_name=region)
         response = bedrock_client.list_inference_profiles(typeEquals="SYSTEM_DEFINED")
@@ -330,6 +343,11 @@ def _fetch_bedrock_inference_profiles(
                     model_map[normalized] = f"bedrock/{profile_id}"
 
         logger.info(f"Fetched {len(model_map)} Bedrock inference profiles for region {region}")
+    except OfflineEgressBlocked as blocked:
+        # A policy decision, not a failure. Not cached, so a process that
+        # leaves offline mode discovers profiles on its next backend.
+        note_refusal(blocked, logger)
+        return _build_bedrock_fallback_map(region)
     except Exception as e:
         logger.warning(
             f"Failed to fetch Bedrock inference profiles for region {region}: {e}. "
