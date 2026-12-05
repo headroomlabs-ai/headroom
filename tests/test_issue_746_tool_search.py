@@ -419,6 +419,28 @@ def test_workflow_remains_resident_when_override_omits_it(
     assert by_name["mcp__slack__t0"].get("defer_loading") is True
 
 
+def test_openai_responses_defers_workflow_under_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.proxy.helpers import inject_tool_search_deferral_openai
+
+    monkeypatch.setenv("HEADROOM_TOOL_SEARCH_CORE_TOOLS", "bash,read")
+    tools = [
+        {"type": "function", "name": "workflow", "parameters": {}},
+        {"type": "function", "name": "bash", "parameters": {}},
+        *[
+            {"type": "function", "name": f"custom_tool_{i}", "parameters": {}}
+            for i in range(10)
+        ],
+    ]
+    out = inject_tool_search_deferral_openai(tools, model="gpt-5.4")
+    by_name = {t.get("name"): t for t in out if isinstance(t, dict) and "name" in t}
+
+    assert by_name["bash"].get("defer_loading") is None
+    assert by_name["workflow"].get("defer_loading") is True
+    assert by_name["custom_tool_0"].get("defer_loading") is True
+
+
 def test_resident_real_tool_survives_pascal_case_surface() -> None:
     # The injected search tool is typed and does not satisfy the invariant on its
     # own; Anthropic 400s when every real tool is deferred.

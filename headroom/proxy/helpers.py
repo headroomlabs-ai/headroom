@@ -3854,7 +3854,11 @@ def reset_tool_search_hint_state() -> None:
 #   client-side ToolSearch does not index or recover it once deferred (#4313).
 # An override says which ORDINARY tools stay inline, so letting it drop these
 # would silently orphan a whole category rather than defer it.
-_CLIENT_SIDE_SEARCH_FLOOR = frozenset({"toolsearch", "workflow"})
+_CLIENT_SIDE_SEARCH_FLOOR = frozenset({"toolsearch"})
+# Claude Code's ``Workflow`` is only exempt on the Anthropic path; OpenAI
+# Responses does not expose Claude Code's client-side ToolSearch registry.
+_ANTHROPIC_TOOL_SEARCH_FLOOR = frozenset({"toolsearch", "workflow"})
+_ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES = frozenset({"workflow"})
 
 # Core coding tools kept non-deferred so routine edit/read/run loops never pay a
 # search round-trip. Everything else (Slack/Linear/Sentry/Notion/Snowflake/…) is
@@ -3889,9 +3893,6 @@ _TOOL_SEARCH_CORE_TOOLS = frozenset(
         # tool that can load them and they become permanently unreachable.
         "toolsearch",
         "webfetch",
-        # Claude Code dynamic workflows; client-side ToolSearch does not index it,
-        # so deferring Workflow leaves it unreachable (#4313).
-        "workflow",
         "write",
     }
 )
@@ -3934,7 +3935,11 @@ def _core_tools_override() -> str | None:
     return legacy
 
 
-def resolved_core_tools(extra: frozenset[str] = frozenset()) -> frozenset[str]:
+def resolved_core_tools(
+    extra: frozenset[str] = frozenset(),
+    *,
+    floor: frozenset[str] = _CLIENT_SIDE_SEARCH_FLOOR,
+) -> frozenset[str]:
     """Tools that stay resident, with a deployment override.
 
     ``extra`` carries a provider's own additions to the default resident set
@@ -3975,7 +3980,7 @@ def resolved_core_tools(extra: frozenset[str] = frozenset()) -> frozenset[str]:
     # the tools it resolves (including local-registry tools); deferring Workflow
     # leaves dynamic workflows permanently unreachable because client-side
     # ToolSearch does not index or recover it (#4313).
-    return frozenset(named | _CLIENT_SIDE_SEARCH_FLOOR)
+    return frozenset(named | floor)
 
 
 _TOOL_SEARCH_DEFAULT_TYPE = "tool_search_tool_regex_20251119"
@@ -4316,7 +4321,10 @@ def inject_tool_search_deferral(
     prefix still caches.
     """
     if core_tools is None:
-        core_tools = resolved_core_tools()
+        core_tools = resolved_core_tools(
+            _ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES,
+            floor=_ANTHROPIC_TOOL_SEARCH_FLOOR,
+        )
     if not isinstance(tools, list) or len(tools) < _TOOL_SEARCH_MIN_TOOLS:
         return tools
     if request_already_defers_tools(tools):
