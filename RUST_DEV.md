@@ -162,27 +162,33 @@ Python proxy trusts loopback callers (no token needed, and access to
   so a same-host gateway can still route on it. This `Host` rule is
   HTTP only: a relayed WebSocket handshake always carries the upstream's
   own `Host` (the WebSocket client sets it, e.g. `127.0.0.1:8788`), and
-  relies on the remote marker below (plus the relay proof with
-  `--python-upstream`) to keep a remote caller from counting as local.
+  relies on the remote marker below to keep a remote caller from counting
+  as local. With `--python-upstream` the relay proof is also sent, but it
+  stands in for the proxy token on Python's authentication, not for this
+  local-trust check.
 - `GET /healthz`, `/healthz/upstream`, `/health`, `/livez` and `/readyz`
   stay reachable without the token, and also from a loopback peer under
   a public `Host` when no token is configured (a monitor behind a
   same-host reverse proxy). `GET`/`HEAD /api/hello` is answered locally
   with an empty `200`. No other route is exempt.
 - A loopback peer under a loopback `Host` is indistinguishable from a
-  client on this machine. A same-host TLS terminator or reverse proxy
-  (nginx, Caddy, ...) in front of the Rust proxy must therefore relay only
-  requests for its public name, with that name as `Host`: if it relays a
-  request whose `Host` is `127.0.0.1` or `localhost`, whether it rewrote
-  it or the client sent it, that caller counts as local here, skips the
-  token and reaches the Python proxy's local-only routes. (A container
-  alias such as `host.docker.internal` is not local to the front, which
-  requires the token for it; only the Python proxy trusts those names
-  from a loopback peer. The front never forwards a caller-chosen alias
-  under `--no-rewrite-host`; a front that reaches the Python proxy as
-  `http://host.docker.internal:<port>` must run with `--python-upstream
-  true`, so its relayed callers carry `headroom-remote.invalid` instead.) Validate the authority explicitly; `$host` alone passes
-  through whatever the client sent. For nginx:
+  client on this machine. **A same-host TLS terminator or reverse proxy
+  (nginx, Caddy, ...) in front of the Rust proxy must validate the public
+  authority explicitly**: it relays only requests whose `Host` (and TLS
+  SNI) is its own public name, with that name as `Host`, and refuses every
+  other authority itself. Preserving the client's `Host` (`$host`) is not
+  validation, because it passes through whatever the client sent. If the
+  terminator relays a request whose `Host` is `127.0.0.1` or `localhost`,
+  whether it rewrote it or the client sent it, that caller counts as local
+  here, skips the token and reaches the Python proxy's local-only routes.
+  (A container alias such as `host.docker.internal` is not local to the
+  front, which requires the token for it; only the Python proxy trusts
+  those names from a loopback peer. The front never forwards a
+  caller-chosen alias under `--no-rewrite-host`; a front that reaches the
+  Python proxy as `http://host.docker.internal:<port>` must run with
+  `--python-upstream true`, so its relayed callers carry
+  `headroom-remote.invalid` instead.) Alternatively, have the terminator
+  forward to the front on a non-loopback address. For nginx:
 
   ```nginx
   # WebSocket routes need the upgrade forwarded. Through the Rust proxy they
@@ -217,10 +223,26 @@ Python proxy trusts loopback callers (no token needed, and access to
 
   Callers of the public name then need the token; any other authority
   (`Host: 127.0.0.1:8787`, `localhost`, `host.docker.internal`, an IP) is
-  closed by nginx and never reaches the front. Alternatively, have the terminator forward to the
-  front on a non-loopback address. The front logs
+  closed by nginx and never reaches the front. The front logs
   `event=proxy_loopback_listen_with_token` at startup as a reminder when
   it listens on loopback with a token configured.
+
+  Acceptance check for the terminator, run from another machine with no
+  token (replace `proxy.example.com` and `<terminator-ip>`):
+
+  ```sh
+  # public name, no token: reaches the front, which answers 401
+  curl -sS -o /dev/null -w '%{http_code}\n' 'https://proxy.example.com/v1/models'
+  # forged Host over the public SNI: closed by the terminator (no response)
+  curl -sS -k --resolve proxy.example.com:443:<terminator-ip> \
+       -H 'Host: 127.0.0.1:8787' 'https://proxy.example.com/v1/models'
+  # IP literal, so no matching SNI: TLS handshake refused
+  curl -sS -k 'https://<terminator-ip>/v1/models'
+  ```
+
+  Expect `401`, then an empty-reply error, then a TLS handshake failure.
+  Any `200`, or a `401` that the front did not issue, means the
+  terminator is relaying an authority it should have refused.
 - Every request and WebSocket handshake relayed for a caller that is not
   local here carries `X-Headroom-Front-Remote: 1`, in every mode and
   whatever `Host` is sent;
