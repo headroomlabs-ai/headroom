@@ -16,7 +16,9 @@ proxy's startup path.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, Generic, ParamSpec, TypeVar
 
 P = ParamSpec("P")
@@ -24,10 +26,43 @@ R = TypeVar("R")
 
 _generation = 0
 
+_in_flight_lock = threading.Lock()
+#: Generation -> LiteLLM lookups started at it that have not finished yet.
+_in_flight: dict[int, int] = {}
+
 
 def price_table_generation() -> int:
     """The generation of the price table published last."""
     return _generation
+
+
+@contextmanager
+def tracked_lookup() -> Iterator[int]:
+    """Count a LiteLLM lookup as in flight until it exits; yields its generation.
+
+    LiteLLM's own model-info caches are not keyed on the table. A lookup that
+    read a replaced table can store its old rows there after a refresh cleared
+    them, and they stay readable until that lookup finishes and clears them
+    again. :func:`stale_lookups_in_flight` reports that window.
+    """
+    with _in_flight_lock:
+        generation = _generation
+        _in_flight[generation] = _in_flight.get(generation, 0) + 1
+    try:
+        yield generation
+    finally:
+        with _in_flight_lock:
+            remaining = _in_flight[generation] - 1
+            if remaining:
+                _in_flight[generation] = remaining
+            else:
+                del _in_flight[generation]
+
+
+def stale_lookups_in_flight() -> bool:
+    """Whether a lookup that started before the latest table was published is still running."""
+    with _in_flight_lock:
+        return any(generation < _generation for generation in _in_flight)
 
 
 def advance_price_table_generation() -> None:
@@ -48,7 +83,12 @@ class GenerationCached(Generic[P, R]):
         return self._fn(*args, **dict(kwargs))  # type: ignore[arg-type]
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
-        return self._cached(_generation, args, tuple(sorted(kwargs.items())))
+        generation = _generation
+        # While an older-generation lookup runs, LiteLLM may serve the rows it
+        # read from the replaced table: compute, but do not memoise.
+        if stale_lookups_in_flight():
+            return self._fn(*args, **kwargs)
+        return self._cached(generation, args, tuple(sorted(kwargs.items())))
 
     def cache_clear(self) -> None:
         self._cached.cache_clear()

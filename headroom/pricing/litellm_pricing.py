@@ -20,6 +20,8 @@ from headroom.offline import pin_litellm_cost_map_local
 from headroom.price_table_generation import (
     advance_price_table_generation,
     price_table_generation,
+    stale_lookups_in_flight,
+    tracked_lookup,
 )
 from headroom.pricing.deepseek_tiers import (
     LEGACY_MODEL_IDS,
@@ -132,8 +134,10 @@ def resolve_litellm_model(model: str) -> str:
     alias = _static_alias_map()
     if alias:
         priced = _reduce_to_priced_key(alias.get(model, model))
+    stale = stale_lookups_in_flight()  # see GenerationCached.__call__
     resolved = priced if priced is not None else _resolve_litellm_model_uncached(model)
-    remember_bounded(_resolved_model_cache, key, resolved, _RESOLVED_MODEL_CACHE_MAXSIZE)
+    if not stale:
+        remember_bounded(_resolved_model_cache, key, resolved, _RESOLVED_MODEL_CACHE_MAXSIZE)
     return resolved
 
 
@@ -148,12 +152,15 @@ def publish_price_table(table: dict[str, Any]) -> None:
     """Make ``table`` LiteLLM's price table, with Headroom's index of it built first.
 
     ``table`` must not be changed afterwards: readers may be iterating it. The
-    generation advances after the table is bound, so a lookup that read the
-    new generation can only have read the new table.
+    generation advances after the table is bound and LiteLLM's caches of the
+    old one are dropped, so a lookup that read the new generation can only have
+    read the new table, unless an older lookup is still running (see
+    :func:`~headroom.price_table_generation.stale_lookups_in_flight`).
     """
     global _catalog_index
     _catalog_index = (table, len(table), {key.lower(): key for key in table})
     litellm.model_cost = table
+    invalidate_litellm_lookup_caches()
     advance_price_table_generation()
 
 
@@ -177,12 +184,12 @@ def call_litellm(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
     and returns after that clear stores the old rows again, for every later
     caller. The lookup that overlapped the refresh clears them on its way out.
     """
-    generation = price_table_generation()
-    try:
-        return fn(*args, **kwargs)
-    finally:
-        if price_table_generation() != generation:
-            invalidate_litellm_lookup_caches()
+    with tracked_lookup() as generation:
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if price_table_generation() != generation:
+                invalidate_litellm_lookup_caches()
 
 
 def catalog_key(name: str) -> str | None:
