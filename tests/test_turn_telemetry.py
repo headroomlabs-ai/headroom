@@ -15,6 +15,7 @@ import threading
 import time
 from http.server import HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1035,6 +1036,56 @@ def test_a_conversation_keeps_its_name_when_the_proxy_trims_its_opening_message(
     # The proxy did trim the opening message from what it forwarded.
     assert provider.sent[-1]["messages"][0] != messages[0]
     assert len(names) == 3 and len(set(names)) == 1
+
+
+class _FinishesWhenFirstAsked:
+    """A read that is still running the first time anyone asks, and finished
+    from then on: the worker completing while the beacon folds the turn."""
+
+    def __init__(self, future: Any) -> None:
+        self._future = future
+        self._asked = False
+
+    def done(self) -> bool:
+        asked, self._asked = self._asked, True
+        return asked and bool(self._future.done())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._future, name)
+
+
+def test_a_read_finishing_while_the_turn_is_folded_never_moves_it_to_another_conversation(
+    beacon,
+):
+    """Two turns of one conversation, with no savings key on the outcome. The
+    second turn's read finishes in the middle of the fold. It is either
+    described under the conversation the read named, or dropped; never filed
+    as the first turn of the conversation the outcome's fallback names."""
+    first = {"role": "user", "content": "hello there"}
+    bodies = [
+        {"model": "claude-sonnet-4-6", "messages": [first]},
+        {
+            "model": "claude-sonnet-4-6",
+            "messages": [first, {"role": "assistant", "content": "hi"}, first],
+        },
+    ]
+    captures = []
+    for body in bodies:
+        raw = json.dumps(body).encode()
+        capture = _begin(
+            raw, conversation=lambda parsed: turn_telemetry.first_message_conversation(parsed, "t")
+        )
+        capture.note_forwarded_body(raw, "https://api.anthropic.com/v1/messages")
+        captures.append(capture)
+    turn_telemetry.drain()
+    captures[1]._future = _FinishesWhenFirstAsked(captures[1]._future)
+
+    for capture in captures:
+        S.record_outcome(SimpleNamespace(tags={T.TURN_TAG: capture}))
+    turns = session_event()["turns"]
+
+    assert (turns["n"], turns["dropped"]) == (1, 1)
+    assert {row["event"]: row["n"] for row in turns["cold"]} == {"first_turn": 1}
 
 
 # ---------------------------------------------------------------------------
