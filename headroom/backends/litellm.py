@@ -1691,16 +1691,27 @@ class LiteLLMBackend(Backend):
             # Later deltas count as a replay only while together they are still
             # a prefix of the held arguments (``replayed``). The held arguments
             # are sent once: when the replay completes, when a delta departs from
-            # them (followed by what came after), or when the block closes.
+            # them (followed by what came after), or when the block closes. A
+            # block can close (the next tool opens) before its replay arrives, so
+            # sent arguments stay held (``released``) to recognize a late replay.
             held_arguments: dict[int, str] = {}
             replayed: dict[int, str] = {}
+            released: set[int] = set()
+
+            def _forget_held(block_idx: int) -> bool:
+                """Drop ``block_idx``'s replay state; True if its arguments were sent."""
+                held_arguments.pop(block_idx, None)
+                replayed.pop(block_idx, None)
+                was_sent = block_idx in released
+                released.discard(block_idx)
+                return was_sent
 
             def _release_held(block_idx: int) -> list[StreamEvent]:
                 nonlocal output_tokens
-                replayed.pop(block_idx, None)
-                arguments = held_arguments.pop(block_idx, None)
-                if arguments is None:
+                arguments = held_arguments.get(block_idx)
+                if arguments is None or block_idx in released:
                     return []
+                released.add(block_idx)
                 output_tokens += 1
                 return [
                     StreamEvent(
@@ -1924,14 +1935,14 @@ class LiteLLMBackend(Backend):
                                     if so_far == held:
                                         for ev in _release_held(block_idx):
                                             yield ev
+                                        _forget_held(block_idx)
                                     continue
-                                held_arguments.pop(block_idx)
-                                replayed.pop(block_idx, None)
+                                was_sent = _forget_held(block_idx)
                                 # A finished replay with more after it (e.g. trailing
                                 # whitespace): the held arguments, then only the rest.
                                 # Not a replay: the held arguments, then what followed.
                                 rest = so_far[len(held) :] if so_far.startswith(held) else so_far
-                                arguments = held + rest
+                                arguments = rest if was_sent else held + rest
                             yield StreamEvent(
                                 event_type="content_block_delta",
                                 data={

@@ -225,9 +225,10 @@ def _tool_chunk(*, tool_call: Any = None, finish: str | None = None, usage: Any 
     )
 
 
-def _call(arguments: str, *, opening: bool) -> SimpleNamespace:
+def _call(arguments: str, *, opening: bool, index: int = 0) -> SimpleNamespace:
     function = SimpleNamespace(name="get_weather" if opening else None, arguments=arguments)
-    return SimpleNamespace(index=0, id="call_1" if opening else None, function=function)
+    call_id = f"call_{index + 1}" if opening else None
+    return SimpleNamespace(index=index, id=call_id, function=function)
 
 
 @pytest.mark.parametrize(
@@ -274,6 +275,38 @@ async def test_streamed_tool_arguments_reach_the_client_once(
     assert sent.count("Paris") == 1
     stop = next(i for i, e in enumerate(events) if e["type"] == "content_block_stop")
     assert all(e["type"] != "content_block_delta" for e in events[stop:])
+
+
+@pytest.mark.asyncio
+async def test_a_replay_that_arrives_after_the_next_tool_opens_is_not_sent_again() -> None:
+    # Two calls open with whole arguments before either replay arrives: the first
+    # block closes when the second opens, so its replay must not reach the client.
+    async def chunks():
+        yield _tool_chunk(tool_call=_call('{"city":"Paris"}', opening=True, index=0))
+        yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=True, index=1))
+        yield _tool_chunk(tool_call=_call('{"city":"Paris"}', opening=False, index=0))
+        yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=False, index=1))
+        yield _tool_chunk(finish="tool_calls", usage=_usage())
+
+    backend = LiteLLMBackend(provider="openai")
+    body = {
+        "model": "gpt-6-luna",
+        "stream": True,
+        "tools": [_tool("get_weather")],
+        "messages": [USER_TURN],
+    }
+    with patch("headroom.backends.litellm.acompletion", AsyncMock(return_value=chunks())):
+        events = [e.data async for e in backend.stream_message(body, {})]
+
+    closed: set[int] = set()
+    sent: dict[int, str] = {}
+    for event in events:
+        if event["type"] == "content_block_stop":
+            closed.add(event["index"])
+        elif event["type"] == "content_block_delta":
+            assert event["index"] not in closed
+            sent[event["index"]] = sent.get(event["index"], "") + event["delta"]["partial_json"]
+    assert [json.loads(args) for args in sent.values()] == [{"city": "Paris"}, {"city": "Rome"}]
 
 
 CLIENT_BUILTINS = [
