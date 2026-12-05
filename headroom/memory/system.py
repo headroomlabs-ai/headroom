@@ -10,11 +10,20 @@ from __future__ import annotations
 
 import inspect
 import logging
+from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult
 from headroom.memory.tools import MEMORY_TOOLS, MEMORY_TOOLS_OPTIMIZED
+from headroom.proxy.memory_rank_policy import (
+    has_trust_score,
+    memory_trust_score,
+    parse_memory_created_at,
+    parse_min_trust,
+    trust_metadata_for_update,
+    trust_metadata_from_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +137,7 @@ class MemoryBackend(Protocol):
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -138,6 +148,7 @@ class MemoryBackend(Protocol):
             new_content: New content to replace existing.
             reason: Reason for the update (for audit trail).
             user_id: User ID for validation (optional).
+            metadata: Overlaid onto the new version's metadata.
 
         Returns:
             The updated Memory object.
@@ -363,6 +374,34 @@ class MemorySystem:
                 "message": "Importance must be between 0.0 and 1.0",
             }
 
+        # Trust fields also reach storage through the caller's metadata, which the
+        # MCP path merges with its own validated fields. A backend whose search
+        # decodes an explicit `custom_metadata` (Mem0's adapter) scores trust given
+        # there, and flat keys win in that merge, so validate that view for those
+        # backends only; elsewhere `custom_metadata` is opaque caller metadata.
+        # Reject values that could not be scored once stored (non-finite
+        # half-life, out-of-range confidence) instead of writing a record the
+        # ranker then ignores.
+        stamped = dict(metadata) if metadata else {}
+        nested = stamped.get("custom_metadata")
+        unwraps = getattr(self._backend, "unwraps_custom_metadata_for_search", False)
+        effective = {**nested, **stamped} if unwraps and isinstance(nested, dict) else stamped
+        try:
+            trust_fields = trust_metadata_from_args(effective)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
+        if trust_fields:
+            # Stamp a decay origin only when the caller gave none. Scoring prefers
+            # `trust_asserted_at_utc` and falls back to `created_at_utc`, so a
+            # backdated creation time must keep its age instead of being reset.
+            # A flat stamp is enough: the adapter merges it over the unwrapped
+            # `custom_metadata`, which is the view search scores.
+            origins = [effective.get("trust_asserted_at_utc"), effective.get("created_at_utc")]
+            if all(parse_memory_created_at(origin) is None for origin in origins):
+                stamped["trust_asserted_at_utc"] = datetime.now(timezone.utc).isoformat()
+            metadata = stamped
+
         # Build kwargs for save_memory - only include pre-extraction fields if supported
         save_kwargs: dict[str, Any] = {
             "content": content,
@@ -450,6 +489,7 @@ class MemorySystem:
         entities: list[str] | None = None,
         include_related: bool = False,
         top_k: int = 10,
+        min_trust: float | None = None,
     ) -> dict[str, Any]:
         """Search for relevant memories.
 
@@ -458,10 +498,17 @@ class MemorySystem:
             entities: Optional entity filter.
             include_related: Whether to include related memories.
             top_k: Maximum number of results.
+            min_trust: Drop results whose trust score is below this. Memories
+                saved without a confidence have no trust score and are kept.
 
         Returns:
             Dict with success status, message, and search results.
         """
+        try:
+            min_trust = parse_min_trust(min_trust)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
         # Validate top_k
         top_k = max(1, min(top_k, 50))
 
@@ -484,15 +531,24 @@ class MemorySystem:
             }
 
         # Format results for LLM
-        formatted_memories = [r.to_dict() for r in results]
+        now = datetime.now(timezone.utc)
+        formatted_memories = []
+        for r in results:
+            trust = memory_trust_score(metadata=r.memory.metadata or {}, now=now)
+            if min_trust is not None and trust is not None and trust < min_trust:
+                continue
+            entry = r.to_dict()
+            if trust is not None:
+                entry["trust"] = round(trust, 3)
+            formatted_memories.append(entry)
 
-        logger.info(f"Search '{query[:30]}...' returned {len(results)} results")
+        logger.info(f"Search '{query[:30]}...' returned {len(formatted_memories)} results")
 
         return {
             "success": True,
-            "message": f"Found {len(results)} relevant memories",
+            "message": f"Found {len(formatted_memories)} relevant memories",
             "memories": formatted_memories,
-            "count": len(results),
+            "count": len(formatted_memories),
         }
 
     async def handle_memory_list(self, limit: int = 10) -> dict[str, Any]:
@@ -530,6 +586,9 @@ class MemorySystem:
         memory_id: str,
         new_content: str,
         reason: str,
+        confidence: float | None = None,
+        decay_half_life_days: float | None = None,
+        verification: list[str] | None = None,
     ) -> dict[str, Any]:
         """Update an existing memory.
 
@@ -537,6 +596,9 @@ class MemorySystem:
             memory_id: ID of the memory to update.
             new_content: New content to replace existing.
             reason: Reason for the update.
+            confidence: Trust in the new content (0.0 - 1.0).
+            decay_half_life_days: Days after which the new version's trust halves.
+            verification: Evidence that the new content was verified.
 
         Returns:
             Dict with success status, message, and updated memory details.
@@ -559,14 +621,42 @@ class MemorySystem:
                 "message": "Cannot update memories belonging to other users.",
             }
 
+        trust_args = {
+            "confidence": confidence,
+            "decay_half_life_days": decay_half_life_days,
+            "verification": verification,
+        }
+        try:
+            trust_update = trust_metadata_for_update(
+                previous=existing.metadata or {},
+                args=trust_args,
+                now=datetime.now(timezone.utc),
+            )
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+
+        reset_trust = has_trust_score(existing.metadata or {}) and not any(
+            value is not None for value in trust_args.values()
+        )
+
+        update_kwargs: dict[str, Any] = {
+            "memory_id": memory_id,
+            "new_content": new_content,
+            "reason": reason,
+            "user_id": self._user_id,
+        }
+        if trust_update:
+            if not _accepts_kwarg(self._backend.update_memory, "metadata"):
+                return {
+                    "success": False,
+                    "error": "Backend does not support trust metadata on update",
+                    "message": "This memory backend cannot store trust fields on update.",
+                }
+            update_kwargs["metadata"] = trust_update
+
         # Update the memory
         try:
-            updated = await self._backend.update_memory(
-                memory_id=memory_id,
-                new_content=new_content,
-                reason=reason,
-                user_id=self._user_id,
-            )
+            updated = await self._backend.update_memory(**update_kwargs)
         except ValueError as e:
             return {
                 "success": False,
@@ -576,9 +666,16 @@ class MemorySystem:
 
         logger.info(f"Updated memory {memory_id}: {reason}")
 
+        message = f"Updated memory {memory_id}"
+        if reset_trust:
+            message += (
+                ". Trust reset for the new content (confidence 0, no verification). "
+                "Pass confidence/verification to memory_update to reconfirm."
+            )
+
         return {
             "success": True,
-            "message": f"Updated memory {memory_id}",
+            "message": message,
             "memory_id": updated.id,
             "old_content": existing.content,
             "new_content": updated.content,
@@ -647,12 +744,25 @@ class MemorySystem:
 
     async def _handle_save(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Internal dispatcher for memory_save."""
+        try:
+            trust_metadata = trust_metadata_from_args(arguments)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "message": str(e)}
+        metadata = arguments.get("metadata")
+        if trust_metadata:
+            # Decay is measured from ``created_at_utc``, which only the proxy
+            # stamps on its own; record it here so half-lives work in the SDK.
+            metadata = {
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                **(metadata or {}),
+                **trust_metadata,
+            }
         return await self.handle_memory_save(
             content=arguments["content"],
             importance=arguments["importance"],
             entities=arguments.get("entities"),
             relationships=arguments.get("relationships"),
-            metadata=arguments.get("metadata"),
+            metadata=metadata,
             # Pre-extraction fields for optimized storage
             facts=arguments.get("facts"),
             extracted_entities=arguments.get("extracted_entities"),
@@ -668,6 +778,7 @@ class MemorySystem:
             entities=arguments.get("entities"),
             include_related=arguments.get("include_related", False),
             top_k=arguments.get("top_k", 10),
+            min_trust=arguments.get("min_trust"),
         )
 
     async def _handle_update(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -676,6 +787,9 @@ class MemorySystem:
             memory_id=arguments["memory_id"],
             new_content=arguments["new_content"],
             reason=arguments.get("reason", "Updated by user"),
+            confidence=arguments.get("confidence"),
+            decay_half_life_days=arguments.get("decay_half_life_days"),
+            verification=arguments.get("verification"),
         )
 
     async def _handle_list(self, arguments: dict[str, Any]) -> dict[str, Any]:

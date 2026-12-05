@@ -17,7 +17,7 @@ import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,10 +38,17 @@ from headroom.memory.adapters.graph_models import (
     RelationshipDirection,
     Subgraph,
 )
+from headroom.memory.backends.mem0_system_adapter import _as_custom_metadata
 from headroom.memory.models import Memory
 from headroom.memory.ports import MemorySearchResult as PortsMemorySearchResult
 from headroom.memory.system import MemorySearchResult, MemorySystem
-from headroom.memory.tools import MEMORY_TOOLS, get_memory_tools, get_tool_names
+from headroom.memory.tools import (
+    MEMORY_TOOLS,
+    MEMORY_TOOLS_OPTIMIZED,
+    get_memory_tools,
+    get_tool_names,
+)
+from headroom.proxy.memory_rank_policy import memory_trust_score
 
 # =============================================================================
 # Fixtures
@@ -947,16 +954,21 @@ class MockBackend:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         if memory_id not in self._memories:
             raise ValueError(f"Memory not found: {memory_id}")
 
         old_memory = self._memories[memory_id]
+        new_metadata = old_memory.metadata.copy()
+        if metadata:
+            new_metadata.update(metadata)
         new_memory = Memory(
             content=new_content,
             user_id=old_memory.user_id,
             importance=old_memory.importance,
             supersedes=memory_id,
+            metadata=new_metadata,
         )
         self._memories[new_memory.id] = new_memory
         old_memory.superseded_by = new_memory.id
@@ -984,6 +996,16 @@ class MockBackend:
     @property
     def supports_vector_search(self) -> bool:
         return True
+
+
+class UnwrappingMockBackend(MockBackend):
+    """A backend whose search decodes caller metadata from ``custom_metadata``.
+
+    Mem0's adapter behaves this way, so trust nested there is scored; the plain
+    mock keeps ``custom_metadata`` opaque, as ``LocalBackend`` does.
+    """
+
+    unwraps_custom_metadata_for_search = True
 
 
 @pytest.fixture
@@ -1438,6 +1460,252 @@ class TestMemorySystem:
         )
 
         assert result["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_save_stores_trust_fields(self, memory_system, mock_backend):
+        """The SDK honors the trust fields the shared tool schema advertises."""
+        result = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Auth caches tokens",
+                "importance": 0.5,
+                "metadata": {"source": "test"},
+                "confidence": 0.4,
+                "decay_half_life_days": 30,
+                "verification": ["test_pass", "test_pass"],
+            },
+        )
+
+        assert result["success"] is True
+        stored = mock_backend._memories[result["memory_id"]].metadata
+        assert stored["source"] == "test"
+        assert stored["confidence"] == 0.4
+        assert stored["decay_half_life_days"] == 30.0
+        assert stored["verification"] == ["test_pass"]
+        assert "created_at_utc" in stored
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_save_without_trust_adds_no_metadata(
+        self, memory_system, mock_backend
+    ):
+        result = await memory_system.process_tool_call(
+            "memory_save", {"content": "Plain fact", "importance": 0.5}
+        )
+
+        assert mock_backend._memories[result["memory_id"]].metadata == {}
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_save_rejects_invalid_trust(self, memory_system, mock_backend):
+        result = await memory_system.process_tool_call(
+            "memory_save", {"content": "x", "importance": 0.5, "confidence": 2}
+        )
+
+        assert result["success"] is False
+        assert "confidence" in result["error"]
+        assert mock_backend._memories == {}
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_search_reports_and_filters_trust(self, memory_system):
+        for content, extra in (
+            ("legacy", {}),
+            ("guess", {"confidence": 0.2}),
+            ("verified", {"confidence": 0.6, "verification": ["test_pass", "human_review"]}),
+        ):
+            await memory_system.process_tool_call(
+                "memory_save", {"content": content, "importance": 0.5, **extra}
+            )
+
+        result = await memory_system.process_tool_call("memory_search", {"query": "q"})
+        trust = {m["content"]: m.get("trust") for m in result["memories"]}
+        assert trust == {"legacy": None, "guess": 0.2, "verified": 0.9}
+
+        # Equality qualifies, legacy memories are never dropped.
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": 0.2}
+        )
+        assert result["count"] == 3
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": 0.5}
+        )
+        assert [m["content"] for m in result["memories"]] == ["legacy", "verified"]
+        assert result["count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_search_rejects_invalid_min_trust(self, memory_system):
+        result = await memory_system.process_tool_call(
+            "memory_search", {"query": "q", "min_trust": "high"}
+        )
+
+        assert result["success"] is False
+        assert "min_trust" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_resets_inherited_trust(
+        self, memory_system, mock_backend
+    ):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Deploy target is staging",
+                "importance": 0.5,
+                "confidence": 0.9,
+                "verification": ["test_pass"],
+            },
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "Deploy target is production"},
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" in result["message"]
+        updated = mock_backend._memories[result["memory_id"]]
+        assert updated.metadata["confidence"] == 0.0
+        assert updated.metadata["verification"] == []
+        assert "trust_asserted_at_utc" in updated.metadata
+
+        search = await memory_system.process_tool_call(
+            "memory_search", {"query": "deploy target", "min_trust": 0.5}
+        )
+        # The old superseded version keeps its trust; the new content does not.
+        assert "Deploy target is production" not in [m["content"] for m in search["memories"]]
+        search = await memory_system.process_tool_call("memory_search", {"query": "deploy target"})
+        new_version = next(
+            m for m in search["memories"] if m["content"] == "Deploy target is production"
+        )
+        assert new_version["trust"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_reconfirms_trust(self, memory_system, mock_backend):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {
+                "content": "Deploy target is staging",
+                "importance": 0.5,
+                "confidence": 0.4,
+                "decay_half_life_days": 30,
+            },
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {
+                "memory_id": saved["memory_id"],
+                "new_content": "Deploy target is production",
+                "confidence": 0.95,
+                "verification": ["human_review"],
+            },
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" not in result["message"]
+        updated = mock_backend._memories[result["memory_id"]]
+        assert updated.metadata["confidence"] == 0.95
+        assert updated.metadata["verification"] == ["human_review"]
+        assert updated.metadata["decay_half_life_days"] == 30.0
+        assert "trust_asserted_at_utc" in updated.metadata
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_of_a_legacy_memory_stays_unscored(
+        self, memory_system, mock_backend
+    ):
+        saved = await memory_system.process_tool_call(
+            "memory_save", {"content": "Standup is at 9am", "importance": 0.5}
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "Standup is at 10am"},
+        )
+
+        assert result["success"] is True
+        assert "Trust reset" not in result["message"]
+        assert mock_backend._memories[result["memory_id"]].metadata == {}
+        search = await memory_system.process_tool_call("memory_search", {"query": "standup"})
+        assert "trust" not in search["memories"][0]
+
+    @pytest.mark.asyncio
+    async def test_process_tool_call_update_rejects_invalid_trust(self, memory_system):
+        saved = await memory_system.process_tool_call(
+            "memory_save",
+            {"content": "x", "importance": 0.5, "confidence": 0.5},
+        )
+
+        result = await memory_system.process_tool_call(
+            "memory_update",
+            {"memory_id": saved["memory_id"], "new_content": "y", "confidence": 2},
+        )
+
+        assert result["success"] is False
+        assert "confidence" in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tools", "label"),
+        [(MEMORY_TOOLS, "default"), (MEMORY_TOOLS_OPTIMIZED, "optimized")],
+    )
+    async def test_every_advertised_trust_field_is_honored(self, tools, label):
+        """The shared schemas and the SDK handler cannot drift apart per field."""
+        advertised = {
+            tool["function"]["name"]: {
+                key
+                for key in tool["function"]["parameters"]["properties"]
+                if key in {"confidence", "decay_half_life_days", "verification", "min_trust"}
+            }
+            for tool in tools
+        }
+        values = {
+            "confidence": 0.6,
+            "decay_half_life_days": 7,
+            "verification": ["test_pass"],
+        }
+
+        def matches(field: str, stored: Any, expected: Any) -> bool:
+            if field == "verification":
+                return stored == expected
+            return stored == pytest.approx(expected)
+
+        system = MemorySystem(MockBackend(), user_id="alice", session_id="s")
+
+        for field in sorted(advertised["memory_save"]):
+            assert field in values, f"{label}: memory_save advertises {field}"
+            saved = await system.process_tool_call(
+                "memory_save",
+                {"content": f"{field} memory", "importance": 0.5, field: values[field]},
+            )
+            assert saved["success"] is True
+            stored = system._backend._memories[saved["memory_id"]].metadata
+            assert matches(field, stored[field], values[field])
+
+        for field in sorted(advertised["memory_update"]):
+            assert field in values, f"{label}: memory_update advertises {field}"
+            saved = await system.process_tool_call(
+                "memory_save",
+                {"content": "before", "importance": 0.5, "confidence": 0.9},
+            )
+            updated = await system.process_tool_call(
+                "memory_update",
+                {
+                    "memory_id": saved["memory_id"],
+                    "new_content": "after",
+                    field: values[field],
+                },
+            )
+            assert updated["success"] is True, updated
+            stored = system._backend._memories[updated["memory_id"]].metadata
+            assert matches(field, stored[field], values[field])
+
+        assert "min_trust" in advertised["memory_search"], label
+        saved = await system.process_tool_call(
+            "memory_save", {"content": "low", "importance": 0.5, "confidence": 0.2}
+        )
+        kept = await system.process_tool_call("memory_search", {"query": "low", "min_trust": 0.2})
+        assert saved["memory_id"] in [m["memory_id"] for m in kept["memories"]]
+        dropped = await system.process_tool_call(
+            "memory_search", {"query": "low", "min_trust": 0.5}
+        )
+        assert saved["memory_id"] not in [m["memory_id"] for m in dropped["memories"]]
 
     @pytest.mark.asyncio
     async def test_process_tool_call_unknown_tool(self, memory_system):
@@ -2068,3 +2336,260 @@ class TestEdgeCases:
         rel.metadata["new_key"] = "new_value"
 
         assert "new_key" in rel.metadata
+
+
+class TestTrustMetadataStorageBoundary:
+    """Trust fields supplied through metadata must be validated before storage."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("metadata", "field"),
+        [
+            ({"decay_half_life_days": float("inf")}, "decay_half_life_days"),
+            ({"decay_half_life_days": float("nan")}, "decay_half_life_days"),
+            ({"decay_half_life_days": 10**400}, "decay_half_life_days"),
+            ({"confidence": float("inf")}, "confidence"),
+            ({"confidence": 2.0}, "confidence"),
+        ],
+    )
+    async def test_handle_memory_save_rejects_unscorable_trust_metadata(
+        self, memory_system, metadata, field
+    ):
+        result = await memory_system.handle_memory_save(
+            content="Unscorable trust", importance=0.5, metadata=metadata
+        )
+
+        assert result["success"] is False
+        assert field in result["error"]
+        assert "memory_id" not in result
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_keeps_finite_trust_metadata(self, memory_system):
+        result = await memory_system.handle_memory_save(
+            content="Scorable trust",
+            importance=0.5,
+            metadata={"confidence": 0.5, "decay_half_life_days": 30},
+        )
+
+        assert result["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_preserves_an_explicit_decay_origin(
+        self, memory_system, mock_backend
+    ):
+        """A caller's usable ``trust_asserted_at_utc`` is not overwritten."""
+        explicit = "2026-05-01T00:00:00+00:00"
+        result = await memory_system.handle_memory_save(
+            content="Explicitly dated fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "trust_asserted_at_utc": explicit,
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored.metadata["trust_asserted_at_utc"] == explicit
+
+        # Seven days after the caller's assertion: 0.8 * 0.5 = 0.4
+        score = memory_trust_score(
+            metadata=stored.metadata,
+            now=datetime(2026, 5, 8, tzinfo=timezone.utc),
+        )
+        assert score == pytest.approx(0.4, abs=1e-9)
+
+        # An unusable timestamp is replaced, so decay still has an origin.
+        junk = await memory_system.handle_memory_save(
+            content="Badly dated fact",
+            importance=0.5,
+            metadata={"confidence": 0.8, "trust_asserted_at_utc": "not-a-date"},
+        )
+        stored_junk = await mock_backend.get_memory(junk["memory_id"])
+        assert stored_junk.metadata["trust_asserted_at_utc"] != "not-a-date"
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_keeps_a_backdated_creation_time_unaged(
+        self, memory_system, mock_backend
+    ):
+        """A backdated ``created_at_utc`` must not be reset to a fresh assertion.
+
+        A default ``trust_asserted_at_utc`` would outrank it in
+        ``memory_trust_score``, so an old fact would score as if just asserted.
+        """
+        created = "2026-05-01T00:00:00+00:00"
+        result = await memory_system.handle_memory_save(
+            content="Week-old fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "created_at_utc": created,
+            },
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert "trust_asserted_at_utc" not in stored.metadata
+        assert memory_trust_score(
+            metadata=stored.metadata, now=datetime(2026, 5, 8, tzinfo=timezone.utc)
+        ) == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_honors_a_nested_mem0_assertion(self):
+        """Mem0's adapter unwraps ``custom_metadata``, so a flat stamp would win."""
+        asserted = "2026-05-01T00:00:00+00:00"
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
+        result = await memory_system.handle_memory_save(
+            content="Nested assertion fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.8,
+                "decay_half_life_days": 7,
+                "custom_metadata": {"trust_asserted_at_utc": asserted},
+            },
+        )
+        assert result["success"] is True
+
+        stored = await backend.get_memory(result["memory_id"])
+        assert "trust_asserted_at_utc" not in stored.metadata
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["trust_asserted_at_utc"] == asserted
+        assert memory_trust_score(
+            metadata=searched, now=datetime(2026, 5, 8, tzinfo=timezone.utc)
+        ) == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_validates_and_stamps_nested_only_trust(self):
+        """Trust supplied only under ``custom_metadata`` is scored, so it is stamped.
+
+        The adapter unwraps that mapping for search, so without an origin the
+        nested half-life never decays and a nested confidence of 0.8 still
+        scores 0.8 a week later. Unscorable nested values are rejected too.
+        """
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
+        result = await memory_system.handle_memory_save(
+            content="Nested-only trust fact",
+            importance=0.5,
+            metadata={"custom_metadata": {"confidence": 0.8, "decay_half_life_days": 7}},
+        )
+        assert result["success"] is True
+
+        stored = await backend.get_memory(result["memory_id"])
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["confidence"] == 0.8
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=7)
+        ) == pytest.approx(0.4, abs=1e-6)
+
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=14)
+        ) == pytest.approx(0.2, abs=1e-6)
+
+        for bad in (
+            {"custom_metadata": {"confidence": 2.0}},
+            {"custom_metadata": {"decay_half_life_days": float("inf")}},
+        ):
+            rejected = await memory_system.handle_memory_save(
+                content="Unscorable nested trust", importance=0.5, metadata=bad
+            )
+            assert rejected["success"] is False
+            assert "memory_id" not in rejected
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_keeps_opaque_custom_metadata(
+        self, memory_system, mock_backend
+    ):
+        """Backends that do not unwrap ``custom_metadata`` keep it untouched.
+
+        ``LocalBackend`` stores that mapping as ordinary caller metadata, so a
+        nested non-trust ``verification`` must save exactly as given and start
+        no trust stamping.
+        """
+        nested = {"verification": "passed"}
+        result = await memory_system.handle_memory_save(
+            content="Opaque metadata fact",
+            importance=0.5,
+            metadata={"custom_metadata": nested},
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored.metadata["custom_metadata"] == nested
+        assert "trust_asserted_at_utc" not in stored.metadata
+        assert "confidence" not in stored.metadata
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_nested_trust_leaves_flat_keys_in_charge(self):
+        """Flat metadata wins over nested entries, as the adapter's merge does."""
+        backend = UnwrappingMockBackend()
+        memory_system = MemorySystem(backend, user_id="alice", session_id="session-1")
+        result = await memory_system.handle_memory_save(
+            content="Flat precedence fact",
+            importance=0.5,
+            metadata={
+                "confidence": 0.6,
+                "decay_half_life_days": 7,
+                "custom_metadata": {"confidence": 0.1},
+            },
+        )
+        assert result["success"] is True
+
+        stored = await backend.get_memory(result["memory_id"])
+        searched = _as_custom_metadata(dict(stored.metadata))
+        assert searched["confidence"] == 0.6
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        assert memory_trust_score(
+            metadata=searched, now=asserted_at + timedelta(days=7)
+        ) == pytest.approx(0.3, abs=1e-6)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_stamps_decay_origin_for_sdk_trust(
+        self, memory_system, mock_backend
+    ):
+        """SDK saves with metadata-level trust stamp ``trust_asserted_at_utc``.
+
+        Without it, ``memory_trust_score`` has no decay origin and the half-life
+        is ignored, so a memory scored after seven days still reports the full
+        confidence rather than the correct decayed value.
+        """
+        result = await memory_system.handle_memory_save(
+            content="Decaying fact",
+            importance=0.5,
+            metadata={"confidence": 0.8, "decay_half_life_days": 7},
+        )
+        assert result["success"] is True
+
+        memory_id = result["memory_id"]
+        stored = await mock_backend.get_memory(memory_id)
+        assert stored is not None
+        assert stored.metadata.get("trust_asserted_at_utc") is not None
+
+        # Score one half-life later: 0.8 * 0.5^(7/7) = 0.4
+        asserted_at = datetime.fromisoformat(stored.metadata["trust_asserted_at_utc"])
+        future = asserted_at + timedelta(days=7)
+        score = memory_trust_score(metadata=stored.metadata, now=future)
+        assert score == pytest.approx(0.4, abs=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_handle_memory_save_stamps_decay_origin_from_top_level_args(self, mock_backend):
+        """MCP path via ``_handle_save`` keeps the dispatcher's creation stamp."""
+        system = MemorySystem(mock_backend, user_id="alice", session_id="session-1")
+        result = await system._handle_save(
+            {
+                "content": "MCP fact",
+                "importance": 0.5,
+                "confidence": 0.9,
+                "decay_half_life_days": 10,
+            }
+        )
+        assert result["success"] is True
+
+        stored = await mock_backend.get_memory(result["memory_id"])
+        assert stored is not None
+        assert "created_at_utc" in stored.metadata
+        assert "trust_asserted_at_utc" not in stored.metadata
