@@ -372,6 +372,22 @@ async def test_tool_metadata_is_not_sent_as_a_function(stream: bool) -> None:
     assert upstream.call_args.kwargs["tool_choice"]["function"]["name"] == "lookup"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", [["custom"], {"name": "custom"}])
+@pytest.mark.asyncio
+async def test_a_tool_with_a_malformed_type_is_still_sent(stream: bool, kind: Any) -> None:
+    # The converter ignores ``type``; a non-string one must not abort the request.
+    body = {
+        "model": "gpt-6-luna",
+        "tools": [{**_tool("lookup"), "type": kind}],
+        "messages": [USER_TURN],
+    }
+    upstream, _ = await _send(body, stream=stream)
+
+    sent = upstream.call_args.kwargs["tools"]
+    assert [t["function"]["name"] for t in sent] == ["lookup"]
+
+
 @pytest.mark.asyncio
 async def test_a_claude_target_keeps_its_tools_as_sent() -> None:
     # Only another vendor's model loses server tools or gains built-in parameters.

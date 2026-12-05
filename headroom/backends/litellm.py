@@ -753,7 +753,8 @@ _ANTHROPIC_TOOL_METADATA_TYPES = frozenset({"mcp_toolset", "tool_reference"})
 
 
 def _is_anthropic_tool_metadata(tool: Any) -> bool:
-    return isinstance(tool, dict) and tool.get("type") in _ANTHROPIC_TOOL_METADATA_TYPES
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    return isinstance(kind, str) and kind in _ANTHROPIC_TOOL_METADATA_TYPES
 
 
 def _with_builtin_schema(tool: Any) -> Any:
