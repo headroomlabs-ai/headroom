@@ -15,6 +15,8 @@ from headroom.learn.writer import (
     GeminiWriter,
     GrokWriter,
     _close_open_fence,
+    _FenceTracker,
+    _find_managed_block,
     _merge_into_file,
     _parse_prior_recommendations,
     _read_text_tolerant,
@@ -60,6 +62,8 @@ _FENCED_BLOCKS = [
     ["* ~~~", "  uv run x", "  ~~~"],
     ["1. ```sh", "   uv run x", "   ```"],
     ["2. ```sh", "   uv run x", "   ```"],
+    ["-", "  ```sh", "  uv run x", "  ```"],  # an empty item holds the fence
+    ["-", "  - first", "  ```sh", "  uv run x", "  ```"],
 ]
 # An unclosed fence and the line that closes it.
 _OPEN_FENCES = [
@@ -68,6 +72,8 @@ _OPEN_FENCES = [
     (["- ```sh", "  uv run x"], "  ```"),
     (["1. ```sh", "   uv run x"], "   ```"),
     (["2. ```sh", "   uv run x"], "   ```"),
+    (["-", "  ```sh", "  uv run x"], "  ```"),
+    (["-", "  - first", "  ```sh", "  uv run x"], "  ```"),
 ]
 
 
@@ -175,6 +181,34 @@ def _assert_reapply_is_idempotent(applied: list[str], label: object) -> None:
     assert applied[1] == applied[2], label
 
 
+_HAND_PREFIX = "# Team notes\n\nKeep this text.\n"
+_HAND_SUFFIX = "## Team instructions\n\nNever delete this section.\n"
+
+
+def _apply_between_hand_written_text(
+    context_file: Path, recommendations: list[Recommendation]
+) -> list[str]:
+    """Apply three times; the block sits between two hand-written texts after the first.
+
+    Returns the file after each apply. The safety property for ANY body, ambiguous ones
+    included: both hand-written texts survive every apply byte for byte.
+    """
+    context_file.write_text(_HAND_PREFIX)
+    applied = [_merge_into_file(context_file, recommendations)]
+    context_file.write_text(f"{applied[0].rstrip()}\n\n{_HAND_SUFFIX}")
+    for _ in range(2):
+        context_file.write_text(_merge_into_file(context_file, recommendations))
+        applied.append(context_file.read_text())
+    return applied
+
+
+def _assert_hand_written_text_survives(applied: list[str], label: object) -> None:
+    for text in applied:
+        assert text.startswith(_HAND_PREFIX), label
+    for text in applied[1:]:
+        assert text.count(_HAND_SUFFIX) == 1, label
+
+
 # Lines for the arbitrary-soup property: every construct the fence tracker reads or skips.
 _SOUP = [
     *["Plain text.", "", "", "- Use uv", "- Use uv", "* item", "+ item", "1. first", "2. second"],
@@ -184,7 +218,7 @@ _SOUP = [
     *["   ```", "    ```sh", "\t```sh", " ~~~", "  ~~~", "   ~~~", "uv run x", "uv run x"],
     *["  uv run x", "   uv run x", "> quote", "> ```sh", "> code", "Heading", "=======", "-------"],
     *["## Title", "```Use `uv` for deps.```", "`code`", "***", "- ", "1.", "<div>", "    ```"],
-    *["-   wide item"],
+    *["-   wide item", "  -", "-", "  1.", "   +"],
 ]
 
 
@@ -859,62 +893,147 @@ class TestClaudeCodeWriter:
             # every reading ends inside a fence, but not the same one
             "    ```sh\n   uv run x\n* item\n  ```sh\n ~~~\n  - ```sh\n+ item\n ```sh",
             "- Use uv\n    - deeper\n=======\n  continuation\n  ~~~\nuv run x\n ```sh",
+            # an empty parent item: its fence ends with the list, but only the lenient reading knows
+            "-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph",
+            # the second block's own fence line closes the first block's open fence
+            "   uv run x\n> quote\nuv run x\n2. ```sh\n   ```\n  - nested",
         ],
     )
     @pytest.mark.parametrize("saved", [0, 7])
-    def test_an_ambiguous_fence_is_left_alone_and_the_block_is_still_found(
-        self, tmp_path, body, saved
-    ):
-        """No fence line is added, and the strict reading still ends the block at its marker."""
+    def test_an_ambiguous_fence_is_left_alone_and_user_text_is_kept(self, tmp_path, body, saved):
+        """Accepted limit: the body may keep a fence open and a re-apply may append another block.
+
+        What is never given up: no fence line is added on an ambiguous line, and hand-written
+        text before and after our block is kept byte for byte.
+        """
         assert _close_open_fence(body, saved > 0) == body
         context_file = tmp_path / "CLAUDE.local.md"
-        context_file.write_text("# mine\n")
         recommendations = [
             _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
             _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
         ]
 
-        applied = _apply_thrice(context_file, recommendations)
+        applied = _apply_between_hand_written_text(context_file, recommendations)
 
-        _assert_reapply_is_idempotent(applied, body)
-        assert f"\n{body}\n\n### Second\n- plain bullet\n\n{_MARKER_END}" in applied[0]
+        _assert_hand_written_text_survives(applied, body)
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0]
 
-    def test_a_generated_block_quoted_in_a_fenced_example_is_not_the_block(self, tmp_path):
-        """The fallback needs a visible start marker: an example's is inside its fence."""
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph",
+            "-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph",
+            "1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph",
+            "+\n  ```sh\n  uv run x\n\nOutside paragraph",
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_an_empty_list_item_gets_no_stray_fence(self, tmp_path, body, saved):
+        """A bare marker is an item whose content indent is its width plus one.
+
+        The fence sits in that item, and the unindented paragraph ends both. Read as a
+        nested item alone, the tracker missed the dedent and added an opener that turned the
+        next recommendation into code.
+        """
+        assert _close_open_fence(body, saved > 0) == body
         context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_between_hand_written_text(context_file, recommendations)
+
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0]
+        _assert_hand_written_text_survives(applied, body)
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("-\n  ```sh\n  uv run x", "  ```"),
+            ("-\n  - Item\n  ```sh\n  uv run x", "  ```"),
+            ("1.\n   ```sh\n   uv run x", "   ```"),
+        ],
+    )
+    def test_an_unclosed_fence_in_an_empty_list_item_is_closed_at_the_item_indent(
+        self, body, closing
+    ):
+        assert _close_open_fence(body) == f"{body}\n{closing}"
+        assert _close_open_fence(f"{body}\n{closing}") == f"{body}\n{closing}"
+
+    @pytest.mark.parametrize("text", ["text\n-", "Heading\n-\n  ```sh\n  x\n  ```"])
+    def test_a_bare_dash_after_a_paragraph_is_not_a_list_item(self, text):
+        """It is a setext underline: it cannot interrupt a paragraph as an empty item."""
+        tracker = _FenceTracker()
+        for line in text.splitlines():
+            tracker.advance(line)
+        assert tracker.item_pad == 0
+
+    def test_a_block_that_lost_its_end_marker_never_takes_hand_written_text(self, tmp_path):
+        """A closed Markdown example of the markers later in the file is not its end.
+
+        Without a visible end marker the block is not found, a new one is appended, and
+        the hand-written section and the example stay exactly as they were.
+        """
         example = (
             f"```markdown\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
             f"### Example\n- EXAMPLE_SENTINEL\n\n{_MARKER_END}\n```\n"
         )
-        context_file.write_text(f"How the managed block looks:\n\n{example}")
+        broken = f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Old advice\n\n"
+        team = "## Team instructions\n\nNever delete this section.\n\n"
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(f"# mine\n\n{broken}{team}How the block looks:\n\n{example}")
         recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
 
         applied = _apply_thrice(context_file, [recommendation])
 
-        assert example in applied[2]
-        assert applied[2].count(_MARKER_START) == 2  # the example's, plus one real block
+        for text in applied:
+            assert f"{broken}{team}How the block looks:\n\n{example}" in text
         assert applied[1] == applied[2]
+        assert applied[2].count(_MARKER_START) == 3  # ours, the example's, and one real block
+
+    def test_a_fenced_example_with_a_heading_is_not_carried_forward_as_advice(self, tmp_path):
+        """Nothing is recovered from a block whose end marker a fence hides."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Item\n> Note\n"
+            f"  ```md\n### Example\n- Sample advice\n\n{_MARKER_END}\n"
+        )
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        applied = _apply_thrice(context_file, [recommendation])
+
+        for text in applied:
+            assert text.count("\n### Example\n") == 1  # only the original text, no new section
 
     @pytest.mark.parametrize("saved", [0, 7])
-    def test_arbitrary_line_soup_reapplies_to_exactly_one_block(self, tmp_path, saved):
-        """Invariant for ANY body: the file stops changing after the first apply.
+    def test_arbitrary_line_soup_never_touches_user_text(self, tmp_path, saved):
+        """Safety for ANY body, and the invariant wherever the block is findable.
 
         The soup mixes every construct the tracker reads or skips (indented and nested fences,
-        tabs, blockquotes, setext, inline code, empty items), so most bodies are ambiguous.
+        tabs, blockquotes, setext, inline code, empty items), so most bodies are ambiguous. For
+        those only the safety properties hold: at most a closing fence line is appended, and
+        hand-written text before and after the block is kept byte for byte. Where the first
+        apply leaves a block the finder sees, re-applying keeps exactly one and stops changing.
         """
         context_file = tmp_path / "CLAUDE.local.md"
         for seed in range(200):
             body = _soup_body(random.Random(seed))
             closed = _close_open_fence(body, saved > 0)
             assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
-            context_file.write_text("# mine\n")
+            assert closed == body or closed.startswith(f"{body}\n"), (seed, body)
+            assert closed == body or closed.count("\n") == body.count("\n") + 1, (seed, body)
             recommendations = [
                 _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
                 _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
             ]
-            _assert_reapply_is_idempotent(
-                _apply_thrice(context_file, recommendations), (seed, body)
+            _assert_hand_written_text_survives(
+                _apply_between_hand_written_text(context_file, recommendations), (seed, body)
             )
+            context_file.write_text("# mine\n")
+            applied = _apply_thrice(context_file, recommendations)
+            if _find_managed_block(applied[0]) is not None:
+                _assert_reapply_is_idempotent(applied, (seed, body))
 
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""

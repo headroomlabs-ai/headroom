@@ -29,13 +29,13 @@ from .models import (
 # cannot close the block early (see headroom.managed_block).
 _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
-_BLOCK_HEADING = "## Headroom Learned Patterns"  # the line _build_section writes after the start
 
 
 # A list item marker followed by content. A fence may open on the item's first line
 # ("- ```sh"); the item's content indent (marker width plus spaces) then governs the
-# fence, as CommonMark specifies. Group 1 is the number of an ordered item.
-_LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|(\d{1,9})[.)]) {1,4}(?=\S)")
+# fence, as CommonMark specifies. Group 1 is the number of an ordered item. A marker alone
+# on its line is an empty item whose content indent is the marker width plus one.
+_LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|(\d{1,9})[.)])(?: {1,4}(?=\S)|$)")
 _ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
 # A thematic break interrupts a paragraph. A setext underline only ends one: with no
 # paragraph before it, or on a lazy continuation line, it is plain text.
@@ -96,13 +96,14 @@ class _FenceTracker:
             if bare and (indent < pad or (self.lenient and indent < self.loose)):
                 fence, pad = None, 0  # dedent ends the list item, and its fence with it
         item = None
+        empty = False  # a marker alone on its line
         if fence is None and (m := _LIST_MARKER.match(bare)) is not None:
             number = m.group(1)
+            empty = m.end() == len(bare)
             if _THEMATIC.match(bare) is None and not (
                 self.text
                 and not self.item_pad
-                and number is not None
-                and int(number) != 1
+                and (empty or (number is not None and int(number) != 1))
                 and not self.lenient
             ):
                 item = m
@@ -136,9 +137,10 @@ class _FenceTracker:
             _ATX_HEADING.match(bare) or _THEMATIC.match(bare) or (self.text and _SETEXT.match(bare))
         )
         if item is not None:
+            item_pad = item.end() + empty
             if not self.listy or indent < self.root_pad:
-                self.root_pad = item.end()  # not a child of the current outermost item
-            self.item_pad = item.end()
+                self.root_pad = item_pad  # not a child of the current outermost item
+            self.item_pad = item_pad
             self.listy = True
         elif (
             bare
@@ -153,6 +155,7 @@ class _FenceTracker:
             and not delimiter
             and bool(bare)
             and not block
+            and not (item is not None and empty)
             and (item is not None or indent < 4 or self.text)  # 4+ columns after none: code
         )
         self.fence = fence
@@ -172,8 +175,9 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     the one opened on the same line. A line that only one reading takes as an opener,
     such as a numbered item that may or may not continue a paragraph, leaves the text
     as it is: at worst a truly unclosed fence in an odd document stays open, but a
-    balanced body never gains a stray fence line. Text left as it is stays findable: the
-    strict reading may still take its fence as open, which ``_find_managed_block`` allows for.
+    balanced body never gains a stray fence line. Text left as it is may keep its fence open
+    for ``_find_managed_block``, which then finds no block, so a re-apply appends another one;
+    that is preferred to changing or replacing text the user may have written.
     """
     readings = [
         _FenceTracker(after_paragraph),
@@ -203,34 +207,28 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     that is replaced (#4339). ``end`` stops after the end marker, before its
     line break.
 
-    One exception keeps a re-apply from appending a second block. A body whose
-    fence the readings of ``_close_open_fence`` disagree on is written as it is,
-    and this strict reading may then take its fence as open up to the end marker.
-    A visible start marker that the generated heading follows, with no visible end
-    marker after it, therefore ends at the first end marker line after it, fenced
-    or not. A fenced example of a block starts inside the fence, so it never
-    qualifies.
+    A span that holds another start marker line a fence hides is not one block of
+    ours: a body left with an open fence swallows the next block's start, and that
+    block's own fence line would then close it. It is skipped, never replaced, so
+    the text between the two blocks is never overwritten.
     """
     offset = 0
     start: int | None = None
-    signed = False  # the generated heading follows the pending start marker
-    hidden_end: int | None = None  # first end marker line after it that a fence hides
+    nested = False  # a start marker line inside a fence since the pending start
     tracker = _FenceTracker()
     for line in text.splitlines(keepends=True):
         bare = line.rstrip()
         is_fence_line = tracker.advance(bare)
         if not is_fence_line and tracker.fence is None:
             if bare == _MARKER_START:
-                start = offset
-                signed = text.startswith(_BLOCK_HEADING, offset + len(line))
-                hidden_end = None
+                start, nested = offset, False
             elif bare == _MARKER_END and start is not None:
-                return start, offset + len(bare)
-        elif bare == _MARKER_END and signed and hidden_end is None:
-            hidden_end = offset + len(bare)
+                if not nested:
+                    return start, offset + len(bare)
+                start, nested = None, False
+        elif bare == _MARKER_START:
+            nested = True
         offset += len(line)
-    if start is not None and signed and hidden_end is not None:
-        return start, hidden_end
     return None
 
 
@@ -299,7 +297,7 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
-        _BLOCK_HEADING,
+        "## Headroom Learned Patterns",
         f"*Auto-generated by `headroom learn` on {now} — do not edit manually*",
         "",
     ]
