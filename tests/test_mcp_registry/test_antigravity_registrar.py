@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 
 import pytest
 
 from headroom import fsutil
 from headroom.mcp_registry.antigravity import AntigravityRegistrar
-from headroom.mcp_registry.base import RegisterStatus, ServerSpec
+from headroom.mcp_registry.base import MCPUnregisterError, RegisterStatus, ServerSpec
 from headroom.mcp_registry.install import get_all_registrars, install_everywhere
 
 
@@ -253,6 +255,105 @@ def test_unregister_reports_failure_when_a_write_fails(
     assert registrar.unregister_server("headroom") is False
     assert "headroom" in json.loads(current.read_text())["mcpServers"]
     assert "headroom" not in json.loads(legacy.read_text())["mcpServers"]
+
+
+def test_unregister_raises_when_a_cache_dir_cannot_be_deleted_and_retry_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #5129: the failed deletion used to be swallowed and reported as a
+    # removal, and no later call would touch the cache again.
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    cache_dir = tmp_path / ".gemini" / "antigravity-ide" / "mcp" / "headroom"
+    cache_dir.mkdir(parents=True)
+
+    def deny(path: Path) -> None:
+        if not path.exists():
+            raise FileNotFoundError(path)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(shutil, "rmtree", deny)
+        with pytest.raises(MCPUnregisterError, match="could not delete the MCP cache") as raised:
+            registrar.unregister_server("headroom")
+
+    assert str(cache_dir) in str(raised.value)
+    assert registrar.get_server("headroom") is None
+    assert cache_dir.exists()
+
+    # The config entry is already gone; the retry still clears the cache.
+    assert registrar.unregister_server("headroom") is True
+    assert not cache_dir.exists()
+    assert registrar.unregister_server("headroom") is False
+
+
+def _cache_with_child(tmp_path: Path) -> tuple[Path, Path]:
+    cache_dir = tmp_path / ".gemini" / "antigravity-ide" / "mcp" / "headroom"
+    cache_dir.mkdir(parents=True)
+    child = cache_dir / "server.json"
+    child.write_text("{}")
+    return cache_dir, child
+
+
+def test_unregister_finishes_when_a_cache_entry_vanishes_mid_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A descendant that disappears between scandir and unlink makes rmtree
+    # stop with FileNotFoundError on Python 3.11/3.12 while the cache root is
+    # still there. That must not be read as "the cache was already gone".
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    cache_dir, child = _cache_with_child(tmp_path)
+    (cache_dir / "tools.json").write_text("{}")
+    real_unlink = os.unlink
+    raced: list[str] = []
+
+    def unlink_after_a_race(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if not raced and os.path.basename(path) == child.name:
+            raced.append(path)
+            real_unlink(path, *args, **kwargs)  # another process got there first
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_after_a_race)
+
+    assert registrar.unregister_server("headroom") is True
+    assert raced
+    assert not cache_dir.exists()
+
+
+def test_unregister_raises_when_the_cache_root_survives_file_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    cache_dir, child = _cache_with_child(tmp_path)
+    real_unlink = os.unlink
+
+    def never_unlinks(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if os.path.basename(path) == child.name:
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "unlink", never_unlinks)
+        with pytest.raises(MCPUnregisterError, match="could not delete the MCP cache") as raised:
+            registrar.unregister_server("headroom")
+
+    assert str(cache_dir) in str(raised.value)
+    assert cache_dir.exists()
+
+
+def test_unregister_treats_a_file_in_place_of_the_cache_parent_as_no_cache(tmp_path: Path) -> None:
+    # ENOTDIR proves the cache directory cannot exist, so there is nothing to
+    # delete and nothing to retry.
+    registrar = _make_registrar(tmp_path)
+    registrar.register_server(_spec())
+    surface = tmp_path / ".gemini" / "antigravity-ide"
+    surface.mkdir(parents=True)
+    (surface / "mcp").write_text("not a directory")
+
+    assert registrar.unregister_server("headroom") is True
+    assert (surface / "mcp").read_text() == "not a directory"
 
 
 def test_registrar_name_and_display_name() -> None:
