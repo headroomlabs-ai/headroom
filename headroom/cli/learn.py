@@ -107,8 +107,10 @@ Use 'auto' (default) to scan all detected agents."""
     "--model",
     type=str,
     default=None,
-    help="LLM model for analysis (e.g., claude-sonnet-4-6, gpt-4o, gemini/gemini-flash-latest). "
-    "Auto-detected from API keys if not specified.",
+    help="LLM for the analysis: any LiteLLM model (e.g. claude-sonnet-5-5, claude-opus-5-5, "
+    "gpt-5.5, gemini/gemini-flash-latest, bedrock/..., ollama/...), or a coding-agent CLI "
+    "(claude-cli, gemini-cli, codex-cli), optionally with its model (claude-cli:claude-opus-5-5). "
+    "Defaults to $HEADROOM_LEARN_MODEL, else picked from your API keys or installed CLIs.",
 )
 @click.option(
     "--workers",
@@ -214,7 +216,7 @@ def learn(
     # Resolve model early to fail fast with a clear message
     try:
         resolved_model = model or _detect_default_model()
-        if resolved_model == "agy-cli":
+        if resolved_model.partition(":")[0] == "agy-cli":
             _require_agy_opt_in()
     except (RuntimeError, ValueError) as e:
         click.echo(f"Error: {e}")
@@ -412,7 +414,8 @@ def _make_llm_judge(model: str) -> Any:
             resp = litellm.completion(
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=200,
+                # Room for a thinking model to reason before its short answer.
+                max_tokens=4_000,
             )
             text = resp["choices"][0]["message"]["content"]
             start, end = text.find("{"), text.rfind("}")
@@ -697,7 +700,23 @@ def _run_verbosity(
         click.echo("No matching project. Try --all or --project <path>.")
         return
 
-    judge = _make_llm_judge(model or "claude-sonnet-4-6") if llm_judge else None
+    judge = None
+    if llm_judge:
+        from ..learn.analyzer import _cli_backend, _detect_default_model
+
+        # The judge follows the user's model choice like the analysis does, and
+        # stays best-effort: with no API model it falls back to the heuristic.
+        try:
+            judge_model: str | None = model or _detect_default_model()
+        except (RuntimeError, ValueError):
+            judge_model = None
+        if judge_model is None or _cli_backend(judge_model) is not None:
+            click.echo(
+                "Note: --llm-judge needs an API model (--model or HEADROOM_LEARN_MODEL); "
+                "using the heuristic."
+            )
+        else:
+            judge = _make_llm_judge(judge_model)
 
     # Aggregate across all targeted projects. The baseline accumulates so the
     # synthetic control reflects every project's transcripts (not just whichever

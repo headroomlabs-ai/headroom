@@ -140,9 +140,26 @@ Options:
   --target TEXT     Context file to write to, Claude Code only (default:
                     CLAUDE.local.md). Relative to project root, or absolute.
   --agent TEXT      Agent to analyze (e.g. claude, codex, gemini, opencode)
-  --model TEXT      LLM model to use for analysis
+  --model TEXT      LLM for the analysis (default: $HEADROOM_LEARN_MODEL, else
+                    picked from your API keys or installed coding-agent CLIs)
   --workers INT     Number of parallel workers
 ```
+
+### Choosing the model
+
+`learn` sends one analysis request per project. Pick the model with `--model`, or
+set `HEADROOM_LEARN_MODEL` once so every run uses it:
+
+- Any [LiteLLM](https://docs.litellm.ai/docs/providers) model: `claude-opus-5-5`,
+  `claude-sonnet-5-5`, `gpt-5.5`, `gemini/gemini-flash-latest`, `bedrock/...`,
+  `azure/...`, `ollama/...`. It uses that provider's usual key (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, ...).
+- A coding-agent CLI you are signed in to, with no API key: `claude-cli`,
+  `gemini-cli` or `codex-cli`, optionally with the model it should use, e.g.
+  `claude-cli:claude-opus-5-5`.
+
+With neither set, `learn` uses `claude-sonnet-5-5`, `gpt-5.5` or
+`gemini/gemini-flash-latest` for whichever API key it finds, else an installed CLI.
 
 ## Real-World Results
 

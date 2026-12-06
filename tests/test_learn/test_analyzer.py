@@ -612,13 +612,13 @@ class TestDetectDefaultModel:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_openai_key(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert _detect_default_model() == "gpt-4o"
+        assert _detect_default_model() == "gpt-5.5"
 
     def test_gemini_key(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -629,7 +629,17 @@ class TestDetectDefaultModel:
     def test_anthropic_preferred_over_openai(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
+
+    def test_the_users_model_wins_over_key_defaults(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("HEADROOM_LEARN_MODEL", "gpt-5.5")
+        assert _detect_default_model() == "gpt-5.5"
+
+    def test_the_users_model_can_be_a_cli_with_its_own_model(self, monkeypatch):
+        monkeypatch.setenv("HEADROOM_LEARN_MODEL", "claude-cli:claude-opus-5-5")
+        monkeypatch.setattr("headroom.learn.analyzer.shutil.which", lambda _name: None)
+        assert _detect_default_model() == "claude-cli:claude-opus-5-5"
 
     def test_no_keys_no_cli_raises(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -699,7 +709,7 @@ class TestDetectDefaultModel:
             "headroom.learn.analyzer.shutil.which",
             lambda name: f"/usr/bin/{name}" if name == "claude" else None,
         )
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_env_var_selects_gemini(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -743,7 +753,7 @@ class TestDetectDefaultModel:
     def test_api_key_preferred_over_env_var(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         monkeypatch.setenv("HEADROOM_LEARN_CLI", "gemini")
-        assert _detect_default_model() == "claude-sonnet-4-6"
+        assert _detect_default_model() == "claude-sonnet-5-5"
 
     def test_env_var_preferred_over_auto_detect(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1116,6 +1126,30 @@ class TestCallCliLlm:
         assert result == {"context_file_rules": [], "memory_file_rules": []}
         cmd = mock_run.call_args[0][0]
         assert cmd == ["codex", "exec", "--skip-git-repo-check"]
+
+    def test_claude_cli_runs_the_model_the_user_picked(self):
+        stdout = [_result_event('{"context_file_rules": [], "memory_file_rules": []}')]
+        with patch(
+            "headroom.learn.analyzer.subprocess.Popen", _fake_claude_popen(stdout_lines=stdout)
+        ) as popen:
+            _call_cli_llm("test digest", "claude-cli:claude-opus-5-5")
+        assert popen.call_args[0][0][:4] == ["claude", "--model", "claude-opus-5-5", "-p"]
+
+    @patch("headroom.learn.analyzer.subprocess.run")
+    def test_codex_cli_takes_the_model_on_its_exec_subcommand(self, mock_run: MagicMock):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout='{"context_file_rules": [], "memory_file_rules": []}',
+            stderr="",
+        )
+        _call_cli_llm("test digest", "codex-cli:gpt-5.5")
+        cmd = mock_run.call_args[0][0]
+        assert cmd == ["codex", "exec", "--model", "gpt-5.5", "--skip-git-repo-check"]
+
+    def test_a_cli_without_a_model_flag_refuses_a_model(self, monkeypatch):
+        monkeypatch.setenv("HEADROOM_LEARN_ALLOW_UNSAFE_AGY", "1")
+        with pytest.raises(ValueError, match="agy-cli does not take a model"):
+            _call_cli_llm("test digest", "agy-cli:some-model")
 
     @patch("headroom.learn.analyzer.subprocess.run")
     def test_gemini_cli_uses_p_flag(self, mock_run: MagicMock):
@@ -1502,3 +1536,22 @@ class TestCallLlmRouting:
         mock_cli.return_value = {}
         _call_llm("digest", "codex-cli")
         mock_cli.assert_called_once_with("digest", "codex-cli", on_progress=None)
+
+    @patch("headroom.learn.analyzer._call_cli_llm")
+    def test_routes_a_cli_with_a_chosen_model(self, mock_cli: MagicMock):
+        mock_cli.return_value = {}
+        _call_llm("digest", "claude-cli:claude-opus-5-5")
+        mock_cli.assert_called_once_with("digest", "claude-cli:claude-opus-5-5", on_progress=None)
+
+    def test_a_retired_model_says_how_to_choose_another(self, monkeypatch):
+        import litellm
+
+        def retired(**_kwargs):
+            raise litellm.NotFoundError(
+                message="model not found", model="claude-sonnet-4-6", llm_provider="anthropic"
+            )
+
+        monkeypatch.setattr(litellm, "completion", retired)
+        monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
+        with pytest.raises(RuntimeError, match="retired or misspelled.*HEADROOM_LEARN_MODEL"):
+            _call_llm("digest", "claude-sonnet-4-6")
