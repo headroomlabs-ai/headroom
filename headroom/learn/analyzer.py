@@ -115,11 +115,12 @@ _CLI_MODEL_IDS: set[str] = {model for _, model, _ in _CLI_BACKENDS}
 
 # How each CLI backend takes a model the user picked (`claude-cli:<model>`): the
 # flag, and where it goes in the command (after `codex exec`, so it reaches the
-# subcommand). agy has no model flag.
+# subcommand).
 _CLI_MODEL_FLAG: dict[str, tuple[int, str]] = {
     "claude-cli": (1, "--model"),
     "gemini-cli": (1, "--model"),
     "codex-cli": (2, "--model"),
+    "agy-cli": (1, "--model"),
 }
 
 
@@ -818,15 +819,13 @@ def _call_cli_llm(
     split = _cli_backend(model)
     if split is None:
         raise ValueError(f"Unknown CLI model: {model}")
-    model, inner = split
-    cmd = next(parts for _name, name, parts in _CLI_BACKENDS if name == model)
-    if inner:
-        if model not in _CLI_MODEL_FLAG:
-            raise ValueError(f"{model} does not take a model; use {model} alone")
-        at, flag = _CLI_MODEL_FLAG[model]
-        cmd = [*cmd[:at], flag, inner, *cmd[at:]]
+    backend, chosen = split
+    cmd = next(parts for _name, name, parts in _CLI_BACKENDS if name == backend)
+    if chosen:
+        at, flag = _CLI_MODEL_FLAG[backend]
+        cmd = [*cmd[:at], flag, chosen, *cmd[at:]]
 
-    if model == "agy-cli":
+    if backend == "agy-cli":
         _require_agy_opt_in()
         logger.warning(
             "agy-cli runs with tool access under your permissions; session text "
@@ -836,14 +835,14 @@ def _call_cli_llm(
     prompt = _SYSTEM_PROMPT + "\n\n" + _USER_PROMPT_PREFIX + digest
     hard_cap = _resolve_timeout_secs("HEADROOM_LEARN_CLI_TIMEOUT_SECS", _CLI_TIMEOUT)
 
-    if model == "claude-cli":
+    if backend == "claude-cli":
         idle_cap = _resolve_timeout_secs("HEADROOM_LEARN_CLI_IDLE_TIMEOUT_SECS", _CLI_IDLE_TIMEOUT)
         return _call_claude_cli_streaming(
             cmd, prompt, hard_cap=hard_cap, idle_cap=idle_cap, on_progress=on_progress
         )
 
     stdin = prompt
-    if model == "agy-cli":
+    if backend == "agy-cli":
         stdin = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
     try:
@@ -885,7 +884,7 @@ def _call_cli_llm(
         logger.debug("CLI stderr (exit 0): %s", result.stderr[:_MAX_SNIPPET_LEN])
 
     output = result.stdout
-    if model == "agy-cli":
+    if backend == "agy-cli":
         output = _agy_result_text(output)
 
     try:
@@ -1121,6 +1120,19 @@ def _progress_detail(event: dict, elapsed: float) -> str | None:
     return None
 
 
+def _max_output_tokens(model: str, wanted: int) -> int:
+    """``wanted``, lowered to the model's output limit where LiteLLM knows it.
+
+    Older models (gpt-4-turbo: 4096) reject a larger ``max_tokens``. A model
+    LiteLLM does not list (a Bedrock id, an Azure deployment) keeps ``wanted``.
+    """
+    import litellm
+
+    known = litellm.model_cost.get(model) or litellm.model_cost.get(model.split("/", 1)[-1])
+    cap = (known or {}).get("max_output_tokens")
+    return min(wanted, cap) if isinstance(cap, int) and cap > 0 else wanted
+
+
 def _call_llm(
     digest: str, model: str, on_progress: typing.Callable[[str], None] | None = None
 ) -> dict:
@@ -1163,13 +1175,13 @@ def _call_llm(
             ],
             # Current models think before answering and count it against this
             # cap, so 4096 could leave the JSON cut off.
-            max_tokens=16_000,
+            max_tokens=_max_output_tokens(model, 16_000),
             api_base=api_base,
         )
     except litellm.NotFoundError as e:
         raise RuntimeError(
-            f"model {model!r} is not available (retired or misspelled?). Choose another "
-            f"with --model or {_MODEL_ENV}. Provider said: {e}"
+            f"model {model!r} was not found (retired, misspelled, or not on this endpoint?). "
+            f"Choose another with --model or {_MODEL_ENV}. Provider said: {e}"
         ) from e
 
     # Extract text from response

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
     from ..learn.base import LearnPlugin
 
 from .main import main
+
+logger = logging.getLogger(__name__)
 
 
 def _projects_at(projects: list[Any], path: Path) -> list[Any]:
@@ -168,7 +171,7 @@ def learn(
     Examples:
         headroom learn                        # Auto-detect agent & model
         headroom learn --apply                # Write recommendations
-        headroom learn --model gpt-4o         # Use GPT-4o for analysis
+        headroom learn --model gpt-5.5         # Use GPT-5.5 for analysis
         headroom learn --all                  # Analyze all projects
         headroom learn --agent codex --all    # Analyze all Codex sessions
         headroom learn --target CLAUDE.md     # Write to the team-shared file
@@ -391,6 +394,8 @@ def _make_llm_judge(model: str) -> Any:
     """
     from headroom.offline import guard_egress
 
+    from ..learn.analyzer import _max_output_tokens
+
     guard_egress(f"{model} API for the headroom learn --llm-judge verbosity judge")
 
     def judge(signals: dict) -> tuple[int, str] | None:
@@ -415,13 +420,14 @@ def _make_llm_judge(model: str) -> Any:
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 # Room for a thinking model to reason before its short answer.
-                max_tokens=4_000,
+                max_tokens=_max_output_tokens(model, 4_000),
             )
             text = resp["choices"][0]["message"]["content"]
             start, end = text.find("{"), text.rfind("}")
             data = json.loads(text[start : end + 1])
             return int(data["level"]), str(data.get("rationale", "LLM judgment"))
-        except Exception:
+        except Exception as e:  # any failure keeps the heuristic, as documented above
+            logger.warning("--llm-judge call to %s failed, using the heuristic: %s", model, e)
             return None
 
     return judge

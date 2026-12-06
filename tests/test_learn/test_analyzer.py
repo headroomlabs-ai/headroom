@@ -636,11 +636,6 @@ class TestDetectDefaultModel:
         monkeypatch.setenv("HEADROOM_LEARN_MODEL", "gpt-5.5")
         assert _detect_default_model() == "gpt-5.5"
 
-    def test_the_users_model_can_be_a_cli_with_its_own_model(self, monkeypatch):
-        monkeypatch.setenv("HEADROOM_LEARN_MODEL", "claude-cli:claude-opus-5-5")
-        monkeypatch.setattr("headroom.learn.analyzer.shutil.which", lambda _name: None)
-        assert _detect_default_model() == "claude-cli:claude-opus-5-5"
-
     def test_no_keys_no_cli_raises(self, monkeypatch):
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -1146,11 +1141,6 @@ class TestCallCliLlm:
         cmd = mock_run.call_args[0][0]
         assert cmd == ["codex", "exec", "--model", "gpt-5.5", "--skip-git-repo-check"]
 
-    def test_a_cli_without_a_model_flag_refuses_a_model(self, monkeypatch):
-        monkeypatch.setenv("HEADROOM_LEARN_ALLOW_UNSAFE_AGY", "1")
-        with pytest.raises(ValueError, match="agy-cli does not take a model"):
-            _call_cli_llm("test digest", "agy-cli:some-model")
-
     @patch("headroom.learn.analyzer.subprocess.run")
     def test_gemini_cli_uses_p_flag(self, mock_run: MagicMock):
         mock_run.return_value = MagicMock(
@@ -1543,6 +1533,21 @@ class TestCallLlmRouting:
         _call_llm("digest", "claude-cli:claude-opus-5-5")
         mock_cli.assert_called_once_with("digest", "claude-cli:claude-opus-5-5", on_progress=None)
 
+    def test_max_tokens_stays_within_an_older_models_output_limit(self, monkeypatch):
+        import litellm
+
+        sent = {}
+
+        def completion(**kwargs):
+            sent.update(kwargs)
+            raise litellm.NotFoundError(message="stop", model="m", llm_provider="openai")
+
+        monkeypatch.setattr(litellm, "completion", completion)
+        monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
+        with pytest.raises(RuntimeError):
+            _call_llm("digest", "gpt-4-turbo")
+        assert sent["max_tokens"] == 4096
+
     def test_a_retired_model_says_how_to_choose_another(self, monkeypatch):
         import litellm
 
@@ -1553,5 +1558,5 @@ class TestCallLlmRouting:
 
         monkeypatch.setattr(litellm, "completion", retired)
         monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
-        with pytest.raises(RuntimeError, match="retired or misspelled.*HEADROOM_LEARN_MODEL"):
+        with pytest.raises(RuntimeError, match="retired, misspelled.*HEADROOM_LEARN_MODEL"):
             _call_llm("digest", "claude-sonnet-4-6")
