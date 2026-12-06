@@ -489,3 +489,54 @@ def test_health_does_not_wait_on_a_hung_upstream_probe(monkeypatch):
         assert _proxy_health_config(payload) is not None
     # The stale check is refreshed in the background, once, not per request.
     assert probe.await_count == 1
+
+
+def _upstream_checked_app(monkeypatch):
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+    return create_app(config)
+
+
+def test_health_before_first_probe_does_not_report_unavailable_upstream_as_ready(monkeypatch):
+    """/health no longer awaits the probe, so before the first probe it must not
+    report the upstream as reachable: an unprobed upstream is not ready."""
+    from unittest.mock import AsyncMock, patch
+
+    import httpx
+
+    app = _upstream_checked_app(monkeypatch)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(side_effect=httpx.ConnectError("connection refused (test)"))
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            first = test_client.get("/health").json()
+            readyz = test_client.get("/readyz")
+
+    assert first["ready"] is False
+    assert first["status"] == "unhealthy"
+    assert first["checks"]["upstream"]["ready"] is False
+    assert first["checks"]["upstream"]["checked"] is False
+    assert readyz.status_code == 503
+    assert readyz.json()["checks"]["upstream"]["error"] == "ConnectError"
+
+
+def test_health_is_ready_once_a_real_probe_succeeds(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    app = _upstream_checked_app(monkeypatch)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(return_value=SimpleNamespace(status_code=200))
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            readyz = test_client.get("/readyz")
+            health = test_client.get("/health").json()
+
+    assert readyz.status_code == 200
+    assert health["ready"] is True
+    assert health["status"] == "healthy"
+    assert health["checks"]["upstream"]["checked"] is True
+    assert health["checks"]["upstream"]["error"] is None
+    probe.assert_awaited_once()

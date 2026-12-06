@@ -4142,9 +4142,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             ),
             "upstream": _component_health(
                 enabled=os.environ.get("HEADROOM_SKIP_UPSTREAM_CHECK", "").strip() != "1",
-                ready=bool(_upstream_check_cache["ok"]),
+                ready=bool(_upstream_check_cache["checked"] and _upstream_check_cache["ok"]),
+                checked=bool(_upstream_check_cache["checked"]),
                 url=_upstream_check_cache["url"],
-                error=_upstream_check_cache["error"],
+                error=(
+                    _upstream_check_cache["error"]
+                    if _upstream_check_cache["checked"]
+                    else "upstream not checked yet"
+                ),
             ),
             "kompress": _component_health(
                 enabled=kompress_enabled,
@@ -4402,8 +4407,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # ---------------------------------------------------------------------------
 
     _UPSTREAM_CHECK_TTL = 30.0  # seconds
+    # ``checked`` stays False until a probe has produced a result, so a
+    # ``/health`` served before the first probe (which ``/health`` no longer
+    # awaits) reports the upstream as pending rather than as reachable.
     _upstream_check_cache: dict[str, Any] = {
         "expires_at": 0.0,
+        "checked": False,
         "ok": True,
         "error": None,
         "url": None,
@@ -4429,6 +4438,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # Opt-out: treat upstream as always reachable.
             _upstream_check_cache["ok"] = True
             _upstream_check_cache["error"] = None
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
             return
 
@@ -4449,6 +4459,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _upstream_check_cache["error"] = (
                 f"upstream check did not finish within {READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS:g}s"
             )
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     async def _probe_upstream_locked() -> None:
@@ -4462,6 +4473,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             if client is None:
                 _upstream_check_cache["ok"] = False
                 _upstream_check_cache["error"] = "proxy client not initialised"
+                _upstream_check_cache["checked"] = True
                 _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
                 return
             probe_token = _in_readiness_probe.set(True)
@@ -4476,6 +4488,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _upstream_check_cache["error"] = type(exc).__name__
             finally:
                 _in_readiness_probe.reset(probe_token)
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     _upstream_refresh_task: asyncio.Task[None] | None = None
