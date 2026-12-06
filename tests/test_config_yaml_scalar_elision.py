@@ -104,3 +104,64 @@ def test_yaml_single_line_quoted_values_still_get_comments_elided() -> None:
     assert result.ccr_hash is not None
     assert values in result.compressed
     assert "only this comment" not in result.compressed
+
+
+def _scalar_comments(n: int = 12) -> str:
+    return "".join(f"# comment line {i} that tier two may drop from this file\n" for i in range(n))
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("body", "path", "value"),
+    [
+        (
+            "job:\n  note: rotate keys\n\n    then restart\n",
+            ("job", "note"),
+            "rotate keys\nthen restart",
+        ),
+        ("job:\n  note: a\n    b\n\n\n    c\n", ("job", "note"), "a b\n\nc"),
+        ("job:\n  - rotate keys\n\n    then restart\n", ("job", 0), "rotate keys\nthen restart"),
+        ("job:\n  note: first\n\n    - not an item\n", ("job", "note"), "first\n- not an item"),
+        ("job:\n  - name: first\n\n      second\n", ("job", 0, "name"), "first\nsecond"),
+        (
+            "job:\n  args: [rotate keys\n\n    then restart, b]\n",
+            ("job", "args", 0),
+            "rotate keys\nthen restart",
+        ),
+        (
+            "job:\n  args: {a: rotate keys\n\n    then restart, b: 1}\n",
+            ("job", "args", "a"),
+            "rotate keys\nthen restart",
+        ),
+        (
+            "job:\n  args: [rotate keys\n\n  then restart]\n",
+            ("job", "args", 0),
+            "rotate keys\nthen restart",
+        ),
+        ("job:\n  ---\n\n    rotate\n", ("job",), "---\nrotate"),
+    ],
+)
+def test_yaml_blank_line_inside_plain_scalar_survives(
+    body: str, path: tuple[object, ...], value: str, newline: str
+) -> None:
+    yaml = pytest.importorskip("yaml")
+    content = ("version: 2\n" + _scalar_comments() + body + "tail: 1\n").replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 12
+
+    shown = result.compressed.rsplit("\n[", 1)[0]
+    node = yaml.safe_load(shown)
+    for key in path:
+        node = node[key]
+    assert node == value
+
+
+def test_yaml_blank_lines_between_entries_are_still_elided() -> None:
+    content = (
+        "version: 2\n\njob:\n\n  note: rotate keys\n\n  steps:\n\n    - a\n\n    - b\n\n"
+        "tail: 1\n" + _scalar_comments()
+    )
+    stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
+    assert elided == 18
+    assert "\n\n" not in stripped

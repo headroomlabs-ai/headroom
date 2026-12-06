@@ -73,6 +73,57 @@ _YAML_OPEN_QUOTE_RE = re.compile(
     re.MULTILINE,
 )
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
+# A block mapping entry (`key:` / `- key: value`). In block context a plain
+# scalar cannot hold `: ` or end in `:`, so such a line starts a new node.
+_YAML_ENTRY_RE = re.compile(
+    r"""^[ ]*(?:-[ \t]+)*(?:[^\s#'"][^:]*?|"[^"]*"|'[^']*')[ \t]*:(?:[ \t]|$)"""
+)
+# Quoted strings and comments, removed before counting flow brackets.
+_YAML_FLOW_SKIP_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?:^|\s)#.*""")
+
+
+def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
+    """Indices of blank lines that may sit inside a multi-line plain scalar.
+
+    A blank line between a plain scalar and its more-indented continuation is
+    a line break in the value (``note: a`` / blank / ``  b`` is ``"a\\nb"``);
+    dropping it folds the value to ``"a b"``. A line that carries an inline
+    value (``key: v``, ``- v``) may continue on any later line indented past
+    it that is not itself a mapping entry. Inside a flow collection
+    (``[...]`` / ``{...}``) every blank is kept. Errs towards keeping a blank.
+    """
+    keep: set[int] = set()
+    pending: list[int] = []
+    owner: int | None = None  # continuation lines must be indented past this
+    depth = 0  # open flow brackets
+    for i, raw in enumerate(lines):
+        line = raw.rstrip("\r")
+        body = line.lstrip(" ")
+        if not body.strip():
+            pending.append(i)
+            continue
+        if body.startswith("#"):
+            continue
+        indent = len(line) - len(body)
+        entry = _YAML_ENTRY_RE.match(line)
+        if depth > 0 or (owner is not None and indent > owner and entry is None):
+            keep.update(pending)  # a continuation line: the blanks are data
+        else:
+            if entry is not None:
+                rest = line[entry.end() :].strip()
+            elif body.startswith("-") and body[1:2] in ("", " ", "\t"):
+                rest = body[1:].strip()
+            elif line.rstrip() in ("---", "..."):
+                rest = ""
+            else:
+                indent, rest = -1, body  # a bare scalar: anything may follow
+            owner = indent if rest and not rest.startswith("#") else None
+        bare = _YAML_FLOW_SKIP_RE.sub("", line)
+        depth = max(
+            0, depth + bare.count("[") + bare.count("{") - bare.count("]") - bare.count("}")
+        )
+        pending.clear()
+    return keep
 
 
 def _load_toml(content: str) -> dict[str, Any] | None:
@@ -273,10 +324,13 @@ class ConfigCompressor:
         keep_blanks = flavor == "ini"
         had_trailing = content.endswith("\n")
         lines = (content[:-1] if had_trailing else content).split("\n")
+        data_blanks = _yaml_scalar_blank_lines(lines) if flavor == "yaml" else set()
         kept: list[str] = []
         elided = 0
-        for line in lines:
-            if comment_re.match(line) or (not keep_blanks and not line.strip()):
+        for i, line in enumerate(lines):
+            if comment_re.match(line) or (
+                not keep_blanks and not line.strip() and i not in data_blanks
+            ):
                 elided += 1
             else:
                 kept.append(line)
