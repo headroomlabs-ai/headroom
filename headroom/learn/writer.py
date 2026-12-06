@@ -14,6 +14,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
+
 from headroom._subprocess import run
 
 from ..managed_block import sanitize_block_text
@@ -31,135 +34,36 @@ _MARKER_START = "<!-- headroom:learn:start -->"
 _MARKER_END = "<!-- headroom:learn:end -->"
 
 
-# A list item marker followed by content. A fence may open on the item's first line
-# ("- ```sh"); the item's content indent (marker width plus spaces) then governs the
-# fence, as CommonMark specifies. Group 1 is the number of an ordered item. A marker alone
-# on its line is an empty item whose content indent is the marker width plus one.
-_LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|(\d{1,9})[.)])(?: {1,4}(?=\S)|$)")
-_ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
-# A thematic break interrupts a paragraph. A setext underline only ends one: with no
-# paragraph before it, or on a lazy continuation line, it is plain text.
-_THEMATIC = re.compile(r"^ {0,3}([-*_])(?: *\1){2,} *$")
-_SETEXT = re.compile(r"^ {0,3}(?:=+|-+) *$")
+# Block structure comes from a CommonMark parser, not from per-line guesses: whether a line
+# opens, closes or sits inside a code fence depends on list items, blockquotes and lazy
+# paragraph continuation, which only a full block parser reads correctly.
+_MARKDOWN = MarkdownIt("commonmark")
+# The parser breaks lines at \r\n, \r and \n only (str.splitlines also breaks at \f, \x85 ...).
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$")
 
 
-class _FenceTracker:
-    """Track Markdown code fences line by line (CommonMark, tabs counted to 4 columns).
-
-    ``fence`` is the open fence's run (e.g. ``"```"``), prefixed by the list item's
-    content indent when it opened on a list item, or None. ``text`` is whether the
-    previous line is paragraph text. A numbered item that does not start at 1 cannot
-    interrupt a paragraph ("2. ```sh" after prose is not a list item), but it can
-    follow the paragraph of a list item, a heading, a setext underline or a blank line.
-
-    ``closer`` is the line that closes the open fence: the run at the opener's own
-    indent, which closes it at the top level and inside a list item alike.
-
-    ``lenient`` is a second reading of the same lines that ignores the paragraph rule
-    and, when the opener sits on a continuation line of a list item (its content
-    indent is unknown), accepts a closing fence at any indent and ends the fence at
-    an unindented line. That holds only for an opener indented at least as far as the
-    content of the outermost open list item (``root_pad``): a fence indented less is
-    outside every list, so all readings take it as a top-level fence. ``wary`` is a
-    third reading that does not take a fence on the first line of an indented (possibly
-    nested) list item as an opener. Readings that disagree mean the text is ambiguous,
-    see ``_close_open_fence``.
-
-    shortcut: only fences at the top level or on a list item's first line (content
-    indent up to 3 columns) are tracked. Blockquotes, nested lists and continuation
-    lines indented 4+ columns are not, so a fence there is never recognised and never
-    closed; upgrade if recommendations start carrying them.
-    """
-
-    def __init__(
-        self, after_paragraph: bool = False, lenient: bool = False, wary: bool = False
-    ) -> None:
-        self.fence: str | None = None
-        self.closer = ""
-        self.lines = self.opened = 0  # lines seen, and the line that opened the open fence
-        self.loose = 0  # indent of a fence that may sit in a list item of unknown content indent
-        self.text = after_paragraph
-        self.lenient = lenient
-        self.wary = wary
-        self.item_pad = 0  # content indent of the list item the lines are in, else 0
-        self.listy = False  # a list item, of any depth, may still enclose the lines
-        self.root_pad = 0  # content indent of the outermost list item that may enclose the lines
-
-    def advance(self, line: str) -> bool:
-        """Consume one line; return whether it is a fence delimiter."""
-        self.lines += 1
-        bare = line.rstrip().expandtabs(4)
-        indent = len(bare) - len(bare.lstrip(" "))
-        fence, pad = self.fence, 0
-        if fence is not None:
-            pad = len(fence) - len(fence.lstrip(" "))
-            if bare and (indent < pad or (self.lenient and indent < self.loose)):
-                fence, pad = None, 0  # dedent ends the list item, and its fence with it
-        item = None
-        empty = False  # a marker alone on its line
-        if fence is None and (m := _LIST_MARKER.match(bare)) is not None:
-            number = m.group(1)
-            empty = m.end() == len(bare)
-            if _THEMATIC.match(bare) is None and not (
-                self.text
-                and not self.item_pad
-                and (empty or (number is not None and int(number) != 1))
-                and not self.lenient
-            ):
-                item = m
-                if bare.startswith(("```", "~~~"), m.end()) and not (self.wary and indent):
-                    pad = m.end()
-        rest = bare[pad:]
-        stripped = rest.lstrip(" ")
-        lead = len(rest) - len(stripped)
-        delimiter = stripped[:3] in ("```", "~~~") and (
-            lead <= 3 or bool(self.lenient and fence is not None and self.loose)
-        )
-        if delimiter:
-            n = len(stripped) - len(stripped.lstrip(stripped[0]))
-            if fence is None:
-                # a backtick fence's info string cannot hold a backtick: inline code
-                if stripped[0] == "`" and "`" in stripped[n:]:
-                    delimiter = False
-                else:
-                    fence = " " * pad + stripped[0] * n
-                    self.closer = " " * (pad + lead) + stripped[0] * n
-                    self.opened = self.lines
-                    # a fence indented less than the outermost item's content is outside it
-                    self.loose = (
-                        indent if item is None and self.listy and indent >= self.root_pad else 0
-                    )
-            else:
-                bare_fence = fence.lstrip(" ")
-                if stripped[0] == bare_fence[0] and n >= len(bare_fence) and not stripped[n:]:
-                    fence = None
-        block = bool(
-            _ATX_HEADING.match(bare) or _THEMATIC.match(bare) or (self.text and _SETEXT.match(bare))
-        )
-        if item is not None:
-            item_pad = item.end() + empty
-            if not self.listy or indent < self.root_pad:
-                self.root_pad = item_pad  # not a child of the current outermost item
-            self.item_pad = item_pad
-            self.listy = True
-        elif (
-            bare
-            and indent < max(self.item_pad, 1)
-            and (not self.text or delimiter or _ATX_HEADING.match(bare) or _THEMATIC.match(bare))
+def _unclosed_fence(text: str) -> Token | None:
+    """Return the code fence that *text* ends inside without a closing line, or None."""
+    source = text + "\n"
+    lines = len(_LINE.findall(source))
+    # With a final line break every content line of a fence ends with one, so a fence
+    # without a closer holds one content line more than a closed fence of the same span.
+    for token in _MARKDOWN.parse(source):
+        if (
+            token.type == "fence"
+            and token.map is not None
+            and token.map[1] == lines
+            and token.content.count("\n") == token.map[1] - token.map[0] - 1
         ):
-            # only paragraph text can lazily continue a list item
-            self.item_pad = 0
-            self.listy = self.listy and indent >= self.root_pad
-        self.text = (
-            fence is None
-            and not delimiter
-            and bool(bare)
-            and not block
-            and not (item is not None and empty)
-            and (item is not None or indent < 4 or self.text)  # 4+ columns after none: code
-        )
-        self.fence = fence
-        return delimiter
+            return token
+    return None
+
+
+def _block_shape(text: str) -> list[tuple[str, int | None, str]]:
+    return [
+        (t.type, t.map[0] if t.map else None, t.content if t.type == "fence" else "")
+        for t in _MARKDOWN.parse(text + "\n")
+    ]
 
 
 def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
@@ -168,30 +72,28 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     Recommendation bodies are transcript-derived. An unclosed fence would keep
     ``_find_managed_block`` inside a code block up to the end marker, so the
     block would not be found and every apply would append another one.
-    ``after_paragraph`` says the line before *text* in the file is paragraph text.
+    ``after_paragraph`` says the line before *text* in the file is paragraph text,
+    which decides whether a line such as ``2. ```sh`` continues it or starts a list.
 
-    Never closes on a doubtful line: the text is read three ways (see ``_FenceTracker``)
-    and a fence is appended only when every reading ends inside the same open fence,
-    the one opened on the same line. A line that only one reading takes as an opener,
-    such as a numbered item that may or may not continue a paragraph, leaves the text
-    as it is: at worst a truly unclosed fence in an odd document stays open, but a
-    balanced body never gains a stray fence line. Text left as it is may keep its fence open
-    for ``_find_managed_block``, which then finds no block, so a re-apply appends another one;
-    that is preferred to changing or replacing text the user may have written.
+    The closer repeats the opener's fence run behind the container prefix of the
+    opener's line (list markers become spaces, ``>`` stays), and is kept only if the
+    parser then reads it as that fence's closing line and nothing else changes. When
+    it does not, the text is returned unchanged: a fence that ends inside a list item
+    or a blockquote is also ended by the next unindented line, so nothing is swallowed.
     """
-    readings = [
-        _FenceTracker(after_paragraph),
-        _FenceTracker(after_paragraph, lenient=True),
-        _FenceTracker(after_paragraph, wary=True),
-    ]
-    for line in text.splitlines():
-        for reading in readings:
-            reading.advance(line)
-    if any(r.fence is None for r in readings):
+    lead = "x\n" if after_paragraph else "# x\n"
+    fence = _unclosed_fence(lead + text)
+    if fence is None or fence.map is None:
         return text
-    if len({(r.opened, r.closer) for r in readings}) != 1:
-        return text  # the readings open different fences
-    return f"{text}\n{readings[0].closer}"
+    opener = re.split(r"\r\n|\r|\n", lead + text)[fence.map[0]]
+    prefix = opener[: opener.index(fence.markup)]
+    closer = "".join(c if c in " \t>" else " " for c in prefix) + fence.markup
+    closed = f"{text}\n{closer}"
+    if _unclosed_fence(lead + closed) is None and _block_shape(lead + closed) == _block_shape(
+        lead + text
+    ):
+        return closed
+    return text
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
@@ -199,27 +101,30 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
 
     The block is a line that is exactly the start marker through the next line
     that is exactly the end marker -- the shape ``_build_section`` writes. A
-    marker quoted inside prose (sharing its line with other text, or indented)
-    or inside a fenced code block (a Markdown example) is not a block
-    boundary, and a start marker with no end marker before the next start
-    marker is not a block. Every reader and writer of the block in
+    marker counts only where the CommonMark parser reads its line as a top-level
+    HTML block: a marker quoted inside prose (sharing its line with other text, or
+    indented) or inside a fenced or indented code block (a Markdown example) is
+    not a block boundary, and a start marker with no end marker before the next
+    start marker is not a block. Every reader and writer of the block in
     this module uses this one span, so the block that is parsed is the block
     that is replaced (#4339). ``end`` stops after the end marker, before its
     line break.
 
-    A span that holds another start marker line a fence hides is not one block of
+    A span that holds another start marker line inside code is not one block of
     ours: a body left with an open fence swallows the next block's start, and that
     block's own fence line would then close it. It is skipped, never replaced, so
     the text between the two blocks is never overwritten.
     """
+    visible: set[int] = set()
+    for token in _MARKDOWN.parse(text):
+        if token.type == "html_block" and token.level == 0 and token.map is not None:
+            visible.update(range(*token.map))
     offset = 0
     start: int | None = None
-    nested = False  # a start marker line inside a fence since the pending start
-    tracker = _FenceTracker()
-    for line in text.splitlines(keepends=True):
+    nested = False  # a start marker line inside code since the pending start
+    for index, line in enumerate(_LINE.findall(text)):
         bare = line.rstrip()
-        is_fence_line = tracker.advance(bare)
-        if not is_fence_line and tracker.fence is None:
+        if index in visible:
             if bare == _MARKER_START:
                 start, nested = offset, False
             elif bare == _MARKER_END and start is not None:
