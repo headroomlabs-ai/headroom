@@ -591,3 +591,43 @@ def test_weak_fold_below_the_size_floor_ships_without_a_lossy_pass(
 
     assert result.messages[1]["content"][0]["content"] == folded
     assert lossy_calls == []
+
+
+@pytest.mark.parametrize("floor_first", [True, False], ids=["below-then-above", "above-then-below"])
+def test_size_floor_policy_is_part_of_the_cache_key(monkeypatch, tokenizer, floor_first) -> None:
+    # One router, one block, two floors: a result cached under one floor must
+    # not answer a lookup under the other, in either order.
+    from headroom.transforms.content_router import CompressionStrategy
+
+    config = ContentRouterConfig(lossless_then_lossy=False)
+    config.ccr_enabled = config.ccr_inject_marker = False
+    router = ContentRouter(config)
+    folded, _ = router._lossless_first(SMALL_WEAK_FOLD, CompressionStrategy.TEXT)
+    apply_strategy = router._apply_strategy_to_content
+
+    def stub_lossy(content, strategy, *args, **kwargs):
+        if kwargs.get("_lossless_stage") is False:
+            return "status ok\n", 3, ["kompress"], False
+        return apply_strategy(content, strategy, *args, **kwargs)
+
+    monkeypatch.setattr(router, "_apply_strategy_to_content", stub_lossy)
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "index_repo", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": SMALL_WEAK_FOLD}],
+        },
+    ]
+    above = {True: len(SMALL_WEAK_FOLD) + 100, False: len(SMALL_WEAK_FOLD) - 1}
+    expected = {True: folded, False: "status ok\n"}
+    for below_floor in (floor_first, not floor_first):
+        result = router.apply(
+            messages,
+            tokenizer,
+            compress_user_messages=True,
+            min_chars_for_block_compression=above[below_floor],
+        )
+        assert result.messages[1]["content"][0]["content"] == expected[below_floor]

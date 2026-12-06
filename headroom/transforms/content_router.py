@@ -2207,17 +2207,29 @@ def content_cache_key(
     skip_kompress: bool = False,
     bias: float = 1.0,
     context: str = "",
+    below_lossy_floor: bool = False,
 ) -> str:
     """A process-stable digest of content and the policy used to compress it.
 
     Results, skips and frozen verdicts must not cross request-policy boundaries.
+    A block admitted below the size floor ships lossless only, so the same
+    bytes above the floor (or under another floor override) key apart.
     JSON frames the policy fields unambiguously, including arbitrary context and
     model strings, before the content bytes (also used by the shared disk tier).
     """
     h = hashlib.blake2b(digest_size=16)
     h.update(
         json.dumps(
-            [target_ratio, gated, kompress_model, force_kompress, skip_kompress, bias, context],
+            [
+                target_ratio,
+                gated,
+                kompress_model,
+                force_kompress,
+                skip_kompress,
+                bias,
+                context,
+                below_lossy_floor,
+            ],
             separators=(",", ":"),
         ).encode("utf-8")
     )
@@ -8576,7 +8588,13 @@ class ContentRouter(Transform):
         return None
 
     def _content_cache_key(
-        self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
+        self,
+        content: str,
+        *,
+        gated: bool = False,
+        bias: float = 1.0,
+        context: str = "",
+        below_lossy_floor: bool = False,
     ) -> str:
         """Scope all message shapes to this request's compression policy."""
         return content_cache_key(
@@ -8588,6 +8606,7 @@ class ContentRouter(Transform):
             skip_kompress=self._runtime_skip_kompress,
             bias=bias,
             context=context,
+            below_lossy_floor=below_lossy_floor,
         )
 
     def _get_tool_bias(self, tool_name: str) -> float:
@@ -9202,10 +9221,15 @@ class ContentRouter(Transform):
                     # gated (#1307), so it keys into the gated namespace like the
                     # string path: an ungated entry for the same bytes must not
                     # answer this lookup before the gate runs (#4477).
+                    below_floor = len(tool_text) <= min_chars
                     compressed_content, was_compressed = self._compress_block_content(
                         content=tool_text,
                         content_key=self._content_cache_key(
-                            tool_text, bias=bias, context=block_context, gated=True
+                            tool_text,
+                            bias=bias,
+                            context=block_context,
+                            gated=True,
+                            below_lossy_floor=below_floor,
                         ),
                         context=block_context,
                         bias=bias,
@@ -9218,7 +9242,7 @@ class ContentRouter(Transform):
                         details_prefix="tool",
                         enforce_reversibility=True,
                         compression_store=compression_store,
-                        below_lossy_floor=len(tool_text) <= min_chars,
+                        below_lossy_floor=below_floor,
                     )
                     if compressed_content is not None:
                         new_blocks.append(
@@ -9333,10 +9357,15 @@ class ContentRouter(Transform):
                     # same ground truth as its string form, so it gets the same
                     # #1307 gate and the gated cache namespace (#4477).
                     enforce_reversibility = role in ("tool", "function")
+                    below_floor = len(text_content) <= min_chars
                     compressed_content, _was_compressed = self._compress_block_content(
                         content=text_content,
                         content_key=self._content_cache_key(
-                            text_content, bias=1.0, context=context, gated=enforce_reversibility
+                            text_content,
+                            bias=1.0,
+                            context=context,
+                            gated=enforce_reversibility,
+                            below_lossy_floor=below_floor,
                         ),
                         context=context,
                         bias=1.0,
@@ -9349,7 +9378,7 @@ class ContentRouter(Transform):
                         details_prefix="text",
                         enforce_reversibility=enforce_reversibility,
                         compression_store=compression_store,
-                        below_lossy_floor=len(text_content) <= min_chars,
+                        below_lossy_floor=below_floor,
                     )
                     if compressed_content is not None:
                         new_blocks.append({**block, "text": compressed_content})
