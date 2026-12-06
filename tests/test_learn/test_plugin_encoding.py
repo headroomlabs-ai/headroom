@@ -49,3 +49,30 @@ def test_codex_jsonl_scan_does_not_crash_on_stray_byte(tmp_path: Path) -> None:
     result = CodexPlugin()._scan_jsonl_session(jsonl)
 
     assert result is None or isinstance(result, SessionData)
+
+
+def test_codex_rollout_keeps_the_directory_it_ran_in(tmp_path: Path) -> None:
+    # Codex pools every repository's rollouts into one project; learn needs each one's cwd.
+    jsonl = tmp_path / "rollout.jsonl"
+    lines = [
+        {"type": "session_meta", "payload": {"id": "abc", "cwd": "/work/app"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "shell",
+                "arguments": json.dumps({"command": ["cat", "README.md"]}),
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "call_id": "c1", "output": "hello"},
+        },
+    ]
+    jsonl.write_text("\n".join(json.dumps(line) for line in lines))
+
+    result = CodexPlugin()._scan_jsonl_session(jsonl)
+
+    assert result is not None
+    assert result.cwd == "/work/app"

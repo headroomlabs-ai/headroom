@@ -448,7 +448,7 @@ def _build_digest(
     pre_event_chars = sum(len(ln) + 1 for ln in lines) + len(prior_section) + 2
     lookup_section = format_lookups_for_digest(
         lookups,
-        measure_orientation(sessions),
+        measure_orientation(sessions, _project_roots(project)),
         max_chars=min(char_budget // 8, room - pre_event_chars),
         roots=_project_roots(project),
     )

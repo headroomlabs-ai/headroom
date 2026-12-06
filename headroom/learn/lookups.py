@@ -17,7 +17,9 @@ tokens. It also measures the orientation phase: the calls and tokens a session
 spends before its first edit.
 
 A subagent's transcript counts with the session that spawned it: one session
-and its two helpers reading a file is one session, not three.
+and its two helpers reading a file is one session, not three. A session that
+ran outside the project (Codex pools every repository's rollouts into one
+project) does not count, and only paths inside the project become keys.
 """
 
 from __future__ import annotations
@@ -36,10 +38,6 @@ from .models import SessionData, ToolCall
 # for loops: two sessions touching one central file is ordinary, three is a
 # pattern a map would have saved.
 DEFAULT_MIN_SESSIONS = 3
-
-# The agent's own scratch files (background task output, temp copies) live
-# here; looking at them again is not rediscovering the project.
-_SCRATCH_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/dev/")
 
 # Files past this size are not opened to count their lines.
 _MAX_COUNTED_BYTES = 8 * 1024 * 1024
@@ -85,6 +83,8 @@ _OP = "\x00"
 _OPERATOR = re.compile(r"<<<|<<-?|<>|<&|<|>>|>&|>\||>")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# A Windows path a read tool may pass: `C:\repo\a.py`, `C:/repo/a.py`, `\\server\share`.
+_WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 # A shell variable in a pattern (`"$name"`); a regex anchor (`return$`) is not one.
 _SHELL_VAR = re.compile(r"(?<!\\)\$[A-Za-z_{(]")
 
@@ -109,27 +109,29 @@ class Orientation:
     token_share: float  # share of those sessions' output tokens before the first edit
 
 
-def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = ()) -> list[tuple[str, str]]:
+def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = (), cwd: str = "") -> list[tuple[str, str]]:
     """The (kind, target) lookups one tool call made; [] for anything else.
 
-    Paths under one of ``roots`` (the project and its worktrees) are made
-    relative to it, so ``Read /repo/a.py`` and ``cat a.py`` share a key.
+    Paths are keyed relative to the deepest of ``roots`` (the project and its
+    worktrees) holding them, so ``Read /repo/a.py`` and ``cat a.py`` share a
+    key; paths outside every root are not keys. ``cwd`` is where the session's
+    relative paths start, relative to the project ("" for its root).
     """
     data = tc.input_data if isinstance(tc.input_data, dict) else {}
     name = tc.name.lower()
     keys: list[tuple[str, str]] = []
     if name in ("bash", "shell"):
         command = data.get("command")
-        keys = _shell_lookups(command, roots) if isinstance(command, str) else []
+        keys = _shell_lookups(command, roots, cwd) if isinstance(command, str) else []
     elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
-        keys = [("read", p) for p in _paths([str(path)], roots, "")] if path else []
+        keys = [("read", p) for p in _paths([str(path)], roots, cwd)] if path else []
     elif name in ("grep", "glob") and data.get("pattern"):
         where = [str(data.get("path") or ".")]
-        target = _search_target(str(data["pattern"]), where, roots, "")
+        target = _search_target(str(data["pattern"]), where, roots, cwd)
         keys = [("search" if name == "grep" else "list", target)] if target else []
     elif name == "ls":
-        keys = [("list", p) for p in _paths([str(data.get("path") or ".")], roots, "")]
+        keys = [("list", p) for p in _paths([str(data.get("path") or ".")], roots, cwd)]
     # A key repeated within one call (`ls tests && ls tests`) is one lookup.
     return list(dict.fromkeys(keys))
 
@@ -151,6 +153,9 @@ def detect_repeated_lookups(
     found: dict[tuple[str, str], RepeatedLookup] = {}
     in_sessions: dict[tuple[str, str], set[str]] = {}
     for index, session in enumerate(sessions):
+        start = _start_dir(session, roots)
+        if start is None:
+            continue
         # A subagent's transcript counts with the session that spawned it.
         conversation = session.parent_session_id or session.session_id or f"#{index}"
         for tc in session.tool_calls:
@@ -158,7 +163,7 @@ def detect_repeated_lookups(
                 if tc.tool_call_id in seen_ids:
                     continue
                 seen_ids.add(tc.tool_call_id)
-            keys = lookup_keys(tc, roots)
+            keys = lookup_keys(tc, roots, start)
             if not keys:
                 continue
             share = _tokens(tc) // len(keys)
@@ -176,14 +181,19 @@ def detect_repeated_lookups(
     return repeated
 
 
-def measure_orientation(sessions: list[SessionData]) -> Orientation | None:
+def measure_orientation(
+    sessions: list[SessionData], roots: tuple[Path, ...] = ()
+) -> Orientation | None:
     """Calls and output tokens before the first edit, over sessions that edited.
 
-    Returns None when no session made an edit (nothing to measure against).
+    Sessions that ran outside ``roots`` are left out. Returns None when no
+    session made an edit (nothing to measure against).
     """
     calls_before: list[int] = []
     tokens_before = tokens_total = 0
     for session in sessions:
+        if _start_dir(session, roots) is None:
+            continue
         first_edit = next(
             (i for i, tc in enumerate(session.tool_calls) if tc.name.lower() in _EDIT_TOOLS),
             None,
@@ -267,6 +277,18 @@ def _line_count(target: str, roots: tuple[Path, ...]) -> int | None:
     return None
 
 
+def _start_dir(session: SessionData, roots: tuple[Path, ...]) -> str | None:
+    """Where ``session`` started, relative to the project; None if it ran elsewhere.
+
+    A session with no recorded ``cwd`` was grouped under the project by its
+    scanner and starts at the root.
+    """
+    if not session.cwd:
+        return ""
+    start = _project_path(session.cwd, roots, "")
+    return None if start is None else ("" if start == "." else start)
+
+
 def _relative(path: str, roots: tuple[Path, ...]) -> str:
     """``path`` relative to the deepest root holding it, else as given.
 
@@ -282,26 +304,38 @@ def _relative(path: str, roots: tuple[Path, ...]) -> str:
 
 
 def _paths(paths: list[str], roots: tuple[Path, ...], cwd: str | None) -> list[str]:
-    """Keys for path operands, dropping what no map can name.
+    """Keys for path operands: the ones a repo map can name, relative to the project.
 
     A relative path is taken from ``cwd``, where a ``cd`` earlier in the
-    command went ("" for where it started, None for somewhere unknown, whose
-    relative paths are then dropped). Shell variables, the agent's own scratch
-    files and paths climbing out with ``..`` are dropped too.
+    command went ("" for where the session started, None for somewhere
+    unknown, whose relative paths are then dropped). Shell variables, home
+    paths and anything outside every root (scratch files, other checkouts,
+    ``..``) are dropped.
     """
-    keys: list[str] = []
+    keys = []
     for path in paths:
-        if "$" in path:
-            continue
-        if not path.startswith(("/", "~")):
-            if cwd is None:
-                continue
-            path = posixpath.join(cwd, path)
-        path = _relative(posixpath.normpath(path), roots)
-        if (path + "/").startswith(_SCRATCH_DIRS) or path == ".." or path.startswith("../"):
-            continue
-        keys.append(path)
+        key = None if "$" in path else _project_path(path, roots, cwd)
+        if key is not None:
+            keys.append(key)
     return keys
+
+
+def _project_path(path: str, roots: tuple[Path, ...], cwd: str | None) -> str | None:
+    """``path`` relative to the deepest root holding it, or None if no root does."""
+    if _WINDOWS_ABSOLUTE.match(path):
+        path = path.replace("\\", "/")
+    if not _is_absolute(path):
+        if cwd is None:
+            return None
+        path = posixpath.join(cwd, path)
+    path = _relative(posixpath.normpath(path), roots)
+    if _is_absolute(path) or path == ".." or path.startswith("../"):
+        return None
+    return path
+
+
+def _is_absolute(path: str) -> bool:
+    return path.startswith(("/", "~")) or bool(_WINDOWS_ABSOLUTE.match(path))
 
 
 def _search_target(
@@ -312,9 +346,9 @@ def _search_target(
     return f'"{pattern}" in {", ".join(where)}' if where else None
 
 
-def _shell_lookups(command: str, roots: tuple[Path, ...]) -> list[tuple[str, str]]:
+def _shell_lookups(command: str, roots: tuple[Path, ...], start: str) -> list[tuple[str, str]]:
     keys: list[tuple[str, str]] = []
-    cwd: str | None = ""
+    cwd: str | None = start
     for segment, piped in _split_commands(_strip_heredocs(command)):
         try:
             words = shlex.split(segment)
@@ -340,7 +374,7 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
     target = next((a for a in args if not a.startswith("-")), None)
     if target is None or "$" in target or target.startswith("~"):
         return None
-    if target.startswith("/"):
+    if _is_absolute(target):
         return posixpath.normpath(target)
     return None if cwd is None else posixpath.normpath(posixpath.join(cwd, target))
 
@@ -448,6 +482,9 @@ def _command_lookups(
     if cmd in _READ_COMMANDS:
         operands, _ = _operands(cmd, args)
         return [("read", p) for p in _paths(operands, roots, cwd)]
+    if cmd == "rg" and "--files" in args:  # lists the files it would search
+        operands, _ = _operands(cmd, args)
+        return [("list", p) for p in _paths(operands or ["."], roots, cwd)]
     if cmd in _SEARCH_COMMANDS:
         operands, given = _operands("rg" if cmd == "rg" else "grep", args)
         pattern = given.get("-e") or given.get("--regexp")

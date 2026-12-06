@@ -141,6 +141,39 @@ def test_a_session_and_its_subagents_count_as_one_session():
     assert (lookup.sessions, lookup.calls) == (3, 5)
 
 
+def test_paths_outside_the_project_are_not_map_entries():
+    assert lookup_keys(_call("Read", 0, file_path="/work/shared/style.md"), (ROOT,)) == []
+    assert _bash("cat /work/shared/style.md ~/notes.md /repo/a.py") == [("read", "a.py")]
+
+
+def test_a_windows_read_shares_its_key_with_a_relative_one():
+    roots = (Path("C:/repo"),)
+    read = _call("Read", 0, file_path="C:\\repo\\src\\app.py")
+    cat = _call("Bash", 1, command="cat src/app.py")
+
+    assert lookup_keys(read, roots) == lookup_keys(cat, roots) == [("read", "src/app.py")]
+
+
+def test_rg_files_is_a_listing():
+    assert _bash("rg --files") == [("list", ".")]
+    assert _bash("rg --files src tests") == [("list", "src"), ("list", "tests")]
+
+
+def test_sessions_that_ran_outside_the_project_do_not_count():
+    # Codex pools every repository's rollouts into one project; each knows its cwd.
+    def ran_in(cwd: str, n: int, command: str) -> SessionData:
+        session = _session(f"s{n}", _call("Bash", n, command=command))
+        session.cwd = cwd
+        return session
+
+    elsewhere = [ran_in(f"/work/app{n}", n, "cat README.md") for n in range(3)]
+    assert detect_repeated_lookups(elsewhere, (ROOT,)) == []
+
+    in_sub = [ran_in("/repo/sub", 10 + n, "cat a.py") for n in range(3)]
+    [lookup] = detect_repeated_lookups([*elsewhere, *in_sub], (ROOT,))
+    assert (lookup.target, lookup.sessions) == ("sub/a.py", 3)
+
+
 def test_scratch_files_and_shell_variables_are_not_project_lookups():
     sessions = [
         _session(f"s{n}", _call("Bash", n, command='cat /tmp/out.txt "$f"')) for n in range(3)
