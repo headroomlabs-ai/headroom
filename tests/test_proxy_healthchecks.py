@@ -446,3 +446,46 @@ def test_health_reports_enabled_proxy_extensions():
         reported = client.get("/health").json()["config"]
 
     assert reported["proxy_extensions"] == ["observability", "routemegood"]
+
+
+def test_health_does_not_wait_on_a_hung_upstream_probe(monkeypatch):
+    """/health must answer while the upstream probe hangs (issue #5200).
+
+    ``headroom wrap`` identifies a running proxy from its /health body under a
+    2s client timeout; blocking /health on the upstream probe made a live proxy
+    look foreign, so wrap started a second proxy on another port.
+    """
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from headroom.cli.wrap import _is_headroom_health, _proxy_health_config
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+    app = create_app(config)
+
+    async def hang(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(side_effect=hang)
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            started = time.monotonic()
+            first = test_client.get("/health")
+            second = test_client.get("/health")
+            elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    for response in (first, second):
+        assert response.status_code == 200
+        payload = response.json()
+        assert _is_headroom_health(payload)
+        assert _proxy_health_config(payload) is not None
+    # The stale check is refreshed in the background, once, not per request.
+    assert probe.await_count == 1

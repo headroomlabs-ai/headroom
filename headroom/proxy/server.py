@@ -4478,6 +4478,23 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _in_readiness_probe.reset(probe_token)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
+    _upstream_refresh_task: asyncio.Task[None] | None = None
+
+    def _refresh_upstream_in_background() -> None:
+        """Refresh a stale upstream check without making the caller wait.
+
+        ``headroom wrap`` identifies a running proxy by its ``/health`` body
+        under a short client timeout. Awaiting the upstream probe there (up to
+        ``READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS``) on a slow network made a
+        live proxy look like a foreign service, so wrap started a second one.
+        """
+        nonlocal _upstream_refresh_task
+        if time.monotonic() < _upstream_check_cache["expires_at"]:
+            return
+        if _upstream_refresh_task is not None and not _upstream_refresh_task.done():
+            return
+        _upstream_refresh_task = asyncio.create_task(_check_upstream())
+
     # CORS: scoped to localhost by default. The old wildcard origin combined
     # with allow_credentials=True let any web page the user had open read the
     # proxy's content endpoints (e.g. /v1/retrieve returns raw, uncompressed
@@ -4861,7 +4878,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health(request: Request):
-        await _check_upstream()
+        # Report the last upstream result; never block /health on the probe.
+        _refresh_upstream_in_background()
         # /health echoes upstream API URLs + backend config (the `config`
         # block). That is operational detail an external scanner should not
         # see, so include it only for loopback callers; network callers get the
