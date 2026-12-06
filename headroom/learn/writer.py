@@ -332,6 +332,28 @@ def _parse_prior_recommendations(existing: str) -> list[Recommendation]:
     return recs
 
 
+def _match_saved_spelling(
+    new_recommendations: list[Recommendation], prior: list[Recommendation]
+) -> list[Recommendation]:
+    """Give a section merged from split headings the spelling this file saved it under.
+
+    Only for ``merged_headings``: the model updated that section under two
+    spellings, so the saved one is the section being replaced. Every other
+    recommendation (one spelling, or the proxy learner's) matches saved
+    headings exactly, as before.
+    """
+    saved: dict[str, list[str]] = {}
+    for r in prior:
+        saved.setdefault(r.section_key, []).append(r.section)
+    out = []
+    for rec in new_recommendations:
+        spellings = saved.get(rec.section_key, [])
+        if rec.merged_headings and rec.section not in spellings and len(spellings) == 1:
+            rec = replace(rec, section=spellings[0])
+        out.append(rec)
+    return out
+
+
 def _merge_recommendations(
     file_path: Path,
     new_recommendations: list[Recommendation],
@@ -359,6 +381,7 @@ def _merge_recommendations(
     prior = _parse_prior_recommendations(_read_text_tolerant(file_path))
     if not prior:
         return new_recommendations
+    new_recommendations = _match_saved_spelling(new_recommendations, prior)
     prior_by_section = {r.section: r for r in prior}
     merged_new: list[Recommendation] = []
     for recommendation in new_recommendations:
@@ -548,6 +571,7 @@ class ClaudeCodeWriter(ContextWriter):
             # headroom versions into the new target, then strip it from CLAUDE.md
             # so the shared file is no longer polluted.
             migrated = self._migrate_legacy_block(project, target_path, result, dry_run)
+            context_recs = _match_saved_spelling(context_recs, migrated)
             new_sections = {r.section for r in context_recs}
             merged_recs = context_recs + [r for r in migrated if r.section not in new_sections]
             full_content = _merge_into_file(target_path, merged_recs)

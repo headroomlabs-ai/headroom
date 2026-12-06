@@ -187,6 +187,10 @@ class Recommendation:
     # lifecycle signal at all; preservation then falls back to a plain union
     # of new and prior items.
     active_item_ids: frozenset[str] | None = None
+    # Set when the analyzer joined entries the model split under one heading
+    # spelled differently (`environment`, `Environment`). The writer then
+    # treats a saved section with the same `section_key` as this one.
+    merged_headings: bool = False
 
     @property
     def section_key(self) -> str:

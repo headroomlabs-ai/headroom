@@ -101,33 +101,58 @@ class TestClaudeCodeWriter:
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
 
-    def test_a_split_heading_replaces_the_section_saved_under_either_spelling(self, tmp_path):
-        """The model returns `environment` then `Environment`; the saved `Environment` goes."""
-        from headroom.learn.analyzer import _parse_llm_response, _saved_headings
+    def test_a_split_heading_replaces_the_section_this_file_saved(self, tmp_path):
+        """The model splits a saved section into two spellings; the saved one goes."""
+        from headroom.learn.analyzer import _parse_llm_response
 
         proj = _project(tmp_path)
-        claude_md = proj.project_path / "CLAUDE.local.md"
-        claude_md.write_text(
-            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n"
-            f"### Environment\n- Use python3\n\n### Paths\n- Tests in `tests/`\n\n{_MARKER_END}\n"
+        proj.memory_file = proj.project_path / "MEMORY.md"
+        local = proj.project_path / "CLAUDE.local.md"
+        local.write_text(
+            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### File Structure\n"
+            f"- Old map\n\n### Paths\n- Tests in `tests/`\n\n{_MARKER_END}\n"
         )
-        raw = {
-            "context_file_rules": [
-                {"section": "environment", "content": "- Use `.venv/bin/python`"},
-                {"section": "Environment", "content": "- No network"},
-                # One entry alone keeps its own spelling: a different section to the writer.
-                {"section": "paths", "content": "- Docs in `docs/`"},
-            ]
-        }
+        # The memory file's spelling must not decide the context file's.
+        proj.memory_file.write_text(
+            f"{_MARKER_START}\n### file structure\n- Memory note\n{_MARKER_END}\n"
+        )
+        recs = _parse_llm_response(
+            {
+                "context_file_rules": [
+                    # Neither spelling is the saved one.
+                    {"section": "file structure", "content": "- New map"},
+                    {"section": "File structure", "content": "- Docs in `docs/`"},
+                    # One entry keeps its own spelling and leaves `Paths` alone, as on main.
+                    {"section": "paths", "content": "- Scripts in `bin/`"},
+                ]
+            }
+        )
 
-        recs = _parse_llm_response(raw, _saved_headings(proj))
         ClaudeCodeWriter().write(recs, proj, dry_run=False)
 
-        content = claude_md.read_text()
-        assert "Use python3" not in content
-        assert content.count("### Environment") == 1 and "### environment" not in content
-        assert "Use `.venv/bin/python`" in content and "No network" in content
-        assert "### Paths" in content and "Tests in `tests/`" in content
+        content = local.read_text()
+        assert "Old map" not in content
+        assert content.count("### File Structure") == 1
+        assert "- New map\n- Docs in `docs/`" in content
+        assert "### Paths" in content and "### paths" in content
+
+    def test_unmerged_sections_still_match_saved_headings_exactly(self, tmp_path):
+        """A case-variant heading from one entry (or the proxy learner) is a new section."""
+        proj = _project(tmp_path)
+        local = proj.project_path / "CLAUDE.local.md"
+        local.write_text(
+            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Environment\n"
+            f"- Use uv\n\n{_MARKER_END}\n"
+        )
+
+        ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "environment", "- No network")],
+            proj,
+            dry_run=False,
+        )
+
+        content = local.read_text()
+        assert "Use uv" in content and "No network" in content
 
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
