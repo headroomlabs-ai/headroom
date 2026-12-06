@@ -370,7 +370,9 @@ def _search_target(
     return f'"{pattern}" in {", ".join(where)}' if where else None
 
 
-def _shell_lookups(command: str, roots: tuple[Path, ...], start: str) -> list[tuple[str, str]]:
+def _shell_lookups(
+    command: str, roots: tuple[Path, ...], start: str | None
+) -> list[tuple[str, str]]:
     keys: list[tuple[str, str]] = []
     cwd: str | None = start
     for segment, piped in _split_commands(_strip_heredocs(command)):
