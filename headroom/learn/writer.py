@@ -385,9 +385,26 @@ def _parse_prior_recommendations(existing: str) -> list[Recommendation]:
         return []
     inner = existing[span[0] + len(_MARKER_START) : span[1] - len(_MARKER_END)]
 
+    lines = _LINE.findall(inner)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    # A recommendation starts only at a top-level "### " heading, as _build_section writes
+    # it; the same line inside a fence, an HTML block, a blockquote or a list item is body.
+    starts = [
+        token.map[0]
+        for token in _MARKDOWN.parse(inner)
+        if token.type == "heading_open"
+        and token.tag == "h3"
+        and token.level == 0
+        and token.map is not None
+        and lines[token.map[0]].startswith("### ")
+    ]
+
     recs: list[Recommendation] = []
-    for part in re.split(r"\n### ", "\n" + inner)[1:]:
-        heading_line, _, body = part.partition("\n")
+    for index, start in enumerate(starts):
+        end = offsets[starts[index + 1]] if index + 1 < len(starts) else len(inner)
+        heading_line, _, body = inner[offsets[start] + len("### ") : end].partition("\n")
         heading = heading_line.strip()
         if not heading:
             continue

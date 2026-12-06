@@ -1120,6 +1120,44 @@ class TestClaudeCodeWriter:
         for text in applied:
             assert text.count("\n### Example\n") == 1  # only the original text, no new section
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Example:\n\n```md\n### Inside\n- Sample advice",  # unclosed: the writer closes it
+            "Example:\n\n```md\n### Inside\n- Sample advice\n```",
+        ],
+    )
+    def test_a_heading_inside_a_fenced_example_is_carried_forward_as_body(self, tmp_path, body):
+        """Carry-forward splits only at top-level headings, never at a heading line in code."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            _merge_into_file(
+                context_file,
+                [
+                    _rec(RecommendationTarget.CONTEXT_FILE, "Example", body),
+                    _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+                ],
+            )
+        )
+        closed = _close_open_fence(body)
+        assert closed.endswith("\n```")
+
+        unrelated = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+        for _ in range(2):
+            context_file.write_text(_merge_into_file(context_file, [unrelated]))
+            text = context_file.read_text()
+
+            assert f"\n### Example\n{closed}\n\n### Second\n" in text
+            assert text.count("### Inside") == 1
+            assert [r.section for r in _parse_prior_recommendations(text)] == [
+                "Tooling",
+                "Example",
+                "Second",
+            ]
+            _assert_heading_outside_code(text, "### Second", body)
+            assert text.count(_MARKER_START) == 1
+            assert text.count(_MARKER_END) == 1
+
     @pytest.mark.parametrize("saved", [0, 7])
     def test_arbitrary_line_soup_never_touches_user_text(self, tmp_path, saved):
         """Safety and the invariant for ANY body.
