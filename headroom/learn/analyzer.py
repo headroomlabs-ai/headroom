@@ -1120,17 +1120,24 @@ def _progress_detail(event: dict, elapsed: float) -> str | None:
     return None
 
 
-def _max_output_tokens(model: str, wanted: int) -> int:
-    """``wanted``, lowered to the model's output limit where LiteLLM knows it.
+# The max_tokens learn always sent before it raised the budget for thinking
+# models: what a model whose output limit is unknown still gets.
+_UNLISTED_OUTPUT_LIMIT = 4096
 
-    Older models (gpt-4-turbo: 4096) reject a larger ``max_tokens``. A model
-    LiteLLM does not list (a Bedrock id, an Azure deployment) keeps ``wanted``.
+
+def _max_output_tokens(model: str, wanted: int) -> int:
+    """``wanted``, within the model's output limit.
+
+    Older models (gpt-4-turbo: 4096) reject a larger ``max_tokens``. A name
+    LiteLLM does not list (an Azure deployment, a Bedrock profile) may be one
+    of them, so it gets the 4096 every model accepted before.
     """
     import litellm
 
     known = litellm.model_cost.get(model) or litellm.model_cost.get(model.split("/", 1)[-1])
     cap = (known or {}).get("max_output_tokens")
-    return min(wanted, cap) if isinstance(cap, int) and cap > 0 else wanted
+    limit = cap if isinstance(cap, int) and cap > 0 else _UNLISTED_OUTPUT_LIMIT
+    return min(wanted, limit)
 
 
 def _call_llm(

@@ -1533,20 +1533,28 @@ class TestCallLlmRouting:
         _call_llm("digest", "claude-cli:claude-opus-5-5")
         mock_cli.assert_called_once_with("digest", "claude-cli:claude-opus-5-5", on_progress=None)
 
-    def test_max_tokens_stays_within_an_older_models_output_limit(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("model", "max_tokens"),
+        [
+            ("claude-sonnet-5-5", 16_000),  # listed, room to think
+            ("gpt-4-turbo", 4096),  # listed with a lower limit
+            ("azure/team-turbo", 4096),  # a deployment name LiteLLM cannot know
+        ],
+    )
+    def test_max_tokens_stays_within_the_models_output_limit(self, monkeypatch, model, max_tokens):
         import litellm
 
         sent = {}
 
         def completion(**kwargs):
             sent.update(kwargs)
-            raise litellm.NotFoundError(message="stop", model="m", llm_provider="openai")
+            raise litellm.NotFoundError(message="stop", model=model, llm_provider="openai")
 
         monkeypatch.setattr(litellm, "completion", completion)
         monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
         with pytest.raises(RuntimeError):
-            _call_llm("digest", "gpt-4-turbo")
-        assert sent["max_tokens"] == 4096
+            _call_llm("digest", model)
+        assert sent["max_tokens"] == max_tokens
 
     def test_a_retired_model_says_how_to_choose_another(self, monkeypatch):
         import litellm
