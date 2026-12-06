@@ -23,10 +23,17 @@ import subprocess
 import threading
 import time
 import typing
+from pathlib import Path
 
 from headroom._subprocess import Popen, run
 from headroom.offline import pin_litellm_cost_map_local
 
+from .lookups import (
+    RepeatedLookup,
+    detect_repeated_lookups,
+    format_lookups_for_digest,
+    measure_orientation,
+)
 from .loops import LoopPattern, apply_loop_weighting, detect_loops, format_loops_for_digest
 from .models import (
     AnalysisResult,
@@ -250,8 +257,10 @@ class SessionAnalyzer:
         # to analyze — otherwise the guard below would skip the most expensive
         # waste pattern whenever a session has no failures and no events.
         loops = detect_loops(sessions)
+        # Likewise lookups repeated across sessions: none fails, none loops.
+        lookups = detect_repeated_lookups(sessions, _project_roots(project))
 
-        if not failed_calls and not loops and not any(s.events for s in sessions):
+        if not failed_calls and not loops and not lookups and not any(s.events for s in sessions):
             return result
 
         # Resolve model (auto-detect if not specified)
@@ -265,7 +274,9 @@ class SessionAnalyzer:
         budget = _MAX_DIGEST_TOKENS
         while True:
             # Build compact digest of all sessions, leading with detected loops.
-            digest = _build_digest(project, sessions, loops=loops, max_tokens=budget)
+            digest = _build_digest(
+                project, sessions, loops=loops, lookups=lookups, max_tokens=budget
+            )
             try:
                 raw = _call_llm(digest, model, on_progress=on_progress)
                 result.recommendations = _parse_llm_response(raw)
@@ -355,27 +366,36 @@ def _is_prompt_too_long(exc: Exception) -> bool:
     )
 
 
+def _project_roots(project: ProjectInfo) -> tuple[Path, ...]:
+    """The project and its worktrees: the roots lookup paths are made relative to."""
+    return (project.project_path, *project.worktree_paths)
+
+
 def _build_digest(
     project: ProjectInfo,
     sessions: list[SessionData],
     loops: list[LoopPattern] | None = None,
     max_tokens: int = _MAX_DIGEST_TOKENS,
+    lookups: list[RepeatedLookup] | None = None,
 ) -> str:
     """Build a token-efficient text digest of all session events.
 
     The digest includes:
     - Project context
     - Detected loops (highest priority) — repeated patterns + measured waste
+    - Lookups repeated across sessions, and the cost of orientation
     - Prior learned patterns (if any) from CLAUDE.md / MEMORY.md
     - Per-session summaries with condensed event streams
     - Error outputs (truncated), success indicators, user messages
 
     ``loops`` is computed by the caller (``SessionAnalyzer.analyze``) and passed
     in to avoid detecting twice; when omitted it is detected here so callers
-    that build a digest directly still surface loops.
+    that build a digest directly still surface loops. ``lookups`` likewise.
     """
     if loops is None:
         loops = detect_loops(sessions)
+    if lookups is None:
+        lookups = detect_repeated_lookups(sessions, _project_roots(project))
 
     lines: list[str] = []
 
@@ -424,6 +444,16 @@ def _build_digest(
     )
     if loop_section:
         lines.append(loop_section)
+    # Repeated lookups next, capped like the loops: an eighth of the budget.
+    pre_event_chars = sum(len(ln) + 1 for ln in lines) + len(prior_section) + 2
+    lookup_section = format_lookups_for_digest(
+        lookups,
+        measure_orientation(sessions),
+        max_chars=min(char_budget // 8, room - pre_event_chars),
+        roots=_project_roots(project),
+    )
+    if lookup_section:
+        lines.append(lookup_section)
     if prior_section:
         lines.append(prior_section)
 
@@ -553,12 +583,19 @@ Focus on (in priority order):
    loops: a command whose output was truncated, so the agent re-ran variants of
    it to fetch more. The fix names the command and prescribes getting the full
    output up front (e.g., "read the whole file" / "raise the output limit for X").
-2. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
-3. **File structure facts** — known large files, correct paths, search scopes
-4. **User preferences** — things the user corrected, rejected, or explicitly requested
-5. **Failure patterns** — repeated failures that could be prevented with upfront knowledge
-6. **Workflow rules** — subagent guidance, command execution preferences
-7. **Token waste hotspots** — patterns that waste the most tokens (re-reads, wrong paths, retries)
+2. **Repeated lookups → a repo map** — if the digest has a "Repeated Lookups Across
+   Sessions" section, those files, searches and listings were looked up again in
+   many separate sessions: each new session rediscovered where things live. Write
+   a short map for the costliest ones under a "Repo Map" heading: one line per
+   file or directory saying what it owns, with its path relative to the project
+   root, plus where its tests live and whether it is too large to read whole.
+   Pointers, not contents: never paste code or describe what a function returns.
+3. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
+4. **File structure facts** — known large files, correct paths, search scopes
+5. **User preferences** — things the user corrected, rejected, or explicitly requested
+6. **Failure patterns** — repeated failures that could be prevented with upfront knowledge
+7. **Workflow rules** — subagent guidance, command execution preferences
+8. **Token waste hotspots** — patterns that waste the most tokens (re-reads, wrong paths, retries)
 
 Rules:
 - A loop in the "Detected Loops" section is sufficient evidence on its own — emit
