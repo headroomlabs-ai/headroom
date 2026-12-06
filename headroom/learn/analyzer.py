@@ -586,10 +586,11 @@ Focus on (in priority order):
 2. **Repeated lookups → a repo map** — if the digest has a "Repeated Lookups Across
    Sessions" section, those files, searches and listings were looked up again in
    many separate sessions: each new session rediscovered where things live. Write
-   a short map for the costliest ones under a "Repo Map" heading: one line per
-   file or directory saying what it owns, with its path relative to the project
-   root, plus where its tests live and whether it is too large to read whole.
-   Pointers, not contents: never paste code or describe what a function returns.
+   a short map for the costliest ones as one context_file_rules entry with section
+   "Repo Map": one bullet per file or directory saying what it owns, with its path
+   relative to the project root, plus where its tests live and whether it is too
+   large to read whole (this entry may run past 3 bullets). Pointers, not
+   contents: never paste code or describe what a function returns.
 3. **Environment rules** — what runtime commands work vs fail (e.g., "use uv run python, not python3")
 4. **File structure facts** — known large files, correct paths, search scopes
 5. **User preferences** — things the user corrected, rejected, or explicitly requested
@@ -634,7 +635,7 @@ Return ONLY valid JSON matching this schema — no other text:
   "context_file_rules": [
     {
       "section": "string — section heading (e.g., 'Environment', 'File Paths', 'Commands')",
-      "content": "string — markdown content, 1-3 bullet points",
+      "content": "string — markdown content, 1-3 bullet points (a Repo Map may have more)",
       "estimated_tokens_saved": "integer — tokens saved per session if rule existed",
       "evidence_count": "integer — number of occurrences supporting this rule"
     }

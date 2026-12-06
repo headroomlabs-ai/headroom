@@ -16,28 +16,26 @@ reports the keys that recur across sessions, with their measured output
 tokens. It also measures the orientation phase: the calls and tokens a session
 spends before its first edit.
 
-A "session" is one transcript, so a subagent's transcript counts as its own
-session; the default threshold of three sessions keeps a single conversation
-and its helpers from clearing it alone.
+A subagent's transcript counts with the session that spawned it: one session
+and its two helpers reading a file is one session, not three.
 """
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 import statistics
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from .loops import _tokens
 from .models import SessionData, ToolCall
 
 # Sessions a lookup must appear in before it counts as rediscovery. Three, as
 # for loops: two sessions touching one central file is ordinary, three is a
 # pattern a map would have saved.
 DEFAULT_MIN_SESSIONS = 3
-
-# Bytes per token, as in the digest builder and loops.py.
-_BYTES_PER_TOKEN = 4
 
 # The agent's own scratch files (background task output, temp copies) live
 # here; looking at them again is not rediscovering the project.
@@ -57,20 +55,38 @@ _VALUE_FLAGS: dict[str, frozenset[str]] = {
     "head": frozenset({"-n", "-c", "--lines", "--bytes"}),
     "tail": frozenset({"-n", "-c", "--lines", "--bytes"}),
     "bat": frozenset({"-r", "--line-range", "-l", "--language"}),
-    "grep": frozenset({"-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude"}),
+    "grep": frozenset(
+        {
+            *("-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file", "--max-count"),
+            *("--context", "--after-context", "--before-context"),
+            *("--include", "--exclude", "--exclude-dir"),
+        }
+    ),
     "rg": frozenset(
-        {"-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-M", "--glob", "--type"}
+        {
+            *("-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-M", "-r", "-d", "-j", "-E"),
+            *("--regexp", "--file", "--max-count", "--context", "--after-context"),
+            *("--before-context", "--glob", "--iglob", "--type", "--type-not", "--replace"),
+            *("--max-depth", "--max-columns", "--threads", "--encoding"),
+        }
     ),
     "sed": frozenset({"-e", "-f", "--expression", "--file"}),
+    "tree": frozenset({"-L", "-I", "-P", "--filelimit"}),
 }
 
-# Stdout sent to a file (`> f`, `>> f`, `a>f`, `&> f`), not stderr alone
-# (`2>/dev/null`, `2>&1`) or an arrow in a pattern (`->`, `=>`): the command
-# writes rather than shows, so it is no lookup.
-_WRITES_STDOUT = re.compile(r"(?:^|[^0-9>=-])>")
-_REDIRECT = re.compile(r"^(\d*>>?&?|&>>?|<)(.*)$")
+# `find` tests naming what is looked for: their value keys the listing, as a
+# glob tool's pattern does.
+_FIND_NAME_TESTS = frozenset({"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"})
+
+# `_split_commands` puts this before each unquoted `<`/`>` operator. Quotes are
+# gone once shlex has split the words, and a quoted "<div" or "x > 0" is a
+# pattern, not a redirection.
+_OP = "\x00"
+_OPERATOR = re.compile(r"<<<|<<-?|<>|<&|<|>>|>&|>\||>")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# A shell variable in a pattern (`"$name"`); a regex anchor (`return$`) is not one.
+_SHELL_VAR = re.compile(r"(?<!\\)\$[A-Za-z_{(]")
 
 
 @dataclass
@@ -79,7 +95,7 @@ class RepeatedLookup:
 
     kind: str  # "read" | "search" | "list"
     target: str  # a path, or `"pattern" in path`
-    sessions: int  # distinct sessions it appears in
+    sessions: int  # distinct sessions it appears in, subagents counted with their parent
     calls: int
     tokens: int  # measured output tokens, summed over every call
 
@@ -101,23 +117,21 @@ def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = ()) -> list[tuple[str, s
     """
     data = tc.input_data if isinstance(tc.input_data, dict) else {}
     name = tc.name.lower()
+    keys: list[tuple[str, str]] = []
     if name in ("bash", "shell"):
         command = data.get("command")
-        return _shell_lookups(command, roots) if isinstance(command, str) else []
-    if name == "read":
+        keys = _shell_lookups(command, roots) if isinstance(command, str) else []
+    elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
-        return [("read", _relative(str(path), roots))] if path else []
-    if name == "grep" and data.get("pattern"):
-        return [
-            ("search", _search_target(str(data["pattern"]), [str(data.get("path") or ".")], roots))
-        ]
-    if name == "glob" and data.get("pattern"):
-        return [
-            ("list", _search_target(str(data["pattern"]), [str(data.get("path") or ".")], roots))
-        ]
-    if name == "ls":
-        return [("list", _relative(str(data.get("path") or "."), roots))]
-    return []
+        keys = [("read", p) for p in _paths([str(path)], roots, "")] if path else []
+    elif name in ("grep", "glob") and data.get("pattern"):
+        where = [str(data.get("path") or ".")]
+        target = _search_target(str(data["pattern"]), where, roots, "")
+        keys = [("search" if name == "grep" else "list", target)] if target else []
+    elif name == "ls":
+        keys = [("list", p) for p in _paths([str(data.get("path") or ".")], roots, "")]
+    # A key repeated within one call (`ls tests && ls tests`) is one lookup.
+    return list(dict.fromkeys(keys))
 
 
 def detect_repeated_lookups(
@@ -135,14 +149,16 @@ def detect_repeated_lookups(
     """
     seen_ids: set[str] = set()
     found: dict[tuple[str, str], RepeatedLookup] = {}
-    in_sessions: dict[tuple[str, str], set[int]] = {}
+    in_sessions: dict[tuple[str, str], set[str]] = {}
     for index, session in enumerate(sessions):
+        # A subagent's transcript counts with the session that spawned it.
+        conversation = session.parent_session_id or session.session_id or f"#{index}"
         for tc in session.tool_calls:
             if tc.tool_call_id:
                 if tc.tool_call_id in seen_ids:
                     continue
                 seen_ids.add(tc.tool_call_id)
-            keys = [k for k in lookup_keys(tc, roots) if not _is_scratch(k[1])]
+            keys = lookup_keys(tc, roots)
             if not keys:
                 continue
             share = _tokens(tc) // len(keys)
@@ -150,7 +166,7 @@ def detect_repeated_lookups(
                 entry = found.setdefault(key, RepeatedLookup(key[0], key[1], 0, 0, 0))
                 entry.calls += 1
                 entry.tokens += share
-                in_sessions.setdefault(key, set()).add(index)
+                in_sessions.setdefault(key, set()).add(conversation)
     repeated = []
     for key, entry in found.items():
         entry.sessions = len(in_sessions[key])
@@ -251,63 +267,108 @@ def _line_count(target: str, roots: tuple[Path, ...]) -> int | None:
     return None
 
 
-def _is_scratch(target: str) -> bool:
-    """A shell variable, or the agent's own temp output: nothing a map can name."""
-    return "$" in target or target.startswith(_SCRATCH_DIRS)
-
-
-def _tokens(tc: ToolCall) -> int:
-    return (tc.output_bytes or len(tc.output)) // _BYTES_PER_TOKEN
-
-
 def _relative(path: str, roots: tuple[Path, ...]) -> str:
-    """``path`` relative to the first root it sits under, else as given."""
-    for root in roots:
+    """``path`` relative to the deepest root holding it, else as given.
+
+    Deepest first: a Claude Code worktree sits inside the repo
+    (``.claude/worktrees/w``), and its files are keyed as the repo's.
+    """
+    for root in sorted(roots, key=lambda r: len(r.parts), reverse=True):
         try:
-            rel = PurePosixPath(path).relative_to(PurePosixPath(root.as_posix()))
+            return str(PurePosixPath(path).relative_to(PurePosixPath(root.as_posix())))
         except ValueError:
             continue
-        return str(rel) if str(rel) != "." else "."
-    return path[2:] if path.startswith("./") else path
+    return path
 
 
-def _search_target(pattern: str, paths: list[str], roots: tuple[Path, ...]) -> str:
-    where = ", ".join(_relative(p, roots) for p in paths) or "."
-    return f'"{pattern}" in {where}'
+def _paths(paths: list[str], roots: tuple[Path, ...], cwd: str | None) -> list[str]:
+    """Keys for path operands, dropping what no map can name.
+
+    A relative path is taken from ``cwd``, where a ``cd`` earlier in the
+    command went ("" for where it started, None for somewhere unknown, whose
+    relative paths are then dropped). Shell variables, the agent's own scratch
+    files and paths climbing out with ``..`` are dropped too.
+    """
+    keys: list[str] = []
+    for path in paths:
+        if "$" in path:
+            continue
+        if not path.startswith(("/", "~")):
+            if cwd is None:
+                continue
+            path = posixpath.join(cwd, path)
+        path = _relative(posixpath.normpath(path), roots)
+        if (path + "/").startswith(_SCRATCH_DIRS) or path == ".." or path.startswith("../"):
+            continue
+        keys.append(path)
+    return keys
+
+
+def _search_target(
+    pattern: str, paths: list[str], roots: tuple[Path, ...], cwd: str | None
+) -> str | None:
+    """``"pattern" in path, ...``, or None when no searched path can be named."""
+    where = _paths(paths or ["."], roots, cwd)
+    return f'"{pattern}" in {", ".join(where)}' if where else None
 
 
 def _shell_lookups(command: str, roots: tuple[Path, ...]) -> list[tuple[str, str]]:
     keys: list[tuple[str, str]] = []
+    cwd: str | None = ""
     for segment, piped in _split_commands(_strip_heredocs(command)):
-        # A pipeline's later commands only filter what its first one produced.
-        if piped or _WRITES_STDOUT.search(segment):
-            continue
         try:
             words = shlex.split(segment)
         except ValueError:
             continue
+        words, writes = _without_redirects(words)
         while words and _ENV_ASSIGNMENT.match(words[0]):
             words = words[1:]
-        words = _without_redirects(words)
-        if words:
-            keys.extend(_command_lookups(PurePosixPath(words[0]).name, words[1:], roots))
+        # A pipeline's later commands only filter what its first one produced
+        # (and a `cd` there runs in a subshell).
+        if not words or piped:
+            continue
+        cmd = PurePosixPath(words[0]).name
+        if cmd in ("cd", "pushd"):
+            cwd = _cd(words[1:], cwd)
+        elif not writes:  # a command whose stdout goes to a file writes, not shows
+            keys.extend(_command_lookups(cmd, words[1:], roots, cwd))
     return keys
 
 
-def _without_redirects(words: list[str]) -> list[str]:
-    """Drop redirections (``2>/dev/null``, ``2> err``, ``< in``) and their targets."""
+def _cd(args: list[str], cwd: str | None) -> str | None:
+    """Where ``cd args`` goes from ``cwd``; None for home, ``-`` or a variable."""
+    target = next((a for a in args if not a.startswith("-")), None)
+    if target is None or "$" in target or target.startswith("~"):
+        return None
+    if target.startswith("/"):
+        return posixpath.normpath(target)
+    return None if cwd is None else posixpath.normpath(posixpath.join(cwd, target))
+
+
+def _without_redirects(words: list[str]) -> tuple[list[str], bool]:
+    """Drop redirections and their targets, and say whether stdout goes to a file.
+
+    ``2>/dev/null``, ``2>&1`` and ``>&2`` leave stdout on screen; ``> f``,
+    ``>> f``, ``1> f`` and ``&> f`` send it to a file.
+    """
     kept: list[str] = []
-    skip_next = False
+    writes = False
+    target_next = False
     for word in words:
-        if skip_next:
-            skip_next = False
+        if target_next:
+            target_next = False
             continue
-        match = _REDIRECT.match(word)
-        if match:
-            skip_next = not match.group(2)
-            continue
-        kept.append(word)
-    return kept
+        head, *ops = word.split(_OP)
+        fd = head if ops and (head.isdigit() or head == "&") else ""
+        if head and not fd:
+            kept.append(head)
+        for op in ops:
+            match = _OPERATOR.match(op)
+            operator, target = (match.group(), op[match.end() :]) if match else ("", op)
+            if operator in (">", ">>", ">|") and fd in ("", "1", "&"):
+                writes = True
+            target_next = not target
+    return kept, writes
 
 
 def _strip_heredocs(command: str) -> str:
@@ -330,7 +391,9 @@ def _split_commands(command: str) -> list[tuple[str, bool]]:
     """Split at unquoted ``;``, ``&&``, ``||``, ``|`` and newlines.
 
     Returns each command with whether a pipe feeds it. Quotes and backslash
-    escapes are honoured, so ``grep -n "a\\|b" f`` stays one command.
+    escapes are honoured, so ``grep -n "a\\|b" f`` stays one command, and each
+    unquoted ``<``/``>`` operator is marked with ``_OP`` for
+    :func:`_without_redirects`.
     """
     parts: list[tuple[str, bool]] = []
     current: list[str] = []
@@ -352,6 +415,10 @@ def _split_commands(command: str) -> list[tuple[str, bool]]:
             continue
         elif ch in "'\"":
             quote = ch
+        elif ch in "<>" and (operator := _OPERATOR.match(command, i)):
+            current.append(_OP + operator.group())
+            i = operator.end()
+            continue
         elif ch in ";\n" or command.startswith(("&&", "||"), i) or ch == "|":
             parts.append(("".join(current), piped))
             current = []
@@ -364,7 +431,9 @@ def _split_commands(command: str) -> list[tuple[str, bool]]:
     return [(text, was_piped) for text, was_piped in parts if text.strip()]
 
 
-def _command_lookups(cmd: str, args: list[str], roots: tuple[Path, ...]) -> list[tuple[str, str]]:
+def _command_lookups(
+    cmd: str, args: list[str], roots: tuple[Path, ...], cwd: str | None
+) -> list[tuple[str, str]]:
     if cmd == "sed":
         quiet = any(
             a in ("-n", "--quiet", "--silent") or re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a)
@@ -375,10 +444,10 @@ def _command_lookups(cmd: str, args: list[str], roots: tuple[Path, ...]) -> list
             return []
         operands, given = _operands(cmd, args)
         files = operands if "-e" in given or "--expression" in given else operands[1:]
-        return [("read", _relative(f, roots)) for f in files]
+        return [("read", p) for p in _paths(files, roots, cwd)]
     if cmd in _READ_COMMANDS:
         operands, _ = _operands(cmd, args)
-        return [("read", _relative(f, roots)) for f in operands]
+        return [("read", p) for p in _paths(operands, roots, cwd)]
     if cmd in _SEARCH_COMMANDS:
         operands, given = _operands("rg" if cmd == "rg" else "grep", args)
         pattern = given.get("-e") or given.get("--regexp")
@@ -386,31 +455,39 @@ def _command_lookups(cmd: str, args: list[str], roots: tuple[Path, ...]) -> list
             if not operands:
                 return []
             pattern, operands = operands[0], operands[1:]
-        return [("search", _search_target(pattern, operands, roots))]
+        if _SHELL_VAR.search(pattern):
+            return []
+        target = _search_target(pattern, operands, roots, cwd)
+        return [("search", target)] if target else []
+    if cmd == "find":
+        return _find_lookups(args, roots, cwd)
     if cmd in _LIST_COMMANDS:
         operands, _ = _operands(cmd, args)
-        if cmd == "find":
-            operands = operands[
-                : next((i for i, a in enumerate(operands) if a in ("!", "(")), len(operands))
-            ]
-        return [("list", _relative(p, roots)) for p in operands or ["."]]
+        return [("list", p) for p in _paths(operands or ["."], roots, cwd)]
     return []
 
 
-def _operands(cmd: str, args: list[str]) -> tuple[list[str], dict[str, str]]:
-    """Split ``args`` into operands and the values of value-taking flags.
+def _find_lookups(
+    args: list[str], roots: tuple[Path, ...], cwd: str | None
+) -> list[tuple[str, str]]:
+    """``find DIRS -name X`` is keyed as ``"X" in DIRS``; with no name test it lists DIRS."""
+    start = next((i for i, a in enumerate(args) if a.startswith("-") or a in ("!", "(")), len(args))
+    dirs, expression = args[:start], args[start:]
+    names = [value for test, value in zip(expression, expression[1:]) if test in _FIND_NAME_TESTS]
+    if not names:
+        return [("list", p) for p in _paths(dirs or ["."], roots, cwd)]
+    targets = (_search_target(name, dirs, roots, cwd) for name in names)
+    return [("list", target) for target in targets if target]
 
-    For ``find`` the expression (``-name x``, ``-type f``) starts at its first
-    flag, so everything from there is dropped.
-    """
+
+def _operands(cmd: str, args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Split ``args`` into operands and the values of value-taking flags."""
     value_flags = _VALUE_FLAGS.get(cmd, frozenset())
     operands: list[str] = []
     given: dict[str, str] = {}
     words = iter(args)
     for word in words:
         if word.startswith("-") and len(word) > 1:
-            if cmd == "find":
-                break
             name = word.split("=", 1)[0]
             if name in value_flags and "=" not in word:
                 given[name] = next(words, "")

@@ -108,6 +108,8 @@ def test_scan_project_discovers_subagent_and_workflow_transcripts(tmp_path: Path
 
     assert len(sessions) == 3
     assert sorted(s.source for s in sessions) == ["main", "subagent", "workflow"]
+    # Nested transcripts name the session that spawned them.
+    assert sorted(s.parent_session_id for s in sessions) == ["", "main-uuid", "main-uuid"]
 
 
 def test_main_only_restricts_to_top_level(tmp_path: Path) -> None:

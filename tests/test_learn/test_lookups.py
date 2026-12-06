@@ -84,11 +84,61 @@ def test_shell_searches_and_listings_are_keyed():
         ("search", '"def \\|class " in headroom/proxy')
     ]
     assert _bash("rg -n create_app") == [("search", '"create_app" in .')]
-    assert _bash("ls tests && find tests -name '*.py'") == [("list", "tests"), ("list", "tests")]
+    assert _bash("ls tests/ && find tests -name '*.py'") == [
+        ("list", "tests"),
+        ("list", '"*.py" in tests'),
+    ]
+    assert _bash("tree -L 2 headroom") == [("list", "headroom")]
+    assert _bash("grep --context 3 foo a.py") == [("search", '"foo" in a.py')]
+    assert _bash("rg -r bar foo src") == [("search", '"foo" in src')]
     assert _bash("head -n 50 a.py; X=1 tail -f /repo/b.log") == [
         ("read", "a.py"),
         ("read", "b.log"),
     ]
+
+
+def test_angle_brackets_in_a_quoted_pattern_are_not_redirections():
+    assert _bash('grep -rn "<div" templates') == [("search", '"<div" in templates')]
+    assert _bash('rg "Option<String>" src') == [("search", '"Option<String>" in src')]
+    assert _bash("grep 'x > 0' a.py") == [("search", '"x > 0" in a.py')]
+    assert _bash("cat a.py 2>&1 | head") == [("read", "a.py")]
+    assert _bash("cat a.py >> out.txt") == []
+
+
+def test_relative_paths_follow_a_cd_earlier_in_the_command():
+    assert _bash("cd headroom/learn && sed -n 1,40p lookups.py") == [
+        ("read", "headroom/learn/lookups.py")
+    ]
+    assert _bash("cd /repo/tests; ls") == [("list", "tests")]
+    # Out of the project, or somewhere only the shell knows: not a map entry.
+    assert _bash("cd .. && cat a.py") == []
+    assert _bash('cd "$d" && cat a.py && cat /repo/b.py') == [("read", "b.py")]
+
+
+def test_a_worktree_inside_the_repo_keys_its_files_as_the_repos():
+    roots = (ROOT, ROOT / ".claude/worktrees/w")
+    read = _call("Read", 0, file_path="/repo/.claude/worktrees/w/a.py")
+
+    assert lookup_keys(read, roots) == [("read", "a.py")]
+
+
+def test_a_session_and_its_subagents_count_as_one_session():
+    def transcript(sid: str, n: int, parent: str = "") -> SessionData:
+        session = _session(sid, _call("Read", n, file_path="a.py"))
+        session.parent_session_id = parent
+        return session
+
+    one_conversation = [
+        transcript("s1", 1),
+        transcript("agent-a", 2, "s1"),
+        transcript("agent-b", 3, "s1"),
+    ]
+    assert detect_repeated_lookups(one_conversation, (ROOT,)) == []
+
+    [lookup] = detect_repeated_lookups(
+        [*one_conversation, transcript("s2", 4), transcript("agent-c", 5, "s3")], (ROOT,)
+    )
+    assert (lookup.sessions, lookup.calls) == (3, 5)
 
 
 def test_scratch_files_and_shell_variables_are_not_project_lookups():
@@ -97,6 +147,9 @@ def test_scratch_files_and_shell_variables_are_not_project_lookups():
     ]
 
     assert detect_repeated_lookups(sessions, (ROOT,)) == []
+    assert _bash('grep -n "$name" a.py') == []
+    # A regex anchor is not a shell variable.
+    assert _bash("grep -n 'return$' a.py") == [("search", '"return$" in a.py')]
 
 
 def test_orientation_is_what_sessions_spend_before_their_first_edit():
@@ -124,6 +177,22 @@ def test_digest_lists_repeated_lookups_with_line_counts_measured_on_disk(tmp_pat
 
     assert "=== Repeated Lookups Across Sessions ===" in digest
     assert "- read big.py (1,200 lines): 3 sessions, 3 calls, ~300 tokens" in digest
+
+
+def test_lookups_never_crowd_the_sessions_out_of_the_digest(tmp_path: Path):
+    project = ProjectInfo(name="p", project_path=tmp_path, data_path=tmp_path)
+    sessions = [
+        _session(f"s{k}", *(_call("Read", k * 1000 + n, file_path=f"m{n}.py") for n in range(300)))
+        for k in range(3)
+    ]
+    prior = "=== Prior Learned Patterns ===\n" + "- kept bullet\n" * 300
+
+    with patch("headroom.learn.analyzer._build_prior_patterns_section", return_value=prior):
+        digest = _build_digest(project, sessions, max_tokens=3_000)
+
+    assert "=== Repeated Lookups Across Sessions ===" in digest
+    assert "=== Session s0" in digest
+    assert len(digest) <= 3_000 * 4
 
 
 @patch("headroom.learn.analyzer._call_llm")
