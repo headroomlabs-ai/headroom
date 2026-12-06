@@ -1550,6 +1550,12 @@ class TestCallLlmRouting:
             sent.update(kwargs)
             raise litellm.NotFoundError(message="stop", model=model, llm_provider="openai")
 
+        # The table, not whichever LiteLLM release is installed, decides the limits.
+        table = {
+            "claude-sonnet-5-5": {"max_output_tokens": 64_000},
+            "gpt-4-turbo": {"max_output_tokens": 4096},
+        }
+        monkeypatch.setattr(litellm, "model_cost", table)
         monkeypatch.setattr(litellm, "completion", completion)
         monkeypatch.setattr("headroom.offline.guard_egress", lambda *_a, **_k: None)
         with pytest.raises(RuntimeError):
