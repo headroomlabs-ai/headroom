@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -269,7 +270,7 @@ class SessionAnalyzer:
             digest = _build_digest(project, sessions, loops=loops, max_tokens=budget)
             try:
                 raw = _call_llm(digest, model, on_progress=on_progress)
-                result.recommendations = _parse_llm_response(raw)
+                result.recommendations = _parse_llm_response(raw, _saved_headings(project))
                 # Weight loop guardrails above one-off rules using MEASURED waste.
                 apply_loop_weighting(result.recommendations, loops)
                 result.recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
@@ -292,6 +293,20 @@ class SessionAnalyzer:
 # =============================================================================
 # Digest Builder — compact text representation of session events
 # =============================================================================
+
+
+_SAVED_HEADING = re.compile(r"^### (.+?)\s*$", re.MULTILINE)
+
+
+def _saved_headings(project: ProjectInfo) -> frozenset[str]:
+    """Section headings in the learned blocks the writer may update, spelled as saved."""
+    paths = (project.context_file, project.memory_file, project.project_path / "CLAUDE.local.md")
+    headings: set[str] = set()
+    for path in paths:
+        if path is not None and path.is_file():
+            block = extract_marker_block(path.read_text(encoding="utf-8", errors="replace"))
+            headings.update(_SAVED_HEADING.findall(block or ""))
+    return frozenset(headings)
 
 
 def _build_prior_patterns_section(project: ProjectInfo) -> str:
@@ -1152,7 +1167,9 @@ def _call_llm(
 # =============================================================================
 
 
-def _parse_llm_response(raw: dict) -> list[Recommendation]:
+def _parse_llm_response(
+    raw: dict, saved_headings: frozenset[str] = frozenset()
+) -> list[Recommendation]:
     """Convert LLM structured output into Recommendation objects."""
     recommendations: list[Recommendation] = []
 
@@ -1197,19 +1214,23 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
             )
         )
 
-    recommendations = _merge_same_section(recommendations)
+    recommendations = _merge_same_section(recommendations, saved_headings)
     # Sort by estimated token savings
     recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
 
     return recommendations
 
 
-def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
+def _merge_same_section(
+    recommendations: list[Recommendation], saved_headings: frozenset[str] = frozenset()
+) -> list[Recommendation]:
     """One recommendation per target and heading, in first-seen order.
 
-    The model sometimes splits a section into two entries with the same heading,
-    which wrote that heading twice into the file. Their bullets are joined under
-    the first entry's heading; evidence and savings add up.
+    The model sometimes splits a section into two entries with the same heading
+    (`environment`, `Environment`), which wrote that heading twice into the file.
+    Their bullets are joined under one heading: the spelling already saved in
+    the file when there is one, so the writer replaces that section, else the
+    first entry's. Evidence and savings add up.
     """
     merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
     for rec in recommendations:
@@ -1220,6 +1241,9 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
             if first is None
             else replace(
                 first,
+                section=rec.section
+                if rec.section in saved_headings and first.section not in saved_headings
+                else first.section,
                 content=f"{first.content}\n{rec.content}",
                 evidence_count=first.evidence_count + rec.evidence_count,
                 estimated_tokens_saved=first.estimated_tokens_saved + rec.estimated_tokens_saved,

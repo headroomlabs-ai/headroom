@@ -101,31 +101,33 @@ class TestClaudeCodeWriter:
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
 
-    def test_a_differently_cased_heading_replaces_the_saved_section(self, tmp_path):
+    def test_a_split_heading_replaces_the_section_saved_under_either_spelling(self, tmp_path):
         """The model returns `environment` then `Environment`; the saved `Environment` goes."""
-        from headroom.learn.analyzer import _parse_llm_response
+        from headroom.learn.analyzer import _parse_llm_response, _saved_headings
 
         proj = _project(tmp_path)
         claude_md = proj.project_path / "CLAUDE.local.md"
         claude_md.write_text(
             f"{_MARKER_START}\n## Headroom Learned Patterns\n\n"
-            f"### Environment\n- Use python3\n\n{_MARKER_END}\n"
+            f"### Environment\n- Use python3\n\n### Paths\n- Tests in `tests/`\n\n{_MARKER_END}\n"
         )
-        recs = _parse_llm_response(
-            {
-                "context_file_rules": [
-                    {"section": "environment", "content": "- Use `.venv/bin/python`"},
-                    {"section": "Environment", "content": "- No network"},
-                ]
-            }
-        )
+        raw = {
+            "context_file_rules": [
+                {"section": "environment", "content": "- Use `.venv/bin/python`"},
+                {"section": "Environment", "content": "- No network"},
+                # One entry alone keeps its own spelling: a different section to the writer.
+                {"section": "paths", "content": "- Docs in `docs/`"},
+            ]
+        }
 
+        recs = _parse_llm_response(raw, _saved_headings(proj))
         ClaudeCodeWriter().write(recs, proj, dry_run=False)
 
         content = claude_md.read_text()
         assert "Use python3" not in content
+        assert content.count("### Environment") == 1 and "### environment" not in content
         assert "Use `.venv/bin/python`" in content and "No network" in content
-        assert content.lower().count("### environment") == 1
+        assert "### Paths" in content and "Tests in `tests/`" in content
 
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
