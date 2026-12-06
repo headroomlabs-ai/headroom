@@ -318,3 +318,33 @@ def test_late_worker_keeps_the_reader_installed_after_it(
         assert tiktoken.load.read_file is new_reader
     finally:
         tiktoken.load.read_file = real_reader
+
+
+def test_marker_gate_measures_both_sides_in_one_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A load that lands between the two sides must not mix units."""
+    from headroom.transforms import kompress_compressor as kc
+
+    original = "x" * 160
+    marked = "y\n[3 words compressed to 1 (from 1 source line). Original content preserved.]"
+
+    class _Enc:
+        def encode(self, text: str, **_kwargs):
+            return [1] if text == original else [1, 2, 3]
+
+    loads: list[str] = []
+
+    def load(_name: str):
+        loads.append(_name)
+        if len(loads) == 1:
+            raise tc.TiktokenLoadError("slow load")
+        return _Enc()
+
+    monkeypatch.setattr(kc, "_payload_encoder", None)
+    monkeypatch.setattr(tc, "load_encoding", load)
+
+    # The first load fails transiently: both sides fall back to characters.
+    assert kc.payload_token_counts(original, marked) == (len(original), len(marked))
+    # Once it is there, both sides are counted in tokens, never one of each.
+    assert kc.payload_token_counts(original, marked) == (1, 3)
