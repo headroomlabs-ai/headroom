@@ -1705,26 +1705,17 @@ class LiteLLMBackend(Backend):
             # a prefix of the held arguments (``replayed``). The held arguments
             # are sent once: when the replay completes, when a delta departs from
             # them (followed by what came after), or when the block closes. A
-            # block can close (the next tool opens) before its replay arrives, so
-            # sent arguments stay held (``released``) to recognize a late replay.
+            # block can close (the next tool opens) before its replay arrives;
+            # anything for a block after its content_block_stop is dropped.
             held_arguments: dict[int, str] = {}
             replayed: dict[int, str] = {}
-            released: set[int] = set()
-
-            def _forget_held(block_idx: int) -> bool:
-                """Drop ``block_idx``'s replay state; True if its arguments were sent."""
-                held_arguments.pop(block_idx, None)
-                replayed.pop(block_idx, None)
-                was_sent = block_idx in released
-                released.discard(block_idx)
-                return was_sent
 
             def _release_held(block_idx: int) -> list[StreamEvent]:
                 nonlocal output_tokens
-                arguments = held_arguments.get(block_idx)
-                if arguments is None or block_idx in released:
+                replayed.pop(block_idx, None)
+                arguments = held_arguments.pop(block_idx, None)
+                if arguments is None:
                     return []
-                released.add(block_idx)
                 output_tokens += 1
                 return [
                     StreamEvent(
@@ -1936,6 +1927,10 @@ class LiteLLMBackend(Backend):
                         # Emit argument deltas
                         if tc.function and tc.function.arguments:
                             block_idx = tool_block_map[idx]
+                            if block_idx != current_block_index:
+                                # Already closed: a delta after content_block_stop
+                                # is invalid, and its arguments were sent on close.
+                                continue
                             arguments = tc.function.arguments
                             if opening and _is_complete_json(arguments):
                                 held_arguments[block_idx] = arguments
@@ -1948,14 +1943,14 @@ class LiteLLMBackend(Backend):
                                     if so_far == held:
                                         for ev in _release_held(block_idx):
                                             yield ev
-                                        _forget_held(block_idx)
                                     continue
-                                was_sent = _forget_held(block_idx)
+                                del held_arguments[block_idx]
+                                replayed.pop(block_idx, None)
                                 # A finished replay with more after it (e.g. trailing
                                 # whitespace): the held arguments, then only the rest.
                                 # Not a replay: the held arguments, then what followed.
                                 rest = so_far[len(held) :] if so_far.startswith(held) else so_far
-                                arguments = rest if was_sent else held + rest
+                                arguments = held + rest
                             yield StreamEvent(
                                 event_type="content_block_delta",
                                 data={

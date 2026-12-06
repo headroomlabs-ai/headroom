@@ -277,14 +277,24 @@ async def test_streamed_tool_arguments_reach_the_client_once(
     assert all(e["type"] != "content_block_delta" for e in events[stop:])
 
 
+@pytest.mark.parametrize(
+    "late_replay",
+    [
+        '{"city":"Paris"}',
+        # A complete replay with trailing whitespace: still nothing after the stop.
+        '{"city":"Paris"} ',
+    ],
+)
 @pytest.mark.asyncio
-async def test_a_replay_that_arrives_after_the_next_tool_opens_is_not_sent_again() -> None:
+async def test_a_replay_that_arrives_after_the_next_tool_opens_is_not_sent_again(
+    late_replay: str,
+) -> None:
     # Two calls open with whole arguments before either replay arrives: the first
     # block closes when the second opens, so its replay must not reach the client.
     async def chunks():
         yield _tool_chunk(tool_call=_call('{"city":"Paris"}', opening=True, index=0))
         yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=True, index=1))
-        yield _tool_chunk(tool_call=_call('{"city":"Paris"}', opening=False, index=0))
+        yield _tool_chunk(tool_call=_call(late_replay, opening=False, index=0))
         yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=False, index=1))
         yield _tool_chunk(finish="tool_calls", usage=_usage())
 
