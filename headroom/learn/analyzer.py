@@ -23,6 +23,7 @@ import subprocess
 import threading
 import time
 import typing
+from dataclasses import replace
 
 from headroom._subprocess import Popen, run
 from headroom.offline import pin_litellm_cost_map_local
@@ -573,6 +574,15 @@ Rules:
 - Keep recommendations concise — each should be 1-3 lines of markdown
 - Do NOT produce tautological rules (e.g., "use python3 not python3")
 - Do NOT produce rules about things that only happened once (transient errors)
+- Write rules that hold for the next task, not facts about past ones: no session
+  ids, dates, branch or ticket names, and no lists of tests that failed in some
+  run. Those go stale and mislead the next session.
+- Faster, not lazier: a rule names the quicker way to do the same work (the right
+  command, path or flag). Never tell the agent to skip, silence or stop
+  investigating tests, checks or errors.
+- Pointers, not contents: say where a thing lives, with its path relative to the
+  project root; do not paste code, file contents or what a function returns.
+- One entry per section heading: put everything for a heading in that one entry.
 
 Prior Learned Patterns:
 - The input may contain a "Prior Learned Patterns" section showing what is
@@ -1187,10 +1197,35 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
             )
         )
 
+    recommendations = _merge_same_section(recommendations)
     # Sort by estimated token savings
     recommendations.sort(key=lambda r: r.estimated_tokens_saved, reverse=True)
 
     return recommendations
+
+
+def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
+    """One recommendation per target and heading, in first-seen order.
+
+    The model sometimes splits a section into two entries with the same heading,
+    which wrote that heading twice into the file. Their bullets are joined under
+    the first entry's heading; evidence and savings add up.
+    """
+    merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
+    for rec in recommendations:
+        key = (rec.target, rec.section.casefold())
+        first = merged.get(key)
+        merged[key] = (
+            rec
+            if first is None
+            else replace(
+                first,
+                content=f"{first.content}\n{rec.content}",
+                evidence_count=first.evidence_count + rec.evidence_count,
+                estimated_tokens_saved=first.estimated_tokens_saved + rec.estimated_tokens_saved,
+            )
+        )
+    return list(merged.values())
 
 
 def _as_str(val: object) -> str:
