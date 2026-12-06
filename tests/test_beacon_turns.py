@@ -690,3 +690,18 @@ def test_a_long_stream_completing_last_does_not_turn_the_cache_clocks_back():
     in_60_to_120_s = T.TURN_GAP_EDGES_S.index(120.0)
     assert stats.gap_misses[in_60_to_120_s] == 1
     assert stats.shared_misses[in_60_to_120_s] == 1
+
+
+def test_a_long_stream_completing_last_does_not_replace_what_the_newer_refresh_was_sent_with():
+    """B (model new) refreshes the cache at 10310; A (model old) refreshed it
+    at 10010 and completes after B. C (model new) arrives at 10420 and reads
+    nothing: compared with B, nothing changed, so it is an early eviction."""
+    same = {"ttl": "5m", "system_digest": 1, "tools_digest": 2}
+    stats = _sequence(
+        _fold(10_320.0, {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}, model="new", **same),
+        _fold(10_400.0, {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}, model="old", **same),
+        _fold(10_420.0, model="new", **same),
+    )
+
+    assert stats.cold[T.COLD_EVENTS.index("model_switch")] == 1, "only A switched"
+    assert sum(stats.gap_ratio[2]) == 1
