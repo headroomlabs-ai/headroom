@@ -9,6 +9,7 @@ wait and falls back to estimation instead.
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -17,19 +18,34 @@ from headroom.tokenizers import tiktoken_counter as tc
 from headroom.tokenizers.estimator import EstimatingTokenCounter
 from headroom.tokenizers.registry import TokenizerRegistry
 
+# Held until a test's teardown, so a timed-out worker does not outlive it.
+_stall_release = threading.Event()
+
+
+def _join_load_workers(timeout: float = 5.0) -> None:
+    for thread in threading.enumerate():
+        if thread.name.startswith("tiktoken-load-"):
+            thread.join(timeout)
+
 
 @pytest.fixture(autouse=True)
-def _reset_encoding_state():
+def _reset_encoding_state(monkeypatch: pytest.MonkeyPatch):
     tc._get_encoding.cache_clear()
     tc._load_failed.clear()
     yield
+    # A bounded load's worker outlives the caller's timeout. Release and join
+    # it before monkeypatch restores the encoder and the reader, so a late
+    # worker cannot land on the next test's stubs.
+    _stall_release.set()
+    _join_load_workers()
+    _stall_release.clear()
     tc._get_encoding.cache_clear()
     tc._load_failed.clear()
 
 
 def _stalled_get_encoding(_name: str):
     # Simulates tiktoken's unbounded network download stalling.
-    time.sleep(2.0)
+    _stall_release.wait(5)
     return object()
 
 
@@ -248,3 +264,57 @@ def test_benchmark_reports_no_cases_without_a_reference_tokenizer(
     summary = result.summary()
     assert "Test cases: 0" in summary
     assert "Unmeasured" in summary
+
+
+# --- The load bound must not leak into other encodings, the gate, or a next test ---
+
+
+def test_ready_encoding_does_not_wait_behind_a_stalled_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled download holds its own encoding only, not one that is ready."""
+    import tiktoken
+
+    sentinel = object()
+
+    def get_encoding(name: str):
+        if name == "stall-concurrent":
+            _stall_release.wait(5)
+        return sentinel
+
+    monkeypatch.setattr(tiktoken, "get_encoding", get_encoding)
+    monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.2")
+
+    with pytest.raises(tc.TiktokenLoadError):
+        tc.load_encoding("stall-concurrent")
+
+    start = time.perf_counter()
+    assert tc.load_encoding("ready-concurrent") is sentinel
+    assert time.perf_counter() - start < 0.5
+
+
+def test_late_worker_keeps_the_reader_installed_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that lands after its caller returned must not restore its reader."""
+    import tiktoken
+
+    def stalled(_name: str):
+        _stall_release.wait(5)
+        return object()
+
+    monkeypatch.setattr(tiktoken, "get_encoding", stalled)
+    monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.1")
+
+    with pytest.raises(tc.TiktokenLoadError):
+        tc.load_encoding("stall-reader")
+
+    real_reader = tiktoken.load.read_file
+    new_reader = lambda *_args, **_kwargs: b""  # noqa: E731 - a stand-in reader
+    try:
+        tiktoken.load.read_file = new_reader
+        _stall_release.set()
+        _join_load_workers()
+        assert tiktoken.load.read_file is new_reader
+    finally:
+        tiktoken.load.read_file = real_reader

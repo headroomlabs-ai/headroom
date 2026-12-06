@@ -37,8 +37,13 @@ class TiktokenLoadError(RuntimeError):
 # Encoding names whose bounded load already timed out — don't block on them again.
 _load_failed: set[str] = set()
 
-# Guards the read_file patch window so concurrent loads cannot race on it.
-_download_guard_lock = threading.Lock()
+# One read_file guard shared by every load in flight. The first load installs
+# it and the last restores it, so concurrent loads do not serialize and a
+# stalled download cannot hold up an encoding that is already available.
+_guard_lock = threading.Lock()
+_guard_depth = 0
+_guard_previous: Any = None
+_guard_wrapper: Any = None
 
 
 def _load_timeout_seconds() -> float:
@@ -119,21 +124,37 @@ def _refuse_vocab_downloads():
     through ``o200k_base`` — a cache-existence check gets all three wrong: it
     refuses a valid local vocabulary, and lets a corrupt one or harmony through
     (GH #4989).
+
+    Loads share one wrapper (installed by the first, removed by the last) so
+    they run concurrently; restoring only while the wrapper is still installed
+    keeps a worker that outlives its caller from overwriting a reader someone
+    else set in between.
     """
+    global _guard_depth, _guard_previous, _guard_wrapper
+
     import tiktoken.load
 
-    original = tiktoken.load.read_file
+    with _guard_lock:
+        if tiktoken.load.read_file is not _guard_wrapper:
+            previous = tiktoken.load.read_file
 
-    def guarded(blobpath, *args, **kwargs):
-        if "://" in blobpath:
-            guard_egress("load tiktoken encoding", destination=blobpath)
-        return original(blobpath, *args, **kwargs)
+            def guarded(blobpath, *args, **kwargs):
+                if "://" in blobpath:
+                    guard_egress("load tiktoken encoding", destination=blobpath)
+                return previous(blobpath, *args, **kwargs)
 
-    tiktoken.load.read_file = guarded
+            _guard_previous, _guard_wrapper = previous, guarded
+            tiktoken.load.read_file = guarded
+        _guard_depth += 1
     try:
         yield
     finally:
-        tiktoken.load.read_file = original
+        with _guard_lock:
+            _guard_depth -= 1
+            if _guard_depth == 0:
+                if tiktoken.load.read_file is _guard_wrapper:
+                    tiktoken.load.read_file = _guard_previous
+                _guard_previous = _guard_wrapper = None
 
 
 @lru_cache(maxsize=8)
@@ -156,9 +177,7 @@ def _get_encoding(encoding_name: str):
 
     def _load() -> None:
         try:
-            # Serialize the patch window so one load cannot restore read_file
-            # while another is still inside get_encoding.
-            with _download_guard_lock, _refuse_vocab_downloads():
+            with _refuse_vocab_downloads():
                 enc = tiktoken.get_encoding(encoding_name)
             # A load that completes after its timeout succeeded: un-stick the
             # fast-fail so callers recover instead of falling back forever.
