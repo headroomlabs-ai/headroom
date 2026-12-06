@@ -1207,15 +1207,15 @@ def _parse_llm_response(raw: dict) -> list[Recommendation]:
 def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommendation]:
     """One recommendation per target and heading, in first-seen order.
 
-    The model sometimes splits a section into two entries with the same heading
-    (`environment`, `Environment`), which wrote that heading twice into the file.
-    Their bullets are joined under the first entry's heading, marked
-    ``merged_headings`` so the writer can match the spelling it saved before;
-    evidence and savings add up.
+    The model sometimes splits a section into two entries with the same
+    heading, which wrote that heading twice into the file. Their bullets are
+    joined under it; evidence and savings add up. Headings that differ in any
+    way (``Environment``, ``environment``) stay separate sections, as the
+    writer matches saved headings exactly.
     """
     merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
     for rec in recommendations:
-        key = (rec.target, rec.section_key)
+        key = (rec.target, rec.section)
         first = merged.get(key)
         merged[key] = (
             rec
@@ -1225,7 +1225,6 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
                 content=f"{first.content}\n{rec.content}",
                 evidence_count=first.evidence_count + rec.evidence_count,
                 estimated_tokens_saved=first.estimated_tokens_saved + rec.estimated_tokens_saved,
-                merged_headings=first.merged_headings or rec.section != first.section,
             )
         )
     return list(merged.values())

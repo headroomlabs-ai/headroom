@@ -374,7 +374,9 @@ class TestLLMResponseParser:
             "context_file_rules": [
                 rule("Environment", "- Use `.venv/bin/python`", 900),
                 rule("Paths", "- Tests live in `tests/`", 300),
-                rule("environment", "- No network: no `uv run`", 600),
+                rule("Environment", "- No network: no `uv run`", 600),
+                # Spelled differently: its own section, as the writer matches exactly.
+                rule("environment", "- Python 3.12", 50),
             ],
             # The same heading in the other file is a different section.
             "memory_file_rules": [rule("Environment", "- Prefers short answers", 100)],
@@ -386,6 +388,7 @@ class TestLLMResponseParser:
             (RecommendationTarget.CONTEXT_FILE, "Environment"),
             (RecommendationTarget.CONTEXT_FILE, "Paths"),
             (RecommendationTarget.MEMORY_FILE, "Environment"),
+            (RecommendationTarget.CONTEXT_FILE, "environment"),
         ]
         assert recs[0].content == "- Use `.venv/bin/python`\n- No network: no `uv run`"
         assert recs[0].estimated_tokens_saved == 1500
