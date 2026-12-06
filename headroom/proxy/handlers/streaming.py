@@ -2453,6 +2453,11 @@ class StreamingMixin:
                     cache_write_tokens=stream_state["cache_creation_input_tokens"],
                     cache_write_5m_tokens=stream_state["cache_creation_ephemeral_5m_input_tokens"],
                     cache_write_1h_tokens=stream_state["cache_creation_ephemeral_1h_input_tokens"],
+                    # The reported tail completes the cache mix, so a crossing
+                    # is judged on the whole billed prompt, not its cached part.
+                    uncached_input_tokens=(
+                        max(_bedrock_input, 0) if isinstance(_bedrock_input, int) else 0
+                    ),
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
