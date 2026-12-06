@@ -1132,6 +1132,7 @@ def _max_output_tokens(model: str, wanted: int) -> int:
     LiteLLM does not list (an Azure deployment, a Bedrock profile) may be one
     of them, so it gets the 4096 every model accepted before.
     """
+    pin_litellm_cost_map_local()
     import litellm
 
     known = litellm.model_cost.get(model) or litellm.model_cost.get(model.split("/", 1)[-1])
