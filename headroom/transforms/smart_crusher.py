@@ -894,6 +894,23 @@ class SmartCrusher(Transform):
         return first
 
     @staticmethod
+    def _restores_every_source_row(source: list[Any], restored: list[Any]) -> bool:
+        """Whether `restored`, less Rust's edge metadata, is the source rows in order.
+
+        Then every row Rust dropped or rewrote is back verbatim and the only
+        thing left of the compression is generated metadata (a drop marker, a
+        constants lead) that points at rows still present inline. The caller
+        returns the input unchanged instead of a larger, marker-bearing copy.
+        """
+        want = [SmartCrusher._canon(row) for row in source]
+        for lead in (0, 1):
+            for tail in (0, 1):
+                body = restored[lead : len(restored) - tail]
+                if len(body) == len(want) and [SmartCrusher._canon(r) for r in body] == want:
+                    return True
+        return False
+
+    @staticmethod
     def _log_positions_unknown(source_rows: int, kept_rows: int) -> None:
         """Debug line for the fail-closed fork: counts only, never row text."""
         logger.debug(
@@ -941,6 +958,16 @@ class SmartCrusher(Transform):
                     "ccr_hash": None,
                     "dropped_summary": "",
                     "strategy_info": "audit_safe:fail_closed",
+                    "compacted": None,
+                    "compaction_kind": None,
+                }
+            if self._restores_every_source_row(source, restored):
+                # Nothing is left offloaded: the input is the whole answer.
+                return {
+                    "items": original_items_json,
+                    "ccr_hash": None,
+                    "dropped_summary": "",
+                    "strategy_info": "passthrough",
                     "compacted": None,
                     "compaction_kind": None,
                 }
@@ -1012,6 +1039,9 @@ class SmartCrusher(Transform):
                 if restored is None:
                     self._log_positions_unknown(len(source), len(kept))
                     return original_content, False, "audit_safe:fail_closed"
+                if self._restores_every_source_row(source, restored):
+                    # Nothing is left offloaded: the input is the whole answer.
+                    return original_content, False, "passthrough"
                 kept = restored
             kept, lost = self._splice_missing_protected(protected, kept)
             # Only reserialize when something was actually spliced in —

@@ -114,8 +114,14 @@ def test_splice_back_restores_a_dropped_protected_row() -> None:
         "compaction_kind": None,
     }
 
+    # The source holds the ten rows the marker says were offloaded, so rows really
+    # are still dropped after the protected one returns; were every row back, the
+    # input would be returned instead (see the full-restoration tests below).
+    dropped = [{"id": i, "status": "ok"} for i in range(5, 15)]
     out = crusher._apply_audit_safe_protection(
-        [protected_row], json.dumps(kept_without_protected + [protected_row]), fake_result
+        [protected_row],
+        json.dumps(kept_without_protected + dropped + [protected_row]),
+        fake_result,
     )
 
     kept = json.loads(out["items"])
@@ -900,21 +906,97 @@ def test_crush_keeps_log_compression_when_one_interior_string_is_dropped() -> No
     assert out[-1].startswith("… 1 more items <<ccr:")
 
 
-def test_crush_restores_a_dropped_log_line_before_the_scalar_drop_sentinel() -> None:
-    """Same shape, but the protected line is the one Rust dropped: it returns
-    verbatim at its source position and the sentinel stays last."""
+def test_restore_protected_places_a_dropped_log_line_before_the_scalar_drop_sentinel() -> None:
+    """Placement, unit level: the protected line Rust dropped returns verbatim at
+    its source position and the scalar drop sentinel stays last. (End to end, a
+    restored line that was the only one dropped now returns the input; see the
+    next test. The placement still matters whenever something else stays dropped.)"""
     from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
 
     lines = _log_lines()
+    marker = "… 1 more items <<ccr:0123456789ab 1_items_offloaded>>"
+    crusher = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["ready"]), with_compaction=False
+    )
+
+    kept = [*lines[:4], *lines[5:], marker]
+    restored = crusher._restore_protected_in_source_order(lines, kept)
+    assert restored == [*lines, marker]
+    assert crusher._restores_every_source_row(lines, restored)
+
+    # a second line stays offloaded: the marker still describes something real
+    kept = [*lines[:3], *lines[5:], marker]
+    restored = crusher._restore_protected_in_source_order(lines, kept)
+    assert restored == [*lines[:3], lines[4], *lines[5:], marker]
+    assert not crusher._restores_every_source_row(lines, restored)
+
+
+def test_crush_returns_the_input_when_the_only_dropped_log_line_is_restored() -> None:
+    """Rust drops one of nine log lines and appends a scalar marker for it. The
+    protected line is that one: every source line is back inline, so the marker
+    would point at nothing and the output would be larger than the input. The
+    input comes back byte for byte, unmodified, through every entry point."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    lines = _log_lines()
+    content = json.dumps(lines, separators=(",", ":"))
     crusher = SmartCrusher(
         SmartCrusherConfig(audit_safe=True, protected_patterns=["ready"], max_items_after_crush=3)
     )
-    result = crusher.crush(json.dumps(lines))
+
+    result = crusher.crush(content)
+    assert result.compressed == content
+    assert not result.was_modified
     assert result.strategy != "audit_safe:fail_closed"
-    out = json.loads(result.compressed)
-    assert out.count("ready 0004 xxxxxxxx") == 1
-    assert out.index("ready 0004 xxxxxxxx") == 4
-    assert out[-1].startswith("… 1 more items <<ccr:")
+
+    assert crusher._smart_crush_content(content) == (content, False, "passthrough")
+
+
+def test_crush_returns_the_input_when_every_dropped_record_is_restored() -> None:
+    """Dict rows: every dropped row matches the pattern, so all 300 come back and
+    only Rust's drop marker (and, factoring constants, its constants lead) is
+    left. That is not compression: the input is returned, `crush_array_json`
+    included, with no hash to retrieve."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    rows = _heartbeat_rows()
+    content = json.dumps(rows)
+
+    for factor in (False, True):
+        crusher = SmartCrusher(
+            SmartCrusherConfig(
+                audit_safe=True,
+                protected_patterns=["heartbeat"],
+                lossless_min_savings_ratio=0.99,
+                factor_out_constants=factor,
+            )
+        )
+        result = crusher.crush(content)
+        assert result.compressed == content
+        assert not result.was_modified
+        assert crusher._smart_crush_content(content) == (content, False, "passthrough")
+
+        direct = crusher.crush_array_json(content)
+        assert direct["items"] == content
+        assert direct["ccr_hash"] is None
+
+
+def test_crush_keeps_the_marker_while_a_protected_row_leaves_others_dropped() -> None:
+    """The no-op rule is for full restoration only: with other rows still offloaded
+    the marker stays, last, and the result is still smaller than the input."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    content = json.dumps(_heartbeat_rows())
+    crusher = SmartCrusher(
+        SmartCrusherConfig(
+            audit_safe=True, protected_patterns=["acct-3"], lossless_min_savings_ratio=0.99
+        )
+    )
+    result = crusher.crush(content)
+
+    assert result.was_modified
+    assert len(result.compressed) < len(content)
+    assert json.loads(result.compressed)[-1]["_ccr_dropped"].startswith("<<ccr:")
 
 
 def test_scalar_drop_sentinel_is_never_a_same_slot_string_rewrite() -> None:
