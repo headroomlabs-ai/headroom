@@ -27,6 +27,8 @@ import threading
 import urllib.request
 from typing import Any
 
+from headroom.price_table_generation import tracked_lookup
+
 logger = logging.getLogger(__name__)
 
 LITELLM_PRICES_URL = (
@@ -163,15 +165,18 @@ def merge_litellm_prices(models: dict[str, Any]) -> int:
     changed = {key: row for key, row in rows.items() if current.get(key) != row}
     if not changed:
         return 0
-    try:
-        publish_price_table({**current, **changed})
-        # litellm infers a bare model's provider from per-provider name sets
-        # built at import, and caches a lowercase index of the keys; new models
-        # need both, or `cost_per_token` cannot place them.
-        litellm.add_known_models(changed)
-        invalidate_litellm_lookup_caches()
-    finally:
-        _clear_price_caches()
+    # Counted as an old-generation lookup until every cache below is cleared,
+    # so no rate read in between is memoised under the new generation.
+    with tracked_lookup():
+        try:
+            publish_price_table({**current, **changed})
+            # litellm infers a bare model's provider from per-provider name sets
+            # built at import, and caches a lowercase index of the keys; new
+            # models need both, or `cost_per_token` cannot place them.
+            litellm.add_known_models(changed)
+            invalidate_litellm_lookup_caches()
+        finally:
+            _clear_price_caches()
     return len(changed)
 
 

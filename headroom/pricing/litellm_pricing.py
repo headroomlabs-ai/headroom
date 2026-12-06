@@ -152,16 +152,21 @@ def publish_price_table(table: dict[str, Any]) -> None:
     """Make ``table`` LiteLLM's price table, with Headroom's index of it built first.
 
     ``table`` must not be changed afterwards: readers may be iterating it. The
-    generation advances after the table is bound and LiteLLM's caches of the
-    old one are dropped, so a lookup that read the new generation can only have
-    read the new table, unless an older lookup is still running (see
-    :func:`~headroom.price_table_generation.stale_lookups_in_flight`).
+    generation advances after the table is bound, then LiteLLM's caches of the
+    old one are dropped. The publication counts as a lookup of the old
+    generation until it returns, so nothing is memoised under the new one while
+    LiteLLM's caches may still hold old rows (see
+    :func:`~headroom.price_table_generation.stale_lookups_in_flight`); a lookup
+    of the old table that stores rows after the drop is itself still in flight,
+    and drops them on its way out (:func:`call_litellm`). A caller with more
+    caches to clear after this holds :func:`tracked_lookup` across them too.
     """
     global _catalog_index
-    _catalog_index = (table, len(table), {key.lower(): key for key in table})
-    litellm.model_cost = table
-    invalidate_litellm_lookup_caches()
-    advance_price_table_generation()
+    with tracked_lookup():
+        _catalog_index = (table, len(table), {key.lower(): key for key in table})
+        litellm.model_cost = table
+        advance_price_table_generation()
+        invalidate_litellm_lookup_caches()
 
 
 def invalidate_litellm_lookup_caches() -> None:

@@ -347,6 +347,111 @@ def test_a_billing_rate_read_beside_an_overlapping_lookup_is_not_kept(isolated_c
         pytest.skip("this LiteLLM did not serve reader B the old model info")
 
 
+def test_a_billing_rate_read_while_a_refresh_publishes_is_not_kept(monkeypatch, isolated_catalog):
+    """A billing rate resolved before a refresh's last cache clear is not memoised.
+
+    Reader A reads the old row inside LiteLLM's memoised model-info build and
+    holds; the refresh binds the new table and holds before advancing the
+    generation. A then stores the old info in LiteLLM's cache and finishes
+    while its generation is still current. The generation advances and the
+    refresh holds again before its final cache clear. Reader B resolves
+    billing rates there, is served A's entry, and holds before memoising it
+    until the refresh has finished. Later lookups must get the refreshed rate.
+    A LiteLLM without that model-info cache has nothing to go stale.
+    """
+    from headroom.pricing import litellm_pricing
+    from headroom.pricing.counterfactual import resolve_rates
+    from headroom.pricing.litellm_pricing import call_litellm, invalidate_litellm_lookup_caches
+
+    retired_rate = 9e-06
+    old_row = _PausingRow({**NEW_ROW, "cache_read_input_token_cost": retired_rate})
+    _add_old_row(old_row)
+
+    def billed_read_rate() -> float:
+        rates = resolve_rates(NEW_MODEL, for_billing=True)
+        assert rates is not None
+        return rates.read
+
+    def clear_all_caches() -> None:
+        invalidate_litellm_lookup_caches()
+        live_prices._clear_price_caches()
+
+    assert billed_read_rate() == pytest.approx(retired_rate)  # dry run counts the reads
+    if not old_row.reads:
+        pytest.skip("this LiteLLM has no _cached_get_model_info to go stale")
+    old_row.pause_at, old_row.reads = old_row.reads, 0
+    clear_all_caches()
+
+    new_row = {k: v for k, v in NEW_ROW.items() if k != "cache_read_input_token_cost"}
+    reader_a = _Overlap(
+        lambda: call_litellm(
+            litellm.cost_per_token, model=NEW_MODEL, prompt_tokens=1, completion_tokens=0
+        )
+    )
+    old_row.overlap = reader_a
+    refresh = _Overlap(lambda: live_prices.merge_litellm_prices({NEW_MODEL: new_row}))
+    reader_b = _Overlap(billed_read_rate)
+    # The refresh holds before advancing the generation and before its final
+    # cache clear (add_known_models precedes it); B holds before memoising.
+    at_advance, go_advance = threading.Event(), threading.Event()
+    at_final_clear, go_final_clear = threading.Event(), threading.Event()
+    advance = litellm_pricing.advance_price_table_generation
+    add_known_models = litellm.add_known_models
+    resolve = resolve_rates._fn
+
+    def hold_then_advance() -> None:
+        at_advance.set()
+        go_advance.wait(5)
+        advance()
+
+    def hold_then_add(models) -> None:
+        at_final_clear.set()
+        go_final_clear.wait(5)
+        add_known_models(models)
+
+    def resolve_then_hold(*args, **kwargs):
+        rates = resolve(*args, **kwargs)
+        reader_b.pause_here()
+        return rates
+
+    monkeypatch.setattr(litellm_pricing, "advance_price_table_generation", hold_then_advance)
+    monkeypatch.setattr(litellm, "add_known_models", hold_then_add)
+    monkeypatch.setattr(resolve_rates, "_fn", resolve_then_hold)
+    readers = (reader_a, refresh, reader_b)
+    try:
+        reader_a.reader.start()
+        assert reader_a.paused.wait(5)  # A has read the old row
+        refresh.reader.start()
+        assert at_advance.wait(5)
+        reader_a.resume()  # A stores the old info and finishes
+        reader_a.reader.join(5)
+        assert not reader_a.reader.is_alive()
+        go_advance.set()
+        assert at_final_clear.wait(5)
+        reader_b.reader.start()
+        assert reader_b.paused.wait(5)  # B resolved, not yet memoised
+        go_final_clear.set()
+        refresh.reader.join(5)
+        assert not refresh.reader.is_alive()
+    finally:
+        go_advance.set()
+        go_final_clear.set()
+        for overlap in readers:
+            overlap.resume()
+        for overlap in readers:
+            if overlap.reader.ident is not None:
+                overlap.reader.join(5)
+    old_row.overlap = None
+    assert not any(overlap.reader.is_alive() for overlap in readers)
+    assert not any(isinstance(r, Exception) for o in readers for r in o.results)
+
+    after = billed_read_rate()
+    clear_all_caches()
+    refreshed = billed_read_rate()
+    assert refreshed != pytest.approx(retired_rate)
+    assert after == pytest.approx(refreshed)
+
+
 def test_a_refresh_does_not_break_a_lookup_iterating_the_table(isolated_catalog):
     """A refresh landing while LiteLLM iterates the table leaves that lookup priced.
 

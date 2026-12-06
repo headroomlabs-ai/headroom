@@ -60,7 +60,7 @@ def tracked_lookup() -> Iterator[int]:
 
 
 def stale_lookups_in_flight() -> bool:
-    """Whether a lookup that started before the latest table was published is still running."""
+    """Whether a lookup, or a publication, that started at an older generation is still running."""
     with _in_flight_lock:
         return any(generation < _generation for generation in _in_flight)
 
