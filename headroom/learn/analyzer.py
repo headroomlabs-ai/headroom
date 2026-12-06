@@ -1213,7 +1213,7 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
     """
     merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
     for rec in recommendations:
-        key = (rec.target, rec.section.casefold())
+        key = (rec.target, rec.section_key)
         first = merged.get(key)
         merged[key] = (
             rec

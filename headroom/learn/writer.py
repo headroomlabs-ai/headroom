@@ -359,10 +359,10 @@ def _merge_recommendations(
     prior = _parse_prior_recommendations(_read_text_tolerant(file_path))
     if not prior:
         return new_recommendations
-    prior_by_section = {r.section: r for r in prior}
+    prior_by_section = {r.section_key: r for r in prior}
     merged_new: list[Recommendation] = []
     for recommendation in new_recommendations:
-        prior_recommendation = prior_by_section.get(recommendation.section)
+        prior_recommendation = prior_by_section.get(recommendation.section_key)
         if recommendation.preserve_prior_items and prior_recommendation is not None:
             merged_content = _merge_markdown_items(
                 recommendation.content,
@@ -373,11 +373,11 @@ def _merge_recommendations(
                 recommendation = replace(recommendation, content=merged_content)
         merged_new.append(recommendation)
 
-    new_sections = {r.section for r in merged_new}
+    new_sections = {r.section_key for r in merged_new}
     run_active_item_ids = _authoritative_item_ids(merged_new)
     carried: list[Recommendation] = []
     for prior_recommendation in prior:
-        if prior_recommendation.section in new_sections:
+        if prior_recommendation.section_key in new_sections:
             continue
         if run_active_item_ids is not None:
             pruned = _prune_carried_section(prior_recommendation.content, run_active_item_ids)
@@ -548,8 +548,8 @@ class ClaudeCodeWriter(ContextWriter):
             # headroom versions into the new target, then strip it from CLAUDE.md
             # so the shared file is no longer polluted.
             migrated = self._migrate_legacy_block(project, target_path, result, dry_run)
-            new_sections = {r.section for r in context_recs}
-            merged_recs = context_recs + [r for r in migrated if r.section not in new_sections]
+            new_sections = {r.section_key for r in context_recs}
+            merged_recs = context_recs + [r for r in migrated if r.section_key not in new_sections]
             full_content = _merge_into_file(target_path, merged_recs)
             result.add(target_path, full_content)
             if not dry_run:

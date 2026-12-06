@@ -188,6 +188,11 @@ class Recommendation:
     # of new and prior items.
     active_item_ids: frozenset[str] | None = None
 
+    @property
+    def section_key(self) -> str:
+        """The heading as learn compares it: ``Environment`` and ``environment`` are one section."""
+        return " ".join(self.section.split()).casefold()
+
 
 @dataclass
 class AnalysisResult:
