@@ -705,3 +705,19 @@ def test_a_long_stream_completing_last_does_not_replace_what_the_newer_refresh_w
 
     assert stats.cold[T.COLD_EVENTS.index("model_switch")] == 1, "only A switched"
     assert sum(stats.gap_ratio[2]) == 1
+
+
+def test_a_long_stream_completing_last_after_a_dropped_capture_is_not_an_early_eviction():
+    """A dropped capture at 10320 is the newest refresh; A refreshed the cache
+    at 10010 and completes after it. What the newest refresh was sent with is
+    not known, so C's miss at 10420 is not an early eviction."""
+    same = {"ttl": "5m", "model": "old", "system_digest": 1, "tools_digest": 2}
+    stats = _sequence(
+        _fold(10_000.0, **same),
+        _skip(10_320.0),
+        _fold(10_400.0, {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}, **same),
+        _fold(10_420.0, **same),
+    )
+
+    assert sum(stats.gap_ratio[1]) == 2, "A's and C's misses are still counted"
+    assert stats.gap_ratio[2] == [0] * 6, "but neither as early"
