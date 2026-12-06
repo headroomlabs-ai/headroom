@@ -832,14 +832,16 @@ def fold_turn(
     if kind not in _FAILED_KINDS:
         shared = _touch_segment(observation, arrived, arrived + waited)
         # Requests overlap and complete out of order: a long stream that
-        # finishes last may have refreshed the cache before one that did not.
-        state.last_seen = max(state.last_seen, arrived + waited)
+        # finishes last may have refreshed the cache before one that did not,
+        # and then neither the clock nor what was sent is the newest.
+        if arrived + waited >= state.last_seen:
+            state.last_seen = arrived + waited
+            state.model, state.endpoint = observation.model, observation.endpoint
+            state.system_digest, state.tools_digest = (
+                observation.system_digest,
+                observation.tools_digest,
+            )
         state.described = True
-        state.model, state.endpoint = observation.model, observation.endpoint
-        state.system_digest, state.tools_digest = (
-            observation.system_digest,
-            observation.tools_digest,
-        )
         _remember_history(state, observation)
 
     stats.n += 1
