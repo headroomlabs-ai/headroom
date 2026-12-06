@@ -3295,8 +3295,8 @@ def _reversibility_gated(gated: bool) -> Iterator[None]:
 #: True while ``compress()`` runs for a block admitted below the lossy
 #: ``min_chars`` floor only because it has a lossless fold. The floor guards
 #: the lossy compressors, so STAGE 0 then ships the fold, however weak, instead
-#: of letting the lossy compressor compete with it. Set with
-#: :func:`_below_lossy_floor`.
+#: of letting the lossy compressor compete with it, and ``lossless_then_lossy``
+#: layers no Kompress pass on it. Set with :func:`_below_lossy_floor`.
 _BELOW_LOSSY_FLOOR: ContextVar[bool] = ContextVar("headroom_below_lossy_floor", default=False)
 
 
@@ -5283,10 +5283,15 @@ class ContentRouter(Transform):
         if _ll_label is not None:
             # Diffs, code and explicit passthrough keep the fold as it is: no
             # lossy pass and no terminal normalisation, however weak the fold.
+            # A block below the lossy min_chars floor ships its fold too: the
+            # floor keeps every lossy compressor off it, Kompress-after-fold
+            # included.
             _fold_is_final = (
                 self._keeps_file_bytes(content, strategy) or _ll_label == "lossless_diff"
             )
-            _lossy_after_fold = self._lossless_then_lossy and not _fold_is_final
+            _lossy_after_fold = (
+                self._lossless_then_lossy and not _fold_is_final and not _BELOW_LOSSY_FLOOR.get()
+            )
             fold_result: tuple[str, int, list[str], bool] = (
                 _ll_content,
                 _estimate_tokens(_ll_content),
@@ -5720,9 +5725,11 @@ class ContentRouter(Transform):
             # actually shorter — never inflating, never doing worse than the
             # strategy output. Code, diffs, and tables stay out of lossy ML;
             # TEXT/KOMPRESS already ran it, and SMART_CRUSHER uses the
-            # zero-savings fallback above.
+            # zero-savings fallback above. Blocks below the lossy min_chars
+            # floor get no layer either: the floor keeps Kompress off them.
             if (
                 self._lossless_then_lossy
+                and not _BELOW_LOSSY_FLOOR.get()
                 and compressed is not None
                 and compressed_tokens is not None
                 and strategy

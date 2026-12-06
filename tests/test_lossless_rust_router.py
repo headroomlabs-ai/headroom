@@ -551,15 +551,17 @@ def test_structural_diff_keeps_its_bytes_under_a_non_diff_strategy(monkeypatch, 
 SMALL_WEAK_FOLD = "status: ok\nindexed 42 files in 0.8s\nwarnings: none\n" + "\n" * 30
 
 
+@pytest.mark.parametrize("then_lossy", [False, True], ids=["fold-only", "lossless-then-lossy"])
 @pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
 def test_weak_fold_below_the_size_floor_ships_without_a_lossy_pass(
-    monkeypatch, tokenizer, ccr: bool
+    monkeypatch, tokenizer, ccr: bool, then_lossy: bool
 ) -> None:
-    # The size floor keeps the lossy compressor off small blocks; the lossless
-    # bypass must not let it back in through the weak-fold competition.
+    # The size floor keeps the lossy compressors off small blocks; the lossless
+    # bypass must not let them back in through the weak-fold competition or
+    # through Kompress layered on the fold.
     from headroom.transforms.content_router import CompressionStrategy
 
-    config = ContentRouterConfig(lossless_then_lossy=False)
+    config = ContentRouterConfig(lossless_then_lossy=then_lossy)
     config.ccr_enabled = config.ccr_inject_marker = ccr
     router = ContentRouter(config)
     folded, label = router._lossless_first(SMALL_WEAK_FOLD, CompressionStrategy.TEXT)
@@ -576,7 +578,12 @@ def test_weak_fold_below_the_size_floor_ships_without_a_lossy_pass(
             return "status ok\n", 3, ["kompress"], False
         return apply_strategy(content, strategy, *args, **kwargs)
 
+    def stub_kompress(content, *args, **kwargs):
+        lossy_calls.append(content)
+        return "status ok\n", 3
+
     monkeypatch.setattr(router, "_apply_strategy_to_content", stub_lossy)
+    monkeypatch.setattr(router, "_try_ml_compressor", stub_kompress)
     messages = [
         {
             "role": "assistant",
@@ -631,3 +638,29 @@ def test_size_floor_policy_is_part_of_the_cache_key(monkeypatch, tokenizer, floo
             min_chars_for_block_compression=above[below_floor],
         )
         assert result.messages[1]["content"][0]["content"] == expected[below_floor]
+
+
+def test_no_kompress_layer_on_a_strategy_result_below_the_size_floor(monkeypatch) -> None:
+    # lossless_then_lossy layers Kompress on a SEARCH result; a block below the
+    # lossy size floor keeps the strategy result without that layer.
+    from headroom.transforms.content_router import _below_lossy_floor
+
+    search = "".join(
+        f"src/mod_{i}/file_{i}.py:{i * 7 + 3}:    v_{i} = run(cfg)\n" for i in range(30)
+    )
+    router = ContentRouter(ContentRouterConfig(lossless_then_lossy=True))
+    ml_calls: list[str] = []
+
+    def stub_kompress(content, *args, **kwargs):
+        ml_calls.append(content)
+        return "src\n", 1
+
+    monkeypatch.setattr(router, "_try_ml_compressor", stub_kompress)
+    assert "kompress" in router.compress(search).strategy_chain  # the layer runs above
+    ml_calls.clear()
+
+    with _below_lossy_floor(True):
+        result = router.compress(search)
+
+    assert "kompress" not in result.strategy_chain
+    assert ml_calls == []
