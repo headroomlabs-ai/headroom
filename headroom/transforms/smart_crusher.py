@@ -961,8 +961,10 @@ class SmartCrusher(Transform):
                     "compacted": None,
                     "compaction_kind": None,
                 }
-            if self._restores_every_source_row(source, restored):
-                # Nothing is left offloaded: the input is the whole answer.
+            if not result.get("compacted") and self._restores_every_source_row(source, restored):
+                # Nothing is left offloaded: the input is the whole answer. A lossless
+                # result keeps every row in `items` and its table in `compacted`, so
+                # matching rows alone does not mean nothing was compressed.
                 return {
                     "items": original_items_json,
                     "ccr_hash": None,

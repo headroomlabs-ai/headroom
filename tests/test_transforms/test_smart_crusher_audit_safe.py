@@ -1062,3 +1062,30 @@ def test_constants_fit_follows_rusts_notion_of_a_constant_column() -> None:
     assert not fit({"owner": "y"}, rows("x", "x"))
     assert not fit({"owner": "x"}, [{"id": 0, "owner": "x"}, {"id": 1}])  # a missing key reads null
     assert not fit({"owner": "x"}, [1, "row"])  # no object row, nothing was factored
+
+
+def test_lossless_compacted_table_survives_when_every_row_is_kept() -> None:
+    """A lossless result keeps every row in `items` and its table in `compacted`.
+
+    Matching every source row then does not mean nothing was compressed, so
+    the audit-safe check must keep the compacted table instead of returning
+    a passthrough."""
+    from headroom.transforms.compaction_codec import expand_compacted, is_compacted
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    records = [
+        {"id": i, "owner": f"user{i % 5}", "score": i / 3, "active": i % 2 == 0} for i in range(40)
+    ]
+    items_json = json.dumps(records)
+
+    plain = SmartCrusher().crush_array_json(items_json)
+    assert is_compacted(plain.get("compacted") or "")
+
+    protected = SmartCrusher(
+        SmartCrusherConfig(audit_safe=True, protected_patterns=["user0"])
+    ).crush_array_json(items_json)
+
+    compacted = protected.get("compacted") or ""
+    assert is_compacted(compacted), protected.get("strategy_info")
+    assert expand_compacted(compacted) == records
+    assert protected.get("strategy_info") != "passthrough"
