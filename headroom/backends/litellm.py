@@ -1697,10 +1697,11 @@ class LiteLLMBackend(Backend):
             current_block_index = -1
             active_block_type: str | None = None  # only "text"; see _send_tools
             # Tool calls are buffered by upstream index and each is sent whole
-            # (content_block_start, its arguments, content_block_stop) once the
-            # calls are done: when text follows them or the stream ends. Upstream
-            # may interleave argument fragments across indices, so no tool block
-            # can be closed while another index is still streaming into it.
+            # (content_block_start, its arguments, content_block_stop) when the
+            # stream ends. Upstream may interleave argument fragments across
+            # indices, and text deltas may arrive between fragments of one call,
+            # so no tool block can be closed before the stream is over. Text is
+            # streamed live in its own block meanwhile; the tool blocks follow it.
             # Some streams (GPT-6 models through litellm's Responses bridge) send
             # the whole arguments on the opening chunk and then replay them as
             # deltas. While the deltas together are still a prefix of those
@@ -1708,7 +1709,6 @@ class LiteLLMBackend(Backend):
             # them is appended after them (only the part past them, for a
             # finished replay with more after it, such as trailing whitespace).
             pending_tools: dict[int, dict[str, Any]] = {}
-            sent_tools: set[int] = set()
 
             def _add_tool_fragment(call: dict[str, Any], fragment: str) -> None:
                 replayed = call["replayed"]
@@ -1777,7 +1777,6 @@ class LiteLLMBackend(Backend):
                             data={"type": "content_block_stop", "index": block_idx},
                         )
                     )
-                sent_tools.update(pending_tools)
                 pending_tools.clear()
                 active_block_type = None
                 return events
@@ -1944,10 +1943,6 @@ class LiteLLMBackend(Backend):
                 if hasattr(delta, "tool_calls") and delta.tool_calls:
                     for tc in delta.tool_calls:
                         idx = tc.index if tc.index is not None else 0
-                        if idx in sent_tools:
-                            # Its block is already closed; nothing may follow a
-                            # content_block_stop (a late replay of whole arguments).
-                            continue
                         function = tc.function
                         fragment = (function.arguments if function else None) or ""
                         call = pending_tools.get(idx)
@@ -1967,8 +1962,6 @@ class LiteLLMBackend(Backend):
 
                 # Handle text content in the delta
                 elif hasattr(delta, "content") and delta.content:
-                    for ev in _send_tools():
-                        yield ev
                     if active_block_type != "text":
                         # Close previous block if open
                         if active_block_type is not None:

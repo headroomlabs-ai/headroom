@@ -334,6 +334,50 @@ async def test_parallel_tool_calls_arrive_whole_and_framed(
     assert [json.loads(sent[i]) for i in started] == [{"city": "Paris"}, {"city": "Rome"}]
 
 
+@pytest.mark.asyncio
+async def test_text_between_tool_argument_fragments_keeps_the_call_whole() -> None:
+    # Tool index 0 opens with a prefix, a text delta arrives, then the rest of index 0.
+    def text_chunk(text: str) -> SimpleNamespace:
+        delta = SimpleNamespace(content=text, tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)])
+
+    async def chunks():
+        yield _tool_chunk(tool_call=_call('{"city":', opening=True))
+        yield text_chunk("Checking ")
+        yield text_chunk("the weather.")
+        yield _tool_chunk(tool_call=_call('"Paris"}', opening=False))
+        yield _tool_chunk(finish="tool_calls", usage=_usage())
+
+    backend = LiteLLMBackend(provider="openai")
+    body = {
+        "model": "gpt-6-luna",
+        "stream": True,
+        "tools": [_tool("get_weather")],
+        "messages": [USER_TURN],
+    }
+    with patch("headroom.backends.litellm.acompletion", AsyncMock(return_value=chunks())):
+        events = [e.data async for e in backend.stream_message(body, {})]
+
+    started: dict[int, str] = {}
+    closed: set[int] = set()
+    sent: dict[int, str] = {}
+    for event in events:
+        if event["type"] == "content_block_start":
+            assert event["index"] not in started
+            started[event["index"]] = event["content_block"]["type"]
+        elif event["type"] == "content_block_stop":
+            assert event["index"] in started and event["index"] not in closed
+            closed.add(event["index"])
+        elif event["type"] == "content_block_delta":
+            assert event["index"] in started and event["index"] not in closed
+            delta = event["delta"]
+            piece = delta["text"] if delta["type"] == "text_delta" else delta["partial_json"]
+            sent[event["index"]] = sent.get(event["index"], "") + piece
+    assert started == {0: "text", 1: "tool_use"} and closed == {0, 1}
+    assert sent[0] == "Checking the weather."
+    assert json.loads(sent[1]) == {"city": "Paris"}
+
+
 CLIENT_BUILTINS = [
     {"type": "bash_20250124", "name": "bash"},
     {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"},
