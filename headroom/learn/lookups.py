@@ -441,10 +441,28 @@ def _strip_heredocs(command: str) -> str:
                 delimiter = None
             continue
         out.append(line)
-        match = _HEREDOC.search(line)
-        if match:
-            delimiter = match.group(2)
+        delimiter = _heredoc_delimiter(line)
     return "\n".join(out)
+
+
+def _heredoc_delimiter(line: str) -> str | None:
+    """The delimiter of a heredoc this line opens; a quoted ``'<<EOF'`` opens none."""
+    single = double = escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and not single:
+            escaped = True
+        elif ch == "'" and not double:
+            single = not single
+        elif ch == '"' and not single:
+            double = not double
+        elif not (single or double) and line.startswith("<<", i) and not line.startswith("<<<", i):
+            if i == 0 or line[i - 1] != "<":
+                match = _HEREDOC.match(line, i)
+                if match:
+                    return match.group(2)
+    return None
 
 
 def _split_commands(command: str) -> list[tuple[str, bool]]:

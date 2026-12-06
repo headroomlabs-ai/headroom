@@ -77,6 +77,11 @@ def test_writes_and_edits_are_not_lookups():
     assert _bash("sed -i 's/a/b/' a.py") == []
     assert _bash("grep -n foo a.py > hits.txt") == []
     assert _bash("cat > gen.py <<'EOF'\ncat a.py\nEOF") == []
+    # A quoted `<<EOF` is a pattern, not a heredoc: the next line is still a command.
+    assert _bash("rg '<<EOF' src\ncat README.md") == [
+        ("search", '"<<EOF" in src'),
+        ("read", "README.md"),
+    ]
 
 
 def test_shell_searches_and_listings_are_keyed():
