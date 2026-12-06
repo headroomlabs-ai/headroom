@@ -238,14 +238,19 @@ def _with_system_baseline(items: Any, item: dict[str, Any], baseline: Any, syste
 
 
 def _write_responses_system(
-    body: dict[str, Any], item_key: str | None, item: dict[str, Any] | None, system: Any
+    body: dict[str, Any],
+    item_key: str | None,
+    item: dict[str, Any] | None,
+    system: Any,
+    *,
+    proxy_steering: bool,
 ) -> bool:
     """Put a turn hook's ``system`` back where it was read from, and say if it was.
 
     With ``item``, into that item of ``body[item_key]``, found again because a hook
     may have rebuilt or reordered the list; if it is gone nothing is written, so the
     model never gets two prompts. Otherwise into ``instructions``, keeping the output
-    shaper's block. ``None`` removes it: an item without content is rejected upstream.
+    shaper's block when ``proxy_steering`` says the proxy added it. ``None`` removes it: an item without content is rejected upstream.
     """
     if item is not None:
         items = body.get(item_key) if item_key else None
@@ -259,7 +264,7 @@ def _write_responses_system(
             return True
         logger.warning("turn hook rewrote a system prompt whose input item is gone; not sent")
         return False
-    _client, steering = _split_steering(body.get("instructions"))
+    steering = _split_steering(body.get("instructions"))[1] if proxy_steering else None
     if steering is not None:
         body["instructions"] = steering if system is None else f"{system}\n\n{steering}"
     elif system is None:
@@ -3276,6 +3281,7 @@ class OpenAIHandlerMixin:
         deadline_started_at: float | None = None,
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        proxy_steering: bool = False,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int]:
         """Compress an OpenAI Responses payload through the shared router.
 
@@ -3283,6 +3289,9 @@ class OpenAIHandlerMixin:
         function is envelope-agnostic: it extracts Responses text slots into
         provider-neutral compression units, lets ContentRouter choose the
         compressor, then splices accepted replacements back into the payload.
+
+        ``proxy_steering``: the output shaper wrote the steering block at the
+        tail of ``instructions``; without it, any such block is the client's.
         """
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
@@ -3472,7 +3481,9 @@ class OpenAIHandlerMixin:
             # Steering the shaper appended is not the client's either: the hook
             # sees and is measured against the client's part, and the block is
             # kept on write (_write_responses_system).
-            _instructions, _ = _split_steering(working.get("instructions"))
+            _instructions = working.get("instructions")
+            if proxy_steering:
+                _instructions = _split_steering(_instructions)[0]
             _system_in_item = _system_item is not None and not _instructions
             if _system_in_item:
                 _system_before = copy.deepcopy(_system_item.get("content"))
@@ -3551,6 +3562,7 @@ class OpenAIHandlerMixin:
                     _msg_key,
                     _system_item if _system_in_item else None,
                     _req_ctx.system,
+                    proxy_steering=proxy_steering,
                 )
                 _sys_before = count_system_tokens(_req_ctx.count_messages, _system_before)
                 _sys_after = count_system_tokens(_req_ctx.count_messages, _req_ctx.system)
@@ -3715,6 +3727,7 @@ class OpenAIHandlerMixin:
             # first frame, WS subsequent frames). Runs inside the executor
             # closure so the extra payload serialization stays off the event
             # loop.
+            _instructions_before = payload.get("instructions")
             shape_labels, shape_mutated = _shape_openai_responses_payload(
                 payload,
                 model=model,
@@ -3735,6 +3748,8 @@ class OpenAIHandlerMixin:
                 compression_kwargs["conversation"] = conversation
             if tool_names_by_call_id:
                 compression_kwargs["tool_names_by_call_id"] = tool_names_by_call_id
+            if payload.get("instructions") != _instructions_before:
+                compression_kwargs["proxy_steering"] = True
             while True:
                 try:
                     result = self._compress_openai_responses_payload(
@@ -3752,6 +3767,7 @@ class OpenAIHandlerMixin:
                                 "timing",
                                 "deadline_started_at",
                                 "conversation",
+                                "proxy_steering",
                             )
                             if f"unexpected keyword argument '{name}'" in str(exc)
                             and name in compression_kwargs

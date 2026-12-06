@@ -464,7 +464,9 @@ def test_responses_hook_rewrites_a_leading_developer_item() -> None:
     assert tokens_saved == 0
 
 
-def _run_system_hook(hook: Any, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _run_system_hook(
+    hook: Any, payload: dict[str, Any], *, proxy_steering: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
     from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
 
     class Hook:
@@ -477,7 +479,11 @@ def _run_system_hook(hook: Any, payload: dict[str, Any]) -> tuple[dict[str, Any]
     register_turn_hook(Hook())
     try:
         working, *_ = handler._compress_openai_responses_payload(
-            payload, model="gpt-5.5", request_id="hr_test", savings_tags=tags
+            payload,
+            model="gpt-5.5",
+            request_id="hr_test",
+            savings_tags=tags,
+            proxy_steering=proxy_steering,
         )
     finally:
         clear_turn_hooks()
@@ -555,6 +561,7 @@ def test_steering_only_instructions_and_a_continuation_s_note_are_not_the_prompt
     _run_system_hook(
         look,
         {"model": "gpt-5.5", "instructions": _STEERING, "input": [item, user]},
+        proxy_steering=True,
     )
     _run_system_hook(look, {"model": "gpt-5.5", "previous_response_id": "r", "input": [item, user]})
     assert seen == ["the real prompt", None]
@@ -574,9 +581,9 @@ def test_a_hook_replacing_steering_only_instructions_keeps_the_steering() -> Non
         "instructions": steering,
         "input": [{"role": "user", "content": "hi"}],
     }
-    replaced, _ = _run_system_hook(replace, copy.deepcopy(payload))
+    replaced, _ = _run_system_hook(replace, copy.deepcopy(payload), proxy_steering=True)
     assert replaced["instructions"] == f"be concise\n\n{steering}"
-    cleared, _ = _run_system_hook(clear, copy.deepcopy(payload))
+    cleared, _ = _run_system_hook(clear, copy.deepcopy(payload), proxy_steering=True)
     assert cleared["instructions"] == steering
 
 
@@ -658,7 +665,9 @@ def test_a_client_prompt_that_only_looks_like_ours_reaches_hooks() -> None:
     assert seen == [prompt]
 
 
-def _responses_headline(hook: Any, payload: dict[str, Any]) -> tuple[int, int, dict[str, Any]]:
+def _responses_headline(
+    hook: Any, payload: dict[str, Any], *, proxy_steering: bool = False
+) -> tuple[int, int, dict[str, Any]]:
     """Run ``hook`` on the Responses path: the headline, the hook's ledger total
     and the outbound payload."""
     from headroom.proxy.savings_attribution import from_tags
@@ -675,7 +684,11 @@ def _responses_headline(hook: Any, payload: dict[str, Any]) -> tuple[int, int, d
     register_turn_hook(Hook())
     try:
         working, _modified, tokens_saved, *_ = handler._compress_openai_responses_payload(
-            payload, model="gpt-5.5", request_id="hr_test", savings_tags=tags
+            payload,
+            model="gpt-5.5",
+            request_id="hr_test",
+            savings_tags=tags,
+            proxy_steering=proxy_steering,
         )
     finally:
         clear_turn_hooks()
@@ -710,12 +723,39 @@ def test_steering_appended_to_client_instructions_is_not_the_hooks_to_remove(
             "instructions": shaped,
             "input": [{"role": "user", "content": "hi"}],
         },
+        proxy_steering=True,
     )
 
     assert seen == ["Keep citations."]
     assert working["instructions"] == f"{hook_system}\n\n{steering_text(2)}"
     cut = len("Keep citations.".split()) - len(hook_system.split())
     assert (headline, ledger) == (cut, cut)
+
+
+def test_a_client_authored_steering_block_is_the_hooks_to_replace() -> None:
+    # Shaping is off, so a block at the tail of the instructions is the
+    # client's own text: the hook sees all of it, and its replacement is
+    # forwarded whole, with no block reattached.
+    from headroom.proxy.output_verbosity_policy import steering_text
+
+    client = f"Keep citations.\n\n{steering_text(2)}"
+    seen: list[Any] = []
+
+    def hook(ctx: Any) -> None:
+        seen.append(ctx.system)
+        ctx.system = "Cite."
+
+    _headline, _ledger, working = _responses_headline(
+        hook,
+        {
+            "model": "gpt-5.5",
+            "instructions": client,
+            "input": [{"role": "user", "content": "hi"}],
+        },
+    )
+
+    assert seen == [client]
+    assert working["instructions"] == "Cite."
 
 
 @pytest.mark.parametrize("added_words", [600, 5])
