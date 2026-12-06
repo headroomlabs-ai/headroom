@@ -136,6 +136,33 @@ class TestClaudeCodeWriter:
         assert "- New map\n- Docs in `docs/`" in content
         assert "### Paths" in content and "### paths" in content
 
+    def test_a_split_heading_replaces_the_section_in_an_explicit_target(self, tmp_path):
+        from headroom.learn.analyzer import _parse_llm_response
+
+        proj = _project(tmp_path)
+        custom = proj.project_path / "custom.md"
+        custom.write_text(
+            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Environment\n"
+            f"- OLD\n\n{_MARKER_END}\n"
+        )
+        writer = ClaudeCodeWriter()
+        writer.set_context_target("custom.md")
+        recs = _parse_llm_response(
+            {
+                "context_file_rules": [
+                    {"section": "environment", "content": "- NEW1"},
+                    {"section": "Environment", "content": "- NEW2"},
+                ]
+            }
+        )
+
+        writer.write(recs, proj, dry_run=False)
+
+        content = custom.read_text()
+        assert "OLD" not in content
+        assert content.count("### Environment") == 1 and "### environment" not in content
+        assert "- NEW1\n- NEW2" in content
+
     def test_unmerged_sections_still_match_saved_headings_exactly(self, tmp_path):
         """A case-variant heading from one entry (or the proxy learner) is a new section."""
         proj = _project(tmp_path)
