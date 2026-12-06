@@ -157,6 +157,34 @@ def test_a_windows_read_shares_its_key_with_a_relative_one():
 def test_rg_files_is_a_listing():
     assert _bash("rg --files") == [("list", ".")]
     assert _bash("rg --files src tests") == [("list", "src"), ("list", "tests")]
+    assert _bash("rg --files --sort path") == [("list", ".")]
+
+
+def test_windows_paths_compare_without_case_and_a_drive_root_is_outside():
+    roots = (Path("C:/repo"),)
+    read = _call("Read", 0, file_path="c:\\Repo\\src\\app.py")
+
+    assert lookup_keys(read, roots) == [("read", "src/app.py")]
+    assert lookup_keys(_call("Read", 1, file_path="C:\\notes.md"), roots) == []
+
+    def ran_in(cwd: str, n: int) -> SessionData:
+        session = _session(f"s{n}", _call("Bash", n, command="cat README.md"))
+        session.cwd = cwd
+        return session
+
+    assert detect_repeated_lookups([ran_in("C:\\", n) for n in range(3)], roots) == []
+    [lookup] = detect_repeated_lookups([ran_in("c:\\REPO", n) for n in range(3)], roots)
+    assert (lookup.target, lookup.sessions) == ("README.md", 3)
+
+
+def test_a_codex_call_runs_in_its_own_workdir():
+    # The rollout says the session started in /repo/sub; this call ran in /repo.
+    call = _call("Bash", 0, command="cat README.md", workdir="/repo")
+    assert lookup_keys(call, (ROOT,), "sub") == [("read", "README.md")]
+    assert lookup_keys(_call("Bash", 1, command="cat a.py", workdir="lib"), (ROOT,), "sub") == [
+        ("read", "sub/lib/a.py")
+    ]
+    assert lookup_keys(_call("Bash", 2, command="cat a.py", workdir="/elsewhere"), (ROOT,)) == []
 
 
 def test_sessions_that_ran_outside_the_project_do_not_count():

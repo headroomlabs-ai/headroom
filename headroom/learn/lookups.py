@@ -65,7 +65,7 @@ _VALUE_FLAGS: dict[str, frozenset[str]] = {
             *("-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "-M", "-r", "-d", "-j", "-E"),
             *("--regexp", "--file", "--max-count", "--context", "--after-context"),
             *("--before-context", "--glob", "--iglob", "--type", "--type-not", "--replace"),
-            *("--max-depth", "--max-columns", "--threads", "--encoding"),
+            *("--max-depth", "--max-columns", "--threads", "--encoding", "--sort", "--sortr"),
         }
     ),
     "sed": frozenset({"-e", "-f", "--expression", "--file"}),
@@ -122,7 +122,12 @@ def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = (), cwd: str = "") -> li
     keys: list[tuple[str, str]] = []
     if name in ("bash", "shell"):
         command = data.get("command")
-        keys = _shell_lookups(command, roots, cwd) if isinstance(command, str) else []
+        workdir = data.get("workdir")  # Codex runs a call in its own directory
+        start: str | None = cwd
+        if isinstance(workdir, str) and workdir:
+            start = _project_path(workdir, roots, cwd)
+            start = "" if start == "." else start
+        keys = _shell_lookups(command, roots, start) if isinstance(command, str) else []
     elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
         keys = [("read", p) for p in _paths([str(path)], roots, cwd)] if path else []
@@ -323,7 +328,7 @@ def _paths(paths: list[str], roots: tuple[Path, ...], cwd: str | None) -> list[s
 def _project_path(path: str, roots: tuple[Path, ...], cwd: str | None) -> str | None:
     """``path`` relative to the deepest root holding it, or None if no root does."""
     if _WINDOWS_ABSOLUTE.match(path):
-        path = path.replace("\\", "/")
+        return _windows_relative(path.replace("\\", "/"), roots)
     if not _is_absolute(path):
         if cwd is None:
             return None
@@ -332,6 +337,25 @@ def _project_path(path: str, roots: tuple[Path, ...], cwd: str | None) -> str | 
     if _is_absolute(path) or path == ".." or path.startswith("../"):
         return None
     return path
+
+
+def _windows_relative(path: str, roots: tuple[Path, ...]) -> str | None:
+    """A Windows ``path`` (forward slashes) relative to the deepest root holding it.
+
+    Windows paths compare without case (``c:/Repo`` is in ``C:/repo``), and a
+    drive root (``C:/``) stays a root rather than becoming a relative ``C:``.
+    """
+    norm = posixpath.normpath(path)
+    if norm.endswith(":"):
+        norm += "/"
+    folded = norm.casefold()
+    for root in sorted(roots, key=lambda r: len(r.parts), reverse=True):
+        base = posixpath.normpath(root.as_posix()).casefold().rstrip("/")
+        if folded == base:
+            return "."
+        if folded.startswith(base + "/"):
+            return norm[len(base) + 1 :]
+    return None
 
 
 def _is_absolute(path: str) -> bool:
