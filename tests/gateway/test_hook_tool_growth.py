@@ -275,3 +275,69 @@ def test_steering_beyond_the_system_cut_comes_off_the_tool_saving(
     assert headline_tokens_saved(outcome.tokens_saved, outcome.tags) == expected
     assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
     assert trimmed < original
+
+
+class _TrimSystemGrowMessagesDropTools:
+    name = savings_source = "trim_grow"
+    stream_safe = True
+
+    def __init__(self, repeat: int) -> None:
+        self.repeat = repeat
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.system = [{**block, "text": "Use the house style."} for block in ctx.system]
+        ctx.messages = [*ctx.messages, {"role": "user", "content": "steer. " * self.repeat}]
+        ctx.tools = []
+
+
+def test_steering_after_message_growth_settles_the_signed_delta_once(
+    make_headroom_client, outcome_spy, monkeypatch
+) -> None:
+    """A hook removes tools, cuts the system prompt and adds message text that
+    spends most of the tool saving; steering then exceeds what is left. The
+    headline is the whole signed delta, so the spent tool credit is not
+    reused to shield the system cut from the steering."""
+    from headroom.proxy.tool_schema_savings_policy import headline_tokens_saved
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    monkeypatch.delenv("HEADROOM_VERBOSITY_LEVEL", raising=False)
+    tok = get_tokenizer("claude-sonnet-4-5")
+    before = [{"role": "user", "content": "hi"}]
+    removed = tok.count_text(json.dumps([_ADDED_TOOL], default=str))
+    repeat = 1
+    while True:
+        added = [*before, {"role": "user", "content": "steer. " * (repeat + 1)}]
+        if tok.count_messages(added) - tok.count_messages(before) >= removed - 10:
+            break
+        repeat += 1
+    growth = tok.count_messages(
+        [*before, {"role": "user", "content": "steer. " * repeat}]
+    ) - tok.count_messages(before)
+    register_turn_hook(_TrimSystemGrowMessagesDropTools(repeat))
+    client = make_headroom_client(optimize=False)
+    outcomes = outcome_spy(client)
+    system = [{"type": "text", "text": _STYLE}]
+    body = {
+        "model": "claude-sonnet-4-5",
+        "system": system,
+        "tools": [dict(_ADDED_TOOL)],
+        "messages": before,
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    resp = compress(client, body)
+    assert resp.status_code == 200, resp.text
+    out = resp.json()
+    forwarded = out["body"]["system"]
+    assert len(forwarded) > 1, "the steering block was not appended"
+    original = tok.count_messages([{"role": "system", "content": system}])
+    sent = tok.count_messages([{"role": "system", "content": forwarded}])
+    trimmed = tok.count_messages([{"role": "system", "content": forwarded[:1]}])
+    steering = sent - trimmed
+    assert 0 < removed - growth < steering, "steering must exceed the unspent tool saving"
+    expected = removed + original - sent - growth
+    assert expected > 0
+    outcome = outcomes[-1]
+    assert headline_tokens_saved(outcome.tokens_saved, outcome.tags) == expected
+    assert out["tokens_saved"] + out["tool_tokens_saved"] == expected

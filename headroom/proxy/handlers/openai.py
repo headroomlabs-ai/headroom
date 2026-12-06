@@ -12204,9 +12204,6 @@ class OpenAIHandlerMixin:
                 if not _after_counts_hook[0]:
                     tokens_after += max(0, int(getattr(_turn, "message_growth_tokens", 0) or 0))
                 _hook_tool_saved = int(getattr(_turn, "hook_tool_saved_tokens", 0) or 0)
-            tokens_saved = net_hook_tool_saving(
-                tokens_before - tokens_after, tags, _hook_tool_saved
-            )
             latency_ms = (time.time() - start_time) * 1000
             _transforms_applied = list(result.transforms_applied or ())
             # The claimed turn adds its labels and response fields BEFORE the
@@ -12223,14 +12220,15 @@ class OpenAIHandlerMixin:
                 _transforms_applied = list(_finished.transforms)
                 if _finished.messages is not None:
                     final_messages = _finished.messages
-                if _finished.proxy_cost_tokens:
-                    # Added after the saving was settled: net it the same way.
-                    tokens_saved = net_hook_tool_saving(
-                        tokens_saved - _finished.proxy_cost_tokens,
-                        tags,
-                        _hook_tool_saved,
-                        proxy_cost=_finished.proxy_cost_tokens,
-                    )
+            # Settle once, after finish: the signed delta less what the proxy
+            # added (steering), so no tool credit is spent twice.
+            _proxy_cost = _finished.proxy_cost_tokens if _finished is not None else 0
+            tokens_saved = net_hook_tool_saving(
+                tokens_before - tokens_after - _proxy_cost,
+                tags,
+                _hook_tool_saved,
+                proxy_cost=_proxy_cost,
+            )
             _outcome = RequestOutcome(
                 request_id=(
                     await self._next_request_id()
