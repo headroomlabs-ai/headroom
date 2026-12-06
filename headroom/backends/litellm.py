@@ -1695,38 +1695,92 @@ class LiteLLMBackend(Backend):
             response = await acompletion(**kwargs)
             output_tokens = 0
             current_block_index = -1
-            active_block_type: str | None = None  # "text" or "tool_use"
-            tool_block_map: dict[int, int] = {}  # litellm tc.index → SSE block index
-            # Arguments that arrived whole on a tool call's opening chunk, by SSE
-            # block index. Some streams (GPT-6 models through litellm's Responses
-            # bridge) send the full arguments there and then the same arguments
-            # again as deltas; forwarding both gives the client the JSON twice.
-            # Later deltas count as a replay only while together they are still
-            # a prefix of the held arguments (``replayed``). The held arguments
-            # are sent once: when the replay completes, when a delta departs from
-            # them (followed by what came after), or when the block closes. A
-            # block can close (the next tool opens) before its replay arrives;
-            # anything for a block after its content_block_stop is dropped.
-            held_arguments: dict[int, str] = {}
-            replayed: dict[int, str] = {}
+            active_block_type: str | None = None  # only "text"; see _send_tools
+            # Tool calls are buffered by upstream index and each is sent whole
+            # (content_block_start, its arguments, content_block_stop) once the
+            # calls are done: when text follows them or the stream ends. Upstream
+            # may interleave argument fragments across indices, so no tool block
+            # can be closed while another index is still streaming into it.
+            # Some streams (GPT-6 models through litellm's Responses bridge) send
+            # the whole arguments on the opening chunk and then replay them as
+            # deltas. While the deltas together are still a prefix of those
+            # arguments (``replayed``) they are dropped; a delta that departs from
+            # them is appended after them (only the part past them, for a
+            # finished replay with more after it, such as trailing whitespace).
+            pending_tools: dict[int, dict[str, Any]] = {}
+            sent_tools: set[int] = set()
 
-            def _release_held(block_idx: int) -> list[StreamEvent]:
-                nonlocal output_tokens
-                replayed.pop(block_idx, None)
-                arguments = held_arguments.pop(block_idx, None)
-                if arguments is None:
+            def _add_tool_fragment(call: dict[str, Any], fragment: str) -> None:
+                replayed = call["replayed"]
+                if replayed is None:
+                    call["arguments"] += fragment
+                    return
+                held = call["arguments"]
+                so_far = replayed + fragment
+                if held.startswith(so_far):
+                    call["replayed"] = so_far
+                    return
+                call["replayed"] = None
+                call["arguments"] = held + (
+                    so_far[len(held) :] if so_far.startswith(held) else so_far
+                )
+
+            def _send_tools() -> list[StreamEvent]:
+                nonlocal current_block_index, active_block_type, output_tokens
+                if not pending_tools:
                     return []
-                output_tokens += 1
-                return [
-                    StreamEvent(
-                        event_type="content_block_delta",
-                        data={
-                            "type": "content_block_delta",
-                            "index": block_idx,
-                            "delta": {"type": "input_json_delta", "partial_json": arguments},
-                        },
+                events: list[StreamEvent] = []
+                if active_block_type is not None:
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_stop",
+                            data={"type": "content_block_stop", "index": current_block_index},
+                        )
                     )
-                ]
+                for tool_index in sorted(pending_tools):
+                    call = pending_tools[tool_index]
+                    current_block_index += 1
+                    block_idx = current_block_index
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_start",
+                            data={
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": call["id"] or f"toolu_{uuid.uuid4().hex[:24]}",
+                                    "name": call["name"],
+                                    "input": {},
+                                },
+                            },
+                        )
+                    )
+                    if call["arguments"]:
+                        output_tokens += 1
+                        events.append(
+                            StreamEvent(
+                                event_type="content_block_delta",
+                                data={
+                                    "type": "content_block_delta",
+                                    "index": block_idx,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": call["arguments"],
+                                    },
+                                },
+                            )
+                        )
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_stop",
+                            data={"type": "content_block_stop", "index": block_idx},
+                        )
+                    )
+                sent_tools.update(pending_tools)
+                pending_tools.clear()
+                active_block_type = None
+                return events
 
             stop_reason = "end_turn"
             # Populated from the final usage chunk (stream_options.include_usage=True
@@ -1886,91 +1940,38 @@ class LiteLLMBackend(Backend):
                     for ev in _flush_thinking():
                         yield ev
 
-                # Handle tool_calls in the delta
+                # Handle tool_calls in the delta (buffered; see _send_tools)
                 if hasattr(delta, "tool_calls") and delta.tool_calls:
                     for tc in delta.tool_calls:
                         idx = tc.index if tc.index is not None else 0
-                        opening = idx not in tool_block_map
-                        if opening:
-                            # Close previous block if open
-                            if active_block_type is not None:
-                                for ev in _release_held(current_block_index):
-                                    yield ev
-                                yield StreamEvent(
-                                    event_type="content_block_stop",
-                                    data={
-                                        "type": "content_block_stop",
-                                        "index": current_block_index,
-                                    },
-                                )
-                            # Open a new tool_use block
-                            current_block_index += 1
-                            tool_block_map[idx] = current_block_index
-                            active_block_type = "tool_use"
+                        if idx in sent_tools:
+                            # Its block is already closed; nothing may follow a
+                            # content_block_stop (a late replay of whole arguments).
+                            continue
+                        function = tc.function
+                        fragment = (function.arguments if function else None) or ""
+                        call = pending_tools.get(idx)
+                        if call is None:
                             content_started = True
-                            tool_id = tc.id or f"toolu_{uuid.uuid4().hex[:24]}"
-                            tool_name = tc.function.name if tc.function and tc.function.name else ""
-                            yield StreamEvent(
-                                event_type="content_block_start",
-                                data={
-                                    "type": "content_block_start",
-                                    "index": current_block_index,
-                                    "content_block": {
-                                        "type": "tool_use",
-                                        "id": tool_id,
-                                        "name": tool_name,
-                                        "input": {},
-                                    },
-                                },
-                            )
-
-                        # Emit argument deltas
-                        if tc.function and tc.function.arguments:
-                            block_idx = tool_block_map[idx]
-                            if block_idx != current_block_index:
-                                # Already closed: a delta after content_block_stop
-                                # is invalid, and its arguments were sent on close.
-                                continue
-                            arguments = tc.function.arguments
-                            if opening and _is_complete_json(arguments):
-                                held_arguments[block_idx] = arguments
-                                continue
-                            held = held_arguments.get(block_idx)
-                            if held is not None:
-                                so_far = replayed.get(block_idx, "") + arguments
-                                if held.startswith(so_far):
-                                    replayed[block_idx] = so_far
-                                    if so_far == held:
-                                        for ev in _release_held(block_idx):
-                                            yield ev
-                                    continue
-                                del held_arguments[block_idx]
-                                replayed.pop(block_idx, None)
-                                # A finished replay with more after it (e.g. trailing
-                                # whitespace): the held arguments, then only the rest.
-                                # Not a replay: the held arguments, then what followed.
-                                rest = so_far[len(held) :] if so_far.startswith(held) else so_far
-                                arguments = held + rest
-                            yield StreamEvent(
-                                event_type="content_block_delta",
-                                data={
-                                    "type": "content_block_delta",
-                                    "index": block_idx,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": arguments,
-                                    },
-                                },
-                            )
-                            output_tokens += 1
+                            pending_tools[idx] = {
+                                "id": tc.id,
+                                "name": (function.name if function else None) or "",
+                                "arguments": fragment,
+                                "replayed": "" if _is_complete_json(fragment) else None,
+                            }
+                            continue
+                        call["id"] = call["id"] or tc.id
+                        call["name"] = call["name"] or (function.name if function else None) or ""
+                        if fragment:
+                            _add_tool_fragment(call, fragment)
 
                 # Handle text content in the delta
                 elif hasattr(delta, "content") and delta.content:
+                    for ev in _send_tools():
+                        yield ev
                     if active_block_type != "text":
                         # Close previous block if open
                         if active_block_type is not None:
-                            for ev in _release_held(current_block_index):
-                                yield ev
                             yield StreamEvent(
                                 event_type="content_block_stop",
                                 data={
@@ -2007,10 +2008,11 @@ class LiteLLMBackend(Backend):
                 for ev in _flush_thinking():
                     yield ev
 
+            for ev in _send_tools():
+                yield ev
+
             # Close the last open block
             if active_block_type is not None:
-                for ev in _release_held(current_block_index):
-                    yield ev
                 yield StreamEvent(
                     event_type="content_block_stop",
                     data={"type": "content_block_stop", "index": current_block_index},

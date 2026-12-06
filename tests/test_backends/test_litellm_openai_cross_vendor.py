@@ -202,7 +202,6 @@ async def test_streamed_tool_call_arrives_as_anthropic_events() -> None:
         "message_start",
         "content_block_start",
         "content_block_delta",
-        "content_block_delta",
         "content_block_stop",
         "message_delta",
         "message_stop",
@@ -213,9 +212,9 @@ async def test_streamed_tool_call_arrives_as_anthropic_events() -> None:
         "name": "get_weather",
         "input": {},
     }
-    assert "".join(e["delta"]["partial_json"] for e in events[2:4]) == '{"city": "Paris"}'
-    assert events[5]["delta"]["stop_reason"] == "tool_use"
-    assert events[5]["usage"] == {"output_tokens": 7, "input_tokens": 20}
+    assert events[2]["delta"]["partial_json"] == '{"city": "Paris"}'
+    assert events[4]["delta"]["stop_reason"] == "tool_use"
+    assert events[4]["usage"] == {"output_tokens": 7, "input_tokens": 20}
 
 
 def _tool_chunk(*, tool_call: Any = None, finish: str | None = None, usage: Any = None):
@@ -277,25 +276,35 @@ async def test_streamed_tool_arguments_reach_the_client_once(
     assert all(e["type"] != "content_block_delta" for e in events[stop:])
 
 
+PARIS = '{"city":"Paris"}'
+ROME = '{"city":"Rome"}'
+
+
 @pytest.mark.parametrize(
-    "late_replay",
+    "calls",
     [
-        '{"city":"Paris"}',
-        # A complete replay with trailing whitespace: still nothing after the stop.
-        '{"city":"Paris"} ',
+        # Interleaved partial openings: index 0 opens with a prefix, index 1
+        # opens, and only then does the rest of index 0 arrive.
+        [(0, '{"city":', True), (1, ROME, True), (0, '"Paris"}', False)],
+        [
+            (0, '{"city":', True),
+            (1, '{"city":', True),
+            (0, '"Paris"}', False),
+            (1, '"Rome"}', False),
+        ],
+        # Two calls open with whole arguments before either replay arrives.
+        [(0, PARIS, True), (1, ROME, True), (0, PARIS, False), (1, ROME, False)],
+        # The late complete replay has trailing whitespace.
+        [(0, PARIS, True), (1, ROME, True), (0, PARIS + " ", False), (1, ROME, False)],
     ],
 )
 @pytest.mark.asyncio
-async def test_a_replay_that_arrives_after_the_next_tool_opens_is_not_sent_again(
-    late_replay: str,
+async def test_parallel_tool_calls_arrive_whole_and_framed(
+    calls: list[tuple[int, str, bool]],
 ) -> None:
-    # Two calls open with whole arguments before either replay arrives: the first
-    # block closes when the second opens, so its replay must not reach the client.
     async def chunks():
-        yield _tool_chunk(tool_call=_call('{"city":"Paris"}', opening=True, index=0))
-        yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=True, index=1))
-        yield _tool_chunk(tool_call=_call(late_replay, opening=False, index=0))
-        yield _tool_chunk(tool_call=_call('{"city":"Rome"}', opening=False, index=1))
+        for index, arguments, opening in calls:
+            yield _tool_chunk(tool_call=_call(arguments, opening=opening, index=index))
         yield _tool_chunk(finish="tool_calls", usage=_usage())
 
     backend = LiteLLMBackend(provider="openai")
@@ -308,15 +317,21 @@ async def test_a_replay_that_arrives_after_the_next_tool_opens_is_not_sent_again
     with patch("headroom.backends.litellm.acompletion", AsyncMock(return_value=chunks())):
         events = [e.data async for e in backend.stream_message(body, {})]
 
+    started: list[int] = []
     closed: set[int] = set()
     sent: dict[int, str] = {}
     for event in events:
-        if event["type"] == "content_block_stop":
+        if event["type"] == "content_block_start":
+            assert event["index"] not in started
+            started.append(event["index"])
+        elif event["type"] == "content_block_stop":
+            assert event["index"] in started and event["index"] not in closed
             closed.add(event["index"])
         elif event["type"] == "content_block_delta":
-            assert event["index"] not in closed
+            assert event["index"] in started and event["index"] not in closed
             sent[event["index"]] = sent.get(event["index"], "") + event["delta"]["partial_json"]
-    assert [json.loads(args) for args in sent.values()] == [{"city": "Paris"}, {"city": "Rome"}]
+    assert started == [0, 1] and closed == {0, 1}
+    assert [json.loads(sent[i]) for i in started] == [{"city": "Paris"}, {"city": "Rome"}]
 
 
 CLIENT_BUILTINS = [
