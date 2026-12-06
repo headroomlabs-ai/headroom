@@ -112,7 +112,7 @@ class _FenceTracker:
         stripped = rest.lstrip(" ")
         lead = len(rest) - len(stripped)
         delimiter = stripped[:3] in ("```", "~~~") and (
-            lead <= 3 or (self.lenient and fence is not None and self.loose)
+            lead <= 3 or bool(self.lenient and fence is not None and self.loose)
         )
         if delimiter:
             n = len(stripped) - len(stripped.lstrip(stripped[0]))
