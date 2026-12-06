@@ -752,30 +752,12 @@ def _foreign_listener(port: int) -> bool:
     payload that ``_is_headroom_health`` recognizes proves Headroom identity —
     generic JSON such as ``{"status": "ok"}`` does not. A listener without it
     must never be reused, restarted, or trusted as a live wrapped session.
-
-    ``/health`` can be slow: older proxies await an upstream probe before
-    answering it. A ``/health`` that times out is not evidence of a foreign
-    service, so the cheap ``/livez`` identity is checked first.
     """
     if not _check_proxy(port):
-        return False
-    if _livez_identifies_headroom(port):
         return False
     if _is_headroom_health(_query_proxy_health(port)):
         return False
     return _query_proxy_config(port) is None
-
-
-def _livez_identifies_headroom(port: int) -> bool:
-    """True when ``/livez`` on ``port`` identifies a Headroom proxy.
-
-    ``/livez`` answers from the event loop alone (no upstream probe), so it
-    stays fast while ``/health`` may not. The Rust proxy has no ``/livez``;
-    callers keep ``/health`` as the fallback identity check.
-    """
-    from headroom.cli.port_discovery import probe_headroom_proxy
-
-    return probe_headroom_proxy(port)
 
 
 def _port_bind_error(port: int) -> OSError | None:
@@ -5532,14 +5514,10 @@ def _ensure_proxy_unlocked(
             proxy_listener
             and running_config is None
             and not helpers._is_headroom_health(health_payload)
-            and not helpers._livez_identifies_headroom(port)
         ):
-            # TCP accepted, but neither /health nor /livez identified a
-            # Headroom proxy — a foreign service is squatting the port. (A
-            # Headroom proxy whose /health timed out answers /livez and is
-            # handled below as config-unavailable, not as foreign.) Fall
-            # through to the port search below instead of reusing (or
-            # "version-restarting") it.
+            # TCP accepted, but /health did not identify a Headroom proxy — a
+            # foreign service is squatting the port. Fall through to the port
+            # search below instead of reusing (or "version-restarting") it.
             click.echo(
                 f"  Port {port} is in use by a non-Headroom service; selecting another port..."
             )
