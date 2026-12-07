@@ -75,9 +75,11 @@ _YAML_OPEN_QUOTE_RE = re.compile(
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 # A block mapping entry (`key:` / `- key: value`). In block context a plain
 # scalar cannot hold `: ` or end in `:`, so such a line starts a new node.
+# A ` #` ends the key: `b  # c: x` is the text `b` and a comment.
 # Possessive repeats keep a colon-free line linear (no backtracking).
 _YAML_ENTRY_RE = re.compile(
-    r"""^[ ]*(?:-[ \t]+)*+(?:[^\s#'"][^:]*+|"[^"]*"[ \t]*|'[^']*'[ \t]*):(?:[ \t]|$)"""
+    r"""^[ ]*(?:-[ \t]+)*+(?:[^\s#'"](?:[^:\s]++|[ \t]++(?!#))*+|"[^"]*"[ \t]*|'[^']*'[ \t]*)"""
+    r""":(?:[ \t]|$)"""
 )
 _YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
 
@@ -100,8 +102,9 @@ def _yaml_quote_end(line: str, start: int) -> int | None:
     return None
 
 
-def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
-    """Flow depth after ``line``, and whether a node may start where it ends.
+def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bool]:
+    """Flow depth after ``line``, whether a node may start where it ends, and
+    whether a quote inside a flow collection was read as plain text.
 
     One forward pass. A quote or a ``[`` / ``{`` only starts something where
     a node can start: line start in block context, after ``[ { ,`` in a flow
@@ -111,9 +114,9 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
     """
     if depth == 0:
         if not _YAML_FLOW_CHAR_RE.search(line):
-            return 0, True
+            return 0, True, False
         at_node = True  # block context: each line may start a node
-    after_quote = False
+    after_quote = plain_quote = False
     i = 0
     while i < len(line):
         ch = line[i]
@@ -121,7 +124,8 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
         if ch in " \t":
             i += 1
             continue
-        if ch == "#" and (i == 0 or line[i - 1] in " \t"):
+        # A comment follows whitespace, or a flow indicator inside a collection.
+        if ch == "#" and (i == 0 or line[i - 1] in " \t" or depth > 0 and line[i - 1] in ",[]{}"):
             break
         if ch in "\"'" and at_node:
             end = _yaml_quote_end(line, i)
@@ -130,6 +134,8 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
             i = end + 1
             at_node, after_quote = False, True
             continue
+        if ch in "\"'" and depth > 0:
+            plain_quote = True
         if ch in "[{" and (at_node or depth > 0):
             depth, at_node = depth + 1, True
         elif ch in "]}" and depth > 0:
@@ -148,7 +154,14 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
             at_node = False  # plain scalar text
         after_quote = False
         i += 1
-    return depth, at_node
+    return depth, at_node, plain_quote
+
+
+def _yaml_raw_flow_delta(line: str) -> int:
+    """Flow brackets opened minus closed, counting every bracket character."""
+    if not _YAML_FLOW_CHAR_RE.search(line):
+        return 0
+    return line.count("[") + line.count("{") - line.count("]") - line.count("}")
 
 
 def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
@@ -159,13 +172,17 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     dropping it folds the value to ``"a b"``. A line that carries an inline
     value (``key: v``, ``- v``) may continue on any later line indented past
     it that is not itself a mapping entry. Inside a flow collection
-    (``[...]`` / ``{...}``) every blank is kept. Errs towards keeping a blank.
+    (``[...]`` / ``{...}``) every blank is kept. Errs towards keeping a blank:
+    once a line's flow brackets read differently with and without the quote
+    and node rules, or a quote inside a flow collection reads as plain text,
+    every later blank is kept.
     """
     keep: set[int] = set()
     pending: list[int] = []
     owner: int | None = None  # continuation lines must be indented past this
     depth = 0  # open flow brackets
     at_node = True  # inside a flow collection: may a node start here?
+    unsure = False  # flow context no longer known for certain
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r")
         body = line.lstrip(" ")
@@ -176,7 +193,7 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             continue
         indent = len(line) - len(body)
         entry = _YAML_ENTRY_RE.match(line)
-        if depth > 0 or (owner is not None and indent > owner and entry is None):
+        if unsure or depth > 0 or (owner is not None and indent > owner and entry is None):
             keep.update(pending)  # a continuation line: the blanks are data
         else:
             if entry is not None:
@@ -188,7 +205,10 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             else:
                 indent, rest = -1, body  # a bare scalar: anything may follow
             owner = indent if rest and not rest.startswith("#") else None
-        depth, at_node = _yaml_flow_scan(line, depth, at_node)
+        before = depth
+        depth, at_node, plain_quote = _yaml_flow_scan(line, depth, at_node)
+        if plain_quote or depth - before != _yaml_raw_flow_delta(line):
+            unsure = True
         pending.clear()
     return keep
 

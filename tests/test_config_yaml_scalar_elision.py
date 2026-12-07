@@ -141,6 +141,7 @@ def _scalar_comments(n: int = 12) -> str:
             "rotate keys\nthen restart",
         ),
         ("job:\n  ---\n\n    rotate\n", ("job",), "---\nrotate"),
+        ("job:\n  note: a\n\n    b  # c: x\n", ("job", "note"), "a\nb"),
         (
             "job: {\n  title: here's 'draft, delimiter: '}',\n  note: rotate keys\n\n"
             "  then restart}\n",
@@ -190,3 +191,25 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
     start = time.perf_counter()
     ConfigCompressor._strip_comment_lines(content, "yaml")
     assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "--- {a: 1,\n  note: rotate keys\n\n  then restart}\n",
+        "﻿{a: 1,\n  note: rotate keys\n\n  then restart}\n",
+        'job: {?"}": filler, note: rotate keys\n\nthen restart}\ntail: 1\n',
+        'job: { ? "key"\n  :"}", note: rotate keys\n\nthen restart}\ntail: 1\n',
+        "job: {?\"k]\": 1, t: here's 'x, d: '}', note: rotate keys\n\nthen restart}\n",
+    ],
+    ids=["doc-start", "bom", "compact-key", "split-entry", "mixed"],
+)
+def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: str) -> None:
+    yaml = pytest.importorskip("yaml")
+    bom = doc[:1] if doc.startswith("﻿") else ""  # a BOM stays first
+    content = (bom + _scalar_comments() + doc[len(bom) :]).replace("\n", newline)
+    assert ConfigCompressor._elision_safe(content, "yaml")
+    stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
+    assert elided > 0
+    assert yaml.safe_load(stripped) == yaml.safe_load(content)
