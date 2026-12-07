@@ -22,7 +22,12 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from headroom.offline import pin_litellm_cost_map_local
+from headroom.offline import (
+    OfflineEgressBlocked,
+    guard_egress,
+    note_refusal,
+    pin_litellm_cost_map_local,
+)
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
@@ -265,7 +270,8 @@ def _fetch_bedrock_inference_profiles(
 
     If the API call fails (wrong credentials, network error, permission
     denied, etc.) the function logs a warning and returns a static
-    fallback map so the proxy can still start.
+    fallback map so the proxy can still start. Under ``HEADROOM_OFFLINE`` the
+    call is not made at all and the same static map is returned.
 
     Args:
         region: AWS region (e.g., "us-east-1", "eu-central-1")
@@ -299,6 +305,13 @@ def _fetch_bedrock_inference_profiles(
         return model_map
 
     try:
+        # Discovery is a request Headroom makes on its own, to a host it derived
+        # from the region, so HEADROOM_OFFLINE refuses it (#5143). Forwarding
+        # the caller's requests to Bedrock is user traffic and is not guarded.
+        guard_egress(
+            "Bedrock inference-profile discovery",
+            f"the Bedrock API in {region} (the static model map is used instead)",
+        )
         session = boto3.Session(profile_name=profile_name) if profile_name else boto3.Session()
         bedrock_client = session.client("bedrock", region_name=region)
         response = bedrock_client.list_inference_profiles(typeEquals="SYSTEM_DEFINED")
@@ -330,6 +343,11 @@ def _fetch_bedrock_inference_profiles(
                     model_map[normalized] = f"bedrock/{profile_id}"
 
         logger.info(f"Fetched {len(model_map)} Bedrock inference profiles for region {region}")
+    except OfflineEgressBlocked as blocked:
+        # A policy decision, not a failure. Not cached, so a process that
+        # leaves offline mode discovers profiles on its next backend.
+        note_refusal(blocked, logger)
+        return _build_bedrock_fallback_map(region)
     except Exception as e:
         logger.warning(
             f"Failed to fetch Bedrock inference profiles for region {region}: {e}. "
@@ -770,6 +788,23 @@ def _is_anthropic_family_model(litellm_model: str) -> bool:
     return "claude" in m or "anthropic" in m
 
 
+def _accepts_native_thinking(litellm_model: str) -> bool:
+    """True when ``thinking`` can be passed to litellm as its own argument.
+
+    A Claude model id is not enough: an OpenAI-compatible gateway serving Claude
+    (``openai/claude-...``) uses an adapter that rejects or drops the argument,
+    so it has to keep travelling in ``extra_body``.
+    """
+    if not _is_anthropic_family_model(litellm_model):
+        return False
+    try:
+        model, provider, _, _ = litellm.get_llm_provider(litellm_model)
+        supported = litellm.get_supported_openai_params(model=model, custom_llm_provider=provider)
+    except Exception:
+        return False
+    return "thinking" in (supported or [])
+
+
 def _thinking_block_to_dict(block: Any) -> dict[str, Any]:
     """Normalise a litellm thinking block (dict or pydantic) to a plain dict."""
     if isinstance(block, dict):
@@ -1197,13 +1232,20 @@ class LiteLLMBackend(Backend):
         are dropped: litellm would otherwise ship the unknown field to a
         non-Anthropic provider, which rejects it.
         """
-        converted = []
+        converted: list[dict[str, Any]] = []
+        # User messages built from what tool_result turns could not put in a
+        # tool message. Held until the next message that has no tool_result:
+        # a client may send parallel results as consecutive user messages, and
+        # every tool message of that run has to come before any of this.
+        after_tool_results: list[dict[str, Any]] = []
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
             # Handle string content directly
             if isinstance(content, str):
+                converted.extend(after_tool_results)
+                after_tool_results = []
                 converted.append({"role": role, "content": content})
                 continue
 
@@ -1247,13 +1289,21 @@ class LiteLLMBackend(Backend):
                         if block.get("signature"):
                             thinking_blocks.append(block)
 
+                if not tool_result_blocks:
+                    converted.extend(after_tool_results)
+                    after_tool_results = []
+
                 # tool_result blocks → OpenAI "tool" role messages
                 if tool_result_blocks:
-                    # Do NOT insert a separate user text message here — Bedrock
-                    # requires tool role messages to appear immediately after the
-                    # assistant tool_calls message with no intervening messages.
-                    # Any text alongside tool_result is discarded (Claude Code
-                    # doesn't send text with tool_result blocks in practice).
+                    # Bedrock requires the tool role messages to follow the
+                    # assistant tool_calls message with nothing in between, so
+                    # every tool message of the turn is emitted first. What an
+                    # OpenAI tool message cannot carry (sibling text and image
+                    # blocks, images inside a tool_result) follows in one user
+                    # message, which litellm folds into the same Bedrock or
+                    # Anthropic user turn, after the tool results. That message
+                    # waits in after_tool_results for the run to end.
+                    lifted_images: list[dict[str, Any]] = []
                     for tr in tool_result_blocks:
                         tr_content = tr.get("content", "")
                         if isinstance(tr_content, list):
@@ -1261,14 +1311,32 @@ class LiteLLMBackend(Backend):
                             # ``{"type":"text",...}`` blocks, but a client may put
                             # a bare string in the list. ``b.get`` on a str raised
                             # AttributeError and 500'd the whole request; accept
-                            # bare strings and skip non-text/other blocks.
+                            # bare strings and skip other blocks.
                             text_pieces: list[str] = []
                             for b in tr_content:
                                 if isinstance(b, str):
                                     text_pieces.append(b)
                                 elif isinstance(b, dict) and b.get("type") == "text":
                                     text_pieces.append(b.get("text", ""))
+                                elif isinstance(b, dict) and b.get("type") == "image":
+                                    image_part = _anthropic_image_to_openai(b)
+                                    if image_part:
+                                        lifted_images.append(
+                                            {
+                                                "type": "text",
+                                                "text": "[Image from the result of tool call "
+                                                f"{tr['tool_use_id']}]",
+                                            }
+                                        )
+                                        lifted_images.append(image_part)
                             tr_content = "\n".join(text_pieces)
+                        if tr.get("is_error"):
+                            # An OpenAI tool message has no error field and litellm
+                            # sets none for Anthropic or Bedrock, so the flag stops
+                            # here; the result text itself is still sent.
+                            logger.debug(
+                                "LiteLLM backend: is_error on a tool_result is not forwarded"
+                            )
                         tool_msg: dict[str, Any] = {
                             "role": "tool",
                             "tool_call_id": tr["tool_use_id"],
@@ -1283,7 +1351,13 @@ class LiteLLMBackend(Backend):
                         if "cache_control" in tr:
                             tool_msg["cache_control"] = tr["cache_control"]
                         converted.append(tool_msg)
-                    continue
+                    # Blank text alone is not worth a message: providers reject it.
+                    if not (lifted_images or has_image or any(t.strip() for t in text_parts)):
+                        continue
+                    parts = lifted_images + parts
+                    has_image = has_image or bool(lifted_images)
+                    # A tool_result turn never becomes an assistant message.
+                    tool_use_blocks = []
 
                 # tool_use blocks → OpenAI assistant message with tool_calls
                 if tool_use_blocks:
@@ -1312,7 +1386,8 @@ class LiteLLMBackend(Backend):
                     converted.append(assistant_msg)
                     continue
 
-                # Simple text only (or a thinking-only assistant turn)
+                # Simple text only (or a thinking-only assistant turn), or what
+                # was left of a tool_result turn
                 simple_msg: dict[str, Any] = {
                     "role": role,
                     "content": "\n".join(text_parts) if text_parts else "",
@@ -1328,8 +1403,12 @@ class LiteLLMBackend(Backend):
                     simple_msg["content"] = [p for p in parts if p["type"] == "text"]
                 if preserve_thinking and thinking_blocks and role == "assistant":
                     simple_msg["thinking_blocks"] = thinking_blocks
-                converted.append(simple_msg)
+                if tool_result_blocks:
+                    after_tool_results.append(simple_msg)
+                else:
+                    converted.append(simple_msg)
 
+        converted.extend(after_tool_results)
         return converted
 
     def _system_field_to_message(self, system: Any) -> dict[str, Any]:
@@ -2020,6 +2099,11 @@ class LiteLLMBackend(Backend):
                     kwargs[param] = body[param]
 
             extra_body = _build_openai_extra_body(body)
+            # Anthropic's native thinking config is a litellm kwarg where the
+            # adapter supports it; left in `extra_body` it does not reach the
+            # Anthropic Messages request as the top-level `thinking` field.
+            if "thinking" in extra_body and _accepts_native_thinking(litellm_model):
+                kwargs["thinking"] = extra_body.pop("thinking")
             if extra_body:
                 kwargs["extra_body"] = extra_body
 
@@ -2230,6 +2314,11 @@ class LiteLLMBackend(Backend):
                 kwargs["stream_options"] = body["stream_options"]
 
             extra_body = _build_openai_extra_body(body)
+            # Anthropic's native thinking config is a litellm kwarg where the
+            # adapter supports it; left in `extra_body` it does not reach the
+            # Anthropic Messages request as the top-level `thinking` field.
+            if "thinking" in extra_body and _accepts_native_thinking(litellm_model):
+                kwargs["thinking"] = extra_body.pop("thinking")
             if extra_body:
                 kwargs["extra_body"] = extra_body
 
