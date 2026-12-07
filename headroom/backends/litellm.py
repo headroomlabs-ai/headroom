@@ -675,7 +675,13 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     details = getattr(litellm_usage, "prompt_tokens_details", None)
     if details is not None:
         cache_read = cache_read or int(getattr(details, "cached_tokens", 0) or 0)
-        cache_write = cache_write or int(getattr(details, "cache_creation_tokens", 0) or 0)
+        # LiteLLM's canonical OpenAI-dialect write field is cache_write_tokens;
+        # cache_creation_tokens is its older alias.
+        cache_write = cache_write or int(
+            getattr(details, "cache_write_tokens", 0)
+            or getattr(details, "cache_creation_tokens", 0)
+            or 0
+        )
     prompt_tokens = int(getattr(litellm_usage, "prompt_tokens", 0) or 0)
     usage: dict[str, Any] = {
         "input_tokens": max(prompt_tokens - cache_read - cache_write, 0),
@@ -1762,17 +1768,7 @@ class LiteLLMBackend(Backend):
             # usage on the trailing chunk. Carry the final cache stats on the terminal
             # message_delta instead of emitting a second protocol-invalid
             # message_start after content has already streamed.
-            final_input_tokens = 0
-            final_cache_read_tokens = 0
-            final_cache_write_tokens = 0
-            # Real output-token count from the trailing usage chunk. The
-            # ``output_tokens`` counter incremented per content_block_delta below
-            # is only a delta *count* (one per SSE chunk), which undercounts the
-            # true token total several-fold. Prefer the provider's
-            # completion_tokens when the usage chunk carries it, exactly like the
-            # non-streaming path (_anthropic_usage_from_litellm), and fall back to
-            # the delta count only when no usage chunk arrives.
-            final_output_tokens = 0
+            final_usage: Any = None
 
             # Extended thinking is BUFFERED, not streamed live. A thinking block
             # is only legal to replay if it leads the turn and carries a real
@@ -1869,13 +1865,7 @@ class LiteLLMBackend(Backend):
 
             async for chunk in response:
                 if hasattr(chunk, "usage") and chunk.usage:
-                    cu = chunk.usage
-                    final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
-                    final_cache_read_tokens = int(getattr(cu, "cache_read_input_tokens", 0) or 0)
-                    final_cache_write_tokens = int(
-                        getattr(cu, "cache_creation_input_tokens", 0) or 0
-                    )
-                    final_output_tokens = int(getattr(cu, "completion_tokens", 0) or 0)
+                    final_usage = chunk.usage
 
                 if not hasattr(chunk, "choices") or not chunk.choices:
                     continue
@@ -2012,25 +2002,18 @@ class LiteLLMBackend(Backend):
                     data={"type": "content_block_stop", "index": current_block_index},
                 )
 
-            delta_usage: dict[str, Any] = {"output_tokens": final_output_tokens or output_tokens}
-            if final_input_tokens or final_cache_read_tokens or final_cache_write_tokens:
-                # LiteLLM's prompt_tokens is the *total* prompt size, inclusive
-                # of the cache-read and cache-write tokens (Bedrock reports raw
-                # inputTokens and LiteLLM's AmazonConverseConfig._transform_usage
-                # adds cacheReadInputTokens + cacheWriteInputTokens onto it).
-                # Anthropic's input_tokens must exclude both, since the cache
-                # fields below report them separately and clients treat the three
-                # buckets as disjoint. Without the subtraction a cached streaming
-                # turn double-counts the cached prefix in input_tokens at the full
-                # input rate. Mirrors the non-streaming path in
-                # _anthropic_usage_from_litellm (#1345 / #1848).
-                delta_usage["input_tokens"] = max(
-                    final_input_tokens - final_cache_read_tokens - final_cache_write_tokens, 0
-                )
-                if final_cache_read_tokens:
-                    delta_usage["cache_read_input_tokens"] = final_cache_read_tokens
-                if final_cache_write_tokens:
-                    delta_usage["cache_creation_input_tokens"] = final_cache_write_tokens
+            # Same mapping as the non-streaming path: input_tokens excludes cache
+            # reads/writes (Anthropic semantics), and cache stats are read from
+            # both LiteLLM dialects -- top-level cache_read_input_tokens
+            # (Anthropic/Bedrock) and prompt_tokens_details.cached_tokens
+            # (OpenAI). Reading only the top-level field reported every cached
+            # OpenAI streaming turn as a full-price miss.
+            delta_usage: dict[str, Any] = (
+                _anthropic_usage_from_litellm(final_usage) if final_usage is not None else {}
+            )
+            # The per-delta ``output_tokens`` counter is only a chunk count; use it
+            # only when no usage chunk reported completion_tokens.
+            delta_usage["output_tokens"] = delta_usage.get("output_tokens") or output_tokens
 
             # Emit message_delta with correct stop reason
             yield StreamEvent(
