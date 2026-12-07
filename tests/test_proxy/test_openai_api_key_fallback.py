@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -295,3 +296,39 @@ def test_responses_follow_up_uses_process_api_key_when_client_is_keyless(
     assert response.status_code == 200, response.text
     assert captured["url"] == f"{UPSTREAM}/responses/resp_1"
     assert captured["headers"]["authorization"] == "Bearer env-key"
+
+
+@pytest.mark.parametrize(
+    "sub_path",
+    ["../files", "resp_1/../../models", "%2e%2e/files", "%252e%252e/files", "..%5Cfiles"],
+)
+def test_responses_follow_up_dot_segments_get_no_process_api_key(
+    monkeypatch: pytest.MonkeyPatch, sub_path: str
+) -> None:
+    from headroom.providers.openai_responses import handle_openai_responses_subpath
+
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    captured: dict[str, Any] = {}
+
+    async def _upstream(request: httpx.Request) -> httpx.Response:
+        captured["headers"] = {key.lower() for key in request.headers}
+        return httpx.Response(200, json={}, request=request)
+
+    async def _empty_body() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    request = fastapi.Request(
+        {"type": "http", "method": "GET", "path": "/", "query_string": b"", "headers": []},
+        receive=_empty_body,
+    )
+
+    async def _forward() -> Any:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_upstream)) as http_client:
+            return await handle_openai_responses_subpath(
+                http_client, request, "https://api.openai.com", sub_path, config=_make_config()
+            )
+
+    response = asyncio.run(_forward())
+
+    assert response.status_code == 200
+    assert "authorization" not in captured["headers"]
