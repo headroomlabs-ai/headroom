@@ -113,6 +113,15 @@ def _strip_jsonc_comments(value: str) -> str:
     return "".join(result)
 
 
+def _code_end(value: str) -> int:
+    """Return the offset just past the last JSONC token that is not a comment."""
+    end = 0
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|\S', value, re.DOTALL):
+        if not match.group().startswith(("//", "/*")):
+            end = match.end()
+    return end
+
+
 def _parse_settings(raw: str) -> object:
     candidate = _strip_jsonc_comments(raw)
     if candidate.startswith("\ufeff"):
@@ -162,9 +171,9 @@ def remove_vscode_proxy_settings(path: Path) -> bool:
     suffix = raw[line_end:]
     # The installer owns a preceding comma only when it had to add one.
     marker_line = raw[line_start : raw.find("\n", start)]
-    trimmed = prefix.rstrip()
-    if "(comma-added)" in marker_line and trimmed.endswith(","):
-        prefix = trimmed[:-1] + prefix[len(trimmed) :]
+    code_end = _code_end(prefix)
+    if "(comma-added)" in marker_line and prefix[:code_end].endswith(","):
+        prefix = prefix[: code_end - 1] + prefix[code_end:]
     updated = prefix + suffix
     _validate_settings(updated, path)
     fsutil.write_text(path, updated)
@@ -201,14 +210,17 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
         raise click.ClickException(f"Could not locate the root object in {path}.")
     before = raw[:close].rstrip()
     after = raw[close:]
-    inner = _strip_jsonc_comments(before).rstrip()
-    needs_comma = not inner.endswith("{") and not inner.endswith(",")
+    # The separator goes right after the last token: appended after a trailing
+    # line comment it would be commented out.
+    code_end = _code_end(before)
+    needs_comma = not before[:code_end].endswith(("{", ","))
     separator = "," if needs_comma else ""
     line_sep = "\r\n" if "\r\n" in raw else "\n"
     newline = "" if before.endswith(("\n", "\r")) else line_sep
     updated = (
-        before
+        before[:code_end]
         + separator
+        + before[code_end:]
         + newline
         + _managed_block(managed, owns_preceding_comma=needs_comma, line_sep=line_sep)
         + line_sep

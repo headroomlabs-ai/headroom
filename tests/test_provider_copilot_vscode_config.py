@@ -161,8 +161,11 @@ def test_configure_refuses_malformed_and_unmanaged_override(tmp_path: Path) -> N
         '{\n  // "github.copilot.advanced.debug.overrideProxyUrl": "http://old",\n'
         '  /* "github.copilot.advanced.debug.overrideAuthType": "token" */\n'
         '  "editor.tabSize": 2\n}\n',
+        '{\n  "editor.tabSize": 2\n'
+        '  // "github.copilot.advanced.debug.overrideProxyUrl": "http://old"\n}\n',
+        '{\n  "http.proxy": "http://host" /* a */\n  // old, "quoted"\n}\n',
     ],
-    ids=["settings-sync-ignore-list", "commented-out"],
+    ids=["settings-sync-ignore-list", "commented-out", "commented-out-last", "trailing-comments"],
 )
 def test_configure_ignores_override_key_names_that_are_not_settings(
     tmp_path: Path, original: str
@@ -171,6 +174,7 @@ def test_configure_ignores_override_key_names_that_are_not_settings(
     path.write_text(original, encoding="utf-8")
 
     assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8788") == "added"
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
     assert remove_vscode_proxy_settings(path)
     assert path.read_text(encoding="utf-8") == original
 
