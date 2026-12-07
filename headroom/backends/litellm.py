@@ -765,6 +765,20 @@ def _anthropic_image_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": "image_url", "image_url": {"url": url}}
 
 
+# Tier values only Anthropic accepts. OpenAI 400s on them ("Invalid value:
+# 'standard_only'", param service_tier); unset is each vendor's default.
+_ANTHROPIC_ONLY_SERVICE_TIERS = frozenset({"standard_only"})
+
+
+def _forwards_service_tier(body: dict[str, Any], litellm_model: str) -> bool:
+    """Whether the body's ``service_tier`` may go to ``litellm_model``."""
+    if "service_tier" not in body:
+        return False
+    return body["service_tier"] not in _ANTHROPIC_ONLY_SERVICE_TIERS or (
+        _is_anthropic_family_model(litellm_model)
+    )
+
+
 def _is_anthropic_family_model(litellm_model: str) -> bool:
     """True when the resolved litellm target speaks the Anthropic Messages
     dialect: the Anthropic API, Bedrock-Claude, Vertex-Claude, Azure-Claude.
@@ -1568,8 +1582,9 @@ class LiteLLMBackend(Backend):
                 kwargs["tools"] = [_convert_anthropic_tool(t) for t in tools_in]
             if "tool_choice" in body:
                 kwargs["tool_choice"] = _convert_tool_choice(body["tool_choice"])
-            # Standard provider param — forward it instead of silently dropping.
-            if "service_tier" in body:
+            # Standard provider param — forward it instead of silently dropping,
+            # unless it is a tier only Anthropic knows (see _forwards_service_tier).
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
 
             # System prompt (Anthropic puts it in body, OpenAI in messages)
@@ -1673,7 +1688,7 @@ class LiteLLMBackend(Backend):
                 "stream": True,
             }
 
-            if "service_tier" in body:
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
