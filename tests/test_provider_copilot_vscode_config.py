@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import click
@@ -303,6 +304,34 @@ def test_unrouted_profiles_counts_only_live_override_settings(
 @pytest.mark.parametrize("state", ["{not json", [], {"userDataProfiles": {"a": 1}}, {}])
 def test_unrouted_profiles_tolerates_unexpected_vscode_state(tmp_path: Path, state: object) -> None:
     assert unrouted_vscode_profiles(_write_profiles(tmp_path, state)) == []
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        '{\n    "editor.tabSize": 2\n}\n/* Example:\n{ "a": 1 }\n*/\n',
+        '{\n    "editor.tabSize": 2\n}\n// closing brace: }\n',
+        '{\n    "editor.tabSize": 2\n    /* Example: { "a": 1 } */\n}\n/* } */\n',
+    ],
+    ids=["block-comment-after-root", "line-comment-after-root", "block-comments-both-sides"],
+)
+def test_configure_writes_inside_the_root_object_not_a_trailing_comment(
+    tmp_path: Path, original: str
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+
+    # Drop block comments first; _live_settings only handles line comments.
+    active = tmp_path / "active.json"
+    written = path.read_text(encoding="utf-8")
+    active.write_text(re.sub(r"/\*.*?\*/", "", written, flags=re.DOTALL), encoding="utf-8")
+    settings = _live_settings(active)
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
 
 
 def test_unrouted_profiles_without_vscode_state(tmp_path: Path) -> None:

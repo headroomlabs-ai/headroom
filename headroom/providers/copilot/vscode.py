@@ -205,9 +205,9 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
     managed: dict[str, object] = {_PROXY_KEY: proxy_url, _CAPI_KEY: proxy_url}
     managed.update({key: False for key in _COPILOT_HARNESS_KEYS if key not in user_settings})
 
-    close = raw.rfind("}")
-    if close < 0:
-        raise click.ClickException(f"Could not locate the root object in {path}.")
+    # The root object's brace is the last token outside comments; a "}" in a
+    # trailing comment is not it. The file already parsed as an object.
+    close = _code_end(raw) - 1
     before = raw[:close].rstrip()
     after = raw[close:]
     # The separator goes right after the last token: appended after a trailing
@@ -226,7 +226,11 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
         + line_sep
         + after
     )
-    _validate_settings(updated, path)
+    written = _validate_settings(updated, path)
+    if any(written.get(key) != value for key, value in managed.items()):
+        raise click.ClickException(
+            f"Could not add active settings to {path}. Headroom did not overwrite it."
+        )
     fsutil.write_text(path, updated)
     return "updated" if had_managed_block else "added"
 
