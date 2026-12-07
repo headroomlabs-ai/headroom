@@ -22,6 +22,13 @@
 # update by opening an issue or commenting. If the bot identity changes, the
 # week gets a new issue rather than reusing one opened under the old identity.
 #
+# A new issue gets a priority label for Vanta's SOC 2 tests, which read P0-P3
+# on every open `security` issue: P1 when critical/high alerts are open, P2
+# when only medium ones are, P3 otherwise. Every run then closes, as not
+# planned, the bot's still-open triage issues from earlier weeks with a link to
+# this week's issue, which carries the current counts. Stale weeks would
+# otherwise pile up and count as unresolved security issues.
+#
 # Env: REPO (owner/name), TRIAGE_ASSIGNEE (login). TRIAGE_BOT_LOGIN (default
 # github-actions[bot], the GITHUB_TOKEN identity) is the author whose comments
 # are trusted. TRIAGE_TODAY (YYYY-MM-DD) overrides the date for tests. Needs
@@ -66,13 +73,22 @@ week_issue_jq=$(cat <<'JQ'
     | select((.body // "") | contains($marker)) | .number
 JQ
 )
+# Open triage issues the bot opened for an earlier week: a week marker that is
+# not this week's.
+older_weeks_jq=$(cat <<'JQ'
+.[] | select(.pull_request | not) | select(.user.login == $bot) | select(.state == "open")
+    | select((.body // "") | contains("<!-- codeql-triage:")) | select((.body // "") | contains($marker) | not)
+    | .number
+JQ
+)
 
 # One "<severity> <updated_at>" row per open critical/high alert. Kept local:
 # only the counts are written to the issue.
-alerts="$(gh api --paginate -X GET "repos/$REPO/code-scanning/alerts" -f state=open -f per_page=100 \
-  | jq -r "$alert_rows_jq")"
+alerts_json="$(gh api --paginate -X GET "repos/$REPO/code-scanning/alerts" -f state=open -f per_page=100)"
+alerts="$(printf '%s' "$alerts_json" | jq -r "$alert_rows_jq")"
 critical="$(printf '%s' "$alerts" | grep -c '^critical ' || true)"
 high="$(printf '%s' "$alerts" | grep -c '^high ' || true)"
+medium="$(printf '%s' "$alerts_json" | jq -r '.[] | .rule.security_severity_level' | grep -c '^medium$' || true)"
 count=$((critical + high))
 state="c${critical}-h${high}"
 state_marker="<!-- codeql-triage-state:${state} -->"
@@ -80,8 +96,21 @@ link="https://github.com/$REPO/security/code-scanning?query=is%3Aopen+severity%3
 
 # Listing, not search: the search index lags, so an issue created seconds ago
 # by the previous run could be missed. state=all so a closed issue counts.
-existing="$(gh api --paginate "repos/$REPO/issues?state=all&labels=security&per_page=100" \
+issues_json="$(gh api --paginate "repos/$REPO/issues?state=all&labels=security&per_page=100")"
+existing="$(printf '%s' "$issues_json" \
   | jq -r --arg marker "$marker" --arg bot "$bot" "$week_issue_jq" | head -n 1)"
+
+# Close the bot's open triage issues from earlier weeks in favour of issue $1.
+supersede_older_weeks() {
+  local current="$1" older
+  for older in $(printf '%s' "$issues_json" \
+    | jq -r --arg marker "$marker" --arg bot "$bot" "$older_weeks_jq"); do
+    gh issue comment "$older" --repo "$REPO" \
+      --body "Superseded by #$current, the triage issue for $week_key, which carries the current counts."
+    gh issue close "$older" --repo "$REPO" --reason "not planned"
+    echo "Closed #$older as superseded by #$current."
+  done
+}
 
 if [ -n "$existing" ]; then
   # Read both before parsing, so a failed request stops the run instead of
@@ -97,6 +126,7 @@ if [ -n "$existing" ]; then
     | awk -v at="$recorded_at" 'NF == 2 && $2 > at { n++ } END { print n + 0 }')"
   if [ -n "$recorded" ] && [ "$recorded_state" = "$state" ] && [ "$changed_since" -eq 0 ]; then
     echo "Week $week_key already has issue #$existing and the open critical/high alerts are unchanged. Nothing to do."
+    supersede_older_weeks "$existing"
     exit 0
   fi
   {
@@ -106,6 +136,7 @@ if [ -n "$existing" ]; then
   } > comment.md
   gh issue comment "$existing" --repo "$REPO" --body-file comment.md
   echo "Week $week_key: posted updated counts to #$existing."
+  supersede_older_weeks "$existing"
   exit 0
 fi
 
@@ -119,7 +150,9 @@ fi
   echo
   echo "### Open critical/high alerts: $count"
   echo
-  if [ "$count" -eq 0 ]; then
+  if [ "$count" -eq 0 ] && [ "$medium" -gt 0 ]; then
+    echo "None. Open medium alerts: $medium. Fix or dismiss them, then close this issue."
+  elif [ "$count" -eq 0 ]; then
     echo "None. Close this issue to record the review."
   else
     echo "Critical: $critical, high: $high. Details are in code scanning (authorized roles only): $link"
@@ -127,12 +160,18 @@ fi
   echo
   echo "All open alerts: https://github.com/$REPO/security/code-scanning"
 } > body.md
-# Vanta's SOC 2 tests need every open `security` issue to carry a priority
-# label (P0-P3) and close P3s within the SLA: open alerts make the week's
-# triage P1, an all-clear review P3.
-if [ "$count" -gt 0 ]; then priority=P1; else priority=P3; fi
-gh issue create --repo "$REPO" \
+# Priority label for Vanta (see the header).
+if [ "$count" -gt 0 ]; then
+  priority=P1
+elif [ "$medium" -gt 0 ]; then
+  priority=P2
+else
+  priority=P3
+fi
+created="$(gh issue create --repo "$REPO" \
   --title "CodeQL triage: week of $week_start ($count critical/high open)" \
   --body-file body.md \
   --assignee "$TRIAGE_ASSIGNEE" \
-  --label "security,$priority"
+  --label "security,$priority")"
+echo "Week $week_key: opened $created."
+supersede_older_weeks "${created##*/}"
