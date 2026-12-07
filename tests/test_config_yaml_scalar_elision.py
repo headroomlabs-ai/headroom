@@ -141,6 +141,12 @@ def _scalar_comments(n: int = 12) -> str:
             "rotate keys\nthen restart",
         ),
         ("job:\n  ---\n\n    rotate\n", ("job",), "---\nrotate"),
+        (
+            "job: {\n  title: here's 'draft, delimiter: '}',\n  note: rotate keys\n\n"
+            "  then restart}\n",
+            ("job", "note"),
+            "rotate keys\nthen restart",
+        ),
     ],
 )
 def test_yaml_blank_line_inside_plain_scalar_survives(

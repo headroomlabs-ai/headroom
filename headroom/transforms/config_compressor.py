@@ -79,8 +79,6 @@ _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 _YAML_ENTRY_RE = re.compile(
     r"""^[ ]*(?:-[ \t]+)*+(?:[^\s#'"][^:]*+|"[^"]*"[ \t]*|'[^']*'[ \t]*):(?:[ \t]|$)"""
 )
-# Characters after which a quote can open a scalar (see _YAML_OPEN_QUOTE_RE).
-_YAML_QUOTE_CONTEXT = " \t[{,:?"
 _YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
 
 
@@ -102,33 +100,55 @@ def _yaml_quote_end(line: str, start: int) -> int | None:
     return None
 
 
-def _yaml_flow_delta(line: str) -> int:
-    """Flow brackets opened minus closed on a line, outside quotes and comments.
+def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool]:
+    """Flow depth after ``line``, and whether a node may start where it ends.
 
-    One forward pass. A quote that does not close on its line is plain text;
-    that happens at most once per quote kind, since any later opener would
-    have closed it, so the pass stays linear.
+    One forward pass. A quote or a ``[`` / ``{`` only starts something where
+    a node can start: line start in block context, after ``[ { ,`` in a flow
+    collection, or after a ``: `` / ``- `` / ``? `` indicator. Inside a plain
+    scalar (``title: here's 'draft``) they are text. ``]``, ``}`` and ``,``
+    only act inside a flow collection. Quoted scalars and comments are skipped.
     """
-    if not _YAML_FLOW_CHAR_RE.search(line):
-        return 0
-    delta = 0
+    if depth == 0:
+        if not _YAML_FLOW_CHAR_RE.search(line):
+            return 0, True
+        at_node = True  # block context: each line may start a node
+    after_quote = False
     i = 0
     while i < len(line):
         ch = line[i]
-        opener = i == 0 or line[i - 1] in _YAML_QUOTE_CONTEXT
-        if ch in "\"'" and opener:
-            end = _yaml_quote_end(line, i)
-            if end is not None:
-                i = end + 1
-                continue
-        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+        nxt = line[i + 1 : i + 2]
+        if ch in " \t":
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t"):
             break
-        elif ch in "[{":
-            delta += 1
-        elif ch in "]}":
-            delta -= 1
+        if ch in "\"'" and at_node:
+            end = _yaml_quote_end(line, i)
+            if end is None:
+                break  # an open multi-line quote; _elision_safe refuses those
+            i = end + 1
+            at_node, after_quote = False, True
+            continue
+        if ch in "[{" and (at_node or depth > 0):
+            depth, at_node = depth + 1, True
+        elif ch in "]}" and depth > 0:
+            depth, at_node = depth - 1, False
+        elif ch == "," and depth > 0:
+            at_node = True
+        elif ch == ":" and (nxt in ("", " ", "\t") or after_quote or depth > 0 and nxt in ",[]{}"):
+            at_node = True
+        elif ch in "-?" and at_node and nxt in ("", " ", "\t"):
+            pass  # block sequence entry / complex key: a node follows
+        elif ch in "&!" and at_node:
+            while i < len(line) and line[i] not in " \t":
+                i += 1  # anchor or tag: the node itself follows
+            continue
+        else:
+            at_node = False  # plain scalar text
+        after_quote = False
         i += 1
-    return delta
+    return depth, at_node
 
 
 def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
@@ -145,6 +165,7 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     pending: list[int] = []
     owner: int | None = None  # continuation lines must be indented past this
     depth = 0  # open flow brackets
+    at_node = True  # inside a flow collection: may a node start here?
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r")
         body = line.lstrip(" ")
@@ -167,7 +188,7 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             else:
                 indent, rest = -1, body  # a bare scalar: anything may follow
             owner = indent if rest and not rest.startswith("#") else None
-        depth = max(0, depth + _yaml_flow_delta(line))
+        depth, at_node = _yaml_flow_scan(line, depth, at_node)
         pending.clear()
     return keep
 
