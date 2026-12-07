@@ -148,6 +148,18 @@ def _ccr_store_path(tmp_path_factory):
         yield path
 
 
+# Module- and session-scoped fixtures (a proxy kept alive for a whole file) start
+# before any function-scoped fixture, so the workspace root they write logs and
+# caches under is redirected for the whole session too; every test then gets its
+# own below.
+@pytest.fixture(scope="session", autouse=True)
+def _session_workspace_dir(tmp_path_factory):
+    path = str(tmp_path_factory.mktemp("session-workspace") / ".headroom")
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv("HEADROOM_WORKSPACE_DIR", path)
+        yield path
+
+
 @pytest.fixture(autouse=True)
 def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory, _ccr_store_path):
     for key in list(os.environ):
@@ -163,6 +175,13 @@ def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory, _ccr_
     # which tests assert stays empty when nothing is persisted.
     cache_dir = tmp_path_factory.mktemp("compression-cache")
     monkeypatch.setenv("HEADROOM_COMPRESSION_CACHE_PATH", str(cache_dir / "compression_cache.db"))
+    # Everything else the proxy and CLI write (logs/, savings_events.jsonl,
+    # subscription_state.json, ...) resolves under the workspace root; a test
+    # that asserts a default path computes it from headroom.paths, which follows
+    # this variable. A test that needs the real default deletes it itself.
+    monkeypatch.setenv(
+        "HEADROOM_WORKSPACE_DIR", str(tmp_path_factory.mktemp("workspace") / ".headroom")
+    )
     # The scrub just deleted the session CCR store path; put it back.
     monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", _ccr_store_path)
     # The scrub also deletes the HEADROOM_HARD_WATCHDOG_SECS=0 opt-out CI sets
