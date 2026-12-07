@@ -5256,10 +5256,13 @@ class ContentRouter(Transform):
         # `compact_lossless` of the block, which can be weaker than the STAGE 0
         # fold (a search fold of clock rows), so it is adopted only when it has
         # fewer tokens than the fold; otherwise we keep the fold below. DIFF is
-        # excluded — Kompressing hunks breaks `git apply`.
-        if self.config.relevance_split and strategy in (
-            CompressionStrategy.LOG,
-            CompressionStrategy.SEARCH,
+        # excluded — Kompressing hunks breaks `git apply`. Below the lossy size
+        # floor the split is skipped like the other lossy layers: its tail goes
+        # through Kompress, and such a block is admitted only for its fold.
+        if (
+            self.config.relevance_split
+            and strategy in (CompressionStrategy.LOG, CompressionStrategy.SEARCH)
+            and not _BELOW_LOSSY_FLOOR.get()
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
             split = self._relevance_split_compress(content, kind, context)

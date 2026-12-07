@@ -664,3 +664,29 @@ def test_no_kompress_layer_on_a_strategy_result_below_the_size_floor(monkeypatch
 
     assert "kompress" not in result.strategy_chain
     assert ml_calls == []
+
+
+def test_no_relevance_split_on_a_block_below_the_size_floor(monkeypatch) -> None:
+    # The relevance split Kompresses its low-relevance tail, so a block below
+    # the lossy size floor keeps its fold instead of a smaller split.
+    from headroom.transforms.content_router import _below_lossy_floor
+
+    search = "".join(
+        f"src/mod_{i}/file_{i}.py:{i * 7 + 3}:    v_{i} = run(cfg)\n" for i in range(30)
+    )
+    router = ContentRouter(ContentRouterConfig(lossless_then_lossy=False))
+    split_calls: list[str] = []
+
+    def stub_split(content, kind, query):
+        split_calls.append(content)
+        return "src\n"
+
+    monkeypatch.setattr(router, "_relevance_split_compress", stub_split)
+    assert "relevance_split" in router.compress(search, context="mod_3").strategy_chain
+    split_calls.clear()
+
+    with _below_lossy_floor(True):
+        result = router.compress(search, context="mod_3")
+
+    assert "relevance_split" not in result.strategy_chain
+    assert split_calls == []
