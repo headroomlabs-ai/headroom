@@ -81,7 +81,22 @@ _OAUTH_TOKEN_KEYS = (
 _EXPIRY_KEYS = ("expires_at", "expiresAt", "expiry", "expires")
 
 
-def _urlopen(request: urllib_request.Request, *, timeout: float) -> Any:
+class _RefuseRedirect(urllib_request.HTTPRedirectHandler):
+    """Fail a redirect instead of following it.
+
+    urllib re-sends every non-content header, ``Authorization`` included, to
+    the redirect target, so a bearer checked against one origin would reach
+    whatever origin that one redirects to. Returning None makes urllib raise
+    the redirect as an ``HTTPError`` (an ``OSError``).
+    """
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _urlopen(
+    request: urllib_request.Request, *, timeout: float, follow_redirects: bool = True
+) -> Any:
     """Open a GitHub request with Headroom's configured corporate trust roots.
 
     Every GitHub call in this module bottoms out here, so this is also the
@@ -97,6 +112,11 @@ def _urlopen(request: urllib_request.Request, *, timeout: float) -> Any:
         urlparse(request.full_url).hostname or request.full_url,
     )
     context = proxy_ssl_context.build_urlopen_context()
+    if not follow_redirects:
+        handlers: list[Any] = [_RefuseRedirect()]
+        if context is not None:
+            handlers.append(urllib_request.HTTPSHandler(context=context))
+        return urllib_request.build_opener(*handlers).open(request, timeout=timeout)
     if context is not None:
         return urllib_request.urlopen(request, timeout=timeout, context=context)
     return urllib_request.urlopen(request, timeout=timeout)
@@ -1590,7 +1610,9 @@ def fetch_copilot_models(api_url: str, token: str) -> list[dict[str, Any]] | Non
     }
     request = urllib_request.Request(url, headers=headers, method="GET")
     try:
-        with _urlopen(request, timeout=10.0) as response:
+        # The origin check above covers this URL only; refuse redirects so the
+        # bearer never follows one to an origin nobody checked.
+        with _urlopen(request, timeout=10.0, follow_redirects=False) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError) as exc:
         logger.info(

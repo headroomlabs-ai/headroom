@@ -1690,7 +1690,10 @@ def test_fetch_copilot_models_returns_entries_from_trusted_origin(
         def read(self) -> bytes:
             return json.dumps(body).encode()
 
-    def fake_urlopen(request: object, *, timeout: float) -> _Response:
+    def fake_urlopen(
+        request: object, *, timeout: float, follow_redirects: bool = True
+    ) -> _Response:
+        assert follow_redirects is False
         seen.append(request.full_url)  # type: ignore[attr-defined]
         return _Response()
 
@@ -1700,6 +1703,49 @@ def test_fetch_copilot_models_returns_entries_from_trusted_origin(
 
     assert models == [{"id": "gpt-6.1-sol", "supported_endpoints": ["/responses"]}]
     assert seen == ["https://api.business.githubcopilot.com/models"]
+
+
+def test_urlopen_without_redirects_never_forwards_the_bearer() -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    reached: list[str | None] = []
+
+    class _Target(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            reached.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    target = HTTPServer(("127.0.0.1", 0), _Target)
+
+    class _Redirector(_Target):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/models")
+            self.end_headers()
+
+    redirector = HTTPServer(("127.0.0.1", 0), _Redirector)
+    for server in (target, redirector):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{redirector.server_port}/models",
+            headers={"Authorization": "Bearer tid"},
+        )
+        with pytest.raises(urllib.error.HTTPError):
+            copilot_auth._urlopen(request, timeout=5.0, follow_redirects=False)
+    finally:
+        for server in (target, redirector):
+            server.shutdown()
+            server.server_close()
+
+    assert reached == []
 
 
 def test_token_provider_reuses_oauth_token_without_exchange(
