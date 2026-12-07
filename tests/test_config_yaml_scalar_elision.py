@@ -148,6 +148,13 @@ def _scalar_comments(n: int = 12) -> str:
             ("job", "note"),
             "rotate keys\nthen restart",
         ),
+        (
+            "job:\n  docker:\n    note: needs the daemon\n      [see setup\n"
+            "  note: then run] make\n\n    all\n",
+            ("job", "note"),
+            "then run] make\nall",
+        ),
+        ("job:\n  note: a\n    \xa0\n", ("job", "note"), "a \xa0"),
     ],
 )
 def test_yaml_blank_line_inside_plain_scalar_survives(
@@ -176,6 +183,20 @@ def test_yaml_blank_lines_between_entries_are_still_elided() -> None:
     assert "\n\n" not in stripped
 
 
+def test_yaml_blank_line_after_a_key_holding_a_colon_is_still_elided() -> None:
+    content = "pkgs:\n  asynckit@https://host/x:\n    version: 1\n\n  b@1:\n    version: 2\n"
+    stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
+    assert elided == 1
+    assert "\n\n" not in stripped
+
+
+@pytest.mark.parametrize("brk", ["\r", "\x85", "\u2028", "\u2029"])
+def test_yaml_with_line_breaks_a_newline_split_misses_is_not_elided(brk: str) -> None:
+    # YAML also breaks lines on these; a split on "\n" would misread the file.
+    content = _scalar_comments() + f"key: value{brk}# header{brk}- a\n\n{brk}  b\n"
+    assert not ConfigCompressor._elision_safe(content, "yaml")
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -198,17 +219,28 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
     "doc",
     [
         "--- {a: 1,\n  note: rotate keys\n\n  then restart}\n",
-        "﻿{a: 1,\n  note: rotate keys\n\n  then restart}\n",
+        "\ufeff{a: 1,\n  note: rotate keys\n\n  then restart}\n",
         'job: {?"}": filler, note: rotate keys\n\nthen restart}\ntail: 1\n',
         'job: { ? "key"\n  :"}", note: rotate keys\n\nthen restart}\ntail: 1\n',
         "job: {?\"k]\": 1, t: here's 'x, d: '}', note: rotate keys\n\nthen restart}\n",
         "--- {x, '}', note: rotate keys\n\nthen restart}\n",
+        "k: [&a,'x]',[\n], a\n\nb]\n",
+        'a b\n\n"k #": x\n',
     ],
-    ids=["doc-start", "bom", "compact-key", "split-entry", "mixed", "doc-start-comma"],
+    ids=[
+        "doc-start",
+        "bom",
+        "compact-key",
+        "split-entry",
+        "mixed",
+        "doc-start-comma",
+        "anchor-then-indicator",
+        "root-scalar-then-quote",
+    ],
 )
 def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: str) -> None:
     yaml = pytest.importorskip("yaml")
-    bom = doc[:1] if doc.startswith("﻿") else ""  # a BOM stays first
+    bom = doc[:1] if doc.startswith("\ufeff") else ""  # a BOM stays first
     content = (bom + _scalar_comments() + doc[len(bom) :]).replace("\n", newline)
     assert ConfigCompressor._elision_safe(content, "yaml")
     stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")

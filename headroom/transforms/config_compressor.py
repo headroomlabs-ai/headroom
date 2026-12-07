@@ -75,13 +75,18 @@ _YAML_OPEN_QUOTE_RE = re.compile(
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 # A block mapping entry (`key:` / `- key: value`). In block context a plain
 # scalar cannot hold `: ` or end in `:`, so such a line starts a new node.
-# A ` #` ends the key: `b  # c: x` is the text `b` and a comment.
+# A ` #` ends the key: `b  # c: x` is the text `b` and a comment. A `:` with
+# no space after it is part of the key (`pkg@https://host/x:`).
 # Possessive repeats keep a colon-free line linear (no backtracking).
 _YAML_ENTRY_RE = re.compile(
-    r"""^[ ]*(?:-[ \t]+)*+(?:[^\s#'"](?:[^:\s]++|[ \t]++(?!#))*+|"[^"]*"[ \t]*|'[^']*'[ \t]*)"""
+    r"""^[ ]*(?:-[ \t]+)*+"""
+    r"""(?:[^\s#'"](?:[^:\s]++|:(?=[^ \t])|[ \t]++(?!#))*+|"[^"]*"[ \t]*|'[^']*'[ \t]*)"""
     r""":(?:[ \t]|$)"""
 )
 _YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
+_YAML_ANCHOR_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+# Line breaks YAML honours that a split on "\n" does not see.
+_YAML_ODD_BREAK_RE = re.compile("\r(?!\n)|[\x85\u2028\u2029]")
 
 
 def _yaml_quote_end(line: str, start: int) -> int | None:
@@ -114,10 +119,8 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
     scalar (``title: here's 'draft``) they are text. ``]``, ``}`` and ``,``
     only act inside a flow collection. Quoted scalars and comments are skipped.
     """
-    if depth == 0:
-        if not _YAML_FLOW_CHAR_RE.search(line):
-            return 0, True, False
-        at_node = True  # block context: each line may start a node
+    if depth == 0 and not _YAML_FLOW_CHAR_RE.search(line):
+        return 0, True, False
     after_quote = plain_quote = hash_brackets = False
     plain_brackets = 0  # brackets read as plain scalar text, opened minus closed
     i = 0
@@ -156,9 +159,14 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             at_node = True
         elif ch in "-?" and at_node and nxt in ("", " ", "\t"):
             pass  # block sequence entry / complex key: a node follows
-        elif ch in "&!" and at_node:
+        elif ch == "&" and at_node:
+            i += 1  # an anchor name, then the node itself follows
+            while i < len(line) and line[i] in _YAML_ANCHOR_CHARS:
+                i += 1
+            continue
+        elif ch == "!" and at_node:
             while i < len(line) and line[i] not in " \t":
-                i += 1  # anchor or tag: the node itself follows
+                i += 1  # a tag, then the node itself follows
             continue
         else:
             at_node = False  # plain scalar text
@@ -199,17 +207,21 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     depth = 0  # open flow brackets
     at_node = True  # inside a flow collection: may a node start here?
     unsure = False  # flow context no longer known for certain
+    bare_plain = False  # the last node line was a bare plain scalar
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r")
         body = line.lstrip(" ")
-        if not body.strip():
+        if not body.strip(" \t"):  # a no-break space is content, not blank
             pending.append(i)
             continue
         if body.startswith("#"):
             continue
         indent = len(line) - len(body)
         entry = _YAML_ENTRY_RE.match(line)
-        if unsure or depth > 0 or (owner is not None and indent > owner and entry is None):
+        # After a bare plain scalar a real entry would be a YAML error, so a
+        # line that only looks like one is more of the scalar.
+        continuation = owner is not None and indent > owner and (entry is None or bare_plain)
+        if unsure or depth > 0 or continuation:
             keep.update(pending)  # a continuation line: the blanks are data
         else:
             if entry is not None:
@@ -220,8 +232,13 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
                 rest = ""
             else:
                 indent, rest = -1, body  # a bare scalar: anything may follow
+            bare_plain = indent < 0 and body[0] not in "[{\"'"
             owner = indent if rest and not rest.startswith("#") else None
         before = depth
+        if depth == 0:
+            # A block line may start a node, unless it continues a plain scalar
+            # (`  [see docs` there is text, not a flow sequence).
+            at_node = not continuation
         depth, at_node, uncertain = _yaml_flow_scan(line, depth, at_node)
         if uncertain or depth - before != _yaml_raw_flow_delta(line):
             unsure = True
@@ -410,7 +427,7 @@ class ConfigCompressor:
     def _elision_safe(content: str, flavor: str) -> bool:
         """False when a '#' line could be data (block scalars, multi-line strings)."""
         if flavor == "yaml":
-            if _YAML_BLOCK_SCALAR_RE.search(content):
+            if _YAML_BLOCK_SCALAR_RE.search(content) or _YAML_ODD_BREAK_RE.search(content):
                 return False
             # Real comment lines cannot open a scalar, and their prose is full
             # of stray quotes, so look for open quotes on the other lines only.
@@ -430,9 +447,10 @@ class ConfigCompressor:
         data_blanks = _yaml_scalar_blank_lines(lines) if flavor == "yaml" else set()
         kept: list[str] = []
         elided = 0
+        blank_chars = " \t\r" if flavor == "yaml" else None  # YAML: NBSP is content
         for i, line in enumerate(lines):
             if comment_re.match(line) or (
-                not keep_blanks and not line.strip() and i not in data_blanks
+                not keep_blanks and not line.strip(blank_chars) and i not in data_blanks
             ):
                 elided += 1
             else:
