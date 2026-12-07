@@ -190,6 +190,14 @@ def test_yaml_blank_line_after_a_key_holding_a_colon_is_still_elided() -> None:
     assert "\n\n" not in stripped
 
 
+@pytest.mark.parametrize("header", ["--- # settings\n", "%YAML 1.1\n---\n", "...\n---\n"])
+def test_yaml_blank_lines_after_a_document_header_are_still_elided(header: str) -> None:
+    content = header + "".join(f"opt{i}: {i}\n\n" for i in range(20))
+    stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
+    assert elided == 20
+    assert "\n\n" not in stripped
+
+
 @pytest.mark.parametrize("brk", ["\r", "\x85", "\u2028", "\u2029"])
 def test_yaml_with_line_breaks_a_newline_split_misses_is_not_elided(brk: str) -> None:
     # YAML also breaks lines on these; a split on "\n" would misread the file.
@@ -204,8 +212,10 @@ def test_yaml_with_line_breaks_a_newline_split_misses_is_not_elided(brk: str) ->
         "  run: echo [" + " ".join(f'\\"arg{i}\\"' for i in range(4000)) + "\n",
         # a colon-free continuation with a long run of padding
         "  note: a\n    b" + " " * 40000 + "c\n",
+        # many `#` read as text before a single closing brace
+        "  style: body{" + ";".join(f"--c{i}:#{i:06x}" for i in range(8000)) + "}\n",
     ],
-    ids=["escaped-quotes", "padding"],
+    ids=["escaped-quotes", "padding", "hash-colors"],
 )
 def test_yaml_blank_line_scan_is_linear(body: str) -> None:
     content = "version: 2\n" + _scalar_comments() + "job:\n" + body
@@ -226,6 +236,7 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
         "--- {x, '}', note: rotate keys\n\nthen restart}\n",
         "k: [&a,'x]',[\n], a\n\nb]\n",
         'a b\n\n"k #": x\n',
+        "job: &a\n  [!<tag:example.com,2026:a]> first\n\nsecond]\n",
     ],
     ids=[
         "doc-start",
@@ -236,6 +247,7 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
         "doc-start-comma",
         "anchor-then-indicator",
         "root-scalar-then-quote",
+        "anchor-only-value",
     ],
 )
 def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: str) -> None:
@@ -245,7 +257,8 @@ def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: 
     assert ConfigCompressor._elision_safe(content, "yaml")
     stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
     assert elided > 0
-    assert yaml.safe_load(stripped) == yaml.safe_load(content)
+    # BaseLoader: plain strings, so unknown tags still compare
+    assert yaml.load(stripped, Loader=yaml.BaseLoader) == yaml.load(content, Loader=yaml.BaseLoader)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])

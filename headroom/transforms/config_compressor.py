@@ -85,6 +85,10 @@ _YAML_ENTRY_RE = re.compile(
 )
 _YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
 _YAML_ANCHOR_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+# Only node properties (anchors, tags), maybe a comment: the node is on the next line.
+_YAML_PROPS_ONLY_RE = re.compile(r"(?:(?:&[\w-]+|!\S*)(?:[ \t]+|$))+(?:#.*)?", re.ASCII)
+# A `---` / `...` marker line with nothing after it but a comment.
+_YAML_DOC_MARKER_RE = re.compile(r"(?:---|\.\.\.)(?:[ \t]+(?:#.*)?)?")
 # Line breaks YAML honours that a split on "\n" does not see.
 _YAML_ODD_BREAK_RE = re.compile("\r(?!\n)|[\x85\u2028\u2029]")
 
@@ -121,7 +125,7 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
     """
     if depth == 0 and not _YAML_FLOW_CHAR_RE.search(line):
         return 0, True, False
-    after_quote = plain_quote = hash_brackets = False
+    after_quote = plain_quote = hash_brackets = hash_seen = False
     plain_brackets = 0  # brackets read as plain scalar text, opened minus closed
     i = 0
     if depth == 0:  # a BOM and a `---` document marker come before the root node
@@ -170,8 +174,11 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             continue
         else:
             at_node = False  # plain scalar text
-            if ch == "#" and _YAML_FLOW_CHAR_RE.search(line, i):
-                hash_brackets = True  # brackets after a `#` read as text
+            if ch == "#":
+                if not hash_seen:  # later hashes only see a shorter suffix
+                    hash_seen = True
+                    # brackets after a `#` read as text
+                    hash_brackets = bool(_YAML_FLOW_CHAR_RE.search(line, i))
             elif ch in "[{":
                 plain_brackets += 1
             elif ch in "]}":
@@ -218,9 +225,14 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             continue
         indent = len(line) - len(body)
         entry = _YAML_ENTRY_RE.match(line)
+        # A column-0 `---` / `...` always ends the node before it.
+        marker = _YAML_DOC_MARKER_RE.fullmatch(line) is not None
         # After a bare plain scalar a real entry would be a YAML error, so a
         # line that only looks like one is more of the scalar.
-        continuation = owner is not None and indent > owner and (entry is None or bare_plain)
+        continuation = (
+            not marker and owner is not None and indent > owner and (entry is None or bare_plain)
+        )
+        header = marker or (line.startswith("%") and not continuation)  # or a directive
         if unsure or depth > 0 or continuation:
             keep.update(pending)  # a continuation line: the blanks are data
         else:
@@ -228,10 +240,12 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
                 rest = line[entry.end() :].strip()
             elif body.startswith("-") and body[1:2] in ("", " ", "\t"):
                 rest = body[1:].strip()
-            elif line.rstrip() in ("---", "..."):
+            elif header:
                 rest = ""
             else:
                 indent, rest = -1, body  # a bare scalar: anything may follow
+            if _YAML_PROPS_ONLY_RE.fullmatch(rest):
+                rest = ""  # `key: &a` / `- !tag`: the node starts on the next line
             bare_plain = indent < 0 and body[0] not in "[{\"'"
             owner = indent if rest and not rest.startswith("#") else None
         before = depth
