@@ -654,12 +654,12 @@ class BatchHandlerMixin:
             # Convert contents to messages format for CCR handler
             messages, _ = self._gemini_contents_to_messages(contents, system_instruction)
 
-            # Extract system instruction text if present
-            sys_text = None
-            if system_instruction:
-                parts = system_instruction.get("parts", [])
-                if parts and isinstance(parts[0], dict):
-                    sys_text = parts[0].get("text")
+            # Replay the system instruction that was forwarded, including any CCR
+            # retrieval instructions injected into it, with every text part joined.
+            forwarded_system, _ = self._gemini_contents_to_messages(
+                [], forwarded_req.get("request", {}).get("systemInstruction")
+            )
+            sys_text = next((m["content"] for m in forwarded_system), None)
 
             context.add_request(
                 BatchRequestContext(
@@ -692,6 +692,12 @@ class BatchHandlerMixin:
         from headroom.ccr import BatchResultProcessor, get_batch_context_store
 
         start_time = time.time()
+
+        # The route `/v1beta/batches/{batch_name}` captures only the id, but the
+        # upstream resource and the stored batch context both use the full
+        # `batches/<id>` name that batch create returned.
+        if not batch_name.startswith("batches/"):
+            batch_name = f"batches/{batch_name}"
 
         # Forward request to get batch status/results
         url = f"{self.GEMINI_API_URL}/v1beta/{batch_name}"

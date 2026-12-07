@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "headroom-ai"
-version = "0.44.0"
+version = "0.45.0"
 description = "Compress tool outputs, logs, JSON and chat history before each LLM call. Fewer input tokens, same answers; in-process, no API key. Library, proxy and MCP server."
 # PyPI renders this file; GitHub renders README.md. Keep the two in step on the
 # install commands and the savings claim (README.md "Proof" is the source).
@@ -68,7 +68,11 @@ dependencies = [
     "litellm>=1.96.2,<2.0",
     "click>=8.5.0",               # CLI framework; PYSEC-2026-2132 fix (command injection in click.edit())
     "rich>=13.0.0",               # Rich terminal output
-    "opentelemetry-api>=1.45.2",  # CVE-2026-114603 tracestate parsing; CVE-2026-126360 traceparent ReDoS
+    # >=1.45.2: CVE-2026-114603 tracestate parsing; CVE-2026-126360 traceparent ReDoS.
+    # <1.46: 1.46.0 (2026-12-04) changed get_logger(), and fastapi 0.165.1's own
+    # telemetry still calls it the old way, so the proxy answered every request,
+    # /health included, with a 500. Lift once fastapi or opentelemetry fixes it.
+    "opentelemetry-api>=1.45.2,<1.46",
     # AST-aware code slicing (CodeCompressor); binary wheel. 0.44.1 is excluded:
     # that PyPI release was a compromised supply-chain build shipping an
     # info-stealer `sg.exe` (Trojan:Win64/Lazy!MTB) alongside the real binary
@@ -344,6 +348,7 @@ dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "pytest-asyncio>=0.21.0",
+    "jsonschema>=4.23.0,<5.0",  # Validate versioned release evidence contracts
     "ruff==0.17.4",
     "mypy>=1.0.0",
     "pre-commit>=3.0.0",
@@ -461,8 +466,8 @@ constraint-dependencies = [
     "gitpython>=3.1.58",
     # GHSA-f4xh-w4cj-qxq8 (High) — transitive via langchain-core; fix at 0.8.18
     "langsmith>=0.9.0",
-    # CVE-2026-49825 (High, XSS) — transitive via lxml[html-clean]; fix at 0.4.5
-    "lxml-html-clean>=0.4.5",
+    # CVE-2026-49825 (fix 0.4.5) and CVE-2026-141555 (fix 0.4.7) — transitive via lxml[html-clean]
+    "lxml-html-clean>=0.4.7",
     # CVE-2026-5241 (High) — direct optional dep for proxy/ml/voice; fix at 5.5.0
     "transformers>=5.5.0",
     # GHSA-xmj3-9gf7-h52w — Windows wheel namespace path traversal.
