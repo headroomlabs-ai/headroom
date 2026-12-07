@@ -222,10 +222,17 @@ def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: 
     [
         ("", "--- {\n  name: svc,\n    replicas: 2,\n  image: app,\n", ()),
         ("", "--- {a: '}',\n  name: svc,\n    replicas: 2,\n  image: app,\n", ()),
+        ("", "--- {\n  name: svc,\n    replicas: 2,\n  image: app,\n  a: 'x'# }\n  ,\n", ()),
         ("version: 2\n", 'job: {?"}": filler,\n', ("job",)),
         ("version: 2\n", 'job: { ? "key"\n  :"}",\n', ("job",)),
     ],
-    ids=["doc-start", "doc-start-quoted-closer", "compact-key", "split-entry"],
+    ids=[
+        "doc-start",
+        "doc-start-quoted-closer",
+        "quote-then-comment",
+        "compact-key",
+        "split-entry",
+    ],
 )
 def test_yaml_flow_blank_line_survives_compress(
     before: str, flow: str, path: tuple[str, ...], newline: str

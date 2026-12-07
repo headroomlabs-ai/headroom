@@ -105,7 +105,8 @@ def _yaml_quote_end(line: str, start: int) -> int | None:
 def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bool]:
     """Flow depth after ``line``, whether a node may start where it ends, and
     whether the line's flow context is uncertain: a quote inside a flow
-    collection, or an unbalanced set of brackets, was read as plain text.
+    collection, an unbalanced set of brackets, or a ``#`` with brackets after
+    it was read as plain text.
 
     One forward pass. A quote or a ``[`` / ``{`` only starts something where
     a node can start: line start in block context, after ``[ { ,`` in a flow
@@ -117,7 +118,7 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
         if not _YAML_FLOW_CHAR_RE.search(line):
             return 0, True, False
         at_node = True  # block context: each line may start a node
-    after_quote = plain_quote = False
+    after_quote = plain_quote = hash_brackets = False
     plain_brackets = 0  # brackets read as plain scalar text, opened minus closed
     i = 0
     if depth == 0:  # a BOM and a `---` document marker come before the root node
@@ -130,8 +131,11 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
         if ch in " \t":
             i += 1
             continue
-        # A comment follows whitespace, or a flow indicator inside a collection.
-        if ch == "#" and (i == 0 or line[i - 1] in " \t" or depth > 0 and line[i - 1] in ",[]{}"):
+        # A comment follows whitespace, a closing quote, or a flow indicator
+        # inside a collection.
+        if ch == "#" and (
+            i == 0 or after_quote or line[i - 1] in " \t" or depth > 0 and line[i - 1] in ",[]{}"
+        ):
             break
         if ch in "\"'" and at_node:
             end = _yaml_quote_end(line, i)
@@ -158,13 +162,15 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             continue
         else:
             at_node = False  # plain scalar text
-            if ch in "[{":
+            if ch == "#" and _YAML_FLOW_CHAR_RE.search(line, i):
+                hash_brackets = True  # brackets after a `#` read as text
+            elif ch in "[{":
                 plain_brackets += 1
             elif ch in "]}":
                 plain_brackets -= 1
         after_quote = False
         i += 1
-    return depth, at_node, plain_quote or plain_brackets != 0
+    return depth, at_node, plain_quote or hash_brackets or plain_brackets != 0
 
 
 def _yaml_raw_flow_delta(line: str) -> int:
