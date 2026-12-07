@@ -101,6 +101,8 @@ existing="$(printf '%s' "$issues_json" \
   | jq -r --arg marker "$marker" --arg bot "$bot" "$week_issue_jq" | head -n 1)"
 
 # Close the bot's open triage issues from earlier weeks in favour of issue $1.
+# Only call it with an open issue: an earlier week's open issue is never
+# replaced by one the owner has already closed.
 supersede_older_weeks() {
   local current="$1" older
   for older in $(printf '%s' "$issues_json" \
@@ -110,6 +112,13 @@ supersede_older_weeks() {
     gh issue close "$older" --repo "$REPO" --reason "not planned"
     echo "Closed #$older as superseded by #$current."
   done
+}
+
+# This week's issue already exists: supersede earlier weeks only if it is open.
+supersede_if_open() {
+  if [ "$(printf '%s' "$issue_json" | jq -r .state)" = "open" ]; then
+    supersede_older_weeks "$1"
+  fi
 }
 
 if [ -n "$existing" ]; then
@@ -126,7 +135,7 @@ if [ -n "$existing" ]; then
     | awk -v at="$recorded_at" 'NF == 2 && $2 > at { n++ } END { print n + 0 }')"
   if [ -n "$recorded" ] && [ "$recorded_state" = "$state" ] && [ "$changed_since" -eq 0 ]; then
     echo "Week $week_key already has issue #$existing and the open critical/high alerts are unchanged. Nothing to do."
-    supersede_older_weeks "$existing"
+    supersede_if_open "$existing"
     exit 0
   fi
   {
@@ -136,7 +145,7 @@ if [ -n "$existing" ]; then
   } > comment.md
   gh issue comment "$existing" --repo "$REPO" --body-file comment.md
   echo "Week $week_key: posted updated counts to #$existing."
-  supersede_older_weeks "$existing"
+  supersede_if_open "$existing"
   exit 0
 fi
 
@@ -151,7 +160,7 @@ fi
   echo "### Open critical/high alerts: $count"
   echo
   if [ "$count" -eq 0 ] && [ "$medium" -gt 0 ]; then
-    echo "None. Open medium alerts: $medium. Fix or dismiss them, then close this issue."
+    echo "None. Medium alerts open when this issue was opened: $medium (re-runs track critical/high only). Fix or dismiss them, then close this issue."
   elif [ "$count" -eq 0 ]; then
     echo "None. Close this issue to record the review."
   else

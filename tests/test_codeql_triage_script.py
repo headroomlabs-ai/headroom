@@ -253,7 +253,7 @@ def test_issue_carries_a_priority_label_for_vanta(harness):
     all_clear, medium_only, open_alert = state()["issues"]
     assert all_clear["labels"] == ["security", "P3"]
     assert medium_only["labels"] == ["security", "P2"]
-    assert "Open medium alerts: 1." in medium_only["body"]
+    assert "Medium alerts open when this issue was opened: 1 " in medium_only["body"]
     assert open_alert["labels"] == ["security", "P1"]
 
 
@@ -277,6 +277,22 @@ def test_a_new_week_closes_the_bots_open_issues_from_earlier_weeks(harness):
     assert issues[1]["comments"] == []  # already closed: untouched
     assert issues[2]["state"] == "open"  # not the bot's: untouched
     assert issues[4]["state"] == "open"
+
+
+def test_a_closed_current_week_does_not_supersede_an_open_earlier_week(harness):
+    set_alerts, state, edit_issue, run = harness
+    set_alerts(_alert(1))
+    run("2026-10-05")  # 1
+    run("2026-10-12")  # 2, which supersedes 1
+    edit_issue(1, state="open")  # the owner reopened last week's issue
+    edit_issue(2, state="closed")  # and closed this week's
+
+    set_alerts(_alert(1), _alert(2, created_at="2026-10-13T09:00:00Z"))
+    run("2026-10-14")  # re-run: comments on the closed #2
+
+    issues = {i["number"]: i for i in state()["issues"]}
+    assert issues[2]["state"] == "closed"
+    assert issues[1]["state"] == "open"  # not replaced by a closed issue
 
 
 def test_no_alerts_still_records_the_review(harness):
