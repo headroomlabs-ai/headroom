@@ -325,3 +325,19 @@ def test_yaml_blank_lines_after_a_directive_are_elided_by_compress() -> None:
 
     shown = result.compressed.rsplit("\n[", 1)[0]
     assert list(yaml.safe_load_all(shown)) == list(yaml.safe_load_all(content))
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("props", ["!!str", "&a"])
+def test_yaml_no_break_space_after_node_properties_survives_compress(
+    props: str, newline: str
+) -> None:
+    yaml = pytest.importorskip("yaml")
+    content = (
+        _scalar_comments() + "version: 2\nname: demo\nmetadata:\n  name: svc\n"
+        f"  namespace: default\njob: {props} \xa0\n\n  then restart\ntail: 1\n"
+    ).replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 12
+    assert yaml.safe_load(result.compressed.rsplit("\n[", 1)[0])["job"] == "\xa0\nthen restart"
