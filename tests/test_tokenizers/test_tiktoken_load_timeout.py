@@ -371,13 +371,18 @@ def test_a_success_landing_at_the_timeout_does_not_latch(
     monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: object())
     monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.2")
 
-    with pytest.raises(tc.TiktokenLoadError):
-        tc.load_encoding("success-at-timeout")
+    # The worker succeeds and is held in its own cleanup while the caller
+    # reaches its timeout; the release keeps the test from hanging on the
+    # shared bookkeeping.
+    timer = threading.Timer(0.5, release.set)
+    timer.start()
+    try:
+        with pytest.raises(tc.TiktokenLoadError):
+            tc.load_encoding("success-at-timeout")
+    finally:
+        timer.cancel()
 
-    # The worker succeeded and is held in its own cleanup while the caller
-    # reaches its timeout; a later load must still find the encoding.
     assert entered.wait(5)
-    release.set()
     _join_load_workers()
 
     assert tc.load_encoding("success-at-timeout") is not None
