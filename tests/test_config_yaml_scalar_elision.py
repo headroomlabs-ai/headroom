@@ -202,8 +202,9 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
         'job: {?"}": filler, note: rotate keys\n\nthen restart}\ntail: 1\n',
         'job: { ? "key"\n  :"}", note: rotate keys\n\nthen restart}\ntail: 1\n',
         "job: {?\"k]\": 1, t: here's 'x, d: '}', note: rotate keys\n\nthen restart}\n",
+        "--- {x, '}', note: rotate keys\n\nthen restart}\n",
     ],
-    ids=["doc-start", "bom", "compact-key", "split-entry", "mixed"],
+    ids=["doc-start", "bom", "compact-key", "split-entry", "mixed", "doc-start-comma"],
 )
 def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: str) -> None:
     yaml = pytest.importorskip("yaml")
@@ -220,10 +221,11 @@ def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: 
     ("before", "flow", "path"),
     [
         ("", "--- {\n  name: svc,\n    replicas: 2,\n  image: app,\n", ()),
+        ("", "--- {a: '}',\n  name: svc,\n    replicas: 2,\n  image: app,\n", ()),
         ("version: 2\n", 'job: {?"}": filler,\n', ("job",)),
         ("version: 2\n", 'job: { ? "key"\n  :"}",\n', ("job",)),
     ],
-    ids=["doc-start", "compact-key", "split-entry"],
+    ids=["doc-start", "doc-start-quoted-closer", "compact-key", "split-entry"],
 )
 def test_yaml_flow_blank_line_survives_compress(
     before: str, flow: str, path: tuple[str, ...], newline: str

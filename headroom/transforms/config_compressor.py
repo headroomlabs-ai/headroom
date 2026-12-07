@@ -104,7 +104,8 @@ def _yaml_quote_end(line: str, start: int) -> int | None:
 
 def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bool]:
     """Flow depth after ``line``, whether a node may start where it ends, and
-    whether a quote inside a flow collection was read as plain text.
+    whether the line's flow context is uncertain: a quote inside a flow
+    collection, or an unbalanced set of brackets, was read as plain text.
 
     One forward pass. A quote or a ``[`` / ``{`` only starts something where
     a node can start: line start in block context, after ``[ { ,`` in a flow
@@ -117,7 +118,12 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             return 0, True, False
         at_node = True  # block context: each line may start a node
     after_quote = plain_quote = False
+    plain_brackets = 0  # brackets read as plain scalar text, opened minus closed
     i = 0
+    if depth == 0:  # a BOM and a `---` document marker come before the root node
+        i = 1 if line.startswith("\ufeff") else 0
+        if line.startswith("---", i) and line[i + 3 : i + 4] in ("", " ", "\t"):
+            i += 3
     while i < len(line):
         ch = line[i]
         nxt = line[i + 1 : i + 2]
@@ -134,8 +140,8 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             i = end + 1
             at_node, after_quote = False, True
             continue
-        if ch in "\"'" and depth > 0:
-            plain_quote = True
+        if ch in "\"'" and (depth > 0 or plain_brackets > 0):
+            plain_quote = True  # a quote that may sit in a flow collection
         if ch in "[{" and (at_node or depth > 0):
             depth, at_node = depth + 1, True
         elif ch in "]}" and depth > 0:
@@ -152,9 +158,13 @@ def _yaml_flow_scan(line: str, depth: int, at_node: bool) -> tuple[int, bool, bo
             continue
         else:
             at_node = False  # plain scalar text
+            if ch in "[{":
+                plain_brackets += 1
+            elif ch in "]}":
+                plain_brackets -= 1
         after_quote = False
         i += 1
-    return depth, at_node, plain_quote
+    return depth, at_node, plain_quote or plain_brackets != 0
 
 
 def _yaml_raw_flow_delta(line: str) -> int:
@@ -174,8 +184,8 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     it that is not itself a mapping entry. Inside a flow collection
     (``[...]`` / ``{...}``) every blank is kept. Errs towards keeping a blank:
     once a line's flow brackets read differently with and without the quote
-    and node rules, or a quote inside a flow collection reads as plain text,
-    every later blank is kept.
+    and node rules, a quote inside a flow collection reads as plain text, or
+    brackets read as plain text do not balance, every later blank is kept.
     """
     keep: set[int] = set()
     pending: list[int] = []
@@ -206,8 +216,8 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
                 indent, rest = -1, body  # a bare scalar: anything may follow
             owner = indent if rest and not rest.startswith("#") else None
         before = depth
-        depth, at_node, plain_quote = _yaml_flow_scan(line, depth, at_node)
-        if plain_quote or depth - before != _yaml_raw_flow_delta(line):
+        depth, at_node, uncertain = _yaml_flow_scan(line, depth, at_node)
+        if uncertain or depth - before != _yaml_raw_flow_delta(line):
             unsure = True
         pending.clear()
     return keep
