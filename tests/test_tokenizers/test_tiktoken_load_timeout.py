@@ -301,6 +301,10 @@ def test_late_worker_keeps_the_reader_installed_after_it(
     """A worker that lands after its caller returned must not restore its reader."""
     import tiktoken
 
+    # Before the load installs the guard: this is tiktoken's own reader, and the
+    # test must put it back, not the wrapper a still-running worker holds.
+    original_reader = tiktoken.load.read_file
+
     def stalled(_name: str):
         _stall_release.wait(5)
         return object()
@@ -311,7 +315,6 @@ def test_late_worker_keeps_the_reader_installed_after_it(
     with pytest.raises(tc.TiktokenLoadError):
         tc.load_encoding("stall-reader")
 
-    real_reader = tiktoken.load.read_file
     new_reader = lambda *_args, **_kwargs: b""  # noqa: E731 - a stand-in reader
     try:
         tiktoken.load.read_file = new_reader
@@ -319,7 +322,11 @@ def test_late_worker_keeps_the_reader_installed_after_it(
         _join_load_workers()
         assert tiktoken.load.read_file is new_reader
     finally:
-        tiktoken.load.read_file = real_reader
+        tiktoken.load.read_file = original_reader
+
+    assert tiktoken.load.read_file is original_reader
+    assert tc._guard_depth == 0
+    assert tc._guard_wrapper is None
 
 
 def test_marker_gate_measures_both_sides_in_one_unit(
