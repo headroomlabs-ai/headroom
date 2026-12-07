@@ -213,3 +213,29 @@ def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: 
     stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
     assert elided > 0
     assert yaml.safe_load(stripped) == yaml.safe_load(content)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("before", "flow", "path"),
+    [
+        ("", "--- {\n  name: svc,\n    replicas: 2,\n  image: app,\n", ()),
+        ("version: 2\n", 'job: {?"}": filler,\n', ("job",)),
+        ("version: 2\n", 'job: { ? "key"\n  :"}",\n', ("job",)),
+    ],
+    ids=["doc-start", "compact-key", "split-entry"],
+)
+def test_yaml_flow_blank_line_survives_compress(
+    before: str, flow: str, path: tuple[str, ...], newline: str
+) -> None:
+    yaml = pytest.importorskip("yaml")
+    tail = "  note: rotate keys\n\n  then restart}\n"
+    content = (before + _scalar_comments() + flow + tail).replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 12
+
+    node = yaml.safe_load(result.compressed.rsplit("\n[", 1)[0])
+    for key in path:
+        node = node[key]
+    assert node["note"] == "rotate keys\nthen restart"
