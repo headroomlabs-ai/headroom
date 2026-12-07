@@ -1,6 +1,6 @@
 {
   "name": "headroom-opencode",
-  "version": "0.44.0",
+  "version": "0.45.0",
   "description": "Headroom proxy integration plugin for OpenCode - routes LLM traffic through the Headroom proxy for token compression",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@opencode-ai/plugin": "^1.18.2",
-    "headroom-ai": "^0.43.1"
+    "headroom-ai": "^0.45.0"
   },
   "peerDependencies": {
     "@ai-sdk/openai-compatible": "*",
@@ -38,7 +38,7 @@
     }
   },
   "devDependencies": {
-    "effect": "4.1.2",
+    "effect": "4.1.7",
     "@opencode/plugin": "^2.0.14",
     "@types/node": "^26.1.1",
     "@typescript/native": "npm:typescript@^7.0.2",
@@ -49,10 +49,13 @@
   "overrides": {
     "effect": "$effect",
     "esbuild": "^0.28.2",
-    "glob": "14.0.3",
-    "minimatch": "11.0.3",
+    "glob": "14.0.7",
+    "minimatch": "11.0.10",
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.1",
     "zod": "4.6.7",
-    "toml": "5.0.1"
+    "toml": "5.0.1",
+    "tar": "7.5.22"
   },
   "license": "Apache-2.0"
 }
