@@ -347,6 +347,16 @@ def run_health_check(
         completed = (run or _default_runner)(argv, timeout)
     except FileNotFoundError:
         return Finding(Severity.FAIL, f"health check not run: {spec.command} not found on PATH")
+    except OSError as exc:  # found but not runnable: no permission, Exec format error, ...
+        reason = exc.strerror or str(exc)
+        if exc.filename:
+            reason = f"{reason}: {exc.filename}"
+        return Finding(
+            Severity.FAIL,
+            f"health check not run: {spec.command} could not be started",
+            f"{redact(reason, home)}\nReinstall it, or remove the broken {spec.command} from "
+            "PATH, then retry.",
+        )
     except subprocess.TimeoutExpired:
         return Finding(
             Severity.FAIL,

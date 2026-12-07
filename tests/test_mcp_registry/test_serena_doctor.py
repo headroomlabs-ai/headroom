@@ -375,6 +375,19 @@ def test_probe_failed_verdict_wins_over_exit_zero():
     assert finding.severity is sd.Severity.FAIL
 
 
+def test_probe_that_cannot_start_reports_why_without_leaking_home():
+    # e.g. an executable `uvx` that is not a program: Exec format error (ENOEXEC).
+    def runner(argv, timeout):
+        raise OSError(8, "Exec format error", str(HOME / ".local" / "bin" / "uvx"))
+
+    finding = sd.run_health_check(build_serena_spec("claude-code"), Path("/repo"), HOME, run=runner)
+
+    assert finding.severity is sd.Severity.FAIL
+    assert finding.summary == "health check not run: uvx could not be started"
+    assert "Exec format error: ~/.local/bin/uvx" in (finding.hint or "")
+    assert str(HOME) not in (finding.hint or "")
+
+
 def test_probe_reads_verdicts_per_stream():
     # A pass on stdout without a trailing newline must not swallow a failure on stderr.
     finding = sd.run_health_check(
@@ -672,3 +685,26 @@ def test_cli_keeps_reporting_when_the_latest_log_disappears(monkeypatch, tmp_pat
     assert result.exception is None, result.output
     assert result.exit_code == 0, result.output
     assert "✓ uvx, node and npm resolve to native binaries" in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX exec format error")
+def test_cli_probe_with_unrunnable_uvx_reports_it_and_exits_2(monkeypatch, tmp_path: Path):
+    # Arrange: the uvx Serena would run is executable text with no shebang.
+    _cli_env(monkeypatch, tmp_path, LINUX_TOOLS)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uvx = bin_dir / "uvx"
+    uvx.write_text("not a program\n")
+    uvx.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    # Act
+    result = CliRunner().invoke(main, ["mcp", "doctor", "--probe", "--project", str(tmp_path)])
+
+    # Assert: no crash; the other checks, the reason and the recovery steps are all reported.
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 2, result.output
+    assert "✓ uvx, node and npm resolve to native binaries" in result.output
+    assert "✗ health check not run: uvx could not be started" in result.output
+    assert "Exec format error" in result.output
+    assert "/mcp, select serena and choose Reconnect" in result.output
