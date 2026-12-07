@@ -295,3 +295,31 @@ def test_yaml_flow_blank_line_survives_compress(
     for key in path:
         node = node[key]
     assert node["note"] == "rotate keys\nthen restart"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_yaml_anchor_only_value_then_flow_survives_compress(newline: str) -> None:
+    yaml = pytest.importorskip("yaml")
+    content = (
+        _scalar_comments() + "version: 2\nname: demo\nmetadata:\n  name: svc\n"
+        "  namespace: default\njob: &a\n  [!<tag:example.com,2026:a]> first\n\nsecond]\n"
+        "tail: 1\n"
+    ).replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 12
+
+    # BaseLoader: plain strings, so the unknown tag still loads
+    node = yaml.load(result.compressed.rsplit("\n[", 1)[0], Loader=yaml.BaseLoader)
+    assert node["job"] == ["first\nsecond"]
+
+
+def test_yaml_blank_lines_after_a_directive_are_elided_by_compress() -> None:
+    yaml = pytest.importorskip("yaml")
+    content = "%YAML 1.1\n---\n" + "".join(f"option_{i}: value {i}\n\n" for i in range(100))
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 100
+
+    shown = result.compressed.rsplit("\n[", 1)[0]
+    assert list(yaml.safe_load_all(shown)) == list(yaml.safe_load_all(content))
