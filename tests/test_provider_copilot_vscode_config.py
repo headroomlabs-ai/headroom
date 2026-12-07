@@ -152,6 +152,29 @@ def test_configure_refuses_malformed_and_unmanaged_override(tmp_path: Path) -> N
         assert path.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.parametrize(
+    "original",
+    [
+        '{\n  "settingsSync.ignoredSettings": [\n'
+        '    "github.copilot.advanced.debug.overrideProxyUrl",\n'
+        '    "github.copilot.advanced.debug.overrideCapiUrl"\n  ]\n}\n',
+        '{\n  // "github.copilot.advanced.debug.overrideProxyUrl": "http://old",\n'
+        '  /* "github.copilot.advanced.debug.overrideAuthType": "token" */\n'
+        '  "editor.tabSize": 2\n}\n',
+    ],
+    ids=["settings-sync-ignore-list", "commented-out"],
+)
+def test_configure_ignores_override_key_names_that_are_not_settings(
+    tmp_path: Path, original: str
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8788") == "added"
+    assert remove_vscode_proxy_settings(path)
+    assert path.read_text(encoding="utf-8") == original
+
+
 @pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])
 def test_configure_and_remove_preserve_windows_line_endings_and_bom(
     tmp_path: Path, prefix: bytes
