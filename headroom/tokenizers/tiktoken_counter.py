@@ -11,6 +11,7 @@ It supports multiple encodings:
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import os
 import threading
@@ -36,6 +37,13 @@ class TiktokenLoadError(RuntimeError):
 
 # Encoding names whose bounded load already timed out — don't block on them again.
 _load_failed: set[str] = set()
+
+# Which attempt last succeeded, per encoding. The timeout path adds a name to
+# _load_failed only when no attempt at or after its own has succeeded, so a
+# worker that finishes around the caller's timeout wins regardless of which
+# thread runs last.
+_load_attempt = itertools.count(1)
+_load_succeeded: dict[str, int] = {}
 
 # One read_file guard shared by every load in flight. The first load installs
 # it and the last restores it, so concurrent loads do not serialize and a
@@ -174,11 +182,15 @@ def _get_encoding(encoding_name: str):
         raise TiktokenLoadError(f"tiktoken encoding {encoding_name!r} previously failed to load")
 
     box: dict[str, Any] = {}
+    attempt = next(_load_attempt)
 
     def _load() -> None:
         try:
             with _refuse_vocab_downloads():
                 enc = tiktoken.get_encoding(encoding_name)
+            # Record the success before the timeout path can look: a worker that
+            # finishes as the caller gives up must not leave the name latched.
+            _load_succeeded[encoding_name] = attempt
             # A load that completes after its timeout succeeded: un-stick the
             # fast-fail so callers recover instead of falling back forever.
             _load_failed.discard(encoding_name)
@@ -191,7 +203,11 @@ def _get_encoding(encoding_name: str):
     worker.join(_load_timeout_seconds())
 
     if worker.is_alive():
-        _load_failed.add(encoding_name)
+        # Only latch when nothing at or after this attempt has succeeded: the
+        # worker can finish between the check above and this line, and a success
+        # must win regardless of scheduling.
+        if _load_succeeded.get(encoding_name, 0) < attempt:
+            _load_failed.add(encoding_name)
         logger.warning(
             "tiktoken encoding %r did not load within %.1fs (likely a stalled vocab "
             "download); falling back to token estimation. Pre-populate TIKTOKEN_CACHE_DIR "

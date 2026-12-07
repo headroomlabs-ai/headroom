@@ -32,6 +32,7 @@ def _join_load_workers(timeout: float = 5.0) -> None:
 def _reset_encoding_state(monkeypatch: pytest.MonkeyPatch):
     tc._get_encoding.cache_clear()
     tc._load_failed.clear()
+    tc._load_succeeded.clear()
     yield
     # A bounded load's worker outlives the caller's timeout. Release and join
     # it before monkeypatch restores the encoder and the reader, so a late
@@ -41,6 +42,7 @@ def _reset_encoding_state(monkeypatch: pytest.MonkeyPatch):
     _stall_release.clear()
     tc._get_encoding.cache_clear()
     tc._load_failed.clear()
+    tc._load_succeeded.clear()
 
 
 def _stalled_get_encoding(_name: str):
@@ -348,3 +350,34 @@ def test_marker_gate_measures_both_sides_in_one_unit(
     assert kc.payload_token_counts(original, marked) == (len(original), len(marked))
     # Once it is there, both sides are counted in tokens, never one of each.
     assert kc.payload_token_counts(original, marked) == (1, 3)
+
+
+def test_a_success_landing_at_the_timeout_does_not_latch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that succeeds around the caller's timeout must not be remembered as failed."""
+    import tiktoken
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _DiscardPauses(set):
+        def discard(self, item):
+            super().discard(item)
+            entered.set()
+            release.wait(5)
+
+    monkeypatch.setattr(tc, "_load_failed", _DiscardPauses())
+    monkeypatch.setattr(tiktoken, "get_encoding", lambda _name: object())
+    monkeypatch.setenv("HEADROOM_TIKTOKEN_LOAD_TIMEOUT_SECONDS", "0.2")
+
+    with pytest.raises(tc.TiktokenLoadError):
+        tc.load_encoding("success-at-timeout")
+
+    # The worker succeeded and is held in its own cleanup while the caller
+    # reaches its timeout; a later load must still find the encoding.
+    assert entered.wait(5)
+    release.set()
+    _join_load_workers()
+
+    assert tc.load_encoding("success-at-timeout") is not None
