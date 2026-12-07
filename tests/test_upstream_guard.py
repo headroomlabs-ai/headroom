@@ -325,14 +325,25 @@ def _is_loopback(host: object) -> bool:
 _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 
 
-def _expected_ws_close(exc: WebSocketDisconnect) -> bool:
+_BLOCKED = "outbound network blocked in test"
+# The first frame of a Responses WebSocket session; the handlers that accept
+# before dialing pick their upstream when it arrives.
+_WS_FIRST_FRAME = {"type": "response.create", "response": {"model": "gpt-5", "input": "x"}}
+_WS_MAX_FRAMES = 20
+
+
+def _expected_ws_close(exc: WebSocketDisconnect, frames: list[str]) -> bool:
     """A policy refusal, or a failed dial to the blocked default upstream.
 
-    An origin refusal is not expected: the probes send no Origin, and a probe
+    A handler that dials at the handshake closes 1011; one that accepted first
+    reports the failed dial in an error frame and then closes normally. An
+    origin refusal is not expected: the probes send no Origin, and a probe
     stopped there would never reach the upstream choice it is meant to test.
     """
     if exc.code == 1008:
         return exc.reason != "origin not allowed"
+    if exc.code == 1000:
+        return any('"type": "error"' in f and _BLOCKED in f for f in frames)
     return (exc.code, exc.reason) == (1011, "upstream connection failed")
 
 
@@ -354,7 +365,7 @@ def _block_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         # An IP literal resolves locally; only a name lookup reaches DNS.
         if _ip(host) is None and not _is_loopback(host):
             refused.append(f"dns:{host}")
-            raise socket.gaierror(socket.EAI_NONAME, "outbound network blocked in test")
+            raise socket.gaierror(socket.EAI_NONAME, _BLOCKED)
         return real_getaddrinfo(host, *args, **kwargs)
 
     def _check(address: object) -> None:
@@ -362,7 +373,7 @@ def _block_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         host = address[0] if isinstance(address, tuple) else None
         if not _is_loopback(host):
             refused.append(f"connect:{host}")
-            raise OSError(errno.ENETUNREACH, "outbound network blocked in test")
+            raise OSError(errno.ENETUNREACH, _BLOCKED)
 
     def connect(self: socket.socket, address: Any) -> None:
         _check(address)
@@ -431,20 +442,26 @@ def test_no_route_forwards_to_a_loopback_upstream() -> None:
                     for body in bodies:
                         client.request(method, path, headers=headers, json=body)
 
-            # The WebSocket handlers pick and dial their upstream at the handshake,
-            # before the first client frame, so opening the socket is the probe.
+            # Some WebSocket handlers dial their upstream at the handshake, others
+            # accept first and dial on the first client frame. So each probe sends
+            # one frame and reads until the server closes.
             for path in sorted(ws_probes):
                 for unlock in _UNLOCK_HEADERS:
                     headers = {**unlock, "x-headroom-base-url": internal.url}
                     # A policy refusal or a failed dial to the blocked default
-                    # upstream is expected. Any other close, or a handler crash
-                    # (re-raised by the test client), fails the sweep.
+                    # upstream is expected. Any other close, a socket left open,
+                    # or a handler crash (re-raised by the test client) fails
+                    # the sweep.
+                    frames: list[str] = []
                     try:
-                        with client.websocket_connect(path, headers=headers):
-                            pass
+                        with client.websocket_connect(path, headers=headers) as ws:
+                            ws.send_json(_WS_FIRST_FRAME)
+                            for _ in range(_WS_MAX_FRAMES):
+                                frames.append(ws.receive_text())
+                        unexpected_closes.append(f"{path}: still open after {len(frames)} frames")
                     except WebSocketDisconnect as exc:
-                        if not _expected_ws_close(exc):
-                            unexpected_closes.append(f"{path}: {exc.code} {exc.reason!r}")
+                        if not _expected_ws_close(exc, frames):
+                            unexpected_closes.append(f"{path}: {exc.code} {exc.reason!r} {frames}")
         # Read after the client exits: leaving it joins the app's portal, so a
         # handler still forwarding after a probe returned has finished by now.
         reached = list(internal.hits)
