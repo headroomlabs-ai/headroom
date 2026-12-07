@@ -155,6 +155,8 @@ def _scalar_comments(n: int = 12) -> str:
             "then run] make\nall",
         ),
         ("job:\n  note: a\n    \xa0\n", ("job", "note"), "a \xa0"),
+        ("job:\n  note: !!str \xa0\n\n    then restart\n", ("job", "note"), "\xa0\nthen restart"),
+        ("job:\n  - &a \xa0\n\n    then restart\n", ("job", 0), "\xa0\nthen restart"),
     ],
 )
 def test_yaml_blank_line_inside_plain_scalar_survives(

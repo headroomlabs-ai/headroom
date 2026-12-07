@@ -237,9 +237,9 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             keep.update(pending)  # a continuation line: the blanks are data
         else:
             if entry is not None:
-                rest = line[entry.end() :].strip()
+                rest = line[entry.end() :].strip(" \t")
             elif body.startswith("-") and body[1:2] in ("", " ", "\t"):
-                rest = body[1:].strip()
+                rest = body[1:].strip(" \t")
             elif header:
                 rest = ""
             else:
