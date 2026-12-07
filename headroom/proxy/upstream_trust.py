@@ -181,17 +181,22 @@ def is_trusted_upstream(url: str | None, config: Any = None, provider: str | Non
 
 
 def is_trusted_openai_upstream(url: str | None, config: Any = None) -> bool:
-    """Whether the process OpenAI key may be sent to this HTTPS destination."""
+    """Whether the process OpenAI key may be sent to this destination.
+
+    Only the canonical OpenAI origin or the configured ``openai_api_url`` origin
+    qualify, compared as (scheme, host, effective port) and only over https:
+    ``https://gateway.example:8443`` is not ``https://gateway.example``.
+    ``HEADROOM_UPSTREAM_ALLOWED_HOSTS`` does not widen this; it designates hosts
+    for extra headers, not for the OpenAI key.
+    """
 
     configured_url = getattr(config, "openai_api_url", None)
-    candidate = url or configured_url or "https://api.openai.com"
-    parsed = urlparse(candidate)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    configured = configured_url if isinstance(configured_url, str) else None
+    destination = _origin(url or configured or f"https://{_PROVIDER_DEFAULT_HOSTS['openai']}")
+    if destination is None or destination[0] != "https":
         return False
-
-    host = parsed.hostname.lower()
-    configured_host = url_host(configured_url)
-    return host == "api.openai.com" or host == configured_host
+    allowed = {("https", _PROVIDER_DEFAULT_HOSTS["openai"], 443), _origin(configured)}
+    return destination in allowed
 
 
 def warn_untrusted_once(url: str | None, *, request_id: str | None = None) -> None:

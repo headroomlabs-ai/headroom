@@ -80,9 +80,17 @@ async def handle_openai_responses_subpath(
     request: Request,
     api_base_url: str,
     sub_path: str,
+    config: Any = None,
 ) -> Response:
     """Forward a Responses API subpath request to the configured OpenAI upstream."""
+    from headroom.proxy.helpers import apply_openai_api_key_fallback
+
     url = openai_responses_subpath_url(api_base_url, sub_path, request.url.query)
+    headers = apply_openai_api_key_fallback(
+        normalize_openai_responses_headers(dict(request.headers.items())),
+        upstream_url=url,
+        config=config,
+    )
     try:
         body = await request.body()
     except ClientDisconnect:
@@ -92,7 +100,7 @@ async def handle_openai_responses_subpath(
         resp = await http_client.request(
             request.method,
             url,
-            headers=normalize_openai_responses_headers(dict(request.headers.items())),
+            headers=headers,
             content=body,
             timeout=120.0,
         )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -2260,6 +2261,15 @@ def merge_extra_headers(
     return merged
 
 
+@functools.cache
+def _warn_openai_api_key_unset_once() -> None:
+    logger.warning(
+        "OpenAI request has no Authorization or api-key header and OPENAI_API_KEY is "
+        "not set; the upstream will likely reject it with 401. Send a key from the "
+        "client or set OPENAI_API_KEY in the proxy environment."
+    )
+
+
 def apply_openai_api_key_fallback(
     headers: dict[str, str],
     *,
@@ -2277,13 +2287,14 @@ def apply_openai_api_key_fallback(
     if any(key.lower() in {"authorization", "api-key"} for key in headers):
         return headers
 
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        return headers
-
     from headroom.proxy.upstream_trust import is_trusted_openai_upstream
 
     if not is_trusted_openai_upstream(upstream_url, config):
+        return headers
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        _warn_openai_api_key_unset_once()
         return headers
 
     authenticated = dict(headers)

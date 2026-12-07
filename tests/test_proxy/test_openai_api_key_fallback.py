@@ -224,3 +224,74 @@ def test_openai_api_key_fallback_refuses_plaintext_http(
     )
 
     assert "authorization" not in {key.lower() for key in headers}
+
+
+@pytest.mark.parametrize(
+    ("destination", "expected"),
+    [
+        ("https://gateway.example/v1", "Bearer env-key"),
+        ("https://gateway.example:443/v1/chat/completions", "Bearer env-key"),
+        ("https://gateway.example:8443/v1", None),
+        ("https://api.openai.com:8443/v1", None),
+    ],
+)
+def test_openai_api_key_fallback_matches_full_origin_including_port(
+    monkeypatch: pytest.MonkeyPatch, destination: str, expected: str | None
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    config = ProxyConfig(openai_api_url="https://gateway.example:443/v1")
+
+    headers = apply_openai_api_key_fallback({}, upstream_url=destination, config=config)
+
+    assert headers.get("Authorization") == expected
+
+
+def _capture_upstream(client: TestClient, captured: dict[str, Any], payload: dict) -> None:
+    async def _upstream(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = {key.lower(): value for key, value in request.headers.items()}
+        return httpx.Response(200, json=payload, request=request)
+
+    client.app.state.proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_upstream))
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {**BODY, "stream": False}),
+        ("/v1/responses", {"model": "gpt-4o-mini", "input": "hello", "stream": False}),
+    ],
+)
+def test_requests_above_compression_threshold_use_process_api_key(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: dict
+) -> None:
+    from headroom.proxy import request_limit_policy
+
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    monkeypatch.setattr(request_limit_policy, "COMPRESSION_BODY_MAX_BYTES", 16)
+    app = create_app(_make_config())
+    captured: dict[str, Any] = {}
+
+    with TestClient(app) as client:
+        _capture_upstream(client, captured, UPSTREAM_RESPONSE)
+        response = client.post(path, json=body)
+
+    assert response.status_code == 200, response.text
+    assert captured["url"].startswith(UPSTREAM)
+    assert captured["headers"]["authorization"] == "Bearer env-key"
+
+
+def test_responses_follow_up_uses_process_api_key_when_client_is_keyless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    app = create_app(_make_config())
+    captured: dict[str, Any] = {}
+
+    with TestClient(app) as client:
+        _capture_upstream(client, captured, {"id": "resp_1", "status": "completed"})
+        response = client.get("/v1/responses/resp_1")
+
+    assert response.status_code == 200, response.text
+    assert captured["url"] == f"{UPSTREAM}/responses/resp_1"
+    assert captured["headers"]["authorization"] == "Bearer env-key"
