@@ -118,6 +118,32 @@ async def test_ccr_continuation_present_null_usage_does_not_502(gemini_request) 
     # The pre-continuation count (100) survives as the fallback.
     assert handler.outcomes[0].optimized_tokens == 100
     assert handler.outcomes[0].cache_read_tokens == 0
+    assert handler.outcomes[0].output_tokens == 5
+
+
+class _ThinkingContinuationHandler(_CcrHandler):
+    """Continuation from a thinking model: thoughts are billed as a separate bucket."""
+
+    async def handle_response(self, resp_json, contents, native_fns, api_call_fn, provider):  # noqa: ANN001, ANN201
+        return {
+            "candidates": [{"content": {"parts": [{"text": "resolved"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 10,
+                "thoughtsTokenCount": 500,
+                "totalTokenCount": 610,
+            },
+        }
+
+
+@pytest.mark.asyncio
+async def test_ccr_continuation_output_tokens_include_thinking(gemini_request) -> None:
+    handler = _Handler()
+    handler.ccr_response_handler = _ThinkingContinuationHandler()
+    response = await handler.handle_gemini_generate_content(gemini_request, "gemini-pro")
+
+    assert response.status_code == 200
+    assert handler.outcomes[0].output_tokens == 510
 
 
 class _NoUsageResponse:

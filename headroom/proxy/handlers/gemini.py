@@ -1161,7 +1161,13 @@ class GeminiHandlerMixin:
                     )
                     if usage.get("promptTokenCount") is not None:
                         provider_prompt_tokens = total_input_tokens
-                    output_tokens = _usage_int(usage.get("candidatesTokenCount"), output_tokens)
+                    if (
+                        usage.get("candidatesTokenCount") is not None
+                        or usage.get("thoughtsTokenCount") is not None
+                    ):
+                        output_tokens = gemini_output_tokens(
+                            usage
+                        )  # includes thinking tokens (2.5-family)
                     cache_read_tokens = _usage_int(
                         usage.get("cachedContentTokenCount"), cache_read_tokens
                     )
