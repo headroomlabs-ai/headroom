@@ -1674,6 +1674,19 @@ def test_fetch_copilot_models_never_sends_token_to_untrusted_origin(
     assert copilot_auth.fetch_copilot_models("http://api.githubcopilot.com:8080", "tid") is None
 
 
+def test_fetch_copilot_models_refuses_a_non_copilot_https_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_urlopen(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("must not dial a non-Copilot host")
+
+    monkeypatch.setattr(copilot_auth, "_urlopen", fail_urlopen)
+    monkeypatch.delenv("GITHUB_COPILOT_API_URL", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_PROXY_URL", raising=False)
+
+    assert copilot_auth.fetch_copilot_models("https://models.example.com", "tid") is None
+
+
 def test_fetch_copilot_models_returns_entries_from_trusted_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1600,7 +1600,9 @@ def fetch_copilot_models(api_url: str, token: str) -> list[dict[str, Any]] | Non
     """
     url = api_url.rstrip("/") + "/models"
     token = token.strip()
-    if not token or not _is_trusted_copilot_origin(url):
+    # Both checks, as on the auth path: a Copilot API host, and a trusted
+    # scheme/port for it. The origin check alone accepts any https host on 443.
+    if not token or not is_copilot_api_url(url) or not _is_trusted_copilot_origin(url):
         return None
     guard_egress("GitHub Copilot model listing", urlparse(url).hostname)
     headers = {
