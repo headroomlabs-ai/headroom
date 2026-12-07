@@ -75,11 +75,60 @@ _YAML_OPEN_QUOTE_RE = re.compile(
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 # A block mapping entry (`key:` / `- key: value`). In block context a plain
 # scalar cannot hold `: ` or end in `:`, so such a line starts a new node.
+# Possessive repeats keep a colon-free line linear (no backtracking).
 _YAML_ENTRY_RE = re.compile(
-    r"""^[ ]*(?:-[ \t]+)*(?:[^\s#'"][^:]*?|"[^"]*"|'[^']*')[ \t]*:(?:[ \t]|$)"""
+    r"""^[ ]*(?:-[ \t]+)*+(?:[^\s#'"][^:]*+|"[^"]*"[ \t]*|'[^']*'[ \t]*):(?:[ \t]|$)"""
 )
-# Quoted strings and comments, removed before counting flow brackets.
-_YAML_FLOW_SKIP_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?:^|\s)#.*""")
+# Characters after which a quote can open a scalar (see _YAML_OPEN_QUOTE_RE).
+_YAML_QUOTE_CONTEXT = " \t[{,:?"
+_YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
+
+
+def _yaml_quote_end(line: str, start: int) -> int | None:
+    """Index of the quote closing the scalar opened at ``start``, or None."""
+    quote = line[start]
+    i = start + 1
+    while i < len(line):
+        ch = line[i]
+        if quote == '"' and ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            if quote == "'" and line[i + 1 : i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return None
+
+
+def _yaml_flow_delta(line: str) -> int:
+    """Flow brackets opened minus closed on a line, outside quotes and comments.
+
+    One forward pass. A quote that does not close on its line is plain text;
+    that happens at most once per quote kind, since any later opener would
+    have closed it, so the pass stays linear.
+    """
+    if not _YAML_FLOW_CHAR_RE.search(line):
+        return 0
+    delta = 0
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        opener = i == 0 or line[i - 1] in _YAML_QUOTE_CONTEXT
+        if ch in "\"'" and opener:
+            end = _yaml_quote_end(line, i)
+            if end is not None:
+                i = end + 1
+                continue
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            break
+        elif ch in "[{":
+            delta += 1
+        elif ch in "]}":
+            delta -= 1
+        i += 1
+    return delta
 
 
 def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
@@ -118,10 +167,7 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             else:
                 indent, rest = -1, body  # a bare scalar: anything may follow
             owner = indent if rest and not rest.startswith("#") else None
-        bare = _YAML_FLOW_SKIP_RE.sub("", line)
-        depth = max(
-            0, depth + bare.count("[") + bare.count("{") - bare.count("]") - bare.count("}")
-        )
+        depth = max(0, depth + _yaml_flow_delta(line))
         pending.clear()
     return keep
 

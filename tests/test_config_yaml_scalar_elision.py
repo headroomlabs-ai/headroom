@@ -1,5 +1,7 @@
 """YAML scalar contents are data even when a line starts with a hash."""
 
+import time
+
 import pytest
 
 from headroom.transforms.config_compressor import ConfigCompressor
@@ -165,3 +167,20 @@ def test_yaml_blank_lines_between_entries_are_still_elided() -> None:
     stripped, elided = ConfigCompressor._strip_comment_lines(content, "yaml")
     assert elided == 18
     assert "\n\n" not in stripped
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # escaped quotes inside a flow collection: each one is not an opener
+        "  run: echo [" + " ".join(f'\\"arg{i}\\"' for i in range(4000)) + "\n",
+        # a colon-free continuation with a long run of padding
+        "  note: a\n    b" + " " * 40000 + "c\n",
+    ],
+    ids=["escaped-quotes", "padding"],
+)
+def test_yaml_blank_line_scan_is_linear(body: str) -> None:
+    content = "version: 2\n" + _scalar_comments() + "job:\n" + body
+    start = time.perf_counter()
+    ConfigCompressor._strip_comment_lines(content, "yaml")
+    assert time.perf_counter() - start < 0.5
