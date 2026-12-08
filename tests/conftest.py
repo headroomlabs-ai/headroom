@@ -187,6 +187,15 @@ def _disable_telemetry_beacon(monkeypatch, _scrub_developer_headroom_env):
     monkeypatch.setenv("HEADROOM_BEACON", "off")
 
 
+# /health starts the upstream HEAD probe in the background (it no longer awaits
+# it), so every test that calls /health would otherwise send a real network
+# request to the upstream API and leave a probe task behind. Tests whose subject
+# is the probe opt back in with ``monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK")``.
+@pytest.fixture(autouse=True)
+def _skip_upstream_probe(monkeypatch, _scrub_developer_headroom_env):
+    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
+
+
 # `wrap`/`init`/`doctor` probe loopback ports (and read deployment manifests)
 # to find a live Headroom proxy when --port is left at its default. A
 # developer's running proxy would make CLI tests non-deterministic, so
