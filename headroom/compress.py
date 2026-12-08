@@ -686,6 +686,7 @@ def _string_pair_is_lossless(original: str, compressed: str) -> bool:
         contains_removal_marker,
         expand_compacted,
         is_compacted,
+        same_json,
     )
 
     if contains_removal_marker(compressed):
@@ -699,11 +700,8 @@ def _string_pair_is_lossless(original: str, compressed: str) -> bool:
         original_obj = _json.loads(original)
     except (ValueError, TypeError):
         return False
-    # Compare CANONICAL JSON, not Python ``==``. ``==`` treats True/1/1.0 as
-    # equal, so a bool<->int or int<->float mis-encode would falsely pass this
-    # check — the last line of defense before densified output is trusted as
-    # lossless. ``sort_keys`` keeps the compare insensitive to object key order
-    # while staying type- and value-exact.
-    return _json.dumps(original_obj, sort_keys=True, ensure_ascii=False) == _json.dumps(
-        decoded, sort_keys=True, ensure_ascii=False
-    )
+    # Exact comparison, not Python ``==``: ``==`` treats True/1/1.0 as equal
+    # and ignores key order, so a bool<->int or int<->float mis-encode, or a
+    # reordered object, would pass the last check before densified output is
+    # trusted as lossless.
+    return same_json(decoded, original_obj)
