@@ -578,3 +578,112 @@ def test_per_request_counters_survive_a_restart(catalog_pricing, tmp_path) -> No
     # retained history still reports lifetime-consistent dollars after restart.
     retained = restarted._build_rollup(restarted._state["history"][-1:], "hour")[0]
     assert retained["cache_read_cost_usd_delta"] == pytest.approx(0.05)
+
+
+def _legacy_state(tmp_path, *, model: str | None) -> Path:
+    """A state file written before the cumulative read-dollar field existed.
+
+    200,000 reads billed $0.04 at the fixed $0.20/M read rate. Neither the
+    lifetime block nor the checkpoint carries ``cache_read_cost_usd``.
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    checkpoint = {
+        "timestamp": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        "provider": "anthropic",
+        "total_tokens_saved": 0,
+        "compression_savings_usd": 0.0,
+        "cache_read_tokens": 200_000,
+        "total_input_tokens": 200_000,
+        "total_input_cost_usd": 0.04,
+    }
+    if model is not None:
+        checkpoint["model"] = model
+    path = tmp_path / "savings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": st.SCHEMA_VERSION,
+                "lifetime": {
+                    "requests": 1,
+                    "tokens_saved": 0,
+                    "compression_savings_usd": 0.0,
+                    "compression_savings_list_usd": 0.0,
+                    "cache_read_tokens": 200_000,
+                    "total_input_tokens": 200_000,
+                    "total_input_cost_usd": 0.04,
+                },
+                "history": [checkpoint],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _upgrade_and_record(path: Path) -> SavingsTracker:
+    """Load the legacy state, record one 50,000-read request, save and reload."""
+    tracker = SavingsTracker(path=path, save_flush_every=1)
+    tracker.record_request(
+        model="reader",
+        input_tokens=50_000,
+        tokens_saved=0,
+        cache_read_tokens=50_000,
+        uncached_input_tokens=0,
+        output_tokens=0,
+        total_input_tokens=200_000,
+        total_input_cost_usd=0.04,
+    )
+    tracker.flush()
+    return SavingsTracker(path=path, save_flush_every=1)
+
+
+def _read_spend(tracker: SavingsTracker, history: list) -> tuple[int, float, float | None]:
+    buckets = tracker._build_rollup(history, "hour")
+    costs = [b["cache_read_cost_usd_delta"] for b in buckets]
+    return (
+        sum(b["cache_read_tokens_delta"] for b in buckets),
+        sum(b["total_input_cost_usd_delta"] for b in buckets),
+        None if None in costs else sum(costs),
+    )
+
+
+def test_upgrade_seeds_cumulative_read_dollars_from_legacy_history(
+    catalog_pricing, tmp_path
+) -> None:
+    """Pre-upgrade read dollars survive history retention after an upgrade.
+
+    Starting the new cumulative field at zero made the first post-upgrade
+    checkpoint carry only its own $0.01, so a history trimmed to it reported
+    $0.01 of reads beside 250,000 lifetime reads and $0.05 of input spend.
+    Seeding from the legacy history keeps every retention at $0.05.
+    """
+    catalog_pricing(_READ_HISTORY_CATALOG)
+    restarted = _upgrade_and_record(_legacy_state(tmp_path, model="reader"))
+    history = restarted._state["history"]
+
+    assert restarted._state["lifetime"]["cache_read_cost_usd"] == pytest.approx(0.05)
+    reads, spend, read_cost = _read_spend(restarted, history)
+    assert (reads, spend, read_cost) == (250_000, pytest.approx(0.05), pytest.approx(0.05))
+    reads, spend, read_cost = _read_spend(restarted, history[-1:])
+    assert (reads, spend, read_cost) == (250_000, pytest.approx(0.05), pytest.approx(0.05))
+
+
+def test_upgrade_with_unpriceable_legacy_reads_keeps_read_dollars_unknown(
+    catalog_pricing, tmp_path
+) -> None:
+    """Legacy reads that cannot be priced leave the cumulative unknown, never zero.
+
+    A checkpoint with no model cannot be priced, so there is no complete seed.
+    The lifetime field stays ``None`` instead of restarting at $0, new
+    checkpoints keep falling back to per-checkpoint pricing, and the rollup
+    still reports the legacy bucket's read cost as unknown.
+    """
+    catalog_pricing(_READ_HISTORY_CATALOG)
+    restarted = _upgrade_and_record(_legacy_state(tmp_path, model=None))
+    history = restarted._state["history"]
+
+    assert restarted._state["lifetime"]["cache_read_cost_usd"] is None
+    assert history[-1]["cache_read_cost_usd"] is None
+    assert _read_spend(restarted, history)[2] is None

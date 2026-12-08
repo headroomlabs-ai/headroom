@@ -1450,9 +1450,14 @@ class SavingsTracker:
                 lifetime["cache_savings_usd"] + delta_cache_savings_usd,
                 6,
             )
-            lifetime["cache_read_cost_usd"] = round(
-                _coerce_float(lifetime.get("cache_read_cost_usd")) + delta_cache_read_cost_usd,
-                6,
+            # ``None``: pre-upgrade reads could not be priced, so a running
+            # total would understate lifetime spend. Stay unknown; checkpoints
+            # then fall back to per-checkpoint pricing in the rollup.
+            previous_read_cost = lifetime.get("cache_read_cost_usd")
+            lifetime["cache_read_cost_usd"] = (
+                None
+                if previous_read_cost is None
+                else round(_coerce_float(previous_read_cost) + delta_cache_read_cost_usd, 6)
             )
             lifetime["total_input_tokens"] = next_total_input_tokens
             lifetime["total_input_cost_usd"] = next_total_input_cost_usd
@@ -2028,6 +2033,28 @@ class SavingsTracker:
             self._needs_schema_save = True
         return self._sanitize_state(raw)
 
+    def _seed_cache_read_cost_usd(
+        self, history: list[dict[str, Any]], lifetime_reads: int
+    ) -> float | None:
+        """Lifetime billed read dollars recovered from legacy checkpoints.
+
+        Prices the history the way the rollup prices checkpoints that predate
+        the cumulative field, so an untrimmed rollup and the seeded cumulative
+        agree. ``None`` when coverage is incomplete: reads that no checkpoint
+        records, or a checkpoint whose reads cannot be priced.
+        """
+        if lifetime_reads <= 0:
+            return 0.0
+        if not history or lifetime_reads > _coerce_int(history[-1].get("cache_read_tokens")):
+            return None
+        total = 0.0
+        for bucket in self._build_rollup(history, "hour"):
+            cost = bucket["cache_read_cost_usd_delta"]
+            if cost is None:
+                return None
+            total += cost
+        return total
+
     def _preserve_corrupt_file(self) -> None:
         """Best-effort retention of unreadable state before starting fresh."""
 
@@ -2171,6 +2198,23 @@ class SavingsTracker:
                 _coerce_float(last.get("total_output_cost_usd")),
             )
 
+        # Cumulative billed read dollars arrived after the other lifetime
+        # counters. A state written before it (or one whose seed was unknown)
+        # carries no number, and starting it at $0 made the first post-upgrade
+        # checkpoint hold only its own reads: a history trimmed to it reported
+        # $0.01 of reads beside 250,000 lifetime reads and $0.05 of spend.
+        # Seed it from the legacy checkpoints instead, or keep it unknown.
+        read_cost_usd: float | None = lifetime_cache_read_cost_usd
+        raw_read_cost = (
+            lifetime_raw.get("cache_read_cost_usd") if isinstance(lifetime_raw, dict) else None
+        )
+        if raw_read_cost is None and (
+            not normalized_history or normalized_history[-1].get("cache_read_cost_usd") is None
+        ):
+            read_cost_usd = self._seed_cache_read_cost_usd(
+                normalized_history, lifetime_cache_read_tokens
+            )
+
         # v6 migration seed. Runs HERE, after the history back-fill above, not
         # beside the lifetime read: a state whose `lifetime` block is missing or
         # empty still recovers its totals from the last history point, and
@@ -2204,7 +2248,7 @@ class SavingsTracker:
                 "tool_schema_savings_usd": round(lifetime_tool_savings_usd, 6),
                 "cache_read_tokens": lifetime_cache_read_tokens,
                 "cache_savings_usd": round(lifetime_cache_savings_usd, 6),
-                "cache_read_cost_usd": round(lifetime_cache_read_cost_usd, 6),
+                "cache_read_cost_usd": (None if read_cost_usd is None else round(read_cost_usd, 6)),
                 "total_input_tokens": lifetime_input_tokens,
                 "total_input_cost_usd": round(lifetime_input_cost_usd, 6),
                 "output_tokens_saved": lifetime_output_tokens_saved,
@@ -2603,17 +2647,25 @@ class SavingsTracker:
                 prev_cache_read_cost_usd = cumulative_read_cost
             else:
                 # Checkpoints written before the cumulative field carry no billed
-                # read dollars. Price their own request counters as before, or
-                # the lifetime delta for rows that never recorded them.
+                # read dollars. Price the whole lifetime delta, as before the
+                # field existed: the request's own reads at its tier, and any
+                # older reads the delta absorbs (the first retained checkpoint
+                # of a trimmed history) at the base rate rather than dropping
+                # them or promoting them to the request's premium.
                 request_input_tokens = _coerce_int(point.get("request_input_tokens"))
-                request_cache_read_tokens = _coerce_int(point.get("request_cache_read_tokens"))
-                chargeable = request_input_tokens if request_input_tokens > 0 else None
-                costed_reads = (
-                    request_cache_read_tokens
-                    if request_cache_read_tokens > 0
-                    else delta_cache_read_tokens
+                own_reads = min(
+                    _coerce_int(point.get("request_cache_read_tokens")), delta_cache_read_tokens
                 )
-                delta_cache_read_cost_usd = _read_cost(model, costed_reads, chargeable)
+                chargeable = request_input_tokens if request_input_tokens > 0 else None
+                own_cost = _read_cost(model, own_reads, chargeable)
+                older_cost = _read_cost(model, delta_cache_read_tokens - own_reads, None)
+                delta_cache_read_cost_usd = (
+                    None if own_cost is None or older_cost is None else own_cost + older_cost
+                )
+                # Keep the cumulative baseline in step, so a seeded checkpoint that
+                # follows deltas only the dollars these did not already count.
+                if delta_cache_read_cost_usd is not None:
+                    prev_cache_read_cost_usd += delta_cache_read_cost_usd
 
             prev_total_tokens = total_tokens_saved
             prev_total_usd = total_usd
