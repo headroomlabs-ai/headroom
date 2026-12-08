@@ -43,13 +43,13 @@ Kill switch: ``HEADROOM_CONTEXT_GUARD=0``.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import re
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
@@ -125,22 +125,35 @@ def believed_context_limit(model_limit: int, beta_header: str | None) -> int:
 
 
 # Scope tags only key the in-memory learned-limit dict above, so they need to be
-# stable within this process and nowhere else. A per-process random HMAC key
-# keeps a tag from being brute-forced back to a low-entropy credential offline.
-_SCOPE_KEY = secrets.token_bytes(32)
+# stable within this process and nowhere else. A tag is random, not derived
+# from the credential, and the credential -> tag map is a small LRU. Eviction
+# only gives a credential a new tag; the learned cap under the old tag is then
+# relearned, at worst one more prompt-too-long error.
+_SCOPE_CACHE_MAX = 256
+_scope_tags: OrderedDict[str, str] = OrderedDict()
+_scope_lock = threading.Lock()
 
 
 def credential_scope(credential: str | None) -> str:
-    """A per-process, non-reversible tag for the upstream credential.
+    """A random, per-process tag for the upstream credential.
 
-    Only ever a truncated keyed digest: the credential itself is never stored,
-    never logged, and never compared outside this function. Tags differ
+    The same credential gets the same tag while it is cached. The tag carries
+    nothing of the credential, which is never logged or persisted. Tags differ
     between processes, so never persist or compare them across restarts.
     """
     if not credential:
         return ""
-    data = credential.strip().encode("utf-8", "ignore")
-    return hmac.new(_SCOPE_KEY, data, hashlib.sha256).hexdigest()[:16]
+    key = credential.strip()
+    with _scope_lock:
+        tag = _scope_tags.get(key)
+        if tag is None:
+            tag = secrets.token_hex(16)
+            _scope_tags[key] = tag
+            if len(_scope_tags) > _SCOPE_CACHE_MAX:
+                _scope_tags.popitem(last=False)
+        else:
+            _scope_tags.move_to_end(key)
+        return tag
 
 
 def credential_scope_from_headers(headers: Any) -> str:
