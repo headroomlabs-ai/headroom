@@ -20,4 +20,14 @@ ignore = [
     # both reached via fastembed. Re-evaluate when tokenizers moves to
     # `pastey` (the maintained drop-in fork).
     "RUSTSEC-2024-0436",
+    # Added 2026-12-07, review by 2027-03-07. `chrono` is flagged unmaintained
+    # (advisory of project status, no patched version). Only reached through
+    # gcp_auth -> chrono in headroom-proxy; re-evaluate when gcp_auth moves to
+    # `time` or chrono is maintained again.
+    "RUSTSEC-2026-0543",
+    # Added 2026-12-07, review by 2027-03-07. `humantime` is flagged
+    # unmaintained (no patched version). Direct dependency of headroom-proxy
+    # for duration parsing; replace with `jiff` or hand-rolled parsing when
+    # touching that code.
+    "RUSTSEC-2026-0542",
 ]
