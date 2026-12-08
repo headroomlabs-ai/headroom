@@ -134,8 +134,22 @@ def _scrub_developer_copilot_tokens(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
+# The CCR retrieval store defaults to the developer's ~/.headroom/ccr_store.db (or
+# an exported HEADROOM_CCR_SQLITE_PATH), and reset_compression_store() empties
+# it, wiping a live proxy's entries. The global store outlives a single test and
+# module-scoped fixtures (a proxy polling /stats) can open it before any
+# function-scoped fixture runs, so point it at one temp file for the whole
+# session, set before every other fixture.
+@pytest.fixture(scope="session", autouse=True)
+def _ccr_store_path(tmp_path_factory):
+    path = str(tmp_path_factory.mktemp("ccr-store") / "ccr_store.db")
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv("HEADROOM_CCR_SQLITE_PATH", path)
+        yield path
+
+
 @pytest.fixture(autouse=True)
-def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
+def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory, _ccr_store_path):
     for key in list(os.environ):
         if key.startswith("HEADROOM_"):
             monkeypatch.delenv(key, raising=False)
@@ -149,6 +163,8 @@ def _scrub_developer_headroom_env(monkeypatch, tmp_path, tmp_path_factory):
     # which tests assert stays empty when nothing is persisted.
     cache_dir = tmp_path_factory.mktemp("compression-cache")
     monkeypatch.setenv("HEADROOM_COMPRESSION_CACHE_PATH", str(cache_dir / "compression_cache.db"))
+    # The scrub just deleted the session CCR store path; put it back.
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", _ccr_store_path)
     # The scrub also deletes the HEADROOM_HARD_WATCHDOG_SECS=0 opt-out CI sets
     # (#3845), so every test that enters the proxy lifespan armed the 90s
     # production watchdog inside pytest; it hard-exits the process with code 1
