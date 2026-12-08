@@ -195,6 +195,17 @@ class TestLearnedLimitHygiene:
         assert scope and scope != credential_scope("sk-ant-other-value")
         assert credential_scope(None) == credential_scope("") == ""
 
+    def test_credential_scope_is_a_keyed_digest_stable_within_the_process(self):
+        import hashlib
+
+        credential = "sk-ant-secret-value"
+        scope = credential_scope(credential)
+        assert scope == credential_scope(credential) == credential_scope(f" {credential} ")
+        assert scope != credential_scope("sk-ant-secret-valuf")
+        assert credential not in scope and "sk-ant" not in scope
+        # Keyed: not the bare SHA-256 that an offline guess could reproduce.
+        assert scope != hashlib.sha256(credential.encode()).hexdigest()[:16]
+
     def test_learned_limit_expires(self, monkeypatch):
         # Entitlements get provisioned and gateways get repointed; a lesson
         # from an hour ago must not hold the budget down forever.

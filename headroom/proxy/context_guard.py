@@ -44,9 +44,11 @@ Kill switch: ``HEADROOM_CONTEXT_GUARD=0``.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import re
+import secrets
 import time
 from typing import Any
 
@@ -122,15 +124,23 @@ def believed_context_limit(model_limit: int, beta_header: str | None) -> int:
     return model_limit
 
 
-def credential_scope(credential: str | None) -> str:
-    """A stable, non-reversible tag for the upstream credential.
+# Scope tags only key the in-memory learned-limit dict above, so they need to be
+# stable within this process and nowhere else. A per-process random HMAC key
+# keeps a tag from being brute-forced back to a low-entropy credential offline.
+_SCOPE_KEY = secrets.token_bytes(32)
 
-    Only ever a truncated digest: the credential itself is never stored, never
-    logged, and never compared outside this function.
+
+def credential_scope(credential: str | None) -> str:
+    """A per-process, non-reversible tag for the upstream credential.
+
+    Only ever a truncated keyed digest: the credential itself is never stored,
+    never logged, and never compared outside this function. Tags differ
+    between processes, so never persist or compare them across restarts.
     """
     if not credential:
         return ""
-    return hashlib.sha256(credential.strip().encode("utf-8", "ignore")).hexdigest()[:16]
+    data = credential.strip().encode("utf-8", "ignore")
+    return hmac.new(_SCOPE_KEY, data, hashlib.sha256).hexdigest()[:16]
 
 
 def credential_scope_from_headers(headers: Any) -> str:
