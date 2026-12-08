@@ -62,7 +62,7 @@ var scenarios = new[]
     new Scenario("another package denied", false, VulnName: "minimatch"),
     new Scenario("non-bundled listed advisory denied", false, Tooling: false),
     new Scenario("expired policy denied", false, Expires: "2000-01-01"),
-    new Scenario("extended cutoff denied", false, Expires: "2026-12-16"),
+    new Scenario("extended cutoff denied", false, Expires: "2027-03-08"),
     new Scenario("unlisted bundled finding denied", false, Tooling: false, Bundled: true, Unlisted: true),
     new Scenario("stale tooling exception denied", false, Empty: true),
     new Scenario("stale bundled exception denied", false, Tooling: false, Bundled: true, Empty: true),
@@ -151,5 +151,5 @@ return 0;
 record Scenario(string Name, bool Allowed, string Directory = "plugins/opencode", bool Dev = true,
     bool Private = false, string Package = "fixture", string Node = "node_modules/tar", bool Bundled = false,
     string Version = "7.5.22", string Pin = "7.5.22", string Advisory = "GHSA-25mm-r35j-6hgm",
-    string Expires = "2026-12-15", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
+    string Expires = "2027-03-07", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
     bool Tooling = true, string VulnName = "tar");

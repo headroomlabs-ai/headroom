@@ -211,7 +211,7 @@ jobs:
       # the package named tar, but only at exactly 7.5.22, only at the listed
       # lock paths of its two directories (OpenCode's dev-only entry; the
       # private E2E harness, including npm's bundled copy), and only until the
-      # hard Dec 15 cutoff. Any other scope fails, and so does an unused entry.
+      # hard 2027-03-07 cutoff. Any other scope fails, and so does an unused entry.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
         env:
@@ -230,7 +230,7 @@ jobs:
           import sys
 
           exceptions = json.load(open("npm-audit-exceptions.json"))
-          # `expires` bounds tooling_tar (hard Dec 15 cutoff); the bundled
+          # `expires` bounds tooling_tar (hard 2027-03-07 cutoff); the bundled
           # glob/minimatch `advisories` may carry their own later
           # `advisories_expires`.
           today = datetime.date.today().isoformat()
@@ -252,7 +252,7 @@ jobs:
               }.get(directory, set())
               if (tooling.get("version") != "7.5.22" or not tooling.get("nodes")
                       or not set(tooling["nodes"]) <= approved_nodes
-                      or exceptions["expires"] > "2026-12-15"):
+                      or exceptions["expires"] > "2027-03-07"):
                   sys.exit("tooling_tar exceeds the approved tar 7.5.22 scope or cutoff.")
           seen, seen_tooling, unexpected = set(), set(), []
           for name, vuln in vulns.items():

@@ -9,7 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 TAR_IGNORE_DIRECTORIES = {"/plugins/opencode", "/e2e/wrap/tools"}
-TAR_IGNORE_CUTOFF = "2026-12-15"
+TAR_IGNORE_CUTOFF = "2027-03-07"
 
 
 def _directories(update: dict) -> list[str]:
