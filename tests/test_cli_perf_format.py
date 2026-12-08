@@ -25,10 +25,15 @@ from headroom.perf.analyzer import (
 
 
 @pytest.fixture(autouse=True)
-def _default_workspace(monkeypatch):
-    """These tests point HOME / Path.home() at a tmp dir and read the default
-    ``~/.headroom`` layout; the suite-wide workspace override would hide it."""
+def _default_workspace(monkeypatch, tmp_path_factory):
+    """These tests read the default ``~/.headroom`` layout, which the
+    suite-wide workspace override would hide. Unsetting it makes ``~`` the
+    workspace, so give each test a scratch home: the text report loads the
+    compression history, and that loader can rewrite ``~/.headroom/toin.json``."""
     monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
 
 @pytest.fixture
