@@ -8,7 +8,7 @@ requests saving nothing at all.
 
 :class:`KompressYieldGovernor` watches a rolling window of Kompress calls.
 When the window is full and the calls in it saved less than
-``HEADROOM_KOMPRESS_MIN_YIELD`` of the tokens they were given, Kompress is
+``HEADROOM_KOMPRESS_MIN_YIELD`` of the text they were given (measured in characters), Kompress is
 paused for ``HEADROOM_KOMPRESS_YIELD_COOLDOWN_SECONDS``: blocks pass through
 unchanged instead of waiting on the model. After the pause the window starts
 empty, so Kompress is measured again on current traffic.
@@ -123,19 +123,19 @@ class KompressYieldGovernor:
             return self._generation
 
     def record(
-        self, ticket: int, input_tokens: int, output_tokens: int, elapsed_seconds: float
+        self, ticket: int, input_size: int, output_size: int, elapsed_seconds: float
     ) -> None:
         """Record one finished Kompress call; may start a pause.
 
         A call admitted before the current pause started is ignored.
         """
-        if not self.enabled or input_tokens <= 0:
+        if not self.enabled or input_size <= 0:
             return
         with self._lock:
             if ticket != self._generation:
                 return
-            saved = max(0, input_tokens - max(0, output_tokens))
-            self._calls.append((input_tokens, saved, max(0.0, elapsed_seconds)))
+            saved = max(0, input_size - max(0, output_size))
+            self._calls.append((input_size, saved, max(0.0, elapsed_seconds)))
             if len(self._calls) < self.window:
                 return
             total_in = sum(call[0] for call in self._calls)
@@ -149,7 +149,7 @@ class KompressYieldGovernor:
             self._generation += 1
             self.pauses += 1
         logger.warning(
-            "Kompress paused for %.0fs: its last %d calls saved %d of %d tokens (%.3f%%, "
+            "Kompress paused for %.0fs: its last %d calls saved %d of %d characters (%.3f%%, "
             "below %s=%.3f%%) for %.1fs of compute. Blocks pass through unchanged until "
             "then; Kompress is measured again afterwards.",
             self.cooldown_seconds,

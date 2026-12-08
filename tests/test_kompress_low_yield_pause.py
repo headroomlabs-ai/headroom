@@ -275,12 +275,10 @@ class _MixedKompress(_Kompress):
 
 
 def _window_saving(keep: float) -> float:
-    from headroom.transforms.kompress_compressor import payload_tokens
-
+    """Saving of one unchanged + one marked call, in the governor's unit (characters)."""
     text = _block(0)
-    tokens = payload_tokens(text)
-    saved = tokens - payload_tokens(text[: int(len(text) * keep)] + _MARKER)
-    return saved / (2 * tokens)
+    saved = len(text) - len(text[: int(len(text) * keep)] + _MARKER)
+    return saved / (2 * len(text))
 
 
 def test_mixed_window_with_a_useful_marked_result_does_not_pause(monkeypatch) -> None:
@@ -310,3 +308,42 @@ def test_mixed_window_below_the_threshold_pauses(monkeypatch) -> None:
 
     assert stub.calls == 2, "one low-yield window, then Kompress is paused"
     assert router._kompress_yield.stats()["pauses"] == 1
+
+
+def test_yield_accounting_never_loads_a_tokenizer(monkeypatch) -> None:
+    """A cold vocabulary load must not block accounting (review on #5188)."""
+    import threading
+
+    import tiktoken
+
+    from headroom.transforms import kompress_compressor
+
+    release = threading.Event()
+    loads: list[str] = []
+
+    def stalled_loader(name: str) -> object:
+        loads.append(name)
+        release.wait(5)  # a download that never answers
+        raise RuntimeError("vocabulary unavailable")
+
+    monkeypatch.setattr(kompress_compressor, "_payload_encoder", None)
+    monkeypatch.setattr(tiktoken, "get_encoding", stalled_loader)
+    text = _block(0)
+    results = [
+        _Result(compressed=text, compressed_tokens=len(text.split())),
+        _PairedResult(compressed=text[:100] + _MARKER, original_tokens=1, compressed_tokens=1),
+    ]
+    counts: list[tuple[int, int]] = []
+    worker = threading.Thread(
+        target=lambda: counts.extend(cr._kompress_yield_counts(text, r) for r in results)
+    )
+
+    worker.start()
+    worker.join(timeout=1.0)
+    blocked = worker.is_alive()
+    release.set()
+    worker.join()
+
+    assert not blocked, "yield accounting waited on the vocabulary load"
+    assert loads == []
+    assert counts == [(len(text), len(text)), (len(text), len(text[:100] + _MARKER))]

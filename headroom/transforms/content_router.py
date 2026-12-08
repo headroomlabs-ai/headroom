@@ -2863,22 +2863,21 @@ def _is_small_shell_result(tool_name: Any, text: Any, bash_tool_names: frozenset
 
 
 def _kompress_yield_counts(text: str, result: Any) -> tuple[int, int]:
-    """Input and output tokens of one Kompress call, for the low-yield pause.
+    """Input and output size of one Kompress call, for the low-yield pause.
 
     The governor sums these across its window, so every call must be in one
-    unit. They are all measured with ``payload_tokens``, the counter Kompress
-    itself compares whole payloads with (and the one its marked results
-    report), never with a backend's word count or the router's heuristic
-    estimate. Unchanged text (a call that gave up on its time budget or an
-    execution slot) is measured once, as zero saving.
+    unit, and the unit must cost nothing on the request path. Characters are
+    that unit: the one ``payload_tokens`` itself falls back to, with no
+    tokenizer to load (a cold ``cl100k_base`` load is a download without a
+    timeout, after the ML budget is already charged). Backend counts (word
+    counts, payload tokens) and the router's heuristic estimate are never
+    mixed in. Unchanged text, from a call that gave up on its time budget or
+    an execution slot, is measured once, as zero saving.
     """
-    from .kompress_compressor import payload_tokens
-
-    tokens_in = payload_tokens(text)
     compressed = getattr(result, "compressed", text)
     if not isinstance(compressed, str) or compressed == text:
-        return tokens_in, tokens_in
-    return tokens_in, payload_tokens(compressed)
+        return len(text), len(text)
+    return len(text), len(compressed)
 
 
 @dataclass
