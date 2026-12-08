@@ -230,8 +230,15 @@ jobs:
           import sys
 
           exceptions = json.load(open("npm-audit-exceptions.json"))
-          if datetime.date.today().isoformat() > exceptions["expires"]:
-              sys.exit(f"npm-audit-exceptions.json expired on {exceptions['expires']}: recheck upstream.")
+          # `expires` bounds tooling_tar (hard Dec 15 cutoff); the bundled
+          # glob/minimatch `advisories` may carry their own later
+          # `advisories_expires`.
+          today = datetime.date.today().isoformat()
+          advisories_expires = exceptions.get("advisories_expires", exceptions["expires"])
+          if today > advisories_expires:
+              sys.exit(f"npm-audit-exceptions.json expired on {advisories_expires}: recheck upstream.")
+          if exceptions.get("tooling_tar") is not None and today > exceptions["expires"]:
+              sys.exit(f"tooling_tar expired on {exceptions['expires']}: recheck upstream.")
           allowed = exceptions["advisories"]  # {advisory: {lock path: bundled version}}
           locked = json.load(open("package-lock.json"))["packages"]
           package = json.load(open("package.json"))
@@ -289,7 +296,7 @@ jobs:
               print("STALE EXCEPTION (fixed? remove it):", line)
           if unexpected or stale:
               sys.exit(1)
-          print(f"Only exact bundled/tooling exceptions remain ({len(seen) + len(seen_tooling)}), until {exceptions['expires']}.")
+          print(f"Only exact bundled/tooling exceptions remain ({len(seen) + len(seen_tooling)}), advisories until {advisories_expires}.")
           PY
 
   # ---- SAST: CodeQL static analysis ------------------------------------
