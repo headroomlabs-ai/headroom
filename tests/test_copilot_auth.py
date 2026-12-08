@@ -50,6 +50,10 @@ def test_device_poll_uses_form_encoded_request(monkeypatch: pytest.MonkeyPatch) 
     assert not request.data.startswith(b"{")
 
 
+# The autouse fixture below stubs the reader; tests of the reader itself restore this.
+_REAL_READ_WINDOWS_TOKEN = copilot_auth._read_windows_copilot_cli_oauth_token
+
+
 @pytest.fixture(autouse=True)
 def _isolated_copilot_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep Copilot auth tests away from user secret stores and real auth files."""
@@ -1899,6 +1903,9 @@ def test_apply_copilot_api_auth_returns_original_headers_for_non_copilot_url() -
 def test_read_windows_copilot_cli_oauth_token_returns_none_without_windll(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        copilot_auth, "_read_windows_copilot_cli_oauth_token", _REAL_READ_WINDOWS_TOKEN
+    )
     monkeypatch.setattr(copilot_auth.os, "name", "nt")
     monkeypatch.delattr(copilot_auth.ctypes, "WinDLL", raising=False)
 
