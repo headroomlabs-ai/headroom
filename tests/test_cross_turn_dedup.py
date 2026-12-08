@@ -532,3 +532,54 @@ def test_fold_never_longer_than_span():
     out, stats = dedup_blocks([_blk(long_t, 1), _blk(long_t, 2)])
     assert stats["spans_folded"] == 1
     assert len(out[1].text) < len(long_t)
+
+
+# --------------------------------------------------------------------------
+# Shell file reads under HEADROOM_PROTECT_READS (#5064): same rule as the
+# Responses path's read_protected_call_ids.
+# --------------------------------------------------------------------------
+def _bash_turn(tid, command, output):
+    return [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": command}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tid,
+                    "content": [{"type": "text", "text": output}],
+                }
+            ],
+        },
+    ]
+
+
+def _second_bash_output(command, output):
+    msgs = _bash_turn("t1", command, output) + _bash_turn("t2", command, output)
+    return _apply_fresh(msgs)[3]["content"][0]["content"][0]["text"]
+
+
+_PY_SOURCE = "\n".join(
+    f"def handler_{i}(request):\n    return compute_overdraft(request, business_id={i})\n"
+    for i in range(8)
+)
+
+
+def test_protected_shell_read_is_not_folded(monkeypatch):
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    assert _second_bash_output("cat merge.py", _PY_SOURCE) == _PY_SOURCE
+
+
+def test_shell_read_folds_without_read_protection(monkeypatch):
+    monkeypatch.delenv("HEADROOM_PROTECT_READS", raising=False)
+    assert "[↑" in _second_bash_output("cat merge.py", _PY_SOURCE)
+
+
+def test_non_read_shell_output_folds_under_read_protection(monkeypatch):
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    assert "[↑" in _second_bash_output("pytest -q tests/test_merge.py", _PY_SOURCE)
