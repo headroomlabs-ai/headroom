@@ -83,6 +83,9 @@ _YAML_ENTRY_RE = re.compile(
     r"""(?:[^\s#'"](?:[^:\s]++|:(?=[^ \t])|[ \t]++(?!#))*+|"[^"]*"[ \t]*|'[^']*'[ \t]*)"""
     r""":(?:[ \t]|$)"""
 )
+# A tag runs to the next space, so in `!tag: a` the `:` is part of the tag
+# and the line is a tagged scalar, not an entry.
+_YAML_TAG_COLON_RE = re.compile(r"[ ]*(?:-[ \t]+)*+(?:&[\w-]+[ \t]+)*+!\S*:(?:[ \t]|$)", re.ASCII)
 _YAML_FLOW_CHAR_RE = re.compile(r"[\[\]{}]")
 _YAML_ANCHOR_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 # Only node properties (anchors, tags), maybe a comment: the node is on the next line.
@@ -225,6 +228,8 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
             continue
         indent = len(line) - len(body)
         entry = _YAML_ENTRY_RE.match(line)
+        if entry is not None and _YAML_TAG_COLON_RE.match(line):
+            entry = None
         # A column-0 `---` / `...` always ends the node before it.
         marker = _YAML_DOC_MARKER_RE.fullmatch(line) is not None
         # After a bare plain scalar a real entry would be a YAML error, so a
