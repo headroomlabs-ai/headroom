@@ -218,6 +218,50 @@ class TestLearnedLimitHygiene:
         assert not [k for k in context_guard._learned_limits if k[2] == first]
         assert credential_scope("sk-first") != first  # evicted: a fresh tag
 
+    def test_late_learning_under_an_evicted_tag_is_not_stored(self):
+        # A prompt-too-long reply can arrive after its request's tag was
+        # evicted. Nothing can look that tag up again, so nothing is kept.
+        from headroom.proxy import context_guard
+
+        late = credential_scope("sk-late")
+        for index in range(context_guard._SCOPE_CACHE_MAX):
+            credential_scope(f"sk-filler-{index}")
+        learned = note_prompt_too_long(
+            "claude-sonnet-4-5",
+            None,
+            "prompt is too long: 213021 tokens > 200000 maximum",
+            scope=late,
+        )
+        assert learned is None
+        assert not [k for k in context_guard._learned_limits if k[2] == late]
+
+    def test_learned_limit_survives_churn_while_its_credential_is_live(self):
+        from headroom.proxy import context_guard
+
+        body = "prompt is too long: 213021 tokens > 200000 maximum"
+        note_prompt_too_long("claude-sonnet-4-5", None, body, scope=credential_scope("sk-kept"))
+        for index in range(context_guard._SCOPE_CACHE_MAX * 2):
+            credential_scope(f"sk-filler-{index}")
+            credential_scope("sk-kept")  # still in use, so never evicted
+        scope = credential_scope("sk-kept")
+        assert effective_context_limit("claude-sonnet-4-5", 400_000, None, scope=scope) == 200_000
+
+    def test_learned_limit_store_is_bounded_on_its_own(self, monkeypatch):
+        # Stale entries only go when looked up, so shapes nobody asks about
+        # again would otherwise pile up; the oldest lesson goes first.
+        from headroom.proxy import context_guard
+
+        monkeypatch.setattr(context_guard, "_LEARNED_LIMITS_MAX", 3)
+        body = "prompt is too long: 213021 tokens > 200000 maximum"
+        for model in ("m-0", "m-1", "m-2"):
+            note_prompt_too_long(model, None, body)
+        note_prompt_too_long("m-0", None, body)  # relearned: now the newest
+        note_prompt_too_long("m-3", None, body)
+        assert len(context_guard._learned_limits) == 3
+        assert effective_context_limit("m-1", 400_000, None) == 400_000  # oldest, dropped
+        for model in ("m-0", "m-2", "m-3"):
+            assert effective_context_limit(model, 400_000, None) == 200_000
+
     def test_learned_limit_expires(self, monkeypatch):
         # Entitlements get provisioned and gateways get repointed; a lesson
         # from an hour ago must not hold the budget down forever.

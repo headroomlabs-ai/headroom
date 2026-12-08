@@ -90,7 +90,13 @@ _LEARNED_LIMIT_TTL_SECONDS = 3600.0
 # scope matters for the same reason one step out -- this dict is process-global,
 # and on a shared proxy one tenant's capped key would otherwise clamp the budget
 # of every other tenant on that model.
-_learned_limits: dict[tuple[str, bool, str], tuple[int, float]] = {}
+#
+# Oldest first, and bounded on its own: entries are only dropped when a lookup
+# finds them stale, so a shape that is never asked about again would otherwise
+# stay forever. Past the bound the least recently learned entry goes, which
+# costs at worst one more prompt-too-long error for that shape.
+_LEARNED_LIMITS_MAX = 1024
+_learned_limits: OrderedDict[tuple[str, bool, str], tuple[int, float]] = OrderedDict()
 
 # Give up scanning for message_start beyond this many buffered bytes.
 _MAX_GUARD_BUFFER = 256 * 1024
@@ -131,7 +137,9 @@ def believed_context_limit(model_limit: int, beta_header: str | None) -> int:
 # one; relearning costs at worst one more prompt-too-long error.
 _SCOPE_CACHE_MAX = 256
 _scope_tags: OrderedDict[str, str] = OrderedDict()
-_scope_lock = threading.Lock()
+# Guards _scope_tags and _learned_limits together, so learning cannot interleave
+# with the eviction of the tag it learns under.
+_lock = threading.Lock()
 
 
 def credential_scope(credential: str | None) -> str:
@@ -144,7 +152,7 @@ def credential_scope(credential: str | None) -> str:
     if not credential:
         return ""
     key = credential.strip()
-    with _scope_lock:
+    with _lock:
         tag = _scope_tags.get(key)
         if tag is None:
             tag = secrets.token_hex(16)
@@ -181,6 +189,11 @@ def _learned_key(model: str, beta_header: str | None, scope: str) -> tuple[str, 
 
 def _learned_limit(key: tuple[str, bool, str]) -> int | None:
     """The unexpired learned maximum for ``key``, dropping it once stale."""
+    with _lock:
+        return _learned_limit_locked(key)
+
+
+def _learned_limit_locked(key: tuple[str, bool, str]) -> int | None:
     entry = _learned_limits.get(key)
     if entry is None:
         return None
@@ -246,8 +259,16 @@ def note_prompt_too_long(
         )
         return None
     key = _learned_key(model, beta_header, scope)
-    previous = _learned_limit(key)
-    _learned_limits[key] = (maximum, time.monotonic())
+    with _lock:
+        if scope and scope not in _scope_tags.values():
+            # The tag was evicted while this request was in flight. Nothing
+            # can look it up again, so storing under it would only leak.
+            return None
+        previous = _learned_limit_locked(key)
+        _learned_limits[key] = (maximum, time.monotonic())
+        _learned_limits.move_to_end(key)
+        while len(_learned_limits) > _LEARNED_LIMITS_MAX:
+            _learned_limits.popitem(last=False)
     if previous != maximum:
         logger.warning(
             "event=context_guard_learned_limit model=%s context_1m=%s limit=%d "
@@ -262,7 +283,8 @@ def note_prompt_too_long(
 
 def reset_learned_limits() -> None:
     """Test hook: clear limits learned from prompt-too-long errors."""
-    _learned_limits.clear()
+    with _lock:
+        _learned_limits.clear()
 
 
 def _data_line(payload: dict[str, Any], original: bytes) -> bytes:
