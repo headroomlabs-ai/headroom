@@ -765,6 +765,30 @@ def _estimate_input_cost_usd(
     )
 
 
+def _billed_read_cost_usd(
+    model: str,
+    cache_read_tokens: int,
+    chargeable_input_tokens: int,
+) -> float:
+    """Billed dollars for one request's cache reads, at the tier it billed.
+
+    Uses the same probe as the history rollup's legacy path, so a checkpoint's
+    persisted cumulative read dollars and its ``total_input_cost_usd`` agree:
+    ``_estimate_input_cost_usd`` picks the tier from the breakdown sum, so a
+    one-read probe lands on the base rate and a threshold+1 probe on the long
+    one.
+    """
+    reads = _coerce_int(cache_read_tokens)
+    if reads <= 0:
+        return 0.0
+    from headroom.pricing.counterfactual import long_context_threshold
+
+    threshold = long_context_threshold(model)
+    long_context = _coerce_int(chargeable_input_tokens) > threshold
+    probe = threshold + 1 if long_context else 1
+    return reads * (_estimate_input_cost_usd(model, 0, cache_read_tokens=probe) / probe)
+
+
 def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
     """Normalize persisted history entries across schema shapes."""
     timestamp: datetime | None = None
@@ -772,6 +796,9 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
     compression_savings_usd = 0.0
     cache_read_tokens = 0
     cache_savings_usd = 0.0
+    # Cumulative billed read dollars. ``None`` means the checkpoint predates
+    # the field, so the rollup falls back to pricing its own read counters.
+    cache_read_cost_usd: float | None = None
     total_input_tokens = 0
     total_input_cost_usd = 0.0
     # Per-request counters, so a restarted proxy still knows which context tier
@@ -798,6 +825,8 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
         # entry, matching how every other field here handles legacy shapes.
         cache_read_tokens = _coerce_int(entry.get("cache_read_tokens"))
         cache_savings_usd = _coerce_float(entry.get("cache_savings_usd"))
+        if entry.get("cache_read_cost_usd") is not None:
+            cache_read_cost_usd = _coerce_float(entry.get("cache_read_cost_usd"))
         total_input_tokens = _coerce_int(entry.get("total_input_tokens"))
         total_input_cost_usd = _coerce_float(entry.get("total_input_cost_usd"))
         request_input_tokens = _coerce_int(entry.get("request_input_tokens"))
@@ -835,6 +864,9 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
         "compression_savings_usd": round(compression_savings_usd, 6),
         "cache_read_tokens": cache_read_tokens,
         "cache_savings_usd": round(cache_savings_usd, 6),
+        "cache_read_cost_usd": (
+            None if cache_read_cost_usd is None else round(cache_read_cost_usd, 6)
+        ),
         "total_input_tokens": total_input_tokens,
         "total_input_cost_usd": round(total_input_cost_usd, 6),
         "request_input_tokens": request_input_tokens,
@@ -1178,6 +1210,9 @@ class SavingsTracker:
                     "model": _normalize_model(model)[:MAX_LABEL_LENGTH],
                     "total_tokens_saved": lifetime["tokens_saved"],
                     "compression_savings_usd": lifetime["compression_savings_usd"],
+                    "cache_read_tokens": lifetime["cache_read_tokens"],
+                    "cache_savings_usd": lifetime["cache_savings_usd"],
+                    "cache_read_cost_usd": lifetime.get("cache_read_cost_usd", 0.0),
                     "total_input_tokens": lifetime["total_input_tokens"],
                     "total_input_cost_usd": lifetime["total_input_cost_usd"],
                 }
@@ -1352,6 +1387,20 @@ class SavingsTracker:
             uncached_input_tokens=uncached_input_tokens,
             cache_inferred=cache_inferred,
         )
+        # Billed read dollars for THIS request. The history checkpoint carries
+        # the lifetime cumulative, so the rollup can delta it exactly like the
+        # other cumulative fields: retaining only the newest checkpoint must
+        # report the same lifetime read spend as retaining all of them.
+        chargeable_for_tier = (
+            delta_cache_read_tokens
+            + (0 if cache_inferred else _coerce_int(cache_write_tokens))
+            + _coerce_int(uncached_input_tokens)
+        )
+        delta_cache_read_cost_usd = _billed_read_cost_usd(
+            model,
+            delta_cache_read_tokens,
+            chargeable_for_tier or delta_input_tokens,
+        )
 
         with self._lock:
             lifetime = self._state["lifetime"]
@@ -1399,6 +1448,10 @@ class SavingsTracker:
             lifetime["cache_read_tokens"] += delta_cache_read_tokens
             lifetime["cache_savings_usd"] = round(
                 lifetime["cache_savings_usd"] + delta_cache_savings_usd,
+                6,
+            )
+            lifetime["cache_read_cost_usd"] = round(
+                _coerce_float(lifetime.get("cache_read_cost_usd")) + delta_cache_read_cost_usd,
                 6,
             )
             lifetime["total_input_tokens"] = next_total_input_tokens
@@ -1527,6 +1580,9 @@ class SavingsTracker:
                         "compression_savings_usd": lifetime["compression_savings_usd"],
                         "cache_read_tokens": lifetime["cache_read_tokens"],
                         "cache_savings_usd": lifetime["cache_savings_usd"],
+                        # Lifetime billed read dollars, so a trimmed history
+                        # deltas to the same spend as an untrimmed one.
+                        "cache_read_cost_usd": lifetime["cache_read_cost_usd"],
                         "total_input_tokens": lifetime["total_input_tokens"],
                         "total_input_cost_usd": lifetime["total_input_cost_usd"],
                         # This request's own chargeable input and reads. The
@@ -1933,6 +1989,7 @@ class SavingsTracker:
                 "tool_schema_savings_usd": 0.0,
                 "cache_read_tokens": 0,
                 "cache_savings_usd": 0.0,
+                "cache_read_cost_usd": 0.0,
                 "total_input_tokens": 0,
                 "total_input_cost_usd": 0.0,
                 "output_tokens_saved": 0,
@@ -2003,6 +2060,7 @@ class SavingsTracker:
         lifetime_tool_savings_usd = 0.0
         lifetime_cache_read_tokens = 0
         lifetime_cache_savings_usd = 0.0
+        lifetime_cache_read_cost_usd = 0.0
         lifetime_input_tokens = 0
         lifetime_input_cost_usd = 0.0
         lifetime_savings_list_usd = 0.0
@@ -2023,6 +2081,7 @@ class SavingsTracker:
             lifetime_tool_savings_usd = _coerce_float(lifetime_raw.get("tool_schema_savings_usd"))
             lifetime_cache_read_tokens = _coerce_int(lifetime_raw.get("cache_read_tokens"))
             lifetime_cache_savings_usd = _coerce_float(lifetime_raw.get("cache_savings_usd"))
+            lifetime_cache_read_cost_usd = _coerce_float(lifetime_raw.get("cache_read_cost_usd"))
             lifetime_input_tokens = _coerce_int(lifetime_raw.get("total_input_tokens"))
             lifetime_input_cost_usd = _coerce_float(lifetime_raw.get("total_input_cost_usd"))
             migrated_at = lifetime_raw.get("savings_basis_migrated_at")
@@ -2084,6 +2143,13 @@ class SavingsTracker:
                 lifetime_input_cost_usd,
                 _coerce_float(last.get("total_input_cost_usd")),
             )
+            # Recover the cumulative billed read dollars from the checkpoint the
+            # same way, so a restart does not restart this counter at 0 while
+            # the token and input-spend counters beside it keep their lifetime.
+            lifetime_cache_read_cost_usd = max(
+                lifetime_cache_read_cost_usd,
+                _coerce_float(last.get("cache_read_cost_usd")),
+            )
             # The output side accumulates the same way and is checkpointed the
             # same way, so it recovers the same way. Without this a restart
             # restarted the counters at 0 while history kept the old totals,
@@ -2138,6 +2204,7 @@ class SavingsTracker:
                 "tool_schema_savings_usd": round(lifetime_tool_savings_usd, 6),
                 "cache_read_tokens": lifetime_cache_read_tokens,
                 "cache_savings_usd": round(lifetime_cache_savings_usd, 6),
+                "cache_read_cost_usd": round(lifetime_cache_read_cost_usd, 6),
                 "total_input_tokens": lifetime_input_tokens,
                 "total_input_cost_usd": round(lifetime_input_cost_usd, 6),
                 "output_tokens_saved": lifetime_output_tokens_saved,
@@ -2436,6 +2503,7 @@ class SavingsTracker:
         prev_output_cost_usd = 0.0
         prev_cache_read_tokens = 0
         prev_cache_savings_usd = 0.0
+        prev_cache_read_cost_usd = 0.0
         # Per (model, tier): the per-token read cost at that tier, priced the
         # way the request was. The tier comes from the CHECKPOINT's own
         # chargeable tokens, not from the probe size: a fixed one-token probe
@@ -2522,17 +2590,30 @@ class SavingsTracker:
             prev_cache_read_tokens = total_cache_read_tokens
             prev_cache_savings_usd = total_cache_savings_usd
             model = _normalize_model(point.get("model"))
-            request_input_tokens = _coerce_int(point.get("request_input_tokens"))
-            request_cache_read_tokens = _coerce_int(point.get("request_cache_read_tokens"))
-            # Price this request's own reads, not the trimmed delta, which on
-            # the first retained checkpoint is the whole lifetime.
-            chargeable = request_input_tokens if request_input_tokens > 0 else None
-            costed_reads = (
-                request_cache_read_tokens
-                if request_cache_read_tokens > 0
-                else delta_cache_read_tokens
-            )
-            delta_cache_read_cost_usd = _read_cost(model, costed_reads, chargeable)
+            total_cache_read_cost_usd = point.get("cache_read_cost_usd")
+            if total_cache_read_cost_usd is not None:
+                # Cumulative billed read dollars, deltas on the same basis as
+                # the lifetime token and input-spend counters beside it. Reading
+                # only the retained checkpoint's own reads reported $0.015 of
+                # reads against $0.03 of spend once history was trimmed.
+                cumulative_read_cost = _coerce_float(total_cache_read_cost_usd)
+                delta_cache_read_cost_usd: float | None = max(
+                    cumulative_read_cost - prev_cache_read_cost_usd, 0.0
+                )
+                prev_cache_read_cost_usd = cumulative_read_cost
+            else:
+                # Checkpoints written before the cumulative field carry no billed
+                # read dollars. Price their own request counters as before, or
+                # the lifetime delta for rows that never recorded them.
+                request_input_tokens = _coerce_int(point.get("request_input_tokens"))
+                request_cache_read_tokens = _coerce_int(point.get("request_cache_read_tokens"))
+                chargeable = request_input_tokens if request_input_tokens > 0 else None
+                costed_reads = (
+                    request_cache_read_tokens
+                    if request_cache_read_tokens > 0
+                    else delta_cache_read_tokens
+                )
+                delta_cache_read_cost_usd = _read_cost(model, costed_reads, chargeable)
 
             prev_total_tokens = total_tokens_saved
             prev_total_usd = total_usd

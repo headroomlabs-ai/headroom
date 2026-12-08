@@ -458,12 +458,14 @@ def _record_reads(catalog_pricing, steps, *, keep_last: int | None = None):
 
 
 def test_replayed_reads_are_not_double_priced_after_history_retention(catalog_pricing) -> None:
-    """Two 150k read requests: each read is priced once, at the rate it billed.
+    """Two 150k read requests: reads report the same dollars as the input spend.
 
     Whole history: $0.06 of reads against $0.06 of spend. Retained to the newest
-    checkpoint alone, the bucket must report that checkpoint's own 150k reads
-    ($0.03) — not the 300k lifetime counter, which would charge the dropped
-    request's reads a second time.
+    checkpoint alone, the bucket must still report $0.06 of reads: the
+    checkpoint persists the LIFETIME billed read dollars, so the token counter
+    (300k), read dollars ($0.06) and input spend ($0.06) all describe the same
+    scope. Pricing only the retained request's own 150k reads reported $0.03,
+    half the spend it sat beside.
     """
     whole = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)])[0]
     assert whole["cache_read_tokens_delta"] == 300_000
@@ -472,7 +474,8 @@ def test_replayed_reads_are_not_double_priced_after_history_retention(catalog_pr
 
     retained = _record_reads(catalog_pricing, [(150_000, 0), (150_000, 0)], keep_last=1)[0]
     assert retained["cache_read_tokens_delta"] == 300_000
-    assert retained["cache_read_cost_usd_delta"] == pytest.approx(0.03)
+    assert retained["cache_read_cost_usd_delta"] == pytest.approx(0.06)
+    assert retained["total_input_cost_usd_delta"] == pytest.approx(0.06)
 
 
 def test_uncached_then_reads_prices_the_reads_at_the_read_rate(catalog_pricing) -> None:
@@ -571,3 +574,7 @@ def test_per_request_counters_survive_a_restart(catalog_pricing, tmp_path) -> No
 
     assert before["cache_read_cost_usd_delta"] == pytest.approx(0.05)
     assert after["cache_read_cost_usd_delta"] == pytest.approx(0.05)
+    # The cumulative billed read dollars survive the same normalization, so a
+    # retained history still reports lifetime-consistent dollars after restart.
+    retained = restarted._build_rollup(restarted._state["history"][-1:], "hour")[0]
+    assert retained["cache_read_cost_usd_delta"] == pytest.approx(0.05)
