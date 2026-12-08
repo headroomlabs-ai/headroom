@@ -24,6 +24,13 @@ from headroom.perf.analyzer import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _default_workspace(monkeypatch):
+    """These tests point HOME / Path.home() at a tmp dir and read the default
+    ``~/.headroom`` layout; the suite-wide workspace override would hide it."""
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+
+
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()
