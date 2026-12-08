@@ -1,12 +1,10 @@
 ARG PYTHON_VERSION=3.13
-ARG UV_VERSION=0.13.13
 ARG DISTROLESS_IMAGE=gcr.io/distroless/python3-debian13
 ARG PYTHON_SITE_PACKAGES=/usr/local/lib/python${PYTHON_VERSION}/site-packages
 
 # ---- Build stage: compile native extensions, build wheel ----
 FROM python:${PYTHON_VERSION}-slim AS builder
 
-ARG UV_VERSION
 ARG PYTHON_SITE_PACKAGES
 ARG HEADROOM_BUILD_VERSION=""
 
@@ -25,7 +23,8 @@ RUN apt-get update && \
     patchelf \
   && rm -rf /var/lib/apt/lists/*
 
-RUN python -m pip install --no-cache-dir uv==${UV_VERSION}
+COPY docker/uv.txt /tmp/uv.txt
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/uv.txt
 
 # Rust toolchain for the headroom._core extension. With single-wheel
 # architecture (post-#355), `pip install -e .` invokes maturin via
