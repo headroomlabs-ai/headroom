@@ -393,6 +393,34 @@ def test_responses_protected_read_survives_cross_turn_dedup(monkeypatch):
     assert new_payload["input"][3]["output"] == _NL_OUTPUT
 
 
+def test_responses_read_tool_survives_cross_turn_dedup():
+    """A repeated `read` tool result is not a [↑…] pointer either (#5064)."""
+    router = _lossy_router()
+    router._cross_turn_dedup_enabled = True
+    handler = _handler_with_router(router)
+    items = []
+    for call_id in ("call_r1", "call_r2"):
+        items.append(
+            {"type": "function_call", "call_id": call_id, "name": "read", "arguments": "{}"}
+        )
+        items.append({"type": "function_call_output", "call_id": call_id, "output": _NL_OUTPUT})
+    # A compressible output, so the units path does not return before the dedup.
+    items.append(
+        {
+            "type": "function_call",
+            "call_id": "call_t",
+            "name": "bash",
+            "arguments": '{"command": "pytest -q"}',
+        }
+    )
+    items.append({"type": "function_call_output", "call_id": "call_t", "output": _FILE_CONTENT})
+
+    new_payload, _modified, _s, _t, _u, _c, _a = _run(handler, {"model": "gpt-5", "input": items})
+
+    assert new_payload["input"][1]["output"] == _NL_OUTPUT
+    assert new_payload["input"][3]["output"] == _NL_OUTPUT
+
+
 def test_responses_excluded_list_output_does_not_raise():
     """An excluded tool's content-part output takes the list branch without
     raising and is forwarded unchanged."""
