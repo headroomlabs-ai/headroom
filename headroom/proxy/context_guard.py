@@ -127,8 +127,8 @@ def believed_context_limit(model_limit: int, beta_header: str | None) -> int:
 # Scope tags only key the in-memory learned-limit dict above, so they need to be
 # stable within this process and nowhere else. A tag is random, not derived
 # from the credential, and the credential -> tag map is a small LRU. Eviction
-# only gives a credential a new tag; the learned cap under the old tag is then
-# relearned, at worst one more prompt-too-long error.
+# only gives a credential a new tag and drops the caps learned under the old
+# one; relearning costs at worst one more prompt-too-long error.
 _SCOPE_CACHE_MAX = 256
 _scope_tags: OrderedDict[str, str] = OrderedDict()
 _scope_lock = threading.Lock()
@@ -150,7 +150,10 @@ def credential_scope(credential: str | None) -> str:
             tag = secrets.token_hex(16)
             _scope_tags[key] = tag
             if len(_scope_tags) > _SCOPE_CACHE_MAX:
-                _scope_tags.popitem(last=False)
+                _, evicted = _scope_tags.popitem(last=False)
+                # Nothing can look up the old tag again: drop what it learned.
+                for learned_key in [k for k in _learned_limits if k[2] == evicted]:
+                    _learned_limits.pop(learned_key, None)
         else:
             _scope_tags.move_to_end(key)
         return tag

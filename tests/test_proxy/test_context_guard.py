@@ -210,9 +210,12 @@ class TestLearnedLimitHygiene:
         from headroom.proxy import context_guard
 
         first = credential_scope("sk-first")
+        context_guard._learned_limits[("claude-sonnet-4-5", False, first)] = (150_000, 0.0)
         for index in range(context_guard._SCOPE_CACHE_MAX + 50):
             credential_scope(f"sk-filler-{index}")
         assert len(context_guard._scope_tags) == context_guard._SCOPE_CACHE_MAX
+        # An evicted tag can never be looked up again, so its caps go with it.
+        assert not [k for k in context_guard._learned_limits if k[2] == first]
         assert credential_scope("sk-first") != first  # evicted: a fresh tag
 
     def test_learned_limit_expires(self, monkeypatch):
