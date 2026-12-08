@@ -210,8 +210,9 @@ jobs:
       # tar 8, which breaks pacote and OpenClaw). It accepts any advisory on
       # the package named tar, but only at exactly 7.5.22, only at the listed
       # lock paths of its two directories (OpenCode's dev-only entry; the
-      # private E2E harness, including npm's bundled copy), and only until the
-      # hard 2027-03-07 cutoff. Any other scope fails, and so does an unused entry.
+      # private E2E harness, including npm's bundled copy), and only until each
+      # directory's hard cutoff: OpenCode 2026-12-15, the E2E harness 2027-03-07.
+      # Any other scope fails, and so does an unused entry.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
         env:
@@ -230,15 +231,8 @@ jobs:
           import sys
 
           exceptions = json.load(open("npm-audit-exceptions.json"))
-          # `expires` bounds tooling_tar (hard 2027-03-07 cutoff); the bundled
-          # glob/minimatch `advisories` may carry their own later
-          # `advisories_expires`.
-          today = datetime.date.today().isoformat()
-          advisories_expires = exceptions.get("advisories_expires", exceptions["expires"])
-          if today > advisories_expires:
-              sys.exit(f"npm-audit-exceptions.json expired on {advisories_expires}: recheck upstream.")
-          if exceptions.get("tooling_tar") is not None and today > exceptions["expires"]:
-              sys.exit(f"tooling_tar expired on {exceptions['expires']}: recheck upstream.")
+          if datetime.date.today().isoformat() > exceptions["expires"]:
+              sys.exit(f"npm-audit-exceptions.json expired on {exceptions['expires']}: recheck upstream.")
           allowed = exceptions["advisories"]  # {advisory: {lock path: bundled version}}
           locked = json.load(open("package-lock.json"))["packages"]
           package = json.load(open("package.json"))
@@ -246,13 +240,13 @@ jobs:
           vulns = json.load(open(sys.argv[1])).get("vulnerabilities", {})
           tooling = exceptions.get("tooling_tar")  # {"version": ..., "nodes": [lock paths]}
           if tooling is not None:
-              approved_nodes = {
-                  "plugins/opencode": {"node_modules/tar"},
-                  "e2e/wrap/tools": {"node_modules/tar", "node_modules/npm/node_modules/tar"},
-              }.get(directory, set())
+              approved_nodes, cutoff = {
+                  "plugins/opencode": ({"node_modules/tar"}, "2026-12-15"),
+                  "e2e/wrap/tools": ({"node_modules/tar", "node_modules/npm/node_modules/tar"}, "2027-03-07"),
+              }.get(directory, (set(), ""))
               if (tooling.get("version") != "7.5.22" or not tooling.get("nodes")
                       or not set(tooling["nodes"]) <= approved_nodes
-                      or exceptions["expires"] > "2027-03-07"):
+                      or exceptions["expires"] > cutoff):
                   sys.exit("tooling_tar exceeds the approved tar 7.5.22 scope or cutoff.")
           seen, seen_tooling, unexpected = set(), set(), []
           for name, vuln in vulns.items():
@@ -296,7 +290,7 @@ jobs:
               print("STALE EXCEPTION (fixed? remove it):", line)
           if unexpected or stale:
               sys.exit(1)
-          print(f"Only exact bundled/tooling exceptions remain ({len(seen) + len(seen_tooling)}), advisories until {advisories_expires}.")
+          print(f"Only exact bundled/tooling exceptions remain ({len(seen) + len(seen_tooling)}), until {exceptions['expires']}.")
           PY
 
   # ---- SAST: CodeQL static analysis ------------------------------------

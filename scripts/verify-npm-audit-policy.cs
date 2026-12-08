@@ -48,8 +48,8 @@ var scenarios = new[]
     new Scenario("existing bundled exception", true, Tooling: false, Node: "node_modules/npm/node_modules/glob", Bundled: true, VulnName: "glob"),
     new Scenario("approved OpenCode dev entry", true),
     new Scenario("any tar advisory on the OpenCode dev entry", true, Advisory: "GHSA-future-tar-advisory"),
-    new Scenario("approved private E2E entry", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools"),
-    new Scenario("approved private E2E bundled npm tar", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Node: "node_modules/npm/node_modules/tar", Bundled: true),
+    new Scenario("approved private E2E entry", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Expires: "2027-03-07"),
+    new Scenario("approved private E2E bundled npm tar", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Node: "node_modules/npm/node_modules/tar", Bundled: true, Expires: "2027-03-07"),
     new Scenario("OpenCode production entry denied", false, Dev: false),
     new Scenario("OpenCode bundled npm tar path denied", false, Node: "node_modules/npm/node_modules/tar", Bundled: true),
     new Scenario("another directory denied", false, Directory: "docs"),
@@ -62,7 +62,9 @@ var scenarios = new[]
     new Scenario("another package denied", false, VulnName: "minimatch"),
     new Scenario("non-bundled listed advisory denied", false, Tooling: false),
     new Scenario("expired policy denied", false, Expires: "2000-01-01"),
-    new Scenario("extended cutoff denied", false, Expires: "2027-03-08"),
+    new Scenario("extended OpenCode cutoff denied", false, Expires: "2026-12-16"),
+    new Scenario("OpenCode at the E2E cutoff denied", false, Expires: "2027-03-07"),
+    new Scenario("extended E2E cutoff denied", false, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Expires: "2027-03-08"),
     new Scenario("unlisted bundled finding denied", false, Tooling: false, Bundled: true, Unlisted: true),
     new Scenario("stale tooling exception denied", false, Empty: true),
     new Scenario("stale bundled exception denied", false, Tooling: false, Bundled: true, Empty: true),
@@ -111,9 +113,11 @@ foreach (var scenario in scenarios)
         if ((result.Code == 0) != scenario.Allowed) throw new Exception(scenario.Name + ": " + result.Output);
         if (scenario.Allowed)
         {
-            var lastDay = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 15));
+            // Boundaries come from the scenario's own expiry, not a shared date.
+            var expires = DateOnly.Parse(scenario.Expires, System.Globalization.CultureInfo.InvariantCulture);
+            var lastDay = await Run(directory, scenario.Directory, audit, expires);
             if (lastDay.Code != 0) throw new Exception(scenario.Name + " was denied on the last approved day: " + lastDay.Output);
-            var expired = await Run(directory, scenario.Directory, audit, new DateOnly(2026, 12, 16));
+            var expired = await Run(directory, scenario.Directory, audit, expires.AddDays(1));
             if (expired.Code == 0) throw new Exception(scenario.Name + " remained allowed after expiry");
         }
         if (scenario.InheritedMissing)
@@ -151,5 +155,5 @@ return 0;
 record Scenario(string Name, bool Allowed, string Directory = "plugins/opencode", bool Dev = true,
     bool Private = false, string Package = "fixture", string Node = "node_modules/tar", bool Bundled = false,
     string Version = "7.5.22", string Pin = "7.5.22", string Advisory = "GHSA-25mm-r35j-6hgm",
-    string Expires = "2027-03-07", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
+    string Expires = "2026-12-15", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
     bool Tooling = true, string VulnName = "tar");

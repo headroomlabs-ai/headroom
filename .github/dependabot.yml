@@ -91,7 +91,8 @@ updates:
           - "minor"
           - "patch"
 
-  # TEMPORARY, remove or reassess by 2027-03-07: tar 8 breaks pacote
+  # TEMPORARY, remove or reassess by 2026-12-15 (OpenCode) and 2027-03-07
+  # (wrap E2E harness), each directory's tooling_tar cutoff: tar 8 breaks pacote
   # extraction in the OpenCode dev tree, and OpenClaw's tar.list stream reader
   # in the wrap E2E harness. Tar 7.5.22 stays pinned in these two directories
   # only, under the time-boxed tooling_tar audit exception in each directory's
