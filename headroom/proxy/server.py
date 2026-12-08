@@ -3830,6 +3830,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         app.state.periodic_toin_stats_task = None
         app.state.periodic_malloc_trim_task = None
         app.state.orphan_watchdog_task = None
+        app.state.upstream_refresh_task = None
 
         try:
             try:
@@ -3905,6 +3906,18 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                         timeout,
                         exc,
                     )
+
+            # A /health-triggered upstream probe still in flight uses
+            # proxy.http_client; stop it before proxy.shutdown() closes it.
+            upstream_refresh_task = app.state.upstream_refresh_task
+            if upstream_refresh_task is not None:
+                upstream_refresh_task.cancel()
+                await _timed(
+                    asyncio.gather(upstream_refresh_task, return_exceptions=True),
+                    label="upstream_refresh.stop",
+                    timeout=3.0,
+                )
+                app.state.upstream_refresh_task = None
 
             periodic_toin_stats_task = app.state.periodic_toin_stats_task
             if periodic_toin_stats_task is not None:
@@ -4491,7 +4504,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
-    _upstream_refresh_task: asyncio.Task[None] | None = None
+    def _log_upstream_refresh_failure(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("event=upstream_refresh_failed exc=%r", exc)
 
     def _refresh_upstream_in_background() -> None:
         """Refresh a stale upstream check without making the caller wait.
@@ -4500,13 +4518,18 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         under a short client timeout. Awaiting the upstream probe there (up to
         ``READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS``) on a slow network made a
         live proxy look like a foreign service, so wrap started a second one.
+
+        The task is kept on ``app.state`` so lifespan shutdown can cancel and
+        await it before the HTTP client it uses is closed.
         """
-        nonlocal _upstream_refresh_task
         if time.monotonic() < _upstream_check_cache["expires_at"]:
             return
-        if _upstream_refresh_task is not None and not _upstream_refresh_task.done():
+        task = getattr(app.state, "upstream_refresh_task", None)
+        if task is not None and not task.done():
             return
-        _upstream_refresh_task = asyncio.create_task(_check_upstream())
+        task = asyncio.create_task(_check_upstream())
+        task.add_done_callback(_log_upstream_refresh_failure)
+        app.state.upstream_refresh_task = task
 
     # CORS: scoped to localhost by default. The old wildcard origin combined
     # with allow_credentials=True let any web page the user had open read the

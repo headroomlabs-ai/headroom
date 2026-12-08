@@ -540,3 +540,47 @@ def test_health_is_ready_once_a_real_probe_succeeds(monkeypatch):
     assert health["checks"]["upstream"]["checked"] is True
     assert health["checks"]["upstream"]["error"] is None
     probe.assert_awaited_once()
+
+
+def test_shutdown_cancels_a_blocked_upstream_refresh_before_closing_the_client(monkeypatch):
+    """Leaving the lifespan while a /health-started probe is blocked must cancel
+    and await that probe before proxy.shutdown() closes the HTTP client it uses."""
+    import asyncio
+    import time
+    from unittest.mock import patch
+
+    app = _upstream_checked_app(monkeypatch)
+    probe_cancelled = False
+    events: list[str] = []
+
+    async def blocked_head(*_args, **_kwargs):
+        nonlocal probe_cancelled
+        events.append("probe_started")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            probe_cancelled = True
+            events.append("probe_cancelled")
+            raise
+
+    proxy = app.state.proxy
+    original_shutdown = proxy.shutdown
+
+    async def recording_shutdown():
+        events.append("proxy_shutdown")
+        await original_shutdown()
+
+    with patch.object(proxy, "shutdown", new=recording_shutdown):
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as client:
+            with patch.object(proxy.http_client, "head", new=blocked_head):
+                started = time.monotonic()
+                response = client.get("/health")
+                assert time.monotonic() - started < 2.0
+                assert response.status_code == 200
+                # Let the background probe reach the blocked HEAD.
+                client.portal.call(asyncio.sleep, 0.05)
+                assert events == ["probe_started"]
+
+    assert probe_cancelled
+    assert events == ["probe_started", "probe_cancelled", "proxy_shutdown"]
+    assert getattr(app.state, "upstream_refresh_task", None) is None
