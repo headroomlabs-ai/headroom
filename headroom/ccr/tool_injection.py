@@ -237,9 +237,13 @@ class CCRToolInjector:
             # cache/compression_store.py). Both real lengths are accepted.
             #
             # Standard format: [N <type> compressed to M. Retrieve more: hash=xxx]
-            # Matches items, lines, matches, or any other type
+            # Matches items, lines, matches, or any other type. The optional
+            # parenthesised note (Kompress: "(from N source lines)") is
+            # bounded and cannot cross `]` or a newline, so the scan stays
+            # linear: an unbounded `[^)]+` rescanned to the end of the text
+            # for every unmatched "(" after a compression prefix (quadratic).
             re.compile(
-                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)]+\))?\.(?: Original content preserved\.)? Retrieve more: hash=([a-f0-9]{24})\]"
+                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)\]\n]{0,200}\))?\.(?: Original content preserved\.)? Retrieve more: hash=([a-f0-9]{24})\]"
             ),
             # Legacy format without "to M" or "Retrieve more:" (old TextCompressor)
             re.compile(r"\[(\d+) \w+ compressed\. hash=([a-f0-9]{24})\]"),

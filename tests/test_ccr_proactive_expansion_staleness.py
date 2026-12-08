@@ -394,3 +394,69 @@ def test_supported_marker_formats_are_occurrences(marker: str) -> None:
     assert marker_occurrences(
         [{"role": "user", "content": f"just mentioning hash={hash_key}"}], [hash_key]
     ) == {hash_key: []}
+
+
+def _tool_message(blocks: list[str], tool_use_id: str = "toolu_1") -> dict:
+    return {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": [{"type": "text", "text": b} for b in blocks],
+            }
+        ],
+    }
+
+
+def test_marker_in_any_nested_text_block_is_the_tool_calls_occurrence() -> None:
+    from headroom.ccr.context_tracker import marker_occurrences
+
+    message = _tool_message(
+        ["first part of the output", f"[40 items compressed to 4. Retrieve more: hash={_H}]"],
+        tool_use_id="toolu_7",
+    )
+    assert marker_occurrences([message], [_H]) == {_H: ["tool:toolu_7"]}
+
+
+def test_marker_split_across_nested_blocks_is_not_a_marker() -> None:
+    """Block boundaries are kept, as scan_for_markers keeps them."""
+    from headroom.ccr.context_tracker import marker_occurrences
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    message = _tool_message(["[40 items compressed to 4.", f"Retrieve more: hash={_H}]"])
+    detected = CCRToolInjector().scan_for_markers([message])
+    found = marker_occurrences([message], [_H])[_H]
+    # The second block alone still carries the "Retrieve more: hash=" form.
+    assert bool(found) == (_H in detected)
+
+
+@pytest.mark.parametrize("shape", ["one-block", "many-blocks"])
+def test_marker_parsing_stays_linear_on_unclosed_parentheses(shape: str) -> None:
+    """`[1 items compressed to 2 (` repeated: quadratic before (review on #5187)."""
+    import time
+
+    from headroom.ccr.context_tracker import marker_occurrences
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    unit, reps = "[1 items compressed to 2 (", 16_000  # about 416 KB
+    blocks = [unit * reps] if shape == "one-block" else [unit] * reps
+    messages = [_tool_message(blocks)]
+
+    started = time.perf_counter()
+    CCRToolInjector().scan_for_markers(messages)
+    marker_occurrences(messages, [_H])
+    elapsed = time.perf_counter() - started
+
+    # About 0.04 s when linear; the quadratic scan took about 2 s per call.
+    assert elapsed < 0.75, f"{elapsed:.2f}s"
+
+
+def test_kompress_marker_with_its_source_line_note_is_recognised() -> None:
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    marker = (
+        f"[120 words compressed to 40 (from 12 source lines). Original content preserved."
+        f" Retrieve more: hash={_H}]"
+    )
+    assert CCRToolInjector().marker_hashes(marker) == [_H]

@@ -166,11 +166,19 @@ def marker_occurrences(
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "tool_result" and block.get("tool_use_id"):
-                    pieces.append(
-                        (f"tool:{block['tool_use_id']}", _block_text(block.get("content")))
-                    )
-                else:
-                    pieces.append((text_occurrence, _block_text([block])))
+                    # Each nested text block on its own, as scan_for_markers
+                    # scans them: joining them would let one marker pattern
+                    # rescan the whole tool output from every block.
+                    occurrence = f"tool:{block['tool_use_id']}"
+                    nested = block.get("content")
+                    if isinstance(nested, str):
+                        pieces.append((occurrence, nested))
+                    elif isinstance(nested, list):
+                        for item in nested:
+                            if isinstance(item, dict) and item.get("type") == "text":
+                                pieces.append((occurrence, str(item.get("text", ""))))
+                elif block.get("type") == "text":
+                    pieces.append((text_occurrence, str(block.get("text", ""))))
         for occurrence, text in pieces:
             # Only a recognised marker is an occurrence, the same test
             # scan_for_markers applies: a later message that merely mentions
