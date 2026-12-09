@@ -241,6 +241,7 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
         "job: &a\n  [!<tag:example.com,2026:a]> first\n\nsecond]\n",
         "!tag: a:b 'q' \\\n\n-\n",
         "&x !t: a\n\nb\n",
+        "job: {t: 'it''s }', note: rotate keys\n\n  then restart}\n",
     ],
     ids=[
         "doc-start",
@@ -254,6 +255,7 @@ def test_yaml_blank_line_scan_is_linear(body: str) -> None:
         "anchor-only-value",
         "tag-ending-in-colon",
         "anchor-then-tag-ending-in-colon",
+        "doubled-single-quote",
     ],
 )
 def test_yaml_blank_line_kept_when_flow_context_is_ambiguous(doc: str, newline: str) -> None:
