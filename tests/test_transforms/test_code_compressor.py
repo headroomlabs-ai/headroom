@@ -2571,3 +2571,39 @@ class TestSemicolonSeparatedStatements:
 
         assert compressed.count("x=1; y=(2 +") == 1
         assert compressed.count("            3)") == 1
+
+
+def test_call_key_matches_the_suffix_scan_it_replaces():
+    # `_make_omitted_comment` used to scan every `calls` key per body; the
+    # index must pick the same key: the bare name first, else the first
+    # qualified key (insertion order) ending in `.name`.
+    analysis = cc._SymbolAnalysis(
+        calls={"A.go": {"load"}, "B.go": {"save"}, "go": {"run"}, "A.B.stop": set()}
+    )
+    assert analysis.call_key("go") == "go"
+    del analysis.calls["go"]
+    fresh = cc._SymbolAnalysis(calls=dict(analysis.calls))
+    assert fresh.call_key("go") == "A.go"
+    assert fresh.call_key("stop") == "A.B.stop"
+    assert fresh.call_key("B.stop") == "A.B.stop"
+    assert fresh.call_key("missing") is None
+    assert cc._make_omitted_comment("go", 3, "  ", "#", fresh) == (
+        "  # [3 lines omitted; calls: load]"
+    )
+
+
+@pytest.mark.skipif(not TREE_SITTER_INSTALLED, reason="tree-sitter not installed")
+def test_source_cache_is_dropped_after_compression():
+    # `_code_bytes` / `_code_lines` cache the file being compressed; an idle
+    # worker thread must not keep its last file alive. The AST path fills the
+    # cache, so the test needs the parser and must not fall back to Kompress.
+    code = "def f(x):\n" + "".join(f"    x = x + {i}\n" for i in range(40)) + "    return x\n"
+    compressor = cc.CodeAwareCompressor(
+        cc.CodeCompressorConfig(
+            min_tokens_for_compression=1, enable_ccr=False, fallback_to_kompress=False
+        )
+    )
+    result = compressor.compress(code, language="python")
+
+    assert result.compressed != code
+    assert not vars(cc._source_cache)
