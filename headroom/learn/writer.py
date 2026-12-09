@@ -272,8 +272,10 @@ def _build_section(recommendations: list[Recommendation]) -> str:
 
 def _one_line(section: str) -> str:
     """A heading is one line: a title the model split across lines would leave its
-    continuation outside the heading, where it can open raw HTML or code."""
-    return " ".join(section.split())
+    continuation outside the heading, where it can open raw HTML or code. Only the
+    line breaks are joined: spaces inside the title (a command in a code span) stay,
+    so two different titles never become the same section."""
+    return re.sub(r"[ \t]*(?:\r\n|\r|\n)[ \t]*", " ", section.strip())
 
 
 def _render_section(

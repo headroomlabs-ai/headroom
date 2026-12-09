@@ -1700,6 +1700,19 @@ def test_a_multiline_title_becomes_one_heading_line(tmp_path):
         assert [r.section for r in prior] == ["Output <pre>", "Testing"]
 
 
+def test_titles_that_differ_only_in_inner_spaces_stay_separate(tmp_path):
+    """Joining line breaks must not merge titles whose code spans differ in spacing."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "`grep  -n`", "- Two spaces")])
+    text = _apply(
+        context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "`grep -n`", "- One space")]
+    )
+
+    assert "### `grep  -n`\n- Two spaces\n" in text
+    assert "### `grep -n`\n- One space\n" in text
+    assert [r.section for r in _parse_prior_recommendations(text)] == ["`grep -n`", "`grep  -n`"]
+
+
 @pytest.mark.parametrize(
     "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
 )
