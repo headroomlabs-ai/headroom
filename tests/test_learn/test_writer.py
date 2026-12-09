@@ -1683,6 +1683,23 @@ def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
         assert [r.section for r in prior] == ["Output", "Testing"]
 
 
+def test_a_multiline_title_becomes_one_heading_line(tmp_path):
+    """A title split across lines cannot leave a continuation that opens raw HTML."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output\n<pre>", "- Use less"),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert text.count(_MARKER_START) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
+        assert "### Output <pre>\n- Use less\n" in text
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Output <pre>", "Testing"]
+
+
 @pytest.mark.parametrize(
     "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
 )

@@ -270,6 +270,12 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     return section
 
 
+def _one_line(section: str) -> str:
+    """A heading is one line: a title the model split across lines would leave its
+    continuation outside the heading, where it can open raw HTML or code."""
+    return " ".join(section.split())
+
+
 def _render_section(
     recommendations: list[Recommendation], bodies: list[str]
 ) -> tuple[str, list[int]]:
@@ -283,7 +289,7 @@ def _render_section(
     ]
     rows: list[int] = []
     for rec, body in zip(recommendations, bodies):
-        lines.append(f"### {sanitize_block_text(rec.section)}")
+        lines.append(f"### {sanitize_block_text(_one_line(rec.section))}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
         rows.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
@@ -522,10 +528,10 @@ def _merge_recommendations(
     prior = _parse_prior_recommendations(_read_text_tolerant(file_path))
     if not prior:
         return new_recommendations
-    prior_by_section = {r.section: r for r in prior}
+    prior_by_section = {_one_line(r.section): r for r in prior}
     merged_new: list[Recommendation] = []
     for recommendation in new_recommendations:
-        prior_recommendation = prior_by_section.get(recommendation.section)
+        prior_recommendation = prior_by_section.get(_one_line(recommendation.section))
         if recommendation.preserve_prior_items and prior_recommendation is not None:
             merged_content = _merge_markdown_items(
                 recommendation.content,
@@ -536,11 +542,11 @@ def _merge_recommendations(
                 recommendation = replace(recommendation, content=merged_content)
         merged_new.append(recommendation)
 
-    new_sections = {r.section for r in merged_new}
+    new_sections = {_one_line(r.section) for r in merged_new}
     run_active_item_ids = _authoritative_item_ids(merged_new)
     carried: list[Recommendation] = []
     for prior_recommendation in prior:
-        if prior_recommendation.section in new_sections:
+        if _one_line(prior_recommendation.section) in new_sections:
             continue
         if run_active_item_ids is not None:
             pruned = _prune_carried_section(prior_recommendation.content, run_active_item_ids)
@@ -759,8 +765,8 @@ class ClaudeCodeWriter(ContextWriter):
             # with old and new learnings together; CLAUDE.md changes only after that
             # write succeeded, so a refused write loses nothing from either file.
             migrated = self._legacy_recommendations(project, target_path)
-            new_sections = {r.section for r in context_recs}
-            carried = [r for r in migrated or [] if r.section not in new_sections]
+            new_sections = {_one_line(r.section) for r in context_recs}
+            carried = [r for r in migrated or [] if _one_line(r.section) not in new_sections]
             if _write_block(result, target_path, context_recs + carried, dry_run) and (
                 migrated is not None
             ):
