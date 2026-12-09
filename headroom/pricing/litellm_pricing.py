@@ -247,8 +247,23 @@ def get_model_pricing(model: str) -> LiteLLMModelPricing | None:
         return None
     cost_data = litellm.model_cost
 
+    candidates = list(pricing_lookup_candidates(model))
+    # The gateway alias map is part of pricing resolution, not an
+    # ``estimate_cost``-only concern: ``resolve_litellm_model`` reduces an
+    # aliased client name to a priced key, and a probe that skips the map
+    # reports a catalog-priced alias as unknown. The provider provenance
+    # probe reads this function, so an alias it priced successfully in the
+    # ledger still came back stamped as the unknown-model guess (#3825
+    # re-review). Try the alias-reduced priced key first, exactly as the
+    # resolver does.
+    alias = _static_alias_map()
+    if alias:
+        priced_key = _reduce_to_priced_key(alias.get(model, model))
+        if priced_key is not None:
+            candidates.insert(0, priced_key)
+
     info = None
-    for candidate in pricing_lookup_candidates(model):
+    for candidate in candidates:
         info = cost_data.get(candidate)
         if info is not None:
             break
