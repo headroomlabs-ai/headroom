@@ -190,7 +190,9 @@ def _register_minimax_pricing() -> None:
     if source_key not in litellm.model_cost:
         return
     if "MiniMax-M3" not in litellm.model_cost:
-        _register_litellm_rows({"MiniMax-M3": dict(litellm.model_cost[source_key])})
+        # Intentionally non-persistent: do not pin a static snapshot across
+        # cost-map reloads so refreshed `minimax/MiniMax-M3` prices stay live.
+        litellm.model_cost["MiniMax-M3"] = dict(litellm.model_cost[source_key])
 
 
 _register_minimax_pricing()
