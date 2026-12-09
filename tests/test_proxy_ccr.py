@@ -18,11 +18,8 @@ from headroom.proxy.server import ProxyConfig, create_app
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client():
     """Create test client with fresh compression store."""
-    # No live upstream probe: /health reports an unprobed upstream as not
-    # ready, and these tests must not depend on network access.
-    monkeypatch.setenv("HEADROOM_SKIP_UPSTREAM_CHECK", "1")
     reset_compression_store()
     config = ProxyConfig(
         optimize=False,  # Disable optimization for simpler tests

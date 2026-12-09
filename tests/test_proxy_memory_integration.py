@@ -369,9 +369,6 @@ class TestMemoryStats:
 
     def test_health_endpoint_works_with_memory(self, memory_client):
         """Health endpoint should work when memory is enabled."""
-        # /health does not await the upstream probe; /readyz does, so call it
-        # first to make the upstream check part of the reported status.
-        memory_client.get("/readyz")
         response = memory_client.get("/health")
         assert response.status_code == 200
         data = response.json()
