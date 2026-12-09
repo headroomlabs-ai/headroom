@@ -597,6 +597,10 @@ def _remove_deployment(
 ) -> None:
     errors: list[tuple[str, Exception]] = []
     try:
+        # Not only through deactivation: a profile stopped before upgrading has
+        # no mutations left, only its relative backup record, and restoration
+        # refuses that unless the absolute override has migrated it first.
+        _migrate_legacy_opencode_records(manifest)
         if restore_backup:
             _track_opencode_backup(manifest)
         if manifest.mutations:

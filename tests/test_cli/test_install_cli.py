@@ -2684,6 +2684,51 @@ def test_install_remove_migrates_a_legacy_relative_record_before_teardown(
     assert load_state_manifest("default") is None
 
 
+def test_install_remove_migrates_a_stopped_legacy_profile_with_no_mutations(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A profile stopped before upgrading keeps only its relative backup record.
+
+    Stop already reverted the mutation, so removal skipped the step that
+    migrates records and handed the relative backup path straight to
+    restoration, which refuses it: the absolute override could not repair it.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / "work" / "config" / "opencode.json"
+    config_file.parent.mkdir(parents=True)
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    stopped: list[str] = []
+    monkeypatch.setattr(inst, "_stop_deployment", lambda manifest, **kwargs: stopped.append("x"))
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert json.loads(config_file.read_text()) == {"theme": "dark"}
+    assert not backup_file.exists()
+    assert stopped == ["x"]
+    assert load_state_manifest("default") is None
+
+
 def test_install_remove_restores_a_legacy_snapshot_that_sits_beside_the_link(
     monkeypatch, tmp_path: Path
 ) -> None:
