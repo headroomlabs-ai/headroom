@@ -171,3 +171,33 @@ def test_litellm_minimax_preregistration_safety_net(monkeypatch) -> None:
     fake_litellm.model_cost["MiniMax-M3"] = {"customised": True}
     litellm_pricing._register_minimax_pricing()
     assert fake_litellm.model_cost["MiniMax-M3"] == {"customised": True}
+
+
+def test_litellm_minimax_preregistration_uses_register_model(monkeypatch) -> None:
+    """Pre-registration goes through ``litellm.register_model`` so MiniMax-M3
+    survives asynchronous cost-map reloads in litellm >= 1.113.
+    """
+    registered: dict[str, dict] = {}
+
+    def fake_register_model(rows: dict[str, dict]) -> None:
+        registered.update(rows)
+        fake_litellm.model_cost.update(rows)
+
+    prefixed_row = {
+        "input_cost_per_token": 0.0000006,
+        "output_cost_per_token": 0.0000024,
+    }
+    fake_litellm = SimpleNamespace(
+        model_cost={"minimax/MiniMax-M3": dict(prefixed_row)},
+        register_model=fake_register_model,
+    )
+    monkeypatch.setattr(litellm_pricing, "LITELLM_AVAILABLE", True)
+    monkeypatch.setattr(litellm_pricing, "litellm", fake_litellm)
+
+    litellm_pricing._register_minimax_pricing()
+
+    assert "MiniMax-M3" in registered
+    # Simulate a background cost-map swap that replays registered overrides.
+    fake_litellm.model_cost = {"minimax/MiniMax-M3": dict(prefixed_row)}
+    fake_litellm.model_cost.update(registered)
+    assert fake_litellm.model_cost["MiniMax-M3"]["input_cost_per_token"] == 0.0000006
