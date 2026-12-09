@@ -102,9 +102,10 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     The block is a line that is exactly the start marker through the next line
     that is exactly the end marker -- the shape ``_build_section`` writes. A
     marker counts only where the CommonMark parser reads its line as a top-level
-    HTML block: a marker quoted inside prose (sharing its line with other text, or
-    indented) or inside a fenced or indented code block (a Markdown example) is
-    not a block boundary, and a start marker with no end marker before the next
+    HTML block of that one line: a marker quoted inside prose (sharing its line
+    with other text, or indented), inside a fenced or indented code block (a
+    Markdown example) or inside a longer HTML block such as <textarea>, <pre> or
+    <div> is not a block boundary, and a start marker with no end marker before the next
     start marker is not a block. Every reader and writer of the block in
     this module uses this one span, so the block that is parsed is the block
     that is replaced (#4339). ``end`` stops after the end marker, before its
@@ -117,8 +118,15 @@ def _find_managed_block(text: str) -> tuple[int, int] | None:
     """
     visible: set[int] = set()
     for token in _MARKDOWN.parse(text):
-        if token.type == "html_block" and token.level == 0 and token.map is not None:
-            visible.update(range(*token.map))
+        # A comment block ends on its own line, so a marker is a one-line block. A marker
+        # line inside a longer block (<textarea>, <pre>, <div> ...) is hand-written content.
+        if (
+            token.type == "html_block"
+            and token.level == 0
+            and token.map is not None
+            and token.map[1] - token.map[0] == 1
+        ):
+            visible.add(token.map[0])
     offset = 0
     start: int | None = None
     nested = False  # a start marker line inside code since the pending start
@@ -199,6 +207,15 @@ class WriteResult:
 
 def _build_section(recommendations: list[Recommendation]) -> str:
     """Build the marker-delimited section content from recommendations."""
+    section = _render_section(recommendations, escape_html=False)
+    if _find_managed_block(section) == (0, len(section)):
+        return section
+    # A body left inside an unterminated raw HTML block (<pre>, <script> ...) would swallow
+    # the end marker and the block could never be found again: write its "<" as text.
+    return _render_section(recommendations, escape_html=True)
+
+
+def _render_section(recommendations: list[Recommendation], escape_html: bool) -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
@@ -214,11 +231,10 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
         # the annotation line above is paragraph text; the heading is not
-        lines.append(
-            _close_open_fence(
-                sanitize_block_text(rec.content), after_paragraph=rec.estimated_tokens_saved > 0
-            )
-        )
+        body = sanitize_block_text(rec.content)
+        if escape_html:
+            body = body.replace("<", "&lt;")
+        lines.append(_close_open_fence(body, after_paragraph=rec.estimated_tokens_saved > 0))
         lines.append("")
 
     lines.append(_MARKER_END)

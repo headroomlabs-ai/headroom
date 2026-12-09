@@ -20,6 +20,7 @@ from headroom.learn.writer import (
     _merge_into_file,
     _parse_prior_recommendations,
     _read_text_tolerant,
+    _strip_marker_block,
     extract_marker_block,
 )
 
@@ -1420,6 +1421,127 @@ class TestLegacyClaudeMdMigration:
         content = claude_md.read_text()
         assert "### Environment" in content
         assert "### Build Commands" in content
+
+
+_HTML_EXAMPLES = {
+    "textarea": (
+        f"<textarea>\n```md\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n```\n</textarea>\n"
+    ),
+    "pre": f"<pre>\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n</pre>\n",
+    "div": f"<div>\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n</div>\n",
+}
+
+
+def _real_block(section: str, body: str) -> str:
+    return (
+        f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### {section}\n{body}\n\n{_MARKER_END}\n"
+    )
+
+
+@pytest.mark.parametrize("kind", sorted(_HTML_EXAMPLES))
+class TestHandwrittenHtmlExamples:
+    """Marker lines inside a longer HTML block are hand-written content, never a boundary."""
+
+    def test_an_example_alone_is_not_a_block(self, kind):
+        assert _find_managed_block(f"# Guide\n\n{_HTML_EXAMPLES[kind]}") is None
+
+    def test_apply_appends_and_keeps_the_example_byte_for_byte(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(f"# Guide\n\n{example}", encoding="utf-8", newline="\n")
+
+        final = _merge_into_file(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
+        )
+
+        assert final.startswith(f"# Guide\n\n{example}")
+        assert final.count("- Use uv") == 1
+        assert final.endswith(f"{_MARKER_END}\n")
+
+    def test_apply_replaces_only_the_real_block(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        before = f"# Guide\n\n{example}\n"
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            before + _real_block("Environment", "- old bullet") + "\nTail.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        final = _merge_into_file(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
+        )
+
+        assert final.startswith(before)
+        assert final.endswith("\nTail.\n")
+        assert "- Use uv" in final
+        assert final.count("## Headroom Learned Patterns") == 1  # replaced, not appended
+        assert final.count("Do not force-push.") == 1
+
+    def test_migration_leaves_the_example_in_claude_md(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        proj = _project(tmp_path)
+        claude_md = proj.project_path / "CLAUDE.md"
+        claude_md.write_text(
+            f"# My Project\n\n{example}\n" + _real_block("Build Commands", "- cargo check"),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+            proj,
+            dry_run=False,
+        )
+
+        legacy = claude_md.read_text(encoding="utf-8")
+        assert example in legacy
+        assert "Build Commands" not in legacy
+        local = (proj.project_path / "CLAUDE.local.md").read_text(encoding="utf-8")
+        assert "### Build Commands" in local
+        assert local.count("Do not force-push.") == 0
+
+    def test_example_only_claude_md_is_not_migrated(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        proj = _project(tmp_path)
+        claude_md = proj.project_path / "CLAUDE.md"
+        text = f"# My Project\n\n{example}"
+        claude_md.write_text(text, encoding="utf-8", newline="\n")
+
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+            proj,
+            dry_run=False,
+        )
+
+        assert claude_md.read_text(encoding="utf-8") == text
+        assert not result.warnings
+
+    def test_strip_keeps_the_example(self, kind):
+        example = _HTML_EXAMPLES[kind]
+        text = f"# Guide\n\n{example}\n" + _real_block("Environment", "- old bullet")
+        assert _strip_marker_block(text) == f"# Guide\n\n{example.rstrip()}\n"
+
+
+@pytest.mark.parametrize("body", ["<pre>\nnever closed", "<textarea>\nx", "<script>\nx"])
+def test_a_body_ending_in_unterminated_raw_html_keeps_one_block(tmp_path, body):
+    """The end marker must stay findable, or every apply appends another block."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", body)
+    for _ in range(3):
+        context_file.write_text(
+            _merge_into_file(context_file, [recommendation]), encoding="utf-8", newline="\n"
+        )
+    assert context_file.read_text(encoding="utf-8").count(_MARKER_START) == 1
+
+
+def test_a_block_with_text_directly_around_its_markers_is_still_found():
+    """Earlier versions wrote the block with no blank line before the start marker."""
+    text = f"Intro line\n{_real_block('Environment', '- bullet')}"
+    span = _find_managed_block(text)
+    assert span is not None
+    assert text[span[0] : span[1]].startswith(_MARKER_START)
+    assert text[span[0] : span[1]].endswith(_MARKER_END)
 
 
 class TestHomeDirectoryContext:
