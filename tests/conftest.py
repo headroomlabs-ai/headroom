@@ -8,7 +8,9 @@ import sys
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+import atexit
 import json
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +19,16 @@ from unittest.mock import Mock
 import pytest
 
 from tests._skip_helpers import external_model_skip_reason
+
+# Modules resolve paths such as ``headroom.ccr.mcp_server.SHARED_STATS_FILE``
+# (``session_stats.jsonl``) at import time, and ``maybe_check_async`` writes
+# ``update_check.json`` from a thread that can outlive its test. Both run outside
+# the per-test and per-session fixtures, so point the whole process at a scratch
+# workspace before any headroom module is imported; the fixtures below layer
+# their own directories on top of it.
+_PROCESS_WORKSPACE = tempfile.mkdtemp(prefix="headroom-pytest-workspace-")
+os.environ["HEADROOM_WORKSPACE_DIR"] = os.path.join(_PROCESS_WORKSPACE, ".headroom")
+atexit.register(shutil.rmtree, _PROCESS_WORKSPACE, ignore_errors=True)
 
 
 @pytest.fixture
