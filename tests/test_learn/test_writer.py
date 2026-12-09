@@ -528,18 +528,16 @@ class TestClaudeCodeWriter:
         assert final.count(_MARKER_START) == 2
         assert final.count(_MARKER_END) == 1
 
-    def test_merge_appends_a_block_when_the_end_marker_is_missing(self, tmp_path):
-        """A start marker with no end marker is not a block: the recommendations must land."""
+    def test_merge_leaves_the_file_unchanged_when_the_end_marker_is_missing(self, tmp_path):
+        """A start marker with no end marker may be an older block: neither guess nor append."""
         context_file = tmp_path / "CLAUDE.local.md"
         original = f"{_MARKER_START}\n- Hand-written rule: never force-push\n"
         context_file.write_text(original)
         recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
 
-        final = _merge_into_file(context_file, [recommendation])
-
-        assert final != original
-        assert "- Use uv" in final
-        assert "- Hand-written rule: never force-push" in final
+        with pytest.raises(_HiddenBlockError, match="unchanged"):
+            _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original
 
     def test_merge_keeps_prose_quoting_both_markers_after_the_block(self, tmp_path):
         """Marker quotes in prose below the block are hand-written text, not a second block."""
@@ -1088,8 +1086,8 @@ class TestClaudeCodeWriter:
     def test_a_block_that_lost_its_end_marker_never_takes_hand_written_text(self, tmp_path):
         """A closed Markdown example of the markers later in the file is not its end.
 
-        Without a visible end marker the block is not found, a new one is appended, and
-        the hand-written section and the example stay exactly as they were.
+        Without a visible end marker the block is not found, and the file is left
+        exactly as it was: no guessed end, no second block appended.
         """
         example = (
             f"```markdown\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
@@ -1098,15 +1096,14 @@ class TestClaudeCodeWriter:
         broken = f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Old advice\n\n"
         team = "## Team instructions\n\nNever delete this section.\n\n"
         context_file = tmp_path / "CLAUDE.local.md"
-        context_file.write_text(f"# mine\n\n{broken}{team}How the block looks:\n\n{example}")
+        original = f"# mine\n\n{broken}{team}How the block looks:\n\n{example}"
+        context_file.write_text(original)
         recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
 
-        applied = _apply_thrice(context_file, [recommendation])
-
-        for text in applied:
-            assert f"{broken}{team}How the block looks:\n\n{example}" in text
-        assert applied[1] == applied[2]
-        assert applied[2].count(_MARKER_START) == 3  # ours, the example's, and one real block
+        for _ in range(3):
+            with pytest.raises(_HiddenBlockError):
+                _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original
 
     def test_a_fenced_example_with_a_heading_is_not_carried_forward_as_advice(self, tmp_path):
         """Nothing is recovered from a block whose end marker a fence hides.
@@ -1451,18 +1448,17 @@ class TestHandwrittenHtmlExamples:
     def test_an_example_alone_is_not_a_block(self, kind):
         assert _find_managed_block(f"# Guide\n\n{_HTML_EXAMPLES[kind]}") is None
 
-    def test_apply_appends_and_keeps_the_example_byte_for_byte(self, tmp_path, kind):
+    def test_apply_leaves_a_file_with_only_the_example_unchanged(self, tmp_path, kind):
+        """With marker lines but no block, whether they hide an older block is not knowable."""
         example = _HTML_EXAMPLES[kind]
         context_file = tmp_path / "CLAUDE.local.md"
         context_file.write_text(f"# Guide\n\n{example}", encoding="utf-8", newline="\n")
 
-        final = _merge_into_file(
-            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
-        )
-
-        assert final.startswith(f"# Guide\n\n{example}")
-        assert final.count("- Use uv") == 1
-        assert final.endswith(f"{_MARKER_END}\n")
+        with pytest.raises(_HiddenBlockError, match="unchanged"):
+            _merge_into_file(
+                context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
+            )
+        assert context_file.read_text(encoding="utf-8") == f"# Guide\n\n{example}"
 
     def test_apply_replaces_only_the_real_block(self, tmp_path, kind):
         example = _HTML_EXAMPLES[kind]
@@ -1556,50 +1552,43 @@ def _apply(path: Path, recommendations: list[Recommendation]) -> str:
     return text
 
 
-def test_a_legacy_block_hiding_its_end_in_unclosed_pre_is_replaced_not_duplicated(tmp_path):
-    """Older versions wrote and found this block; each apply must still replace it."""
-    legacy = _legacy_block("Output", "<pre>\nSample output")
-    head = legacy[: legacy.index(_MARKER_START)]
-    context_file = tmp_path / "CLAUDE.local.md"
-    context_file.write_text(legacy + "\nTail notes.\n", encoding="utf-8", newline="\n")
-
-    for _ in range(2):
-        text = _apply(
-            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test")]
-        )
-        assert text.count(_MARKER_START) == 1
-        assert text.count(_MARKER_END) == 1
-        assert text.startswith(head)
-        assert text.endswith(f"{_MARKER_END}\n\nTail notes.\n")
-        assert text.count("Sample output") == 1
-        assert "&lt;pre>\nSample output" in text
-        assert text.count("- Run make test") == 1
-
-
 _AMBIGUOUS_FILES = {
+    # an older block whose own <pre> hides its end marker: neither duplicated nor guessed
+    "legacy_pre": _legacy_block("Output", "<pre>\nSample output") + "\nTail notes.\n",
     # two end marker lines after the start: which one ends the block is not knowable
     "two_ends": _legacy_block("Output", "<pre>\nSample output") + f"\nExample:\n{_MARKER_END}\n",
     # the user's own unclosed <pre> before the block hides its start marker
     "hidden_start": f"# Notes\n\n<pre>\nmy log\n\n{_real_block('Environment', '- bullet')}",
+    # an unmatched start, a hand-written rule, then a closed example quoting the end marker
+    "start_then_closed_example": (
+        f"# Notes\n\n{_MARKER_START}\n- Never force-push\n\n<pre>\n{_MARKER_END}\n</pre>\n"
+    ),
+    # a legacy Output body opens <pre>, which hides the later Testing heading and the end
+    "hidden_later_heading": (
+        f"# My Project\n\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
+        f"### Output\n<pre>\nSample output\n\n### Testing\n- Run make test\n\n{_MARKER_END}\n"
+    ),
 }
 
 
 @pytest.mark.parametrize("kind", sorted(_AMBIGUOUS_FILES))
-def test_a_hidden_block_that_cannot_be_recovered_leaves_the_file_unchanged(tmp_path, kind):
+def test_a_block_that_cannot_be_found_whole_leaves_the_file_unchanged(tmp_path, kind):
+    """No guessed span is replaced and no second block is appended, on any apply."""
     proj = _project(tmp_path)
     context_file = proj.project_path / "CLAUDE.local.md"
     context_file.write_text(_AMBIGUOUS_FILES[kind], encoding="utf-8", newline="\n")
     before = context_file.read_bytes()
 
-    result = ClaudeCodeWriter().write(
-        [_rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test")],
-        proj,
-        dry_run=False,
-    )
+    for _ in range(2):
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Output", "- Use less")],
+            proj,
+            dry_run=False,
+        )
 
-    assert context_file.read_bytes() == before
-    assert context_file not in result.content_by_file
-    assert any(str(context_file) in w and "unchanged" in w for w in result.warnings)
+        assert context_file.read_bytes() == before
+        assert context_file not in result.content_by_file
+        assert any(str(context_file) in w and "unchanged" in w for w in result.warnings)
 
 
 def test_migration_keeps_claude_md_when_the_target_hides_the_block(tmp_path):
@@ -1619,6 +1608,79 @@ def test_migration_keeps_claude_md_when_the_target_hides_the_block(tmp_path):
     assert claude_md.read_text(encoding="utf-8") == legacy
     assert local.read_text(encoding="utf-8") == "# Notes\n\n<pre>\nmy log\n"
     assert any("unchanged" in w for w in result.warnings)
+
+
+def _shared_testing_block(proj: ProjectInfo) -> tuple[Path, str]:
+    claude_md = proj.project_path / "CLAUDE.md"
+    legacy = _legacy_block("Testing", "- Run make test")
+    claude_md.write_text(legacy, encoding="utf-8", newline="\n")
+    return claude_md, legacy
+
+
+def test_migration_writes_nothing_when_the_combined_block_would_be_hidden(tmp_path, monkeypatch):
+    """CLAUDE.md is cleaned only after the target took old and new learnings together."""
+    import headroom.learn.writer as writer_module
+
+    real_build = writer_module._build_section
+
+    def build_hidden_with_output(recommendations: list[Recommendation]) -> str:
+        # stands in for a new body the repair cannot fix: it hides the end marker
+        section = real_build(recommendations)
+        if any(r.section == "Output" for r in recommendations):
+            section = section.replace(f"\n{_MARKER_END}", f"\n<pre>\n{_MARKER_END}")
+        return section
+
+    monkeypatch.setattr(writer_module, "_build_section", build_hidden_with_output)
+    proj = _project(tmp_path)
+    claude_md, legacy = _shared_testing_block(proj)
+    local = proj.project_path / "CLAUDE.local.md"
+
+    for dry_run in (True, False):
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Output", "- Use less")],
+            proj,
+            dry_run=dry_run,
+        )
+
+        assert claude_md.read_text(encoding="utf-8") == legacy
+        assert not local.exists()
+        assert result.content_by_file == {}
+        assert any(str(local) in w and "unchanged" in w for w in result.warnings)
+
+
+def test_migration_with_an_html_body_that_hides_a_fence_keeps_every_learning(tmp_path):
+    """Devin's case: <pre> and an unclosed fence in a new body; Testing must not be lost."""
+    proj = _project(tmp_path)
+    claude_md, _ = _shared_testing_block(proj)
+    output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test")
+
+    ClaudeCodeWriter().write([output], proj, dry_run=False)
+
+    local = (proj.project_path / "CLAUDE.local.md").read_text(encoding="utf-8")
+    assert "### Testing\n- Run make test\n" in local
+    assert "### Output\n" in local
+    assert "Testing" not in claude_md.read_text(encoding="utf-8")
+
+
+def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
+    """The fence the <pre> held is closed inside its own body; the next heading stays out."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test"),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+    md = MarkdownIt("commonmark")
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert text.count(_MARKER_START) == 1
+        assert text.count(_MARKER_END) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
+        assert "### Output\n&lt;pre>\n```sh\nmake test\n```\n" in text
+        headings = [t.content for t in md.parse(text) if t.type == "inline" and t.level == 1]
+        assert "Testing" in headings
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Output", "Testing"]
 
 
 @pytest.mark.parametrize(

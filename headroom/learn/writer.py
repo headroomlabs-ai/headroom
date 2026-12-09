@@ -96,7 +96,7 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     return text
 
 
-def _find_managed_block(text: str, recover: bool = True) -> tuple[int, int] | None:
+def _find_managed_block(text: str) -> tuple[int, int] | None:
     """Return the ``(start, end)`` offsets of the managed block, or None.
 
     The block is a line that is exactly the start marker through the next line
@@ -116,9 +116,9 @@ def _find_managed_block(text: str, recover: bool = True) -> tuple[int, int] | No
     block's own fence line would then close it. It is skipped, never replaced, so
     the text between the two blocks is never overwritten.
 
-    With ``recover`` (the default) a block written by an older version whose body
-    left raw HTML open (``<pre>`` with no ``</pre>``) is still found, but only in
-    one unambiguous shape; see ``_recover_legacy_block``.
+    A block that an older version wrote with raw HTML left open (``<pre>`` with no
+    ``</pre>``) hides its own end marker and is not found: where it ends cannot be
+    known, so ``_merge_into_file`` leaves such a file unchanged instead of guessing.
     """
     tokens = _MARKDOWN.parse(text)
     lines = _LINE.findall(text)
@@ -148,42 +148,12 @@ def _find_managed_block(text: str, recover: bool = True) -> tuple[int, int] | No
         elif bare == _MARKER_START:
             nested = True
         offset += len(line)
-    return _recover_legacy_block(lines, tokens, visible) if recover else None
+    return None
 
 
-def _recover_legacy_block(
-    lines: list[str], tokens: list[Token], visible: set[int]
-) -> tuple[int, int] | None:
-    """Find a block whose own body hides its end marker inside an unclosed HTML block.
-
-    Versions before #5155 took a marker line inside any HTML block as a boundary, so
-    they wrote and found a block whose last body left ``<pre>`` open. CommonMark reads
-    such a block's end marker as part of that ``<pre>``. It is recovered only when the
-    shape is unambiguous: exactly one visible start marker, exactly one end marker line
-    after it, no other start marker line between them, and the HTML block that holds
-    the end marker opens after the start marker, so our own content opened it.
-    Anything else returns None.
-    """
-    starts = [i for i in sorted(visible) if lines[i].rstrip() == _MARKER_START]
-    if len(starts) != 1:
-        return None
-    start = starts[0]
-    ends = [i for i in range(start + 1, len(lines)) if lines[i].rstrip() == _MARKER_END]
-    if len(ends) != 1 or ends[0] in visible:
-        return None
-    end = ends[0]
-    if any(lines[i].rstrip() == _MARKER_START for i in range(start + 1, end)):
-        return None
-    if not any(
-        token.type == "html_block"
-        and token.level == 0
-        and token.map is not None
-        and start < token.map[0] <= end < token.map[1]
-        for token in tokens
-    ):
-        return None
-    offset = sum(len(line) for line in lines[:start])
-    return offset, sum(len(line) for line in lines[:end]) + len(lines[end].rstrip())
+def _has_marker_line(text: str) -> bool:
+    """True if a line of *text* is exactly a start or end marker, wherever it sits."""
+    return any(line.rstrip() in (_MARKER_START, _MARKER_END) for line in _LINE.findall(text))
 
 
 def _read_text_tolerant(file_path: Path) -> str:
@@ -253,15 +223,23 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     swallows the end marker, and the block could never be found again. Only the ``<``
     that opens the HTML block holding the end marker is written as ``&lt;``, until the
     section is found whole; code spans, fences and every other line stay as they are.
+    Escaping the opener can expose a code fence the HTML held, so that one body's fence
+    is balanced again, inside the body, so a later heading never becomes code.
     A section that still is not found whole is returned unchanged, and
     ``_merge_into_file`` refuses to write it.
     """
-    section = _render_section(recommendations)
+    # Section names and bodies come from transcript-derived analysis (tool
+    # output, error text, user messages): they must not close our markers.
+    # The annotation line before a body is paragraph text; the heading is not.
+    bodies = [
+        _close_open_fence(sanitize_block_text(r.content), r.estimated_tokens_saved > 0)
+        for r in recommendations
+    ]
+    section, rows = _render_section(recommendations, bodies)
     for _ in range(section.count("\n")):
-        if _find_managed_block(section, recover=False) == (0, len(section)):
+        if _find_managed_block(section) == (0, len(section)):
             break
-        lines = _LINE.findall(section)
-        last = len(lines) - 1  # the end marker line
+        last = len(_LINE.findall(section)) - 1  # the end marker line
         opener = next(
             (
                 token.map[0]
@@ -275,13 +253,27 @@ def _build_section(recommendations: list[Recommendation]) -> str:
         )
         if opener is None:
             break
+        # the body whose lines hold the opener: the last one that starts at or before it
+        index = next((i for i in reversed(range(len(rows))) if rows[i] <= opener), None)
+        if index is None:
+            break
+        parts = re.split(r"(\r\n|\r|\n)", bodies[index])
+        line = 2 * (opener - rows[index])
+        if line >= len(parts):
+            break
         # An HTML block starts with "<" after at most three spaces: that is its opener.
-        lines[opener] = lines[opener].replace("<", "&lt;", 1)
-        section = "".join(lines)
+        parts[line] = parts[line].replace("<", "&lt;", 1)
+        bodies[index] = _close_open_fence(
+            "".join(parts), recommendations[index].estimated_tokens_saved > 0
+        )
+        section, rows = _render_section(recommendations, bodies)
     return section
 
 
-def _render_section(recommendations: list[Recommendation]) -> str:
+def _render_section(
+    recommendations: list[Recommendation], bodies: list[str]
+) -> tuple[str, list[int]]:
+    """Render the section; also return the line number each body starts on."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     lines = [
         _MARKER_START,
@@ -289,23 +281,17 @@ def _render_section(recommendations: list[Recommendation]) -> str:
         f"*Auto-generated by `headroom learn` on {now} — do not edit manually*",
         "",
     ]
-
-    for rec in recommendations:
-        # Section names and bodies come from transcript-derived analysis (tool
-        # output, error text, user messages): they must not close our markers.
+    rows: list[int] = []
+    for rec, body in zip(recommendations, bodies):
         lines.append(f"### {sanitize_block_text(rec.section)}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
-        # the annotation line above is paragraph text; the heading is not
-        lines.append(
-            _close_open_fence(
-                sanitize_block_text(rec.content), after_paragraph=rec.estimated_tokens_saved > 0
-            )
-        )
+        rows.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
+        lines.append(body)
         lines.append("")
 
     lines.append(_MARKER_END)
-    return "\n".join(lines)
+    return "\n".join(lines), rows
 
 
 # Matches the "*~N tokens/session saved*" annotation emitted by _build_section.
@@ -576,7 +562,8 @@ def _merge_into_file(file_path: Path, new_recommendations: list[Recommendation])
     """Merge new recommendations with any existing marker block and rebuild the file.
 
     Raises ``_HiddenBlockError`` instead of returning a file whose block the next
-    apply could not find (it would append another hidden copy every time).
+    apply could not find (it would append another hidden copy every time), and
+    instead of touching a file whose own block cannot be found for certain.
     """
     merged = _merge_recommendations(file_path, new_recommendations)
     section = _build_section(merged)
@@ -584,17 +571,23 @@ def _merge_into_file(file_path: Path, new_recommendations: list[Recommendation])
     if file_path.exists():
         existing = _read_text_tolerant(file_path)
         # Replace only the managed block itself; marker strings quoted in
-        # prose on either side are hand-written text. No block (including a
-        # start marker without its end marker) -> append a fresh one (#4339).
+        # prose on either side are hand-written text (#4339).
         span = _find_managed_block(existing)
         if span:
             head, tail = existing[: span[0]], existing[span[1] :]
+        elif _has_marker_line(existing):
+            # A marker line but no whole block: an older block may be hidden here
+            # (start without a visible end, or a marker inside raw HTML or code).
+            # Neither guessing its end nor appending a second block is safe.
+            raise _HiddenBlockError(
+                f"Left {file_path} unchanged: it has a Headroom learnings marker line "
+                f"but no complete learnings block (a start marker without its end marker, "
+                f"or a marker inside raw HTML or a code fence, such as <pre> without "
+                f"</pre>). Remove the stray marker, or close the HTML or fence, then run again."
+            )
         else:
             head = existing.rstrip() + "\n\n"
-    if _find_managed_block(head + section + tail, recover=False) != (
-        len(head),
-        len(head) + len(section),
-    ):
+    if _find_managed_block(head + section + tail) != (len(head), len(head) + len(section)):
         raise _HiddenBlockError(
             f"Left {file_path} unchanged: raw HTML or a code fence in it that is never "
             f"closed (such as <pre> without </pre>, or ``` without its closing fence) "
@@ -606,17 +599,21 @@ def _merge_into_file(file_path: Path, new_recommendations: list[Recommendation])
 
 def _write_block(
     result: WriteResult, path: Path, recommendations: list[Recommendation], dry_run: bool
-) -> None:
-    """Merge *recommendations* into *path*; a block that would be hidden becomes a warning."""
+) -> bool:
+    """Merge *recommendations* into *path*; a block that would be hidden becomes a warning.
+
+    Returns False when *path* was left unchanged for that reason.
+    """
     try:
         content = _merge_into_file(path, recommendations)
     except _HiddenBlockError as error:
         result.warnings.append(str(error))
-        return
+        return False
     result.add(path, content)
     if not dry_run:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
+    return True
 
 
 def _strip_marker_block(content: str) -> str:
@@ -758,11 +755,16 @@ class ClaudeCodeWriter(ContextWriter):
                     result.warnings.append(tracked_warning)
             # Migrate any stale block left in the team-shared CLAUDE.md by older
             # headroom versions into the new target, then strip it from CLAUDE.md
-            # so the shared file is no longer polluted.
-            migrated = self._migrate_legacy_block(project, target_path, result, dry_run)
+            # so the shared file is no longer polluted. The target is written first,
+            # with old and new learnings together; CLAUDE.md changes only after that
+            # write succeeded, so a refused write loses nothing from either file.
+            migrated = self._legacy_recommendations(project, target_path)
             new_sections = {r.section for r in context_recs}
-            merged_recs = context_recs + [r for r in migrated if r.section not in new_sections]
-            _write_block(result, target_path, merged_recs, dry_run)
+            carried = [r for r in migrated or [] if r.section not in new_sections]
+            if _write_block(result, target_path, context_recs + carried, dry_run) and (
+                migrated is not None
+            ):
+                self._strip_legacy_block(project, target_path, result, dry_run)
 
         if memory_recs:
             memory_path = self._resolve_memory_path(project)
@@ -784,42 +786,43 @@ class ClaudeCodeWriter(ContextWriter):
         # we never pollute the team-shared CLAUDE.md (issue #1072).
         return project.project_path / "CLAUDE.local.md"
 
-    def _migrate_legacy_block(
+    def _legacy_recommendations(
+        self, project: ProjectInfo, target_path: Path
+    ) -> list[Recommendation] | None:
+        """Return the learnings of a stale headroom block in CLAUDE.md to move, or None.
+
+        Only fires for the default project-level case (no explicit --target, not
+        the home directory) when CLAUDE.md still carries a marker block and the
+        new target doesn't yet own one. Changes no file.
+        """
+        legacy_path = project.project_path / "CLAUDE.md"
+        if self._context_target is not None or project.project_path == Path.home():
+            return None
+        if target_path == legacy_path or not legacy_path.exists():
+            return None
+        legacy_text = _read_text_tolerant(legacy_path)
+        if _find_managed_block(legacy_text) is None:
+            return None
+        # If the target already owns a block, it is the source of truth -- don't
+        # double-migrate or clobber accumulated learnings.
+        if target_path.exists() and _find_managed_block(_read_text_tolerant(target_path)):
+            return None
+        return _parse_prior_recommendations(legacy_text)
+
+    def _strip_legacy_block(
         self,
         project: ProjectInfo,
         target_path: Path,
         result: WriteResult,
         dry_run: bool,
-    ) -> list[Recommendation]:
-        """Move a stale headroom block out of CLAUDE.md into the new target.
+    ) -> None:
+        """Remove the migrated block from CLAUDE.md, once the target holds it.
 
-        Only fires for the default project-level case (no explicit --target, not
-        the home directory) when CLAUDE.md still carries a marker block and the
-        new target doesn't yet own one. Returns the migrated recommendations so
-        the caller can carry them forward; records the cleaned CLAUDE.md and a
-        warning on ``result``. Honors ``dry_run`` (no writes, warning still set).
+        Records the cleaned CLAUDE.md and a warning on ``result``. Honors
+        ``dry_run`` (no writes, warning still set).
         """
         legacy_path = project.project_path / "CLAUDE.md"
-        if self._context_target is not None or project.project_path == Path.home():
-            return []
-        if target_path == legacy_path or not legacy_path.exists():
-            return []
-        legacy_text = _read_text_tolerant(legacy_path)
-        if _find_managed_block(legacy_text) is None:
-            return []
-        # If the target already owns a block, it is the source of truth -- don't
-        # double-migrate or clobber accumulated learnings.
-        if target_path.exists() and _find_managed_block(_read_text_tolerant(target_path)):
-            return []
-
-        migrated = _parse_prior_recommendations(legacy_text)
-        try:
-            _merge_into_file(target_path, migrated)
-        except _HiddenBlockError:
-            # The target cannot take the block (write() reports why): stripping it from
-            # CLAUDE.md now would lose these learnings.
-            return []
-        cleaned = _strip_marker_block(legacy_text)
+        cleaned = _strip_marker_block(_read_text_tolerant(legacy_path))
         gitignore_hint = f" Ensure {target_path.name} is in your .gitignore so it stays personal."
         if cleaned:
             # CLAUDE.md has hand-written content too — keep it, drop only the block.
@@ -839,7 +842,6 @@ class ClaudeCodeWriter(ContextWriter):
             )
             if not dry_run:
                 legacy_path.unlink()
-        return migrated
 
     def _resolve_memory_path(self, project: ProjectInfo) -> Path:
         if project.memory_file:
