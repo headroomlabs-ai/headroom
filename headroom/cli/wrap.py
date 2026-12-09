@@ -131,15 +131,16 @@ from headroom.providers.codex.install import (
 )
 from headroom.providers.codex.threads import retag_to_headroom, retag_to_native
 from headroom.providers.copilot import (
-    build_launch_env as _build_copilot_launch_env,
-)
-from headroom.providers.copilot import (
+    LOCAL_HARNESS_SETTINGS,
     configure_vscode_proxy_settings,
     copilot_harness_settings_enabled,
     remove_vscode_proxy_settings,
     unrouted_vscode_profiles,
     vscode_proxy_url,
     vscode_settings_path,
+)
+from headroom.providers.copilot import (
+    build_launch_env as _build_copilot_launch_env,
 )
 from headroom.providers.copilot import (
     copilot_model_from_args as _copilot_model_from_args_impl,
@@ -7589,13 +7590,15 @@ def vscode_copilot(
             click.echo(
                 "  Keep using Copilot's normal model picker; the selected model is preserved."
             )
-            user_enabled = copilot_harness_settings_enabled(target_settings)
-            for key in user_enabled:
+            bypassing = copilot_harness_settings_enabled(target_settings)
+            for key in bypassing:
+                local = LOCAL_HARNESS_SETTINGS[key]
                 click.echo(
-                    f'  Warning: {target_settings} sets "{key}": true, so chats on the '
-                    "Copilot harness bypass Headroom. Set it to false to route them."
+                    f'  Warning: {target_settings} sets "{key}": {json.dumps(not local)}, so '
+                    "chats on the Copilot harness bypass Headroom. Set it to "
+                    f"{json.dumps(local)} to route them."
                 )
-            if not user_enabled:
+            if not bypassing:
                 click.echo(
                     "  New chats stay on VS Code's Local harness; a chat keeps the engine it "
                     "started with, so start a new chat."
@@ -7608,8 +7611,10 @@ def vscode_copilot(
         click.echo(
             f'  "github.copilot.advanced.debug.overrideCapiUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}",'
         )
-        click.echo('  "chat.defaultToCopilotHarness": false,')
-        click.echo('  "chat.editor.preferCopilotHarness": false')
+        harness = list(LOCAL_HARNESS_SETTINGS.items())
+        for index, (key, value) in enumerate(harness):
+            comma = "," if index < len(harness) - 1 else ""
+            click.echo(f"  {json.dumps(key)}: {json.dumps(value)}{comma}")
 
     _run_proxy_only_watcher(
         agent_label="VS CODE COPILOT",
