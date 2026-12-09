@@ -17,6 +17,7 @@ from headroom.learn.writer import (
     GrokWriter,
     _close_open_fence,
     _find_managed_block,
+    _HiddenBlockError,
     _merge_into_file,
     _parse_prior_recommendations,
     _read_text_tolerant,
@@ -1108,18 +1109,23 @@ class TestClaudeCodeWriter:
         assert applied[2].count(_MARKER_START) == 3  # ours, the example's, and one real block
 
     def test_a_fenced_example_with_a_heading_is_not_carried_forward_as_advice(self, tmp_path):
-        """Nothing is recovered from a block whose end marker a fence hides."""
+        """Nothing is recovered from a block whose end marker a fence hides.
+
+        The fence runs to the end of the file, so an appended block would be hidden in it
+        too: the file is left unchanged instead of growing one invisible copy per apply.
+        """
         context_file = tmp_path / "CLAUDE.local.md"
-        context_file.write_text(
+        original = (
             f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Item\n> Note\n"
             f"  ```md\n### Example\n- Sample advice\n\n{_MARKER_END}\n"
         )
+        context_file.write_text(original)
         recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
 
-        applied = _apply_thrice(context_file, [recommendation])
-
-        for text in applied:
-            assert text.count("\n### Example\n") == 1  # only the original text, no new section
+        for _ in range(3):
+            with pytest.raises(_HiddenBlockError):
+                _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original  # one "### Example", no new section
 
     @pytest.mark.parametrize(
         "body",
@@ -1542,6 +1548,95 @@ def test_a_block_with_text_directly_around_its_markers_is_still_found():
     assert span is not None
     assert text[span[0] : span[1]].startswith(_MARKER_START)
     assert text[span[0] : span[1]].endswith(_MARKER_END)
+
+
+def _apply(path: Path, recommendations: list[Recommendation]) -> str:
+    text = _merge_into_file(path, recommendations)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return text
+
+
+def test_a_legacy_block_hiding_its_end_in_unclosed_pre_is_replaced_not_duplicated(tmp_path):
+    """Older versions wrote and found this block; each apply must still replace it."""
+    legacy = _legacy_block("Output", "<pre>\nSample output")
+    head = legacy[: legacy.index(_MARKER_START)]
+    context_file = tmp_path / "CLAUDE.local.md"
+    context_file.write_text(legacy + "\nTail notes.\n", encoding="utf-8", newline="\n")
+
+    for _ in range(2):
+        text = _apply(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test")]
+        )
+        assert text.count(_MARKER_START) == 1
+        assert text.count(_MARKER_END) == 1
+        assert text.startswith(head)
+        assert text.endswith(f"{_MARKER_END}\n\nTail notes.\n")
+        assert text.count("Sample output") == 1
+        assert "&lt;pre>\nSample output" in text
+        assert text.count("- Run make test") == 1
+
+
+_AMBIGUOUS_FILES = {
+    # two end marker lines after the start: which one ends the block is not knowable
+    "two_ends": _legacy_block("Output", "<pre>\nSample output") + f"\nExample:\n{_MARKER_END}\n",
+    # the user's own unclosed <pre> before the block hides its start marker
+    "hidden_start": f"# Notes\n\n<pre>\nmy log\n\n{_real_block('Environment', '- bullet')}",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_AMBIGUOUS_FILES))
+def test_a_hidden_block_that_cannot_be_recovered_leaves_the_file_unchanged(tmp_path, kind):
+    proj = _project(tmp_path)
+    context_file = proj.project_path / "CLAUDE.local.md"
+    context_file.write_text(_AMBIGUOUS_FILES[kind], encoding="utf-8", newline="\n")
+    before = context_file.read_bytes()
+
+    result = ClaudeCodeWriter().write(
+        [_rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test")],
+        proj,
+        dry_run=False,
+    )
+
+    assert context_file.read_bytes() == before
+    assert context_file not in result.content_by_file
+    assert any(str(context_file) in w and "unchanged" in w for w in result.warnings)
+
+
+def test_migration_keeps_claude_md_when_the_target_hides_the_block(tmp_path):
+    proj = _project(tmp_path)
+    claude_md = proj.project_path / "CLAUDE.md"
+    legacy = _legacy_block("Build Commands", "- cargo check")
+    claude_md.write_text(legacy, encoding="utf-8", newline="\n")
+    local = proj.project_path / "CLAUDE.local.md"
+    local.write_text("# Notes\n\n<pre>\nmy log\n", encoding="utf-8", newline="\n")
+
+    result = ClaudeCodeWriter().write(
+        [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+        proj,
+        dry_run=False,
+    )
+
+    assert claude_md.read_text(encoding="utf-8") == legacy
+    assert local.read_text(encoding="utf-8") == "# Notes\n\n<pre>\nmy log\n"
+    assert any("unchanged" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
+)
+def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, command):
+    """A carried-forward "<" in code must stay literal: "&lt;" is not unescaped in code."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Commands", command)])
+    output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\nSample output")
+
+    for _ in range(3):
+        text = _apply(context_file, [output])
+        assert f"### Commands\n{command}\n" in text
+        assert text.count("&lt;") == 1
+        assert "### Output\n&lt;pre>\nSample output\n" in text
+        assert text.count(_MARKER_START) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
 
 
 class TestHomeDirectoryContext:
