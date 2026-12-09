@@ -110,8 +110,15 @@ def _find_images(node: Any, origin: str, depth: int) -> Iterable[tuple[dict[str,
         return
     if not isinstance(node, dict):
         return
-    if node.get("type") in _IMAGE_TYPES or any(key in node for key in _GEMINI_IMAGE_KEYS):
+    if node.get("type") in _IMAGE_TYPES:
         yield node, origin
+        return
+    if any(key in node for key in _GEMINI_IMAGE_KEYS):
+        # Gemini uses the same part for every attachment; a PDF or audio file
+        # is not an image. A part with no MIME type is kept: it is usually one.
+        mime = _gemini_mime(node)
+        if not mime or mime.startswith("image/"):
+            yield node, origin
         return
     if node.get("type") in _TOOL_RESULT_TYPES or node.get("role") == "tool":
         origin = "tool_result"
@@ -122,6 +129,15 @@ def _find_images(node: Any, origin: str, depth: int) -> Iterable[tuple[dict[str,
         child = node.get(key)
         if isinstance(child, (list, dict)):
             yield from _find_images(child, origin, depth + 1)
+
+
+def _gemini_mime(part: dict[str, Any]) -> str:
+    """The declared MIME type of a Gemini inline or file part, lowercased."""
+    for key in _GEMINI_IMAGE_KEYS:
+        data = part.get(key)
+        if isinstance(data, dict):
+            return str(data.get("mimeType") or data.get("mime_type") or "").lower()
+    return ""
 
 
 def _describe(block: dict[str, Any], origin: str) -> ImageFact:

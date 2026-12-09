@@ -113,7 +113,7 @@ const ALLOWED_KEYS = [
   // job: separates a returning user from an id minted on every run.
   'install',
   // Images through the proxy: for each image a turn added, its type, source kind, origin (message or tool result), byte
-  // size and pixel-size buckets, plus image-compression yield. Facts only --
+  // size and pixel-size buckets, plus the image-compression technique used. Facts only --
   // no pixels, hashes or URLs. See headroom/telemetry/images.py.
   'images',
 ];
@@ -225,7 +225,7 @@ const NESTED = {
       ...nums('n', 'bytes'),
     }],
     hist: mapOf({ edges: ['num'], counts: ['num'] }),
-    compression: [{ technique: SLUG, ...nums('n', 'tokens_in', 'tokens_out') }],
+    compression: [{ technique: SLUG, n: 'num' }],
   },
 };
 

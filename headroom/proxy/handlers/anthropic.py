@@ -2370,11 +2370,7 @@ class AnthropicHandlerMixin:
                         )
                         if image_result is not None:
                             body_mutation_tracker.mark_mutated("image_compression")
-                            record_image_compression(
-                                image_result["technique"],
-                                image_result["original_tokens"],
-                                image_result["compressed_tokens"],
-                            )
+                            record_image_compression(image_result["technique"])
                             logger.info(
                                 f"Image compression: {image_result['technique']} "
                                 f"({image_result['savings_percent']:.0f}% saved, "

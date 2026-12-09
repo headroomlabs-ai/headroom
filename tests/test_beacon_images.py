@@ -128,6 +128,24 @@ def test_every_request_shape_is_recognised():
     ]
 
 
+def test_gemini_documents_and_audio_are_not_images():
+    facts = I.scan_request(
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://b/contract"}},
+                    {"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0x"}},
+                    {"inline_data": {"mime_type": "audio/wav", "data": "UklGRg=="}},
+                    {"inlineData": {"mimeType": "image/png", "data": PNG_1X1}},
+                    {"fileData": {"fileUri": "gs://b/unlabelled"}},
+                ],
+            }
+        ]
+    )
+    assert [(f.media, f.source) for f in facts] == [("png", "base64"), ("other", "file")]
+
+
 def test_only_the_images_this_turn_added_are_counted():
     history = [
         {"role": "user", "content": [anthropic_image(PNG_1X1)]},
@@ -164,7 +182,7 @@ def test_session_payload_reports_facts_and_never_the_image():
     png = b64_image("PNG", (2000, 1000))
     S.record_images([{"role": "user", "content": [anthropic_image(png), anthropic_image(png)]}])
     S.record_images([{"role": "user", "content": "no image"}])
-    S.record_image_compression("resize", 2800, 900)
+    S.record_image_compression("resize")
     payload = emit(Outcome())
 
     images = payload["images"]
@@ -176,9 +194,7 @@ def test_session_payload_reports_facts_and_never_the_image():
     side = images["hist"]["long_side_px"]
     assert sum(side["counts"]) == 2
     assert side["counts"][S._bucket(tuple(side["edges"]), 2000)] == 2
-    assert images["compression"] == [
-        {"technique": "resize", "n": 1, "tokens_in": 2800, "tokens_out": 900}
-    ]
+    assert images["compression"] == [{"technique": "resize", "n": 1}]
     assert png[:64] not in json.dumps(payload)
 
 
@@ -191,7 +207,7 @@ def test_the_images_section_has_one_shape_with_or_without_images():
 def test_nothing_is_staged_when_the_beacon_is_off(monkeypatch):
     monkeypatch.setenv("HEADROOM_BEACON", "off")
     S.record_images([{"role": "user", "content": [{"type": "input_image", "file_id": "f"}]}])
-    S.record_image_compression("ocr", 1000, 100)
+    S.record_image_compression("ocr")
     assert S._drain_staged_images().requests == 0
 
 

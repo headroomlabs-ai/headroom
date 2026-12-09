@@ -533,9 +533,9 @@ class _ImageTally:
     kinds: dict[tuple[str, str, str], list[int]] = field(default_factory=dict)
     bytes_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_BYTES_EDGES) + 1))
     side_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_SIDE_EDGES) + 1))
-    # technique slug -> [requests compressed, tokens_in, tokens_out]. Per
-    # request, not per image: the compressor reports one result per request.
-    compression: dict[str, list[int]] = field(default_factory=dict)
+    # technique slug -> requests compressed with it. Per request, not per
+    # image: the compressor reports one result per request.
+    compression: dict[str, int] = field(default_factory=dict)
 
     def add_request(self, facts: tuple[ImageFact, ...]) -> None:
         self.requests += 1
@@ -550,13 +550,10 @@ class _ImageTally:
             if fact.width > 0 and fact.height > 0:
                 self.side_hist[_bucket(_IMAGE_SIDE_EDGES, max(fact.width, fact.height))] += 1
 
-    def add_compression(self, technique: str, before: int, after: int, *, n: int = 1) -> None:
+    def add_compression(self, technique: str, n: int = 1) -> None:
         if technique not in self.compression and len(self.compression) >= MAX_STRATEGIES:
             return
-        row = self.compression.setdefault(technique, [0, 0, 0])
-        row[0] += n
-        row[1] += before
-        row[2] += after
+        self.compression[technique] = self.compression.get(technique, 0) + n
 
     def merge(self, other: _ImageTally) -> None:
         self.requests += other.requests
@@ -572,8 +569,8 @@ class _ImageTally:
         ):
             for index, count in enumerate(theirs):
                 mine[index] += count
-        for technique, (n, before, after) in other.compression.items():
-            self.add_compression(technique, before, after, n=n)
+        for technique, n in other.compression.items():
+            self.add_compression(technique, n)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -589,8 +586,7 @@ class _ImageTally:
                 "long_side_px": {"edges": list(_IMAGE_SIDE_EDGES), "counts": list(self.side_hist)},
             },
             "compression": [
-                {"technique": name, "n": n, "tokens_in": before, "tokens_out": after}
-                for name, (n, before, after) in sorted(self.compression.items())
+                {"technique": name, "n": n} for name, n in sorted(self.compression.items())
             ],
         }
 
@@ -1465,7 +1461,7 @@ class _Session:
             # Images each turn added, counted once however often the history
             # resends them: their type, where they came from
             # (a user upload or a tool result), their size and dimensions, and
-            # what image compression made of them. No pixels, no hashes, no URLs.
+            # which image-compression technique ran. No pixels, hashes or URLs.
             "images": self.images.payload(),
         }
 
@@ -2590,17 +2586,19 @@ def record_images(items: Any) -> None:
         _staged_images.add_request(facts)
 
 
-def record_image_compression(technique: Any, original_tokens: Any, compressed_tokens: Any) -> None:
-    """Beacon entry point for one image compression result."""
+def record_image_compression(technique: Any) -> None:
+    """Beacon entry point for one request's image compression technique.
+
+    The technique only. The compressor's before/after token estimates are not
+    taken over the same images (the input is the first image, the output all
+    of them), so they would put a wrong yield on the wire.
+    """
     from headroom.telemetry.beacon import is_beacon_enabled
 
     if not is_beacon_enabled():
         return
-    pair = _clean_pair(original_tokens, compressed_tokens)
-    if pair is None:
-        return
     with _staged_lock:
-        _staged_images.add_compression(_safe_slug(technique), *pair)
+        _staged_images.add_compression(_safe_slug(technique))
 
 
 def _drain_staged_images() -> _ImageTally:

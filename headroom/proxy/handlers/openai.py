@@ -3964,11 +3964,7 @@ class OpenAIHandlerMixin:
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
                     if image_result is not None:
-                        record_image_compression(
-                            image_result["technique"],
-                            image_result["original_tokens"],
-                            image_result["compressed_tokens"],
-                        )
+                        record_image_compression(image_result["technique"])
                         logger.info(
                             f"[{request_id}] Image: {image_result['technique']} "
                             f"({image_result['savings_percent']:.0f}% saved, "

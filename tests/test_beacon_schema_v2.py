@@ -931,7 +931,7 @@ def test_the_worst_case_body_actually_sent_fits_the_oldest_receiver():
             for origin in ("message", "tool_result"):
                 images.kinds[(media, source, origin)] = [987_654_321, 987_654_321_987]
     for index in range(S.MAX_STRATEGIES):
-        images.add_compression(f"technique_{index}", 987_654_321, 98_765_432)
+        images.add_compression(f"technique_{index}", 987_654_321)
     payload["images"] = images.payload()
     saved = payload["tokens"]["saved"]
     sent = S._fit_to_wire(payload, S.resource_attributes(), compress=False)
