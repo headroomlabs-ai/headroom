@@ -689,6 +689,19 @@ class TestSessionTrackerStore:
         )
         assert session_key_system(None) is None
 
+    def test_session_key_system_keeps_later_blocks_that_start_with_the_header(self):
+        """Only the leading block is Claude Code's attribution metadata. A later
+        system block starting with the same header text is part of the prompt itself and
+        still identifies the conversation."""
+        billing = {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.334.a1b;"}
+        prompt = {"type": "text", "text": "You are Claude Code."}
+        later = {"type": "text", "text": "x-anthropic-billing-header: part of the prompt"}
+
+        assert session_key_system([billing, prompt, later]) == [prompt, later]
+        assert session_key_system([prompt, billing]) == [prompt, billing]
+        assert session_key_system([billing]) == []
+        assert session_key_system([]) == []
+
 
 class TestConversationLineageResolution:
     """resolve_tracker: one PrefixCacheTracker per conversation lineage (#2085).
