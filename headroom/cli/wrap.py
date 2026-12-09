@@ -76,6 +76,7 @@ from headroom.copilot_auth import (
     _GENERIC_GITHUB_TOKEN_ENV_VARS,
     _REFRESH_OAUTH_TOKEN_ENV_VAR,
     CopilotSubscriptionTokenResolution,
+    fetch_copilot_models,
     has_oauth_auth,
     resolve_client_bearer_token,
     resolve_copilot_api_url,
@@ -5197,9 +5198,11 @@ def _copilot_model_from_args(copilot_args: tuple[str, ...], env: dict[str, str])
     return _copilot_model_from_args_impl(copilot_args, env)
 
 
-def _copilot_default_wire_api_for_model(model: str | None) -> str:
+def _copilot_default_wire_api_for_model(
+    model: str | None, models: list[dict[str, Any]] | None = None
+) -> str:
     """Return the default OpenAI-compatible wire API for a Copilot model."""
-    return _copilot_default_wire_api_for_model_impl(model)
+    return _copilot_default_wire_api_for_model_impl(model, models)
 
 
 def _build_copilot_native_launch_env(
@@ -7425,12 +7428,16 @@ def copilot(
             )
 
         if not native:
-            env_wire_api = env.get("COPILOT_PROVIDER_WIRE_API")
-            effective_wire_api = wire_api or (
-                env_wire_api
-                if env_wire_api in {"completions", "responses"}
-                else _copilot_default_wire_api_for_model(selected_model)
-            )
+            effective_wire_api = wire_api or env.get("COPILOT_PROVIDER_WIRE_API") or ""
+            if effective_wire_api not in {"completions", "responses"}:
+                # Copilot's /models names the endpoints each model is served on
+                # (GPT-5+ only on /responses); an explicit wire still wins.
+                models = (
+                    fetch_copilot_models(subscription_resolution.api_url, client_bearer)
+                    if subscription_resolution is not None and selected_model
+                    else None
+                )
+                effective_wire_api = _copilot_default_wire_api_for_model(selected_model, models)
             env["COPILOT_PROVIDER_TYPE"] = "openai"
             # Per-project savings: the Copilot CLI cannot send custom headers, so
             # the project rides as a /p/<name> base-URL prefix the proxy strips.
