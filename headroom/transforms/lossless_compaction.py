@@ -672,9 +672,24 @@ def compact_lossless(content: str, kind: str, *, listing: bool = False) -> str:
     must reconstruct the original shape itself, which costs output tokens on
     reasoning models. Operators need to be able to turn that off without
     resorting to ``--no-optimize`` (which disables all compression).
+
+    Text whose every line ends in ``\\r\\n`` (output that went through a
+    PowerShell pipeline) is folded as ``\\n`` text and given its ``\\r`` back:
+    the folds match whole lines, and a trailing ``\\r`` stops the path and
+    diff folds from matching any. The mapping is exact when no ``\\n`` stands
+    alone.
     """
     if not content or not _lossless_compaction_enabled():
         return content
+    if "\r\n" in content and content.count("\n") == content.count("\r\n"):
+        folded = _compact_lossless(content.replace("\r\n", "\n"), kind, listing)
+        candidate = folded.replace("\n", "\r\n")
+        return candidate if _smaller(candidate, content) else content
+    return _compact_lossless(content, kind, listing)
+
+
+def _compact_lossless(content: str, kind: str, listing: bool) -> str:
+    """:func:`compact_lossless` once the ``\\r\\n`` line endings are handled."""
     try:
         if kind == "log":
             # ANSI is non-semantic and dropped one-way; run-collapse must be
