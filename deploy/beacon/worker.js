@@ -112,6 +112,10 @@ const ALLOWED_KEYS = [
   // Age of the install id in days, and whether it runs in a container or CI
   // job: separates a returning user from an id minted on every run.
   'install',
+  // Images through the proxy: for each image a turn added, its type, source kind, origin (message or tool result), byte
+  // size and pixel-size buckets, plus image-compression yield. Facts only --
+  // no pixels, hashes or URLs. See headroom/telemetry/images.py.
+  'images',
 ];
 
 // Resource attributes we keep. Same rule: allowlist, not denylist.
@@ -212,6 +216,17 @@ const NESTED = {
   model_usage: [{ model: 'str', ...USAGE }],
   client_versions: [{ client: SLUG, version: /^\d{1,4}(?:\.\d{1,4}){0,2}$/, n: 'num' }],
   install: { age_days: 'num', container: 'bool', ci: 'bool' },
+  images: {
+    ...nums('requests', 'new', 'max_per_request'),
+    by_kind: [{
+      media: /^(?:png|jpeg|gif|webp|other)$/,
+      source: /^(?:base64|url|file|other)$/,
+      origin: /^(?:message|tool_result)$/,
+      ...nums('n', 'bytes'),
+    }],
+    hist: mapOf({ edges: ['num'], counts: ['num'] }),
+    compression: [{ technique: SLUG, ...nums('n', 'tokens_in', 'tokens_out') }],
+  },
 };
 
 // A key allowed at the top but given no shape would be dropped in full. Fail

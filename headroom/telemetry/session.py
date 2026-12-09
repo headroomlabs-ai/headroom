@@ -137,6 +137,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom.offline import pin_litellm_cost_map_local
+from headroom.telemetry.images import ImageFact, scan_request
 from headroom.utils import remember_bounded
 
 logger = logging.getLogger(__name__)
@@ -507,6 +508,96 @@ _staged_tool_shapes: dict[str, list[int]] = {}
 # the User-Agent, and it runs before any outcome exists. See
 # `record_client_version`.
 _staged_client_versions: dict[tuple[str, str], int] = {}
+
+# Bucket edges for the two image size distributions: decoded bytes, and the
+# longer side in pixels. 1568 is where Anthropic starts downscaling.
+_IMAGE_BYTES_EDGES: tuple[float, ...] = (16_384, 65_536, 262_144, 1_048_576, 4_194_304)
+_IMAGE_SIDE_EDGES: tuple[float, ...] = (256, 512, 1024, 1568, 2048, 4096)
+
+
+@dataclass
+class _ImageTally:
+    """Running image counts. One is staged per process and one lives on each
+    session; the staged one is merged in when the next outcome folds.
+
+    Everything here describes the images a turn ADDED (see
+    headroom/telemetry/images.py), so a screenshot resent for forty turns is
+    counted once. `requests` is requests that added at least one.
+    """
+
+    requests: int = 0
+    new: int = 0
+    max_per_request: int = 0
+    # (media, source, origin) -> [images, decoded bytes]. Closed vocabulary:
+    # 5 media x 4 sources x 2 origins.
+    kinds: dict[tuple[str, str, str], list[int]] = field(default_factory=dict)
+    bytes_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_BYTES_EDGES) + 1))
+    side_hist: list[int] = field(default_factory=lambda: [0] * (len(_IMAGE_SIDE_EDGES) + 1))
+    # technique slug -> [requests compressed, tokens_in, tokens_out]. Per
+    # request, not per image: the compressor reports one result per request.
+    compression: dict[str, list[int]] = field(default_factory=dict)
+
+    def add_request(self, facts: tuple[ImageFact, ...]) -> None:
+        self.requests += 1
+        self.new += len(facts)
+        self.max_per_request = max(self.max_per_request, len(facts))
+        for fact in facts:
+            row = self.kinds.setdefault((fact.media, fact.source, fact.origin), [0, 0])
+            row[0] += 1
+            row[1] += fact.nbytes
+            if fact.nbytes > 0:
+                self.bytes_hist[_bucket(_IMAGE_BYTES_EDGES, fact.nbytes)] += 1
+            if fact.width > 0 and fact.height > 0:
+                self.side_hist[_bucket(_IMAGE_SIDE_EDGES, max(fact.width, fact.height))] += 1
+
+    def add_compression(self, technique: str, before: int, after: int, *, n: int = 1) -> None:
+        if technique not in self.compression and len(self.compression) >= MAX_STRATEGIES:
+            return
+        row = self.compression.setdefault(technique, [0, 0, 0])
+        row[0] += n
+        row[1] += before
+        row[2] += after
+
+    def merge(self, other: _ImageTally) -> None:
+        self.requests += other.requests
+        self.new += other.new
+        self.max_per_request = max(self.max_per_request, other.max_per_request)
+        for key, (n, nbytes) in other.kinds.items():
+            row = self.kinds.setdefault(key, [0, 0])
+            row[0] += n
+            row[1] += nbytes
+        for mine, theirs in (
+            (self.bytes_hist, other.bytes_hist),
+            (self.side_hist, other.side_hist),
+        ):
+            for index, count in enumerate(theirs):
+                mine[index] += count
+        for technique, (n, before, after) in other.compression.items():
+            self.add_compression(technique, before, after, n=n)
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "requests": self.requests,
+            "new": self.new,
+            "max_per_request": self.max_per_request,
+            "by_kind": [
+                {"media": media, "source": source, "origin": origin, "n": n, "bytes": nbytes}
+                for (media, source, origin), (n, nbytes) in sorted(self.kinds.items())
+            ],
+            "hist": {
+                "bytes": {"edges": list(_IMAGE_BYTES_EDGES), "counts": list(self.bytes_hist)},
+                "long_side_px": {"edges": list(_IMAGE_SIDE_EDGES), "counts": list(self.side_hist)},
+            },
+            "compression": [
+                {"technique": name, "n": n, "tokens_in": before, "tokens_out": after}
+                for name, (n, before, after) in sorted(self.compression.items())
+            ],
+        }
+
+
+# Image counts from the request path, staged like everything above: the proxy
+# sees the request body long before its outcome exists. See `record_images`.
+_staged_images = _ImageTally()
 
 
 def _pct(numerator: float, denominator: float) -> float:
@@ -938,6 +1029,7 @@ class _Session:
     client_usage: dict[str, list[int]] = field(default_factory=dict)
     model_usage: dict[str, list[int]] = field(default_factory=dict)
     client_versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    images: _ImageTally = field(default_factory=_ImageTally)
 
     def observe(self, name: str, value: float) -> None:
         """Record one sample into a named histogram."""
@@ -1370,6 +1462,11 @@ class _Session:
                 for (client, version), count in sorted(self.client_versions.items())
             ],
             "install": _install_facts(),
+            # Images each turn added, counted once however often the history
+            # resends them: their type, where they came from
+            # (a user upload or a tool result), their size and dimensions, and
+            # what image compression made of them. No pixels, no hashes, no URLs.
+            "images": self.images.payload(),
         }
 
 
@@ -1760,6 +1857,9 @@ def _fold_extra(
             sess.tool_shapes[tool_key] = counts
         for i in range(3):
             counts[i] += staged[i]
+
+    # -- images -------------------------------------------------------------
+    sess.images.merge(_drain_staged_images())
 
 
 # --------------------------------------------------------------------------
@@ -2464,6 +2564,50 @@ def _drain_staged_tool_shapes() -> dict[str, list[int]]:
             return {}
         drained = {key: counts[:] for key, counts in _staged_tool_shapes.items()}
         _staged_tool_shapes.clear()
+        return drained
+
+
+def record_images(items: Any) -> None:
+    """Beacon entry point for the images in one request.
+
+    `items` is the request's `messages`, `input` or `contents`, read before
+    anything rewrites it. Called whether or not image compression is enabled,
+    so the count covers every install, not just the ones that compress. Only
+    facts leave this function -- see headroom/telemetry/images.py.
+    """
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled():
+        return
+    try:
+        facts = scan_request(items)
+    except Exception:  # a hostile body must not break the request
+        logger.debug("telemetry: image scan failed", exc_info=True)
+        return
+    if not facts:
+        return
+    with _staged_lock:
+        _staged_images.add_request(facts)
+
+
+def record_image_compression(technique: Any, original_tokens: Any, compressed_tokens: Any) -> None:
+    """Beacon entry point for one image compression result."""
+    from headroom.telemetry.beacon import is_beacon_enabled
+
+    if not is_beacon_enabled():
+        return
+    pair = _clean_pair(original_tokens, compressed_tokens)
+    if pair is None:
+        return
+    with _staged_lock:
+        _staged_images.add_compression(_safe_slug(technique), *pair)
+
+
+def _drain_staged_images() -> _ImageTally:
+    """Take the staged image tally, leaving an empty one."""
+    global _staged_images
+    with _staged_lock:
+        drained, _staged_images = _staged_images, _ImageTally()
         return drained
 
 

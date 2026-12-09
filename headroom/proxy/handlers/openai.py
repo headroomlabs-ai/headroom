@@ -3731,6 +3731,10 @@ class OpenAIHandlerMixin:
             )
         model = body.get("model", "unknown")
         messages = body.get("messages", [])
+        from headroom.telemetry.session import record_images
+
+        # Before the soft-limit passthrough below, which skips the image stage.
+        record_images(messages)
         custom_upstream_base_url = await _resolve_openai_upstream_base_async(request.headers)
         upstream_base_url = self._openai_upstream_from(request, custom_upstream_base_url)
         # Ghost text and next edits: CAPI does not serve these models. A
@@ -3937,6 +3941,7 @@ class OpenAIHandlerMixin:
         # as CompressionDecision + MemoryDecision; locks bypass-respect
         # in tests so a future site can't drift.
         from headroom.proxy.image_compression_decision import ImageCompressionDecision
+        from headroom.telemetry.session import record_image_compression
 
         _image_decision = ImageCompressionDecision.decide(
             headers=request.headers, config=self.config, messages=messages
@@ -3959,6 +3964,11 @@ class OpenAIHandlerMixin:
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
                     if image_result is not None:
+                        record_image_compression(
+                            image_result["technique"],
+                            image_result["original_tokens"],
+                            image_result["compressed_tokens"],
+                        )
                         logger.info(
                             f"[{request_id}] Image: {image_result['technique']} "
                             f"({image_result['savings_percent']:.0f}% saved, "
@@ -6510,6 +6520,9 @@ class OpenAIHandlerMixin:
             body_mutation_tracker.mark_mutated("responses_web_search_history")
         input_data = body.get("input", "")
         instructions = body.get("instructions")
+        from headroom.telemetry.session import record_images
+
+        record_images(input_data)
 
         messages: list[dict[str, Any]] = []
         if instructions:
@@ -9158,7 +9171,12 @@ class OpenAIHandlerMixin:
                     logger.warning(f"[{request_id}] WS Memory injection failed: {e!r}")
                     return frame_raw
 
+            from headroom.telemetry.session import record_images
+
             if first_frame_is_create:
+                _first_create = body.get("response", body)
+                if isinstance(_first_create, dict):
+                    record_images(_first_create.get("input"))
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -9922,6 +9940,8 @@ class OpenAIHandlerMixin:
                                         if isinstance(inbound_response, dict)
                                         else None
                                     )
+                                    if isinstance(inbound_response, dict):
+                                        record_images(inbound_response.get("input"))
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,
