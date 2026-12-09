@@ -315,3 +315,38 @@ async def test_sdk_edit_keeps_a_nested_null_confidence_unscored(
     assert result["success"] is True
     assert "Trust reset" not in result["message"]
     assert not client.update.call_args.kwargs.get("metadata")
+
+
+async def test_dispatched_save_keeps_a_nested_creation_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``process_tool_call`` must not stamp a flat origin over a nested one.
+
+    The adapter merges flat keys over the unwrapped ``custom_metadata``, so a
+    dispatcher-side ``created_at_utc`` would reset the caller's backdated age.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from headroom.memory.system import MemorySystem
+    from headroom.proxy.memory_rank_policy import memory_trust_score
+
+    adapter, client = _mocked_adapter(monkeypatch)
+    now = datetime.now(timezone.utc)
+    created = (now - timedelta(days=7)).isoformat()
+
+    result = await MemorySystem(adapter, user_id="bob").process_tool_call(
+        "memory_save",
+        {
+            "content": "fact",
+            "importance": 0.5,
+            "confidence": 0.8,
+            "decay_half_life_days": 7,
+            "metadata": {"custom_metadata": {"created_at_utc": created}},
+        },
+    )
+    assert result["success"] is True
+
+    decoded = _decode(client.add.call_args.kwargs["metadata"])
+    assert decoded["created_at_utc"] == created
+    assert "trust_asserted_at_utc" not in decoded
+    assert memory_trust_score(metadata=decoded, now=now) == pytest.approx(0.4)

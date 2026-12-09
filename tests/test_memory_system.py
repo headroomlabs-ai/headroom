@@ -1482,7 +1482,7 @@ class TestMemorySystem:
         assert stored["confidence"] == 0.4
         assert stored["decay_half_life_days"] == 30.0
         assert stored["verification"] == ["test_pass"]
-        assert "created_at_utc" in stored
+        assert "trust_asserted_at_utc" in stored
 
     @pytest.mark.asyncio
     async def test_process_tool_call_save_without_trust_adds_no_metadata(
@@ -2577,7 +2577,7 @@ class TestTrustMetadataStorageBoundary:
 
     @pytest.mark.asyncio
     async def test_handle_memory_save_stamps_decay_origin_from_top_level_args(self, mock_backend):
-        """MCP path via ``_handle_save`` keeps the dispatcher's creation stamp."""
+        """MCP path via ``_handle_save`` gets its origin from the shared boundary."""
         system = MemorySystem(mock_backend, user_id="alice", session_id="session-1")
         result = await system._handle_save(
             {
@@ -2591,5 +2591,5 @@ class TestTrustMetadataStorageBoundary:
 
         stored = await mock_backend.get_memory(result["memory_id"])
         assert stored is not None
-        assert "created_at_utc" in stored.metadata
-        assert "trust_asserted_at_utc" not in stored.metadata
+        assert "trust_asserted_at_utc" in stored.metadata
+        assert "created_at_utc" not in stored.metadata

@@ -750,13 +750,11 @@ class MemorySystem:
             return {"success": False, "error": str(e), "message": str(e)}
         metadata = arguments.get("metadata")
         if trust_metadata:
-            # Decay is measured from ``created_at_utc``, which only the proxy
-            # stamps on its own; record it here so half-lives work in the SDK.
-            metadata = {
-                "created_at_utc": datetime.now(timezone.utc).isoformat(),
-                **(metadata or {}),
-                **trust_metadata,
-            }
+            # No decay origin here: handle_memory_save stamps one only when the
+            # caller gave none, including inside an unwrapped `custom_metadata`.
+            # A flat stamp at this point would win the adapter's flat-over-nested
+            # merge and reset a caller's backdated creation time.
+            metadata = {**(metadata or {}), **trust_metadata}
         return await self.handle_memory_save(
             content=arguments["content"],
             importance=arguments["importance"],
