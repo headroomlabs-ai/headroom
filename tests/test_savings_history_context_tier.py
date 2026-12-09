@@ -670,8 +670,9 @@ def test_upgrade_seeds_cumulative_read_dollars_from_legacy_history(
     assert (reads, spend, read_cost) == (250_000, pytest.approx(0.05), pytest.approx(0.05))
 
 
+@pytest.mark.parametrize("read_rate", [2e-7, 1e-6])
 def test_upgrade_with_unpriceable_legacy_reads_keeps_read_dollars_unknown(
-    catalog_pricing, tmp_path
+    catalog_pricing, tmp_path, read_rate: float
 ) -> None:
     """Legacy reads that cannot be priced leave the cumulative unknown, never zero.
 
@@ -679,11 +680,37 @@ def test_upgrade_with_unpriceable_legacy_reads_keeps_read_dollars_unknown(
     The lifetime field stays ``None`` instead of restarting at $0, new
     checkpoints keep falling back to per-checkpoint pricing, and the rollup
     still reports the legacy bucket's read cost as unknown.
+
+    The unknown must also survive retention and a restart. Reading an explicit
+    ``null`` as a missing field re-seeded it from the retained checkpoint, which
+    priced the 200,000 omitted legacy reads at the NEW model's rate: $0.05 at
+    $0.20/M, $0.25 at $1/M, neither of which anything ever billed.
     """
-    catalog_pricing(_READ_HISTORY_CATALOG)
-    restarted = _upgrade_and_record(_legacy_state(tmp_path, model=None))
+    import json
+
+    catalog = {
+        "reader": {**_READ_HISTORY_CATALOG["reader"], "cache_read_input_token_cost": read_rate}
+    }
+    catalog_pricing(catalog)
+    path = _legacy_state(tmp_path, model=None)
+    restarted = _upgrade_and_record(path)
     history = restarted._state["history"]
 
     assert restarted._state["lifetime"]["cache_read_cost_usd"] is None
     assert history[-1]["cache_read_cost_usd"] is None
     assert _read_spend(restarted, history)[2] is None
+
+    # Retain only the newest checkpoint, then restart.
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["history"] = state["history"][-1:]
+    path.write_text(json.dumps(state), encoding="utf-8")
+    trimmed = SavingsTracker(path=path, save_flush_every=1)
+    trimmed.flush()
+    reloaded = SavingsTracker(path=path, save_flush_every=1)
+
+    for tracker in (trimmed, reloaded):
+        assert tracker._state["lifetime"]["cache_read_cost_usd"] is None
+        assert tracker._state["history"][-1]["cache_read_cost_usd"] is None
+        reads, _spend, read_cost = _read_spend(tracker, tracker._state["history"])
+        assert reads == 250_000
+        assert read_cost is None

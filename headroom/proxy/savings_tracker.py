@@ -1885,11 +1885,20 @@ class SavingsTracker:
         """Return frontend-friendly historical data for `/stats-history`."""
         snapshot = self.snapshot()
         raw_history = snapshot["history"]
+        coverage_known = snapshot["lifetime"].get("cache_read_cost_usd") is not None
         series = {
-            "hourly": self._build_rollup(raw_history, bucket="hour"),
-            "daily": self._build_rollup(raw_history, bucket="day"),
-            "weekly": self._build_rollup(raw_history, bucket="week"),
-            "monthly": self._build_rollup(raw_history, bucket="month"),
+            "hourly": self._build_rollup(
+                raw_history, bucket="hour", read_cost_coverage_known=coverage_known
+            ),
+            "daily": self._build_rollup(
+                raw_history, bucket="day", read_cost_coverage_known=coverage_known
+            ),
+            "weekly": self._build_rollup(
+                raw_history, bucket="week", read_cost_coverage_known=coverage_known
+            ),
+            "monthly": self._build_rollup(
+                raw_history, bucket="month", read_cost_coverage_known=coverage_known
+            ),
         }
         history = self._history_for_response(raw_history, mode=history_mode)
         return {
@@ -2048,7 +2057,7 @@ class SavingsTracker:
         if not history or lifetime_reads > _coerce_int(history[-1].get("cache_read_tokens")):
             return None
         total = 0.0
-        for bucket in self._build_rollup(history, "hour"):
+        for bucket in self._build_rollup(history, "hour", read_cost_coverage_known=True):
             cost = bucket["cache_read_cost_usd_delta"]
             if cost is None:
                 return None
@@ -2204,13 +2213,17 @@ class SavingsTracker:
         # checkpoint hold only its own reads: a history trimmed to it reported
         # $0.01 of reads beside 250,000 lifetime reads and $0.05 of spend.
         # Seed it from the legacy checkpoints instead, or keep it unknown.
+        #
+        # Only a MISSING field is legacy. An explicit ``null`` is a seed that
+        # already failed: re-seeding it after retention priced the omitted
+        # legacy reads at the retained checkpoint's model rate, dollars nothing
+        # ever billed. It stays unknown for the life of the install.
         read_cost_usd: float | None = lifetime_cache_read_cost_usd
-        raw_read_cost = (
-            lifetime_raw.get("cache_read_cost_usd") if isinstance(lifetime_raw, dict) else None
-        )
-        if raw_read_cost is None and (
-            not normalized_history or normalized_history[-1].get("cache_read_cost_usd") is None
-        ):
+        has_lifetime = isinstance(lifetime_raw, dict)
+        if has_lifetime and "cache_read_cost_usd" in lifetime_raw:
+            if lifetime_raw.get("cache_read_cost_usd") is None:
+                read_cost_usd = None
+        elif not normalized_history or normalized_history[-1].get("cache_read_cost_usd") is None:
             read_cost_usd = self._seed_cache_read_cost_usd(
                 normalized_history, lifetime_cache_read_tokens
             )
@@ -2531,9 +2544,16 @@ class SavingsTracker:
         self,
         history: list[dict[str, Any]],
         bucket: str,
+        *,
+        read_cost_coverage_known: bool | None = None,
     ) -> list[dict[str, Any]]:
         if not history:
             return []
+        if read_cost_coverage_known is None:
+            state = getattr(self, "_state", None)
+            read_cost_coverage_known = (
+                state is None or state["lifetime"].get("cache_read_cost_usd") is not None
+            )
 
         aggregated: dict[str, dict[str, Any]] = {}
         prev_total_tokens = 0
@@ -2658,7 +2678,16 @@ class SavingsTracker:
                 )
                 chargeable = request_input_tokens if request_input_tokens > 0 else None
                 own_cost = _read_cost(model, own_reads, chargeable)
-                older_cost = _read_cost(model, delta_cache_read_tokens - own_reads, None)
+                older_reads = delta_cache_read_tokens - own_reads
+                # When the lifetime read dollars are known to be incomplete,
+                # older reads absorbed here are exactly the ones that could not
+                # be priced: report unknown instead of pricing them at this
+                # checkpoint's model rate.
+                older_cost = (
+                    _read_cost(model, older_reads, None)
+                    if read_cost_coverage_known or older_reads <= 0
+                    else None
+                )
                 delta_cache_read_cost_usd = (
                     None if own_cost is None or older_cost is None else own_cost + older_cost
                 )
