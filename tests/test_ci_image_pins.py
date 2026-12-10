@@ -122,6 +122,19 @@ def test_tool_installs_check_wheel_hashes(dockerfile: str, hashed: set[str]) -> 
             )
 
 
+def test_wrap_image_bootstraps_aider_with_hashed_pip_and_an_exact_pin() -> None:
+    """Aider has its own venv; the headroom venv's pip bootstrap must not be
+    what satisfies the hashed-pip check for it."""
+    text = (ROOT / "e2e/wrap/Dockerfile").read_text(encoding="utf-8")
+    venv = "/opt/aider-venv"
+    bootstrap = text.find(
+        f"{venv}/bin/python -m pip install --require-hashes --only-binary :all: -r /tmp/pip.txt"
+    )
+    install = text.find(f'{venv}/bin/python -m pip install "aider-chat==${{AIDER_CHAT_VERSION}}"')
+    assert 0 <= bootstrap < install, "pin pip in the aider venv before installing aider-chat"
+    assert re.search(r"AIDER_CHAT_VERSION=\d[\w.]*", text), "aider-chat needs an exact version"
+
+
 def test_bind_security_probe_image_is_pinned_by_digest() -> None:
     script = (ROOT / "e2e/docker-bind-security.sh").read_text(encoding="utf-8")
     probes = re.findall(r"curlimages/curl:\S+", script)
