@@ -377,6 +377,7 @@ def _signature_tokens(signature: str) -> set[str]:
 # A directory name ends where no word character follows, nor a dot that starts
 # an extension (``app.py`` is a file, ``app.`` ends a sentence).
 _NAME_END = r"(?![\w-]|\.[\w-])"
+_WORD_END = r"(?![\w-])"
 
 
 def _mentions(needle: str, text: str) -> bool:
@@ -450,8 +451,8 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     for rec in recommendations:
         text = f"{rec.section} {rec.content}"
         haystack = text.lower()
+        collapsed = " ".join(haystack.split())  # commands are whitespace-collapsed too
         matches: list[LoopPattern] = []
-        complete: list[LoopPattern] = []
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
@@ -461,16 +462,34 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-                if overlap == len(sig_tokens):
-                    complete.append(lp)
+        # Loops sharing a signature are variants of one command (pagination,
+        # integers), so each is matched and masked with every variant's rendering.
+        variants: dict[str, set[str]] = {}
+        cut: set[str] = set()  # stored prefixes of a longer command
+        for lp in matches:
+            body, sample = _loop_commands(lp)
+            variants.setdefault(lp.signature, set()).update((body, sample))
+            if len(body) >= _SIGNATURE_MATCH_LIMIT:
+                cut.add(body)
+            if lp.sample_input.endswith("..."):
+                cut.add(sample)
         # A rule that spells out a loop's whole command is about that command,
         # not about a sibling sharing one word (``npm test`` vs ``npm install``).
-        matches = complete or matches
-        # Loops sharing a signature are variants of one command (pagination,
-        # integers), so each is masked with every variant's rendering.
-        variants: dict[str, set[str]] = {}
-        for lp in matches:
-            variants.setdefault(lp.signature, set()).update(_loop_commands(lp))
+        # Spelled out means contiguous: prose words alone ("run ... per build")
+        # do not spell out ``npm run build``.
+        complete = {
+            sig
+            for sig, forms in variants.items()
+            if any(
+                form
+                and re.search(
+                    rf"(?<![\w-]){re.escape(form)}{'' if form in cut else _WORD_END}",
+                    collapsed,
+                )
+                for form in forms
+            )
+        }
+        matches = [lp for lp in matches if lp.signature in complete] or matches
         masks = {
             sig: tuple(sorted(forms, key=len, reverse=True)) for sig, forms in variants.items()
         }

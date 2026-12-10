@@ -511,6 +511,31 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
 
+    def test_scattered_prose_words_do_not_make_a_complete_command_match(self):
+        # "run" and "build" appear in the prose, not as `npm run build`.
+        loops = self._loops_by_command(
+            ("npm test -- --runInBand", "/repo/web", 4000),
+            ("npm run build", "/repo/api", 400),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `npm test` once per build in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_long_command_cut_mid_word_still_matches_completely(self):
+        # The signature and the sample both keep only the first 100 chars, so
+        # the stored command ends inside "verbosity"; the rule quotes it whole.
+        long_command = "npm test -- " + "--reporter=dot " * 6 + "--verbosity=2"
+        assert long_command[99].isalpha() and long_command[100].isalpha()
+        loops = self._loops_by_command(
+            (long_command, "/repo/web", 4000),
+            ("npm test", "/repo/api", 400),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec(f"Run `{long_command}` only once in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
     def test_command_wrapped_across_lines_is_still_masked(self):
         loops = self._two_dir_loops("make test", "/a/test", "/a/docs")
         rec = self._rec("Run make\ntest   once per session.")
