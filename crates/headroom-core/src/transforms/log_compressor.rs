@@ -416,15 +416,47 @@ fn level_severity(level: LogLevel) -> u8 {
 /// True when a `0` before an error keyword is a numeric identifier in a log
 /// prefix (`worker 0 ERROR`, `shard 0 FATAL`) rather than a count (`0 errors`,
 /// `passed, 0 failed`): the keyword is an explicit uppercase level token and
-/// the `0` follows a bare word with no trailing punctuation.
+/// the `0` follows a bare word with no trailing punctuation. It stays a count
+/// when the line already carries its own level token before the `0`
+/// (`INFO completed with 0 ERROR entries`) or a count noun follows the
+/// keyword (`with 0 ERROR entries`).
 fn is_numeric_id_before_level(words: &[&str], keyword_onward: &str) -> bool {
-    let is_level_token = ["ERROR", "FATAL", "CRITICAL"]
-        .iter()
-        .any(|kw| keyword_onward.starts_with(kw));
+    const PRIOR_LEVELS: &[&str] = &["INFO", "WARN", "WARNING", "DEBUG", "TRACE", "NOTICE"];
+    const COUNT_NOUNS: &[&str] = &[
+        "entries",
+        "entry",
+        "errors",
+        "issues",
+        "messages",
+        "lines",
+        "events",
+        "occurrences",
+        "found",
+        "reported",
+        "logged",
+    ];
+    let Some(keyword) = ["ERROR", "FATAL", "CRITICAL"]
+        .into_iter()
+        .find(|kw| keyword_onward.starts_with(kw))
+    else {
+        return false;
+    };
     let owner = words.len().checked_sub(2).map_or("", |idx| words[idx]);
-    is_level_token
-        && words.last() == Some(&"0")
+    let has_prior_level = words
+        .iter()
+        .any(|w| PRIOR_LEVELS.contains(&w.trim_matches(|c: char| !c.is_ascii_alphanumeric())));
+    let next_word = keyword_onward[keyword.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let count_noun_follows = COUNT_NOUNS
+        .iter()
+        .any(|noun| next_word.eq_ignore_ascii_case(noun));
+    words.last() == Some(&"0")
         && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && !has_prior_level
+        && !count_noun_follows
 }
 
 /// True when an error/fail keyword at `match_start` is immediately preceded by
@@ -3059,6 +3091,20 @@ mod tests {
             LogLevel::Unknown
         );
         assert_eq!(lc.classify("Summary: 0 ERROR"), LogLevel::Unknown);
+        // A line with its own lower level, or a count noun after the keyword,
+        // keeps `0 ERROR` as a count.
+        assert_eq!(
+            lc.classify("INFO completed with 0 ERROR entries"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            lc.classify("[WARN] batch 7 finished with 0 FATAL"),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            lc.classify("scan finished with 0 ERROR messages"),
+            LogLevel::Unknown
+        );
     }
 
     #[test]
