@@ -1425,11 +1425,16 @@ impl LogCompressor {
         // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
         // "permission denied"). Keep the unclassified lines that stand out.
         let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
+        let mut line_cap = adaptive_max;
         if selected.is_empty() {
+            // `compute_optimal_k` never goes below its minimum of 10, even
+            // when `max_total_lines` is smaller. Lines kept by the fallback
+            // were not kept before, so they honour the configured cap.
+            line_cap = adaptive_max.min(self.config.max_total_lines);
             // Cap here, while candidates are still ranked by rarity: the
             // global cap below orders reserved lines by position, so more
             // reserved lines than it keeps would lose the rarest one.
-            let cap = self.config.max_errors.min(adaptive_max);
+            let cap = self.config.max_errors.min(line_cap);
             for line in self.select_unclassified_outliers(log_lines, cap) {
                 fallback_numbers.insert(line.line_number);
                 selected.insert(line);
@@ -1461,7 +1466,7 @@ impl LogCompressor {
         }
 
         let mut ordered: Vec<LogLine> = selected.into_iter().collect();
-        if ordered.len() > adaptive_max {
+        if ordered.len() > line_cap {
             let mut reserved =
                 if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
                     pytest_cap_reserve(log_lines, &short_summary)
@@ -1482,8 +1487,8 @@ impl LogCompressor {
                     ordered.push(line.clone());
                 }
             }
-            stats.lines_dropped_by_global_cap += ordered.len() - adaptive_max;
-            // Sort reserved lines first, then by score desc; take top adaptive_max,
+            stats.lines_dropped_by_global_cap += ordered.len() - line_cap;
+            // Sort reserved lines first, then by score desc; take top line_cap,
             // restore line order.
             ordered.sort_by(|a, b| {
                 reserved
@@ -1505,21 +1510,25 @@ impl LogCompressor {
                     })
                     .then_with(|| a.line_number.cmp(&b.line_number))
             });
-            ordered.truncate(adaptive_max);
+            ordered.truncate(line_cap);
             ordered.sort_by_key(|l| l.line_number);
         }
         ordered
     }
 
-    /// Unclassified lines whose shape is rare in the log (at most a tenth of
-    /// the lines, and at least one), rarest first and then latest first,
-    /// at most `cap` of them, returned in line order.
+    /// Unclassified lines whose shape is rare in the log, rarest first and
+    /// then latest first, at most `cap` of them, returned in line order. A
+    /// shape is rare when it occurs on at most a tenth of the lines (and at
+    /// least once); that bounds each shape, while `cap` bounds the total.
     ///
     /// The shape ignores digits, so the repeated lines of a progress or
     /// request log share one shape and do not qualify, while a failure that
     /// repeats a few times (three `Killed` lines) still does. When every
     /// line is distinct, the cap keeps the end of the output, where a
-    /// command reports how it finished.
+    /// command reports how it finished. When no shape is rare (a log made
+    /// only of progress lines, or only of `Killed`), shape cannot tell noise
+    /// from failure, so the last unclassified line is kept for the same
+    /// reason.
     fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
@@ -1543,6 +1552,11 @@ impl LogCompressor {
                 (count <= rare_limit).then_some((count, *line))
             })
             .collect();
+        if ranked.is_empty() {
+            if let Some((last, _)) = unclassified.last() {
+                ranked.push((0, *last));
+            }
+        }
         ranked.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
         ranked.truncate(cap);
         let mut outliers: Vec<LogLine> = ranked.into_iter().map(|(_, line)| line.clone()).collect();
@@ -2921,17 +2935,88 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_lines_differing_only_in_digits_are_not_outliers() {
+    fn unclassified_lines_differing_only_in_digits_keep_only_the_last_one() {
+        // No shape is rare, so shape cannot tell progress noise from a
+        // repeated failure: only the last line is kept, not the repeats.
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let progress: Vec<String> = (0..400)
+            .map(|i| format!("progress step {i} of 400"))
+            .collect();
+        let killed: Vec<String> = (0..400).map(|_| "Killed".to_string()).collect();
+        for lines in [progress, killed] {
+            let (result, stats) = c.compress(&lines.join("\n"), 1.0);
+            let kept: Vec<&str> = result
+                .compressed
+                .lines()
+                .filter(|l| !l.starts_with('['))
+                .collect();
+            assert_eq!(kept, [lines[399].as_str()], "{}", result.compressed);
+            assert!(stats.unclassified_fallback);
+        }
+    }
+
+    #[test]
+    fn last_unclassified_line_is_kept_with_its_context_when_no_shape_is_rare() {
         let c = LogCompressor::new(LogCompressorConfig {
             enable_ccr: false,
             ..Default::default()
         });
-        let content = (0..400)
-            .map(|i| format!("progress step {i} of 400"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let content = vec!["Killed"; 400].join("\n");
         let (result, _) = c.compress(&content, 1.0);
-        assert_eq!(result.compressed_line_count, 0, "{}", result.compressed);
+        // The last line plus the three default context lines before it.
+        assert_eq!(result.compressed_line_count, 4, "{}", result.compressed);
+    }
+
+    #[test]
+    fn fallback_honours_a_line_cap_below_ten() {
+        // compute_optimal_k never returns less than 10 for diverse input;
+        // the fallback must still stay within max_total_lines.
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let content = lines.join("\n");
+        for context in [0, 3] {
+            for cap in [0, 1, 5, 9] {
+                let c = LogCompressor::new(LogCompressorConfig {
+                    enable_ccr: false,
+                    error_context_lines: context,
+                    max_total_lines: cap,
+                    ..Default::default()
+                });
+                let (result, _) = c.compress(&content, 1.0);
+                let kept: Vec<&str> = result
+                    .compressed
+                    .lines()
+                    .filter(|l| !l.starts_with('['))
+                    .collect();
+                assert!(
+                    result.compressed_line_count <= cap && kept.len() <= cap,
+                    "context={context} cap={cap}: {}",
+                    result.compressed
+                );
+                if context == 0 {
+                    let expected: Vec<&str> =
+                        lines[60 - cap..].iter().map(String::as_str).collect();
+                    assert_eq!(kept, expected, "cap={cap}");
+                } else if cap > 0 {
+                    assert!(kept.contains(&lines[59].as_str()), "cap={cap}");
+                }
+            }
+        }
     }
 
     #[test]

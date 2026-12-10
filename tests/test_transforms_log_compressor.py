@@ -290,3 +290,26 @@ def test_rarest_fallback_line_survives_when_candidates_exceed_the_cap() -> None:
     kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
     assert "permission denied" in kept
     assert len(kept) <= 5
+
+
+def test_log_of_only_repeated_failures_keeps_the_last_line() -> None:
+    """No shape is rare, so the fallback keeps the last line instead of nothing."""
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False, error_context_lines=0)).compress(
+        "\n".join(["Killed"] * 400)
+    )
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert kept == ["Killed"]
+
+
+@pytest.mark.parametrize("cap", [0, 1, 5, 9])
+def test_fallback_honours_a_line_cap_below_ten(cap: int) -> None:
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"]
+    lines = [f"{words[i % 7]} {words[(i // 7) % 7]} {words[(i // 49) % 7]}" for i in range(60)]
+    result = LogCompressor(
+        LogCompressorConfig(enable_ccr=False, error_context_lines=0, max_total_lines=cap)
+    ).compress("\n".join(lines))
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert result.compressed_line_count == cap
+    assert kept == lines[60 - cap :]
