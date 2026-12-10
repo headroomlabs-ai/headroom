@@ -569,7 +569,12 @@ class SmartCrusher(Transform):
             if lossless_only is None or bool(lossless_only) == self._lossless_only
             else self._build_rust(bool(lossless_only))
         )
-        protected = self._scan_protected_rows(content)
+        try:
+            protected = self._scan_protected_rows(content)
+        except RecursionError:
+            # Too deeply nested to scan for protected rows: compressing it
+            # would drop the audit-safe guarantee, so keep the input.
+            return CrushResult(compressed=given, original=given, was_modified=False)
         r = rust.crush(content, query, bias)
         compressed, was_modified, strategy = r.compressed, r.was_modified, r.strategy
         if protected:

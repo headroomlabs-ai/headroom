@@ -1089,3 +1089,23 @@ def test_lossless_compacted_table_survives_when_every_row_is_kept() -> None:
     assert is_compacted(compacted), protected.get("strategy_info")
     assert expand_compacted(compacted) == records
     assert protected.get("strategy_info") != "passthrough"
+
+
+def test_crush_returns_the_input_when_protected_rows_are_too_deep_to_scan() -> None:
+    """JSON nested past the recursion limit cannot be scanned for protected
+    rows, so crush() keeps the input unchanged instead of raising or
+    compressing it without protection."""
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    depth = 100_000
+    content = "[" + '{"a":' * depth + '"keep"' + "}" * depth + "]"
+    with pytest.raises(RecursionError):
+        json.loads(content)
+
+    result = SmartCrusher(SmartCrusherConfig(audit_safe=True, protected_patterns=["keep"])).crush(
+        content
+    )
+
+    assert result.compressed == content
+    assert result.original == content
+    assert result.was_modified is False
