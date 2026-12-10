@@ -342,6 +342,57 @@ def test_empty_file_before_the_format_patch_signature_drops_its_index_line(
     assert compact_lossless(patch, "diff") == patch.replace(ending("index 0000000..e69de29\n"), "")
 
 
+_Z40, _Z64 = "0" * 40, "0" * 64
+_SHA1_EMPTY = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+_SHA256_EMPTY = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+# Hunkless file headers: the mode and index lines git prints, with nothing after
+# the index line. Only an empty file's goes: its ID is git's empty blob (SHA-1 or
+# SHA-256, short or --full-index), which names no content. The others hold the
+# only IDs of content the diff doesn't show.
+HUNKLESS = {
+    "empty-added": ("new file mode 100644", "0000000..e69de29", True),
+    "empty-deleted": ("deleted file mode 100644", "e69de29..0000000", True),
+    "empty-added-full-index": ("new file mode 100644", f"{_Z40}..{_SHA1_EMPTY}", True),
+    "empty-deleted-full-index": ("deleted file mode 100644", f"{_SHA1_EMPTY}..{_Z40}", True),
+    "empty-added-sha256": ("new file mode 100644", "0000000..473a0f4", True),
+    "empty-deleted-sha256-full-index": (
+        "deleted file mode 100644",
+        f"{_SHA256_EMPTY}..{_Z64}",
+        True,
+    ),
+    # git diff --irreversible-delete of a nonempty file.
+    "irreversible-delete": ("deleted file mode 100644", "ff3c586..0000000", False),
+    "irreversible-delete-full-index": (
+        "deleted file mode 100644",
+        f"ff3c5865d209c21e8a2d34e1c2b2926e778147f5..{_Z40}",
+        False,
+    ),
+    # A text file emptied, cut off before its hunk: the old ID names the content.
+    "emptied-cut": (None, "ff3c586..e69de29 100644", False),
+    # A binary file added, then a modified one, each cut off before its body.
+    "binary-added-cut": ("new file mode 100644", "0000000..f9e371f", False),
+    "binary-cut-full-index": (
+        None,
+        "eaf36c1daccfdf325514461cd1a2ffbc139b5464..25c6f6fd98066d1ece1821e84b8113ea114b3650 100644",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize(("mode", "ids", "dropped"), HUNKLESS.values(), ids=HUNKLESS.keys())
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_hunkless_index_line_goes_only_for_an_empty_file(
+    mode: str | None, ids: str, dropped: bool, ending: Callable[[str], str]
+) -> None:
+    index = ending(f"index {ids}\n")
+    header = ending("diff --git a/f b/f\n" + (f"{mode}\n" if mode else "")) + index
+
+    assert compact_lossless(header, "diff") == (header.replace(index, "") if dropped else header)
+    # The same header quoted in a commit message, with message text after it.
+    quoted = header + ending("\nThe header above shows the change.\n")
+    assert compact_lossless(quoted, "diff") == quoted
+
+
 def test_crlf_fold_that_does_not_shrink_returns_the_original() -> None:
     # Folded as "\n" text this saves one character; the heading line it adds
     # takes a "\r" back, so the "\r\n" fold is no smaller and is not used.

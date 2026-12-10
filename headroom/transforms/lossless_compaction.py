@@ -165,10 +165,32 @@ _GIT_EXTENDED_HEADERS = (
     "similarity index ",
     "dissimilarity index ",
 )
-# What follows a text file's ``index`` line: its first hunk, or for an empty
-# file added or deleted, no body, so the next file's header, the ``-- ``
-# signature line that ends a format-patch patch, or the end of the text.
-_DIFF_TEXT_BODY_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ |diff --git |-- (?:\n|$)")
+# The start of a text hunk, read from the lines after an ``index`` line.
+_DIFF_HUNK_START_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ")
+# What follows a file header with no body: the next file's header or the ``-- ``
+# signature line that ends a format-patch patch (or the end of the text).
+_DIFF_NO_BODY_RE = re.compile(r"diff --git |-- (?:\n|$)")
+# Git's empty blob, in SHA-1 and in SHA-256 repositories.
+_EMPTY_BLOB_IDS = (
+    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+)
+
+
+def _is_empty_file_index(mode_line: str, index_line: str) -> bool:
+    """The index line of an empty file added or deleted.
+
+    The mode line says which side holds the file, and that side's ID (short or
+    ``--full-index``) is git's empty blob, so the line names no content.
+    """
+    old, new = index_line.split(" ")[1].split("..")
+    if mode_line.startswith("new file mode "):
+        blob = new
+    elif mode_line.startswith("deleted file mode "):
+        blob = old
+    else:
+        return False
+    return any(full.startswith(blob) for full in _EMPTY_BLOB_IDS)
 
 
 def strip_ansi(text: str) -> str:
@@ -549,10 +571,12 @@ def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
 def diff_strip_index(text: str) -> str:
     """Drop the ``index <sha>..<sha>`` line of each text file in a git diff (still applies).
 
-    Only a ``diff --git`` header's line goes, and only where a text hunk or no
-    body at all (an empty file added or deleted) follows it. A binary file keeps
-    its line, which ``git apply`` needs, and so does an example header quoted in
-    a commit message, which is followed by message text.
+    Only a ``diff --git`` header's line goes: where a text hunk follows it, or
+    where an empty file is added or deleted and no body follows. Any other line
+    keeps blob IDs nothing else holds: a binary file's, which ``git apply``
+    needs, a nonempty file's under ``--irreversible-delete``, or one cut off
+    before its body. An example header quoted in a commit message stays too, as
+    message text follows it.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
@@ -564,10 +588,13 @@ def diff_strip_index(text: str) -> str:
             in_header = True
         elif in_header:
             in_header = line.startswith(_GIT_EXTENDED_HEADERS)
-            if _DIFF_INDEX_RE.match(line) and (
-                i + 1 == len(lines) or _DIFF_TEXT_BODY_RE.match("\n".join(lines[i + 1 : i + 4]))
-            ):
-                continue
+            if _DIFF_INDEX_RE.match(line):
+                following = "\n".join(lines[i + 1 : i + 4])
+                if _DIFF_HUNK_START_RE.match(following) or (
+                    (i + 1 == len(lines) or _DIFF_NO_BODY_RE.match(following))
+                    and _is_empty_file_index(lines[i - 1], line)
+                ):
+                    continue
         out.append(line)
     return _join(out, had_trailing)
 
