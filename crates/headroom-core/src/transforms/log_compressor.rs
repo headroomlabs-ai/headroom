@@ -376,13 +376,179 @@ impl LevelClassifier {
 
     fn classify(&self, line: &str) -> LogLevel {
         let bytes = line.as_bytes();
+        let mut best: Option<LogLevel> = None;
         for m in self.automaton.find_iter(line) {
-            if is_word_boundary(bytes, m.start(), m.end()) {
-                return self.levels[m.pattern().as_usize()];
+            if !is_word_boundary(bytes, m.start(), m.end()) {
+                continue;
+            }
+            let level = self.levels[m.pattern().as_usize()];
+            // Guard against negated/zero counts like "0 failed", "0 errors", "no errors".
+            if matches!(level, LogLevel::Error | LogLevel::Fail)
+                && is_negated_error_prefix(line, m.start())
+            {
+                continue;
+            }
+            best = Some(match best {
+                Some(prev) if level_severity(prev) >= level_severity(level) => prev,
+                _ => level,
+            });
+            if best == Some(LogLevel::Error) {
+                break;
             }
         }
-        LogLevel::Unknown
+        best.unwrap_or(LogLevel::Unknown)
     }
+}
+
+#[inline]
+fn level_severity(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Error => 6,
+        LogLevel::Fail => 5,
+        LogLevel::Warn => 4,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 2,
+        LogLevel::Trace => 1,
+        LogLevel::Unknown => 0,
+    }
+}
+
+/// True when an error/fail keyword at `match_start` is immediately preceded by
+/// a standalone zero count ("0 failed", "(0 errors)") or benign negation
+/// ("no error", "without error"). Splits on whitespace so hyphenated
+/// identifiers like `worker-0 ERROR` or timestamps like `10:00:00 ERROR` are
+/// never skipped, and preserves test assertions with expected/actual contrasts
+/// (e.g. `expected no error, got EOF`).
+fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
+    let prefix = line[..match_start].trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    let last_token = words.last().copied().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    if cleaned == "0" || cleaned.eq_ignore_ascii_case("zero") {
+        return true;
+    }
+    if cleaned.eq_ignore_ascii_case("no") || cleaned.eq_ignore_ascii_case("without") {
+        // Cancel negation when immediately preceded by an expectation cue
+        // ("expected no error", "want no error"), OR when immediately preceded
+        // by an actual-value cue ("got no error; want EOF") followed by a
+        // nearby expectation cue after the error keyword.
+        let prev_word = words
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| words.get(idx))
+            .copied()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_expected_contrast = prev_word.eq_ignore_ascii_case("expected")
+            || prev_word.eq_ignore_ascii_case("expect")
+            || prev_word.eq_ignore_ascii_case("expecting")
+            || prev_word.eq_ignore_ascii_case("want")
+            || prev_word.eq_ignore_ascii_case("wanted");
+        if is_expected_contrast {
+            return false;
+        }
+        let is_actual_cue = prev_word.eq_ignore_ascii_case("got")
+            || prev_word.eq_ignore_ascii_case("received")
+            || prev_word.eq_ignore_ascii_case("returned");
+        if is_actual_cue {
+            // Skip past the matched error/fail word itself, then require an
+            // immediate trailing assertion clause like `; want EOF` or `, expected EOF`
+            // (so "returned no error and completed as expected" stays negated).
+            let after_kw =
+                line[match_start..].trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            let next_clause = after_kw.trim_start_matches([';', ',', ':', ' ', '\t', '-', '(']);
+            let mut clause_words = next_clause.split_whitespace();
+            let mut first_after = clause_words
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if first_after.eq_ignore_ascii_case("but") {
+                first_after = clause_words
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            }
+            if (first_after.eq_ignore_ascii_case("want")
+                || first_after.eq_ignore_ascii_case("wanted")
+                || first_after.eq_ignore_ascii_case("expected")
+                || first_after.eq_ignore_ascii_case("expect"))
+                && clause_words
+                    .next()
+                    .is_some_and(|tok| tok.chars().any(char::is_alphanumeric))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Find the exact `=== RUN` line indices that belong to failed Go tests,
+/// scoped per package block (`ok  \t` / `FAIL\t` resets the active map) so
+/// passing runs with the same test name in another package are never promoted.
+fn find_failed_go_run_indices(lines: &[&str]) -> BTreeSet<usize> {
+    let mut failed_runs = BTreeSet::new();
+    let mut active_runs: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("ok  \t") || trimmed.starts_with("FAIL\t") {
+            active_runs.clear();
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("=== RUN") {
+            if let Some(name) = rest.split_whitespace().next() {
+                active_runs.insert(name, idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("--- FAIL:") {
+            if let Some(name) = rest.split_whitespace().next() {
+                if let Some(run_idx) = active_runs.remove(name) {
+                    failed_runs.insert(run_idx);
+                }
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--- PASS:")
+            .or_else(|| trimmed.strip_prefix("--- SKIP:"))
+        {
+            if let Some(name) = rest.split_whitespace().next() {
+                active_runs.remove(name);
+            }
+        }
+    }
+    failed_runs
+}
+
+/// True when any `\n`-delimited line contains a carriage return (`\r`) BEFORE
+/// its trailing `\r+` terminator run (i.e. genuine progress-bar overwrites,
+/// not CRLF `\r\n` or PTY double-CR `\r\r\n`).
+fn has_inline_cr(content: &str) -> bool {
+    content
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').contains('\r'))
+}
+
+/// For each `\n`-delimited line that contains inline `\r` progress overwrites,
+/// keep only the final overwritten segment while preserving the entire trailing
+/// `\r+` terminator run (e.g. `\r\n` and PTY `\r\r\n`) intact.
+fn collapse_inline_cr(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for (idx, line) in content.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let body = line.trim_end_matches('\r');
+        let trailing_crs = &line[body.len()..];
+        if let Some(pos) = body.rfind('\r') {
+            out.push_str(&body[pos + 1..]);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(trailing_crs);
+    }
+    out
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -848,6 +1014,16 @@ fn collapse_trace_frames(
 // ─── Summary detector ──────────────────────────────────────────────────
 
 fn is_summary_line(line: &str) -> bool {
+    // Exclude Go `go test -v` per-test progress lines — they start with
+    // `=== ` / `--- ` but are high-volume per-test noise, not summaries.
+    if line.starts_with("=== RUN")
+        || line.starts_with("=== PAUSE")
+        || line.starts_with("=== CONT")
+        || line.starts_with("--- PASS:")
+        || line.starts_with("--- SKIP:")
+    {
+        return false;
+    }
     // Python's _SUMMARY_PATTERNS (anchored at start of line):
     //   ^={3,}            → e.g. pytest separator
     //   ^-{3,}
@@ -856,6 +1032,10 @@ fn is_summary_line(line: &str) -> bool {
     //   ^(TOTAL|Total|Summary)
     //   ^(Build|Compile|Test).*(succeeded|failed|complete)
     if line.starts_with("===") || line.starts_with("---") {
+        return true;
+    }
+    // Go package-level summary lines (`ok  \tpkg\t0.812s`, `FAIL\tpkg\t1.421s`).
+    if line.starts_with("ok  \t") || line.starts_with("FAIL\t") {
         return true;
     }
     let bytes = line.as_bytes();
@@ -1155,7 +1335,16 @@ impl LogCompressor {
         ccr_source: &str,
     ) -> (LogCompressionResult, LogCompressorStats) {
         let mut stats = LogCompressorStats::default();
-        let lines: Vec<&str> = content.split('\n').collect();
+        // Collapse terminal progress-bar carriage-return overwrites (`foo 10%\rfoo 100%`)
+        // to their final visible segment while preserving CRLF (`\r\n`) endings intact.
+        let cleaned_owned: String;
+        let effective_content: &str = if has_inline_cr(content) {
+            cleaned_owned = collapse_inline_cr(content);
+            &cleaned_owned
+        } else {
+            content
+        };
+        let lines: Vec<&str> = effective_content.split('\n').collect();
         let original_line_count = lines.len();
 
         if original_line_count < self.config.min_lines_for_ccr {
@@ -1238,11 +1427,20 @@ impl LogCompressor {
         let mut active: Option<TraceFlavor> = None;
         let mut trace_lines = 0usize;
         let short_summary_entries = pytest_short_summary_entries(lines);
+        // Associate each `--- FAIL: <TestName>` with its matching `=== RUN` line
+        // within the same Go package block so passing runs in other packages are
+        // never promoted, and keep the anchor score low (0.05) so failure
+        // diagnostics outrank `=== RUN` headers under binding line caps.
+        let failed_go_run_indices = find_failed_go_run_indices(lines);
 
         for (i, line) in lines.iter().enumerate() {
             let mut entry = LogLine::new(i, *line);
             entry.level = self.levels.classify(line);
+            let is_failed_go_run = failed_go_run_indices.contains(&i);
             entry.is_summary = is_summary_line(line) || short_summary_entries.contains_key(&i);
+            if is_failed_go_run {
+                entry.is_summary = true;
+            }
 
             // Stack-trace state machine: open on a new flavor match, then
             // mark subsequent lines until the flavor terminates or we hit
@@ -1284,6 +1482,11 @@ impl LogCompressor {
             }
 
             entry.score = score_log_line(&entry);
+            if is_failed_go_run {
+                // Keep as a context anchor with score below unlabeled diagnostics
+                // (0.1) so RUN headers never displace failure messages under a cap.
+                entry.score = 0.05;
+            }
             out.push(entry);
         }
         out
@@ -2765,5 +2968,127 @@ mod tests {
         let (result, stats) = c.compress(&content, 1.0);
         assert_eq!(stats.runtime_frames_collapsed, 0);
         assert!(!result.compressed.contains("frames collapsed]"));
+    }
+
+    #[test]
+    fn level_classifier_picks_highest_severity_and_ignores_negated_zero() {
+        let lc = LevelClassifier::new();
+        assert_eq!(
+            lc.classify("2026-12-09T10:00:00Z INFO Request failed: timeout"),
+            LogLevel::Fail
+        );
+        assert_eq!(
+            lc.classify("2026-12-09T10:00:00Z WARN Fatal error in worker"),
+            LogLevel::Error
+        );
+        // Hyphenated identifier ending in 0 must NOT be treated as a zero count.
+        assert_eq!(
+            lc.classify("worker-0 ERROR database connection lost"),
+            LogLevel::Error
+        );
+        // Negated/zero summary counts must not classify as Fail/Error.
+        assert_eq!(
+            lc.classify("Summary: 120 passed, 0 failed, 0 errors"),
+            LogLevel::Unknown
+        );
+        assert_eq!(lc.classify("INFO completed with no errors"), LogLevel::Info);
+        // Assertion contrasts ("expected no error, got EOF") must stay Error,
+        // while benign success logs ("INFO got response without error") stay Info.
+        assert_eq!(
+            lc.classify("    auth_test.go:88: expected no error, got EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error; want EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error, but expected EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error (expected EOF)"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error; want アクセス"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("INFO health check returned no error (expected)"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            lc.classify("INFO health check returned no error and completed as expected"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            lc.classify("INFO got response without error"),
+            LogLevel::Info
+        );
+    }
+
+    #[test]
+    fn go_test_failed_run_scoped_per_package_and_does_not_displace_diagnostics() {
+        let mut lines = Vec::new();
+        // Package 1: TestCreate PASSES
+        lines.push("=== RUN   TestCreate".into());
+        lines.push("    api setup passed".into());
+        lines.push("--- PASS: TestCreate (0.01s)".into());
+        lines.push("ok  \tgithub.com/acme/api\t0.100s".into());
+        // Package 2: TestCreate FAILS
+        lines.push("=== RUN   TestCreate".into());
+        lines.push("    worker_test.go:42: expected status 201, got 500".into());
+        lines.push("--- FAIL: TestCreate (0.02s)".into());
+        lines.push("FAIL\tgithub.com/acme/worker\t0.200s".into());
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let failed = find_failed_go_run_indices(&refs);
+        assert_eq!(failed.len(), 1);
+        assert!(failed.contains(&4));
+        assert!(!failed.contains(&0));
+    }
+
+    #[test]
+    fn go_test_pass_lines_dropped_while_failure_diagnostic_preserved() {
+        let mut lines = Vec::new();
+        for i in 0..60 {
+            lines.push(format!("=== RUN   TestHandler_{i}"));
+            lines.push(format!("--- PASS: TestHandler_{i} (0.01s)"));
+        }
+        lines.push("=== RUN   TestAuthExpiry".into());
+        lines.push("    auth_test.go:88: expected status 401, got 200".into());
+        for i in 0..20 {
+            lines.push(format!("    ordinary debug log line {i}"));
+        }
+        lines.push("--- FAIL: TestAuthExpiry (0.03s)".into());
+        lines.push("FAIL\tgithub.com/acme/api/auth\t1.421s".into());
+        let input = lines.join("\n");
+        let (res, _) = cmp().compress(&input, 1.0);
+        assert!(res.compressed.contains("=== RUN   TestAuthExpiry"));
+        assert!(res
+            .compressed
+            .contains("auth_test.go:88: expected status 401"));
+        assert!(res.compressed.contains("--- FAIL: TestAuthExpiry"));
+        assert!(!res.compressed.contains("--- PASS: TestHandler_0"));
+    }
+
+    #[test]
+    fn inline_cr_progress_collapsed_preserving_crlf_and_double_cr() {
+        let raw = "step 1: 10%\rstep 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n";
+        assert_eq!(
+            collapse_inline_cr(raw),
+            "step 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n"
+        );
+        assert!(!has_inline_cr("line1\r\nline2\r\r\n"));
+        assert!(has_inline_cr("10%\r100%\n"));
+        // Through-compressor check: 60 lines with PTY \r\r\n endings keep explicit errors.
+        let mut pty_lines: Vec<String> = (0..58)
+            .map(|i| format!("INFO building module {i}\r\r"))
+            .collect();
+        pty_lines.push("Downloading 10%\rDownloading 100%\r\r".into());
+        pty_lines.push("ERROR linker failed\r\r".into());
+        let pty_input = pty_lines.join("\n");
+        let (res, _) = cmp().compress(&pty_input, 1.0);
+        assert!(res.compressed.contains("ERROR linker failed"));
     }
 }
