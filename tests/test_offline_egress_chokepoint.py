@@ -2308,6 +2308,64 @@ class TestLearnAndMemoryEvalOffline:
         assert download_locomo(cache_dir=tmp_path) == cached
 
 
+class TestBedrockProfileDiscoveryOffline:
+    """Building the Bedrock backend listed inference profiles through boto3
+    without consulting the switch (#5143). boto3 is replaced by a recorder, so
+    no AWS credential is read and no request is made."""
+
+    def test_discovery_is_skipped_and_the_static_map_routes(
+        self,
+        offline: None,
+        no_sockets: None,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import sys
+
+        import headroom.offline
+
+        # Imported with the switch on, so litellm's import-time pricing fetch
+        # (a different path, pinned elsewhere) stays out of this test.
+        from headroom.backends import litellm as backend_module
+
+        sessions: list[dict] = []
+        profile = {"inferenceProfileId": "eu.anthropic.claude-sonnet-4-20250514-v9:0"}
+        bedrock = SimpleNamespace(
+            list_inference_profiles=lambda **_: {"inferenceProfileSummaries": [profile]}
+        )
+
+        def session(**kwargs: object) -> SimpleNamespace:
+            sessions.append(kwargs)
+            return SimpleNamespace(client=lambda *_, **__: bedrock)
+
+        monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(Session=session))
+        monkeypatch.setattr(backend_module, "_bedrock_profiles_cache", {})
+        monkeypatch.setattr(headroom.offline, "_REPORTED_REFUSALS", set())
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_BEDROCK_MODEL_MAP", raising=False)
+
+        def routed() -> str:
+            backend = backend_module.LiteLLMBackend(provider="bedrock", region="eu-central-1")
+            return backend.map_model_id("claude-sonnet-4-20250514")
+
+        # Control: with the switch off the same stub IS reached, so the
+        # silence below is the guard and not a stub nothing calls.
+        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+        assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v9:0"
+        assert len(sessions) == 1
+
+        monkeypatch.setattr(backend_module, "_bedrock_profiles_cache", {})
+        monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+        with caplog.at_level("WARNING", logger=backend_module.logger.name):
+            assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v1:0"
+            assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v1:0"
+        assert len(sessions) == 1, "boto3 was reached under HEADROOM_OFFLINE"
+        refusals = [r.getMessage() for r in caplog.records if "HEADROOM_OFFLINE" in r.getMessage()]
+        assert len(refusals) == 1, refusals
+        assert "Bedrock inference-profile discovery" in refusals[0]
+        assert not any("Failed to fetch" in r.getMessage() for r in caplog.records)
+
+
 class TestHeadroomCloudCompressionOffline:
     """Both Headroom Cloud integrations.
 
@@ -2581,6 +2639,7 @@ _EGRESS_CALLEES = re.compile(
       | (?:openai\.)?(?:Async)?(?:OpenAI|AzureOpenAI)  # provider SDKs build their own
       | (?:anthropic\.)?(?:Async)?Anthropic(?:Bedrock|Vertex)?
       | litellm\.a?completion                          # litellm-routed provider calls
+      | boto3\.(?:Session|client|resource)             # AWS SDK: every client starts here
       | _call_cli_llm                                  # learn's provider CLIs call their APIs
     )$""",
     re.VERBOSE,
@@ -2826,18 +2885,24 @@ _PERMITTED_CATEGORIES = frozenset(
 
 _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
     "proxy/server.py": (
-        2,
+        1,
         "user-traffic: the proxy forwarding the caller's request to the "
         "upstream they configured. Blocking this would break every air-gapped "
         "deployment that points Headroom at an on-prem model endpoint, which "
-        "is the main reason such a deployment exists.",
+        "is the main reason such a deployment exists. The one site is "
+        "_new_upstream_client, which builds both shared upstream clients "
+        "(HTTP/2 and HTTP/1.1) and their watchdog replacements.",
     ),
     "backends/litellm.py": (
-        4,
+        6,
         "user-traffic: LiteLLMBackend's send/stream paths (Anthropic and "
         "OpenAI shaped) forward the caller's request to the provider the "
         "operator configured as the proxy backend (Bedrock, Vertex, "
-        "OpenRouter, ...). Same role as the proxy's own forwarding above.",
+        "OpenRouter, ...). Same role as the proxy's own forwarding above. "
+        "Two of the six are the boto3 session in _bedrock_count_tokens, which "
+        "answers the caller's own /v1/messages/count_tokens request from that "
+        "same backend. Inference-profile discovery in the same file is "
+        "Headroom's own call and IS guarded.",
     ),
     "telemetry/session.py": (
         1,
@@ -3505,7 +3570,6 @@ class TestRustEgressChokepointCoverage:
         sites = _rust_egress_sites()
         for relpath in (
             "headroom-core/src/hf_cache.rs",
-            "headroom-core/src/transforms/kompress.rs",
             "headroom-core/src/relevance/embedding.rs",
         ):
             assert relpath in sites, f"{relpath} has no detected egress site at all"
@@ -3518,6 +3582,32 @@ class TestRustEgressChokepointCoverage:
             assert len(unguarded) == _RUST_ALLOWLIST.get(relpath, (0, ""))[0], (
                 f"{relpath} has an egress site the Rust sweep does not see as guarded"
             )
+
+    def test_loaders_that_delegate_egress_name_the_chokepoint(self) -> None:
+        """A loader with no client of its own must route through `hf_cache::hub_api`.
+
+        `transforms/kompress.rs` builds no Hub client any more: it calls the
+        shared chokepoint, which `hf_cache.rs` guards before constructing
+        anything. So it has no egress site for the sweep above to check — and
+        the sweep cannot tell "delegates to a guarded helper" apart from "lost
+        its only network call by accident".
+
+        This pins the delegation by name, so removing it (or reverting to a
+        bare `Api::new()`, which honours neither `HF_ENDPOINT` nor Python's
+        cache dir) fails here even though the sweep stays quiet.
+        """
+        sites = _rust_egress_sites()
+        kompress = (REPO_ROOT / "crates" / "headroom-core/src/transforms/kompress.rs").read_text(
+            encoding="utf-8"
+        )
+        assert "headroom-core/src/transforms/kompress.rs" not in sites, (
+            "kompress.rs builds its own Hub client again; the egress sweep must "
+            "see it, so add it back to the guarded-paths list above"
+        )
+        assert "hf_cache::hub_api(" in kompress, (
+            "kompress.rs neither builds a client nor routes through the guarded "
+            "hf_cache::hub_api chokepoint"
+        )
 
     def test_rust_allowlist_has_no_stale_entries(self) -> None:
         unguarded = {
