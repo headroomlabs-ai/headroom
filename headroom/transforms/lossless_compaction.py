@@ -165,6 +165,9 @@ _GIT_EXTENDED_HEADERS = (
     "similarity index ",
     "dissimilarity index ",
 )
+# The first line of each patch in ``git format-patch`` output. Its commit
+# message runs from there to the ``---`` line before the diffstat.
+_FORMAT_PATCH_FROM_RE = re.compile(r"^From [0-9a-f]{40}(?:[0-9a-f]{24})? Mon Sep 17 00:00:00 2001$")
 
 
 def strip_ansi(text: str) -> str:
@@ -545,16 +548,21 @@ def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
 def diff_strip_index(text: str) -> str:
     """Drop the ``index <sha>..<sha>`` line of each text file in a git diff (still applies).
 
-    Only a ``diff --git`` header's line goes: one in a ``format-patch`` commit
-    message stays, and so does a binary file's, which ``git apply`` needs.
+    Only a ``diff --git`` header's line goes. A binary file keeps its line,
+    which ``git apply`` needs, and a ``format-patch`` commit message keeps all
+    of its lines, an example header's included.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
     out: list[str] = []
-    in_header = False
+    in_header = in_message = False
     for i, line in enumerate(lines):
-        if line.startswith("diff --git "):
+        if in_message:
+            in_message = line != "---"
+        elif _FORMAT_PATCH_FROM_RE.match(line):
+            in_message, in_header = True, False
+        elif line.startswith("diff --git "):
             in_header = True
         elif in_header:
             if _DIFF_INDEX_RE.match(line):

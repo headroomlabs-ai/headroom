@@ -10,6 +10,7 @@ path-listing and diff folds from matching any line.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -161,18 +162,30 @@ FULL_INDEX_BINARY_DIFF = (
     "index eaf36c1daccfdf325514461cd1a2ffbc139b5464..25c6f6fd98066d1ece1821e84b8113ea114b3650 100644\n"
     "Binary files a/icon.bin and b/icon.bin differ\n"
 )
-# A ``git format-patch`` series: a pure rename (its header has no index line),
-# then a commit whose message has an index-shaped line.
+# A ``git format-patch`` series: a pure rename, then a commit whose message
+# quotes a diff header. The message runs from the ``From`` line to ``---``.
 FORMAT_PATCH = (
-    "From e18780a77306c2138d31a14a8cf5c11092e7daf8 Mon Sep 17 00:00:00 2001\n"
+    "From 1b6565bdcbbf8bddfe7308500a65015a62b2b9f0 Mon Sep 17 00:00:00 2001\n"
     "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH 1/2] Rename a to b\n\n"
     "---\n a.txt => b.txt | 0\n 1 file changed, 0 insertions(+), 0 deletions(-)\n"
     " rename a.txt => b.txt (100%)\n\n"
     "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n\n"
-    "From 254f5b1763a000a26eb9666ad62d76e9e37fbdd2 Mon Sep 17 00:00:00 2001\n"
-    "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH 2/2] Fix the header\n\n"
-    "The old patch read\n\nindex 0123abc..def4567\n\nand nothing else.\n---\n"
+    "From 9090febe58c8e541cdd6b4e58eb53a7bf3eb6205 Mon Sep 17 00:00:00 2001\n"
+    "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH 2/2] Explain the header\n\n"
+    "The old patch started with\n\n"
+    "diff --git a/example b/example\nindex 0123abc..def4567 100644\n--- a/example\n+++ b/example\n\n"
+    "and nothing else.\n---\n"
     " b.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n"
+    "diff --git a/b.txt b/b.txt\nindex 814f4a4..879de50 100644\n--- a/b.txt\n+++ b/b.txt\n"
+    "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+)
+# ``git log -p --reverse --format=%B``: a pure rename, whose header has no index
+# line, then a commit whose message quotes an index line and the file lines.
+LOG_PATCH = (
+    "Rename a to b\n\n\n"
+    "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n"
+    "Explain the header\n\nThe old patch read\n"
+    "index 0123abc..def4567 100644\n--- a/example\n+++ b/example\n\n\n"
     "diff --git a/b.txt b/b.txt\nindex 814f4a4..879de50 100644\n--- a/b.txt\n+++ b/b.txt\n"
     "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
 )
@@ -190,13 +203,38 @@ def test_binary_files_keep_their_index_line(ending: Callable[[str], str]) -> Non
     assert compact_lossless(full_index, "diff") == full_index
 
 
+@pytest.mark.parametrize("patch", [FORMAT_PATCH, LOG_PATCH], ids=["format-patch", "log"])
 @pytest.mark.parametrize("ending", [_lf, _crlf])
-def test_index_line_in_a_commit_message_stays(ending: Callable[[str], str]) -> None:
-    patch = ending(FORMAT_PATCH)
+def test_index_line_in_a_commit_message_stays(patch: str, ending: Callable[[str], str]) -> None:
+    patch = ending(patch)
 
     out = compact_lossless(patch, "diff")
 
     assert out == patch.replace(ending("index 814f4a4..879de50 100644\n"), "")
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_binary_only_diff_passes_the_router_whole(ending: Callable[[str], str]) -> None:
+    # Real ``git diff --binary`` of one image, over the diff compressor's 50-line
+    # floor. It keeps its index line, so no lossless fold shrinks it, and the
+    # diff compressor would drop its payload and its index line.
+    path = Path(__file__).parent / "fixtures" / "git_diff_binary_only.patch"
+    patch = ending(path.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    # The same for ``git diff --full-index`` of twenty binary files.
+    listed = ending(
+        "".join(
+            f"diff --git a/icons/{i}.png b/icons/{i}.png\n"
+            f"index {i:040x}..{i + 100:040x} 100644\n"
+            f"Binary files a/icons/{i}.png and b/icons/{i}.png differ\n"
+            for i in range(20)
+        )
+    )
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+
+    for diff in (patch, listed):
+        assert diff.count("\n") >= 50
+        assert compact_lossless(diff, "diff") == diff
+        assert router.compress(diff).compressed == diff
 
 
 def test_crlf_fold_that_does_not_shrink_returns_the_original() -> None:

@@ -942,6 +942,9 @@ def _is_read_command(command: str, *, git_tree_operand: str | None = None) -> bo
 # `cat a.py | head -40` is a file read (caught via the first stage).
 _CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;|\n")
 
+# A binary file in a git diff: its payload, or the line that stands in for it.
+_GIT_BINARY_FILE_RE = re.compile(r"^(?:GIT binary patch|Binary files .+ differ)\r?$", re.MULTILINE)
+
 
 def _command_segments(command: str) -> list[str]:
     """Split a shell string into the independently-executed commands in it.
@@ -5301,7 +5304,12 @@ class ContentRouter(Transform):
 
             elif strategy == CompressionStrategy.DIFF:
                 compressor = self._get_diff_compressor()
-                if compressor:
+                if compressor and _GIT_BINARY_FILE_RE.search(content):
+                    # The diff compressor keeps no GIT binary patch payload, nor
+                    # the index line git apply needs for a binary file, so a
+                    # diff with a binary file passes through as it is.
+                    decision_reason = "diff_with_binary_file"
+                elif compressor:
                     compressor_name = type(compressor).__name__
                     result = compressor.compress(content, context=context)
                     compressed, compressed_tokens = (
