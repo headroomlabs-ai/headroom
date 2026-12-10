@@ -42,3 +42,20 @@ def test_caddy_forwards_to_the_headroom_service_not_loopback() -> None:
     targets = re.findall(r"^\s*reverse_proxy\s+(\S+)", caddyfile, re.MULTILINE)
     assert targets == ["headroom:8787"]
     assert "network_mode" not in _services()["caddy"]
+
+
+def test_caddy_waits_on_liveness_not_provider_readiness() -> None:
+    """/readyz probes the upstream provider; gating Caddy on it would take
+    HTTPS down for local compression whenever the provider is unreachable."""
+    headroom = _services()["headroom"]
+    probe = " ".join(headroom["healthcheck"]["test"])
+    assert "/livez" in probe
+    assert "/readyz" not in probe
+    assert _services()["caddy"]["depends_on"]["headroom"]["condition"] == "service_healthy"
+
+
+def test_caddy_rewrites_http_redirects_to_https() -> None:
+    """Headroom sees plain HTTP from Caddy; an unrewritten slash redirect
+    would send token-bearing clients to http://."""
+    caddyfile = (DOCKER / "Caddyfile").read_text(encoding="utf-8")
+    assert re.search(r"^\s*header_down\s+Location\s+\^http://\S+\s+https://", caddyfile, re.M)

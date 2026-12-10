@@ -7,5 +7,10 @@
 	#   Caddy's own CA (install its root, /data/caddy/pki/authorities/local/root.crt, on clients):
 	# tls internal
 
-	reverse_proxy headroom:8787
+	# Headroom sees plain HTTP from Caddy, so a slash-normalizing redirect
+	# comes back as http://. Rewrite it to https:// so clients never resend
+	# the token in cleartext. Peer-based authentication is unchanged.
+	reverse_proxy headroom:8787 {
+		header_down Location ^http://(.*)$ https://$1
+	}
 }

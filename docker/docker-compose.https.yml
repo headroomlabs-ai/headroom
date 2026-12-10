@@ -5,9 +5,10 @@
 # renews the certificate, and forwards to Headroom over the compose network.
 # Headroom's own port is never published.
 #
-#   export HEADROOM_PROXY_TOKEN=$(openssl rand -hex 32)
-#   export HEADROOM_DOMAIN=headroom.example.com
-#   docker compose -f docker/docker-compose.https.yml up -d
+#   printf 'HEADROOM_PROXY_TOKEN=%s\nHEADROOM_DOMAIN=headroom.example.com\n' \
+#     "$(openssl rand -hex 32)" > headroom.env && chmod 600 headroom.env
+#   docker compose --env-file headroom.env -f docker/docker-compose.https.yml up -d
+#   docker compose --env-file headroom.env -f docker/docker-compose.https.yml down
 #
 # Clients use https://$HEADROOM_DOMAIN and send X-Headroom-Proxy-Token.
 #
@@ -41,6 +42,19 @@ services:
     expose: ["8787"]
     volumes:
       - headroom_workspace:/home/nonroot/.headroom
+    # The image probes /readyz, which also checks the default provider. Caddy
+    # only needs the process to be alive: compression runs locally, so a
+    # blocked provider must not keep HTTPS down. /livez has no upstream check.
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/livez', timeout=5)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
 
   caddy:
     image: caddy:2.10
