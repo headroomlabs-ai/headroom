@@ -413,6 +413,20 @@ fn level_severity(level: LogLevel) -> u8 {
     }
 }
 
+/// True when a `0` before an error keyword is a numeric identifier in a log
+/// prefix (`worker 0 ERROR`, `shard 0 FATAL`) rather than a count (`0 errors`,
+/// `passed, 0 failed`): the keyword is an explicit uppercase level token and
+/// the `0` follows a bare word with no trailing punctuation.
+fn is_numeric_id_before_level(words: &[&str], keyword_onward: &str) -> bool {
+    let is_level_token = ["ERROR", "FATAL", "CRITICAL"]
+        .iter()
+        .any(|kw| keyword_onward.starts_with(kw));
+    let owner = words.len().checked_sub(2).map_or("", |idx| words[idx]);
+    is_level_token
+        && words.last() == Some(&"0")
+        && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
 /// True when an error/fail keyword at `match_start` is immediately preceded by
 /// a standalone zero count ("0 failed", "(0 errors)") or benign negation
 /// ("no error", "without error"). Splits on whitespace so hyphenated
@@ -428,7 +442,7 @@ fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
     let last_token = words.last().copied().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     if cleaned == "0" || cleaned.eq_ignore_ascii_case("zero") {
-        return true;
+        return !is_numeric_id_before_level(&words, &line[match_start..]);
     }
     if cleaned.eq_ignore_ascii_case("no") || cleaned.eq_ignore_ascii_case("without") {
         // Cancel negation when immediately preceded by an expectation cue
@@ -3029,19 +3043,51 @@ mod tests {
     }
 
     #[test]
+    fn level_classifier_keeps_explicit_level_after_numeric_prefix_id() {
+        let lc = LevelClassifier::new();
+        for line in [
+            "worker 0 ERROR database connection lost",
+            "thread 0 ERROR panic in handler",
+            "shard 0 FATAL out of memory",
+        ] {
+            assert_eq!(lc.classify(line), LogLevel::Error, "{line}");
+        }
+        // Zero counts stay suppressed, including after a bare word.
+        assert_eq!(lc.classify("found 0 errors"), LogLevel::Unknown);
+        assert_eq!(
+            lc.classify("build finished with 0 failed"),
+            LogLevel::Unknown
+        );
+        assert_eq!(lc.classify("Summary: 0 ERROR"), LogLevel::Unknown);
+    }
+
+    #[test]
+    fn numeric_prefix_id_error_line_retained_when_only_error() {
+        let mut lines: Vec<String> = (0..80)
+            .map(|i| format!("worker {} INFO processed batch {i}", i % 4))
+            .collect();
+        lines.insert(40, "worker 0 ERROR database connection lost".into());
+        let (res, _) = cmp().compress(&lines.join("\n"), 1.0);
+        assert!(res
+            .compressed
+            .contains("worker 0 ERROR database connection lost"));
+        assert!(res.compressed.len() < lines.join("\n").len());
+    }
+
+    #[test]
     fn go_test_failed_run_scoped_per_package_and_does_not_displace_diagnostics() {
-        let mut lines = Vec::new();
-        // Package 1: TestCreate PASSES
-        lines.push("=== RUN   TestCreate".into());
-        lines.push("    api setup passed".into());
-        lines.push("--- PASS: TestCreate (0.01s)".into());
-        lines.push("ok  \tgithub.com/acme/api\t0.100s".into());
-        // Package 2: TestCreate FAILS
-        lines.push("=== RUN   TestCreate".into());
-        lines.push("    worker_test.go:42: expected status 201, got 500".into());
-        lines.push("--- FAIL: TestCreate (0.02s)".into());
-        lines.push("FAIL\tgithub.com/acme/worker\t0.200s".into());
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let refs = [
+            // Package 1: TestCreate PASSES
+            "=== RUN   TestCreate",
+            "    api setup passed",
+            "--- PASS: TestCreate (0.01s)",
+            "ok  \tgithub.com/acme/api\t0.100s",
+            // Package 2: TestCreate FAILS
+            "=== RUN   TestCreate",
+            "    worker_test.go:42: expected status 201, got 500",
+            "--- FAIL: TestCreate (0.02s)",
+            "FAIL\tgithub.com/acme/worker\t0.200s",
+        ];
         let failed = find_failed_go_run_indices(&refs);
         assert_eq!(failed.len(), 1);
         assert!(failed.contains(&4));
