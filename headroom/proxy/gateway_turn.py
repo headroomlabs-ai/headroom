@@ -1407,6 +1407,7 @@ def shape_gateway_body(
             shaper_enabled_for,
             steering_allowed_for,
         )
+        from headroom.proxy.output_steering import openai_chat_steering_target_index
 
         settings = OutputShaperSettings.from_env(
             enabled=shaper_enabled_for(config),
@@ -1437,10 +1438,7 @@ def shape_gateway_body(
                 # The injector mutates the target message dict in place; give
                 # it a private copy so the session snapshot stays pristine.
                 shallow = list(messages)
-                target_index = None
-                for index, message in enumerate(shallow):
-                    if isinstance(message, dict) and message.get("role") in ("system", "developer"):
-                        target_index = index
+                target_index = openai_chat_steering_target_index(shallow)
                 if target_index is not None:
                     shallow[target_index] = copy.deepcopy(shallow[target_index])
                 provider_body["messages"] = shallow
