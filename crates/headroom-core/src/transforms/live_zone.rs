@@ -112,7 +112,7 @@ use thiserror::Error;
 
 use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
 use super::content_detector::{detect_content_type, ContentType};
-use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
+use super::diff_compressor::{DiffCompressionResult, DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
 use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
@@ -1206,7 +1206,12 @@ fn compress_one_block(
         };
     }
 
-    match dispatch_compressor(content_text, content_type, request_started) {
+    match dispatch_compressor(
+        content_text,
+        content_type,
+        request_started,
+        ccr_store.is_some(),
+    ) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
             block_index,
@@ -1659,6 +1664,16 @@ fn maybe_inject_ccr_marker(
     (augmented, Some(hash))
 }
 
+/// True when the diff compressor advertised a retrieval hash although its
+/// line savings missed `min_compression_ratio_for_ccr` — i.e. the hash is
+/// there only because a lockfile was collapsed, and the omitted lines
+/// can be recovered only through retrieval.
+fn diff_needs_retrieval_below_threshold(result: &DiffCompressionResult) -> bool {
+    let threshold = DiffCompressorConfig::default().min_compression_ratio_for_ccr;
+    result.cache_key.is_some()
+        && (result.compressed_line_count as f64) >= (result.original_line_count as f64) * threshold
+}
+
 /// Per-block dispatch result — whether any compressor ran and what
 /// it produced.
 enum DispatchResult {
@@ -1698,6 +1713,7 @@ fn dispatch_compressor(
     text: &str,
     content_type: ContentType,
     request_started: Instant,
+    ccr_store_wired: bool,
 ) -> DispatchResult {
     if text.is_empty() {
         return DispatchResult::NoOp {
@@ -1764,7 +1780,13 @@ fn dispatch_compressor(
         }
         ContentType::GitDiff => {
             let result = diff_compressor().compress(text, EMPTY_QUERY);
-            if result.compressed == text {
+            // A collapsed lockfile forces a `Retrieve full diff: hash=…`
+            // marker even when line savings miss the CCR threshold. With
+            // no store nothing persists that hash, so the collapsed lines
+            // would be unrecoverable: keep the original instead.
+            if result.compressed == text
+                || (!ccr_store_wired && diff_needs_retrieval_below_threshold(&result))
+            {
                 return DispatchResult::NoOp {
                     content_type: content_type.as_str(),
                 };
