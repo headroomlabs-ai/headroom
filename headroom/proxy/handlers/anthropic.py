@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import copy
+import functools
 import json
 import logging
 import os
@@ -90,6 +91,7 @@ from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_thinking_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 from headroom.proxy.upstream_watchdog import is_watchdog_timeout
 from headroom.utils import format_exception_message
 
@@ -1705,6 +1707,21 @@ class AnthropicHandlerMixin:
             raw_model = body.get("model") or model_override or "unknown"
             model = (
                 sanitize_anthropic_model_id(raw_model) if isinstance(raw_model, str) else raw_model
+            )
+            from headroom.proxy.tenant_key import get_current_tenant_key
+            from headroom.proxy.turn_telemetry import begin_turn, first_message_conversation
+
+            begin_turn(
+                tags,
+                dialect="anthropic",
+                inbound=original_body_bytes,
+                model=model,
+                # Called by the read job, not here, on the client's bytes:
+                # trimming and injection below change `body`. The tenant is
+                # read now: it belongs to this request's context.
+                conversation=functools.partial(
+                    first_message_conversation, tenant=get_current_tenant_key()
+                ),
             )
             body_model = body.get("model")
             # Only inject model for LiteLLM-backed requests: native Vertex passthrough
@@ -4443,9 +4460,11 @@ class AnthropicHandlerMixin:
                             next_original_messages.append(copy.deepcopy(assistant_message))
                             next_forwarded_messages.append(copy.deepcopy(assistant_message))
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
@@ -5595,9 +5614,11 @@ class AnthropicHandlerMixin:
                         # tracker that only implements the freeze API, not the full
                         # PrefixCacheTracker surface.
                         if hasattr(prefix_tracker, "classify_cache_miss"):
-                            miss = prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cr_tokens,
-                                current_forwarded_messages=tracker_forwarded,
+                            miss = note_cache_attribution(
+                                prefix_tracker.classify_cache_miss(
+                                    cache_read_tokens=cr_tokens,
+                                    current_forwarded_messages=tracker_forwarded,
+                                )
                             )
                             from headroom.cache.ttl_observations import (
                                 record_cache_observation,
