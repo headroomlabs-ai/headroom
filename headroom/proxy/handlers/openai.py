@@ -2677,11 +2677,11 @@ class OpenAIHandlerMixin:
             for call_id, fn_name in function_name_by_call_id.items()
             if is_tool_excluded(fn_name, DEFAULT_VERBATIM_EXCLUDE_TOOLS)
         }
-        # A file read is protected from the lossless FOLD only — its bytes come
-        # back as the model's `Edit(old_string=…)` anchor, so a rewrite costs a
-        # missed edit. Deliberately NOT folded into verbatim_excluded_call_ids:
-        # that set also gates the Responses cross-turn dedup below, and dedup
-        # leaves the true bytes in context (see DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS).
+        # A file read is protected from the lossless FOLD — its bytes come back
+        # as the model's `Edit(old_string=…)` anchor, so a rewrite costs a
+        # missed edit — and from the cross-turn dedup below. Kept apart from
+        # verbatim_excluded_call_ids because that set also stops the age-based
+        # lossy fall-through (see DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS).
         byte_exact_call_ids: set[str] = {
             call_id
             for call_id, fn_name in function_name_by_call_id.items()
@@ -3151,7 +3151,9 @@ class OpenAIHandlerMixin:
                 updated_items,
                 self.OPENAI_RESPONSES_OUTPUT_TYPES,
                 tokenizer.count_text,
-                protected_call_ids=verbatim_excluded_call_ids | read_protected_call_ids,
+                protected_call_ids=(
+                    verbatim_excluded_call_ids | byte_exact_call_ids | read_protected_call_ids
+                ),
             )
             if dd_folded:
                 modified = True
