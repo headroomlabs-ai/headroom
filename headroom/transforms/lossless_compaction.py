@@ -165,9 +165,8 @@ _GIT_EXTENDED_HEADERS = (
     "similarity index ",
     "dissimilarity index ",
 )
-# The first line of each patch in ``git format-patch`` output. Its commit
-# message runs from there to the ``---`` line before the diffstat.
-_FORMAT_PATCH_FROM_RE = re.compile(r"^From [0-9a-f]{40}(?:[0-9a-f]{24})? Mon Sep 17 00:00:00 2001$")
+# The start of a text hunk, read from the lines after an ``index`` line.
+_DIFF_HUNK_START_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ")
 
 
 def strip_ansi(text: str) -> str:
@@ -548,30 +547,24 @@ def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
 def diff_strip_index(text: str) -> str:
     """Drop the ``index <sha>..<sha>`` line of each text file in a git diff (still applies).
 
-    Only a ``diff --git`` header's line goes. A binary file keeps its line,
-    which ``git apply`` needs, and a ``format-patch`` commit message keeps all
-    of its lines, an example header's included.
+    Only a ``diff --git`` header's line goes, and only where a text hunk follows
+    it. A binary file keeps its line, which ``git apply`` needs, and so does an
+    example header quoted in a commit message without a hunk.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
         return text
     out: list[str] = []
-    in_header = in_message = False
+    in_header = False
     for i, line in enumerate(lines):
-        if in_message:
-            in_message = line != "---"
-        elif _FORMAT_PATCH_FROM_RE.match(line):
-            in_message, in_header = True, False
-        elif line.startswith("diff --git "):
+        if line.startswith("diff --git "):
             in_header = True
         elif in_header:
-            if _DIFF_INDEX_RE.match(line):
-                in_header = False
-                following = lines[i + 1] if i + 1 < len(lines) else ""
-                if not following.startswith(("GIT binary patch", "Binary files ")):
-                    continue
-            elif not line.startswith(_GIT_EXTENDED_HEADERS):
-                in_header = False
+            in_header = line.startswith(_GIT_EXTENDED_HEADERS)
+            if _DIFF_INDEX_RE.match(line) and _DIFF_HUNK_START_RE.match(
+                "\n".join(lines[i + 1 : i + 4])
+            ):
+                continue
         out.append(line)
     return _join(out, had_trailing)
 

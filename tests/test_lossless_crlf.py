@@ -34,6 +34,11 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
+def _fixture(name: str, ending: Callable[[str], str]) -> str:
+    path = Path(__file__).parent / "fixtures" / name
+    return ending(path.read_text(encoding="utf-8").replace("\r\n", "\n"))
+
+
 LISTING = "".join(f"crates/headroom-core/src/pkg{i // 20}/mod_{i}.rs\n" for i in range(100))
 WINDOWS_LISTING = "".join(f"src\\pkg{i // 20}\\mod_{i}.py\n" for i in range(100))
 GREP = "".join(f"src/app/views.py:{i}:    render(request, 'page_{i}.html')\n" for i in range(60))
@@ -180,12 +185,13 @@ FORMAT_PATCH = (
     "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
 )
 # ``git log -p --reverse --format=%B``: a pure rename, whose header has no index
-# line, then a commit whose message quotes an index line and the file lines.
+# line, then a commit whose message quotes an index line, the file lines and a
+# hunk line, but no ``diff --git`` line.
 LOG_PATCH = (
     "Rename a to b\n\n\n"
     "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n"
     "Explain the header\n\nThe old patch read\n"
-    "index 0123abc..def4567 100644\n--- a/example\n+++ b/example\n\n\n"
+    "index 0123abc..def4567 100644\n--- a/example\n+++ b/example\n@@ -1 +1 @@\n\n\n"
     "diff --git a/b.txt b/b.txt\nindex 814f4a4..879de50 100644\n--- a/b.txt\n+++ b/b.txt\n"
     "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
 )
@@ -218,8 +224,7 @@ def test_binary_only_diff_passes_the_router_whole(ending: Callable[[str], str]) 
     # Real ``git diff --binary`` of one image, over the diff compressor's 50-line
     # floor. It keeps its index line, so no lossless fold shrinks it, and the
     # diff compressor would drop its payload and its index line.
-    path = Path(__file__).parent / "fixtures" / "git_diff_binary_only.patch"
-    patch = ending(path.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    patch = _fixture("git_diff_binary_only.patch", ending)
     # The same for ``git diff --full-index`` of twenty binary files.
     listed = ending(
         "".join(
@@ -235,6 +240,41 @@ def test_binary_only_diff_passes_the_router_whole(ending: Callable[[str], str]) 
         assert diff.count("\n") >= 50
         assert compact_lossless(diff, "diff") == diff
         assert router.compress(diff).compressed == diff
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_short_binary_diff_keeps_its_long_paths(ending: Callable[[str], str]) -> None:
+    # Real ``git diff --full-index`` of three binary assets at 191-character paths:
+    # nine lines, under the diff compressor's floor, six of them long enough for
+    # dense-line elision to cut.
+    diff = _fixture("git_diff_binary_long_paths.patch", ending)
+
+    result = ContentRouter(ContentRouterConfig(enable_kompress=False)).compress(diff)
+
+    assert result.compressed == diff
+
+
+@pytest.mark.parametrize("name", ["git_format_patch_no_stat.patch", "git_format_patch_stat.patch"])
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_format_patch_stays_lossless_through_the_router(
+    name: str, ending: Callable[[str], str]
+) -> None:
+    # Real ``git format-patch -2`` series: twelve edits to one file, then a commit
+    # that adds a file and whose message quotes a diff header. With ``--no-stat``
+    # no ``---`` line ends either message; with the stat, the second message also
+    # has a ``---`` rule line before the quote. Only the real headers' index lines
+    # go; were nothing folded, the diff compressor's ten-hunk cap would drop two
+    # of the edits.
+    patch = _fixture(name, ending)
+    real_index = ("index f7e1f36..7ce239b 100644", "index 0000000..879de50")
+    folded = "".join(
+        line for line in patch.splitlines(keepends=True) if not line.startswith(real_index)
+    )
+
+    assert patch.count("\n@@ ") == 13
+    assert compact_lossless(patch, "diff") == folded
+    result = ContentRouter(ContentRouterConfig(enable_kompress=False)).compress(patch)
+    assert result.compressed == folded
 
 
 def test_crlf_fold_that_does_not_shrink_returns_the_original() -> None:

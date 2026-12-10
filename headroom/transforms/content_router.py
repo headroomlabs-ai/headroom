@@ -5303,13 +5303,15 @@ class ContentRouter(Transform):
                         decision_reason = "config_compressor"
 
             elif strategy == CompressionStrategy.DIFF:
-                compressor = self._get_diff_compressor()
-                if compressor and _GIT_BINARY_FILE_RE.search(content):
+                if _GIT_BINARY_FILE_RE.search(content):
                     # The diff compressor keeps no GIT binary patch payload, nor
-                    # the index line git apply needs for a binary file, so a
+                    # the index line git apply needs for a binary file, and the
+                    # dense-line fallback would cut its long path lines, so a
                     # diff with a binary file passes through as it is.
-                    decision_reason = "diff_with_binary_file"
-                elif compressor:
+                    strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
+                    return content, original_tokens, strategy_chain, True
+                compressor = self._get_diff_compressor()
+                if compressor:
                     compressor_name = type(compressor).__name__
                     result = compressor.compress(content, context=context)
                     compressed, compressed_tokens = (
