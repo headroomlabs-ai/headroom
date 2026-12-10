@@ -557,6 +557,23 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
+    @pytest.mark.parametrize(
+        ("short", "longer", "quoted"),
+        [
+            ("python app", "python app.py --debug", "python app.py"),
+            ("pytest tests", "pytest tests/unit -x", "pytest tests/unit"),
+            ("npm test", "npm run test:watch", "npm test:watch"),
+        ],
+        ids=["file-extension", "child-path", "script-suffix"],
+    )
+    def test_command_continuing_into_a_path_or_suffix_is_not_spelled_out(
+        self, short, longer, quoted
+    ):
+        loops = self._loops_by_command((short, "/repo/api", 400), (longer, "/repo/web", 4000))
+        rec = self._rec(f"Never run `{quoted}` in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
     def test_non_shell_loop_named_by_all_its_words_is_a_complete_match(self):
         calls = [
             ToolCall(

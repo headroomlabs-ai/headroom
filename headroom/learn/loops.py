@@ -377,7 +377,9 @@ def _signature_tokens(signature: str) -> set[str]:
 # A directory name ends where no word character follows, nor a dot that starts
 # an extension (``app.py`` is a file, ``app.`` ends a sentence).
 _NAME_END = r"(?![\w-]|\.[\w-])"
-_WORD_END = r"(?![\w-])"
+# A quoted command ends where its last word does not run on into an extension,
+# a child path or a script suffix (``app.py``, ``tests/unit``, ``test:watch``).
+_COMMAND_END = r"(?![\w-]|[.:][\w-]|[/\\][\w.-])"
 
 
 def _mentions(needle: str, text: str) -> bool:
@@ -428,7 +430,7 @@ def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[
         ):
             needle = _canonical_text(form)
             if needle:
-                end = "" if cut else _WORD_END
+                end = "" if cut else _COMMAND_END
                 pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
                 found = [m.span() for m in re.finditer(pattern, canonical)]
                 spans.setdefault(lp.signature, []).extend(found)
