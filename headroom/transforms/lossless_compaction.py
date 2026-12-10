@@ -165,8 +165,10 @@ _GIT_EXTENDED_HEADERS = (
     "similarity index ",
     "dissimilarity index ",
 )
-# The start of a text hunk, read from the lines after an ``index`` line.
-_DIFF_HUNK_START_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ ")
+# What follows a text file's ``index`` line: its first hunk, or for an empty
+# file added or deleted, no body, so the next file's header, the ``-- ``
+# signature line that ends a format-patch patch, or the end of the text.
+_DIFF_TEXT_BODY_RE = re.compile(r"(?:--- [^\n]*\n\+\+\+ [^\n]*\n)?@@ |diff --git |-- (?:\n|$)")
 
 
 def strip_ansi(text: str) -> str:
@@ -547,9 +549,10 @@ def search_dir_unheading(text: str, *, backslash: bool = False) -> str:
 def diff_strip_index(text: str) -> str:
     """Drop the ``index <sha>..<sha>`` line of each text file in a git diff (still applies).
 
-    Only a ``diff --git`` header's line goes, and only where a text hunk follows
-    it. A binary file keeps its line, which ``git apply`` needs, and so does an
-    example header quoted in a commit message without a hunk.
+    Only a ``diff --git`` header's line goes, and only where a text hunk or no
+    body at all (an empty file added or deleted) follows it. A binary file keeps
+    its line, which ``git apply`` needs, and so does an example header quoted in
+    a commit message, which is followed by message text.
     """
     lines, had_trailing = _split_keep_trailing(text)
     if not lines:
@@ -561,8 +564,8 @@ def diff_strip_index(text: str) -> str:
             in_header = True
         elif in_header:
             in_header = line.startswith(_GIT_EXTENDED_HEADERS)
-            if _DIFF_INDEX_RE.match(line) and _DIFF_HUNK_START_RE.match(
-                "\n".join(lines[i + 1 : i + 4])
+            if _DIFF_INDEX_RE.match(line) and (
+                i + 1 == len(lines) or _DIFF_TEXT_BODY_RE.match("\n".join(lines[i + 1 : i + 4]))
             ):
                 continue
         out.append(line)

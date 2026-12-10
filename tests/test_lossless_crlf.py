@@ -9,6 +9,7 @@ path-listing and diff folds from matching any line.
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -275,6 +276,70 @@ def test_format_patch_stays_lossless_through_the_router(
     assert compact_lossless(patch, "diff") == folded
     result = ContentRouter(ContentRouterConfig(enable_kompress=False)).compress(patch)
     assert result.compressed == folded
+
+
+@pytest.mark.parametrize(
+    ("change", "ids"), [("new", "0000000..e69de29"), ("deleted", "e69de29..0000000")]
+)
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_empty_file_diff_stays_lossless_through_the_router(
+    change: str, ids: str, ending: Callable[[str], str], tmp_path: Path
+) -> None:
+    # ``git diff --cached`` after adding (or deleting) 21 empty files, byte for
+    # byte: an index line and no hunk for each. Its 63 lines are over the diff
+    # compressor's 50-line floor and its 21 files over its 20-file cap.
+    paths = sorted(f"pkg{i}/__init__.py" for i in range(1, 22))
+    diff = ending(
+        "".join(f"diff --git a/{p} b/{p}\n{change} file mode 100644\nindex {ids}\n" for p in paths)
+    )
+    folded = "".join(
+        line for line in diff.splitlines(keepends=True) if not line.startswith("index ")
+    )
+
+    assert compact_lossless(diff, "diff") == folded
+    result = ContentRouter(ContentRouterConfig(enable_kompress=False)).compress(diff)
+    assert result.compressed == folded
+
+    # git apply still adds (or deletes) every file from the routed diff.
+    git = [
+        "git",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+    ]
+    subprocess.run([*git, "init", "-q"], cwd=tmp_path, check=True)
+    if change == "deleted":
+        for p in paths:
+            (tmp_path / p).parent.mkdir()
+            (tmp_path / p).touch()
+        subprocess.run([*git, "add", "."], cwd=tmp_path, check=True)
+    patch = _lf(result.compressed).encode()
+    subprocess.run([*git, "apply", "--index"], cwd=tmp_path, check=True, input=patch)
+    listed = subprocess.run(
+        [*git, "ls-files"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.split()
+    assert listed == ([] if change == "deleted" else paths)
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_empty_file_before_the_format_patch_signature_drops_its_index_line(
+    ending: Callable[[str], str],
+) -> None:
+    # Real ``git format-patch -1 --stdout`` of a commit that adds an empty file:
+    # the ``-- `` signature line follows its index line.
+    patch = ending(
+        "From 3102fdb4ef57ad942bdd79e18c79bf50ca2ad63c Mon Sep 17 00:00:00 2001\n"
+        "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH] Add an empty file\n\n"
+        "---\n empty.txt | 0\n 1 file changed, 0 insertions(+), 0 deletions(-)\n"
+        " create mode 100644 empty.txt\n\n"
+        "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n"
+        "-- \n2.55.0.windows.2\n\n"
+    )
+
+    assert compact_lossless(patch, "diff") == patch.replace(ending("index 0000000..e69de29\n"), "")
 
 
 def test_crlf_fold_that_does_not_shrink_returns_the_original() -> None:
