@@ -498,6 +498,30 @@ def test_refresh_keeps_headroom_deepseek_off_peak_rates(monkeypatch, isolated_ca
         assert litellm.model_cost[key]["input_cost_per_token"] == ours["input_cost_per_token"]
 
 
+def test_deepseek_off_peak_rates_survive_a_litellm_reload_after_a_refresh(
+    monkeypatch, isolated_catalog
+):
+    """litellm >= 1.113 swaps in its own table later; it must replay our DeepSeek rows."""
+    from litellm import utils as litellm_utils
+
+    reapply = getattr(litellm_utils, "reapply_runtime_model_cost_registrations", None)
+    if not callable(reapply):
+        pytest.skip("this litellm does not replay registrations over a reloaded table")
+    model, ours = next(iter(_DEEPSEEK_V4_PRICING.items()))
+    keys = (model, f"deepseek/{model}")
+    peak = dict(litellm.model_cost)
+    for key in keys:
+        peak[key] = {**peak.get(key, {}), "input_cost_per_token": 1.0}
+    _serve(monkeypatch, peak)
+    live_prices.refresh_litellm_prices()
+
+    litellm.model_cost = dict(peak)  # LiteLLM's background reload adopts its table
+    reapply()
+
+    for key in keys:
+        assert litellm.model_cost[key]["input_cost_per_token"] == ours["input_cost_per_token"]
+
+
 def test_refresh_drops_a_rate_upstream_retired(monkeypatch, isolated_catalog):
     retired = "input_cost_per_token_above_200k_tokens"
     litellm.model_cost[NEW_MODEL] = {**NEW_ROW, retired: 8e-06}
