@@ -250,6 +250,33 @@ _PREFIXED_SOURCES = {"MiniMax-M3": "minimax/MiniMax-M3"}
 _mirrored_bare_rows: set[str] = set()
 
 
+def _register_litellm_rows(rows: dict[str, dict[str, Any]]) -> None:
+    """Register pricing overrides with LiteLLM so they survive cost-map reloads.
+
+    litellm >= 1.113 loads the bundled cost map at import time and replaces
+    ``litellm.model_cost`` asynchronously once its background fetch of the
+    remote catalog completes. Direct dict assignments to ``litellm.model_cost``
+    are wiped out by that swap, whereas ``litellm.register_model()`` (default
+    ``persist_across_reloads=True``) records the overrides so litellm replays
+    them on top of every newly adopted map.
+
+    Falls back to direct dict assignment when ``litellm`` is a test double
+    without ``register_model``.
+    """
+    register = getattr(litellm, "register_model", None)
+    if callable(register):
+        register(rows)
+        for key, pricing in rows.items():
+            if key not in litellm.model_cost:
+                litellm.model_cost[key] = dict(pricing)
+        return
+    for key, pricing in rows.items():
+        litellm.model_cost[key] = {
+            **litellm.model_cost.get(key, {}),
+            **pricing,
+        }
+
+
 def _register_minimax_pricing() -> None:
     """Pre-register MiniMax-M3 in litellm.model_cost from `minimax/MiniMax-M3`.
 
@@ -268,6 +295,10 @@ def _register_minimax_pricing() -> None:
         return
     for bare, source in _PREFIXED_SOURCES.items():
         if source in litellm.model_cost and bare not in litellm.model_cost:
+            # Intentionally not register_model: a persistent registration would
+            # pin this snapshot over every LiteLLM cost-map reload, masking a
+            # refreshed prefixed price. A reload drops the bare row instead and
+            # lookups fall through to the prefixed one.
             litellm.model_cost[bare] = dict(litellm.model_cost[source])
             _mirrored_bare_rows.add(bare)
 
@@ -544,22 +575,24 @@ _DEEPSEEK_V4_PRICING: dict[str, dict[str, float | str | int]] = {
 
 
 def _inject_deepseek_pricing() -> None:
-    """Write DeepSeek off-peak flat rows into litellm's ``model_cost``.
+    """Register DeepSeek off-peak flat rows into litellm's ``model_cost``.
 
     Upstream litellm may already define some of these ids - at the vendor's peak
-    rate - so every key is assigned rather than skipped, which keeps the flat
-    figure identical across litellm versions. Both bare and provider-prefixed
-    keys are written because ``resolve_litellm_model()`` resolves DeepSeek ids
-    through its ``deepseek/`` prefix rule.
+    rate - so every key is registered rather than skipped, which keeps the flat
+    figure identical across litellm versions and across asynchronous cost-map
+    reloads. Both bare and provider-prefixed keys are written because
+    ``resolve_litellm_model()`` resolves DeepSeek ids through its ``deepseek/``
+    prefix rule.
 
     Each row is merged over whatever upstream holds for that key: our cost and
     cap fields win by construction, while unrelated upstream metadata (capability
-    flags, fields we do not set) survives. The ``**`` merge builds a fresh dict,
-    so the injected rows stay independent of ``_DEEPSEEK_V4_PRICING``.
+    flags, fields we do not set) survives. Fresh dicts are passed so the
+    injected rows stay independent of ``_DEEPSEEK_V4_PRICING``.
     """
     if not LITELLM_AVAILABLE:
         return
-    litellm.model_cost.update(deepseek_rows(litellm.model_cost))
+    # Our fields only, so LiteLLM's replay after a reload keeps upstream metadata.
+    _register_litellm_rows(deepseek_rows({}))
 
 
 def deepseek_rows(model_cost: dict[str, Any]) -> dict[str, dict[str, Any]]:
