@@ -122,7 +122,7 @@ impl TextCrusher {
         let cfg = &self.config;
         let ratio = target_ratio.unwrap_or(cfg.target_ratio).clamp(0.05, 1.0);
 
-        let segments = split_segments(content);
+        let (segments, owners) = split_segments(content);
         if segments.len() < cfg.min_segments_for_crush {
             return Self::passthrough(content, segments.len());
         }
@@ -205,6 +205,19 @@ impl TextCrusher {
             kept_chars += segments[i].len();
         }
 
+        // A fence nested in a list item is only valid Markdown next to its list
+        // marker (its indentation is relative to the marker's content column),
+        // so keeping the fence forces its marker segment. Owners always precede
+        // their dependents, so a reverse pass also resolves chains.
+        for i in (0..n).rev() {
+            if let Some(owner) = owners[i].filter(|_| kept[i]) {
+                if !kept[owner] {
+                    kept[owner] = true;
+                    kept_count += 1;
+                }
+            }
+        }
+
         if kept_count == 0 {
             return Self::passthrough(content, n);
         }
@@ -232,12 +245,15 @@ impl TextCrusher {
 }
 
 /// Sentence/line segmentation, dispatched on content: ICU for CJK-bearing text,
-/// the original ASCII splitter otherwise (byte-identical to before).
-fn split_segments(text: &str) -> Vec<String> {
+/// the original ASCII splitter otherwise (byte-identical to before). The second
+/// vector holds, per segment, the index of a segment it cannot be kept without.
+fn split_segments(text: &str) -> (Vec<String>, Vec<Option<usize>>) {
     if text.chars().any(is_cjk) {
-        split_segments_icu(text)
+        let segs = split_segments_icu(text);
+        let owners = vec![None; segs.len()];
+        (segs, owners)
     } else {
-        split_segments_ascii(text)
+        split_segments_ascii_with_owners(text)
     }
 }
 
@@ -380,11 +396,13 @@ fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
                     }
                 }
                 if let Some(close) = close_byte {
+                    // After the parenthetical, an uppercase word starts a new
+                    // sentence ("Restart ...", "SSH into ...") unless it is an
+                    // ALL-CAPS conjunction continuing this one ("OR fall back").
                     let after_paren = rest_after_ws[close + 1..].trim_start();
-                    let mut chars = after_paren.chars();
-                    let starts_title_case = chars.next().is_some_and(|c| c.is_uppercase())
-                        && chars.next().is_some_and(|c| c.is_lowercase());
-                    !starts_title_case
+                    let next_word = after_paren.split_whitespace().next().unwrap_or("");
+                    let starts_upper = next_word.chars().next().is_some_and(|c| c.is_uppercase());
+                    !starts_upper || matches!(next_word, "OR" | "AND" | "NOR" | "BUT")
                 } else {
                     true
                 }
@@ -414,33 +432,73 @@ fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
 /// ASCII path: keeps Markdown fenced code blocks (` ``` ... ``` `) atomic so
 /// fences are never left unbalanced, splits other lines on `.`/`!`/`?` +
 /// whitespace while guarding against abbreviations and numbered lists.
+#[cfg(test)]
 fn split_segments_ascii(text: &str) -> Vec<String> {
-    let mut segs = Vec::new();
-    let mut open_fence: Option<(usize, usize)> = None; // (backtick_len, container_indent)
+    split_segments_ascii_with_owners(text).0
+}
+
+/// [`split_segments_ascii`] plus, per segment, the index of the list-marker
+/// segment a list-nested fence depends on (see [`TextCrusher::compress`]).
+fn split_segments_ascii_with_owners(text: &str) -> (Vec<String>, Vec<Option<usize>>) {
+    let mut segs: Vec<String> = Vec::new();
+    let mut owners: Vec<Option<usize>> = Vec::new();
+    // (backtick_len, container_indent, owning list-marker segment)
+    let mut open_fence: Option<(usize, usize, Option<usize>)> = None;
     let mut fence_buf: Vec<&str> = Vec::new();
     let mut list_indent: usize = 0;
+    let mut list_marker_seg: Option<usize> = None;
 
     for line in text.split('\n') {
         let trimmed = line.trim();
-        if let Some((open_len, container_indent)) = open_fence {
-            fence_buf.push(line);
-            if is_closing_backtick_fence(line, open_len, container_indent) {
-                segs.push(fence_buf.join("\n"));
-                fence_buf.clear();
-                open_fence = None;
+        let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if let Some((open_len, container_indent, owner)) = open_fence {
+            // A nonblank line indented less than the list content column ends
+            // the list item, which closes its fence (CommonMark); flush the
+            // fence and reprocess the line outside the list.
+            let exits_list =
+                container_indent > 0 && !trimmed.is_empty() && lead_spaces < container_indent;
+            if !exits_list {
+                fence_buf.push(line);
+                if is_closing_backtick_fence(line, open_len, container_indent) {
+                    segs.push(fence_buf.join("\n"));
+                    owners.push(owner);
+                    fence_buf.clear();
+                    open_fence = None;
+                }
+                continue;
             }
-            continue;
+            while fence_buf.last().is_some_and(|l| l.trim().is_empty()) {
+                fence_buf.pop();
+            }
+            segs.push(fence_buf.join("\n"));
+            owners.push(owner);
+            fence_buf.clear();
+            open_fence = None;
         }
         if !trimmed.is_empty() {
-            let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
             if let Some(content_col) = list_item_content_indent(line) {
                 list_indent = content_col;
+                list_marker_seg = Some(segs.len());
+                // A fence may open right after the marker ("- ```sh"); the
+                // marker line then travels inside the fence segment.
+                if let Some(ticks) = opening_backtick_fence_len(&line[content_col..], 0) {
+                    open_fence = Some((ticks, content_col, None));
+                    fence_buf.clear();
+                    fence_buf.push(line);
+                    continue;
+                }
             } else if lead_spaces < list_indent {
                 list_indent = 0;
+                list_marker_seg = None;
             }
         }
         if let Some(ticks) = opening_backtick_fence_len(line, list_indent) {
-            open_fence = Some((ticks, list_indent));
+            let owner = if list_indent > 0 {
+                list_marker_seg
+            } else {
+                None
+            };
+            open_fence = Some((ticks, list_indent, owner));
             fence_buf.clear();
             fence_buf.push(line);
             continue;
@@ -451,6 +509,7 @@ fn split_segments_ascii(text: &str) -> Vec<String> {
         // Keep valid ATX Markdown headings and pipe table rows intact.
         if is_atx_heading(trimmed) || (trimmed.starts_with('|') && trimmed.ends_with('|')) {
             segs.push(trimmed.to_string());
+            owners.push(None);
             continue;
         }
         let mut cur = String::new();
@@ -462,6 +521,7 @@ fn split_segments_ascii(text: &str) -> Vec<String> {
                     let s = cur.trim();
                     if !s.is_empty() {
                         segs.push(s.to_string());
+                        owners.push(None);
                     }
                     cur.clear();
                     prev_term = false;
@@ -474,12 +534,14 @@ fn split_segments_ascii(text: &str) -> Vec<String> {
         let s = cur.trim();
         if !s.is_empty() {
             segs.push(s.to_string());
+            owners.push(None);
         }
     }
-    if open_fence.is_some() && !fence_buf.is_empty() {
+    if let Some((_, _, owner)) = open_fence.filter(|_| !fence_buf.is_empty()) {
         segs.push(fence_buf.join("\n"));
+        owners.push(owner);
     }
-    segs
+    (segs, owners)
 }
 
 /// CJK path: ICU/UAX#29 sentence boundaries per line, then the length fallback.
@@ -753,7 +815,7 @@ mod tests {
     #[test]
     fn cjk_splits_on_full_width_terminators() {
         let zh = "今天天气很好。我们去公园散步。然后回家吃饭。下午还要开会。晚上看电影。";
-        let segs = split_segments(zh);
+        let segs = split_segments(zh).0;
         assert!(
             segs.len() >= 4,
             "expected multiple CJK sentences, got {segs:?}"
@@ -770,7 +832,7 @@ mod tests {
                   以最小化误差从而提升准确率这是一段很长的没有任何标点的中文用来测试兜底\
                   切分是否生效以及能否产生多个段落供后续打分与去重使用确保不会整段透传";
         assert!(
-            split_segments(zh).len() >= 2,
+            split_segments(zh).0.len() >= 2,
             "terminator-sparse CJK must still split into multiple segments"
         );
     }
@@ -837,7 +899,10 @@ mod tests {
             tokens(ko).len() >= 4,
             "Korean must yield multiple tokens via ICU"
         );
-        assert!(split_segments(ko).len() >= 2, "Korean sentences must split");
+        assert!(
+            split_segments(ko).0.len() >= 2,
+            "Korean sentences must split"
+        );
     }
 
     #[test]
@@ -851,7 +916,7 @@ mod tests {
             "Japanese must split into multiple ICU tokens"
         );
         assert!(
-            split_segments(ja).len() >= 2,
+            split_segments(ja).0.len() >= 2,
             "Japanese sentences must split on 。"
         );
     }
@@ -946,6 +1011,10 @@ Final sentence summarizing throughput and safety guarantees.\n";
         let labeled =
             split_segments_ascii("Install grep, sed, etc. (optional) Restart the service.");
         assert_eq!(labeled.len(), 2);
+        assert_eq!(
+            split_segments_ascii("Install grep, sed, etc. (optional) SSH into the server."),
+            vec!["Install grep, sed, etc.", "(optional) SSH into the server."]
+        );
 
         // Indented 4-space backticks inside a top-level fence are literal code, not a closer.
         let indented_closer = "```text\n    ```\n```\nThe service accepts local requests.";
@@ -967,6 +1036,69 @@ Final sentence summarizing throughput and safety guarantees.\n";
         assert_eq!(
             split_segments_ascii("Acme Inc. announced the deal.").len(),
             1
+        );
+    }
+
+    const LIST_EXIT: &str =
+        "- Example\n\n    ```sh\n    echo inner\n\n```\necho outer\n```\n\nFollowing paragraph.";
+
+    #[test]
+    fn outdented_top_level_fence_ends_list_fence() {
+        assert_eq!(
+            split_segments_ascii(LIST_EXIT),
+            vec![
+                "- Example",
+                "    ```sh\n    echo inner",
+                "```\necho outer\n```",
+                "Following paragraph.",
+            ]
+        );
+        let with_info = LIST_EXIT.replacen("```\necho outer", "```python\necho outer", 1);
+        assert_eq!(
+            split_segments_ascii(&with_info),
+            vec![
+                "- Example",
+                "    ```sh\n    echo inner",
+                "```python\necho outer\n```",
+                "Following paragraph.",
+            ]
+        );
+    }
+
+    #[test]
+    fn fence_opening_on_list_marker_line_is_atomic() {
+        assert_eq!(
+            split_segments_ascii("- ```sh\n  echo example\n    ```\n\nFollowing paragraph."),
+            vec!["- ```sh\n  echo example\n    ```", "Following paragraph."]
+        );
+        assert_eq!(
+            split_segments_ascii("1. ```\n   echo example\n   ```\nFollowing paragraph."),
+            vec!["1. ```\n   echo example\n   ```", "Following paragraph."]
+        );
+    }
+
+    #[test]
+    fn kept_list_fence_keeps_its_marker() {
+        let content = format!(
+            "{}\n- Example\n  ```sh\n  deploy_widget --fast\n    ```\n\nThe deploy_widget command finishes the rollout safely.",
+            doc(20)
+        );
+        let r = TextCrusher::default().compress(&content, "deploy_widget rollout", Some(0.3));
+        assert!(
+            r.compressed.contains("deploy_widget --fast"),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed
+                .contains("The deploy_widget command finishes the rollout safely."),
+            "{}",
+            r.compressed
+        );
+        assert!(
+            r.compressed.contains("- Example\n  ```sh"),
+            "fence kept without its list marker:\n{}",
+            r.compressed
         );
     }
 }
