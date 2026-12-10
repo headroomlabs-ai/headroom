@@ -399,6 +399,55 @@ def _loop_commands(lp: LoopPattern) -> tuple[str, str]:
     return lp.signature.partition("::")[2], " ".join(sample.split()).lower()
 
 
+def _canonical_text(text: str) -> str:
+    """*text* normalized the way :func:`_canonical_signature` normalizes a
+    shell command, so a quoted ``head -n 50 logs`` reads ``head logs``."""
+    return " ".join(_INT_RE.sub("N", _PAGINATION_RE.sub(" ", text)).split()).lower()
+
+
+def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[str]) -> set[str]:
+    """Signatures among *matches* whose whole command rule *text* spells out.
+
+    A shell command is spelled out when it, or a variant sharing its
+    signature, appears as one phrase, so prose words that merely cover its
+    tokens ("run ... per build") do not spell out ``npm run build``. A
+    command stored cut at the signature limit matches as a prefix. A command
+    found only inside a longer spelled-out one (``npm test`` within ``npm
+    test --watch``) is not spelled out. Other tools' inputs have no word
+    order, so all of their signature's tokens appearing (*all_tokens*) counts.
+    """
+    canonical = _canonical_text(text)
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for lp in matches:
+        if not lp.signature.startswith(("bash::", "shell::")):
+            continue
+        body, sample = _loop_commands(lp)
+        for form, cut in (
+            (body, len(body) >= _SIGNATURE_MATCH_LIMIT),
+            (sample, lp.sample_input.endswith("...")),
+        ):
+            needle = _canonical_text(form)
+            if needle:
+                end = "" if cut else _WORD_END
+                pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
+                found = [m.span() for m in re.finditer(pattern, canonical)]
+                spans.setdefault(lp.signature, []).extend(found)
+
+    def inside_longer(span: tuple[int, int], sig: str) -> bool:
+        start, end = span
+        return any(
+            s <= start and end <= e and e - s > end - start
+            for other, found in spans.items()
+            if other != sig
+            for s, e in found
+        )
+
+    shell = {
+        sig for sig, found in spans.items() if any(not inside_longer(span, sig) for span in found)
+    }
+    return shell | all_tokens
+
+
 def _directory_match(text: str, cwd: str, commands: tuple[str, ...]) -> int:
     """How specifically rule *text* names *cwd*, most specific highest.
 
@@ -451,8 +500,8 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
     for rec in recommendations:
         text = f"{rec.section} {rec.content}"
         haystack = text.lower()
-        collapsed = " ".join(haystack.split())  # commands are whitespace-collapsed too
         matches: list[LoopPattern] = []
+        all_tokens: set[str] = set()
         for lp in loops:
             sig_tokens = _signature_tokens(lp.signature)
             if not sig_tokens:
@@ -462,34 +511,19 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
             # we don't over-credit a generic rule.
             if overlap >= max(1, (len(sig_tokens) + 1) // 2):
                 matches.append(lp)
-        # Loops sharing a signature are variants of one command (pagination,
-        # integers), so each is matched and masked with every variant's rendering.
-        variants: dict[str, set[str]] = {}
-        cut: set[str] = set()  # stored prefixes of a longer command
-        for lp in matches:
-            body, sample = _loop_commands(lp)
-            variants.setdefault(lp.signature, set()).update((body, sample))
-            if len(body) >= _SIGNATURE_MATCH_LIMIT:
-                cut.add(body)
-            if lp.sample_input.endswith("..."):
-                cut.add(sample)
+                if overlap == len(sig_tokens) and not lp.signature.startswith(
+                    ("bash::", "shell::")
+                ):
+                    all_tokens.add(lp.signature)
         # A rule that spells out a loop's whole command is about that command,
         # not about a sibling sharing one word (``npm test`` vs ``npm install``).
-        # Spelled out means contiguous: prose words alone ("run ... per build")
-        # do not spell out ``npm run build``.
-        complete = {
-            sig
-            for sig, forms in variants.items()
-            if any(
-                form
-                and re.search(
-                    rf"(?<![\w-]){re.escape(form)}{'' if form in cut else _WORD_END}",
-                    collapsed,
-                )
-                for form in forms
-            )
-        }
+        complete = _complete_signatures(text, matches, all_tokens)
         matches = [lp for lp in matches if lp.signature in complete] or matches
+        # Loops sharing a signature are variants of one command (pagination,
+        # integers), so each is masked with every variant's rendering.
+        variants: dict[str, set[str]] = {}
+        for lp in matches:
+            variants.setdefault(lp.signature, set()).update(_loop_commands(lp))
         masks = {
             sig: tuple(sorted(forms, key=len, reverse=True)) for sig, forms in variants.items()
         }

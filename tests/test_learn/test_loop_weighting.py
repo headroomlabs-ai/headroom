@@ -536,6 +536,46 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
+    def test_command_with_another_integer_still_matches_completely(self):
+        # The signature drops "-n 20"; the rule quotes the command with -n 50.
+        loops = self._loops_by_command(
+            ("head -n 20 logs", "/repo/web", 400),
+            ("tail -f logs", "/repo/api", 4000),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `head -n 50 logs` only once in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_command_extending_a_shorter_loop_is_credited_to_the_longer_one(self):
+        loops = self._loops_by_command(
+            ("npm test --watch", "/repo/web", 400),
+            ("npm test", "/repo/api", 4000),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Never run `npm test --watch` in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_non_shell_loop_named_by_all_its_words_is_a_complete_match(self):
+        calls = [
+            ToolCall(
+                name="Grep",
+                tool_call_id=f"{path}-{i}",
+                input_data={"pattern": "TODO", "path": path},
+                output="o" * size,
+                is_error=False,
+                msg_index=n * 10 + i,
+            )
+            for n, (path, size) in enumerate([("src", 400), ("tests", 4000)])
+            for i in range(3)
+        ]
+        loops = detect_loops([SessionData(session_id="s1", tool_calls=calls)])
+        src = next(lp for lp in loops if "src" in lp.signature)
+        rec = self._rec("Search for `TODO` in src only once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == src.wasted_tokens
+
     def test_command_wrapped_across_lines_is_still_masked(self):
         loops = self._two_dir_loops("make test", "/a/test", "/a/docs")
         rec = self._rec("Run make\ntest   once per session.")
