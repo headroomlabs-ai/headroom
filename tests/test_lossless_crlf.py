@@ -9,11 +9,19 @@ path-listing and diff folds from matching any line.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import pytest
+
+from headroom.exceptions import CompressionError
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 from headroom.transforms.lossless_compaction import (
     compact_lossless,
+    expand_runs,
     path_unheading,
+    search_dir_unheading,
     search_unheading,
+    unfold_repeated_blocks,
 )
 
 
@@ -54,7 +62,7 @@ def test_crlf_path_listing_folds_like_its_lf_form() -> None:
 
     assert out == _crlf(compact_lossless(LISTING, "paths"))
     assert len(out) < len(crlf) * 0.7
-    assert _crlf(path_unheading(_lf(out), len(LISTING))) == crlf
+    assert path_unheading(out, len(crlf)) == crlf
 
 
 def test_crlf_listing_without_a_final_newline_round_trips() -> None:
@@ -64,7 +72,7 @@ def test_crlf_listing_without_a_final_newline_round_trips() -> None:
 
     assert len(out) < len(crlf) * 0.7
     assert not out.endswith("\n")
-    assert _crlf(path_unheading(_lf(out), len(_lf(crlf)))) == crlf
+    assert path_unheading(out, len(crlf)) == crlf
 
 
 def test_crlf_windows_listing_folds_with_backslash_separators() -> None:
@@ -73,8 +81,17 @@ def test_crlf_windows_listing_folds_with_backslash_separators() -> None:
     out = compact_lossless(crlf, "paths", listing=True)
 
     assert len(out) < len(crlf) * 0.7
-    restored = path_unheading(_lf(out), len(WINDOWS_LISTING), backslash=True)
-    assert _crlf(restored) == crlf
+    assert path_unheading(out, len(crlf), backslash=True) == crlf
+
+
+@pytest.mark.parametrize("final_newline", [True, False])
+def test_crlf_listing_decode_is_bounded_by_its_crlf_length(final_newline: bool) -> None:
+    crlf = _crlf(LISTING) if final_newline else _crlf(LISTING).removesuffix("\r\n")
+    out = compact_lossless(crlf, "paths")
+
+    assert path_unheading(out, len(crlf)) == crlf
+    with pytest.raises(CompressionError):
+        path_unheading(out, len(crlf) - 1)
 
 
 def test_crlf_diff_drops_only_its_index_lines() -> None:
@@ -97,13 +114,89 @@ def test_crlf_diff_stays_lossless_through_the_router() -> None:
     assert result.compressed == "".join(kept)
 
 
-def test_crlf_search_fold_round_trips() -> None:
-    crlf = _crlf(GREP)
+@pytest.mark.parametrize(
+    ("kind", "text", "inverse"),
+    [
+        ("log", "INFO ready\n" * 20 + "done\n", expand_runs),
+        ("text", "a\n" + "\n" * 60 + "b\n", expand_runs),
+        (
+            "config",
+            "[x]\nkey = 1\nother = 2\n" * 6,
+            lambda t: expand_runs(unfold_repeated_blocks(t)),
+        ),
+        ("search", GREP, lambda t: search_unheading(t, clocks=True)),
+        (
+            "search",
+            "".join(f"src/pkg/mod{i}.py:3:import os\n" for i in range(15)),
+            search_dir_unheading,
+        ),
+    ],
+    ids=["log", "text", "config", "search-file", "search-dir"],
+)
+def test_other_crlf_folds_decode_with_their_inverse(
+    kind: str, text: str, inverse: Callable[[str], str]
+) -> None:
+    # These folds already folded "\r\n" text before the mapping; they keep
+    # that output, which their inverses read as it is.
+    crlf = _crlf(text)
 
-    out = compact_lossless(crlf, "search")
+    out = compact_lossless(crlf, kind)
 
     assert len(out) < len(crlf)
-    assert _crlf(search_unheading(_lf(out), clocks=True)) == crlf
+    assert inverse(out) == crlf
+
+
+# Real ``git diff --binary`` output: a text file, then a binary one.
+BINARY_DIFF = (
+    "diff --git a/a.txt b/a.txt\nindex 814f4a4..879de50 100644\n--- a/a.txt\n+++ b/a.txt\n"
+    "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+    "diff --git a/icon.bin b/icon.bin\n"
+    "index eaf36c1daccfdf325514461cd1a2ffbc139b5464..25c6f6fd98066d1ece1821e84b8113ea114b3650 100644\n"
+    "GIT binary patch\nliteral 4\nLcmZQ(Vq^dS02lxV\n\nliteral 4\nLcmZQzWMT#Y01f~L\n\n"
+)
+# ``git diff --full-index`` of a binary file: git apply takes the new blob
+# from the object store by the ID on the index line.
+FULL_INDEX_BINARY_DIFF = (
+    "diff --git a/icon.bin b/icon.bin\n"
+    "index eaf36c1daccfdf325514461cd1a2ffbc139b5464..25c6f6fd98066d1ece1821e84b8113ea114b3650 100644\n"
+    "Binary files a/icon.bin and b/icon.bin differ\n"
+)
+# A ``git format-patch`` series: a pure rename (its header has no index line),
+# then a commit whose message has an index-shaped line.
+FORMAT_PATCH = (
+    "From e18780a77306c2138d31a14a8cf5c11092e7daf8 Mon Sep 17 00:00:00 2001\n"
+    "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH 1/2] Rename a to b\n\n"
+    "---\n a.txt => b.txt | 0\n 1 file changed, 0 insertions(+), 0 deletions(-)\n"
+    " rename a.txt => b.txt (100%)\n\n"
+    "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n\n"
+    "From 254f5b1763a000a26eb9666ad62d76e9e37fbdd2 Mon Sep 17 00:00:00 2001\n"
+    "From: p <p@p>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH 2/2] Fix the header\n\n"
+    "The old patch read\n\nindex 0123abc..def4567\n\nand nothing else.\n---\n"
+    " b.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n"
+    "diff --git a/b.txt b/b.txt\nindex 814f4a4..879de50 100644\n--- a/b.txt\n+++ b/b.txt\n"
+    "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+)
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_binary_files_keep_their_index_line(ending: Callable[[str], str]) -> None:
+    # git apply refuses a binary patch without its full index line.
+    diff = ending(BINARY_DIFF)
+
+    out = compact_lossless(diff, "diff")
+
+    assert out == diff.replace(ending("index 814f4a4..879de50 100644\n"), "")
+    full_index = ending(FULL_INDEX_BINARY_DIFF)
+    assert compact_lossless(full_index, "diff") == full_index
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_index_line_in_a_commit_message_stays(ending: Callable[[str], str]) -> None:
+    patch = ending(FORMAT_PATCH)
+
+    out = compact_lossless(patch, "diff")
+
+    assert out == patch.replace(ending("index 814f4a4..879de50 100644\n"), "")
 
 
 def test_crlf_fold_that_does_not_shrink_returns_the_original() -> None:
@@ -151,4 +244,5 @@ def test_stacked_carriage_returns_do_not_raise() -> None:
     # mapping must run once, not once per "\r".
     content = "".join(f"line {i}" + "\r" * 5000 + "\n" for i in range(3))
 
-    assert compact_lossless(content, "text") == content
+    assert compact_lossless(content, "diff") == content
+    assert path_unheading(content) == content
