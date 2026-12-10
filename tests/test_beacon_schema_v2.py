@@ -143,14 +143,14 @@ def _clean_staging():
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
-    S._drain_staged_images()
+    S._staged_images.clear()
     yield
     S._staged_strategies.clear()
     S._staged_stacks.clear()
     S._staged_shapes.clear()
     S._staged_tool_shapes.clear()
     S._staged_client_versions.clear()
-    S._drain_staged_images()
+    S._staged_images.clear()
 
 
 @pytest.fixture

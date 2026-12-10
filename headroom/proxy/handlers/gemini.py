@@ -504,7 +504,7 @@ class GeminiHandlerMixin:
             contents = []
         from headroom.telemetry.session import record_images
 
-        record_images(contents)
+        record_images(contents, request_id)
 
         headers = dict(request.headers.items())
         headers.pop("host", None)
@@ -1339,7 +1339,7 @@ class GeminiHandlerMixin:
         contents = request_payload.get("contents", [])
         from headroom.telemetry.session import record_images
 
-        record_images(contents)
+        record_images(contents, request_id)
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)

@@ -1618,7 +1618,7 @@ class AnthropicHandlerMixin:
             # image-heavy ones, and every provider handler counts them.
             from headroom.telemetry.session import record_images
 
-            record_images(body.get("messages") if isinstance(body, dict) else None)
+            record_images(body.get("messages") if isinstance(body, dict) else None, request_id)
             if len(original_body_bytes) > COMPRESSION_BODY_MAX_BYTES:
                 logger.info(
                     "[%s] event=compression_passthrough reason=request_body_soft_limit "
@@ -2370,7 +2370,7 @@ class AnthropicHandlerMixin:
                         )
                         if image_result is not None:
                             body_mutation_tracker.mark_mutated("image_compression")
-                            record_image_compression(image_result["technique"])
+                            record_image_compression(image_result["technique"], request_id)
                             logger.info(
                                 f"Image compression: {image_result['technique']} "
                                 f"({image_result['savings_percent']:.0f}% saved, "

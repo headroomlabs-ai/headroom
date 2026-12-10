@@ -591,9 +591,13 @@ class _ImageTally:
         }
 
 
-# Image counts from the request path, staged like everything above: the proxy
-# sees the request body long before its outcome exists. See `record_images`.
-_staged_images = _ImageTally()
+# Image counts from the request path, keyed by request id and claimed only by
+# that request's outcome. Not a single process-wide tally like the tables
+# above: a request the proxy rejects locally (rate limit, budget) never
+# produces an outcome, and its images must not land in whichever turn folds
+# next. Bounded because those orphans are never claimed; the oldest go first.
+MAX_PENDING_IMAGE_REQUESTS = 256
+_staged_images: dict[str, _ImageTally] = {}
 
 
 def _pct(numerator: float, denominator: float) -> float:
@@ -1855,7 +1859,9 @@ def _fold_extra(
             counts[i] += staged[i]
 
     # -- images -------------------------------------------------------------
-    sess.images.merge(_drain_staged_images())
+    for key in (get("request_id", None), get("perf_request_id", None)):
+        if key:
+            sess.images.merge(_claim_staged_images(str(key)))
 
 
 # --------------------------------------------------------------------------
@@ -2563,13 +2569,17 @@ def _drain_staged_tool_shapes() -> dict[str, list[int]]:
         return drained
 
 
-def record_images(items: Any) -> None:
+def record_images(items: Any, request_id: str) -> None:
     """Beacon entry point for the images in one request.
 
     `items` is the request's `messages`, `input` or `contents`, read before
     anything rewrites it. Called whether or not image compression is enabled,
     so the count covers every install, not just the ones that compress. Only
     facts leave this function -- see headroom/telemetry/images.py.
+
+    `request_id` is the id the request's outcome will carry, as `request_id`
+    or (WebSocket turns, which get one per turn) `perf_request_id`. The facts
+    are counted only when that outcome folds.
     """
     from headroom.telemetry.beacon import is_beacon_enabled
 
@@ -2583,10 +2593,10 @@ def record_images(items: Any) -> None:
     if not facts:
         return
     with _staged_lock:
-        _staged_images.add_request(facts)
+        _pending_images(request_id).add_request(facts)
 
 
-def record_image_compression(technique: Any) -> None:
+def record_image_compression(technique: Any, request_id: str) -> None:
     """Beacon entry point for one request's image compression technique.
 
     The technique only. The compressor's before/after token estimates are not
@@ -2598,15 +2608,24 @@ def record_image_compression(technique: Any) -> None:
     if not is_beacon_enabled():
         return
     with _staged_lock:
-        _staged_images.add_compression(_safe_slug(technique))
+        _pending_images(request_id).add_compression(_safe_slug(technique))
 
 
-def _drain_staged_images() -> _ImageTally:
-    """Take the staged image tally, leaving an empty one."""
-    global _staged_images
+def _pending_images(request_id: str) -> _ImageTally:
+    """The staged tally for one request, evicting the oldest past the cap.
+    Assumes the caller holds `_staged_lock`."""
+    tally = _staged_images.get(request_id)
+    if tally is None:
+        while len(_staged_images) >= MAX_PENDING_IMAGE_REQUESTS:
+            del _staged_images[next(iter(_staged_images))]
+        tally = _staged_images[request_id] = _ImageTally()
+    return tally
+
+
+def _claim_staged_images(request_id: str) -> _ImageTally:
+    """Take what was staged for one request; an empty tally if nothing was."""
     with _staged_lock:
-        drained, _staged_images = _staged_images, _ImageTally()
-        return drained
+        return _staged_images.pop(request_id, None) or _ImageTally()
 
 
 def record_outcome(outcome: Any) -> None:

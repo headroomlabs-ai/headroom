@@ -3734,7 +3734,7 @@ class OpenAIHandlerMixin:
         from headroom.telemetry.session import record_images
 
         # Before the soft-limit passthrough below, which skips the image stage.
-        record_images(messages)
+        record_images(messages, request_id)
         custom_upstream_base_url = await _resolve_openai_upstream_base_async(request.headers)
         upstream_base_url = self._openai_upstream_from(request, custom_upstream_base_url)
         # Ghost text and next edits: CAPI does not serve these models. A
@@ -3964,7 +3964,7 @@ class OpenAIHandlerMixin:
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
                     if image_result is not None:
-                        record_image_compression(image_result["technique"])
+                        record_image_compression(image_result["technique"], request_id)
                         logger.info(
                             f"[{request_id}] Image: {image_result['technique']} "
                             f"({image_result['savings_percent']:.0f}% saved, "
@@ -6518,7 +6518,7 @@ class OpenAIHandlerMixin:
         instructions = body.get("instructions")
         from headroom.telemetry.session import record_images
 
-        record_images(input_data)
+        record_images(input_data, request_id)
 
         messages: list[dict[str, Any]] = []
         if instructions:
@@ -9172,7 +9172,7 @@ class OpenAIHandlerMixin:
             if first_frame_is_create:
                 _first_create = body.get("response", body)
                 if isinstance(_first_create, dict):
-                    record_images(_first_create.get("input"))
+                    record_images(_first_create.get("input"), request_id)
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -9937,7 +9937,7 @@ class OpenAIHandlerMixin:
                                         else None
                                     )
                                     if isinstance(inbound_response, dict):
-                                        record_images(inbound_response.get("input"))
+                                        record_images(inbound_response.get("input"), request_id)
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,

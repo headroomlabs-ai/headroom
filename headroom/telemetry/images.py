@@ -86,14 +86,19 @@ def scan_request(items: Any) -> tuple[ImageFact, ...]:
     """
     if not isinstance(items, list):
         return ()
+    # A final assistant message is a prefill (Anthropic lets the caller start
+    # the reply), not a completed turn, so it does not end the new part.
+    last = len(items)
+    if last and isinstance(items[-1], dict) and items[-1].get("role") in _ASSISTANT_ROLES:
+        last -= 1
     first_new = 0
-    for index, item in enumerate(items):
+    for index, item in enumerate(items[:last]):
         if isinstance(item, dict) and (
             item.get("role") in _ASSISTANT_ROLES or item.get("type") in _ASSISTANT_ITEM_TYPES
         ):
             first_new = index + 1
     facts: list[ImageFact] = []
-    for block, origin in _find_images(items[first_new:], "message", 0):
+    for block, origin in _find_images(items[first_new:last], "message", 0):
         if len(facts) >= MAX_NEW_IMAGES:
             break
         facts.append(_describe(block, origin))
