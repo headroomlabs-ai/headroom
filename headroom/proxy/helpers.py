@@ -86,6 +86,9 @@ from headroom.proxy.internal_header_policy import (
     resolve_strip_internal_headers_mode,
     strip_internal_headers,
 )
+from headroom.proxy.loggable_headers import (
+    loggable_headers,
+)
 from headroom.proxy.memory_golden_policy import (
     replay_golden_memory_tool_definition,
     serialize_memory_tool_definition_canonical,
@@ -209,7 +212,7 @@ def capture_codex_wire_debug(
             "method": method,
             "url": url,
             "status_code": status_code,
-            "headers": redact_for_wire_debug(headers or {}),
+            "headers": loggable_headers(headers),
             "body": redact_for_wire_debug(body),
             "raw_text": raw_text,
             "metadata": redact_for_wire_debug(metadata or {}),
@@ -309,6 +312,20 @@ def extract_tags(headers: Any) -> dict[str, str]:
         for k, v in headers.items()
         if k.lower().startswith("x-headroom-") and not is_credential_header(k)
     }
+
+
+def refuse_if_over_budget(cost_tracker: Any) -> None:
+    """Raise 429 when the spend budget is exhausted (as the generation routes do).
+
+    A free function so every handler mixin can reach it without depending on
+    another mixin being composed into the same class.
+    """
+    from fastapi import HTTPException
+
+    if cost_tracker:
+        allowed, _ = cost_tracker.check_budget()
+        if not allowed:
+            raise HTTPException(status_code=429, detail=cost_tracker.budget_denial_detail())
 
 
 def _headroom_bypass_enabled(headers: Any) -> bool:
