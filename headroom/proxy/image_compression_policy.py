@@ -18,6 +18,7 @@ class ImageCompressionPolicyResult:
     image_optimize_enabled: bool
     image_selected: bool
     has_messages: bool
+    config_optimize_enabled: bool = True
 
 
 def image_compressor_selected(compressors: Any) -> bool:
@@ -39,12 +40,21 @@ def decide_image_compression(
     image_optimize_enabled: bool,
     has_messages: bool,
     image_selected: bool = True,
+    config_optimize_enabled: bool = True,
 ) -> ImageCompressionPolicyResult:
-    """Compute the canonical image-compression gate."""
+    """Compute the canonical image-compression gate.
+
+    ``config_optimize_enabled`` is the proxy-wide ``config.optimize`` switch
+    (``--no-optimize``, or a runtime pause through ``POST /compression``). It
+    stops image rewrites too, so a paused proxy forwards images unmodified.
+    """
     bypass = _headroom_bypass_enabled(headers)
 
     if bypass:
         reason: str | None = "bypass_header"
+        should = False
+    elif not config_optimize_enabled:
+        reason = "compression_disabled"
         should = False
     elif not image_optimize_enabled:
         reason = "image_optimize_disabled"
@@ -66,6 +76,7 @@ def decide_image_compression(
         image_optimize_enabled=image_optimize_enabled,
         image_selected=image_selected,
         has_messages=has_messages,
+        config_optimize_enabled=config_optimize_enabled,
     )
 
 
