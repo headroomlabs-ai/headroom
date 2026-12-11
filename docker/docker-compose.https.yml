@@ -5,7 +5,7 @@
 # renews the certificate, and forwards to Headroom over the compose network.
 # Headroom's own port is never published.
 #
-#   (umask 077; printf 'HEADROOM_PROXY_TOKEN=%s\nHEADROOM_DOMAIN=headroom.example.com\n' \
+#   (umask 077; rm -f .env.headroom; printf 'HEADROOM_PROXY_TOKEN=%s\nHEADROOM_DOMAIN=headroom.example.com\n' \
 #     "$(openssl rand -hex 32)" > .env.headroom)
 #   docker compose --env-file .env.headroom -f docker/docker-compose.https.yml up -d
 #   docker compose --env-file .env.headroom -f docker/docker-compose.https.yml down
