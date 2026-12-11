@@ -1867,16 +1867,60 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     readings = (False,) if first_line_no == 1 else (False, True)
     for first_bare_fence_closes in readings:
         outside = "\n".join(_outside_fences(body_lines, first_bare_fence_closes))
-        if not outside.strip():
+        if outside.strip():
+            body = _detect_content_chain(outside)
+            if body.content_type is ContentType.SOURCE_CODE:
+                return _as_code_view(body)
+    # Fence parsing can be fooled (a fence inside a string literal, a view that
+    # skips lines), so code safety must not depend on it: split the view at every
+    # line holding a fence marker and judge each piece alone. Any piece of code
+    # is enough, unless the text outside fences is a Markdown document.
+    if _has_markdown_heading(_outside_fences(body_lines, False)):
+        return None
+    for piece in _split_at_fence_markers(body_lines):
+        if sum(1 for line in piece if line.strip()) < _CODE_VIEW_MIN_LINES:
             continue
-        body = _detect_content_chain(outside)
+        body = _detect_content_chain("\n".join(piece))
         if body.content_type is ContentType.SOURCE_CODE:
-            return DetectionResult(
-                content_type=ContentType.SOURCE_CODE,
-                confidence=max(body.confidence, 0.8),
-                metadata=body.metadata,
-            )
+            return _as_code_view(body)
     return None
+
+
+_FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")
+
+
+def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
+    """The runs of lines between lines that contain a fence marker anywhere."""
+    pieces: list[list[str]] = [[]]
+    for line in lines:
+        if _FENCE_ANYWHERE_RE.search(line):
+            pieces.append([])
+        else:
+            pieces[-1].append(line)
+    return pieces
+
+
+def _as_code_view(body: DetectionResult) -> DetectionResult:
+    return DetectionResult(
+        content_type=ContentType.SOURCE_CODE,
+        confidence=max(body.confidence, 0.8),
+        metadata=body.metadata,
+    )
+
+
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6} \S")
+
+
+def _has_markdown_heading(lines: list[str]) -> bool:
+    """A ``# Heading`` at column 0 followed by a blank line, as Markdown writes it.
+
+    Code comments rarely look like this: they sit at column 0 only at module
+    level, and are followed by the code they describe, not a blank line.
+    """
+    return any(
+        _MARKDOWN_HEADING_RE.match(line) and i + 1 < len(lines) and not lines[i + 1].strip()
+        for i, line in enumerate(lines)
+    )
 
 
 def _detect_content(content: str) -> DetectionResult:

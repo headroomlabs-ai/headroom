@@ -173,6 +173,11 @@ def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, tex
     assert router._determine_strategy(text) is CompressionStrategy.TEXT
 
 
+def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter) -> None:
+    module = f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n' + _CODE
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
 def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: ContentRouter) -> None:
     guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
     assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT
