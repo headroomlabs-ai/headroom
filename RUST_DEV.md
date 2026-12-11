@@ -169,8 +169,12 @@ Python proxy trusts loopback callers (no token needed, and access to
 - `GET /healthz`, `/healthz/upstream`, `/health`, `/livez` and `/readyz`
   stay reachable without the token, and also from a loopback peer under
   a public `Host` when no token is configured (a monitor behind a
-  same-host reverse proxy). `GET`/`HEAD /api/hello` is answered locally
-  with an empty `200`. No other route is exempt.
+  same-host reverse proxy). With a token configured, `GET`/`HEAD
+  /api/hello` (the Anthropic SDK's reachability probe, which cannot carry
+  the token) is answered locally with an empty `200` and never relayed.
+  Without a token it is an ordinary request: relayed upstream from a
+  local caller or a remote peer, and refused with `403` from a loopback
+  peer under a public `Host`. No other route is exempt.
 - A loopback peer under a loopback `Host` is indistinguishable from a
   client on this machine. **A same-host TLS terminator or reverse proxy
   (nginx, Caddy, ...) in front of the Rust proxy must validate the public

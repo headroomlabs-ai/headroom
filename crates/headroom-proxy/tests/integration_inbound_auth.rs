@@ -242,6 +242,28 @@ async fn hello_probe_is_answered_locally_without_token() {
     assert!(up.received_requests().await.unwrap().is_empty());
 }
 
+/// Without a configured token the front has nothing to exempt the probe
+/// from, so it is an ordinary request: relayed upstream from a local caller
+/// or a remote peer, and refused (403) from a loopback peer under a public
+/// `Host`, like every other non-health route of that shape.
+#[tokio::test]
+async fn hello_probe_without_configured_token_is_not_special() {
+    for method in ["GET", "HEAD"] {
+        for peer in [LOCAL, REMOTE] {
+            let up = upstream().await;
+            let status = send(&up, None, Some(peer), method, "/api/hello", &[]).await;
+            assert_eq!(status, StatusCode::OK, "{method} from {peer}");
+            let seen = up.received_requests().await.unwrap().len();
+            assert_eq!(seen, 1, "{method} from {peer}");
+        }
+        let up = upstream().await;
+        let host = [("host", "proxy.example.com")];
+        let status = send(&up, None, Some(LOCAL), method, "/api/hello", &host).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} rebound");
+        assert!(up.received_requests().await.unwrap().is_empty());
+    }
+}
+
 /// `Host` the upstream received for one request.
 async fn upstream_host(
     token: Option<&str>,
