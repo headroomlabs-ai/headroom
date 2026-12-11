@@ -4546,29 +4546,35 @@ class OpenAIHandlerMixin:
         # implementation: session_engine.finalize_turn.
         from headroom.proxy.session_engine import finalize_turn
 
-        _final = finalize_turn(
-            optimized_messages,
-            original_client_messages,
-            openai_prefix_tracker.get_last_original_messages(),
-            openai_prefix_tracker.get_last_forwarded_messages(),
-            count_tokens=tokenizer.count_messages,
-            # Same reasoning as the Anthropic call site: inside the
-            # provider-confirmed prefix the replay source IS what OpenAI
-            # hashed, so declining a byte-larger replay there re-forwards
-            # recompressed history and busts the prompt cache from the first
-            # changed byte. Beyond the floor the size bound still arbitrates.
-            # Exposure here is narrower than Anthropic's - the token path's
-            # REPLAYABLE freeze already stops most recompression of
-            # already-forwarded messages - but it is not zero: an entry
-            # evicted from the local byte-replay cache falls out of that
-            # freeze and can be recompressed, and cache mode freezes from the
-            # tracker only.
-            confirmed_frozen_count=_openai_confirmed_frozen,
-        )
-        if _final.replayed:
-            optimized_messages = _final.messages
-            if _final.tokens is not None:
-                optimized_tokens = _final.tokens
+        # Same gate as the Anthropic handler: a request that must not be
+        # compressed (paused via /compression, bypass header) forwards the
+        # client's bytes, not last turn's compressed prefix.
+        _overlay_replayed = False
+        if _decision.should_compress:
+            _final = finalize_turn(
+                optimized_messages,
+                original_client_messages,
+                openai_prefix_tracker.get_last_original_messages(),
+                openai_prefix_tracker.get_last_forwarded_messages(),
+                count_tokens=tokenizer.count_messages,
+                # Same reasoning as the Anthropic call site: inside the
+                # provider-confirmed prefix the replay source IS what OpenAI
+                # hashed, so declining a byte-larger replay there re-forwards
+                # recompressed history and busts the prompt cache from the first
+                # changed byte. Beyond the floor the size bound still arbitrates.
+                # Exposure here is narrower than Anthropic's - the token path's
+                # REPLAYABLE freeze already stops most recompression of
+                # already-forwarded messages - but it is not zero: an entry
+                # evicted from the local byte-replay cache falls out of that
+                # freeze and can be recompressed, and cache mode freezes from the
+                # tracker only.
+                confirmed_frozen_count=_openai_confirmed_frozen,
+            )
+            _overlay_replayed = _final.replayed
+            if _final.replayed:
+                optimized_messages = _final.messages
+                if _final.tokens is not None:
+                    optimized_tokens = _final.tokens
 
         # Guard: if "optimization" inflated tokens, revert to originals.
         # NEVER after the overlay replayed (same exemption as the Anthropic
@@ -4577,7 +4583,7 @@ class OpenAIHandlerMixin:
         # prefix — trading a 90% read discount for a full cache re-write. The
         # nominal "inflation" there is an artifact of comparing the cached
         # (compressed) forwarding against the raw original count.
-        if optimized_tokens > original_tokens and not _final.replayed:
+        if optimized_tokens > original_tokens and not _overlay_replayed:
             logger.warning(
                 f"[{request_id}] Optimization inflated tokens "
                 f"({original_tokens} -> {optimized_tokens}), reverting to original messages"
@@ -4750,7 +4756,7 @@ class OpenAIHandlerMixin:
                         f"hashes_seen={len(injector.detected_hashes)})"
                     )
 
-        if is_cache_mode(self.config.mode):
+        if is_cache_mode(self.config.mode) and _decision.should_compress:
             optimized_messages, restored_count = self._restore_frozen_prefix(
                 original_client_messages,
                 optimized_messages,
