@@ -413,52 +413,6 @@ fn level_severity(level: LogLevel) -> u8 {
     }
 }
 
-/// True when a `0` before an error keyword is a numeric identifier in a log
-/// prefix (`worker 0 ERROR`, `shard 0 FATAL`) rather than a count (`0 errors`,
-/// `passed, 0 failed`): the keyword is an explicit uppercase level token and
-/// the `0` follows a bare word with no trailing punctuation. It stays a count
-/// when the line already carries its own level token before the `0`
-/// (`INFO completed with 0 ERROR entries`) or a count noun follows the
-/// keyword (`with 0 ERROR entries`).
-fn is_numeric_id_before_level(words: &[&str], keyword_onward: &str) -> bool {
-    const PRIOR_LEVELS: &[&str] = &["INFO", "WARN", "WARNING", "DEBUG", "TRACE", "NOTICE"];
-    const COUNT_NOUNS: &[&str] = &[
-        "entries",
-        "entry",
-        "errors",
-        "issues",
-        "messages",
-        "lines",
-        "events",
-        "occurrences",
-        "found",
-        "reported",
-        "logged",
-    ];
-    let Some(keyword) = ["ERROR", "FATAL", "CRITICAL"]
-        .into_iter()
-        .find(|kw| keyword_onward.starts_with(kw))
-    else {
-        return false;
-    };
-    let owner = words.len().checked_sub(2).map_or("", |idx| words[idx]);
-    let has_prior_level = words
-        .iter()
-        .any(|w| PRIOR_LEVELS.contains(&w.trim_matches(|c: char| !c.is_ascii_alphanumeric())));
-    let next_word = keyword_onward[keyword.len()..]
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    let count_noun_follows = COUNT_NOUNS
-        .iter()
-        .any(|noun| next_word.eq_ignore_ascii_case(noun));
-    words.last() == Some(&"0")
-        && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && !has_prior_level
-        && !count_noun_follows
-}
-
 /// True when an error/fail keyword at `match_start` is immediately preceded by
 /// a standalone zero count ("0 failed", "(0 errors)") or benign negation
 /// ("no error", "without error"). Splits on whitespace so hyphenated
@@ -474,7 +428,13 @@ fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
     let last_token = words.last().copied().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     if cleaned == "0" || cleaned.eq_ignore_ascii_case("zero") {
-        return !is_numeric_id_before_level(&words, &line[match_start..]);
+        // An explicit uppercase level token is always that level, even after a
+        // `0` (`worker 0 ERROR ...`): keeping a doubtful line is cheaper than
+        // dropping a real error. Only lowercase count phrasing is a zero count.
+        let keyword_onward = &line[match_start..];
+        return !["ERROR", "FATAL", "CRITICAL"]
+            .iter()
+            .any(|kw| keyword_onward.starts_with(kw));
     }
     if cleaned.eq_ignore_ascii_case("no") || cleaned.eq_ignore_ascii_case("without") {
         // Cancel negation when immediately preceded by an expectation cue
@@ -3084,26 +3044,29 @@ mod tests {
         ] {
             assert_eq!(lc.classify(line), LogLevel::Error, "{line}");
         }
-        // Zero counts stay suppressed, including after a bare word.
+        // Devin counterexamples: an outer level or a noun after the keyword
+        // must not turn a worker ID into a count.
+        assert_eq!(
+            lc.classify("[INFO] worker 0 ERROR database connection lost"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("worker 0 ERROR messages exceeded queue capacity"),
+            LogLevel::Error
+        );
+        // Lowercase count phrasing stays a zero count.
         assert_eq!(lc.classify("found 0 errors"), LogLevel::Unknown);
         assert_eq!(
             lc.classify("build finished with 0 failed"),
             LogLevel::Unknown
         );
-        assert_eq!(lc.classify("Summary: 0 ERROR"), LogLevel::Unknown);
-        // A line with its own lower level, or a count noun after the keyword,
-        // keeps `0 ERROR` as a count.
+        // Conservative choice: an uppercase level token after `0` is ambiguous
+        // between an ID and a count, so it keeps its level. A false positive
+        // keeps one extra line; a false negative could drop a real error.
+        assert_eq!(lc.classify("Summary: 0 ERROR"), LogLevel::Error);
         assert_eq!(
             lc.classify("INFO completed with 0 ERROR entries"),
-            LogLevel::Info
-        );
-        assert_eq!(
-            lc.classify("[WARN] batch 7 finished with 0 FATAL"),
-            LogLevel::Warn
-        );
-        assert_eq!(
-            lc.classify("scan finished with 0 ERROR messages"),
-            LogLevel::Unknown
+            LogLevel::Error
         );
     }
 
