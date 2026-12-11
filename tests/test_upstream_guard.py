@@ -1366,7 +1366,7 @@ def test_a_few_networks_cannot_evict_remembered_hosts_then_flood(
 
 
 def test_a_remembered_host_keeps_serving_when_its_refresh_is_starved(
-    slow_zone: _SlowZone, monkeypatch: pytest.MonkeyPatch, clock: _Clock
+    slow_zone: _SlowZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Four networks hold every lookup slot refreshing their own slow names."""
     from headroom.proxy import upstream_guard
@@ -1381,7 +1381,6 @@ def test_a_remembered_host_keeps_serving_when_its_refresh_is_starved(
         _remember_names(peer, names)
     slow_zone.release.clear()
     monkeypatch.setenv("HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S", "0.05")
-    clock.offset = 3600.0
 
     for peer, names in attackers.items():
         _as_peer(peer)
@@ -1432,7 +1431,6 @@ def test_refreshes_of_many_remembered_names_leave_room_for_others(
         assert is_safe_upstream_url(f"https://r{index}.slow.example/v1") is True
     _drain()
     slow_zone.release.clear()
-    monkeypatch.setattr(upstream_guard, "_REFRESH_AFTER_S", 0.0)
     monkeypatch.setenv("HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S", "0.05")
 
     for index, peer in enumerate(_rotating_peers(40)):
@@ -1519,32 +1517,29 @@ async def test_a_remembered_host_is_answered_while_its_lookup_is_slow(
     assert await is_safe_upstream_url_async("https://unknown.slow.example/v1") is False
 
 
-def test_a_refresh_that_turns_internal_drops_the_remembered_answer(
+def test_an_answer_that_turns_internal_refuses_and_drops_the_remembered_one(
     slow_zone: _SlowZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from headroom.proxy import upstream_guard
     from headroom.proxy.upstream_guard import guarded_pin
 
-    monkeypatch.setattr(upstream_guard, "_REFRESH_AFTER_S", 0.0)
     assert is_safe_upstream_url("https://moving.example/v1") is True
     _drain()
     slow_zone.internal.add("moving.example")
+    upstream_guard.clear_validated_addresses()
 
-    # Answered from memory, pinned to the public address it was judged on,
-    # while the refresh learns the name now points inward ...
-    assert is_safe_upstream_url("https://moving.example/v1") is True
-    pin = guarded_pin("moving.example")
-    assert pin is not None and pin.addresses == ("20.10.10.10",)
-    _drain()
-
-    # ... after which the name is judged on its new answer.
+    # The fresh answer decides at once, and the old public answer is dropped,
+    # so it cannot stand in when the next lookup is slow.
     assert is_safe_upstream_url("https://moving.example/v1") is False
+    assert guarded_pin("moving.example") is None
+    _drain()
+    assert upstream_guard._RESOLVER.remembered("moving.example") is None
 
 
 def test_a_name_that_no_longer_exists_is_dropped_from_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    answers = iter([None, socket.gaierror(socket.EAI_NONAME, "no such name"), None])
+    answers = iter([None, socket.gaierror(socket.EAI_NONAME, "no such name")])
 
     def resolve(*args: object, **kwargs: object) -> list[object]:
         answer = next(answers)
@@ -1552,22 +1547,17 @@ def test_a_name_that_no_longer_exists_is_dropped_from_memory(
             raise answer
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("20.10.10.10", 0))]
 
-    def failing(*args: object, **kwargs: object) -> list[object]:
-        raise socket.gaierror(socket.EAI_NONAME, "no such name")
-
     from headroom.proxy import upstream_guard
 
-    monkeypatch.setattr(upstream_guard, "_REFRESH_AFTER_S", 0.0)
     monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     assert is_safe_upstream_url("https://deleted.example/v1") is True
     _drain()
-    # Served from memory; the refresh is told the name is gone.
-    assert is_safe_upstream_url("https://deleted.example/v1") is True
-    _drain()
-    monkeypatch.setattr(socket, "getaddrinfo", failing)
-
+    # The lookup is told the name is gone: refused, and dropped from memory,
+    # so nothing stands in for a later lookup that is slow.
     assert is_safe_upstream_url("https://deleted.example/v1") is False
+    _drain()
+    assert upstream_guard._RESOLVER.remembered("deleted.example") is None
 
 
 def test_lookups_are_charged_to_the_network_not_the_credential(
@@ -1688,20 +1678,51 @@ async def test_a_lookup_failing_after_the_caller_gave_up_is_not_left_unretrieved
 def test_only_a_definitive_answer_drops_a_remembered_host(
     monkeypatch: pytest.MonkeyPatch, error: int, still_served: bool
 ) -> None:
-    from headroom.proxy import upstream_guard
-
-    monkeypatch.setattr(upstream_guard, "_REFRESH_AFTER_S", 0.0)
     _answers(
         monkeypatch,
         "gw.example",
-        ["20.10.10.10", socket.gaierror(error, "refresh"), socket.gaierror(error, "lookup")],
+        ["20.10.10.10", socket.gaierror(error, "first"), socket.gaierror(error, "second")],
     )
     assert is_safe_upstream_url("https://gw.example/v1") is True
     _drain()
-    assert is_safe_upstream_url("https://gw.example/v1") is True  # served; refresh runs
+    assert is_safe_upstream_url("https://gw.example/v1") is still_served
     _drain()
 
     assert is_safe_upstream_url("https://gw.example/v1") is still_served
+
+
+def test_a_remembered_host_that_moved_is_dialled_at_its_new_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DNS cutover is followed by the next request, not when the memory ages."""
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import guarded_pin
+
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", "20.10.10.11"])
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    _drain()
+    upstream_guard.clear_validated_addresses()
+
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    pin = guarded_pin("gw.example")
+    assert pin is not None and pin.addresses == ("20.10.10.11",)
+
+
+def test_a_remembered_answer_stops_standing_in_once_it_is_too_old(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """While DNS stays down, an address the name may have given up is not dialled forever."""
+    from headroom.proxy import upstream_guard
+
+    down = socket.gaierror(socket.EAI_AGAIN, "resolver unavailable")
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", down, down])
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    _drain()
+    assert is_safe_upstream_url("https://gw.example/v1") is True  # stands in for the outage
+    _drain()
+    clock.offset = upstream_guard._REMEMBER_MAX_AGE_S
+
+    assert is_safe_upstream_url("https://gw.example/v1") is False
 
 
 def test_a_destination_left_to_the_outbound_proxy_is_never_answered_from_memory(
@@ -1722,15 +1743,15 @@ def test_a_network_at_its_quota_replaces_its_own_oldest_name(
     from headroom.proxy import upstream_guard
 
     monkeypatch.setattr(upstream_guard, "_REMEMBER_MAX_PER_CLIENT", 2)
-    _remember_names(_LEGIT, ["old.legit.example", "mid.legit.example", "new.legit.example"])
-    slow_zone.calls.clear()
+    slow_zone.release.set()
+    _remember_names(_LEGIT, ["old.slow.example", "mid.slow.example", "new.slow.example"])
+    slow_zone.release.clear()
     monkeypatch.setenv("HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S", "0.05")
 
-    assert is_safe_upstream_url("https://new.legit.example/v1") is True
-    assert is_safe_upstream_url("https://mid.legit.example/v1") is True
-    assert slow_zone.calls == [], "remembered names should be answered without a lookup"
-    is_safe_upstream_url("https://old.legit.example/v1")
-    assert slow_zone.calls == ["old.legit.example"]
+    # With DNS slow, only a remembered name can still be answered.
+    assert is_safe_upstream_url("https://new.slow.example/v1") is True
+    assert is_safe_upstream_url("https://mid.slow.example/v1") is True
+    assert is_safe_upstream_url("https://old.slow.example/v1") is False
 
 
 _IDN_SPELLINGS = ("faß.example", "xn--fa-hia.example")

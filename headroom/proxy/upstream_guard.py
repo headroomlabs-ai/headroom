@@ -70,20 +70,24 @@ _RESOLVER_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="hr-upstr
 # and get every other client's upstream refused. Hence: one shared lookup per
 # name; each charged to the caller's network (never a credential), with a few
 # in flight per network and all of them below the worker count (a small extra
-# reserve is for refreshes); and a memory of hosts judged public. A remembered
-# host is answered from memory, pinned like a fresh answer, and refreshed in
-# the background once its answer is a minute old. Only a refresh can drop it:
-# one that comes back internal or NXDOMAIN does; one that is slow, fails or
-# cannot start leaves the old public answer serving. A network may fill only a
-# small share of the memory.
+# reserve is for remembered hosts); and a memory of hosts judged public. A
+# remembered host is still looked up on every check, and a fresh answer always
+# decides: public renews the memory, internal or NXDOMAIN refuses and drops it.
+# The memory only stands in when the lookup cannot answer -- it is slow, fails
+# transiently, or cannot start because the slots are full -- and then pins the
+# remembered public addresses like a fresh answer. It stands in for at most
+# `_REMEMBER_MAX_AGE_S` after the last fresh public answer, so an address the
+# name may since have given up is not dialled indefinitely while DNS is down.
+# A network may fill only a small share of the memory.
 #
 # Not covered: many networks together can fill the lookup cap, so a name not
-# already remembered is refused while that lasts; evicting remembered hosts
+# already remembered is refused while that lasts, and a remembered one once
+# its answer is older than `_REMEMBER_MAX_AGE_S`; evicting remembered hosts
 # takes about `_REMEMBER_MAX_ENTRIES / _REMEMBER_MAX_PER_CLIENT` networks.
 _MAX_LOOKUPS_PER_CLIENT = 4
 _MAX_LOOKUPS_IN_FLIGHT = 12
 _REFRESH_RESERVE = 2
-_REFRESH_AFTER_S = 60.0
+_REMEMBER_MAX_AGE_S = 300.0
 _REMEMBER_MAX_ENTRIES = 8192
 _REMEMBER_MAX_PER_CLIENT = 32
 # Answers that say the name has no address, as opposed to a resolver that is
@@ -136,14 +140,20 @@ class _Resolver:
         self._memory: OrderedDict[str, _Remembered] = OrderedDict()
         self._remembered_by: dict[str, int] = {}
 
-    def remembered(self, host: str) -> tuple[tuple[str, ...], bool] | None:
-        """Return ``(addresses, due_for_refresh)`` for a remembered host, else ``None``."""
+    def remembered(self, host: str) -> tuple[str, ...] | None:
+        """Return a remembered host's public addresses, else ``None``.
+
+        An answer older than ``_REMEMBER_MAX_AGE_S`` is dropped, not returned.
+        """
         with self._lock:
             entry = self._memory.get(host)
             if entry is None:
                 return None
+            if time.monotonic() - entry.judged_at >= _REMEMBER_MAX_AGE_S:
+                self._forget(host)
+                return None
             self._memory.move_to_end(host)
-            return entry.addresses, time.monotonic() - entry.judged_at >= _REFRESH_AFTER_S
+            return entry.addresses
 
     def start(self, host: str, client: str, *, refresh: bool) -> Future[list] | None:
         """Return the in-flight lookup for ``host``, starting one if allowed."""
@@ -580,23 +590,47 @@ def proxied_destination_listed(url: str) -> bool:
     return destination_listed(allow, parsed.scheme, parsed.hostname or "", port)
 
 
-def _from_memory(url: str, connect_host: str, scope: dict[str, UpstreamPin] | None) -> bool | None:
-    """Answer a remembered host at once; refresh it in the background when due.
+def _remembered(url: str, connect_host: str) -> tuple[str, ...] | None:
+    """The remembered public addresses that may stand in for this check's lookup.
 
-    ``None`` when the host is not remembered and has to be looked up. A
-    destination listed in ``HEADROOM_PROXIED_BASE_URLS`` is always looked up:
-    its connection leaves through the outbound proxy by name, so no pin binds
-    it, and only an answer from this request keeps the check current.
+    ``None`` for a destination listed in ``HEADROOM_PROXIED_BASE_URLS``: its
+    connection leaves through the outbound proxy by name, so no pin binds it,
+    and only an answer from this request keeps the check current.
     """
     if proxied_destination_listed(url):
         return None
-    remembered = _RESOLVER.remembered(connect_host)
+    return _RESOLVER.remembered(connect_host)
+
+
+def _start_lookup(connect_host: str, remembered: tuple[str, ...] | None) -> Future[list] | None:
+    # A remembered host may use the reserve, so a flood of new names cannot
+    # keep it from learning that its answer changed.
+    return _RESOLVER.start(connect_host, _UPSTREAM_CLIENT.get(), refresh=remembered is not None)
+
+
+def _decide(
+    connect_host: str,
+    outcome: list | BaseException | None,
+    remembered: tuple[str, ...] | None,
+    scope: dict[str, UpstreamPin] | None,
+) -> bool:
+    """Judge a lookup's outcome: its answer, its error, or ``None`` (none in time).
+
+    A fresh answer always decides, so a host that moved is dialled at its new
+    address. Only a lookup that did not answer -- slow, failing transiently, or
+    never started -- lets the remembered public addresses stand in. A definitive
+    no-address answer refuses even then: the name is gone.
+    """
+    if isinstance(outcome, list):
+        return _judge_answer(connect_host, outcome, scope)
+    if isinstance(outcome, socket.gaierror) and outcome.errno in _NO_ADDRESS_ERRORS:
+        return False
     if remembered is None:
-        return None
-    addresses, due_for_refresh = remembered
-    if due_for_refresh:
-        _RESOLVER.start(connect_host, _UPSTREAM_CLIENT.get(), refresh=True)
-    return _record_validated_addresses(connect_host, addresses, scope)
+        # Resolution and connection are separate operations, so allowing a
+        # DNS miss here would fail open if the name resolves on the later
+        # lookup. Operators can allowlist split-horizon/internal endpoints.
+        return False
+    return _record_validated_addresses(connect_host, remembered, scope)
 
 
 def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = None) -> bool:
@@ -619,20 +653,15 @@ def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = Non
     decided = _check_before_lookup(url)
     if isinstance(decided, bool):
         return decided
-    remembered = _from_memory(url, decided, scope)
-    if remembered is not None:
-        return remembered
-    lookup = _RESOLVER.start(decided, _UPSTREAM_CLIENT.get(), refresh=False)
-    if lookup is None:
-        return False
-    try:
-        infos = lookup.result(timeout=_resolve_timeout_seconds())
-    except (OSError, _FutureTimeout):
-        # Resolution and connection are separate operations, so allowing a
-        # DNS miss here would fail open if the name resolves on the later
-        # lookup. Operators can allowlist split-horizon/internal endpoints.
-        return False
-    return _judge_answer(decided, infos, scope)
+    remembered = _remembered(url, decided)
+    lookup = _start_lookup(decided, remembered)
+    outcome: list | BaseException | None = None
+    if lookup is not None:
+        try:
+            outcome = lookup.result(timeout=_resolve_timeout_seconds())
+        except (OSError, _FutureTimeout) as error:
+            outcome = error
+    return _decide(decided, outcome, remembered, scope)
 
 
 def _consume_outcome(future: asyncio.Future[list]) -> None:
@@ -654,20 +683,18 @@ async def is_safe_upstream_url_async(url: str) -> bool:
     decided = _check_before_lookup(url)
     if isinstance(decided, bool):
         return decided
-    remembered = _from_memory(url, decided, scope)
-    if remembered is not None:
-        return remembered
-    lookup = _RESOLVER.start(decided, _UPSTREAM_CLIENT.get(), refresh=False)
-    if lookup is None:
-        return False
-    try:
-        # Shielded: the lookup may be shared with other callers, and timing out
-        # or being cancelled here must not cancel it for them.
-        # The wrapper is consumed when it settles, so a failure that lands
-        # after this caller gave up is not reported as never retrieved.
-        waited = asyncio.wrap_future(lookup)
-        waited.add_done_callback(_consume_outcome)
-        infos = await asyncio.wait_for(asyncio.shield(waited), _resolve_timeout_seconds())
-    except (OSError, asyncio.TimeoutError):
-        return False
-    return _judge_answer(decided, infos, scope)
+    remembered = _remembered(url, decided)
+    lookup = _start_lookup(decided, remembered)
+    outcome: list | BaseException | None = None
+    if lookup is not None:
+        try:
+            # Shielded: the lookup may be shared with other callers, and timing
+            # out or being cancelled here must not cancel it for them.
+            # The wrapper is consumed when it settles, so a failure that lands
+            # after this caller gave up is not reported as never retrieved.
+            waited = asyncio.wrap_future(lookup)
+            waited.add_done_callback(_consume_outcome)
+            outcome = await asyncio.wait_for(asyncio.shield(waited), _resolve_timeout_seconds())
+        except (OSError, asyncio.TimeoutError) as error:
+            outcome = error
+    return _decide(decided, outcome, remembered, scope)
