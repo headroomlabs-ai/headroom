@@ -120,6 +120,11 @@ pub struct LogLine {
     pub level: LogLevel,
     pub is_stack_trace: bool,
     pub is_summary: bool,
+    /// Error only via an uppercase level token right after a `0`
+    /// (`worker 0 ERROR`, `with 0 ERROR entries`): ambiguous between an ID
+    /// and a zero count, so it is kept but ranked below genuine errors and
+    /// does not use the genuine-error quota.
+    pub low_confidence_error: bool,
     pub score: f32,
 }
 
@@ -145,6 +150,7 @@ impl LogLine {
             level: LogLevel::Unknown,
             is_stack_trace: false,
             is_summary: false,
+            low_confidence_error: false,
             score: 0.0,
         }
     }
@@ -374,9 +380,17 @@ impl LevelClassifier {
         Self { automaton, levels }
     }
 
+    #[cfg(test)]
     fn classify(&self, line: &str) -> LogLevel {
+        self.classify_with_confidence(line).0
+    }
+
+    /// Level plus whether an Error result rests only on `0 ERROR`-style
+    /// matches (see `LogLine::low_confidence_error`).
+    fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
         let bytes = line.as_bytes();
         let mut best: Option<LogLevel> = None;
+        let mut low_confidence = false;
         for m in self.automaton.find_iter(line) {
             if !is_word_boundary(bytes, m.start(), m.end()) {
                 continue;
@@ -388,15 +402,23 @@ impl LevelClassifier {
             {
                 continue;
             }
+            if level == LogLevel::Error && follows_zero(line, m.start()) {
+                if best != Some(LogLevel::Error) {
+                    best = Some(LogLevel::Error);
+                    low_confidence = true;
+                }
+                continue;
+            }
             best = Some(match best {
                 Some(prev) if level_severity(prev) >= level_severity(level) => prev,
                 _ => level,
             });
             if best == Some(LogLevel::Error) {
+                low_confidence = false;
                 break;
             }
         }
-        best.unwrap_or(LogLevel::Unknown)
+        (best.unwrap_or(LogLevel::Unknown), low_confidence)
     }
 }
 
@@ -419,6 +441,14 @@ fn level_severity(level: LogLevel) -> u8 {
 /// identifiers like `worker-0 ERROR` or timestamps like `10:00:00 ERROR` are
 /// never skipped, and preserves test assertions with expected/actual contrasts
 /// (e.g. `expected no error, got EOF`).
+/// True when the whitespace token right before `match_start` is a standalone
+/// zero (`0`, `(0`, `zero`).
+fn follows_zero(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    cleaned == "0" || cleaned.eq_ignore_ascii_case("zero")
+}
+
 fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
     let prefix = line[..match_start].trim_end();
     if prefix.is_empty() {
@@ -427,10 +457,10 @@ fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
     let words: Vec<&str> = prefix.split_whitespace().collect();
     let last_token = words.last().copied().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
-    if cleaned == "0" || cleaned.eq_ignore_ascii_case("zero") {
-        // An explicit uppercase level token is always that level, even after a
-        // `0` (`worker 0 ERROR ...`): keeping a doubtful line is cheaper than
-        // dropping a real error. Only lowercase count phrasing is a zero count.
+    if follows_zero(line, match_start) {
+        // An explicit uppercase level token after a `0` stays an error, at
+        // low confidence (`worker 0 ERROR ...` vs `with 0 ERROR entries`).
+        // Only lowercase count phrasing is a zero count.
         let keyword_onward = &line[match_start..];
         return !["ERROR", "FATAL", "CRITICAL"]
             .iter()
@@ -1441,7 +1471,7 @@ impl LogCompressor {
 
         for (i, line) in lines.iter().enumerate() {
             let mut entry = LogLine::new(i, *line);
-            entry.level = self.levels.classify(line);
+            (entry.level, entry.low_confidence_error) = self.levels.classify_with_confidence(line);
             let is_failed_go_run = failed_go_run_indices.contains(&i);
             entry.is_summary = is_summary_line(line) || short_summary_entries.contains_key(&i);
             if is_failed_go_run {
@@ -1517,6 +1547,7 @@ impl LogCompressor {
 
         // Single pass to categorize (Python does 4).
         let mut errors: Vec<LogLine> = Vec::new();
+        let mut low_confidence_errors: Vec<LogLine> = Vec::new();
         let mut fails: Vec<LogLine> = Vec::new();
         let mut warnings: Vec<LogLine> = Vec::new();
         let mut summaries: Vec<LogLine> = Vec::new();
@@ -1525,6 +1556,9 @@ impl LogCompressor {
 
         for line in log_lines {
             match line.level {
+                LogLevel::Error if line.low_confidence_error => {
+                    low_confidence_errors.push(line.clone())
+                }
                 LogLevel::Error => errors.push(line.clone()),
                 LogLevel::Fail => fails.push(line.clone()),
                 LogLevel::Warn => warnings.push(line.clone()),
@@ -1550,8 +1584,16 @@ impl LogCompressor {
         // line-number-ordered output without an extra sort pass.
         let _ = (); // appease style; the BTreeSet ordering relies on Ord impl below.
 
-        for line in self.select_with_first_last(&errors, self.config.max_errors) {
+        let genuine_errors = self.select_with_first_last(&errors, self.config.max_errors);
+        // Low-confidence errors only fill quota that genuine errors left unused.
+        let low_confidence_quota = self.config.max_errors - genuine_errors.len();
+        for line in genuine_errors {
             selected.insert(line);
+        }
+        if low_confidence_quota > 0 {
+            for line in self.select_with_first_last(&low_confidence_errors, low_confidence_quota) {
+                selected.insert(line);
+            }
         }
         for line in self.select_with_first_last(&fails, self.config.max_errors) {
             selected.insert(line);
@@ -1844,6 +1886,10 @@ fn score_log_line(line: &LogLine) -> f32 {
     };
     let stack_boost: f32 = if line.is_stack_trace { 0.3 } else { 0.0 };
     let summary_boost: f32 = if line.is_summary { 0.4 } else { 0.0 };
+    if line.low_confidence_error {
+        // Above routine lines, below every genuine error (which scores 1.0).
+        return (0.6 + stack_boost + summary_boost).min(0.9_f32);
+    }
     (level_score + stack_boost + summary_boost).min(1.0_f32)
 }
 
@@ -2055,6 +2101,7 @@ mod tests {
             level,
             is_stack_trace,
             is_summary,
+            low_confidence_error: false,
             score: 0.0,
         };
         let info = score_log_line(&line(LogLevel::Info, false, false));
@@ -2796,6 +2843,7 @@ mod tests {
             level: LogLevel::Error,
             is_stack_trace: true,
             is_summary: true,
+            low_confidence_error: false,
             score: 0.0,
         };
         // Documented cap (Bug #4 in the audit); preserves Python behavior.
@@ -3060,14 +3108,47 @@ mod tests {
             lc.classify("build finished with 0 failed"),
             LogLevel::Unknown
         );
-        // Conservative choice: an uppercase level token after `0` is ambiguous
-        // between an ID and a count, so it keeps its level. A false positive
-        // keeps one extra line; a false negative could drop a real error.
-        assert_eq!(lc.classify("Summary: 0 ERROR"), LogLevel::Error);
+        // An uppercase level token after `0` is ambiguous between an ID and a
+        // count: it stays Error (so a lone one is kept) but at low confidence,
+        // ranked below genuine errors and outside their quota.
+        for line in [
+            "Summary: 0 ERROR",
+            "INFO completed with 0 ERROR entries",
+            "worker 0 ERROR database connection lost",
+        ] {
+            assert_eq!(
+                lc.classify_with_confidence(line),
+                (LogLevel::Error, true),
+                "{line}"
+            );
+        }
+        // A genuine error elsewhere in the line wins over the `0 ERROR` match.
         assert_eq!(
-            lc.classify("INFO completed with 0 ERROR entries"),
-            LogLevel::Error
+            lc.classify_with_confidence("worker 0 ERROR then FATAL: disk full"),
+            (LogLevel::Error, false)
         );
+        assert_eq!(
+            lc.classify_with_confidence("ERROR disk full"),
+            (LogLevel::Error, false)
+        );
+    }
+
+    #[test]
+    fn zero_count_error_reports_do_not_crowd_out_genuine_error() {
+        let mut lines: Vec<String> = Vec::new();
+        for report in 0..12 {
+            if report == 11 {
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} before failure")));
+                lines.push("ERROR disk full".into());
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} after failure")));
+            }
+            lines.push("INFO completed with 0 ERROR entries".into());
+            lines.extend((0..6).map(|i| format!("INFO routine batch {report}.{i} processed")));
+        }
+        let content = lines.join("\n");
+        let (res, _) = cmp().compress(&content, 1.0);
+        assert!(res.compressed.len() < content.len());
+        assert!(res.compressed.contains("ERROR disk full"));
     }
 
     #[test]
