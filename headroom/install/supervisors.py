@@ -51,21 +51,6 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
-# Runs argv[1] with no console window and exits with its status, so Task
-# Scheduler still sees a failing health script (conhost --headless exits 0).
-_WINDOWS_HIDDEN_LAUNCHER = (
-    "import subprocess,sys;sys.exit(subprocess.call([sys.argv[1]],creationflags=0x08000000))"
-)
-
-
-def _windows_hidden_launcher(script: str) -> tuple[str, str] | None:
-    """Return (command, arguments) running ``script`` hidden via pythonw, if present."""
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    if not pythonw.is_file():
-        return None
-    return str(pythonw), f'-c "{_WINDOWS_HIDDEN_LAUNCHER}" "{script}"'
-
-
 def _write_private_text(path: Path, data: str, mode: int) -> None:
     """Atomically replace a secret-bearing runner with a private new inode.
 
@@ -197,13 +182,17 @@ def _render_windows_runner(
 
 
 def _render_windows_vbs_launcher(vbs_path: Path, ps1_path: Path) -> ArtifactRecord:
-    """Render a non-interactive VBS launcher that runs powershell with SW_HIDE (no console window)."""
+    """Render a VBS launcher that runs the PowerShell runner with SW_HIDE (no console window).
+
+    It waits for PowerShell and exits with its status, so Task Scheduler's
+    LastTaskResult reports a failed health run instead of the launcher's 0.
+    """
     vbs_path.parent.mkdir(parents=True, exist_ok=True)
     vbs_content = (
         'Set WshShell = CreateObject("WScript.Shell")\r\n'
         'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
         "scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n"
-        f'WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & scriptDir & "\\{ps1_path.name}""", 0, True\r\n'
+        f'WScript.Quit WshShell.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & scriptDir & "\\{ps1_path.name}""", 0, True)\r\n'
     )
     _write_private_text(vbs_path, vbs_content, OWNER_ONLY_FILE_MODE)
     return ArtifactRecord(kind="script", path=str(vbs_path))
@@ -365,27 +354,6 @@ def _windows_task_xml(
             f"    <LogonType>{logon_type}</LogonType>\n"
             "    <RunLevel>LeastPrivilege</RunLevel>"
         )
-    exec_xml = f"      <Command>{_xml_escape(command)}</Command>\n"
-    if command.lower().endswith(".vbs"):
-        # A .vbs run directly pops a console; wscript //B runs it headless.
-        exec_xml = (
-            "      <Command>wscript.exe</Command>\n"
-            f'      <Arguments>//B //Nologo "{_xml_escape(command)}"</Arguments>\n'
-        )
-    launcher = (
-        _windows_hidden_launcher(command)
-        if logon_type == "InteractiveToken" and not command.lower().endswith(".vbs")
-        else None
-    )
-    if launcher is not None:
-        # Interactive-token runs land on the user's desktop, so a bare .cmd
-        # pops a console every five minutes. Without pythonw the bare .cmd
-        # stays: visible, but recovery still runs.
-        launcher_exe, launcher_args = launcher
-        exec_xml = (
-            f"      <Command>{_xml_escape(launcher_exe)}</Command>\n"
-            f"      <Arguments>{_xml_escape(launcher_args)}</Arguments>\n"
-        )
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
         '<Task version="1.2" '
@@ -405,8 +373,15 @@ def _windows_task_xml(
         "    <StartWhenAvailable>true</StartWhenAvailable>\n"
         "  </Settings>\n"
         '  <Actions Context="Author">\n'
-        f"    <Exec>\n{exec_xml}    </Exec>\n"
-        "  </Actions>\n"
+        + (
+            "    <Exec>\n"
+            "      <Command>wscript.exe</Command>\n"
+            f'      <Arguments>//B //Nologo "{_xml_escape(command)}"</Arguments>\n'
+            "    </Exec>\n"
+            if command.lower().endswith(".vbs")
+            else f"    <Exec>\n      <Command>{_xml_escape(command)}</Command>\n    </Exec>\n"
+        )
+        + "  </Actions>\n"
         "</Task>\n"
     )
 

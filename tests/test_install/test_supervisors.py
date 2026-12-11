@@ -20,7 +20,6 @@ from headroom.install.supervisors import (
     _render_windows_vbs_launcher,
     _windows_boot_trigger,
     _windows_health_trigger,
-    _windows_hidden_launcher,
     _windows_task_xml,
     _WindowsTaskRegistrationError,
     install_supervisor,
@@ -45,11 +44,7 @@ def test_windows_task_xml_user_scope_is_hidden_s4u() -> None:
     assert "<Command>C:\\tmp\\default\\ensure-headroom.cmd</Command>" in xml
 
 
-def test_windows_task_xml_user_scope_supports_interactive_token(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "headroom.install.supervisors._windows_hidden_launcher",
-        lambda script: ("C:\\py\\pythonw.exe", f'-c "launch" "{script}"'),
-    )
+def test_windows_task_xml_user_scope_supports_interactive_token() -> None:
     xml = _windows_task_xml(
         "C:\\tmp\\default\\ensure-headroom.cmd",
         trigger_xml=_windows_health_trigger(),
@@ -61,76 +56,6 @@ def test_windows_task_xml_user_scope_supports_interactive_token(monkeypatch) -> 
     assert "<LogonType>InteractiveToken</LogonType>" in xml
     assert "<RunLevel>LeastPrivilege</RunLevel>" in xml
     assert "<Interval>PT5M</Interval>" in xml
-    # Interactive-token runs must not open a visible console window.
-    assert "<Command>C:\\py\\pythonw.exe</Command>" in xml
-    assert '<Arguments>-c "launch" "C:\\tmp\\default\\ensure-headroom.cmd"</Arguments>' in xml
-
-
-def test_windows_task_xml_interactive_token_without_pythonw(monkeypatch) -> None:
-    # No pythonw: keep the bare script so recovery still runs.
-    monkeypatch.setattr(
-        "headroom.install.supervisors._windows_hidden_launcher", lambda script: None
-    )
-    xml = _windows_task_xml(
-        "C:\\tmp\\default\\ensure-headroom.cmd",
-        trigger_xml=_windows_health_trigger(),
-        scope="user",
-        logon_type="InteractiveToken",
-    )
-
-    assert "<Command>C:\\tmp\\default\\ensure-headroom.cmd</Command>" in xml
-    assert "<Arguments>" not in xml
-
-
-def test_windows_task_xml_s4u_keeps_bare_script(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "headroom.install.supervisors._windows_hidden_launcher",
-        lambda script: ("C:\\py\\pythonw.exe", "-c x"),
-    )
-    xml = _windows_task_xml(
-        "C:\\tmp\\default\\ensure-headroom.cmd",
-        trigger_xml=_windows_health_trigger(),
-        scope="user",
-    )
-
-    assert "<Command>C:\\tmp\\default\\ensure-headroom.cmd</Command>" in xml
-    assert "pythonw" not in xml
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="runs a real .cmd via pythonw")
-def test_windows_hidden_launcher_propagates_failure_status(tmp_path) -> None:
-    # A failing health script must fail the task action (conhost --headless
-    # reported 0 here), with the script still actually run.
-    marker = tmp_path / "ran.txt"
-    script = tmp_path / "dir with space" / "ensure-headroom.cmd"
-    script.parent.mkdir()
-    script.write_text(f'@echo off\r\necho ran> "{marker}"\r\nexit /b 13\r\n')
-
-    launcher = _windows_hidden_launcher(str(script))
-    if launcher is None:
-        pytest.skip("pythonw.exe not available next to sys.executable")
-    command, arguments = launcher
-    result = subprocess.run(f'"{command}" {arguments}', timeout=60)
-
-    assert result.returncode == 13
-    assert marker.read_text().strip() == "ran"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="runs the generated cmd/ps1 chain")
-def test_windows_hidden_launcher_runs_generated_runner_chain(tmp_path) -> None:
-    # The health action is the generated .cmd shim -> powershell -> .ps1;
-    # the exit status has to survive the whole chain.
-    ps1 = tmp_path / "dir with space" / "ensure-headroom.ps1"
-    cmd = ps1.with_suffix(".cmd")
-    _render_windows_runner(ps1, cmd, ["cmd", "/c", "exit 13"])
-
-    launcher = _windows_hidden_launcher(str(cmd))
-    if launcher is None:
-        pytest.skip("pythonw.exe not available next to sys.executable")
-    command, arguments = launcher
-    result = subprocess.run(f'"{command}" {arguments}', timeout=60)
-
-    assert result.returncode == 13
 
 
 def test_windows_task_xml_vbs_uses_wscript() -> None:
@@ -774,6 +699,45 @@ def test_install_windows_user_task_failure_cleans_up_and_falls_back(
     warning = capsys.readouterr().out
     assert "session-scoped" in warning
     assert "will not run while you are logged off" in warning
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs the registered wscript action")
+@pytest.mark.parametrize("deploy_dir", ["deploy&default", "deploy dir"])
+def test_install_windows_user_task_fallback_action_reports_health_failure(
+    monkeypatch, tmp_path: Path, deploy_dir: str
+) -> None:
+    # The fallback health action must surface a failing runner's exit status
+    # (Task Scheduler's LastTaskResult), including from a path with `&`.
+    deploy = tmp_path / deploy_dir
+    deploy.mkdir()
+    _stub_windows_task_install(monkeypatch, deploy)
+    registrations: list[tuple[str, str]] = []
+
+    def fake_register(name: str, xml: str, *, expected_logon_type: str) -> None:
+        registrations.append((xml, expected_logon_type))
+        if expected_logon_type == "S4U":
+            raise _WindowsTaskRegistrationError("registration denied")
+
+    monkeypatch.setattr("headroom.install.supervisors._register_windows_task", fake_register)
+    monkeypatch.setattr(
+        "headroom.install.supervisors._cleanup_windows_tasks_for_fallback",
+        lambda names, must_delete: None,
+    )
+    install_supervisor(_manifest(supervisor=SupervisorKind.TASK.value))
+    (deploy / "ensure-headroom.ps1").write_text(
+        "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'ran.txt') -Value ran\nexit 13\n"
+    )
+
+    fallback_xml, fallback_logon_type = registrations[-1]
+    assert fallback_logon_type == "InteractiveToken"
+    action = _parse_windows_task_xml(fallback_xml).find(".//{*}Exec")
+    assert action is not None
+    command = action.findtext("{*}Command")
+    arguments = action.findtext("{*}Arguments")
+    result = subprocess.run(f'"{command}" {arguments}', timeout=120)
+
+    assert result.returncode == 13
+    assert (deploy / "ran.txt").read_text().strip() == "ran"
 
 
 def test_install_windows_user_task_silent_downgrade_uses_fallback(
