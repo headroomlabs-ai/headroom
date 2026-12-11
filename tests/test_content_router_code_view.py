@@ -48,6 +48,10 @@ error so that misconfiguration is caught early rather than at request time.
 Most deployments keep the file next to the binary and never edit it by hand.
 """
 
+_MARKDOWN_WITH_EXAMPLES = (
+    _MARKDOWN + "\n## Example\n\nA typical caller looks like this:\n\n```python\n" + _CODE + "```\n"
+)
+
 _PYTEST = """============================= test session starts ==============================
 platform linux -- Python 3.12.1, pytest-8.3.2, pluggy-1.5.0
 collected 42 items
@@ -109,8 +113,12 @@ def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter)
 
 @pytest.mark.parametrize(
     "text",
-    [_numbered(_MARKDOWN, "\t"), _numbered(_MARKDOWN, "→")],
-    ids=["cat_n_markdown", "read_arrow_markdown"],
+    [
+        _numbered(_MARKDOWN, "\t"),
+        _numbered(_MARKDOWN, "→"),
+        _numbered(_MARKDOWN_WITH_EXAMPLES, "\t"),  # code only inside fenced examples
+    ],
+    ids=["cat_n_markdown", "read_arrow_markdown", "markdown_with_fenced_code"],
 )
 def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.TEXT

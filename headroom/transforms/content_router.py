@@ -1795,6 +1795,8 @@ def _strip_detection_envelope(content: str) -> str:
 # (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
 # ``path-`` that multi-file grep prints.
 _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*\d+(?:→|\t|:|-)")
+_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)", re.MULTILINE)
+_FENCED_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
 _CODE_VIEW_MIN_LINES = 3
 _CODE_VIEW_MIN_FRACTION = 0.8
 
@@ -1819,7 +1821,13 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
             body_lines.append(line[match.end() :])
     if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
-    body = _detect_content_chain("\n".join(body_lines))
+    body_text = "\n".join(body_lines)
+    # A document whose code sits in fenced examples (a README, a guide) is prose:
+    # require code evidence outside the fences before leaving the text route.
+    outside = _FENCED_BLOCK_RE.sub("", body_text) if _FENCE_LINE_RE.search(body_text) else body_text
+    if not outside.strip():
+        return None
+    body = _detect_content_chain(outside)
     if body.content_type is not ContentType.SOURCE_CODE:
         return None
     return DetectionResult(
