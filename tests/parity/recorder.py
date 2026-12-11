@@ -1285,6 +1285,81 @@ def _varied_code_inputs() -> list[str]:
         "    return sum(result)\n"
     )
 
+    # Exported classes (#5087): `export class`, `export default class`,
+    # `export abstract class` and a decorator before `export` go through
+    # the class path, so their long method bodies are truncated.
+    typescript_exported_classes = (
+        "import { Store } from './store';\n\n"
+        "export interface Item {\n"
+        "    id: number;\n"
+        "    label: string;\n"
+        "}\n\n"
+        "export abstract class BaseRepository<T extends Item> {\n"
+        "    protected items: T[] = [];\n\n"
+        "    abstract key(item: T): string;\n\n"
+        "    add(item: T): void {\n"
+        "        this.items.push(item);\n"
+        "        if (this.items.length > 1000) {\n"
+        "            this.items.shift();\n"
+        "        }\n"
+        "        this.items.sort((a, b) => a.id - b.id);\n"
+        "        this.items = this.items.filter((x) => x.label !== '');\n"
+        "    }\n"
+        "}\n\n"
+        "@sealed\n"
+        "export class ItemRepository extends BaseRepository<Item> {\n"
+        "    key(item: Item): string {\n"
+        "        return `${item.id}:${item.label}`;\n"
+        "    }\n\n"
+        "    find(id: number): Item | undefined {\n"
+        "        for (const item of this.items) {\n"
+        "            if (item.id === id) {\n"
+        "                return item;\n"
+        "            }\n"
+        "        }\n"
+        "        return undefined;\n"
+        "    }\n"
+        "}\n\n"
+        "export default class Cache {\n"
+        "    private hits = 0;\n\n"
+        "    get(store: Store, id: number): number {\n"
+        "        const value = store.read(id);\n"
+        "        if (value === undefined) {\n"
+        "            return -1;\n"
+        "        }\n"
+        "        this.hits += 1;\n"
+        "        return value;\n"
+        "    }\n"
+        "}\n"
+    )
+    javascript_exported_classes = (
+        "import { render } from './render';\n\n"
+        "export class Widget {\n"
+        "    constructor(name) {\n"
+        "        this.name = name;\n"
+        "        this.count = 0;\n"
+        "    }\n\n"
+        "    draw(ctx) {\n"
+        "        ctx.clear();\n"
+        "        ctx.draw(this.name);\n"
+        "        this.count += 1;\n"
+        "        render(ctx, this.count);\n"
+        "        return ctx;\n"
+        "    }\n"
+        "}\n\n"
+        "export default class Panel {\n"
+        "    open(ctx) {\n"
+        "        for (const w of this.widgets) {\n"
+        "            if (!w) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            w.draw(ctx);\n"
+        "        }\n"
+        "        return ctx;\n"
+        "    }\n"
+        "}\n"
+    )
+
     return [
         python_basic,
         python_nodoc,
@@ -1312,6 +1387,8 @@ def _varied_code_inputs() -> list[str]:
         f"{cpp_basic}\n// variant 1",
         f"{typescript_basic}\n// variant 1",
         f"{python_orchestrator}\n# variant 1",
+        typescript_exported_classes,
+        javascript_exported_classes,
     ]
 
 
