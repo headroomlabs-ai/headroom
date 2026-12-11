@@ -175,7 +175,8 @@ def _reexec_with_malloc_tuning() -> None:
     if not missing:
         return
     os.environ.update(missing)
-    os.execv(sys.executable, [sys.executable, "-m", "headroom.cli", *sys.argv[1:]])
+    # -P keeps the working directory off sys.path in the replacement process.
+    os.execv(sys.executable, [sys.executable, "-P", "-m", "headroom.cli", *sys.argv[1:]])
 
 
 def _get_env_int_optional(name: str) -> int | None:
@@ -722,6 +723,18 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--upstream-watchdog-seconds",
+    type=click.IntRange(min=0),
+    default=None,
+    envvar="HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+    help=(
+        "Seconds a request may wait to get onto an upstream connection before "
+        "it fails with 504 and the shared upstream client is replaced "
+        "(default: 60, 0 disables). Catches HTTP/2 connection stalls that the "
+        "other timeouts cannot see. Env: HEADROOM_UPSTREAM_WATCHDOG_SECONDS."
+    ),
+)
+@click.option(
     "--anthropic-buffered-request-timeout-seconds",
     type=click.IntRange(min=1),
     default=None,
@@ -1015,6 +1028,20 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-tool-receipts",
+    type=click.Choice(["off", "text"], case_sensitive=False),
+    default="text",
+    show_default=True,
+    envvar="HEADROOM_MEMORY_TOOL_RECEIPTS",
+    help=(
+        "How to record proxy-run memory tool calls in the client stream. The calls are "
+        "hidden from the client (GH #2195), so without a receipt later turns cannot tell a "
+        "save ran and save again (GH #4888). text (default): append a short receipt text "
+        "block, e.g. '[headroom memory] memory_save ok id=7f58fdac'; off: leave the stream "
+        "clean. Env: HEADROOM_MEMORY_TOOL_RECEIPTS."
+    ),
+)
+@click.option(
     "--no-memory-context",
     is_flag=True,
     envvar="HEADROOM_NO_MEMORY_CONTEXT",
@@ -1274,6 +1301,7 @@ def proxy(
     connect_timeout_seconds: int | None,
     write_timeout_seconds: int | None,
     upstream_tcp_keepalive_seconds: int | None,
+    upstream_watchdog_seconds: int | None,
     anthropic_buffered_request_timeout_seconds: int | None,
     anthropic_pre_upstream_concurrency: int | None,
     anthropic_pre_upstream_acquire_timeout_seconds: float | None,
@@ -1302,6 +1330,7 @@ def proxy(
     memory_storage: str,
     memory_project_root: str,
     no_memory_tools: bool,
+    memory_tool_receipts: str,
     no_memory_context: bool,
     memory_top_k: int,
     memory_qdrant_url: str | None,
@@ -1644,6 +1673,9 @@ def proxy(
         upstream_tcp_keepalive_seconds=(
             upstream_tcp_keepalive_seconds if upstream_tcp_keepalive_seconds is not None else 30
         ),
+        upstream_watchdog_seconds=(
+            upstream_watchdog_seconds if upstream_watchdog_seconds is not None else 60
+        ),
         anthropic_buffered_request_timeout_seconds=(
             anthropic_buffered_request_timeout_seconds
             if anthropic_buffered_request_timeout_seconds is not None
@@ -1696,6 +1728,7 @@ def proxy(
         memory_storage_mode=cast(Literal["project", "user", "global"], memory_storage.lower()),
         memory_project_root_override=memory_project_root,
         memory_inject_tools=not no_memory_tools,
+        memory_tool_receipts=cast(Literal["off", "text"], memory_tool_receipts.lower()),
         memory_inject_context=not no_memory_context,
         memory_top_k=memory_top_k,
         **qdrant_overrides,
