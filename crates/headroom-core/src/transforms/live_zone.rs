@@ -737,6 +737,7 @@ fn kompress_or_noop(
             return DispatchResult::Compressed {
                 strategy: STRATEGY_KOMPRESS,
                 compressed: result.compressed,
+                advertised_key: None,
             };
         }
     }
@@ -1223,6 +1224,7 @@ fn compress_one_block(
         DispatchResult::Compressed {
             strategy,
             compressed,
+            advertised_key,
         } => {
             let original_bytes = content_text.len();
             // PR-B7: when a CCR store is wired, persist the original
@@ -1274,6 +1276,12 @@ fn compress_one_block(
                 // storage capacity).
                 if let (Some(store), Some(hash)) = (ccr_store, ccr_hash_emitted.as_deref()) {
                     store.put(hash, content_text);
+                    // The compressor's own retrieval instruction (e.g. the
+                    // diff `Retrieve full diff: hash=` MD5 key) must resolve
+                    // through the same store.
+                    if let Some(key) = advertised_key.as_deref() {
+                        store.put(key, content_text);
+                    }
                 }
                 let replacement_bytes = serde_json::to_vec(&compressed_for_replacement)
                     .expect("string is always JSON-encodable");
@@ -1683,6 +1691,10 @@ enum DispatchResult {
     Compressed {
         strategy: &'static str,
         compressed: String,
+        /// Retrieval key the compressor itself advertised in `compressed`
+        /// (e.g. the diff `Retrieve full diff: hash=` MD5 key). Persisted
+        /// alongside the `<<ccr:HASH>>` key when a CCR store is wired.
+        advertised_key: Option<String>,
     },
     /// A compressor ran and failed loudly. The error string is
     /// surfaced via the manifest; the proxy logs it.
@@ -1743,6 +1755,7 @@ fn dispatch_compressor(
                     return DispatchResult::Compressed {
                         strategy: "json_minifier",
                         compressed: minified,
+                        advertised_key: None,
                     };
                 }
                 return DispatchResult::NoOp {
@@ -1752,6 +1765,7 @@ fn dispatch_compressor(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SMART_CRUSHER,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::BuildOutput => {
@@ -1764,6 +1778,7 @@ fn dispatch_compressor(
             DispatchResult::Compressed {
                 strategy: STRATEGY_LOG_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::SearchResults => {
@@ -1776,6 +1791,7 @@ fn dispatch_compressor(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SEARCH_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::GitDiff => {
@@ -1794,6 +1810,7 @@ fn dispatch_compressor(
             DispatchResult::Compressed {
                 strategy: STRATEGY_DIFF_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: result.cache_key,
             }
         }
         // Routes to the tree-sitter-backed CodeAwareCompressor (PR-B4).
@@ -1819,6 +1836,7 @@ fn dispatch_compressor(
             DispatchResult::Compressed {
                 strategy: STRATEGY_CODE_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         // Cache-only EXTRACTIVE prose compressor (PR-B4): Kompress drops

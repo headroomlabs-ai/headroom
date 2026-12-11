@@ -222,7 +222,16 @@ fn mixed_diff_with_store_still_collapses_and_persists_original() {
         panic!("with a store the collapsed lockfile must still be emitted");
     };
     let new_body = new_body.get().to_string();
-    assert!(new_body.contains("Retrieve full diff: hash="));
+    let advertised = new_body
+        .split("Retrieve full diff: hash=")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("collapsed diff must advertise a full-diff retrieval hash");
+    assert_eq!(
+        store.get(advertised).as_deref(),
+        Some(diff.as_str()),
+        "the advertised full-diff hash must resolve to the original diff"
+    );
     let hash = compute_key(diff.as_bytes());
     assert!(new_body.contains(&format!("<<ccr:{hash}>>")));
     assert_eq!(store.get(&hash).as_deref(), Some(diff.as_str()));
