@@ -1794,35 +1794,38 @@ def _strip_detection_envelope(content: str) -> str:
 # ``cat -n``/``nl -ba`` (``  12\t``), and ``grep -n``/``rg -n`` on one file
 # (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
 # ``path-`` that multi-file grep prints.
-_CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*\d+(?:→|\t|:|-)")
-_FENCE_RE = re.compile(r"^\s*(```|~~~)\s*(\S*)")
+_CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)")
+# CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 
 
-def _outside_fences(lines: list[str]) -> list[str]:
-    """Lines of a possibly partial view that lie outside fenced examples.
+def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str]:
+    """Lines of a view that lie outside fenced examples.
 
-    A view can start or end inside a fence, so fences are paired as they come:
-    a fence with a language tag (```python) always opens; a bare fence closes the
-    open block, or else, when it is the first fence in view, closes a block that
-    began above the view (the lines before it are dropped); any other bare fence
-    opens. A block still open at the end runs to the end of the view.
+    Fences pair as in CommonMark: a closer is a bare run of the opener's marker,
+    at least as long. A view may end inside an example, so a block still open
+    at the end runs to the end. A view that starts mid-file may also start
+    inside one: with ``first_bare_fence_closes`` an unpaired bare first fence is
+    read as the closer of a block begun above the view, dropping the lines
+    before it.
     """
     out: list[str] = []
-    inside: str | None = None
+    opener: str | None = None
     seen_fence = False
     for line in lines:
         m = _FENCE_RE.match(line)
         if m is None:
-            if inside is None:
+            if opener is None:
                 out.append(line)
             continue
-        delim, tag = m.groups()
-        if inside is not None and delim == inside and not tag:
-            inside = None
-        elif inside is None and not tag and not seen_fence:
+        run, info = m.groups()
+        if opener is not None:
+            if not info and run[0] == opener[0] and len(run) >= len(opener):
+                opener = None
+        elif not info and not seen_fence and first_bare_fence_closes:
             out.clear()
-        elif inside is None:
-            inside = delim
+        else:
+            opener = run
         seen_fence = True
     return out
 
@@ -1840,31 +1843,40 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     When nearly every line carries the prefix, detect the prefix-stripped body
     instead; only a SOURCE_CODE body changes the verdict, so numbered prose
     (Markdown, text) keeps its PLAIN_TEXT route.
+
+    Only the text outside fenced examples is judged: a guide's code examples do
+    not make it code, and a docstring's example (a log, say) does not hide the
+    code around it. A view that starts past line 1 may start inside an example;
+    both readings of its first bare fence are tried, and either one finding code
+    is enough, since compressing code corrupts it while sparing prose only
+    forgoes savings.
     """
     lines = [line for line in _strip_detection_envelope(content).splitlines() if line.strip()]
     if len(lines) < _CODE_VIEW_MIN_LINES:
         return None
     body_lines = []
+    first_line_no: int | None = None
     for line in lines:
         match = _CODE_VIEW_PREFIX_RE.match(line)
         if match is not None:
             body_lines.append(line[match.end() :])
+            if first_line_no is None:
+                first_line_no = int(match.group(1))
     if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
-    # A document whose code sits in fenced examples (a README, a guide) is prose,
-    # and a docstring's fenced example (a log, say) can mask the code around it:
-    # judge only the text outside fences.
-    outside = "\n".join(_outside_fences(body_lines))
-    if not outside.strip():
-        return None
-    body = _detect_content_chain(outside)
-    if body.content_type is not ContentType.SOURCE_CODE:
-        return None
-    return DetectionResult(
-        content_type=ContentType.SOURCE_CODE,
-        confidence=max(body.confidence, 0.8),
-        metadata=body.metadata,
-    )
+    readings = (False,) if first_line_no == 1 else (False, True)
+    for first_bare_fence_closes in readings:
+        outside = "\n".join(_outside_fences(body_lines, first_bare_fence_closes))
+        if not outside.strip():
+            continue
+        body = _detect_content_chain(outside)
+        if body.content_type is ContentType.SOURCE_CODE:
+            return DetectionResult(
+                content_type=ContentType.SOURCE_CODE,
+                confidence=max(body.confidence, 0.8),
+                metadata=body.metadata,
+            )
+    return None
 
 
 def _detect_content(content: str) -> DetectionResult:

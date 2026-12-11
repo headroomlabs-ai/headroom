@@ -123,6 +123,26 @@ def test_partial_read_ending_inside_a_docstring_log_example_stays_code(
     assert router._determine_strategy(_numbered(excerpt, "→")) not in _KOMPRESS_ROUTES
 
 
+_LOG_LINES = "\n".join(
+    f"2026-12-11 18:26:{n:02d} worker 1: completed queued job {2400 + n} in 101 ms"
+    for n in range(29)
+)
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [("```", "```"), ("````text", "````"), ("```text", "`````")],
+    ids=["bare_fences", "four_backticks", "longer_closer"],
+)
+def test_whole_file_with_docstring_example_before_code_stays_code(
+    router: ContentRouter, opener: str, closer: str
+) -> None:
+    module = (
+        f'"""Job loader.\n\nExample output:\n\n{opener}\n{_LOG_LINES}\n{closer}\n"""\n\n' + _CODE
+    )
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
 def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter) -> None:
     hits = "\n".join(
         f"src/pkg/loader.py:{n}:{line}"
@@ -151,6 +171,11 @@ def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter)
 )
 def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.TEXT
+
+
+def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: ContentRouter) -> None:
+    guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
+    assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT
 
 
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
