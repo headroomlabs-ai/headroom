@@ -467,6 +467,10 @@ class ProxyConfig:
     memory_enabled: bool = False
     memory_backend: Literal["local", "qdrant-neo4j"] = "local"
     memory_db_path: str = ""  # Empty = auto: {cwd}/.headroom/memory.db
+    # Explicit directory holding the per-project memory stores (one subdir per
+    # project). Empty = derive from the strategy and, when the operator named
+    # one, from memory_db_path. See helpers.memory_storage_root_from_config.
+    memory_storage_root: str = ""
     # Per-project memory routing (GH #462). ``project`` (the new default)
     # gives each resolved workspace its own SQLite DB so cross-project
     # bleed becomes structurally impossible. ``user`` partitions by
@@ -474,6 +478,11 @@ class ProxyConfig:
     # behaviour (existing memories remain reachable here).
     memory_storage_mode: Literal["project", "user", "global"] = "project"
     memory_project_root_override: str = ""
+    # GH #4712: how a resolved cwd becomes a project key. ``cwd`` (default)
+    # is today's per-directory key. ``git`` keys on the repository's common
+    # git dir so linked worktrees and subdirectories of one repo share one
+    # memory DB.
+    memory_project_key_strategy: Literal["cwd", "git"] = "cwd"
     memory_inject_tools: bool = True
     # GH #4888: proxy-run memory calls are withheld from the client, so the
     # client's history shows the model's own text with no tool call behind it

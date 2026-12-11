@@ -995,6 +995,20 @@ def dashboard(port: int | None, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--memory-storage-root",
+    default="",
+    envvar="HEADROOM_MEMORY_STORAGE_ROOT",
+    help=(
+        "Directory holding the per-project memory stores (one subdirectory per "
+        "project). Used in --memory-storage=project/user; wins over "
+        "--memory-db-path. Default: the directory of an explicit "
+        "--memory-db-path, else ~/.headroom/memory in --memory-project-key=git "
+        "and {cwd}/.headroom/memories otherwise. Ignored in "
+        "--memory-storage=global, which uses the DB path itself. "
+        "Env: HEADROOM_MEMORY_STORAGE_ROOT."
+    ),
+)
+@click.option(
     "--memory-storage",
     type=click.Choice(["project", "user", "global"], case_sensitive=False),
     default="project",
@@ -1016,6 +1030,24 @@ def dashboard(port: int | None, no_open: bool) -> None:
         "client doesn't put a cwd in the system prompt or you want to force a specific "
         "workspace. Takes effect after the x-headroom-project-id and x-headroom-cwd "
         "headers. Env: HEADROOM_MEMORY_PROJECT_ROOT."
+    ),
+)
+@click.option(
+    "--memory-project-key",
+    type=click.Choice(["cwd", "git"], case_sensitive=False),
+    default="cwd",
+    show_default=True,
+    envvar="HEADROOM_MEMORY_PROJECT_KEY",
+    help=(
+        "How a resolved cwd becomes the per-project memory key (GH #4712). "
+        "cwd (default): key on the directory itself — two sessions in different "
+        "directories of one repo get different DBs. git: key on the repository's "
+        "common git dir, so the main checkout, linked worktrees, and subdirectories "
+        "share one DB per repo; non-git and non-local paths fall back to the cwd key. "
+        "In git mode per-project stores live under ~/.headroom/memory unless "
+        "--memory-storage-root names a directory (or --memory-db-path seeds one), "
+        "so every launch from any worktree reaches the same store. "
+        "Env: HEADROOM_MEMORY_PROJECT_KEY."
     ),
 )
 @click.option(
@@ -1327,8 +1359,10 @@ def proxy(
     read_maturation_min_size_bytes: int,
     memory: bool,
     memory_db_path: str,
+    memory_storage_root: str,
     memory_storage: str,
     memory_project_root: str,
+    memory_project_key: str,
     no_memory_tools: bool,
     memory_tool_receipts: str,
     no_memory_context: bool,
@@ -1725,8 +1759,10 @@ def proxy(
         # Stateless mode disables memory (requires SQLite on disk)
         memory_enabled=False if is_stateless else (memory or (learn and not no_learn)),
         memory_db_path=memory_db_path,
+        memory_storage_root=memory_storage_root,
         memory_storage_mode=cast(Literal["project", "user", "global"], memory_storage.lower()),
         memory_project_root_override=memory_project_root,
+        memory_project_key_strategy=cast(Literal["cwd", "git"], memory_project_key.lower()),
         memory_inject_tools=not no_memory_tools,
         memory_tool_receipts=cast(Literal["off", "text"], memory_tool_receipts.lower()),
         memory_inject_context=not no_memory_context,

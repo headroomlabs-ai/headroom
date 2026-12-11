@@ -157,6 +157,7 @@ from headroom.proxy.helpers import (
     _setup_file_logging,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
+    memory_storage_root_from_config,
     overload_retry_is_futile,
     resolve_display_provider,
     retry_after_ms,
@@ -1663,10 +1664,34 @@ class HeadroomProxy(
                 "Run without --stateless to enable persistent memory."
             )
         elif config.memory_enabled:
-            # Resolve memory DB path: empty → project-scoped default
+            from headroom.memory.storage_router import MemoryStorageMode, ProjectKeyStrategy
+
+            try:
+                _storage_mode = MemoryStorageMode(config.memory_storage_mode)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
+                    f"expected one of {[m.value for m in MemoryStorageMode]}"
+                ) from exc
+
+            # Resolve memory DB path: empty → project-scoped default. In the
+            # routed modes an explicit storage root owns the layout, so its
+            # directory hosts the implicit bootstrap DB too: creating .headroom
+            # in the launch directory fails a routed proxy started from a
+            # read-only checkout even though its memory root is writable. Global
+            # mode uses this file AS the shared store, so it keeps the
+            # launch-local path — relocating it would silently point an existing
+            # global deployment at a new, empty DB. Explicit paths are never
+            # rewritten.
             _mem_db_path = config.memory_db_path
             if not _mem_db_path:
-                _mem_dir = Path.cwd() / ".headroom"
+                _mem_storage_root = memory_storage_root_from_config(config)
+                _routed = _storage_mode is not MemoryStorageMode.GLOBAL
+                _mem_dir = (
+                    Path(_mem_storage_root)
+                    if _mem_storage_root and _routed
+                    else Path.cwd() / ".headroom"
+                )
                 _mem_dir.mkdir(parents=True, exist_ok=True)
                 _mem_db_path = str(_mem_dir / "memory.db")
                 logger.info(f"Memory: Project-scoped DB at {_mem_db_path}")
@@ -1684,20 +1709,11 @@ class HeadroomProxy(
                     f"expected one of {[m.value for m in MemoryMode]}"
                 ) from exc
 
-            from headroom.memory.storage_router import MemoryStorageMode
-
-            try:
-                _storage_mode = MemoryStorageMode(config.memory_storage_mode)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid memory_storage_mode={config.memory_storage_mode!r}; "
-                    f"expected one of {[m.value for m in MemoryStorageMode]}"
-                ) from exc
-
             memory_config = MemoryConfig(
                 enabled=True,
                 backend=config.memory_backend,
                 db_path=_mem_db_path,
+                storage_root=memory_storage_root_from_config(config),
                 inject_tools=config.memory_inject_tools,
                 use_native_tool=config.memory_use_native_tool,
                 inject_context=config.memory_inject_context,
@@ -1706,6 +1722,7 @@ class HeadroomProxy(
                 mode=_memory_mode,
                 storage_mode=_storage_mode,
                 project_root_override=config.memory_project_root_override,
+                project_key_strategy=ProjectKeyStrategy(mode=config.memory_project_key_strategy),
                 qdrant_url=config.memory_qdrant_url,
                 qdrant_host=config.memory_qdrant_host,
                 qdrant_port=config.memory_qdrant_port,
@@ -6936,6 +6953,7 @@ _SETTINGS_CONFIG_ALIASES: dict[str, str] = {
     "request_timeout": "request_timeout_seconds",
     "min_evidence": "traffic_learning_min_evidence",
     "memory_project_root": "memory_project_root_override",
+    "memory_project_key": "memory_project_key_strategy",
     "anthropic_base_url": "anthropic_api_url",
     "openai_base_url": "openai_api_url",
     "region": "bedrock_region",
