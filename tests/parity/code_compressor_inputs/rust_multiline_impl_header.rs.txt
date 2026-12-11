@@ -1,0 +1,28 @@
+//! Synthetic: headroom's own Rust has no multi-line `impl` header whose
+//! opening brace shares a line with the header's tail (#4623).
+use std::fmt::Debug;
+
+pub struct Wrapper<T> {
+    inner: Vec<T>,
+}
+
+impl<T> Wrapper<T>
+where T: Debug + Clone {
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for item in &self.inner {
+            out.push_str(&format!("{item:?}"));
+            out.push(',');
+        }
+        if out.ends_with(',') {
+            out.pop();
+        }
+        let count = self.inner.len();
+        let label = if count == 1 { "item" } else { "items" };
+        format!("{count} {label}: [{out}]")
+    }
+
+    pub fn first(&self) -> Option<T> {
+        self.inner.first().cloned()
+    }
+}
