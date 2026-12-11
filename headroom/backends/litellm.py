@@ -17,6 +17,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -874,28 +875,45 @@ def _translated_tool_kwargs(
 # Anthropic effort -> OpenAI ``reasoning_effort``. ``xhigh``/``max`` clamp to
 # ``high``: litellm refuses ``xhigh`` for the current GPT models before sending.
 _OPENAI_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+_OPENAI_EFFORT_ORDER = ("low", "medium", "high")
+
+# The lowest effort a model takes, for models that refuse ``low``. OpenAI's GPT-5
+# Pro takes only ``high``; GPT-5.2 Pro and later Pro models start at ``medium``.
+# Matched by name, dated snapshots included, because the litellm catalog in the
+# lock does not record which efforts these models refuse.
+_OPENAI_EFFORT_FLOORS = (
+    (re.compile(r"gpt-5-pro(-\d{4}-\d{2}-\d{2})?"), "high"),
+    (re.compile(r"gpt-5\.\d+-pro(-\d{4}-\d{2}-\d{2})?"), "medium"),
+)
 
 
-def _openai_reasoning_effort(body: dict[str, Any]) -> str | None:
-    """The OpenAI ``reasoning_effort`` a Claude request asks for, if it asks.
+def _openai_reasoning_effort(body: dict[str, Any], model: str) -> str | None:
+    """The OpenAI ``reasoning_effort`` a Claude request asks of ``model``, if it asks.
 
     An explicit ``output_config.effort`` wins. Otherwise a fixed thinking budget
     is bucketed with the thresholds litellm uses for the reverse mapping
     (1024/2048/4096). No thinking config, ``disabled`` and bare ``adaptive``
     return None, so the target model's own default applies: ``none`` is not a
-    safe stand-in, because some models (gpt-6.1-sol) reject it.
+    safe stand-in, because some models (gpt-6.1-sol) reject it. An effort below
+    the lowest one ``model`` takes is raised to that one.
     """
     output_config = body.get("output_config")
     effort = output_config.get("effort") if isinstance(output_config, dict) else None
     if isinstance(effort, str) and effort in _OPENAI_EFFORT:
-        return _OPENAI_EFFORT[effort]
-    thinking = body.get("thinking")
-    if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
-        return None
-    budget = thinking.get("budget_tokens")
-    if not isinstance(budget, int) or isinstance(budget, bool):
-        return None
-    return "low" if budget < 2048 else "medium" if budget < 4096 else "high"
+        wanted = _OPENAI_EFFORT[effort]
+    else:
+        thinking = body.get("thinking")
+        if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+            return None
+        budget = thinking.get("budget_tokens")
+        if not isinstance(budget, int) or isinstance(budget, bool):
+            return None
+        wanted = "low" if budget < 2048 else "medium" if budget < 4096 else "high"
+    name = model.removeprefix("openai/")
+    for pattern, floor in _OPENAI_EFFORT_FLOORS:
+        if pattern.fullmatch(name):
+            return max(wanted, floor, key=_OPENAI_EFFORT_ORDER.index)
+    return wanted
 
 
 def _is_complete_json(text: str) -> bool:
@@ -1584,19 +1602,26 @@ class LiteLLMBackend(Backend):
         converted.extend(after_tool_results)
         return converted
 
-    def _apply_openai_reasoning_effort(self, kwargs: dict[str, Any], body: dict[str, Any]) -> None:
-        """Carry a Claude request's thinking effort to an OpenAI target.
+    def _apply_openai_params(self, kwargs: dict[str, Any], body: dict[str, Any]) -> None:
+        """Carry a Claude request's thinking effort and tool choice to an OpenAI target.
 
-        OpenAI only: it is the provider this mapping was verified against.
-        ``drop_params`` makes litellm drop the effort for a model that takes
-        none (gpt-4o) instead of refusing the whole request.
+        OpenAI only: it is the provider this mapping was verified against. The
+        effort is left out for a model litellm says takes none (gpt-4o). This
+        does not use ``drop_params``: that would also let litellm silently drop
+        a forced ``tool_choice``. A model missing from litellm's catalog (such
+        as gpt-6-luna in older litellm) is listed without ``tool_choice``, so
+        the choice is passed through explicitly instead of being refused.
         """
         if self.provider != "openai":
             return
-        effort = _openai_reasoning_effort(body)
-        if effort:
+        model = kwargs["model"].removeprefix("openai/")
+        effort = _openai_reasoning_effort(body, model)
+        if effort and "reasoning_effort" in (
+            litellm.get_supported_openai_params(model, custom_llm_provider="openai") or ()
+        ):
             kwargs["reasoning_effort"] = effort
-            kwargs["drop_params"] = True
+        if "tool_choice" in kwargs:
+            kwargs["allowed_openai_params"] = ["tool_choice"]
 
     def _system_field_to_message(self, system: Any) -> dict[str, Any]:
         """Convert Anthropic's top-level `system` field to an OpenAI-style message.
@@ -1742,7 +1767,6 @@ class LiteLLMBackend(Backend):
             # disabled for the turn. Never sent cross-vendor.
             if preserve_thinking and "thinking" in body:
                 kwargs["thinking"] = body["thinking"]
-            self._apply_openai_reasoning_effort(kwargs, body)
 
             # Tools (convert Anthropic format to OpenAI format)
             tool_kwargs, tool_error = _translated_tool_kwargs(
@@ -1758,6 +1782,7 @@ class LiteLLMBackend(Backend):
                     error=tool_error,
                 )
             kwargs.update(tool_kwargs)
+            self._apply_openai_params(kwargs, body)
             # Standard provider param — forward it instead of silently dropping.
             if "service_tier" in body:
                 kwargs["service_tier"] = body["service_tier"]
@@ -1877,7 +1902,6 @@ class LiteLLMBackend(Backend):
             # (see send_message for why). Never sent cross-vendor.
             if preserve_thinking and "thinking" in body:
                 kwargs["thinking"] = body["thinking"]
-            self._apply_openai_reasoning_effort(kwargs, body)
             tool_kwargs, tool_error = _translated_tool_kwargs(
                 body, cross_vendor=not preserve_thinking, bedrock=self.provider == "bedrock"
             )
@@ -1891,6 +1915,7 @@ class LiteLLMBackend(Backend):
                 )
                 return
             kwargs.update(tool_kwargs)
+            self._apply_openai_params(kwargs, body)
             if "system" in body:
                 kwargs["messages"].insert(0, self._system_field_to_message(body["system"]))
 

@@ -2,7 +2,9 @@
 
 Contract pinned here:
 - the thinking effort a Claude request asks for reaches OpenAI as
-  ``reasoning_effort``; a request that asks for none sends none;
+  ``reasoning_effort``, raised to the lowest effort the model takes (GPT-5 Pro
+  takes only ``high``); a request that asks for none sends none;
+- a forced tool choice reaches OpenAI, even for a model litellm does not know;
 - Anthropic server-side tools (tool search, web search) never reach OpenAI as
   parameterless functions, and Headroom does not inject its own tool-search tool
   into a request that route advice sends to another vendor;
@@ -15,6 +17,9 @@ Contract pinned here:
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -26,6 +31,7 @@ from tests._dotenv import importorskip_no_env_leak
 
 importorskip_no_env_leak("litellm")
 
+import headroom.backends.litellm as litellm_backend  # noqa: E402
 from headroom.backends.base import BackendResponse  # noqa: E402
 from headroom.backends.litellm import LiteLLMBackend  # noqa: E402
 from headroom.proxy.route_advice import BackendResolver, RouteAdvice  # noqa: E402
@@ -599,3 +605,108 @@ def test_headroom_does_not_inject_tool_search_into_a_cross_vendor_request(monkey
     assert response.status_code == 200, response.text
     assert received[0]["model"] == "gpt-6-luna"
     assert received[0]["tools"] == tools
+
+
+@pytest.fixture
+def openai_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """A local stand-in for OpenAI that records each request body and refuses it."""
+    received: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            received.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            reply = json.dumps({"error": {"message": "recorded", "type": "invalid_request_error"}})
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply.encode())
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/v1", received
+    server.shutdown()
+    thread.join()
+
+
+async def _upstream_payload(
+    body: dict[str, Any], *, stream: bool, server: tuple[str, list[dict[str, Any]]]
+) -> dict[str, Any]:
+    """The JSON litellm sends OpenAI for ``body``, after its own translation."""
+    api_base, received = server
+    real = litellm_backend.acompletion
+
+    async def to_local_server(**kwargs: Any) -> Any:
+        return await real(**kwargs, api_base=api_base, api_key="sk-test")
+
+    backend = LiteLLMBackend(provider="openai")
+    with patch("headroom.backends.litellm.acompletion", to_local_server):
+        if stream:
+            async for _ in backend.stream_message({**body, "stream": True}, {}):
+                pass
+        else:
+            await backend.send_message(body, {})
+    (payload,) = received
+    return payload
+
+
+def _sent_effort(payload: dict[str, Any]) -> str | None:
+    """``reasoning_effort`` on Chat Completions, ``reasoning.effort`` on Responses."""
+    return payload.get("reasoning_effort") or (payload.get("reasoning") or {}).get("effort")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("model", "request_fields", "expected"),
+    [
+        ("gpt-5-pro", {"thinking": {"type": "enabled", "budget_tokens": 1024}}, "high"),
+        ("gpt-5-pro-2025-10-06", {"output_config": {"effort": "medium"}}, "high"),
+        ("gpt-5.2-pro", {"thinking": {"type": "enabled", "budget_tokens": 1024}}, "medium"),
+        ("gpt-5.2-pro-2025-12-11", {"output_config": {"effort": "low"}}, "medium"),
+        ("gpt-5.4-pro", {"thinking": {"type": "enabled", "budget_tokens": 1024}}, "medium"),
+        ("gpt-5.4-pro-2026-03-05", {"output_config": {"effort": "max"}}, "high"),
+        ("gpt-5.2", {"thinking": {"type": "enabled", "budget_tokens": 1024}}, "low"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_effort_is_one_the_target_model_takes(
+    openai_server: tuple[str, list[dict[str, Any]]],
+    stream: bool,
+    model: str,
+    request_fields: dict[str, Any],
+    expected: str,
+) -> None:
+    body = {"model": model, "messages": [USER_TURN], **request_fields}
+
+    payload = await _upstream_payload(body, stream=stream, server=openai_server)
+
+    assert _sent_effort(payload) == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6-uncatalogued", "gpt-4o"])
+@pytest.mark.asyncio
+async def test_a_forced_tool_choice_reaches_openai_with_an_effort(
+    openai_server: tuple[str, list[dict[str, Any]]], stream: bool, model: str
+) -> None:
+    # gpt-6-uncatalogued stands for any GPT-6 model litellm's catalog lacks
+    # (gpt-6-luna in the locked litellm): litellm lists no tool_choice for it.
+    body = {
+        "model": model,
+        "output_config": {"effort": "high"},
+        "tools": [_tool("get_weather")],
+        "tool_choice": {"type": "tool", "name": "get_weather"},
+        "messages": [USER_TURN],
+    }
+
+    payload = await _upstream_payload(body, stream=stream, server=openai_server)
+
+    assert payload["tool_choice"] in (
+        {"type": "function", "function": {"name": "get_weather"}},  # Chat Completions
+        {"type": "function", "name": "get_weather"},  # Responses
+    )
+    assert _sent_effort(payload) == (None if model == "gpt-4o" else "high")
