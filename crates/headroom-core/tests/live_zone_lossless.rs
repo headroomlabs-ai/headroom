@@ -195,11 +195,13 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     let (shared_out, _) = dispatch(&shared_id, 2, &InMemoryCcrStore::new());
     assert_eq!(shared_out.as_deref().unwrap_or(small), small);
 
-    //    A filter stage that reads a file, an unlisted subcommand, or a
-    //    Make variable definition (it can select another recipe): no cleanup.
+    //    A filter stage that reads a file, an unlisted subcommand, a Make
+    //    variable definition (it can select another recipe), or a bare `make`
+    //    (the project's default goal may print a file): no cleanup.
     for command in [
         "cargo build | grep x a.py",
         "cargo run",
+        "make",
         "make show",
         "make -DSHOW_LOG test",
     ] {
@@ -327,6 +329,44 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     let (small_dup_out, _) = run(small_dup, &InMemoryCcrStore::new());
     let small_dup_out = small_dup_out.unwrap_or_else(|| small_dup.to_string());
     assert!(small_dup_out.contains("old 0") && small_dup_out.contains("old 1"));
+
+    //    Byte-exact mode: the table restores parsed values, not the
+    //    original JSON text (indentation, escapes), so no table ships,
+    //    above or below the byte threshold.
+    let pretty = format!(
+        "[\n  {{\"{key}\": \"a\\u0041\"}},\n  {{\"{key}\": \"b\"}},\n  {{\"{key}\": \"c\"}}\n]"
+    );
+    assert!(pretty.len() < 512);
+    let (pretty_default, action) = run(&pretty, &InMemoryCcrStore::new());
+    assert!(
+        matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "csv_schema",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    assert_ne!(pretty_default.as_deref(), Some(pretty.as_str()));
+    std::env::set_var("HEADROOM_LOSSLESS", "1");
+    let (pretty_exact, _) = run(&pretty, &InMemoryCcrStore::new());
+    let (array_exact, array_action) = run(&array, &InMemoryCcrStore::new());
+    std::env::remove_var("HEADROOM_LOSSLESS");
+    assert_eq!(pretty_exact.as_deref().unwrap_or(&pretty), pretty);
+    assert!(
+        !matches!(
+            array_action,
+            BlockAction::Compressed {
+                strategy: "csv_schema",
+                ..
+            }
+        ),
+        "{array_action:?}"
+    );
+    assert!(array_exact
+        .unwrap_or_else(|| array.clone())
+        .contains(&rows[0]));
 
     // 7. The kill switch turns every lossless reformat and terminal
     //    cleanup off.
