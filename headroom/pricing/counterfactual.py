@@ -841,6 +841,35 @@ def price_savings(
     )
 
 
+def price_deferred_tool_savings(
+    tokens: int,
+    *,
+    model: str,
+    mix: CacheMix | None = None,
+    provider: str | None = None,
+    fallback_rate_per_token: float | None = None,
+) -> PricedSavings:
+    """Price deferred tool-schema tokens: the cached prefix, at the billed tier.
+
+    The one rule the session summary, telemetry and the ledger all use. The tier
+    comes from the provider-billed mix alone, never from Headroom's local count:
+    the ledger re-prices events from the stored mix, which carries no local
+    count, so any other rule would make ``headroom savings`` disagree with the
+    session for the same turn, and changing the ledger's rule would re-price
+    every historical event.
+    """
+    mix = mix or CacheMix()
+    return price_savings(
+        tokens,
+        model=model,
+        mix=mix,
+        region=Region.PREFIX,
+        long_context=mix.is_long_context(threshold=long_context_threshold(model)),
+        provider=provider,
+        fallback_rate_per_token=fallback_rate_per_token,
+    )
+
+
 __all__ = [
     "BASIS_CATALOG",
     "BASIS_CATALOG_TTL_RATIO",
@@ -860,6 +889,7 @@ __all__ = [
     "long_context_threshold",
     "long_context_tier",
     "catalog_min_cacheable_tokens",
+    "price_deferred_tool_savings",
     "price_savings",
     "resolve_rates",
     "split_tokens",

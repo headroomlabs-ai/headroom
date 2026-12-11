@@ -597,6 +597,7 @@ def estimate_request_savings_usd(
         Region,
         long_context_premium_avoided_usd,
         long_context_threshold,
+        price_deferred_tool_savings,
         price_savings,
         weakest_basis,
     )
@@ -643,7 +644,13 @@ def estimate_request_savings_usd(
     compression = _price(
         compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
-    tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
+    tool_schema = price_deferred_tool_savings(
+        max(_coerce_int(tool_schema_tokens_saved), 0),
+        model=model,
+        mix=mix,
+        provider=provider,
+        fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+    )
     # Same tier as the fresh share: the uncompressed prompt would have carried
     # both across the threshold.
     replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)

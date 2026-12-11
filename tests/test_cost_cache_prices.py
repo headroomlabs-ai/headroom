@@ -503,13 +503,19 @@ def test_unavailable_savings_rate_is_told_apart_from_a_measured_zero(monkeypatch
     assert "(0.0%)" in _format_session_summary({"cost": zero}, {})
 
 
-def test_session_tool_savings_take_the_savings_tier_from_the_local_count(monkeypatch):
-    """Billed input under the long-context threshold, local count over it.
+def test_session_telemetry_and_ledger_tier_deferred_tools_on_the_billed_count(
+    monkeypatch, tmp_path
+):
+    """Billed input under the long-context cutoff, local count over it.
 
-    Telemetry values the deferred tokens at the long-context read rate because
-    it tiers on the larger of the two counts. The session summary tiered on
-    the billed count alone and reported half of that.
+    The session summary tiered deferred tools on the local count and reported
+    $0.06 at the long-context read rate, while the ledger, which re-prices from
+    the stored cache mix, reported $0.03 for the same turn. All three surfaces
+    now share one rule: the tier the provider billed.
     """
+    import json
+
+    from headroom import savings_ledger
     from headroom.pricing.counterfactual import long_context_threshold
     from headroom.proxy.savings_tracker import estimate_request_savings_usd
 
@@ -544,11 +550,24 @@ def test_session_tool_savings_take_the_savings_tier_from_the_local_count(monkeyp
         uncached_input_tokens=_WARM["uncached_tokens"],
         local_input_tokens=201_000,
     )
+    ledger_path = tmp_path / "savings.jsonl"
+    assert savings_ledger.record_savings_event(
+        tokens_before=201_000 + 100_000,
+        tokens_after=201_000,
+        model="m",
+        saved_compression=0,
+        saved_tool_schema=100_000,
+        cache_read_tokens=_WARM["cache_read_tokens"],
+        uncached_input_tokens=_WARM["uncached_tokens"],
+        path=ledger_path,
+    )
+    ledger_usd = json.loads(ledger_path.read_text().splitlines()[-1])["cost_effective_usd"]
     long_context_threshold.cache_clear()
 
-    # 100K cached-prefix tokens at the $0.60/M long-context read rate.
-    assert telemetry["tool_schema"] == pytest.approx(0.06)
-    assert stats["tool_savings_usd"] == pytest.approx(telemetry["tool_schema"])
+    # 100K cached-prefix tokens at the $0.30/M base read rate the provider billed.
+    assert ledger_usd == pytest.approx(0.03)
+    assert stats["tool_savings_usd"] == pytest.approx(ledger_usd)
+    assert telemetry["tool_schema"] == pytest.approx(ledger_usd)
     # Spend stays on the billed count, which the provider billed at base rates.
     assert stats["cost_with_headroom_usd"] == pytest.approx(150_000 * 3e-7 + 500 * 3e-6)
 

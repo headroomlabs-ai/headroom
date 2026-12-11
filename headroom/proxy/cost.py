@@ -1279,17 +1279,16 @@ class CostTracker:
             # Deferred schemas sit in the cached PREFIX, ahead of every cache
             # breakpoint, so on a warm turn they are entirely a cache read.
             # Priced here, per request, by the same call and inputs (provider,
-            # cache mix, fallback rate) the savings tracker uses, so the session
-            # summary cannot disagree with telemetry and the ledger.
+            # cache mix, fallback rate, billed tier) the savings tracker and the
+            # ledger use, so the session summary cannot disagree with either.
             from headroom.pricing.counterfactual import (
                 CacheMix,
-                Region,
-                price_savings,
+                price_deferred_tool_savings,
                 weakest_basis,
             )
             from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
 
-            priced = price_savings(
+            priced = price_deferred_tool_savings(
                 tool_schema_saved,
                 model=model,
                 mix=CacheMix.from_usage(
@@ -1300,8 +1299,6 @@ class CostTracker:
                     uncached_input_tokens=uncached_tokens,
                     cache_inferred=cache_inferred,
                 ),
-                region=Region.PREFIX,
-                long_context=savings_long_context,
                 provider=provider,
                 fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
             )
