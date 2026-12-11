@@ -69,5 +69,5 @@ def test_token_env_file_is_gitignored_and_created_private() -> None:
         (DOCKER / "docker-compose.https.yml").read_text(encoding="utf-8"),
         (root / "docs/content/docs/docker-install.mdx").read_text(encoding="utf-8"),
     ):
-        assert "umask 077" in text and ".env.headroom" in text
+        assert "umask 077; rm -f .env.headroom;" in text and ".env.headroom" in text
         assert "chmod 600" not in text
