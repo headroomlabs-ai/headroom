@@ -3658,11 +3658,16 @@ class AnthropicHandlerMixin:
 
             # A translating backend drops ``defer_loading`` and bills every tool,
             # so the history says nothing about what is billed. ``force_direct``
-            # never uses one, so the resolver is not consulted.
+            # never uses one, so the resolver is not consulted. The upstream is
+            # the one dispatch passes: on Copilot, route advice is ignored there.
             from headroom.proxy.route_advice import resolver_for
 
             _deferred_billed_eagerly = (
-                not force_direct and resolver_for(self).for_request(request) is not None
+                not force_direct
+                and resolver_for(self).for_request(
+                    request, upstream_url=upstream_base_url or self.ANTHROPIC_API_URL
+                )
+                is not None
             )
 
             def _billed_view(value: object) -> object:
@@ -4256,6 +4261,7 @@ class AnthropicHandlerMixin:
                                 _steer_tokens = 0
                             if _steer_tokens:
                                 optimized_tokens += _steer_tokens
+                                _conversation_saved = max(0, original_tokens - optimized_tokens)
                                 tokens_saved = net_hook_tool_saving(
                                     tokens_saved - _steer_tokens,
                                     tags,

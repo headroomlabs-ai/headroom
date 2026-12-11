@@ -341,3 +341,42 @@ def test_steering_after_message_growth_settles_the_signed_delta_once(
     outcome = outcomes[-1]
     assert headline_tokens_saved(outcome.tokens_saved, outcome.tags) == expected
     assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
+
+
+def test_steering_is_in_the_forwarded_token_count_and_ratio(
+    make_headroom_client, monkeypatch
+) -> None:
+    """The steering block the gateway appends is forwarded, so ``tokens_after``
+    and the compression ratio count it, not only the saving."""
+    from headroom.proxy.turn_hooks import clear_turn_hooks
+    from headroom.tokenizers import get_tokenizer
+
+    monkeypatch.delenv("HEADROOM_VERBOSITY_LEVEL", raising=False)
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    system = [{"type": "text", "text": _STYLE, "cache_control": {"type": "ephemeral"}}]
+    body = {
+        "model": "claude-sonnet-4-5",
+        "system": system,
+        "messages": [{"role": "user", "content": "hi"}],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+
+    def _out(shaper: str) -> dict[str, Any]:
+        clear_turn_hooks()
+        monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", shaper)
+        register_turn_hook(_ShortenSystem())
+        resp = compress(make_headroom_client(optimize=False), json.loads(json.dumps(body)))
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    plain, shaped = _out("0"), _out("1")
+    forwarded = shaped["body"]["system"]
+    assert len(forwarded) > 1, "the steering block was not appended"
+    count = get_tokenizer("claude-sonnet-4-5").count_messages
+    steering = count([{"role": "system", "content": forwarded}]) - count(
+        [{"role": "system", "content": forwarded[:1]}]
+    )
+    assert steering > 0
+    assert shaped["tokens_before"] == plain["tokens_before"]
+    assert shaped["tokens_after"] == plain["tokens_after"] + steering
+    assert shaped["compression_ratio"] == shaped["tokens_after"] / shaped["tokens_before"]

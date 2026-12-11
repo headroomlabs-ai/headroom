@@ -12238,9 +12238,11 @@ class OpenAIHandlerMixin:
                     final_messages = _finished.messages
             # Settle once, after finish: the signed delta less what the proxy
             # added (steering), so no tool credit is spent twice.
+            # The forwarded body carries it, so it is in ``tokens_after`` too.
             _proxy_cost = _finished.proxy_cost_tokens if _finished is not None else 0
+            tokens_after += _proxy_cost
             tokens_saved = net_hook_tool_saving(
-                tokens_before - tokens_after - _proxy_cost,
+                tokens_before - tokens_after,
                 tags,
                 _hook_tool_saved,
                 proxy_cost=_proxy_cost,

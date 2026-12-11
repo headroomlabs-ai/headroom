@@ -62,14 +62,34 @@ class _CondenseDeferred:
                 tool["description"] = "short"
 
 
-def _send(monkeypatch, body: dict, *, optimize: bool = False, backend=None) -> tuple[dict, dict]:
+def _send(
+    monkeypatch,
+    body: dict,
+    *,
+    optimize: bool = False,
+    backend=None,
+    upstream: str = "https://api.anthropic.com",
+) -> tuple[dict, dict]:
     """POST ``body`` through the proxy; return the outcome tags and the upstream body."""
-    outcome, upstream = _send_outcome(monkeypatch, body, optimize=optimize, backend=backend)
-    return outcome.tags, upstream
+    outcome, upstream_body = _send_outcome(
+        monkeypatch, body, optimize=optimize, backend=backend, upstream=upstream
+    )
+    return outcome.tags, upstream_body
 
 
-def _send_outcome(monkeypatch, body: dict, *, optimize: bool = False, backend=None):  # noqa: ANN202
-    """POST ``body`` through the proxy; return the outcome and the upstream body."""
+def _send_outcome(  # noqa: ANN202
+    monkeypatch,
+    body: dict,
+    *,
+    optimize: bool = False,
+    backend=None,
+    upstream: str = "https://api.anthropic.com",
+    booked: list | None = None,
+):
+    """POST ``body`` through the proxy; return the outcome and the upstream body.
+
+    With ``booked``, the real outcome recorder runs and each saving it hands the
+    cost tracker is appended to it."""
     from fastapi.testclient import TestClient
 
     from headroom.proxy.loopback_guard import require_loopback
@@ -80,21 +100,34 @@ def _send_outcome(monkeypatch, body: dict, *, optimize: bool = False, backend=No
             optimize=optimize,
             cache_enabled=False,
             rate_limit_enabled=False,
-            cost_tracking_enabled=False,
+            cost_tracking_enabled=booked is not None,
             log_requests=False,
         )
     )
     app.dependency_overrides[require_loopback] = lambda: None
     outcomes: list = []
+    proxy = app.state.proxy
+    record = type(proxy)._record_request_outcome
 
     async def _spy(_self, outcome, *a, **kw):  # noqa: ANN001, ANN002, ANN003, ANN202
         outcomes.append(outcome)
+        if booked is not None:
+            await record(_self, outcome, *a, **kw)
 
-    monkeypatch.setattr(type(app.state.proxy), "_record_request_outcome", _spy, raising=True)
+    monkeypatch.setattr(type(proxy), "_record_request_outcome", _spy, raising=True)
+    if booked is not None:
+        record_tokens = proxy.cost_tracker.record_tokens
+
+        def _book(model, tokens_saved, *a, **kw):  # noqa: ANN001, ANN002, ANN003, ANN202
+            booked.append(tokens_saved)
+            return record_tokens(model, tokens_saved, *a, **kw)
+
+        monkeypatch.setattr(proxy.cost_tracker, "record_tokens", _book)
     if backend is not None:
-        app.state.proxy.anthropic_backend = backend
+        proxy.anthropic_backend = backend
+    proxy.ANTHROPIC_API_URL = upstream
     with respx.mock:
-        route = respx.post("https://api.anthropic.com/v1/messages").mock(
+        route = respx.post(f"{upstream}/v1/messages").mock(
             return_value=httpx.Response(
                 200,
                 json={
@@ -536,3 +569,63 @@ def test_steering_comes_off_a_message_only_hook_row_beside_a_deferral_credit(mon
     assert hook_row["tokens"] == outcome.tokens_saved > 0
     assert hook_row["details"]["proxy_cost_tokens"] > 0  # the steering block
     assert headline == hook_row["tokens"] + deferral_row["tokens"]
+
+
+def test_steering_on_a_first_turn_comes_off_the_dashboard_saving(monkeypatch) -> None:
+    # The cost tracker books the conversation's running reduction; on a first
+    # turn that is all of it, so it must be net of the steering block too.
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    reset_conversation_savings()
+    register_turn_hook(_ShortenMessage())
+    booked: list = []
+    outcome, upstream = _send_outcome(
+        monkeypatch,
+        {
+            "system": "You are terse.",
+            "messages": [{"role": "user", "content": "some words " * 400}],
+        },
+        booked=booked,
+    )
+    reset_conversation_savings()
+    assert any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied)
+    assert outcome.conversation_key
+    net = outcome.original_tokens - outcome.optimized_tokens
+    assert booked == [net] and net > 0
+    assert outcome.conversation_tokens_saved == net
+
+
+def test_copilot_ignores_route_advice_when_counting_deferred_tools(monkeypatch) -> None:
+    # Dispatch ignores cross-provider advice on Copilot, so the deferred tool
+    # stays unloaded upstream: condensing it saves nothing on the bill.
+    from types import SimpleNamespace
+
+    from headroom.proxy import route_advice
+    from headroom.proxy.handlers import anthropic as anthropic_handler
+
+    async def _copilot_auth(headers, *, url):  # noqa: ANN001, ANN202
+        return headers
+
+    def _no_build(_self, provider):  # noqa: ANN001, ANN202
+        return SimpleNamespace(name=f"translated-{provider}")
+
+    monkeypatch.setattr(anthropic_handler, "apply_copilot_api_auth", _copilot_auth)
+    monkeypatch.setattr(route_advice.BackendResolver, "_build", _no_build)
+    monkeypatch.setattr(
+        route_advice,
+        "advice_from",
+        lambda _request: route_advice.RouteAdvice(model="gpt-5-mini", provider="openai"),
+    )
+    register_turn_hook(_CondenseDeferred())
+    tags, upstream = _send(
+        monkeypatch,
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [_tool("keep"), {**_tool("later"), "defer_loading": True}],
+        },
+        upstream="https://api.githubcopilot.com",
+    )
+    assert upstream["tools"][1] == {**_tool("later"), "defer_loading": True, "description": "short"}
+    assert tags.get("turn_hook_tools_saved_tokens", 0) == 0
