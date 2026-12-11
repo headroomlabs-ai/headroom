@@ -1796,7 +1796,9 @@ def _strip_detection_envelope(content: str) -> str:
 # ``path-`` that multi-file grep prints.
 _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*\d+(?:→|\t|:|-)")
 _FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)", re.MULTILINE)
-_FENCED_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1[^\n]*$|\Z)", re.MULTILINE | re.DOTALL)
+# Only blocks whose closing fence is in view: a partial read can start or end
+# inside a docstring example, and an unmatched fence proves nothing.
+_FENCED_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.MULTILINE | re.DOTALL)
 _CODE_VIEW_MIN_LINES = 3
 _CODE_VIEW_MIN_FRACTION = 0.8
 

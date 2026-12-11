@@ -102,6 +102,12 @@ def test_numbered_code_view_does_not_route_to_kompress(router: ContentRouter, vi
     assert router._determine_strategy(view) not in _KOMPRESS_ROUTES
 
 
+def test_partial_read_starting_at_a_docstring_fence_stays_code(router: ContentRouter) -> None:
+    # A read of lines 63-90 that begins at the closing ``` of a docstring example.
+    excerpt = '    ```\n    """\n\n' + _CODE
+    assert router._determine_strategy(_numbered(excerpt, "→", start=63)) not in _KOMPRESS_ROUTES
+
+
 def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter) -> None:
     hits = "\n".join(
         f"src/pkg/loader.py:{n}:{line}"
