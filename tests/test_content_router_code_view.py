@@ -1,0 +1,121 @@
+"""Line-numbered views of source code must not route to Kompress.
+
+``Read``, ``cat -n``, ``nl -ba`` and ``grep -n`` prefix each line with a line
+number. That prefix hid the code from the detector, so a docstring-heavy code
+view read as PLAIN_TEXT and went to Kompress, whose word-dropping corrupts code.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+
+import pytest
+
+from headroom.transforms.content_router import (
+    CompressionStrategy,
+    ContentRouter,
+    ContentRouterConfig,
+)
+
+_CODE = '''def resolve(self, name: str) -> Path:
+    """Resolve a settings name to a path under the root.
+
+    The name may be relative; absolute names are rejected because the loader
+    must never read outside its root directory. Callers that need to read a
+    file elsewhere should construct a separate loader for that directory.
+    """
+    # Reject absolute paths early so the error message names the input.
+    if name.startswith("/"):
+        raise ValueError(f"absolute settings name not allowed: {name}")
+    return self.root / name
+
+
+def describe(self) -> str:
+    """Return a short human readable description of this loader."""
+    return f"loader at {self.root}"
+'''
+
+_MARKDOWN = """# Settings guide
+
+This document explains how the settings loader works and why it exists.
+The loader reads a file from disk and parses it into a dictionary that the
+rest of the application uses at startup.
+
+## Usage
+
+Call the load function with a path. If the file is empty the loader raises an
+error so that misconfiguration is caught early rather than at request time.
+Most deployments keep the file next to the binary and never edit it by hand.
+"""
+
+_PYTEST = """============================= test session starts ==============================
+platform linux -- Python 3.12.1, pytest-8.3.2, pluggy-1.5.0
+collected 42 items
+
+tests/test_loader.py ....................F.....                          [ 61%]
+tests/test_parser.py ................                                    [100%]
+
+=================================== FAILURES ===================================
+    def test_empty_file():
+>       assert load("x") == {}
+E       ValueError: empty settings file
+
+tests/test_loader.py:21: ValueError
+FAILED tests/test_loader.py::test_empty_file - ValueError: empty settings file
+========================= 1 failed, 41 passed in 0.52s =========================
+"""
+
+_LOG = "\n".join(
+    f"2026-01-0{d} 12:00:0{d} INFO worker started job {d} for queue default and finished"
+    for d in range(1, 9)
+)
+
+_KOMPRESS_ROUTES = {CompressionStrategy.TEXT, CompressionStrategy.KOMPRESS}
+
+
+def _numbered(text: str, sep: str, start: int = 1040) -> str:
+    return "\n".join(f"{n:>6}{sep}{line}" for n, line in enumerate(text.splitlines(), start))
+
+
+@pytest.fixture(params=["python", "rust"])
+def router(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> ContentRouter:
+    if request.param == "rust" and importlib.util.find_spec("headroom._core") is None:
+        pytest.skip("native detector not built")
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", request.param)
+    return ContentRouter(ContentRouterConfig())
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        _numbered(_CODE, "→"),  # Claude Code Read
+        _numbered(_CODE, "\t"),  # cat -n / nl -ba
+        "\n".join(f"{n}:{line}" for n, line in enumerate(_CODE.splitlines(), 1)),  # rg -n FILE
+    ],
+    ids=["read_arrow", "cat_n", "rg_n_single_file"],
+)
+def test_numbered_code_view_does_not_route_to_kompress(router: ContentRouter, view: str) -> None:
+    assert router._determine_strategy(view) not in _KOMPRESS_ROUTES
+
+
+def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter) -> None:
+    hits = "\n".join(
+        f"src/pkg/loader.py:{n}:{line}"
+        for n, line in enumerate(_CODE.splitlines(), 1)
+        if line.strip()
+    )
+    assert router._determine_strategy(hits) not in _KOMPRESS_ROUTES
+
+
+@pytest.mark.parametrize(
+    "text",
+    [_numbered(_MARKDOWN, "\t"), _numbered(_MARKDOWN, "→")],
+    ids=["cat_n_markdown", "read_arrow_markdown"],
+)
+def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, text: str) -> None:
+    assert router._determine_strategy(text) is CompressionStrategy.TEXT
+
+
+@pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
+def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
+    assert router._determine_strategy(text) is CompressionStrategy.LOG

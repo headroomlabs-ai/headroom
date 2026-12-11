@@ -1790,7 +1790,58 @@ def _strip_detection_envelope(content: str) -> str:
     return content
 
 
+# Line-number prefix of a numbered file view: Claude Code ``Read`` (``  12→``),
+# ``cat -n``/``nl -ba`` (``  12\t``), and ``grep -n``/``rg -n`` on one file
+# (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
+# ``path-`` that multi-file grep prints.
+_CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*\d+(?:→|\t|:|-)")
+_CODE_VIEW_MIN_LINES = 3
+_CODE_VIEW_MIN_FRACTION = 0.8
+
+
+def _try_detect_code_view(content: str) -> DetectionResult | None:
+    """SOURCE_CODE when ``content`` is a line-numbered view of source code.
+
+    ``sed``/``cat -n``/``nl``/``Read``/``grep -n`` output prefixes each line
+    with a line number, which hides the code from the detector, so such views
+    read as PLAIN_TEXT and reach Kompress, whose word-dropping corrupts code.
+    When nearly every line carries the prefix, detect the prefix-stripped body
+    instead; only a SOURCE_CODE body changes the verdict, so numbered prose
+    (Markdown, text) keeps its PLAIN_TEXT route.
+    """
+    lines = [line for line in _strip_detection_envelope(content).splitlines() if line.strip()]
+    if len(lines) < _CODE_VIEW_MIN_LINES:
+        return None
+    body_lines = []
+    for line in lines:
+        match = _CODE_VIEW_PREFIX_RE.match(line)
+        if match is not None:
+            body_lines.append(line[match.end() :])
+    if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
+        return None
+    body = _detect_content("\n".join(body_lines))
+    if body.content_type is not ContentType.SOURCE_CODE:
+        return None
+    return DetectionResult(
+        content_type=ContentType.SOURCE_CODE,
+        confidence=max(body.confidence, 0.8),
+        metadata=body.metadata,
+    )
+
+
 def _detect_content(content: str) -> DetectionResult:
+    """Detect content type, reading line-numbered code views as source code.
+
+    See ``_detect_content_chain`` for the backend chain; a PLAIN_TEXT verdict
+    is re-checked by ``_try_detect_code_view``.
+    """
+    detection = _detect_content_chain(content)
+    if detection.content_type is ContentType.PLAIN_TEXT:
+        return _try_detect_code_view(content) or detection
+    return detection
+
+
+def _detect_content_chain(content: str) -> DetectionResult:
     """Detect content type via the native chain, with a safe Windows default.
 
     Stage-3d (PR5) wired this through `headroom._core.detect_content_type`,
