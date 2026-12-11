@@ -121,7 +121,7 @@
  },
  {
   "command": "make",
-  "allow": true
+  "allow": false
  },
  {
   "command": "make test",
@@ -208,7 +208,7 @@
   "allow": false
  },
  {
-  "command": "make && git diff",
+  "command": "make test && git diff",
   "allow": false
  },
  {
@@ -232,7 +232,7 @@
   "allow": false
  },
  {
-  "command": "make | rg TODO src",
+  "command": "make test | rg TODO src",
   "allow": false
  },
  {

@@ -141,21 +141,18 @@ fn build_run(program: &str, args: &[&str]) -> bool {
             &["build", "all", "test", "check", "lint"],
             MAKE_FLAGS,
             make_jobs,
-            true,
         ),
         "gradle" | "gradlew" => goals_run(
             args,
             &["build", "test", "check", "assemble"],
             GRADLE_FLAGS,
             |_| false,
-            false,
         ),
         "mvn" => goals_run(
             args,
             &["compile", "test", "package", "verify", "install"],
             MVN_FLAGS,
             maven_property,
-            false,
         ),
         "dotnet" => one_of(&["build", "test", "restore"], &[]),
         "swift" => one_of(&["build", "test"], &[]),
@@ -231,15 +228,10 @@ fn subcommand<'a, 'w>(args: &'w [&'a str], globals: &[&str]) -> Option<(&'a str,
 /// too): every operand must be a listed goal and every option must take no
 /// value, so no value is mistaken for a goal and no option changes which
 /// recipes run (`-f other.mk`, `-C dir`). `attached` accepts this tool's
-/// own options that carry a harmless value in the same word. `none_ok`
-/// allows no goal at all (plain `make` runs the default goal, a build).
-fn goals_run(
-    args: &[&str],
-    goals: &[&str],
-    flags: &[&str],
-    attached: fn(&str) -> bool,
-    none_ok: bool,
-) -> bool {
+/// own options that carry a harmless value in the same word. At least one
+/// goal is required: with none, the project picks its default goal, which
+/// may print a file rather than build (plain `make`).
+fn goals_run(args: &[&str], goals: &[&str], flags: &[&str], attached: fn(&str) -> bool) -> bool {
     let mut saw_goal = false;
     let all_known = args.iter().all(|a| {
         if a.starts_with('-') {
@@ -249,7 +241,7 @@ fn goals_run(
             goals.contains(a)
         }
     });
-    all_known && (saw_goal || none_ok)
+    all_known && saw_goal
 }
 
 /// Make's jobs option: `-j8`, `-j`, `--jobs=8`. Not `-DNAME`: BSD Make
