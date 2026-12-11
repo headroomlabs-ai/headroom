@@ -330,6 +330,44 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
     let small_dup_out = small_dup_out.unwrap_or_else(|| small_dup.to_string());
     assert!(small_dup_out.contains("old 0") && small_dup_out.contains("old 1"));
 
+    //    Byte-exact mode: the table restores parsed values, not the
+    //    original JSON text (indentation, escapes), so no table ships,
+    //    above or below the byte threshold.
+    let pretty = format!(
+        "[\n  {{\"{key}\": \"a\\u0041\"}},\n  {{\"{key}\": \"b\"}},\n  {{\"{key}\": \"c\"}}\n]"
+    );
+    assert!(pretty.len() < 512);
+    let (pretty_default, action) = run(&pretty, &InMemoryCcrStore::new());
+    assert!(
+        matches!(
+            action,
+            BlockAction::Compressed {
+                strategy: "csv_schema",
+                ..
+            }
+        ),
+        "{action:?}"
+    );
+    assert_ne!(pretty_default.as_deref(), Some(pretty.as_str()));
+    std::env::set_var("HEADROOM_LOSSLESS", "1");
+    let (pretty_exact, _) = run(&pretty, &InMemoryCcrStore::new());
+    let (array_exact, array_action) = run(&array, &InMemoryCcrStore::new());
+    std::env::remove_var("HEADROOM_LOSSLESS");
+    assert_eq!(pretty_exact.as_deref().unwrap_or(&pretty), pretty);
+    assert!(
+        !matches!(
+            array_action,
+            BlockAction::Compressed {
+                strategy: "csv_schema",
+                ..
+            }
+        ),
+        "{array_action:?}"
+    );
+    assert!(array_exact
+        .unwrap_or_else(|| array.clone())
+        .contains(&rows[0]));
+
     // 7. The kill switch turns every lossless reformat and terminal
     //    cleanup off.
     std::env::set_var("HEADROOM_LOSSLESS_COMPACTION", "0");

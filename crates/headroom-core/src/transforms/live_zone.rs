@@ -165,7 +165,9 @@ fn lossless_compaction_enabled() -> bool {
 }
 
 /// Byte-exact mode, shared with Python (`HEADROOM_LOSSLESS=1|true|yes|on`):
-/// no step may change bytes it cannot restore, so terminal cleanup is off.
+/// no step may change bytes it cannot restore, so terminal cleanup and the
+/// csv-schema table (it restores parsed values, not the original JSON text)
+/// are off.
 /// Read per call, like [`LOSSLESS_COMPACTION_ENV`].
 const BYTE_EXACT_ENV: &str = "HEADROOM_LOSSLESS";
 
@@ -1893,8 +1895,8 @@ fn marker_free_pass(
 
 /// The marker-free rewrite of a block below its lossy byte threshold: the
 /// verified csv-schema table for a JSON array (above the threshold
-/// SmartCrusher already tries it first), the [`marker_free_pass`]
-/// otherwise.
+/// SmartCrusher already tries it first; never in byte-exact mode), the
+/// [`marker_free_pass`] otherwise.
 fn marker_free_below_threshold(
     text: &str,
     content_type: ContentType,
@@ -1904,6 +1906,9 @@ fn marker_free_below_threshold(
         return None;
     }
     if content_type == ContentType::JsonArray {
+        if byte_exact_mode() {
+            return None;
+        }
         return csv_schema_table(text).map(|t| (t, STRATEGY_CSV_SCHEMA));
     }
     marker_free_pass(text, content_type, terminal_cleanup).1
@@ -1911,14 +1916,16 @@ fn marker_free_below_threshold(
 
 /// [`dispatch_lossy`], with the verified csv-schema table for a JSON
 /// array the lossy arm left unchanged or only minified: SmartCrusher
-/// tries the table itself only from `min_items_to_analyze` rows.
+/// tries the table itself only from `min_items_to_analyze` rows. Not in
+/// byte-exact mode: the table cannot restore the original JSON text.
 fn dispatch_lossy_or_table(
     text: &str,
     content_type: ContentType,
     request_started: Instant,
 ) -> DispatchResult {
     let result = dispatch_lossy(text, content_type, request_started);
-    if content_type != ContentType::JsonArray || !lossless_compaction_enabled() {
+    if content_type != ContentType::JsonArray || !lossless_compaction_enabled() || byte_exact_mode()
+    {
         return result;
     }
     let lossy_len = match &result {
