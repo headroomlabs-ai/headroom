@@ -20,6 +20,7 @@ import errno
 import json
 import os
 import stat
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -822,3 +823,252 @@ def test_undo_off_the_main_thread_only_disarms(tmp_path: Path) -> None:
     loop.run_until_complete(asyncio.sleep(0))
     loop.close()
     assert calls == [("app", signal.SIGTERM)]
+
+
+def test_a_locked_ccr_store_at_boot_still_restores_trackers_and_originals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review of #4986: the CCR SQLite file is held BEGIN EXCLUSIVE through boot.
+    The snapshot's tracker and its original still restore (the original is served
+    from memory), and once the lock is released the original is written to disk."""
+    import sqlite3
+
+    from headroom.cache.backends.sqlite import SQLiteBackend
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    ccr = get_compression_store()
+    rows = ccr.store(json.dumps(list(range(400))), "[0, 1]", ttl=900)
+    store = SessionTrackerStore()
+    text = f"[400 items compressed to 2. Retrieve more: hash={rows}]"
+    contextvars.Context().run(_send, store, [{"role": "user", "content": text}])
+    path = str(tmp_path / "state.json")
+    assert store.save_state(path) == 1
+    reset_compression_store()
+
+    db = tmp_path / "ccr.db"
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "sqlite")
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", str(db))
+    monkeypatch.setattr(SQLiteBackend._open, "__defaults__", (100,))  # fail the first open fast
+    sqlite3.connect(db).close()
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        ccr = get_compression_store()
+        assert ccr._backend._conn is None  # type: ignore[attr-defined]
+        restored = SessionTrackerStore()
+        assert restored.load_state(path) == 1
+        assert restored.active_sessions == 1
+        assert not os.path.exists(path)
+        assert ccr.retrieve(rows).original_content == json.dumps(list(range(400)))  # type: ignore[union-attr]
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    ccr._backend._next_reopen_at = 0.0  # type: ignore[attr-defined]
+    ccr._deferred_next_try = 0.0  # type: ignore[attr-defined]
+    assert ccr.retrieve(rows).original_content == json.dumps(list(range(400)))  # type: ignore[union-attr]
+    assert not ccr._deferred  # type: ignore[attr-defined]
+    check = sqlite3.connect(db)
+    try:
+        assert (
+            check.execute("SELECT count(*) FROM ccr_entries WHERE hash=?", (rows,)).fetchone()[0]
+            == 1
+        )
+    finally:
+        check.close()
+    reset_compression_store()
+
+
+class _FlakyMemoryBackend:
+    """A local backend that refuses writes while ``down`` and counts the attempts."""
+
+    def __init__(self) -> None:
+        from headroom.cache.backends.memory import InMemoryBackend
+
+        self._inner = InMemoryBackend()
+        self.down = False
+        self.set_attempts = 0
+        self.on_set: Any = None
+
+    def set(self, hash_key: str, entry: Any) -> bool:
+        self.set_attempts += 1
+        if self.on_set is not None:
+            self.on_set()
+        if self.down:
+            return False
+        self._inner.set(hash_key, entry)
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _entries(count: int) -> list[Any]:
+    from headroom.cache.compression_store import CompressionEntry, CompressionStore
+
+    source = CompressionStore(backend=_FlakyMemoryBackend())
+    hashes = [source.store(f"original {i} " * 50, "[0]", ttl=900) for i in range(count)]
+    return [CompressionEntry(**e) for e in source.export_entries(hashes)]
+
+
+def test_a_held_original_counts_as_live_after_the_lock_is_released(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review of #4986 (2026-12-04): load a snapshot while the SQLite file is locked,
+    release the lock, then ask all_live() before the deferred replay is due. The
+    liveness probe reopens SQLite and finds no row, but the original is still held
+    in memory and served by retrieve(), so it must not be reported missing."""
+    import sqlite3
+
+    from headroom.cache.backends.sqlite import SQLiteBackend
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    ccr = get_compression_store()
+    rows = ccr.store(json.dumps(list(range(400))), "[0, 1]", ttl=900)
+    store = SessionTrackerStore()
+    text = f"[400 items compressed to 2. Retrieve more: hash={rows}]"
+    contextvars.Context().run(_send, store, [{"role": "user", "content": text}])
+    path = str(tmp_path / "state.json")
+    assert store.save_state(path) == 1
+    reset_compression_store()
+
+    db = tmp_path / "ccr.db"
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "sqlite")
+    monkeypatch.setenv("HEADROOM_CCR_SQLITE_PATH", str(db))
+    monkeypatch.setattr(SQLiteBackend._open, "__defaults__", (100,))  # fail the first open fast
+    sqlite3.connect(db).close()
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        ccr = get_compression_store()
+        assert SessionTrackerStore().load_state(path) == 1
+        assert rows in ccr._deferred  # type: ignore[attr-defined]
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    # The lock is gone and the backend may reopen, but the replay is not due yet.
+    ccr._backend._next_reopen_at = 0.0  # type: ignore[attr-defined]
+    assert ccr._deferred_next_try > time.monotonic()  # type: ignore[attr-defined]
+    assert ccr.all_live([rows]) is True
+    assert rows in ccr._deferred  # type: ignore[attr-defined]
+    assert ccr.retrieve(rows) is not None
+    reset_compression_store()
+
+
+def test_a_locked_startup_makes_one_write_attempt_per_imported_original() -> None:
+    """Review of #4986: replaying the held entries for every imported one made a
+    100-original snapshot cost 5,050 writes while the store was down."""
+    from headroom.cache.compression_store import CompressionStore
+
+    backend = _FlakyMemoryBackend()
+    backend.down = True
+    store = CompressionStore(backend=backend)
+    entries = _entries(20)
+
+    assert store.import_entries(entries) == 0
+    assert backend.set_attempts == len(entries)
+    assert len(store._deferred) == len(entries)  # type: ignore[attr-defined]
+
+
+def test_an_expired_held_original_is_not_live() -> None:
+    from headroom.cache.compression_store import CompressionStore
+
+    backend = _FlakyMemoryBackend()
+    backend.down = True
+    store = CompressionStore(backend=backend)
+    (entry,) = _entries(1)
+    store.import_entries([entry])
+    assert store.all_live([entry.hash]) is True
+    store._deferred[entry.hash].created_at -= entry.ttl + 1  # type: ignore[attr-defined]
+    assert store.all_live([entry.hash]) is False
+
+
+def test_replay_waits_for_its_schedule_and_stops_at_the_first_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.cache import compression_store
+    from headroom.cache.compression_store import CompressionStore
+
+    backend = _FlakyMemoryBackend()
+    backend.down = True
+    store = CompressionStore(backend=backend)
+    entries = _entries(5)
+    store.import_entries(entries)
+    backend.set_attempts = 0
+
+    store.exists(entries[0].hash)  # inside the retry interval: no write attempt
+    assert backend.set_attempts == 0
+
+    monkeypatch.setattr(compression_store, "DEFERRED_RETRY_SECONDS", 0.0)
+    store._deferred_next_try = 0.0  # type: ignore[attr-defined]
+    store.exists(entries[0].hash)  # the store is still down: one attempt, not five
+    assert backend.set_attempts == 1
+    assert len(store._deferred) == 5  # type: ignore[attr-defined]
+
+    backend.down = False
+    store.exists(entries[0].hash)
+    assert not store._deferred  # type: ignore[attr-defined]
+    assert all(backend.get(e.hash) is not None for e in entries)
+
+
+def test_held_originals_stay_readable_while_they_are_written_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.cache import compression_store
+    from headroom.cache.compression_store import CompressionStore
+
+    monkeypatch.setattr(compression_store, "DEFERRED_RETRY_SECONDS", 0.0)
+    backend = _FlakyMemoryBackend()
+    backend.down = True
+    store = CompressionStore(backend=backend)
+    entries = _entries(3)
+    store.import_entries(entries)
+    backend.down = False
+    seen: list[bool] = []
+    backend.on_set = lambda: seen.append(
+        all(store._lookup(e.hash) is not None for e in entries)  # type: ignore[attr-defined]
+    )
+
+    store.exists(entries[0].hash)
+
+    assert seen and all(seen)
+    assert not store._deferred  # type: ignore[attr-defined]
+
+
+def test_held_originals_survive_two_restarts_while_the_store_stays_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Review of #4986: save, load into a locked store, save again, load again.
+    The second snapshot must still carry the original that only memory holds."""
+    from headroom.cache import compression_store
+    from headroom.cache.compression_store import CompressionStore
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    ccr = get_compression_store()
+    rows = ccr.store(json.dumps(list(range(400))), "[0, 1]", ttl=900)
+    store = SessionTrackerStore()
+    text = f"[400 items compressed to 2. Retrieve more: hash={rows}]"
+    contextvars.Context().run(_send, store, [{"role": "user", "content": text}])
+    first = str(tmp_path / "first.json")
+    second = str(tmp_path / "second.json")
+    assert store.save_state(first) == 1
+
+    backend = _FlakyMemoryBackend()
+    backend.down = True
+    down = CompressionStore(backend=backend)
+    monkeypatch.setattr(compression_store, "_compression_store", down)
+    middle = SessionTrackerStore()
+    assert middle.load_state(first) == 1
+    assert middle.save_state(second) == 1  # still locked: only memory holds the original
+
+    backend = _FlakyMemoryBackend()
+    fresh = CompressionStore(backend=backend)
+    monkeypatch.setattr(compression_store, "_compression_store", fresh)
+    last = SessionTrackerStore()
+    assert last.load_state(second) == 1
+    assert fresh.retrieve(rows).original_content == json.dumps(list(range(400)))  # type: ignore[union-attr]
+    reset_compression_store()
