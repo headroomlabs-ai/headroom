@@ -1851,18 +1851,26 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     is enough, since compressing code corrupts it while sparing prose only
     forgoes savings.
     """
-    lines = [line for line in _strip_detection_envelope(content).splitlines() if line.strip()]
+    raw_lines = _strip_detection_envelope(content).splitlines()
+    lines = [line for line in raw_lines if line.strip()]
     if len(lines) < _CODE_VIEW_MIN_LINES:
         return None
     body_lines = []
+    numbered = 0
     first_line_no: int | None = None
-    for line in lines:
+    for line in raw_lines:
+        if not line.strip():
+            # Plain ``nl`` leaves blank lines unnumbered; keep them (uncounted)
+            # so Markdown structure such as "heading, blank line" survives.
+            body_lines.append("")
+            continue
         match = _CODE_VIEW_PREFIX_RE.match(line)
         if match is not None:
             body_lines.append(line[match.end() :])
+            numbered += 1
             if first_line_no is None:
                 first_line_no = int(match.group(1))
-    if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
+    if numbered < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
     readings = (False,) if first_line_no == 1 else (False, True)
     for first_bare_fence_closes in readings:

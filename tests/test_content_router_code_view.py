@@ -183,6 +183,19 @@ def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: Content
     assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT
 
 
+def test_plain_nl_markdown_with_unnumbered_blank_lines_stays_text(router: ContentRouter) -> None:
+    guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
+    n = 0
+    rows = []
+    for line in guide.splitlines():
+        if line.strip():
+            n += 1
+            rows.append(f"{n:>6}\t{line}")
+        else:
+            rows.append("")  # plain `nl` leaves blank lines unnumbered
+    assert router._determine_strategy("\n".join(rows)) is CompressionStrategy.TEXT
+
+
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
 def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.LOG
