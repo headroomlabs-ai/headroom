@@ -193,6 +193,24 @@ def test_plain_nl_source_with_many_blank_lines_stays_code(router: ContentRouter)
     assert router._determine_strategy("\n".join(rows)) not in _KOMPRESS_ROUTES
 
 
+def test_blank_rows_that_keep_a_sparse_code_view_above_the_cutoff_count(
+    router: ContentRouter,
+) -> None:
+    # 4 code lines among 78 non-blank rows in the detector's 100-row sample score
+    # just above its cutoff; dropping the blanks pulls in prose and dips below it.
+    vocab = (
+        "worker batch waits records long step queue settings loader checks early "
+        "slow retry later because files reach disk before morning everyone notices"
+    ).split()
+    prose = [
+        " ".join(vocab[(i * 7 + k * k * 3) % len(vocab)] for k in range(3 + (i * 5) % 8))
+        for i in range(104)
+    ]
+    window = [f"def step_{i}(self):" for i in range(4)] + prose[:74] + [""] * 22
+    view = _numbered("\n".join(window + prose[74:]), "→", start=201)
+    assert router._determine_strategy(view) not in _KOMPRESS_ROUTES
+
+
 def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: ContentRouter) -> None:
     guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
     assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT

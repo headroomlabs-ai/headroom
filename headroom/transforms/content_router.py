@@ -1874,11 +1874,9 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
         return None
     readings = (False,) if first_line_no == 1 else (False, True)
     for first_bare_fence_closes in readings:
-        outside = _detection_probe(_outside_fences(body_lines, first_bare_fence_closes))
-        if outside:
-            body = _detect_content_chain(outside)
-            if body.content_type is ContentType.SOURCE_CODE:
-                return _as_code_view(body)
+        body = _detect_code(_outside_fences(body_lines, first_bare_fence_closes))
+        if body is not None:
+            return _as_code_view(body)
     # Fence parsing can be fooled (a fence inside a string literal, a view that
     # skips lines), so code safety must not depend on it: split the view at every
     # line holding a fence marker and judge each piece alone. Any piece of code
@@ -1888,8 +1886,8 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     for piece in _split_at_fence_markers(body_lines):
         if sum(1 for line in piece if line.strip()) < _CODE_VIEW_MIN_LINES:
             continue
-        body = _detect_content_chain(_detection_probe(piece))
-        if body.content_type is ContentType.SOURCE_CODE:
+        body = _detect_code(piece)
+        if body is not None:
             return _as_code_view(body)
     return None
 
@@ -1908,10 +1906,22 @@ def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
     return pieces
 
 
-def _detection_probe(lines: list[str]) -> str:
-    """The non-blank lines, joined: the detector samples a fixed number of rows,
-    so blank rows must not spend that budget."""
-    return "\n".join(line for line in lines if line.strip())
+def _detect_code(lines: list[str]) -> DetectionResult | None:
+    """A SOURCE_CODE detection of ``lines``, or None.
+
+    The detector samples a fixed number of rows and scores code hits against the
+    non-blank rows among them, so blank rows can either crowd code out of the
+    sample or keep the score above its cutoff. Try the rows as shown, then
+    without blanks; either finding code is enough.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    for probe in dict.fromkeys((as_shown, compact)):
+        if probe.strip():
+            body = _detect_content_chain(probe)
+            if body.content_type is ContentType.SOURCE_CODE:
+                return body
+    return None
 
 
 def _as_code_view(body: DetectionResult) -> DetectionResult:
