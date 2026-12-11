@@ -6183,6 +6183,7 @@ class OpenAIHandlerMixin:
                 # Memory: handle memory tool calls in OpenAI Chat Completions response.
                 # After executing tools, send a continuation request so the model
                 # can produce a final user-facing response (not just tool_calls).
+                _memory_continued = False
                 if (
                     self.memory_handler
                     and memory_user_id
@@ -6217,6 +6218,7 @@ class OpenAIHandlerMixin:
                             if cont_response.status_code == 200:
                                 resp_json = cont_response.json()
                                 response = cont_response
+                                _memory_continued = True
 
                             logger.info(
                                 f"[{request_id}] Memory: Handled {len(tool_results)} "
@@ -6224,6 +6226,22 @@ class OpenAIHandlerMixin:
                             )
                     except Exception as e:
                         logger.warning(f"[{request_id}] Memory tool handling failed: {e}")
+
+                # The body the client gets: CCR-resolved when retrieval ran,
+                # else the upstream bytes. The cache stores the same bytes, so
+                # a replay answers like the first caller was answered, and a
+                # reply still asking for headroom_retrieve is never stored.
+                _reply_body = (
+                    json.dumps(_ccr_final_json).encode()
+                    if _ccr_final_json is not None
+                    else response.content
+                )
+                _ccr_unresolved = bool(
+                    self.ccr_response_handler is not None
+                    and isinstance(resp_json, dict)
+                    and resp_json
+                    and self.ccr_response_handler.has_ccr_tool_calls(resp_json, "openai")
+                )
 
                 # Cache response under the SAME key it was looked up by:
                 # cache_lookup_messages is the raw pre-mutation snapshot, not
@@ -6238,11 +6256,15 @@ class OpenAIHandlerMixin:
                     and not stream
                     and cache_partition is not None
                     and response.status_code == 200
+                    and not _ccr_unresolved
+                    # A memory continuation replaced `response` after CCR resolved the
+                    # reply: the client got the CCR body, so no stored body matches it.
+                    and not (_memory_continued and _ccr_final_json is not None)
                 ):
                     await self.cache.set(
                         cache_lookup_messages,
                         model,
-                        response.content,
+                        _reply_body,
                         dict(response.headers),
                         tokens_saved,
                         partition=cache_partition,
@@ -6347,11 +6369,7 @@ class OpenAIHandlerMixin:
                     )
 
                 return Response(
-                    content=(
-                        json.dumps(_ccr_final_json).encode()
-                        if _ccr_final_json is not None
-                        else response.content
-                    ),
+                    content=_reply_body,
                     status_code=response.status_code,
                     headers=response_headers,
                 )
