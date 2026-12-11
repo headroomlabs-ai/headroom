@@ -215,6 +215,18 @@ class TestOpenAICacheOptimizer:
         result = optimizer.optimize(messages, context)
         assert result.messages is not None
 
+    def test_content_block_respects_collapse_blank_lines_false(self, context):
+        """Content blocks keep blank lines when collapse_blank_lines=False, like strings."""
+        optimizer = OpenAICacheOptimizer(CacheConfig(collapse_blank_lines=False))
+        text = "You are a helpful assistant.\n\n\n\nAnswer briefly."
+
+        string_result = optimizer.optimize([{"role": "system", "content": text}], context)
+        assert string_result.messages[0]["content"] == text
+
+        messages = [{"role": "system", "content": [{"type": "text", "text": text}]}]
+        result = optimizer.optimize(messages, context)
+        assert result.messages[0]["content"][0]["text"] == text
+
     def test_metrics_recording(self, optimizer, context):
         """Test that metrics are recorded."""
         messages = [
