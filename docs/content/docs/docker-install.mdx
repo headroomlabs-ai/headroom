@@ -193,15 +193,14 @@ docker compose -f docker/docker-compose.native.yml run --rm cli mcp install
 To run one Headroom proxy for a team, use `docker/docker-compose.https.yml`. It puts [Caddy](https://caddyserver.com) in front of Headroom: Caddy serves HTTPS and renews its certificate, and Headroom's own port stays on the compose network.
 
 ```bash
-printf 'HEADROOM_PROXY_TOKEN=%s\nHEADROOM_DOMAIN=headroom.example.com\n' "$(openssl rand -hex 32)" > headroom.env
-chmod 600 headroom.env
-docker compose --env-file headroom.env -f docker/docker-compose.https.yml up -d
+(umask 077; printf 'HEADROOM_PROXY_TOKEN=%s\nHEADROOM_DOMAIN=headroom.example.com\n' "$(openssl rand -hex 32)" > .env.headroom)
+docker compose --env-file .env.headroom -f docker/docker-compose.https.yml up -d
 ```
 
-Use the same `--env-file` to take it down, because Compose needs both values on every command, including from a fresh shell:
+The `umask 077` creates the file readable only by you, and the `.env.*` name is already git-ignored so the token is not committed. Use the same `--env-file` to take it down, because Compose needs both values on every command, including from a fresh shell:
 
 ```bash
-docker compose --env-file headroom.env -f docker/docker-compose.https.yml down
+docker compose --env-file .env.headroom -f docker/docker-compose.https.yml down
 ```
 
 Clients use `https://headroom.example.com` and send the token as `X-Headroom-Proxy-Token`. Their provider credential stays in its usual header.

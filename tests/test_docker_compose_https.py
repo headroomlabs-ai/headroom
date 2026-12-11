@@ -59,3 +59,15 @@ def test_caddy_rewrites_http_redirects_to_https() -> None:
     would send token-bearing clients to http://."""
     caddyfile = (DOCKER / "Caddyfile").read_text(encoding="utf-8")
     assert re.search(r"^\s*header_down\s+Location\s+\^http://\S+\s+https://", caddyfile, re.M)
+
+
+def test_token_env_file_is_gitignored_and_created_private() -> None:
+    """The documented token file must not be committable or world-readable."""
+    root = DOCKER.parent
+    assert ".env.*" in (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    for text in (
+        (DOCKER / "docker-compose.https.yml").read_text(encoding="utf-8"),
+        (root / "docs/content/docs/docker-install.mdx").read_text(encoding="utf-8"),
+    ):
+        assert "umask 077" in text and ".env.headroom" in text
+        assert "chmod 600" not in text
