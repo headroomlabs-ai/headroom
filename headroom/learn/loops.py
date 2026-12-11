@@ -407,15 +407,36 @@ def _canonical_text(text: str) -> str:
     return " ".join(_INT_RE.sub("N", _PAGINATION_RE.sub(" ", text)).split()).lower()
 
 
+_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+
+
+def _reorders(quoted: str, command: str) -> bool:
+    """Whether *quoted* is *command* with its block of flags moved, as in
+    ``pytest tests -q`` for ``pytest -q tests``. Flags and other words each
+    keep their order, and the flags must be one contiguous run in both: a
+    flag's value cannot be told from an operand, so ``grep -e foo -i file``
+    is not ``grep -i foo -e file``, nor is ``cp a b`` the same as ``cp b a``."""
+
+    def parts(words: list[str]) -> tuple[list[str], list[str]] | None:
+        at = [i for i, w in enumerate(words) if w.startswith("-")]
+        if at and at[-1] - at[0] + 1 != len(at):
+            return None
+        return [w for w in words if not w.startswith("-")], [words[i] for i in at]
+
+    shape = parts(quoted.split())
+    return shape is not None and shape == parts(command.split())
+
+
 def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[str]) -> set[str]:
     """Signatures among *matches* whose whole command rule *text* spells out.
 
     A shell command is spelled out when it, or a variant sharing its
     signature, appears as one phrase, so prose words that merely cover its
     tokens ("run ... per build") do not spell out ``npm run build``. A
-    command stored cut at the signature limit matches as a prefix. A command
-    found only inside a longer spelled-out one (``npm test`` within ``npm
-    test --watch``) is not spelled out. Other tools' inputs have no word
+    command stored cut at the signature limit matches as a prefix; an uncut
+    one also matches a code span that moves its flags (:func:`_reorders`).
+    A command found only inside a longer spelled-out one (``npm test``
+    within ``npm test --watch``) is not spelled out. Other tools' inputs have no word
     order, so all of their signature's tokens appearing (*all_tokens*) counts.
     """
     canonical = _canonical_text(text)
@@ -433,6 +454,12 @@ def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[
                 end = "" if cut else _COMMAND_END
                 pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
                 found = [m.span() for m in re.finditer(pattern, canonical)]
+                if not cut:
+                    found += [
+                        m.span(1)
+                        for m in _CODE_SPAN_RE.finditer(canonical)
+                        if _reorders(m.group(1), needle)
+                    ]
                 spans.setdefault(lp.signature, []).extend(found)
 
     def inside_longer(span: tuple[int, int], sig: str) -> bool:

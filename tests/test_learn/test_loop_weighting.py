@@ -557,6 +557,47 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
+    @staticmethod
+    def _pytest_loops() -> list[LoopPattern]:
+        return TestShellLoopsInSeparateDirectories._loops_by_command(
+            ("pytest -q tests", "/repo/web", 8000),
+            ("pytest", "/repo/api", 800),
+        )
+
+    def test_command_quoted_with_reordered_flags_is_credited_to_its_loop(self):
+        loops = self._pytest_loops()
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `pytest tests -q` only once in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    def test_shorter_command_quoted_alone_keeps_its_own_loop(self):
+        loops = self._pytest_loops()
+        named = next(lp for lp in loops if lp.cwd == "/repo/api")
+        rec = self._rec("Run `pytest` only once in /repo/api.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    @pytest.mark.parametrize(
+        ("command", "prefix", "quoted"),
+        [
+            ("rsync -a build dist", "rsync -a", "rsync -a dist build"),
+            ("grep -e foo -i file", "grep", "grep -i foo -e file"),
+        ],
+        ids=["operands-swapped", "flag-values-swapped"],
+    )
+    def test_reordering_that_changes_meaning_is_another_command(self, command, prefix, quoted):
+        # The quote copies the other way, or searches for another pattern; only
+        # the shared prefix spells out a loop.
+        loops = self._loops_by_command(
+            (command, "/repo/web", 8000),
+            (prefix, "/repo/api", 800),
+        )
+        prefix_loop = next(lp for lp in loops if lp.cwd == "/repo/api")
+        rec = self._rec(f"Run `{quoted}` only once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == prefix_loop.wasted_tokens
+
     @pytest.mark.parametrize(
         ("short", "longer", "quoted"),
         [
