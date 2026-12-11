@@ -5,6 +5,8 @@ Contract pinned here:
   ``reasoning_effort``, raised to the lowest effort the model takes (GPT-5 Pro
   takes only ``high``); a request that asks for none sends none;
 - a forced tool choice reaches OpenAI, even for a model litellm does not know;
+- stop sequences and sampling settings the target refuses are left out
+  instead of failing the request;
 - Anthropic server-side tools (tool search, web search) never reach OpenAI as
   parameterless functions, and Headroom does not inject its own tool-search tool
   into a request that route advice sends to another vendor;
@@ -710,3 +712,61 @@ async def test_a_forced_tool_choice_reaches_openai_with_an_effort(
         {"type": "function", "name": "get_weather"},  # Responses
     )
     assert _sent_effort(payload) == (None if model == "gpt-4o" else "high")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # Reasoning models: no stop, and with an effort no top_p or temperature but 1.
+        ("gpt-5.2", {"effort": "high"}),
+        ("gpt-5.2-pro", {"effort": "high"}),
+        ("gpt-6-luna", {"effort": "high"}),
+        # A model that takes no effort keeps them all.
+        ("gpt-4o", {"effort": None, "stop": ["END"], "temperature": 0.7, "top_p": 0.9}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_settings_the_target_refuses_are_left_out(
+    openai_server: tuple[str, list[dict[str, Any]]],
+    stream: bool,
+    model: str,
+    expected: dict[str, Any],
+) -> None:
+    body = {
+        "model": model,
+        "output_config": {"effort": "high"},
+        "stop_sequences": ["END"],
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "tools": [_tool("get_weather")],
+        "tool_choice": {"type": "tool", "name": "get_weather"},
+        "messages": [USER_TURN],
+    }
+
+    payload = await _upstream_payload(body, stream=stream, server=openai_server)
+
+    sent = {k: payload[k] for k in ("stop", "temperature", "top_p") if k in payload}
+    assert {"effort": _sent_effort(payload), **sent} == expected
+    assert payload["tool_choice"] in (
+        {"type": "function", "function": {"name": "get_weather"}},
+        {"type": "function", "name": "get_weather"},
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_temperature_one_stays_with_an_effort(
+    openai_server: tuple[str, list[dict[str, Any]]], stream: bool
+) -> None:
+    body = {
+        "model": "gpt-5.2",
+        "output_config": {"effort": "high"},
+        "temperature": 1,
+        "messages": [USER_TURN],
+    }
+
+    payload = await _upstream_payload(body, stream=stream, server=openai_server)
+
+    assert payload["temperature"] == 1
+    assert _sent_effort(payload) == "high"

@@ -1603,23 +1603,31 @@ class LiteLLMBackend(Backend):
         return converted
 
     def _apply_openai_params(self, kwargs: dict[str, Any], body: dict[str, Any]) -> None:
-        """Carry a Claude request's thinking effort and tool choice to an OpenAI target.
+        """Fit a Claude request's effort, sampling and tool choice to an OpenAI target.
 
         OpenAI only: it is the provider this mapping was verified against. The
-        effort is left out for a model litellm says takes none (gpt-4o). This
-        does not use ``drop_params``: that would also let litellm silently drop
-        a forced ``tool_choice``. A model missing from litellm's catalog (such
-        as gpt-6-luna in older litellm) is listed without ``tool_choice``, so
-        the choice is passed through explicitly instead of being refused.
+        effort is left out for a model litellm says takes none (gpt-4o), and so
+        are ``stop``, ``temperature`` and ``top_p`` for a model litellm lists
+        without them (``stop`` on the GPT-5 family). With an effort set,
+        reasoning is active, which rules out ``top_p`` and any ``temperature``
+        but 1. This does not use ``drop_params``: that would also let litellm
+        silently drop a forced ``tool_choice``. A model missing from litellm's
+        catalog (such as gpt-6-luna in older litellm) is listed without
+        ``tool_choice``, so the choice is passed through explicitly instead.
         """
         if self.provider != "openai":
             return
         model = kwargs["model"].removeprefix("openai/")
+        supported = litellm.get_supported_openai_params(model, custom_llm_provider="openai") or ()
         effort = _openai_reasoning_effort(body, model)
-        if effort and "reasoning_effort" in (
-            litellm.get_supported_openai_params(model, custom_llm_provider="openai") or ()
-        ):
+        if effort and "reasoning_effort" in supported:
             kwargs["reasoning_effort"] = effort
+            kwargs.pop("top_p", None)
+            if kwargs.get("temperature", 1) != 1:
+                del kwargs["temperature"]
+        for name in ("stop", "temperature", "top_p"):
+            if name in kwargs and name not in supported:
+                del kwargs[name]
         if "tool_choice" in kwargs:
             kwargs["allowed_openai_params"] = ["tool_choice"]
 
