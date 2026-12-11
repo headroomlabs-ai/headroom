@@ -1795,10 +1795,38 @@ def _strip_detection_envelope(content: str) -> str:
 # (``12:`` hits, ``12-`` context lines), optionally behind the ``path:`` /
 # ``path-`` that multi-file grep prints.
 _CODE_VIEW_PREFIX_RE = re.compile(r"^(?:[^\s:]+[:-])?\s*\d+(?:→|\t|:|-)")
-_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)", re.MULTILINE)
-# Only blocks whose closing fence is in view: a partial read can start or end
-# inside a docstring example, and an unmatched fence proves nothing.
-_FENCED_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?^\s*\1[^\n]*$", re.MULTILINE | re.DOTALL)
+_FENCE_RE = re.compile(r"^\s*(```|~~~)\s*(\S*)")
+
+
+def _outside_fences(lines: list[str]) -> list[str]:
+    """Lines of a possibly partial view that lie outside fenced examples.
+
+    A view can start or end inside a fence, so fences are paired as they come:
+    a fence with a language tag (```python) always opens; a bare fence closes the
+    open block, or else, when it is the first fence in view, closes a block that
+    began above the view (the lines before it are dropped); any other bare fence
+    opens. A block still open at the end runs to the end of the view.
+    """
+    out: list[str] = []
+    inside: str | None = None
+    seen_fence = False
+    for line in lines:
+        m = _FENCE_RE.match(line)
+        if m is None:
+            if inside is None:
+                out.append(line)
+            continue
+        delim, tag = m.groups()
+        if inside is not None and delim == inside and not tag:
+            inside = None
+        elif inside is None and not tag and not seen_fence:
+            out.clear()
+        elif inside is None:
+            inside = delim
+        seen_fence = True
+    return out
+
+
 _CODE_VIEW_MIN_LINES = 3
 _CODE_VIEW_MIN_FRACTION = 0.8
 
@@ -1823,10 +1851,10 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
             body_lines.append(line[match.end() :])
     if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
-    body_text = "\n".join(body_lines)
-    # A document whose code sits in fenced examples (a README, a guide) is prose:
-    # require code evidence outside the fences before leaving the text route.
-    outside = _FENCED_BLOCK_RE.sub("", body_text) if _FENCE_LINE_RE.search(body_text) else body_text
+    # A document whose code sits in fenced examples (a README, a guide) is prose,
+    # and a docstring's fenced example (a log, say) can mask the code around it:
+    # judge only the text outside fences.
+    outside = "\n".join(_outside_fences(body_lines))
     if not outside.strip():
         return None
     body = _detect_content_chain(outside)

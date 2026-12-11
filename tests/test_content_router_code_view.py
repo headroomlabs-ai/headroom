@@ -108,6 +108,21 @@ def test_partial_read_starting_at_a_docstring_fence_stays_code(router: ContentRo
     assert router._determine_strategy(_numbered(excerpt, "→", start=63)) not in _KOMPRESS_ROUTES
 
 
+def test_partial_read_ending_inside_a_docstring_log_example_stays_code(
+    router: ContentRouter,
+) -> None:
+    log = "\n".join(
+        f"        2026-12-11 18:26:{n:02d} worker 1: completed queued job {2400 + n} in 101 ms"
+        for n in range(29)
+    )
+    excerpt = (
+        _CODE
+        + '\n\ndef run(self) -> None:\n    """Run queued jobs. Output looks like:\n\n    ```text\n'
+        + log
+    )
+    assert router._determine_strategy(_numbered(excerpt, "→")) not in _KOMPRESS_ROUTES
+
+
 def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter) -> None:
     hits = "\n".join(
         f"src/pkg/loader.py:{n}:{line}"
@@ -123,8 +138,16 @@ def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter)
         _numbered(_MARKDOWN, "\t"),
         _numbered(_MARKDOWN, "→"),
         _numbered(_MARKDOWN_WITH_EXAMPLES, "\t"),  # code only inside fenced examples
+        _numbered(
+            _MARKDOWN_WITH_EXAMPLES.rsplit("```", 1)[0], "\t"
+        ),  # read stops inside the example
     ],
-    ids=["cat_n_markdown", "read_arrow_markdown", "markdown_with_fenced_code"],
+    ids=[
+        "cat_n_markdown",
+        "read_arrow_markdown",
+        "markdown_with_fenced_code",
+        "markdown_read_ending_inside_fence",
+    ],
 )
 def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.TEXT
