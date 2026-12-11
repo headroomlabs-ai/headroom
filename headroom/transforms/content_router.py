@@ -1819,7 +1819,7 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
             body_lines.append(line[match.end() :])
     if len(body_lines) < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
-    body = _detect_content("\n".join(body_lines))
+    body = _detect_content_chain("\n".join(body_lines))
     if body.content_type is not ContentType.SOURCE_CODE:
         return None
     return DetectionResult(
