@@ -1,6 +1,6 @@
 {
   "name": "headroom-opencode",
-  "version": "0.45.0",
+  "version": "0.46.0",
   "description": "Headroom proxy integration plugin for OpenCode - routes LLM traffic through the Headroom proxy for token compression",
   "type": "module",
   "main": "./dist/index.js",
@@ -54,7 +54,8 @@
     "cross-spawn": "7.1.2",
     "ws": "8.23.1",
     "zod": "4.6.7",
-    "toml": "5.0.1"
+    "toml": "5.0.1",
+    "tar": "7.5.22"
   },
   "license": "Apache-2.0"
 }

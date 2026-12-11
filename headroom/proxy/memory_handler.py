@@ -1884,8 +1884,15 @@ To SAVE a new memory:
 
         except Exception as e:
             logger.error(f"Memory: Overview failed: {e}")
-            # Return basic help even on error
-            return """📁 Memory System
+            # Keep the help text -- the model can still act on it -- but lead
+            # with the fixed failure phrase. The overview is what `view
+            # /memories` itself returns, so a backend failure here would
+            # otherwise be indistinguishable from an empty memory store both in
+            # the receipt and in the assistant's own reading. The exception
+            # stays in the log, never in the returned text (GH #4888).
+            return """Error: the memory overview could not be read from the memory backend.
+
+📁 Memory System
 
 To SEARCH memories: view /memories/search/<query>
 To see RECENT: view /memories/recent
