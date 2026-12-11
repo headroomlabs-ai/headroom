@@ -12,10 +12,10 @@ from click.testing import CliRunner
 
 from headroom.cli import install as inst
 from headroom.cli.main import main
-from headroom.install.models import DeploymentManifest, ManagedMutation
+from headroom.install.models import ArtifactRecord, DeploymentManifest, ManagedMutation
 from headroom.install.planner import build_tool_envs
 from headroom.install.state import load_manifest as load_state_manifest
-from headroom.install.state import save_manifest_strict
+from headroom.install.state import save_manifest_strict, save_recovery_manifest
 
 
 def test_require_manifest_resolves_single_profile_when_default_missing(monkeypatch):
@@ -2091,6 +2091,36 @@ def test_install_start_still_skips_when_nothing_is_pending(monkeypatch) -> None:
     assert applied == []
 
 
+def test_install_apply_rejects_bad_opencode_extra_model_spec(monkeypatch) -> None:
+    """A malformed spec fails before anything is deployed (#3970).
+
+    It would otherwise surface only when provider config is applied, after the
+    new runtime has started.
+    """
+    applied: list[object] = []
+    monkeypatch.setattr("headroom.cli.install._apply_manifest", applied.append)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "install",
+            "apply",
+            "--scope",
+            "provider",
+            "--providers",
+            "manual",
+            "--target",
+            "opencode",
+            "--env",
+            "HEADROOM_OPENCODE_EXTRA_MODELS=deepseek-chat=DeepSeek=lots",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "non-integer context window" in result.output
+    assert applied == []
+
+
 @pytest.mark.parametrize("lifecycle", ["apply", "restart", "ensure"])
 def test_opencode_reactivation_preserves_edits(
     lifecycle: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2169,3 +2199,801 @@ def test_opencode_reactivation_preserves_edits(
     assert actual["provider"]["other"] == {"name": "User provider"}
     assert actual["provider"]["headroom"]["options"]["baseURL"] == ("http://127.0.0.1:8787/v1")
     assert actual["mcp"]["remote"] == {"url": "https://example.test"}
+
+
+def test_recovery_snapshot_captures_a_credential_rotated_in_the_tool_config(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A key rotated by hand must reach the recovery snapshot, not the stale one.
+
+    The snapshot was written from the loaded manifest before deactivation ran
+    ``_capture_options``, so a credential rotated in the live OpenCode config
+    since the last apply was missing from it and the recovery restored the old
+    key.
+    """
+    import json as _json
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_path = tmp_path / "opencode.json"
+    config_path.write_text(
+        _json.dumps(
+            {
+                "provider": {
+                    "headroom": {
+                        "options": {"apiKey": "sk-rotated-in-config"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={
+            "opencode": {
+                "apiKey": "sk-stale",
+                "_upstream": "https://upstream.example/v1",
+                "_upstream_v": 2,
+            }
+        },
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(config_path))],
+    )
+    new = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: previous)
+    monkeypatch.setattr(inst, "_remove_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    # A failed start keeps the snapshot on disk, which is what recovery reads.
+    monkeypatch.setattr(
+        inst,
+        "_start_deployment",
+        lambda manifest: (_ for _ in ()).throw(click.ClickException("startup failed")),
+    )
+
+    with pytest.raises(click.ClickException):
+        inst._apply_manifest(new)
+
+    recovery = tmp_path / ".headroom" / "deploy" / "default.recovery.json"
+    snapshot = _json.loads(recovery.read_text(encoding="utf-8"))
+    # The store is a sidecar: an older CLI reads the manifest itself and would
+    # raise TypeError on a field its DeploymentManifest does not model.
+    assert "provider_options" not in snapshot
+    sidecar = _json.loads(
+        recovery.with_name(recovery.name + ".provider-options.json").read_text(encoding="utf-8")
+    )
+    assert sidecar["opencode"]["apiKey"] == "sk-rotated-in-config"
+
+
+def test_install_recover_restores_the_credential_with_the_manifest(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The manual recovery path must restore the whole snapshot, key included.
+
+    The apply failure message points operators at the recovery snapshot, whose
+    credential lives in a sidecar beside it. Copying only the manifest restored
+    the deployment with no ``provider_options`` and left OpenCode
+    unauthenticated, so the supported path is ``headroom install recover``.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / "opencode.json"
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={
+            "opencode": {
+                "apiKey": "sk-snapshot",
+                "_upstream": "https://upstream.example/v1",
+                "_upstream_v": 2,
+            }
+        },
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(config_file))],
+    )
+    save_recovery_manifest(previous)
+
+    # The failed apply left a stopped manifest behind with no credential.
+    broken = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_manifest_strict(broken)
+    # Recover recreates the supervisor; the service manager is not under test
+    # here and an unrunnable systemctl would mask the credential assertions.
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "including its provider credential" in res.output
+    assert not recovery_path("default").exists()
+    restored = load_state_manifest("default")
+    assert restored is not None
+    assert restored.scope == "provider"
+    assert restored.provider_options == previous.provider_options
+    # Recover re-activates the providers, so the restored record carries the
+    # path this deployment resolves now rather than the snapshot's.
+    assert [(mutation.target, mutation.kind) for mutation in restored.mutations] == [
+        ("opencode", "json-block")
+    ]
+
+
+def test_install_recover_without_a_snapshot_is_a_clean_error(monkeypatch, tmp_path: Path) -> None:
+    """Nothing to restore reports the missing snapshot instead of a traceback."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code != 0
+    assert "No recovery snapshot" in res.output
+
+
+def test_install_recover_recreates_the_supervisor_before_deleting_the_snapshot(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A restored profile must be startable, not just readable.
+
+    A failed apply removes the supervisor and the profile directory before it
+    bails, so restoring the manifest alone left `install start` looking for a
+    service that no longer exists.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        provider_options={"opencode": {"apiKey": "sk-snapshot", "_upstream_v": 2}},
+        mutations=[ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path))],
+    )
+    save_recovery_manifest(previous)
+    installed: list[str] = []
+    activated: list[str] = []
+
+    def fake_install_supervisor(manifest, **kwargs):
+        installed.append(manifest.profile)
+        return [ArtifactRecord(kind="service", path=str(tmp_path / "headroom.service"))]
+
+    def fake_apply_mutations(manifest):
+        activated.append(manifest.profile)
+        return [
+            ManagedMutation(target="opencode", kind="json-block", path=str(tmp_path)),
+            ManagedMutation(target="env", kind="shell-block", path=str(tmp_path / "profile")),
+        ]
+
+    monkeypatch.setattr(inst, "install_supervisor", fake_install_supervisor)
+    monkeypatch.setattr(inst, "apply_mutations", fake_apply_mutations)
+    monkeypatch.setattr(inst, "save_manifest", lambda manifest: None)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert installed == ["default"]
+    assert activated == ["default"]
+    assert not recovery_path("default").exists()
+    assert "headroom install start --profile default" in res.output
+
+
+def test_install_recover_keeps_the_snapshot_when_the_profile_will_not_start(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Failing to recreate the supervisor must keep the snapshot, not spend it."""
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_recovery_manifest(previous)
+
+    def fake_install_supervisor(manifest, **kwargs):
+        raise RuntimeError("service manager unavailable")
+
+    monkeypatch.setattr(inst, "install_supervisor", fake_install_supervisor)
+    monkeypatch.setattr(inst, "_save_apply_manifest", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code != 0
+    assert "service manager unavailable" in res.output
+    assert "snapshot was retained" in res.output
+    assert recovery_path("default").exists()
+
+
+def test_retry_after_a_failed_provider_activation_configures_every_provider(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A rolled-back provider must not leave records that make a retry skip it.
+
+    Activation applies the providers in order and rolls the earlier ones back
+    when a later one fails. If that rollback published the mutation records it
+    was removing, the retry would read them back, believe the providers were
+    already configured, and leave them unconfigured.
+    """
+    import headroom.providers.install_registry as registry
+
+    config_file = tmp_path / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode", "flaky"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+    )
+    save_manifest_strict(manifest)
+    handler = registry._PROVIDER_SCOPE_HANDLERS["opencode"]
+
+    def fail_flaky(current):
+        raise RuntimeError("flaky provider failed")
+
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            registry._PROVIDER_SCOPE_HANDLERS,
+            "flaky",
+            (fail_flaky, lambda mutation, current: None),
+        )
+        with pytest.raises(RuntimeError, match="flaky provider failed"):
+            inst._activate_deployment_mutations(manifest)
+
+    # Nothing transient was published: the stored profile still has no records.
+    assert manifest.mutations == []
+    stored = load_state_manifest("default")
+    assert stored is not None
+    assert stored.mutations == []
+    assert "headroom" not in json.loads(config_file.read_text()).get("provider", {})
+
+    with monkeypatch.context() as patched:
+        patched.setitem(
+            registry._PROVIDER_SCOPE_HANDLERS,
+            "flaky",
+            (
+                lambda current: ManagedMutation(target="flaky", kind="config", path=str(tmp_path)),
+                lambda mutation, current: None,
+            ),
+        )
+        inst._activate_deployment_mutations(manifest)
+
+    assert {mutation.target for mutation in manifest.mutations} == {"opencode", "flaky"}
+    assert json.loads(config_file.read_text())["provider"]["headroom"]
+    retried = load_state_manifest("default")
+    assert retried is not None
+    assert {mutation.target for mutation in retried.mutations} == {"opencode", "flaky"}
+    del handler
+
+
+def test_install_recover_reactivates_the_custom_config_without_its_env(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Recovery must put the provider back in the file the deployment owns.
+
+    A failed update strips the provider from the file the profile recorded and
+    keeps a snapshot of it. Recover typically runs from a different shell, so
+    ``OPENCODE_CONFIG`` is gone: resolving the target again would recreate the
+    provider in the default config, delete the snapshot, and leave the file
+    OpenCode actually reads without Headroom's models.
+    """
+    from headroom.install.paths import recovery_manifest_path as recovery_path
+    from headroom.install.state import save_recovery_manifest
+    from headroom.providers.opencode.install import apply_provider_scope, revert_provider_scope
+
+    custom_file = tmp_path / "custom" / "opencode.json"
+    custom_file.parent.mkdir(parents=True)
+    custom_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    default_file = tmp_path / ".config" / "opencode" / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(custom_file))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    previous = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+    )
+    mutation = apply_provider_scope(previous)
+    assert mutation is not None and mutation.path == str(custom_file)
+    previous.mutations = [mutation]
+    previous.artifacts = [
+        ArtifactRecord(
+            kind="opencode-config-backup",
+            path=str(custom_file),
+            metadata={"backup_path": str(custom_file) + ".headroom-backup"},
+        )
+    ]
+    save_recovery_manifest(previous)
+    # The failed update deactivated the provider and removed the supervisor.
+    revert_provider_scope(mutation, previous, restore_backup=False)
+    broken = DeploymentManifest(
+        profile="default",
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="user",
+        provider_mode="manual",
+        targets=["claude"],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+    )
+    save_manifest_strict(broken)
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.delenv("OPENCODE_CONFIG")
+
+    res = CliRunner().invoke(main, ["install", "recover", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    options = json.loads(custom_file.read_text())["provider"]["headroom"]["options"]
+    assert options["apiKey"] == "{env:DEEPSEEK_API_KEY}"
+    assert not default_file.exists()
+    assert not recovery_path("default").exists()
+    restored = load_state_manifest("default")
+    assert restored is not None
+    assert [(record.target, record.path) for record in restored.mutations] == [
+        ("opencode", str(custom_file))
+    ]
+
+
+def _opencode_deployment(
+    profile: str = "default",
+    *,
+    mutations: tuple[ManagedMutation, ...] = (),
+    artifacts: tuple[ArtifactRecord, ...] = (),
+) -> DeploymentManifest:
+    return DeploymentManifest(
+        profile=profile,
+        preset="persistent-service",
+        runtime_kind="python",
+        supervisor_kind="service",
+        scope="provider",
+        provider_mode="manual",
+        targets=["opencode"],
+        port=8787,
+        host="127.0.0.1",
+        backend="openai-compatible",
+        proxy_args=["--openai-api-url", "https://upstream.example/v1"],
+        provider_options={},
+        mutations=list(mutations),
+        artifacts=list(artifacts),
+    )
+
+
+def test_install_remove_migrates_a_legacy_relative_record_before_teardown(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Removing with an absolute override must repair the stored record first.
+
+    A record written from a relative ``OPENCODE_CONFIG`` cannot be followed
+    from another directory, so teardown refused it -- after the proxy was
+    already told to stop. The override names the file, so both records move
+    onto it before anything is reverted.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    config_file = work / "config" / "opencode.json"
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(inst, "_stop_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert not config_file.exists() or "headroom" not in json.loads(config_file.read_text()).get(
+        "provider", {}
+    )
+    assert not backup_file.exists()
+    assert load_state_manifest("default") is None
+
+
+def test_install_remove_migrates_a_stopped_legacy_profile_with_no_mutations(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A profile stopped before upgrading keeps only its relative backup record.
+
+    Stop already reverted the mutation, so removal skipped the step that
+    migrates records and handed the relative backup path straight to
+    restoration, which refuses it: the absolute override could not repair it.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    config_file = tmp_path / "work" / "config" / "opencode.json"
+    config_file.parent.mkdir(parents=True)
+    backup_file = config_file.with_name("opencode.json.headroom-backup")
+    config_file.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    stopped: list[str] = []
+    monkeypatch.setattr(inst, "_stop_deployment", lambda manifest, **kwargs: stopped.append("x"))
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert json.loads(config_file.read_text()) == {"theme": "dark"}
+    assert not backup_file.exists()
+    assert stopped == ["x"]
+    assert load_state_manifest("default") is None
+
+
+def test_install_remove_restores_a_legacy_snapshot_that_sits_beside_the_link(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A legacy snapshot may sit beside the link, not beside the file it wrote.
+
+    Migration named the resolved destination and looked for the backup there,
+    so removal found nothing, reported success, and left the pre-install config
+    unrestored -- including the Headroom provider it had just stripped.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    target = tmp_path / "dotfiles" / "work.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    link_side = link.with_name(link.name + ".headroom-backup")
+    link_side.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    real_resolve = Path.resolve
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if str(self) == str(link):
+            return target
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda manifest: None)
+    monkeypatch.setattr(inst, "wait_stopped", lambda manifest: True)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert json.loads(target.read_text()) == {"theme": "dark"}
+    assert not link_side.exists()
+    assert not target.with_name(target.name + ".headroom-backup").exists()
+    assert load_state_manifest("default") is None
+
+
+def test_install_remove_restores_a_legacy_snapshot_beside_a_real_symlink(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A real link, a legacy relative record, and the snapshot beside the link.
+
+    The pre-install snapshot is only beside the symlink. Removal has to find
+    it there, restore it over the file the apply wrote, and consume it -- not
+    report success having stripped the provider and restored nothing.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "dotfiles" / "work.json"
+    work.parent.mkdir(parents=True)
+    target = work.resolve()
+    target.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    link = tmp_path / ".config" / "opencode" / "opencode.json"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(work)
+    except OSError as exc:  # pragma: no cover - platform privilege
+        pytest.skip(f"symlinks unavailable: {exc}")
+    link_side = link.with_name(link.name + ".headroom-backup")
+    link_side.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(link))
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda manifest: None)
+    monkeypatch.setattr(inst, "wait_stopped", lambda manifest: True)
+
+    res = CliRunner().invoke(main, ["install", "remove", "--profile", "default"])
+
+    assert res.exit_code == 0, res.output
+    assert "Migrated the OpenCode config record" in res.output
+    assert json.loads(target.read_text()) == {"theme": "dark"}
+    assert not link_side.exists()
+    assert not target.with_name(target.name + ".headroom-backup").exists()
+    assert load_state_manifest("default") is None
+
+
+def test_install_reapply_migrates_a_legacy_relative_record_with_an_absolute_override(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Reapply has to repair the stored record before it captures or snapshots.
+
+    The capture and the snapshot both read the stored path; a legacy relative
+    one fails there, and the recovery snapshot it guards is never written.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    work = tmp_path / "work"
+    (work / "config").mkdir(parents=True)
+    monkeypatch.chdir(work)
+    config_file = work / "config" / "opencode.json"
+    config_file.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:DEEPSEEK_API_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    save_manifest_strict(
+        _opencode_deployment(
+            mutations=(
+                ManagedMutation(target="opencode", kind="json-block", path="config/opencode.json"),
+            ),
+            artifacts=(
+                ArtifactRecord(
+                    kind="opencode-config-backup",
+                    path="config/opencode.json",
+                    metadata={"backup_path": "config/opencode.json.headroom-backup"},
+                ),
+            ),
+        )
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG", str(config_file))
+    monkeypatch.setattr(inst, "install_supervisor", lambda manifest, **kwargs: [])
+    monkeypatch.setattr(inst, "remove_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda manifest: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda manifest: None)
+    monkeypatch.setattr(inst, "wait_stopped", lambda manifest: True)
+    monkeypatch.setattr(inst, "_start_deployment", lambda manifest, **kwargs: None)
+    monkeypatch.setattr(inst, "probe_ready", lambda url: False)
+    monkeypatch.setattr(inst, "runtime_status", lambda manifest: "stopped")
+    monkeypatch.setattr(inst, "wait_ready", lambda manifest, timeout_seconds=45, **kwargs: True)
+
+    inst._apply_manifest(_opencode_deployment())
+
+    stored = load_state_manifest("default")
+    assert stored is not None
+    assert [record.path for record in stored.mutations] == [str(config_file)]
+    assert not [
+        artifact
+        for artifact in stored.artifacts
+        if artifact.kind == "opencode-config-backup" and not Path(artifact.path).is_absolute()
+    ]
+    assert (
+        json.loads(config_file.read_text())["provider"]["headroom"]["options"]["apiKey"]
+        == "{env:DEEPSEEK_API_KEY}"
+    )
+
+
+def test_cleanup_keeps_the_active_config_when_a_backup_names_its_alias(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Cleanup decides by config identity, not by path string.
+
+    A deployment applied through a symlinked config records the link in its
+    backup while the active mutation may name the target. Comparing the strings
+    read the link as retired and restored the pre-install config over the
+    provider the successful apply had just written.
+    """
+    import os
+
+    live = tmp_path / "dotfiles" / "opencode.json"
+    live.parent.mkdir(parents=True)
+    live.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:LIVE_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    alias = tmp_path / ".config" / "opencode" / "opencode.json"
+    alias.parent.mkdir(parents=True)
+    alias.write_text(live.read_text(encoding="utf-8"), encoding="utf-8")
+    backup_file = alias.with_name(alias.name + ".headroom-backup")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(
+        inst.os.path,
+        "realpath",
+        lambda path: (
+            str(live)
+            if real_realpath(path) in {real_realpath(alias), str(live)}
+            else real_realpath(path)
+        ),
+    )
+    manifest = _opencode_deployment(
+        artifacts=(
+            ArtifactRecord(
+                kind="opencode-config-backup",
+                path=str(alias),
+                metadata={"backup_path": str(backup_file)},
+            ),
+        )
+    )
+
+    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(live)})
+
+    # The alias and the target are one file: the provider survives, the backup
+    # is not consumed, and ownership is retained.
+    assert json.loads(alias.read_text())["provider"]["headroom"]["options"]["apiKey"] == (
+        "{env:LIVE_KEY}"
+    )
+    assert backup_file.exists()
+    assert [artifact.path for artifact in manifest.artifacts] == [str(alias)]
+
+
+def test_cleanup_restores_a_retired_config_whose_spelling_merely_differs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Identity must not be so eager it keeps a genuinely retired file.
+
+    A path that merely normalizes to the same string -- not the same file --
+    is still retired, or a real removal stops restoring what it replaced.
+    """
+    live = tmp_path / "dotfiles" / "opencode.json"
+    live.parent.mkdir(parents=True)
+    live.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"apiKey": "{env:LIVE_KEY}"}}}}),
+        encoding="utf-8",
+    )
+    retired = tmp_path / "elsewhere" / "opencode.json"
+    retired.parent.mkdir(parents=True)
+    retired.write_text(
+        json.dumps({"theme": "dark", "provider": {"headroom": {"options": {}}}}),
+        encoding="utf-8",
+    )
+    backup_file = retired.with_name(retired.name + ".headroom-backup")
+    backup_file.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    manifest = _opencode_deployment(
+        artifacts=(
+            ArtifactRecord(
+                kind="opencode-config-backup",
+                path=str(retired),
+                metadata={"backup_path": str(backup_file)},
+            ),
+        )
+    )
+
+    inst._restore_owned_opencode_backup(manifest, preserve_paths={str(live)})
+
+    assert json.loads(retired.read_text()) == {"theme": "dark"}
+    assert not backup_file.exists()
+    assert manifest.artifacts == []
