@@ -1708,6 +1708,99 @@ def test_a_remembered_host_that_moved_is_dialled_at_its_new_address(
     assert pin is not None and pin.addresses == ("20.10.10.11",)
 
 
+class _KeepAliveBackend(httpcore.AsyncNetworkBackend):
+    """Records each address dialled; every socket answers two keep-alive requests."""
+
+    def __init__(self) -> None:
+        self.targets: list[str] = []
+
+    async def connect_tcp(self, host: str, port: int, *args: object, **kwargs: object) -> object:
+        self.targets.append(host)
+        return httpcore.AsyncMockStream([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"] * 2)
+
+
+async def test_a_pooled_connection_does_not_carry_a_request_past_a_dns_cutover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second request after a cutover reaches the new address, not the kept-alive one."""
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+    from headroom.proxy.upstream_pinning import install_upstream_pinning
+
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", "20.10.10.11"])
+    dialled = _KeepAliveBackend()
+    async with install_upstream_pinning(httpx.AsyncClient()) as client:
+        client._transport._pool._network_backend._inner = dialled  # type: ignore[attr-defined]
+        for _ in range(2):
+            upstream_guard.clear_validated_addresses()  # one request per check
+            assert await is_safe_upstream_url_async("http://gw.example/v1") is True
+            assert (await client.get("http://gw.example/v1")).status_code == 200
+
+    assert dialled.targets == ["20.10.10.10", "20.10.10.11"]
+
+
+async def test_a_pooled_connection_keeps_serving_requests_its_pin_still_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+    from headroom.proxy.upstream_pinning import install_upstream_pinning
+
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", "20.10.10.10"])
+    dialled = _KeepAliveBackend()
+    async with install_upstream_pinning(httpx.AsyncClient()) as client:
+        client._transport._pool._network_backend._inner = dialled  # type: ignore[attr-defined]
+        for _ in range(2):
+            upstream_guard.clear_validated_addresses()
+            assert await is_safe_upstream_url_async("http://gw.example/v1") is True
+            assert (await client.get("http://gw.example/v1")).status_code == 200
+
+    assert dialled.targets == ["20.10.10.10"]
+
+
+def test_a_remembered_answer_that_lapses_during_the_lookup_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    from headroom.proxy import upstream_guard
+
+    def resolve(*args: object, **kwargs: object) -> list[object]:
+        if not calls:
+            calls.append("first")
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("20.10.10.10", 0))
+            ]
+        clock.offset = upstream_guard._REMEMBER_MAX_AGE_S + 1.0  # the lookup outlives it
+        raise socket.gaierror(socket.EAI_AGAIN, "resolver unavailable")
+
+    calls: list[str] = []
+    monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    _drain()
+    upstream_guard.clear_validated_addresses()
+    clock.offset = upstream_guard._REMEMBER_MAX_AGE_S - 1.0  # still usable when the check starts
+
+    assert is_safe_upstream_url("https://gw.example/v1") is False
+
+
+def test_a_pin_from_a_remembered_answer_lapses_with_it(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import guarded_pin
+
+    down = socket.gaierror(socket.EAI_AGAIN, "resolver unavailable")
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", down])
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    _drain()
+    upstream_guard.clear_validated_addresses()
+    clock.offset = upstream_guard._REMEMBER_MAX_AGE_S - 10.0
+
+    assert is_safe_upstream_url("https://gw.example/v1") is True
+    pin = guarded_pin("gw.example")
+    assert pin is not None and pin.expires_at - clock.monotonic() <= 10.0
+
+
 def test_a_remembered_answer_stops_standing_in_once_it_is_too_old(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock
 ) -> None:

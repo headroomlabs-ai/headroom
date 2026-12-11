@@ -123,6 +123,14 @@ def bind_upstream_client(client: str) -> None:
     _UPSTREAM_CLIENT.set(client)
 
 
+@dataclass(frozen=True)
+class _Fallback:
+    """Remembered public addresses, usable until ``deadline`` (``time.monotonic``)."""
+
+    addresses: tuple[str, ...]
+    deadline: float
+
+
 @dataclass
 class _Remembered:
     addresses: tuple[str, ...]
@@ -140,8 +148,8 @@ class _Resolver:
         self._memory: OrderedDict[str, _Remembered] = OrderedDict()
         self._remembered_by: dict[str, int] = {}
 
-    def remembered(self, host: str) -> tuple[str, ...] | None:
-        """Return a remembered host's public addresses, else ``None``.
+    def remembered(self, host: str) -> _Fallback | None:
+        """Return a remembered host's public addresses and their deadline, else ``None``.
 
         An answer older than ``_REMEMBER_MAX_AGE_S`` is dropped, not returned.
         """
@@ -153,7 +161,7 @@ class _Resolver:
                 self._forget(host)
                 return None
             self._memory.move_to_end(host)
-            return entry.addresses
+            return _Fallback(entry.addresses, entry.judged_at + _REMEMBER_MAX_AGE_S)
 
     def start(self, host: str, client: str, *, refresh: bool) -> Future[list] | None:
         """Return the in-flight lookup for ``host``, starting one if allowed."""
@@ -334,10 +342,12 @@ def _record_validated_addresses(
     host: str,
     addresses: tuple[str, ...],
     scope: dict[str, UpstreamPin] | None = None,
+    not_after: float | None = None,
 ) -> bool:
     """Remember what ``host`` was judged on, for the connection that follows.
 
-    Returns False when the scope is full, which the caller turns into a
+    The pin lapses after ``_PIN_TTL_SECONDS``, or at ``not_after`` when that is
+    sooner. Returns False when the scope is full, which the caller turns into a
     rejection: a destination we cannot pin is one the connection would resolve
     for itself.
     """
@@ -347,7 +357,10 @@ def _record_validated_addresses(
         scope = begin_pin_scope()
     if host not in scope and len(scope) >= _PIN_MAX_ENTRIES:
         return False
-    scope[host] = UpstreamPin(addresses, time.monotonic() + _PIN_TTL_SECONDS)
+    expires_at = time.monotonic() + _PIN_TTL_SECONDS
+    if not_after is not None:
+        expires_at = min(expires_at, not_after)
+    scope[host] = UpstreamPin(addresses, expires_at)
     return True
 
 
@@ -590,7 +603,7 @@ def proxied_destination_listed(url: str) -> bool:
     return destination_listed(allow, parsed.scheme, parsed.hostname or "", port)
 
 
-def _remembered(url: str, connect_host: str) -> tuple[str, ...] | None:
+def _remembered(url: str, connect_host: str) -> _Fallback | None:
     """The remembered public addresses that may stand in for this check's lookup.
 
     ``None`` for a destination listed in ``HEADROOM_PROXIED_BASE_URLS``: its
@@ -602,7 +615,7 @@ def _remembered(url: str, connect_host: str) -> tuple[str, ...] | None:
     return _RESOLVER.remembered(connect_host)
 
 
-def _start_lookup(connect_host: str, remembered: tuple[str, ...] | None) -> Future[list] | None:
+def _start_lookup(connect_host: str, remembered: _Fallback | None) -> Future[list] | None:
     # A remembered host may use the reserve, so a flood of new names cannot
     # keep it from learning that its answer changed.
     return _RESOLVER.start(connect_host, _UPSTREAM_CLIENT.get(), refresh=remembered is not None)
@@ -611,7 +624,7 @@ def _start_lookup(connect_host: str, remembered: tuple[str, ...] | None) -> Futu
 def _decide(
     connect_host: str,
     outcome: list | BaseException | None,
-    remembered: tuple[str, ...] | None,
+    remembered: _Fallback | None,
     scope: dict[str, UpstreamPin] | None,
 ) -> bool:
     """Judge a lookup's outcome: its answer, its error, or ``None`` (none in time).
@@ -619,7 +632,9 @@ def _decide(
     A fresh answer always decides, so a host that moved is dialled at its new
     address. Only a lookup that did not answer -- slow, failing transiently, or
     never started -- lets the remembered public addresses stand in. A definitive
-    no-address answer refuses even then: the name is gone.
+    no-address answer refuses even then: the name is gone. The remembered
+    answer's deadline is checked *after* the lookup, which may have outlived
+    it, and also caps the pin, so no socket opens on it past that deadline.
     """
     if isinstance(outcome, list):
         return _judge_answer(connect_host, outcome, scope)
@@ -630,7 +645,11 @@ def _decide(
         # DNS miss here would fail open if the name resolves on the later
         # lookup. Operators can allowlist split-horizon/internal endpoints.
         return False
-    return _record_validated_addresses(connect_host, remembered, scope)
+    if time.monotonic() >= remembered.deadline:
+        return False
+    return _record_validated_addresses(
+        connect_host, remembered.addresses, scope, not_after=remembered.deadline
+    )
 
 
 def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = None) -> bool:
