@@ -226,3 +226,51 @@ def test_tagged_sequence_scalar_without_final_newline_not_mutated() -> None:
     result = ConfigCompressor().compress(content)
     assert result.lines_elided == 0
     assert result.compressed == content
+
+
+def _configmap_with_quoted_hash_key(final_newline: str) -> str:
+    comments = "".join(
+        f"  # comment {i}: a sufficiently long whole-line comment worth eliding\n"
+        for i in range(12)
+    )
+    return (
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n"
+        + comments
+        + '  "some # key": |\n    hello'
+        + final_newline
+    )
+
+
+def _displayed_yaml_value(compressed: str) -> object:
+    yaml = pytest.importorskip("yaml")
+    # The CCR marker is the last line; a reader sees the YAML before it.
+    prefix = compressed
+    if "comment/blank lines elided" in compressed:
+        prefix = compressed[: compressed.rindex("\n[") + 1]
+    return yaml.safe_load(prefix)["data"]["some # key"]
+
+
+def test_quoted_hash_key_block_scalar_without_final_newline_keeps_value(monkeypatch) -> None:
+    from headroom.cache.compression_store import CompressionStore
+
+    store = CompressionStore()
+    monkeypatch.setattr("headroom.cache.compression_store.get_compression_store", lambda: store)
+    content = _configmap_with_quoted_hash_key("")
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert _displayed_yaml_value(result.compressed) == "hello"
+    assert result.lines_elided == 0
+    assert result.compressed == content
+
+
+def test_quoted_hash_key_block_scalar_with_final_newline_still_elides(monkeypatch) -> None:
+    from headroom.cache.compression_store import CompressionStore
+
+    store = CompressionStore()
+    monkeypatch.setattr("headroom.cache.compression_store.get_compression_store", lambda: store)
+    content = _configmap_with_quoted_hash_key("\n")
+    result = ConfigCompressor().compress(content)
+    assert result.lines_elided == 12
+    assert result.ccr_hash is not None
+    assert _displayed_yaml_value(result.compressed) == "hello\n"
+    assert store.retrieve(result.ccr_hash).original_content == content

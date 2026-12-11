@@ -53,8 +53,15 @@ _COMMENT_RES = {
 # Strict YAML block-scalar header: must be a mapping value (`key: |`) or
 # sequence item (`- |`), optionally carrying anchors (`&name`) and/or tags
 # (`!Sub`, `!!str`) in either order, with NO `#` comment before the indicator.
+# A mapping key may be quoted (and then contain `#`), or plain, where `#` is
+# only a comment when preceded by whitespace (`a#b` is one plain scalar).
+_YAML_KEY = (
+    r"(?:\"(?:[^\"\\\r\n]|\\.)*\"[ \t]*"
+    r"|'(?:[^'\r\n]|'')*'[ \t]*"
+    r"|[^#\s\[\{\"'](?:[^#\r\n]|(?<![ \t])#)*?)"
+)
 _YAML_STRICT_BLOCK_HEADER_RE = re.compile(
-    r"^[ \t]*(?:-[ \t]+|[^#\s\[\{][^#\r\n]*?:[ \t]+)"
+    r"^[ \t]*(?:-[ \t]+|" + _YAML_KEY + r":[ \t]+)"
     r"(?:(?:&[^\s\[\]\{\},]+|![^\s]+)[ \t]+)*"
     r"[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$"
 )
@@ -62,7 +69,7 @@ _YAML_STRICT_BLOCK_HEADER_RE = re.compile(
 # mapping key (not a `!tag` or `&anchor`) starts after `- ` and sets the
 # indentation baseline rather than the `-` column.
 _YAML_COMPACT_SEQ_MAP_BLOCK_RE = re.compile(
-    r"^[ \t]*-[ \t]+[^!&*#\s\[\{][^#\r\n]*?:[ \t]+"
+    r"^[ \t]*-[ \t]+(?![!&*])" + _YAML_KEY + r":[ \t]+"
     r"(?:(?:&[^\s\[\]\{\},]+|![^\s]+)[ \t]+)*"
     r"[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$"
 )
@@ -182,19 +189,23 @@ class ConfigCompressor:
         # the elided lines are only droppable because the original is stored.
         if self.config.enable_ccr and self._elision_safe(content, flavor):
             stripped, elided = self._strip_comment_lines(content, flavor)
+            # The marker goes on its own line, so the YAML a reader sees is the
+            # stripped text plus that separator. Verify equivalence on exactly
+            # that prefix: a separator after a final block scalar changes it.
+            displayed = stripped + ("" if stripped.endswith("\n") else "\n")
             # Only write to CCR store if elision can beat marker overhead and
             # (for YAML) preserves the parsed document value when PyYAML can parse it.
             if (
                 elided > 0
                 and len(content) - (len(stripped) + 80) >= self.config.min_savings_chars
-                and (flavor != "yaml" or self._yaml_values_equal(content, stripped))
+                and (flavor != "yaml" or self._yaml_values_equal(content, displayed))
             ):
                 ccr_hash = self._store_original(content, stripped)
                 if ccr_hash is not None:
                     marker = (
                         f"[{elided} comment/blank lines elided. Retrieve original: hash={ccr_hash}]"
                     )
-                    working = stripped + ("" if stripped.endswith("\n") else "\n") + marker
+                    working = displayed + marker
                     lines_elided = elided
 
         # Tier 1: reversible run/stanza folding; self-verified round-trip.
@@ -363,7 +374,7 @@ class ConfigCompressor:
                 )
                 for ev in yaml.parse(stripped, Loader=loader)
             ]
-        except Exception:
+        except yaml.YAMLError:
             return False
         return orig_events == new_events
 
