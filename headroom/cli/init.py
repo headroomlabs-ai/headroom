@@ -1240,9 +1240,26 @@ def _init_claude(
                     "api.anthropic.com. Remove that entry yourself if you want Remote Control."
                 )
         else:
+            # Only the edited file is known here: the shell and Claude Code's
+            # other settings files can still name a URL, and are left alone.
+            shell_url = os.environ.get(REMOTE_CONTROL_BASE_URL_ENV)
+            if is_custom_anthropic_base_url(shell_url):
+                click.echo(
+                    f"No {REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}, but your shell "
+                    f"sets {REMOTE_CONTROL_BASE_URL_ENV}={shell_url}, so Claude Code "
+                    "started from it still sends its requests there and Remote Control "
+                    "stays off. Unset it in the shell if you want Remote Control."
+                )
+            else:
+                click.echo(
+                    f"No {REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}, so Headroom "
+                    "does not route Claude Code's requests and Remote Control is not "
+                    f"blocked by this file. If it is still off, check "
+                    f"{REMOTE_CONTROL_BASE_URL_ENV} in your shell and in the other "
+                    "Claude Code settings files."
+                )
             click.echo(
-                "Claude Code talks to api.anthropic.com directly, so Remote Control stays "
-                "available; Headroom does not compress its requests. The hooks keep the "
+                "Headroom does not compress Claude Code's requests. The hooks keep the "
                 "proxy running for the Headroom MCP tools."
             )
         click.echo("Restart Claude Code to activate Headroom hooks.")
