@@ -74,6 +74,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
+    refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
 )
@@ -6322,6 +6323,7 @@ class AnthropicHandlerMixin:
 
         if (capability_error := self._anthropic_batch_capability_error()) is not None:
             return capability_error
+        refuse_if_over_budget(self.cost_tracker)
 
         from headroom.ccr import CCRToolInjector
         from headroom.proxy.helpers import (
