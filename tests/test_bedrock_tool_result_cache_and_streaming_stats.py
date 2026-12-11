@@ -177,6 +177,9 @@ class TestStreamingCacheStatsCompletion:
                 completion_tokens=completion_tokens,
                 cache_read_input_tokens=cache_read,
                 cache_creation_input_tokens=cache_write,
+                # Bedrock reports cache stats top-level only; an auto-created
+                # MagicMock here would read as cached_tokens=1.
+                prompt_tokens_details=None,
             )
             yield chunk2
 
