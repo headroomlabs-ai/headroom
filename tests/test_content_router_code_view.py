@@ -178,6 +178,21 @@ def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter)
     assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
 
 
+def test_plain_nl_source_with_many_blank_lines_stays_code(router: ContentRouter) -> None:
+    # Plain `nl` leaves blank lines unnumbered; they must not crowd the code out
+    # of the detector's sample.
+    prose = [f"# Note {i}: this module loads settings and checks them early." for i in range(45)]
+    source = "\n\n".join(prose + (_CODE * 4).splitlines())
+    n, rows = 0, []
+    for line in source.splitlines():
+        if line.strip():
+            n += 1
+            rows.append(f"{n:>6}\t{line}")
+        else:
+            rows.append("")
+    assert router._determine_strategy("\n".join(rows)) not in _KOMPRESS_ROUTES
+
+
 def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: ContentRouter) -> None:
     guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
     assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT

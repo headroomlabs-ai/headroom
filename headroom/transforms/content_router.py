@@ -1874,8 +1874,8 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
         return None
     readings = (False,) if first_line_no == 1 else (False, True)
     for first_bare_fence_closes in readings:
-        outside = "\n".join(_outside_fences(body_lines, first_bare_fence_closes))
-        if outside.strip():
+        outside = _detection_probe(_outside_fences(body_lines, first_bare_fence_closes))
+        if outside:
             body = _detect_content_chain(outside)
             if body.content_type is ContentType.SOURCE_CODE:
                 return _as_code_view(body)
@@ -1888,7 +1888,7 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     for piece in _split_at_fence_markers(body_lines):
         if sum(1 for line in piece if line.strip()) < _CODE_VIEW_MIN_LINES:
             continue
-        body = _detect_content_chain("\n".join(piece))
+        body = _detect_content_chain(_detection_probe(piece))
         if body.content_type is ContentType.SOURCE_CODE:
             return _as_code_view(body)
     return None
@@ -1906,6 +1906,12 @@ def _split_at_fence_markers(lines: list[str]) -> list[list[str]]:
         else:
             pieces[-1].append(line)
     return pieces
+
+
+def _detection_probe(lines: list[str]) -> str:
+    """The non-blank lines, joined: the detector samples a fixed number of rows,
+    so blank rows must not spend that budget."""
+    return "\n".join(line for line in lines if line.strip())
 
 
 def _as_code_view(body: DetectionResult) -> DetectionResult:
