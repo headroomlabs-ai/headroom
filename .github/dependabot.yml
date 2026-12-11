@@ -91,12 +91,11 @@ updates:
           - "minor"
           - "patch"
 
-  # TEMPORARY, remove or reassess by 2026-12-15: tar 8 breaks pacote
-  # extraction in the OpenCode dev tree, and OpenClaw's tar.list stream reader
-  # in the wrap E2E harness. Tar 7.5.22 stays pinned in these two directories
-  # only, under the time-boxed tooling_tar audit exception in each directory's
-  # npm-audit-exceptions.json. The ignore also blocks security-update PRs, so
-  # it is scoped here; other npm directories stay eligible for tar 8+.
+  # TEMPORARY, remove or reassess by 2026-12-15: tar 8 breaks OpenClaw's
+  # tar.list stream reader in the wrap E2E harness. Tar 7.5.22 stays pinned in
+  # that directory only, under the time-boxed tooling_tar audit exception in
+  # its npm-audit-exceptions.json. The ignore also blocks security-update PRs,
+  # so it is scoped here; other npm directories stay eligible for tar 8+.
   # scripts/tests/test_dependabot_config.py keeps this tied to those exceptions.
   - package-ecosystem: npm
     directory: "/plugins/opencode"
@@ -108,8 +107,6 @@ updates:
     ignore:
       - dependency-name: "typescript"
         versions: [">=7.0.0 <8.0.0"]
-      - dependency-name: "tar"
-        versions: [">=8.0.0"]
     groups:
       npm-minor-patch:
         update-types:
