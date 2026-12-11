@@ -490,8 +490,11 @@ struct CodeStructure {
     /// Set when the fixed assembly order (declarations before top-level
     /// code) would move a Python definition across executable code.
     reorder_unsafe: bool,
+    /// Set when grouping by kind would move a Python definition or import
+    /// above an earlier definition: assemble in source order instead.
+    keep_source_order: bool,
     /// `(start_byte, end_byte, text)` per emitted top-level fragment, filled
-    /// for languages with `LangConfig::source_ordered`.
+    /// for languages with `LangConfig::source_ordered` and for Python.
     source_order: Vec<(usize, usize, String)>,
 }
 
@@ -1706,7 +1709,7 @@ impl CodeAwareCompressor {
             return Some((code.to_string(), structure, Vec::new()));
         }
 
-        let compressed = if source_ordered {
+        let compressed = if source_ordered || structure.keep_source_order {
             assemble_in_source_order(&structure, code)
         } else {
             assemble_compressed(&structure)
@@ -2295,115 +2298,24 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Python root `child` (a definition, possibly decorated): records a
-    /// function's name, and for a class reports whether it names an earlier
-    /// root function at definition time, or rebinds one's name.
-    fn class_needs_earlier_function(
-        &self,
-        child: Node,
-        root_functions: &mut HashSet<&'a str>,
-    ) -> bool {
+    /// Position of a captured root `child` (possibly decorated) in the
+    /// grouped assembly order: imports, then classes, then functions.
+    /// `None` for anything else.
+    fn grouped_rank(&self, child: Node) -> Option<u8> {
         let definition = if self.lang.decorator_node == Some(child.kind()) {
-            child.child_by_field_name("definition")
+            child.child_by_field_name("definition")?
         } else {
-            Some(child)
+            child
         };
-        let Some(definition) = definition else {
-            return false;
-        };
-        let name = definition
-            .child_by_field_name("name")
-            .map(|n| self.node_text(n));
-        if self.lang.is_function(definition.kind()) {
-            root_functions.extend(name);
-            return false;
-        }
-        if !self.lang.is_class(definition.kind()) || root_functions.is_empty() {
-            return false;
-        }
-        if name.is_some_and(|n| root_functions.contains(n)) {
-            return true;
-        }
-        let mut names = HashSet::new();
-        self.definition_time_names(child, &mut names);
-        names.iter().any(|n| root_functions.contains(n))
-    }
-
-    /// Identifiers *used* when `node` is defined: decorators, bases and
-    /// keywords, class-body statements (including every assignment's value,
-    /// and augmented assignments, which read their target), parameter
-    /// defaults and annotations. Function bodies (run when called) and names
-    /// being bound (a def or class name, a parameter, plain and unpacking
-    /// assignment targets, all of which live in the class namespace) are
-    /// not uses.
-    fn definition_time_names(&self, node: Node, out: &mut HashSet<&'a str>) {
-        let kind = node.kind();
-        if kind == "identifier" {
-            out.insert(self.node_text(node));
-            return;
-        }
-        let field = |name: &str| node.child_by_field_name(name).map(|n| n.id());
-        let (targets, skipped): (Vec<usize>, Vec<usize>) = match kind {
-            "function_definition" => (
-                Vec::new(),
-                [field("name"), field("body")]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-            ),
-            "class_definition" => (Vec::new(), field("name").into_iter().collect()),
-            "default_parameter" | "typed_default_parameter" => {
-                (field("name").into_iter().collect(), Vec::new())
-            }
-            "assignment" => (field("left").into_iter().collect(), Vec::new()),
-            _ => (Vec::new(), Vec::new()),
-        };
-        let mut cursor = node.walk();
-        for (i, c) in node.children(&mut cursor).enumerate() {
-            if skipped.contains(&c.id()) {
-                continue;
-            }
-            // Parameter names (bare, `*args`/`**kw`, or a typed parameter's
-            // name) are bindings too.
-            let parameter = (kind == "parameters"
-                && matches!(
-                    c.kind(),
-                    "identifier" | "list_splat_pattern" | "dictionary_splat_pattern"
-                ))
-                || (kind == "typed_parameter" && i == 0);
-            if parameter || targets.contains(&c.id()) {
-                self.target_names(c, out);
-            } else {
-                self.definition_time_names(c, out);
-            }
-        }
-    }
-
-    /// An assignment or parameter target: bare names (also inside tuple,
-    /// list and starred patterns) are bindings; anything else in it, such as
-    /// `obj.attr` or `table[key]`, evaluates `obj` / `table` / `key`.
-    fn target_names(&self, node: Node, out: &mut HashSet<&'a str>) {
-        match node.kind() {
-            "identifier" => {}
-            "pattern_list"
-            | "tuple_pattern"
-            | "list_pattern"
-            | "list_splat_pattern"
-            | "dictionary_splat_pattern"
-            | "parenthesized_expression"
-            | "("
-            | ")"
-            | "["
-            | "]"
-            | ","
-            | "*"
-            | "**" => {
-                let mut cursor = node.walk();
-                for c in node.children(&mut cursor) {
-                    self.target_names(c, out);
-                }
-            }
-            _ => self.definition_time_names(node, out),
+        let kind = definition.kind();
+        if self.lang.is_import(kind) {
+            Some(0)
+        } else if self.lang.is_class(kind) {
+            Some(1)
+        } else if self.lang.is_function(kind) {
+            Some(2)
+        } else {
+            None
         }
     }
 
@@ -2515,6 +2427,10 @@ impl<'a> Ctx<'a> {
         let mut st = ExtractState::default();
         let mut cursor = root.walk();
         let root_children: Vec<Node> = root.children(&mut cursor).collect();
+        let python = self.language == CodeLanguage::Python;
+        // Python falls back to source order when grouping would reorder
+        // definitions, so it records the fragments too.
+        let record_order = self.lang.source_ordered || python;
 
         // Visit each top-level node with a rollback point. A wrapper no
         // handler recognizes (an include guard, `#ifdef`, a TypeScript
@@ -2535,7 +2451,7 @@ impl<'a> Ctx<'a> {
                 st.structure = snapshot;
                 st.captured.truncate(captured_before);
                 st.import_entries.truncate(imports_before);
-            } else if self.lang.source_ordered {
+            } else if record_order {
                 // Whatever this root node added to the buckets is its text.
                 let added: Vec<String> = [
                     (&snapshot.header_code, &st.structure.header_code),
@@ -2570,19 +2486,22 @@ impl<'a> Ctx<'a> {
                 || self.lang.is_container(k)
                 || self.lang.decorator_node == Some(k)
         };
-        let python = self.language == CodeLanguage::Python;
         let mut saw_top_level_code = false;
         let mut demoted_import_starts: HashSet<usize> = HashSet::new();
-        // Python functions seen so far at the root. Classes are assembled
-        // before functions, so a class that uses one of them while it is
-        // being defined (decorator, base, class attribute, default) would
-        // run before the function exists.
-        let mut root_functions: HashSet<&str> = HashSet::new();
+        // Highest grouped-assembly rank seen so far at the Python root.
+        let mut max_rank: Option<u8> = None;
         for child in &root_children {
             let range = (child.start_byte(), child.end_byte());
             if st.captured.contains(&range) {
-                if python && self.class_needs_earlier_function(*child, &mut root_functions) {
-                    st.structure.reorder_unsafe = true;
+                // Grouping would move this definition above an earlier one;
+                // Python evaluates decorators, defaults and class bodies as
+                // each definition runs, so keep the source order instead.
+                if python {
+                    let rank = self.grouped_rank(*child);
+                    if rank.is_some_and(|r| max_rank.is_some_and(|m| r < m)) {
+                        st.structure.keep_source_order = true;
+                    }
+                    max_rank = max_rank.max(rank);
                 }
                 // Python runs top-level statements in source order: an import
                 // after executable code stays in place with that code.
@@ -2615,7 +2534,7 @@ impl<'a> Ctx<'a> {
                     st.structure.top_level_code.push(text.to_string());
                     saw_top_level_code = true;
                 }
-                if self.lang.source_ordered {
+                if record_order {
                     st.structure.source_order.push((
                         child.start_byte(),
                         child.end_byte(),
@@ -5254,64 +5173,52 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
     }
 
+    /// Byte offsets of each needle in `out`, panicking when one is missing.
+    fn positions(out: &str, needles: &[&str]) -> Vec<usize> {
+        needles
+            .iter()
+            .map(|n| out.find(n).unwrap_or_else(|| panic!("{n} missing:\n{out}")))
+            .collect()
+    }
+
     #[test]
-    fn python_class_using_an_earlier_function_is_returned_unchanged() {
-        // Classes are assembled before functions; `@register` would run
-        // before `register` exists.
-        let code = format!(
-            "def register(cls):\n    return cls\n\n# Public handlers\n\n@register\nclass Handler:\n    pass\n\n{}",
-            long_python_fn("helper")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
-        // A method, parameter or class attribute that merely shares an
-        // earlier function's name is a binding in the class namespace, not
-        // a use, so the module still compresses.
-        let code = format!(
-            "def register(cls):\n    return cls\n\nclass Handler:\n    register = 1\n\n    \
-             def register(self, register=None):\n        return register\n\n{}",
-            long_python_fn("helper")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_ne!(r.compressed, code);
-        // Starred, tuple and augmented assignments use their values.
-        for statement in [
-            "*rest, last = register(1, 2)",
-            "first, second = register, 2",
-            "count = 0\n    count += register(1)",
-            "slots = {}\n    slots[register] = 1",
-            "slots = {}\n    *slots[register], tail = (1, 2)",
-            "first, *register.handlers = ('a', 'b')",
+    fn python_definitions_keep_their_order_when_grouping_would_move_them() {
+        // Grouping emits classes before functions. A class after a function
+        // could then run before it: `@register` before `register` exists, or
+        // a class body changing state a default reads. Such modules are
+        // assembled in source order and still compress.
+        for (prefix, class) in [
+            ("", "@register\nclass Handler:\n    pass"),
+            (
+                "",
+                "class Handler:\n    def run(self, hook=register):\n        return hook",
+            ),
+            (
+                "import os\n\n",
+                "class Config:\n    timeout = os.environ.get('TIMEOUT', default=get)",
+            ),
+            ("", "class Handler:\n    pass"),
         ] {
             let code = format!(
-                "def register(cls):\n    return cls\n\nclass Handler:\n    {statement}\n\n{}",
+                "{prefix}def register(cls):\n    return cls\n\ndef get():\n    return 1\n\n\
+                 {class}\n\n{}",
                 long_python_fn("helper")
             );
             let r = eager().compress_with(&code, Some("python"), "");
-            assert_eq!(r.compressed, code, "{statement}");
+            assert_ne!(r.compressed, code, "{class}");
+            assert!(r.syntax_valid);
+            let at = positions(&r.compressed, &["def register", "def get", class]);
+            assert!(at[0] < at[1] && at[1] < at[2], "{}", r.compressed);
         }
-        // A starred or unpacked target named like it is only a binding.
+        // An import after a definition stays after it too.
         let code = format!(
-            "def register(cls):\n    return cls\n\nclass Handler:\n    *register, other = (1, 2)\n\n{}",
+            "def register(cls):\n    return cls\n\nimport plugin\n\n{}",
             long_python_fn("helper")
         );
         let r = eager().compress_with(&code, Some("python"), "");
         assert_ne!(r.compressed, code);
-        // A default value naming it is a use.
-        let code = format!(
-            "def register(cls):\n    return cls\n\nclass Handler:\n    \
-             def run(self, hook=register):\n        return hook\n\n{}",
-            long_python_fn("helper")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_eq!(r.compressed, code);
-        // A class that uses no earlier function still compresses.
-        let code = format!(
-            "def register(cls):\n    return cls\n\nclass Handler:\n    pass\n\n{}",
-            long_python_fn("helper")
-        );
-        let r = eager().compress_with(&code, Some("python"), "");
-        assert_ne!(r.compressed, code);
+        let at = positions(&r.compressed, &["def register", "import plugin"]);
+        assert!(at[0] < at[1], "{}", r.compressed);
     }
 
     #[test]
@@ -5407,5 +5314,39 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             "{}",
             r.compressed
         );
+    }
+
+    #[test]
+    fn python_recovery_keeps_definition_order() {
+        // The recovery retry keeps `connect` whole; grouping would still
+        // emit `Backend` first, so `connect`'s default would read
+        // 'backend' instead of None.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let connect = format!(
+            "def connect(backend=registry['default']):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n\
+             {body}    return backend\n"
+        );
+        let backend = "class Backend:\n    registry['default'] = 'backend'\n";
+        let code = format!(
+            "registry = {{'default': None}}\n\n{connect}\n\n{backend}\n\n{}",
+            long_python_fn("helper")
+        );
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert_ne!(r.compressed, code);
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        let at = positions(
+            &r.compressed,
+            &["registry = {", connect.trim_end(), backend.trim_end()],
+        );
+        assert!(at[0] < at[1] && at[1] < at[2], "{}", r.compressed);
     }
 }
