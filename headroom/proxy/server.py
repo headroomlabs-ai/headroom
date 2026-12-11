@@ -3627,10 +3627,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     if not FASTAPI_AVAILABLE:
         raise ImportError("FastAPI required. Install: pip install fastapi uvicorn httpx")
 
-    from headroom.proxy.forwarded_headers import load_trusted_dashboard_client_cidrs
+    from headroom.exceptions import ConfigurationError
+    from headroom.proxy.forwarded_headers import (
+        TRUSTED_GATEWAY_CIDRS_ENV,
+        load_trusted_dashboard_client_cidrs,
+        load_trusted_gateway_cidrs,
+    )
 
     # Parse once at startup so invalid operator configuration fails loudly.
     trusted_dashboard_client_cidrs = load_trusted_dashboard_client_cidrs()
+    # Every HTTP request resolves its client address against the gateway list
+    # (see the upstream-client binding below), so a malformed entry must stop
+    # the proxy here rather than fail each request with a 500.
+    try:
+        load_trusted_gateway_cidrs()
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid {TRUSTED_GATEWAY_CIDRS_ENV} entry: {exc}. Fix the CIDR "
+            f"list (comma-separated, e.g. 10.0.0.0/8) or unset {TRUSTED_GATEWAY_CIDRS_ENV}."
+        ) from exc
 
     from contextlib import asynccontextmanager
 

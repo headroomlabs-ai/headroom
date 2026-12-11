@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from headroom.cache.compression_store import reset_compression_store
+from headroom.exceptions import ConfigurationError
 from headroom.offline import apply_offline_env, is_offline
 from headroom.proxy.audit import is_auditable_path
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
@@ -55,6 +56,16 @@ def test_create_app_accepts_test_net_host_without_transport_validation(
     monkeypatch.setenv("HEADROOM_ALLOW_UNAUTHENTICATED_BIND", "1")
     app = _make_app(host="203.0.113.5", proxy_token=None)
     assert app is not None
+
+
+def test_a_malformed_trusted_gateway_cidr_stops_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every request resolves its client against this list, so a typo must not reach them."""
+    monkeypatch.setenv("HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS", "10.0.0.0/8, 10.0.0.0/33")
+
+    with pytest.raises(ConfigurationError, match="HEADROOM_PROXY_TRUSTED_GATEWAY_CIDRS"):
+        _make_app()
 
 
 # ───────────────────────────── 2.1 inbound auth token ─────────────────────
