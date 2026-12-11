@@ -229,6 +229,16 @@ def test_plain_nl_markdown_with_unnumbered_blank_lines_stays_text(router: Conten
     assert router._determine_strategy("\n".join(rows)) is CompressionStrategy.TEXT
 
 
+def test_huge_numeric_prefix_does_not_raise(router: ContentRouter) -> None:
+    report = (
+        "1" * 4301
+        + ": Batch reference recorded by the reporting service.\n"
+        + "This is a plain text status report about completed work.\n"
+        + "The queue will be checked again after the next scheduled update."
+    )
+    assert router._determine_strategy(report) is CompressionStrategy.TEXT
+
+
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
 def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.LOG

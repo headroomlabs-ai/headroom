@@ -1857,7 +1857,7 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
         return None
     body_lines = []
     numbered = 0
-    first_line_no: int | None = None
+    first_line_no: str | None = None
     for line in raw_lines:
         if not line.strip():
             # Plain ``nl`` leaves blank lines unnumbered; keep them (uncounted)
@@ -1869,10 +1869,11 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
             body_lines.append(line[match.end() :])
             numbered += 1
             if first_line_no is None:
-                first_line_no = int(match.group(1))
+                # Compared as text: int() of an unbounded digit run can raise.
+                first_line_no = match.group(1).lstrip("0")
     if numbered < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
-    readings = (False,) if first_line_no == 1 else (False, True)
+    readings = (False,) if first_line_no == "1" else (False, True)
     for first_bare_fence_closes in readings:
         body = _detect_code(_outside_fences(body_lines, first_bare_fence_closes))
         if body is not None:
