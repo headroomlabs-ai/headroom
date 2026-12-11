@@ -5341,6 +5341,67 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         result = install_runtime.restart_current_deployment()
         return JSONResponse(status_code=200, content=result)
 
+    @app.get("/compression", dependencies=[Depends(_require_loopback_or_trusted_dashboard_client)])
+    async def compression_get(_request: Request):
+        """Report whether this process currently compresses requests."""
+        return JSONResponse(status_code=200, content={"enabled": bool(config.optimize)})
+
+    @app.post(
+        "/compression",
+        dependencies=[
+            Depends(_require_loopback_or_trusted_dashboard_client_for_write),
+            Depends(_require_same_origin_or_trusted_dashboard_client),
+        ],
+    )
+    async def compression_post(request: Request):
+        """Pause or resume compression without restarting the proxy.
+
+        Flips ``config.optimize``, which every handler reads per request (see
+        ``CompressionDecision.decide``), so a paused proxy forwards traffic
+        unmodified exactly like ``--no-optimize``. The change lives in this
+        process only: a restart goes back to the configured value.
+        """
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "expected a JSON object with a boolean `enabled`"},
+            )
+        enabled: bool = body["enabled"]
+        if _MULTI_WORKER_CONFIG_ENV in os.environ:
+            # Each uvicorn worker holds its own config; this request reaches one.
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "compression cannot be toggled at runtime with multiple workers",
+                    "enabled": bool(config.optimize),
+                },
+            )
+        if enabled and getattr(app.state, "rust_core_status", None) == "disabled":
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "compression is unavailable: the headroom._core extension "
+                    "failed to load",
+                    "enabled": bool(config.optimize),
+                },
+            )
+        config.optimize = enabled
+        logger.info(
+            "event=proxy_optimization_toggled enabled=%s source=api",
+            enabled,
+        )
+        record_admin_action(
+            request=request,
+            action="compression_toggle",
+            status_code=200,
+            details={"enabled": enabled},
+        )
+        return JSONResponse(status_code=200, content={"enabled": bool(config.optimize)})
+
     @app.get(
         "/dashboard/settings",
         response_class=HTMLResponse,
@@ -6077,6 +6138,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         if isinstance(target_ratio, int | float):
             target_savings_percent = round(max(0.0, min(1.0, 1.0 - float(target_ratio))) * 100, 1)
         return {
+            "optimize": bool(config.optimize),
             "savings_profile": config.savings_profile,
             "target_ratio": target_ratio,
             "target_savings_percent": target_savings_percent,

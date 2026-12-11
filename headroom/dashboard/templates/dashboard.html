@@ -185,6 +185,23 @@
             <div class="text-xs text-gray-500">
                 Updated <span x-text="lastUpdate"></span>
             </div>
+            <button type="button" id="compression-toggle" aria-label="Compression"
+                    x-show="stats.config && typeof stats.config.optimize === 'boolean'"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md border transition-colors disabled:opacity-50"
+                    :class="stats.config && stats.config.optimize
+                        ? 'border-border bg-surface text-gray-300 hover:text-white'
+                        : 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:text-amber-300'"
+                    :aria-pressed="stats.config && stats.config.optimize ? 'true' : 'false'"
+                    :disabled="compressionToggling"
+                    :title="compressionToggleError || (stats.config && stats.config.optimize
+                        ? 'Compression is on. Click to pause it; the proxy keeps forwarding traffic unmodified.'
+                        : 'Compression is paused. Click to resume it.')"
+                    @click="toggleCompression()">
+                <span class="w-2 h-2 rounded-full" aria-hidden="true"
+                      :class="stats.config && stats.config.optimize ? 'bg-emerald-400' : 'bg-amber-400'"></span>
+                Compression
+                <span x-text="stats.config && stats.config.optimize ? 'on' : 'paused'"></span>
+            </button>
             <a href="/dashboard/settings" id="settings-link"
                class="px-3 py-1.5 text-sm rounded-md border border-border bg-surface text-gray-400 hover:text-gray-200 transition-colors"
                title="Settings">
@@ -2109,6 +2126,32 @@
                 feedItemHeight: 160,
                 feedBuffer: 5,
                 log_full_messages: false,
+                compressionToggling: false,
+                compressionToggleError: '',
+
+                async toggleCompression() {
+                    if (this.compressionToggling || !this.stats.config) return;
+                    this.compressionToggling = true;
+                    this.compressionToggleError = '';
+                    try {
+                        const response = await fetch('/compression', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ enabled: !this.stats.config.optimize }),
+                        });
+                        const data = await response.json().catch(() => ({}));
+                        if (typeof data.enabled === 'boolean') {
+                            this.stats.config.optimize = data.enabled;
+                        }
+                        if (!response.ok) {
+                            this.compressionToggleError = data.error || ('HTTP ' + response.status);
+                        }
+                    } catch (e) {
+                        this.compressionToggleError = 'Could not reach the proxy';
+                    } finally {
+                        this.compressionToggling = false;
+                    }
+                },
 
                 async init() {
                     await this.fetchStats();
