@@ -6220,6 +6220,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             payload = await _build_stats_payload()
             if include_sensitive:
                 payload["config"] = _dashboard_config_payload()
+        if include_sensitive:
+            # Token-authenticated callers can read config but not write it; the
+            # dashboard renders a read-only status for them instead of a button
+            # that POST /compression would answer with 404.
+            payload["config"]["compression_toggle_allowed"] = _request_can_view_dashboard_metadata(
+                request, trusted_dashboard_client_cidrs, allow_gateway_peer=False
+            )
         if not include_sensitive:
             # _build_stats_payload bakes these in; strip for network callers.
             payload.pop("recent_requests", None)

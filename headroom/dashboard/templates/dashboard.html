@@ -185,8 +185,17 @@
             <div class="text-xs text-gray-500">
                 Updated <span x-text="lastUpdate"></span>
             </div>
+            <span id="compression-status"
+                  x-show="stats.config && typeof stats.config.optimize === 'boolean' && !stats.config.compression_toggle_allowed"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm text-gray-400"
+                  title="Compression can only be paused from the proxy host or a trusted dashboard client.">
+                <span class="w-2 h-2 rounded-full" aria-hidden="true"
+                      :class="stats.config && stats.config.optimize ? 'bg-emerald-400' : 'bg-amber-400'"></span>
+                Compression
+                <span x-text="stats.config && stats.config.optimize ? 'on' : 'paused'"></span>
+            </span>
             <button type="button" id="compression-toggle" aria-label="Compression"
-                    x-show="stats.config && typeof stats.config.optimize === 'boolean'"
+                    x-show="stats.config && typeof stats.config.optimize === 'boolean' && stats.config.compression_toggle_allowed"
                     class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-md border transition-colors disabled:opacity-50"
                     :class="stats.config && stats.config.optimize
                         ? 'border-border bg-surface text-gray-300 hover:text-white'
@@ -2130,7 +2139,7 @@
                 compressionToggleError: '',
 
                 async toggleCompression() {
-                    if (this.compressionToggling || !this.stats.config) return;
+                    if (this.compressionToggling || !this.stats.config || !this.stats.config.compression_toggle_allowed) return;
                     this.compressionToggling = true;
                     this.compressionToggleError = '';
                     try {

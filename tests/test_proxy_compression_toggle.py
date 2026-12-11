@@ -130,3 +130,37 @@ def test_toggle_refused_with_multiple_workers(client, config, monkeypatch) -> No
     assert resp.status_code == 409
     assert resp.json()["enabled"] is True
     assert config.optimize is True
+
+
+def test_stats_allow_the_toggle_for_loopback(client) -> None:
+    assert client.get("/stats?cached=1").json()["config"]["compression_toggle_allowed"] is True
+
+
+def test_stats_mark_the_toggle_read_only_for_token_callers(tmp_path, monkeypatch) -> None:
+    """A dashboard behind an authenticating reverse proxy reads config with the
+    proxy token but cannot write it, so the UI must not offer the button."""
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.delenv("HEADROOM_PROXY_CONFIG_JSON", raising=False)
+    app = create_app(_make_config(proxy_token="s3cret-token"))
+    app.state.rust_core_status = "enabled"
+    remote = TestClient(app, base_url="http://headroom.example", client=("203.0.113.7", 12345))
+    headers = {"x-headroom-proxy-token": "s3cret-token"}
+
+    stats_config = remote.get("/stats?cached=1", headers=headers).json()["config"]
+    assert stats_config["optimize"] is True
+    assert stats_config["compression_toggle_allowed"] is False
+
+    resp = remote.post("/compression", json={"enabled": False}, headers=headers)
+    assert resp.status_code == 404
+
+
+def test_dashboard_offers_the_button_only_when_writable() -> None:
+    from headroom.dashboard import get_dashboard_html
+
+    html = get_dashboard_html()
+    button = html[html.index('id="compression-toggle"') :]
+    button = button[: button.index(">")]
+    assert "stats.config.compression_toggle_allowed" in button
+    status = html[html.index('id="compression-status"') :]
+    status = status[: status.index(">")]
+    assert "!stats.config.compression_toggle_allowed" in status
