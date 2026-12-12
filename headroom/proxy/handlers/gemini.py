@@ -168,7 +168,11 @@ class GeminiHandlerMixin:
         - executableCode / codeExecutionResult: Gemini code-execution parts,
           echoed back in contents[] on later turns
         - thought / thoughtSignature: thinking parts, which must round-trip intact
+        - toolCall / toolResponse: server-side (built-in) tool parts, which the
+          client echoes back in contents[] on later turns
         - non-string text, which the text round trip cannot rebuild
+        - any part without a ``text`` field: the rebuild only carries text, so
+          a part kind not listed here would otherwise be dropped silently
 
         The REST API accepts both the camelCase JSON names and the snake_case
         proto field names (``inline_data``, ``function_call``, ...), so both
@@ -181,7 +185,7 @@ class GeminiHandlerMixin:
             True if any part contains non-text data.
         """
         for part in self._dict_parts(content):
-            if not isinstance(part.get("text", ""), str) or any(
+            if not isinstance(part.get("text"), str) or any(
                 key in part
                 for key in (
                     "inlineData",
@@ -192,6 +196,8 @@ class GeminiHandlerMixin:
                     "codeExecutionResult",
                     "thought",
                     "thoughtSignature",
+                    "toolCall",
+                    "toolResponse",
                     "inline_data",
                     "file_data",
                     "function_call",
@@ -199,6 +205,8 @@ class GeminiHandlerMixin:
                     "executable_code",
                     "code_execution_result",
                     "thought_signature",
+                    "tool_call",
+                    "tool_response",
                 )
             ):
                 return True
