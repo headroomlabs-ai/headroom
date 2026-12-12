@@ -1216,3 +1216,61 @@ def test_parse_fixed_width_cost_follows_input_length():
     assert headers == ["KEY", "FLAG", "VALUE"]
     assert rows[-1][2] == "z" * 20000
     assert elapsed < 0.05, f"parse took {elapsed:.3f}s for {len(text)} chars"
+
+
+def test_psql_pipe_table_with_footer_and_constant_columns():
+    psql = "\n".join(
+        [
+            " id | username | email | role | status ",
+            "----+----------+-------+------+--------",
+            *[
+                f" {i}  | user_{i:02d}  | user_{i:02d}@acme.io | member | active"
+                for i in range(1, 21)
+            ],
+            "(20 rows)",
+        ]
+    )
+    res = TabularCompressor().compress(psql)
+    assert res.was_modified
+    assert res.rows == 20
+    assert res.strategy == "tabular_const_hoist"
+    assert '"role":"member"' in res.compressed
+    assert '"status":"active"' in res.compressed
+    assert len(res.compressed) < len(psql) * 0.7
+
+
+def test_hoist_constant_columns_round_trips_delimiters_newlines_and_order():
+    from headroom.transforms.tabular_ingest import _decode_hoisted_table, _hoist_constant_columns
+
+    headers = ["plan", "id", "region", "note"]
+    rows = [["team, region=us", str(i), "eu", "line1\nline2"] for i in range(1, 6)]
+    encoded = _hoist_constant_columns(headers, rows)
+    assert encoded is not None
+    assert _decode_hoisted_table(encoded) == (headers, rows)
+
+
+def test_ordinary_pipe_csv_preserves_quoted_newlines_and_edge_spaces():
+    csv_text = (
+        "id|label|notes\n"
+        '1|"  long repeated label  "|"before\n(2 rows)\n----+----\nafter"\n'
+        '2|"  long repeated label  "|"row 2"\n'
+        '3|"  long repeated label  "|"row 3"\n'
+        '4|"  long repeated label  "|"row 4"\n'
+    )
+    headers, rows = parse_csv(csv_text, delimiter="|")
+    assert headers == ["id", "label", "notes"]
+    assert rows[0][1] == "  long repeated label  "
+    assert "(2 rows)" in rows[0][2]
+    assert "----+----" in rows[0][2]
+
+
+def test_hoist_with_embedded_cr_does_not_abort_compression():
+    csv_text = (
+        "notes,kind\n"
+        '"foo\rbar",analytics\n'
+        '"second row",analytics\n'
+        '"third row",analytics\n'
+        '"fourth row",analytics\n'
+    )
+    res = TabularCompressor().compress(csv_text)
+    assert isinstance(res.compressed, str)
