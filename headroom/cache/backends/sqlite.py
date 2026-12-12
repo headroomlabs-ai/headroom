@@ -75,10 +75,11 @@ class StoreUnavailableError(sqlite3.OperationalError):
 
 
 def _anchor_db_path(path: str | Path) -> Path:
-    # Match SQLite's exact sentinel before pathlib removes a leading "./".
-    if os.fspath(path) == str(_IN_MEMORY_DB_PATH):
+    # The original backend passed Path(path) to SQLite, including for "./:memory:".
+    normalized = Path(path).expanduser()
+    if normalized == _IN_MEMORY_DB_PATH:
         return _IN_MEMORY_DB_PATH
-    return Path(path).expanduser().absolute()
+    return normalized.absolute()
 
 
 def default_db_path() -> Path:
@@ -445,14 +446,19 @@ class SQLiteBackend:
                 return False
         return row is not None
 
-    def clear(self) -> None:
+    def clear(self, *, for_reset: bool = False) -> None:
+        """An explicit global reset must clear the database or report the failure."""
         with self._lock:
+            if for_reset:
+                self._next_reopen_at = 0.0
             try:
                 conn = self._connection()
-                conn.execute("DELETE FROM ccr_entries")
-                conn.commit()
+                with conn:
+                    conn.execute("DELETE FROM ccr_entries")
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, "clear")
+                if for_reset:
+                    raise
 
     def count(self) -> int:
         with self._lock:

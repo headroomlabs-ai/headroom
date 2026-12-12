@@ -902,15 +902,17 @@ class CompressionStore:
         self._clear()
 
     def _clear(self, *, reset_closed: bool = False) -> None:
-        with self._lock:
-            path = self._closed_sqlite_path if reset_closed else None
-            if path is None:
-                self._backend.clear()
-            else:
-                from .backends.sqlite import SQLiteBackend
+        from .backends.sqlite import SQLiteBackend
 
-                with closing(SQLiteBackend(path)) as backend:
-                    backend.clear()
+        with self._lock:
+            if reset_closed and isinstance(self._backend, SQLiteBackend):
+                if self._closed_sqlite_path is None:
+                    self._backend.clear(for_reset=True)
+                else:
+                    with closing(SQLiteBackend(self._closed_sqlite_path)) as backend:
+                        backend.clear(for_reset=True)
+            else:
+                self._backend.clear()
             self._retrieval_events.clear()
             self._pending_feedback_events.clear()
             self._eviction_heap.clear()  # MEDIUM FIX #16: Clear heap too
@@ -1491,7 +1493,7 @@ def detach_compression_store() -> None:
 
 
 def reset_compression_store() -> None:
-    """Reset the global compression store. Mainly for testing."""
+    """Clear and discard the global store. A failed SQLite reset keeps it for retry."""
     global _compression_store
 
     with _store_lock:
