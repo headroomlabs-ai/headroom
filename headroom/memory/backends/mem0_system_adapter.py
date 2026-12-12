@@ -36,6 +36,66 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Keys this adapter writes beside caller metadata at the top of a Mem0 payload.
+_ADAPTER_METADATA_KEYS = frozenset(
+    {"importance", "session_id", "entities", "relationships", "custom_metadata"}
+)
+
+
+# Trust fields as Mem0Backend's search scores them (from ``custom_metadata``).
+_TRUST_METADATA_KEYS = (
+    "confidence",
+    "verification",
+    "decay_half_life_days",
+    "trust_asserted_at_utc",
+)
+
+
+def _flat_caller_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Caller metadata written beside the record fields, as before the mirror.
+
+    Explicit ``custom_metadata`` entries stay out: they belong to the caller's
+    metadata only and must not overwrite record fields such as ``importance``.
+    """
+    return {key: value for key, value in metadata.items() if key != "custom_metadata"}
+
+
+def _as_custom_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Caller metadata in the ``custom_metadata`` shape Mem0Backend's search decodes.
+
+    Explicit ``custom_metadata`` entries are unwrapped so they decode as given
+    rather than inside a second ``custom_metadata`` wrapper.
+    """
+    flat = _flat_caller_metadata(metadata)
+    nested = metadata.get("custom_metadata")
+    return {**nested, **flat} if isinstance(nested, dict) else flat
+
+
+def _with_searched_trust(stored: dict[str, Any]) -> dict[str, Any]:
+    """Stored metadata with the trust fields that search scores.
+
+    Trust given only inside an explicit ``custom_metadata`` never reaches the
+    top level, so without this an update could not tell the memory was scored
+    and would keep its old trust for the new content.
+    """
+    custom = _stored_custom_metadata(stored)
+    return {**stored, **{key: custom[key] for key in _TRUST_METADATA_KEYS if key in custom}}
+
+
+def _stored_custom_metadata(stored: dict[str, Any]) -> dict[str, Any]:
+    """The caller metadata of a stored Mem0 payload.
+
+    Records saved before the ``custom_metadata`` mirror keep caller fields (e.g.
+    a flat ``decay_half_life_days``) only at the top level, so fold those in
+    under the mirrored copy.
+    """
+    custom = {key: value for key, value in stored.items() if key not in _ADAPTER_METADATA_KEYS}
+    nested = stored.get("custom_metadata")
+    if isinstance(nested, dict):
+        custom.update(nested)
+    return custom
+
+
 class Mem0SystemAdapter:
     """Adapter that makes Mem0Backend conform to MemorySystem's MemoryBackend protocol.
 
@@ -65,6 +125,11 @@ class Mem0SystemAdapter:
             {"content": "User prefers Python", "importance": 0.8}
         )
     """
+
+    # Search decodes caller metadata from ``custom_metadata``, so trust fields an
+    # SDK caller nests there are scored even though they never reach the top
+    # level. ``MemorySystem`` reads this to validate the view search actually sees.
+    unwraps_custom_metadata_for_search = True
 
     def __init__(self, config: Mem0Config | None = None) -> None:
         """Initialize the adapter.
@@ -124,7 +189,11 @@ class Mem0SystemAdapter:
         if relationships:
             mem0_metadata["relationships"] = relationships
         if metadata:
-            mem0_metadata.update(metadata)
+            custom = _as_custom_metadata(metadata)
+            mem0_metadata.update(_flat_caller_metadata(metadata))
+            # Mem0Backend's search reads caller metadata from ``custom_metadata``
+            # only, so mirror it there or search never sees it (e.g. trust).
+            mem0_metadata["custom_metadata"] = custom
 
         # Call Mem0's add() directly - it extracts facts via LLM
         result = await asyncio.to_thread(
@@ -255,6 +324,7 @@ class Mem0SystemAdapter:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -265,6 +335,8 @@ class Mem0SystemAdapter:
             new_content: New content to replace existing.
             reason: Reason for the update (for audit trail).
             user_id: User ID for validation (optional).
+            metadata: Overlaid onto the stored metadata, including the
+                ``custom_metadata`` copy that search reads.
 
         Returns:
             The updated Memory object.
@@ -299,11 +371,17 @@ class Mem0SystemAdapter:
 
         # Update via Mem0
         try:
-            await asyncio.to_thread(
-                client.update,
-                memory_id=memory_id,
-                data=new_content,
-            )
+            update_kwargs: dict[str, Any] = {"memory_id": memory_id, "data": new_content}
+            if metadata:
+                # Mem0 merges top-level keys only, so overlay ``custom_metadata``
+                # (what search reads) ourselves, as on save.
+                stored = _stored_custom_metadata(existing_data.get("metadata") or {})
+                custom = _as_custom_metadata(metadata)
+                update_kwargs["metadata"] = {
+                    **_flat_caller_metadata(metadata),
+                    "custom_metadata": {**stored, **custom},
+                }
+            await asyncio.to_thread(client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e
 
@@ -397,7 +475,7 @@ class Mem0SystemAdapter:
                 importance=0.5,  # Mem0 doesn't track importance
                 created_at=_utcnow(),
                 valid_from=_utcnow(),
-                metadata=result.get("metadata") or {},
+                metadata=_with_searched_trust(result.get("metadata") or {}),
             )
         except Exception:
             return None
