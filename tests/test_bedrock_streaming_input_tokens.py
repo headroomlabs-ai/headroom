@@ -211,3 +211,70 @@ def test_bedrock_cache_write_alone_also_counts_as_reported() -> None:
     )
     assert tokens["input_provider_reported"] == 1200
     assert tokens["input_estimated"] == 0
+
+
+def test_bedrock_cached_stream_lifetime_savings_see_the_uncached_tail(monkeypatch) -> None:
+    """A cached Bedrock stream must hand Lifetime its uncached tail.
+
+    The stream bills 198,000 prompt tokens: 175,000 cache reads and a 23,000
+    uncached tail. Without the tail, Lifetime sees a 175,000-token prompt, so
+    5,000 removed tokens stop at 180,000 instead of crossing a 200K cutoff at
+    203,000, and the avoided long-context premium is dropped.
+    """
+    from types import SimpleNamespace
+
+    from headroom.pricing.counterfactual import long_context_threshold, resolve_rates
+    from headroom.proxy.savings_tracker import SavingsTracker, estimate_request_savings_usd
+
+    captured: list[dict] = []
+    original = SavingsTracker.record_lifetime_request
+
+    def spy(self, **metrics):
+        captured.append(dict(metrics))
+        return original(self, **metrics)
+
+    monkeypatch.setattr(SavingsTracker, "record_lifetime_request", spy)
+    events = _bedrock_events(input_tokens=23_000, cache_read_input_tokens=175_000)
+    _post_stream(_make_bedrock_backend(events))
+    assert len(captured) == 1
+    lifetime = captured[0]
+
+    monkeypatch.setattr(
+        "headroom.pricing.counterfactual._litellm",
+        lambda: SimpleNamespace(
+            model_cost={
+                "m": {
+                    "input_cost_per_token": 3e-6,
+                    "input_cost_per_token_above_200k_tokens": 6e-6,
+                    "cache_read_input_token_cost": 3e-7,
+                    "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+                    "litellm_provider": "anthropic",
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr("headroom.pricing.litellm_pricing.resolve_litellm_model", lambda m: m)
+    resolve_rates.cache_clear()
+    long_context_threshold.cache_clear()
+    try:
+        crossed = estimate_request_savings_usd(
+            "m",
+            compression_tokens_saved=5_000,
+            cache_read_tokens=lifetime["cache_read_tokens"],
+            uncached_input_tokens=lifetime["uncached_input_tokens"],
+            local_input_tokens=lifetime["input_tokens"],
+        )
+        below = estimate_request_savings_usd(
+            "m",
+            compression_tokens_saved=5_000,
+            cache_read_tokens=175_000,
+            local_input_tokens=198_000,
+        )
+    finally:
+        resolve_rates.cache_clear()
+        long_context_threshold.cache_clear()
+
+    assert lifetime["uncached_input_tokens"] == 23_000
+    assert lifetime["cache_read_tokens"] == 175_000
+    # The crossing adds the avoided premium on the forwarded prompt.
+    assert crossed["compression"] > below["compression"] + 23_000 * 3e-6

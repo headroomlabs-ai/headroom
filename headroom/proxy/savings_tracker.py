@@ -597,6 +597,7 @@ def estimate_request_savings_usd(
         Region,
         long_context_premium_avoided_usd,
         long_context_threshold,
+        price_deferred_tool_savings,
         price_savings,
         weakest_basis,
     )
@@ -614,9 +615,14 @@ def estimate_request_savings_usd(
     # Compression that kept the prompt under the threshold avoided the long
     # card on the whole request: the removed tokens are priced at that card,
     # and the forwarded input and generated output premiums are added on top.
-    forwarded = max(mix.billed, max(_coerce_int(local_input_tokens), 0))
+    # Decided on the billed count where the provider reported one, since its
+    # tier is what the premium is avoided against; the local count stands in
+    # only without a breakdown. A local count already over the threshold must
+    # not rule out a crossing the billed prompt made.
+    forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
     crossed = (
-        not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
+        forwarded <= threshold
+        and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
     def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
@@ -627,8 +633,9 @@ def estimate_request_savings_usd(
             region=region,
             long_context=long_tier,
             provider=provider,
-            # Matches the blended rate the flat estimators fall back to, so an
-            # unpriceable model reports the same dollars it always has.
+            # The blended rate the flat estimators fall back to. For a model the
+            # catalog lacks, it is split by the model family's cache ratios when
+            # the request reported a cache breakdown, and charged flat otherwise.
             fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
         )
 
@@ -637,7 +644,13 @@ def estimate_request_savings_usd(
     compression = _price(
         compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
-    tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
+    tool_schema = price_deferred_tool_savings(
+        max(_coerce_int(tool_schema_tokens_saved), 0),
+        model=model,
+        mix=mix,
+        provider=provider,
+        fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+    )
     # Same tier as the fresh share: the uncompressed prompt would have carried
     # both across the threshold.
     replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)

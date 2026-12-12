@@ -5876,6 +5876,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "cost_weighted_savings_percent": float(
                     (summary.get("cost") or {}).get("savings_pct", 0.0) or 0.0
                 ),
+                # False when the session's spend cannot carry a rate, so the
+                # 0.0 above is "unavailable", not a measured zero.
+                "cost_weighted_savings_percent_available": bool(
+                    (summary.get("cost") or {}).get("savings_pct_available", True)
+                ),
             },
             "latency": {
                 "average_ms": avg_latency_ms,
