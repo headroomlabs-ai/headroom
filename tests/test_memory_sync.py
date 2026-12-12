@@ -742,10 +742,8 @@ class TestCodexAdapter:
         assert (await adapter.read_memories())[0].content == note.replace("\r\n", "\n")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("edit, variant", [(False, False), (True, False), (False, True)])
-    async def test_upgrade_of_abbreviated_note_without_heading_row(
-        self, agents_md, tmp_path, edit, variant
-    ):
+    @pytest.mark.parametrize("case", ["ordinary", "edited", "variant", "addition", "force"])
+    async def test_upgrade_of_abbreviated_note_without_heading_row(self, agents_md, tmp_path, case):
         class LegacyCodexAdapter(CodexAdapter):
             async def write_memories(self, memories):
                 # The old writer exported just the first line of each note.
@@ -767,12 +765,17 @@ class TestCodexAdapter:
         backend = FakeBackend()
         note = "Deployment checklist\nKeep the green pool ready."
         backend.add_memory(note)
-        if variant:
+        if case == "variant":
             backend.add_memory(note.replace("\n", "  \n"))
         state = tmp_path / "state.json"
         first = await sync(backend, LegacyCodexAdapter(agents_md), "tcms", state)
-        assert (first.imported, first.exported) == (0, 1 + int(variant))
-        if edit:
+        assert (first.imported, first.exported) == (0, 2 if case == "variant" else 1)
+        expected = [note]
+        if case == "addition":
+            backend.add_memory("Independent note")
+            expected.append("Independent note")
+        if case == "edited":
+            expected.append("New standalone note")
             text = agents_md.read_text(encoding="utf-8")
             agents_md.write_text(
                 text.replace("- Deployment checklist", "- New standalone note"),
@@ -781,10 +784,10 @@ class TestCodexAdapter:
             )
 
         adapter = CodexAdapter(agents_md)
-        upgraded = await sync(backend, adapter, "tcms", state)
-        assert (upgraded.imported, upgraded.exported) == (int(edit), 1)
-        expected = [note, "New standalone note"] if edit else [note]
-        stored = expected + [note.replace("\n", "  \n")] if variant else expected
+        upgraded = await sync(backend, adapter, "tcms", state, force=case == "force")
+        assert upgraded.imported == int(case == "edited")
+        assert upgraded.exported == (2 if case == "addition" else 1)
+        stored = expected + [note.replace("\n", "  \n")] if case == "variant" else expected
         assert [m.content for m in await backend.get_user_memories("tcms")] == stored
         assert sorted(m.content for m in await adapter.read_memories()) == sorted(expected)
         snapshot = agents_md.read_bytes()

@@ -89,7 +89,7 @@ class AgentMemoryAdapter(ABC):
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
     def upgrade_snapshot(self, previous_fingerprint: str, memories: list[Any]) -> int:
-        """Restore notes from an unchanged DB before import. Return the export count."""
+        """Restore notes from an unchanged legacy file before import. Return the export count."""
         return 0
 
     @abstractmethod
@@ -205,26 +205,21 @@ async def sync(
     result = SyncResult()
 
     # --- Fast no-op check ---
-    if not force:
-        state = _load_sync_state(state_path)
-        adapter_key = f"{adapter.agent_name}:{user_id}"
-        prev = state.get(adapter_key, {})
-
-        current_agent_fp = adapter.fingerprint()
-        all_memories = await backend.get_user_memories(user_id, limit=None)
-        current_db_fp = _db_fingerprint(all_memories)
-
-        db_unchanged = prev.get("db_fingerprint") == current_db_fp
-        if db_unchanged and prev.get("agent_fingerprint") == current_agent_fp:
+    adapter_key = f"{adapter.agent_name}:{user_id}"
+    prev = _load_sync_state(state_path).get(adapter_key, {})
+    previous = prev.get("agent_fingerprint")
+    all_memories = await backend.get_user_memories(user_id, limit=None)
+    if not force and previous == adapter.fingerprint():
+        if prev.get("db_fingerprint") == _db_fingerprint(all_memories):
             result.duration_ms = (time.monotonic() - start) * 1000
             logger.info(
                 f"Sync [{adapter.agent_name}]: no-op — nothing changed ({result.duration_ms:.1f}ms)"
             )
             return result
-        if db_unchanged and prev.get("agent_fingerprint"):
-            result.exported = adapter.upgrade_snapshot(prev["agent_fingerprint"], all_memories)
-    else:
-        all_memories = await backend.get_user_memories(user_id, limit=None)
+    elif previous:
+        # The adapter verifies the legacy file itself. New DB rows and --force
+        # must not turn an old writer's abbreviation into an imported note.
+        result.exported = adapter.upgrade_snapshot(previous, all_memories)
 
     # --- Phase 1: Import (agent files → DB) ---
     result.imported = await sync_import(backend, adapter, user_id, all_memories)
@@ -237,7 +232,6 @@ async def sync(
 
     # --- Update sync state ---
     state = _load_sync_state(state_path)
-    adapter_key = f"{adapter.agent_name}:{user_id}"
     state[adapter_key] = {
         "agent_fingerprint": adapter.fingerprint(),
         "db_fingerprint": _db_fingerprint(all_memories),
