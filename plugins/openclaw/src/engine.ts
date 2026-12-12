@@ -256,7 +256,10 @@ export class HeadroomContextEngine {
       // Convert AgentMessage → OpenAI format
       const openaiMessages = agentToOpenAIIndexed(params.messages);
       const minContextChars = this.config.minContextChars ?? 800;
-      if (minContextChars > 0 && countContextChars(openaiMessages) < minContextChars) {
+      // The floor skips a history too small to be worth a proxy call. A replay is short because its view is
+      // compressed, not because the history is small, and it gets here only when its size cannot show that it fits
+      // the budget (see above). So the proxy counts it even under the floor.
+      if (minContextChars > 0 && replayed === 0 && countContextChars(openaiMessages) < minContextChars) {
         this.logger.debug("[headroom] Context below compression threshold — using original messages");
         return {
           messages: this.unchanged(params, replayed, assembly),

@@ -290,6 +290,38 @@ describe("the compressed history stays put while the prompt cache is warm", () =
     expect(result.messages.slice(3)).toEqual(normalizeAgentMessages([reply]));
   });
 
+  it("asks the proxy to count compressed messages it cannot show fit the budget, even below minContextChars", async () => {
+    const e = engine();
+    const t1 = turn(10 * MIN, "t1");
+    // The cold turn compresses the 4,000-character tool result to a few characters, which the proxy counts as 45 tokens.
+    mocked.compress.mockImplementationOnce(async (messages: any[]) => ({
+      ...(await compressing(messages)),
+      tokensAfter: 45,
+      tokensSaved: 1955,
+    }));
+    const cold = await e.assemble({ sessionId: "s", messages: t1 });
+
+    // A recent reply of 500 three-byte characters. With it the compressed t1 stays under the default 800-character
+    // floor, but 45 tokens plus its size in bytes do not show that it fits 400 tokens.
+    const reply = {
+      role: "assistant",
+      content: [{ type: "text", text: "漢".repeat(500) }],
+      api: "bedrock-converse-stream",
+      provider: "amazon-bedrock",
+      model: "claude",
+      stopReason: "stop",
+      timestamp: Date.now() - MIN,
+    };
+    mocked.compress.mockImplementation(nothingToCompress);
+    const result = await e.assemble({ sessionId: "s", messages: [...t1, reply], tokenBudget: 400 });
+
+    // So the proxy counts what the provider holds, the compressed t1 and the reply, against the budget.
+    expect(mocked.compress).toHaveBeenCalledTimes(2);
+    expect(mocked.compress.mock.calls[1][0][2].content).toBe("[compressed]");
+    expect(mocked.compress.mock.calls[1][1].tokenBudget).toBe(400);
+    expect(bytes(result.messages.slice(0, 3))).toBe(bytes(cold.messages));
+  });
+
   it("is not changed by what the caller does with the messages it gets back", async () => {
     mocked.compress.mockImplementation(compressing);
     const e = engine();
