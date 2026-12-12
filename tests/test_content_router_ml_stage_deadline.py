@@ -1093,3 +1093,59 @@ def test_an_early_short_passthrough_does_not_lift_the_probe(monkeypatch) -> None
     assert held.slot_waits == 1, f"{held.slot_waits} eligible blocks waited for the held slot"
     assert held.max_waiting == 1
     assert state.kompress_saturated is True
+
+
+class _WarmingHeldSlotKompress(_HeldSlotKompress):
+    """``_HeldSlotKompress`` whose model finishes warming up mid-request.
+
+    Each worker's first readiness check sees the model cold, and only after
+    all ``workers`` have made that check does it report ready, so a worker
+    that checks readiness twice in one call sees both states.
+    """
+
+    def __init__(self, wait_s: float, workers: int) -> None:
+        super().__init__(wait_s)
+        self._cold_checks = threading.Barrier(workers)
+        self._checked = threading.local()
+
+    def is_ready(self) -> bool:
+        if getattr(self._checked, "done", False):
+            return True
+        self._checked.done = True
+        self._cold_checks.wait(timeout=5)
+        return False
+
+    def ensure_background_load(self) -> None:
+        pass
+
+
+def test_a_model_warming_up_mid_request_still_probes_the_slot_once(monkeypatch) -> None:
+    """#5105 review: a worker that saw the model cold must not skip the probe
+    when it finds the model ready by the time it calls Kompress. With the slot
+    held, one worker waits for it and the siblings pass through."""
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", "0")
+    workers = 3
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    held = _WarmingHeldSlotKompress(wait_s=0.2, workers=workers)
+    monkeypatch.setattr(router, "_get_kompress", lambda: held)
+
+    state = cr._PerRequestRuntimeState(ml_budget_active=True)
+    ctx = contextvars.copy_context()
+    ctx.run(router._runtime_state_var.set, state)
+
+    def _blocks(seed: int) -> None:
+        # Two blocks per worker: the model may still be cold for the first.
+        for k in range(2):
+            text = " ".join(_prose(4_000, seed=seed * 10 + k).split()[:100])
+            ctx.copy().run(router._try_ml_compressor, text, "")
+
+    threads = [threading.Thread(target=_blocks, args=(30 + i,)) for i in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
+
+    assert held.slot_waits == 1, f"{held.slot_waits} workers waited for the held slot"
+    assert held.max_waiting == 1
+    assert state.kompress_saturated is True
