@@ -596,6 +596,7 @@ class LocalBackend:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update a memory with new content (creates versioned history).
 
@@ -608,6 +609,8 @@ class LocalBackend:
             reason: Reason for the update (stored for audit trail).
             user_id: When given, only a memory owned by this user is updated;
                 any other id is treated as not found.
+            metadata: Overlaid onto the new version's metadata (the old
+                version's keys are kept).
 
         Returns:
             The new Memory that supersedes the old one.
@@ -629,6 +632,7 @@ class LocalBackend:
         new_memory = await self._hierarchical_memory.supersede(
             old_memory_id=memory_id,
             new_content=new_content,
+            metadata=metadata,
         )
 
         return new_memory
