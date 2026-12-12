@@ -204,6 +204,7 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
     def _scan_jsonl_session(self, jsonl_path: Path) -> SessionData | None:
         """Parse a modern Codex rollout session stored as JSONL."""
         session_id = jsonl_path.stem
+        cwd = ""
         func_calls: dict[str, tuple[str, dict]] = {}
         tool_calls: list[ToolCall] = []
         msg_index = 0
@@ -220,6 +221,10 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                         payload = entry.get("payload", {})
                         if isinstance(payload, dict):
                             session_id = payload.get("id", session_id)
+                            # Every repo's rollouts land in one project: which repo
+                            # this one ran in is only known from here.
+                            if isinstance(payload.get("cwd"), str):
+                                cwd = payload["cwd"]
                         continue
 
                     if entry.get("type") != "response_item":
@@ -273,7 +278,7 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
         if not tool_calls:
             return None
 
-        return SessionData(session_id=session_id, tool_calls=tool_calls)
+        return SessionData(session_id=session_id, tool_calls=tool_calls, cwd=cwd)
 
 
 # =============================================================================
