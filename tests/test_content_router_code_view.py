@@ -11,6 +11,8 @@ import importlib.util
 
 import pytest
 
+from headroom.transforms import content_router
+from headroom.transforms.content_detector import DetectionResult
 from headroom.transforms.content_router import (
     CompressionStrategy,
     ContentRouter,
@@ -237,6 +239,45 @@ def test_huge_numeric_prefix_does_not_raise(router: ContentRouter) -> None:
         + "The queue will be checked again after the next scheduled update."
     )
     assert router._determine_strategy(report) is CompressionStrategy.TEXT
+
+
+def test_non_ascii_digit_prefixes_on_a_whole_markdown_file_stay_text(
+    router: ContentRouter,
+) -> None:
+    guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
+    arabic = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+    view = "\n".join(
+        f"{str(n).translate(arabic):>6}\t{line}" for n, line in enumerate(guide.splitlines(), 1)
+    )
+    assert router._determine_strategy(view) is CompressionStrategy.TEXT
+
+
+def test_large_numbered_prose_report_bounds_detector_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    calls = 0
+    detect = content_router._regex_detect_content_type
+
+    def counting_detect(content: str) -> DetectionResult:
+        nonlocal calls
+        calls += 1
+        return detect(content)
+
+    monkeypatch.setattr(content_router, "_regex_detect_content_type", counting_detect)
+    block = (
+        "```text\n"
+        "The nightly batch finished and every record reached the archive.\n"
+        "Nobody needs to rerun anything before the weekly review meeting.\n"
+        "The next report will follow after tomorrow's scheduled update.\n"
+        "```\n"
+    )
+    report = "This report summarizes the batches completed this week.\n\n" + block * 1000
+    assert (
+        ContentRouter(ContentRouterConfig())._determine_strategy(_numbered(report, "\t", start=1))
+        is CompressionStrategy.TEXT
+    )
+    assert calls <= 16
 
 
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])

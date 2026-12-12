@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import getopt
 import hashlib
+import heapq
 import itertools
 import json
 import logging
@@ -47,6 +48,7 @@ import shlex
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -1832,6 +1834,7 @@ def _outside_fences(lines: list[str], first_bare_fence_closes: bool) -> list[str
 
 _CODE_VIEW_MIN_LINES = 3
 _CODE_VIEW_MIN_FRACTION = 0.8
+_CODE_VIEW_MAX_FENCE_PIECES = 4
 
 
 def _try_detect_code_view(content: str) -> DetectionResult | None:
@@ -1870,7 +1873,9 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
             numbered += 1
             if first_line_no is None:
                 # Compared as text: int() of an unbounded digit run can raise.
-                first_line_no = match.group(1).lstrip("0")
+                # ``\d`` also matches non-ASCII decimals, so normalize them.
+                digits = (str(unicodedata.decimal(c)) for c in match.group(1))
+                first_line_no = "".join(digits).lstrip("0")
     if numbered < _CODE_VIEW_MIN_FRACTION * len(lines):
         return None
     readings = (False,) if first_line_no == "1" else (False, True)
@@ -1881,12 +1886,14 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     # Fence parsing can be fooled (a fence inside a string literal, a view that
     # skips lines), so code safety must not depend on it: split the view at every
     # line holding a fence marker and judge each piece alone. Any piece of code
-    # is enough, unless the text outside fences is a Markdown document.
+    # is enough, unless the text outside fences is a Markdown document. Only the
+    # largest pieces are judged, so a view with many fences costs a bounded
+    # number of detector calls.
     if _has_markdown_heading(_outside_fences(body_lines, False)):
         return None
-    for piece in _split_at_fence_markers(body_lines):
-        if sum(1 for line in piece if line.strip()) < _CODE_VIEW_MIN_LINES:
-            continue
+    sized = [(sum(1 for line in p if line.strip()), p) for p in _split_at_fence_markers(body_lines)]
+    sized = [(size, p) for size, p in sized if size >= _CODE_VIEW_MIN_LINES]
+    for _, piece in heapq.nlargest(_CODE_VIEW_MAX_FENCE_PIECES, sized, key=lambda s: s[0]):
         body = _detect_code(piece)
         if body is not None:
             return _as_code_view(body)
