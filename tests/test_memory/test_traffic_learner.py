@@ -3348,6 +3348,52 @@ class TestPendingStatePersistence:
         assert [entry["count"] for entry in pending["patterns"]] == [2]
 
     @pytest.mark.asyncio
+    async def test_cancelled_queued_shutdown_preserves_older_snapshot(self, tmp_path, monkeypatch):
+        """A queued shutdown write can be cancelled before its thread starts."""
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+
+        db = tmp_path / "memory.db"
+        _init_db(db)
+        learner = TrafficLearner(backend=_FakeBackend(db), min_evidence=3)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        queued = asyncio.Event()
+        release = threading.Event()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+
+            async def dispatch(write):
+                def hold_first():
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(timeout=5)
+                    write()
+
+                if started.is_set():
+                    future = loop.run_in_executor(executor, write)
+                    queued.set()
+                    await future
+                else:
+                    await loop.run_in_executor(executor, hold_first)
+
+            monkeypatch.setattr(asyncio, "to_thread", dispatch)
+            await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+            learner._flush_task = asyncio.create_task(learner._save_pending_state())
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await learner._accumulate(ExtractedPattern(**self._PATTERN_KWARGS))
+                shutdown = asyncio.create_task(learner.stop())
+                await asyncio.wait_for(queued.wait(), 2)
+                shutdown.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await shutdown
+            finally:
+                release.set()
+
+        pending = json.loads((tmp_path / "pending_patterns.json").read_text())
+        assert [entry["count"] for entry in pending["patterns"]] == [1]
+
+    @pytest.mark.asyncio
     async def test_pending_evidence_survives_restart(self, tmp_path):
         """2 sightings before restart + 1 after = saved with evidence_count 3."""
         db = tmp_path / "memory.db"

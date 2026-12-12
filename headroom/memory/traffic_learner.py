@@ -556,6 +556,7 @@ class TrafficLearner:
         self._flush_task: asyncio.Task[None] | None = None
         self._pending_write_lock = threading.Lock()
         self._pending_generation = 0
+        self._published_generation = 0
 
         # Cached project roots discovered via the learn plugin registry.
         # Populated lazily in flush_to_file.
@@ -1565,13 +1566,15 @@ class TrafficLearner:
 
         def _write() -> None:
             # Cancelling the flush worker leaves any running thread alive.
-            # Serialize publication and skip older work that starts out of order.
+            # A queued write can be cancelled. Only a successful replacement
+            # makes an older snapshot obsolete.
             with self._pending_write_lock:
-                if generation != self._pending_generation:
+                if generation <= self._published_generation:
                     return
                 tmp = path.with_name(path.name + ".tmp")
                 tmp.write_text(json.dumps({"version": 1, "patterns": entries}), newline="\n")
                 os.replace(tmp, path)
+                self._published_generation = generation
 
         try:
             await asyncio.to_thread(_write)
