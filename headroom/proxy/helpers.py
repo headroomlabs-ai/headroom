@@ -3872,13 +3872,19 @@ def reset_tool_search_hint_state() -> None:
 # stays callable. Deterministic output → the tools prefix still prompt-caches.
 # ---------------------------------------------------------------------------
 
-# Resident no matter what the operator's override says. The client's own
-# tool-search tool is the one thing that must never be deferred: it is what
-# loads the tools it resolves, and Claude Code uses it to reach tools held in a
-# local registry (TaskCreate, WebFetch, ...) that nothing else can reach. An
-# override says which ORDINARY tools stay inline, so letting it drop this would
-# silently orphan a whole category rather than defer it.
+# Resident no matter what the operator's override says:
+# - The client's own tool-search tool (Claude Code's ``ToolSearch``) loads the
+#   tools it resolves, and Claude Code uses it to reach tools held in a local
+#   registry (TaskCreate, WebFetch, ...) that nothing else can reach.
+# - Dynamic workflows (Claude Code's ``Workflow``) must remain resident because
+#   client-side ToolSearch does not index or recover it once deferred (#4313).
+# An override says which ORDINARY tools stay inline, so letting it drop these
+# would silently orphan a whole category rather than defer it.
 _CLIENT_SIDE_SEARCH_FLOOR = frozenset({"toolsearch"})
+# Claude Code's ``Workflow`` is only exempt on the Anthropic path; OpenAI
+# Responses does not expose Claude Code's client-side ToolSearch registry.
+_ANTHROPIC_TOOL_SEARCH_FLOOR = frozenset({"toolsearch", "workflow"})
+_ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES = frozenset({"workflow"})
 
 # Core coding tools kept non-deferred so routine edit/read/run loops never pay a
 # search round-trip. Everything else (Slack/Linear/Sentry/Notion/Snowflake/…) is
@@ -3886,31 +3892,34 @@ _CLIENT_SIDE_SEARCH_FLOOR = frozenset({"toolsearch"})
 # more) most frequent tools resident.
 _TOOL_SEARCH_CORE_TOOLS = frozenset(
     {
+        "agent",
+        "apply_patch",
+        "askuserquestion",
         "bash",
         "bash_background",
+        "bash_background_kill",
         "bash_background_output",
         "bash_background_wait",
-        "bash_background_kill",
-        "read",
-        "write",
         "edit",
-        "multiedit",
-        "apply_patch",
+        "exitplanmode",
         "glob",
         "grep",
-        "task",
-        # The subagent tool: ``task`` in some clients, ``Agent`` in others.
-        "agent",
-        "todowrite",
-        "todoread",
-        "webfetch",
+        "multiedit",
         "question",
+        "read",
+        "sendmessage",
         "skill",
+        "task",
+        "taskstop",
+        "todoread",
+        "todowrite",
         # A client's own tool-search/schema-fetch tool (Claude Code's ``ToolSearch``).
         # It resolves tools the client keeps in its local registry and never puts in
         # the request body (TaskCreate, WebFetch, …), so deferring it hides the only
         # tool that can load them and they become permanently unreachable.
         "toolsearch",
+        "webfetch",
+        "write",
     }
 )
 
@@ -3952,7 +3961,11 @@ def _core_tools_override() -> str | None:
     return legacy
 
 
-def resolved_core_tools(extra: frozenset[str] = frozenset()) -> frozenset[str]:
+def resolved_core_tools(
+    extra: frozenset[str] = frozenset(),
+    *,
+    floor: frozenset[str] = _CLIENT_SIDE_SEARCH_FLOOR,
+) -> frozenset[str]:
     """Tools that stay resident, with a deployment override.
 
     ``extra`` carries a provider's own additions to the default resident set
@@ -3988,11 +4001,12 @@ def resolved_core_tools(extra: frozenset[str] = frozenset()) -> frozenset[str]:
     # natural spelling "bash, read, terminal" used to resolve to {" read",
     # " terminal", "bash"} and defer the two tools the operator asked to pin.
     named = {_tool_search_resident_key(part.strip()) for part in raw.split(",") if part.strip()}
-    # The client's own tool-search tool survives every override. Deferring it
-    # hides the only thing that can load the tools it resolves -- including
-    # tools the client keeps in a local registry, which nothing else can reach
-    # -- so an override that omits it would silently orphan them.
-    return frozenset(named | _CLIENT_SIDE_SEARCH_FLOOR)
+    # The client's own tool-search tool and dynamic workflow tool survive
+    # every override. Deferring ToolSearch hides the only thing that can load
+    # the tools it resolves (including local-registry tools); deferring Workflow
+    # leaves dynamic workflows permanently unreachable because client-side
+    # ToolSearch does not index or recover it (#4313).
+    return frozenset(named | floor)
 
 
 _TOOL_SEARCH_DEFAULT_TYPE = "tool_search_tool_regex_20251119"
@@ -4349,7 +4363,10 @@ def inject_tool_search_deferral(
     prefix still caches.
     """
     if core_tools is None:
-        core_tools = resolved_core_tools()
+        core_tools = resolved_core_tools(
+            _ANTHROPIC_TOOL_SEARCH_RESIDENT_NAMES,
+            floor=_ANTHROPIC_TOOL_SEARCH_FLOOR,
+        )
     if not isinstance(tools, list) or len(tools) < _TOOL_SEARCH_MIN_TOOLS:
         return tools
     if request_already_defers_tools(tools):
