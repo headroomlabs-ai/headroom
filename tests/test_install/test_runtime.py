@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import types
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -31,6 +35,12 @@ from headroom.install.runtime import (
     stop_runtime,
     wait_ready,
     wait_stopped,
+)
+
+# Stand-in runner for the end-to-end spawn test: records argv it was exec'd with.
+RUNNER_SCRIPT = (
+    "import os, pathlib, sys; "
+    "pathlib.Path(os.environ['HR_OUT']).write_text('ran ' + ' '.join(sys.argv[1:]))"
 )
 
 
@@ -684,6 +694,11 @@ def test_non_launchd_foreground_and_detached_helpers(monkeypatch, tmp_path: Path
     assert nt_calls[0][1]["creationflags"] == 4 | 2
 
     monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    # No scope manager: this leg asserts the direct spawn, and a real probe
+    # here would shell out to whatever systemd the test host happens to have.
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: False
+    )
     fake_proc_posix = FakeProc()
     monkeypatch.setattr(
         "headroom.install.runtime.subprocess.Popen", lambda command, **kwargs: fake_proc_posix
@@ -1385,6 +1400,9 @@ def test_start_detached_agent_closes_parent_log_fd(monkeypatch, tmp_path: Path) 
         return FakeProc()
 
     monkeypatch.setattr("headroom.install.runtime.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: False
+    )
 
     start_detached_agent("demo")
 
@@ -1392,6 +1410,357 @@ def test_start_detached_agent_closes_parent_log_fd(monkeypatch, tmp_path: Path) 
     # Same handle is passed to both streams, and the parent closed it.
     assert captured["stderr"] is log_handle
     assert log_handle.closed is True
+
+
+def test_start_detached_agent_escapes_caller_systemd_cgroup(monkeypatch, tmp_path: Path) -> None:
+    """Under a systemd unit, spawn through ``systemd-run --user --scope``.
+
+    ``start_new_session`` does not leave the caller's cgroup, so a oneshot
+    caller's ``KillMode=control-group`` teardown kills the freshly started
+    runner. A transient scope unit is outside that cgroup.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+
+    commands: list[list[str]] = []
+
+    class FakeProc:
+        pid = 999
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.Popen",
+        lambda command, **kwargs: commands.append(command) or FakeProc(),
+    )
+
+    monkeypatch.setenv("INVOCATION_ID", "abc123")
+    monkeypatch.setattr(
+        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+    )
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: True
+    )
+    start_detached_agent("demo")
+    assert commands[0] == [
+        "/usr/bin/systemd-run",
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "--",
+        "headroom",
+        "install",
+        "agent",
+        "run",
+        "--profile",
+        "demo",
+    ]
+
+    # No systemd-run binary: plain spawn (detached as before).
+    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: None)
+    start_detached_agent("demo")
+    assert commands[1] == ["headroom", "install", "agent", "run", "--profile", "demo"]
+
+    # Not invoked by a systemd unit: nothing to escape.
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(
+        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+    )
+    start_detached_agent("demo")
+    assert commands[2] == ["headroom", "install", "agent", "run", "--profile", "demo"]
+
+
+def test_start_detached_agent_skips_scope_when_no_manager_is_reachable(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """No reachable manager means a plain spawn, not a dead ``systemd-run``.
+
+    A system-level unit has ``INVOCATION_ID`` but no user bus; spawning
+    ``systemd-run --user`` there exits before running Headroom and the caller
+    then waits out its readiness budget for a runner that never starts.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    monkeypatch.setenv("INVOCATION_ID", "abc123")
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(
+        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+    )
+
+    commands: list[list[str]] = []
+
+    class FakeProc:
+        pid = 999
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.Popen",
+        lambda command, **kwargs: commands.append(command) or FakeProc(),
+    )
+
+    # Non-root system service: neither manager is usable.
+    monkeypatch.setattr("headroom.install.runtime.os.geteuid", lambda: 1000, raising=False)
+    start_detached_agent("demo")
+    assert commands[0] == ["headroom", "install", "agent", "run", "--profile", "demo"]
+
+    # Root system service: the system manager is reachable, so escape there.
+    monkeypatch.setattr("headroom.install.runtime.os.geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr("headroom.install.runtime._system_bus_reachable", lambda: True)
+    monkeypatch.setattr(
+        "headroom.install.runtime._manager_can_create_scope", lambda *args, **kwargs: True
+    )
+    start_detached_agent("demo")
+    assert commands[1] == [
+        "/usr/bin/systemd-run",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "--",
+        "headroom",
+        "install",
+        "agent",
+        "run",
+        "--profile",
+        "demo",
+    ]
+
+
+def test_unix_bus_paths_parses_dbus_address_options() -> None:
+    """A D-Bus address is not a filename: parse its bounded path values."""
+    from headroom.install.runtime import _unix_bus_paths
+
+    assert _unix_bus_paths("unix:path=/run/user/1000/bus") == ["/run/user/1000/bus"]
+    assert _unix_bus_paths("unix:path=/run/user/1000/bus,guid=abc123") == ["/run/user/1000/bus"]
+    assert _unix_bus_paths("unix:path=/run/user/1000/%62us,guid=abc") == ["/run/user/1000/bus"]
+    assert _unix_bus_paths("unix:path=/first;unix:path=/second") == ["/first", "/second"]
+    assert _unix_bus_paths("tcp:host=localhost,port=1") == []
+    assert _unix_bus_paths("") == []
+
+
+def test_user_bus_reachable_ignores_non_unix_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A non-unix D-Bus address is not a verifiable user bus."""
+    from headroom.install.runtime import _user_bus_reachable
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1")
+    assert _user_bus_reachable() is False
+
+
+@pytest.fixture
+def short_socket_dir() -> Iterator[Path]:
+    """A socket directory short enough for ``AF_UNIX`` on macOS.
+
+    ``sockaddr_un.sun_path`` is 104 bytes on macOS and ``tmp_path`` under
+    pytest is routinely longer than that, so the listener tests bind here.
+    """
+    base = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+    directory = Path(tempfile.mkdtemp(dir=base, prefix="hr"))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _listen(path: Path) -> socket.socket:
+    """Bind a listening ``AF_UNIX`` socket at ``path``, replacing any file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(path))
+        server.listen(1)
+    except OSError:
+        server.close()
+        raise
+    return server
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_connect_unix_is_bounded_when_the_accept_queue_is_full(
+    monkeypatch, short_socket_dir: Path
+) -> None:
+    """A listener that never accepts must not stall the probe forever.
+
+    ``connect`` on a Unix socket whose accept queue is full blocks until the
+    listener drains it, so the bound on the probe is only real if it survives a
+    full queue. Fill the queue, then assert the probe gives up quickly instead
+    of hanging before the readiness timeout even starts.
+    """
+    from headroom.install import runtime
+
+    server = _listen(short_socket_dir / "saturated")
+    monkeypatch.setattr(runtime, "_BUS_PROBE_TIMEOUT_SECONDS", 0.25)
+    pending: list[socket.socket] = []
+    try:
+        # A backlog of 1, so two queued connects saturate it: the first may
+        # complete, the second fills the queue and any further one blocks.
+        for _ in range(8):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(0.25)
+            try:
+                client.connect(str(short_socket_dir / "saturated"))
+            except OSError:
+                client.close()
+                break
+            pending.append(client)
+
+        started = time.monotonic()
+        with pytest.raises(OSError):
+            runtime._connect_unix(str(short_socket_dir / "saturated"))
+        assert time.monotonic() - started < 2.0
+    finally:
+        for client in pending:
+            client.close()
+        server.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_user_bus_reachable_needs_a_listening_socket(monkeypatch, short_socket_dir: Path) -> None:
+    """Only a socket we can contact counts as a reachable user manager."""
+    from headroom.install.runtime import _user_bus_reachable
+
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_socket_dir))
+
+    bus = short_socket_dir / "bus"
+
+    # An ordinary file named ``bus`` is not a listening socket, and the
+    # private manager socket does not exist either.
+    bus.write_text("", encoding="utf-8")
+    assert _user_bus_reachable() is False
+
+    # The session bus socket counts.
+    server = _listen(bus)
+    try:
+        assert _user_bus_reachable() is True
+    finally:
+        server.close()
+        bus.unlink()
+
+    # The private systemd manager socket counts on its own.
+    private = short_socket_dir / "systemd" / "private"
+    server = _listen(private)
+    try:
+        assert _user_bus_reachable() is True
+    finally:
+        server.close()
+        private.unlink()
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires AF_UNIX")
+def test_user_bus_reachable_accepts_dbus_address_options(
+    monkeypatch, short_socket_dir: Path
+) -> None:
+    """A reachable address still selects ``--user`` with options or escapes."""
+    from headroom.install.runtime import _user_bus_reachable
+
+    # Keep the runtime-dir probe out of the picture: this test is about
+    # D-Bus address parsing, not about a bus file in XDG_RUNTIME_DIR.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_socket_dir / "empty"))
+    bus = short_socket_dir / "bus"
+    server = _listen(bus)
+    try:
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus},guid=abc123")
+        assert _user_bus_reachable() is True
+
+        escaped_dir = short_socket_dir / "esc"
+        escaped = escaped_dir / "bus"
+        server2 = _listen(escaped)
+        try:
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={escaped_dir}/%62us")
+            assert _user_bus_reachable() is True
+        finally:
+            server2.close()
+    finally:
+        server.close()
+
+
+def test_user_bus_reachable_rejects_unreachable_address(
+    monkeypatch: pytest.MonkeyPatch, short_socket_dir: Path
+) -> None:
+    """An address we cannot contact is not a reachable user manager."""
+    from headroom.install.runtime import _user_bus_reachable
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    missing = short_socket_dir / "absent"
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", f"unix:path={missing}")
+    assert _user_bus_reachable() is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell shim")
+def test_start_detached_agent_really_runs_runner_through_scope_launcher(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """End-to-end spawn: no mocked ``Popen``, real fork/exec through the shim.
+
+    A stand-in ``systemd-run`` runs here the way it does on a real host: it
+    records its argv, then execs the runner with the caller's environment.
+    Verifies the runner actually starts after the ``--`` separator and that
+    the caller's env survives the scope launcher.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    monkeypatch.setenv("INVOCATION_ID", "abc123")
+
+    capture = tmp_path / "argv.txt"
+    out = tmp_path / "ran.txt"
+    shim = tmp_path / "systemd-run"
+    shim_text = [
+        "#!/bin/sh",
+        f'printf "%s\\n" "$@" > "{capture}"',
+        'while [ "$1" != "--" ]; do shift; done',
+        "shift",
+        'exec "$@"',
+        "",
+    ]
+    shim.write_text("\n".join(shim_text), encoding="utf-8")
+    shim.chmod(0o755)
+
+    monkeypatch.setenv("HR_OUT", str(out))
+    monkeypatch.setattr("headroom.install.runtime.shutil.which", lambda name: str(shim))
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
+    monkeypatch.setattr(
+        "headroom.install.runtime.resolve_headroom_command",
+        lambda: [sys.executable, "-c", RUNNER_SCRIPT],
+    )
+
+    proc = start_detached_agent("demo")
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline and not out.exists():
+            time.sleep(0.05)
+    finally:
+        proc.wait(timeout=30)
+
+    argv = capture.read_text(encoding="utf-8").splitlines()
+    assert argv[:4] == ["--user", "--scope", "--collect", "--quiet"]
+    assert argv[4] == "--"
+    assert argv[5] == sys.executable
+    assert out.read_text(encoding="utf-8") == "ran install agent run --profile demo"
+
+
+def test_real_systemd_regression_does_not_import_the_implementation() -> None:
+    """The live regression must fail on survival, not on a missing import.
+
+    It runs against a pre-fix worktree via ``HEADROOM_SCOPE_PROOF_TARGET``, so it
+    cannot reference helpers this change introduces: a pre-fix head would fail
+    during collection and prove nothing about the cgroup escape.
+    """
+    import ast
+
+    path = Path(__file__).with_name("test_runtime_systemd_scope_real.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    imported = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    leaked = sorted(name for name in imported if name.split(".")[0] == "headroom")
+    assert leaked == [], f"module-level headroom imports in {path.name}: {leaked}"
 
 
 def test_start_detached_agent_closes_log_fd_when_popen_raises(monkeypatch, tmp_path: Path) -> None:
@@ -1894,3 +2263,78 @@ def test_stop_runtime_clears_pid_of_dead_process(monkeypatch, tmp_path: Path) ->
 
     stop_runtime(manifest)
     assert _read_pid("default") is None
+
+
+def test_start_detached_agent_spawns_directly_when_the_manager_refuses_a_scope(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A reachable manager that cannot create a scope must not be used.
+
+    A socket answers for more than scope creation (a ``--user`` bus with no
+    user manager, a systemd without cgroup delegation, a read-only manager).
+    ``systemd-run`` then exits before starting the runner and the caller waits
+    for a readiness that never comes, so an unusable manager falls back to the
+    direct spawn instead of being trusted because its socket accepted a connect.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("headroom.install.runtime.resolve_headroom_command", lambda: ["headroom"])
+    monkeypatch.setattr("headroom.install.runtime.sys.platform", "linux")
+    monkeypatch.setenv("INVOCATION_ID", "abc123")
+    monkeypatch.setattr(
+        "headroom.install.runtime.shutil.which", lambda name: "/usr/bin/systemd-run"
+    )
+    monkeypatch.setattr("headroom.install.runtime._user_bus_reachable", lambda: True)
+    monkeypatch.setattr("headroom.install.runtime._system_bus_reachable", lambda: True)
+
+    probed: list[bool] = []
+
+    def refusing_probe(systemd_run: str, *, user: bool) -> bool:
+        probed.append(user)
+        return False
+
+    monkeypatch.setattr("headroom.install.runtime._manager_can_create_scope", refusing_probe)
+
+    commands: list[list[str]] = []
+
+    class FakeProc:
+        pid = 999
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.Popen",
+        lambda command, **kwargs: commands.append(command) or FakeProc(),
+    )
+
+    start_detached_agent("demo")
+
+    direct = ["headroom", "install", "agent", "run", "--profile", "demo"]
+    assert commands == [direct]
+    # Both managers were asked before giving up on escaping the cgroup.
+    assert probed == [True, False]
+
+
+def test_manager_can_create_scope_reports_the_probe_exit_status(monkeypatch) -> None:
+    """The probe is the manager's own verdict: exit 0 means a scope was made."""
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", fake_run)
+
+    from headroom.install.runtime import _manager_can_create_scope
+
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is True
+    assert calls[0][:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+
+    monkeypatch.setattr(
+        "headroom.install.runtime.subprocess.run",
+        lambda command, **kwargs: types.SimpleNamespace(returncode=1),
+    )
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=False) is False
+
+    def exploding_run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 5.0)
+
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", exploding_run)
+    assert _manager_can_create_scope("/usr/bin/systemd-run", user=True) is False
