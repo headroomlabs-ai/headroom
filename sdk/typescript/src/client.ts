@@ -230,8 +230,10 @@ export class HeadroomClient implements HeadroomClientInterface {
   private timeout: number;
   private fallback: boolean;
   private retries: number;
-  private config: CompressRequestConfig | undefined;
   private stack: string | undefined;
+
+  /** @internal Read by compress() to restate message counts for a converted conversation. */
+  config: CompressRequestConfig | undefined;
 
   /** @internal */ providerApiKey: string | undefined;
 
