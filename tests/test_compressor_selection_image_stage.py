@@ -47,7 +47,7 @@ def _config(mode: str, compressors: set[str] | None, *, image_optimize: bool = T
     return ProxyConfig(
         mode=mode,
         image_optimize=image_optimize,
-        optimize=False,
+        optimize=True,
         cache_enabled=False,
         rate_limit_enabled=False,
         memory_enabled=False,
@@ -189,3 +189,15 @@ class TestImageStageFollowsSelection:
     ) -> None:
         config = _config(mode, {"image"}, image_optimize=False)
         assert _image_stage_runs(config, send, image_stage) == 0
+
+    def test_paused_compression_skips_the_image_stage(
+        self, mode: str, send: Any, image_stage: _CountingCompressor
+    ) -> None:
+        """``POST /compression {"enabled": false}`` flips ``config.optimize``;
+        images must pass through unmodified while ``image_optimize`` stays on."""
+        config = _config(mode, None)
+        config.optimize = False
+        assert _image_stage_runs(config, send, image_stage) == 0
+        assert config.image_optimize is True
+        config.optimize = True
+        assert _image_stage_runs(config, send, image_stage) == 1
