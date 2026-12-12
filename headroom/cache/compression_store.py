@@ -511,27 +511,32 @@ class CompressionStore:
         Returns:
             CompressionEntry if found and not expired, None otherwise.
         """
+        from .backends import SQLiteBackend
+
         with self._lock:
-            entry = self._backend.get(hash_key)
-
-            if entry is None:
-                return None
-
-            if entry.is_expired():
-                self._backend.delete(hash_key)
-                # CRITICAL FIX: Track stale heap entry
-                self._mark_heap_entries_stale()
-                return None
-
-            # Track access for feedback
-            entry.record_access(query)
-            # Update the backend with the modified entry. Not a shared store:
-            # writing the whole entry back per read races other replicas and
-            # resends the original; retrieval events below stay per process.
-            if self._backend_expires_entries:
-                self._own_totals[2] += 1
+            if isinstance(self._backend, SQLiteBackend):
+                entry, removed = self._backend.retrieve_with_access(hash_key, query)
+                if removed:
+                    self._mark_heap_entries_stale()
+                if entry is None:
+                    return None
             else:
-                self._backend.set(hash_key, entry)
+                entry = self._backend.get(hash_key)
+                if entry is None:
+                    return None
+
+                if entry.is_expired():
+                    self._backend.delete(hash_key)
+                    self._mark_heap_entries_stale()
+                    return None
+
+                entry.record_access(query)
+                if self._backend_expires_entries:
+                    # Redis feedback stays per process instead of overwriting a
+                    # shared row every time a replica reads it.
+                    self._own_totals[2] += 1
+                else:
+                    self._backend.set(hash_key, entry)
 
             # Log retrieval event
             if self._enable_feedback:

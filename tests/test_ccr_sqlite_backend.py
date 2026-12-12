@@ -7,10 +7,12 @@ worker processes — neither holds for the in-memory dict.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
@@ -363,7 +365,7 @@ class TestSQLiteBackend:
         assert len(warnings) == 3
 
     def test_store_ttl_enforcement_via_compression_store(self, db_path):
-        """TTL checks stay in CompressionStore; expired entries miss."""
+        """The store's public retrieval path treats expired SQLite entries as misses."""
         store = CompressionStore(backend=SQLiteBackend(db_path))
         expired = make_entry(ttl=1)
         expired.created_at = time.time() - 10
@@ -372,8 +374,7 @@ class TestSQLiteBackend:
         assert store.retrieve("h1") is None
 
     def test_retrieval_count_persists(self, db_path):
-        """record_access mutations are re-persisted (store re-sets the
-        entry after mutating), so feedback counts survive reopen."""
+        """Persisted retrieval feedback survives reopen."""
         store = CompressionStore(backend=SQLiteBackend(db_path))
         store._backend.set("h1", make_entry())
         store.retrieve("h1", query="foo")
@@ -382,6 +383,125 @@ class TestSQLiteBackend:
         got = reopened.get("h1")
         assert got is not None
         assert got.retrieval_count == 1
+
+    def test_retrieve_does_not_overwrite_a_peer_workers_renewal(self, db_path, monkeypatch):
+        reader_backend, writer_backend = SQLiteBackend(db_path), SQLiteBackend(db_path)
+        reader = CompressionStore(backend=reader_backend, enable_feedback=False)
+        writer = CompressionStore(backend=writer_backend, enable_feedback=False)
+        content = "Inventory: blue 12, green 15, yellow 9"
+        clock = time.time()
+        monkeypatch.setattr(time, "time", lambda: clock)
+        key = writer.store(content, "blue 12", ttl=2)
+        renewed = False
+
+        def renew():
+            nonlocal renewed
+            assert writer.store(content, "blue 12", ttl=120) == key
+            renewed = True
+
+        record_access = CompressionEntry.record_access
+
+        def interleave_renewal(entry, query=None):
+            # Force the peer write into the read/write gap whenever the reader
+            # holds no transaction. No sleep or task scheduling determines it.
+            with closing(sqlite3.connect(db_path, timeout=0)) as probe:
+                try:
+                    probe.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as exc:
+                    assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                else:
+                    probe.rollback()
+                    renew()
+            record_access(entry, query)
+
+        try:
+            clock += 1
+            with monkeypatch.context() as access:
+                access.setattr(CompressionEntry, "record_access", interleave_renewal)
+                retrieved = reader.retrieve(key)
+            assert retrieved is not None and retrieved.original_content == content
+            if not renewed:
+                renew()
+        finally:
+            _close(reader_backend)
+            _close(writer_backend)
+
+        clock += 2
+        reopened = SQLiteBackend(db_path)
+        try:
+            restored = CompressionStore(backend=reopened, enable_feedback=False).retrieve(key)
+            assert restored is not None
+            assert restored.ttl == 120 and restored.original_content == content
+        finally:
+            _close(reopened)
+
+    def test_retrieve_serves_the_original_when_feedback_is_busy(self, db_path):
+        backend = SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend, enable_feedback=False)
+        content = "Inventory: blue 12, green 15, yellow 9"
+        key = store.store(content, "blue 12")
+        try:
+            with closing(sqlite3.connect(db_path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                backend._conn.execute("PRAGMA busy_timeout=0")
+                entry = store.retrieve(key)
+                assert entry is not None and entry.original_content == content
+                assert backend.get(key).retrieval_count == 0
+                writer.rollback()
+            assert store.retrieve(key) is not None
+            assert backend.get(key).retrieval_count == 1
+        finally:
+            _close(backend)
+
+    def test_successful_retrieval_sweeps_expired_rows_at_the_normal_interval(
+        self, db_path, monkeypatch
+    ):
+        backend = SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend, enable_feedback=False)
+        clock = time.time()
+        monkeypatch.setattr(time, "time", lambda: clock)
+        try:
+            expired = store.store("short-lived original", "short", ttl=60)
+            live = store.store("long-lived original", "long", ttl=1800)
+            assert set(backend.keys()) == {expired, live}
+
+            clock += 70
+            entry = store.retrieve(live)
+            assert entry is not None and entry.original_content == "long-lived original"
+            assert backend.keys() == [live]
+            assert backend._last_purge == clock
+
+            clock += 1
+            assert store.retrieve(live) is not None
+            assert backend._last_purge == clock - 1
+        finally:
+            _close(backend)
+
+    def test_retrieval_commits_feedback_before_best_effort_sweep(self, db_path, monkeypatch):
+        backend = SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend, enable_feedback=False)
+        clock = time.time()
+        monkeypatch.setattr(time, "time", lambda: clock)
+        key = store.store("long-lived original", "long", ttl=1800)
+        attempts = []
+
+        def busy_sweep(now):
+            with closing(sqlite3.connect(db_path)) as peer:
+                payload = peer.execute(
+                    "SELECT entry_json FROM ccr_entries WHERE hash = ?", (key,)
+                ).fetchone()[0]
+            attempts.append((now, json.loads(payload)["retrieval_count"]))
+            raise sqlite3.OperationalError("database is locked")
+
+        try:
+            monkeypatch.setattr(backend, "_purge_expired", busy_sweep)
+            clock += 70
+            entry = store.retrieve(key)
+            assert entry is not None and entry.original_content == "long-lived original"
+            assert entry.retrieval_count == 1
+            assert attempts == [(clock, 1)]
+        finally:
+            _close(backend)
 
 
 def _close(backend: SQLiteBackend) -> None:
