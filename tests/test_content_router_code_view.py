@@ -1,0 +1,244 @@
+"""Line-numbered views of source code must not route to Kompress.
+
+``Read``, ``cat -n``, ``nl -ba`` and ``grep -n`` prefix each line with a line
+number. That prefix hid the code from the detector, so a docstring-heavy code
+view read as PLAIN_TEXT and went to Kompress, whose word-dropping corrupts code.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+
+import pytest
+
+from headroom.transforms.content_router import (
+    CompressionStrategy,
+    ContentRouter,
+    ContentRouterConfig,
+)
+
+_CODE = '''def resolve(self, name: str) -> Path:
+    """Resolve a settings name to a path under the root.
+
+    The name may be relative; absolute names are rejected because the loader
+    must never read outside its root directory. Callers that need to read a
+    file elsewhere should construct a separate loader for that directory.
+    """
+    # Reject absolute paths early so the error message names the input.
+    if name.startswith("/"):
+        raise ValueError(f"absolute settings name not allowed: {name}")
+    return self.root / name
+
+
+def describe(self) -> str:
+    """Return a short human readable description of this loader."""
+    return f"loader at {self.root}"
+'''
+
+_MARKDOWN = """# Settings guide
+
+This document explains how the settings loader works and why it exists.
+The loader reads a file from disk and parses it into a dictionary that the
+rest of the application uses at startup.
+
+## Usage
+
+Call the load function with a path. If the file is empty the loader raises an
+error so that misconfiguration is caught early rather than at request time.
+Most deployments keep the file next to the binary and never edit it by hand.
+"""
+
+_MARKDOWN_WITH_EXAMPLES = (
+    _MARKDOWN + "\n## Example\n\nA typical caller looks like this:\n\n```python\n" + _CODE + "```\n"
+)
+
+_PYTEST = """============================= test session starts ==============================
+platform linux -- Python 3.12.1, pytest-8.3.2, pluggy-1.5.0
+collected 42 items
+
+tests/test_loader.py ....................F.....                          [ 61%]
+tests/test_parser.py ................                                    [100%]
+
+=================================== FAILURES ===================================
+    def test_empty_file():
+>       assert load("x") == {}
+E       ValueError: empty settings file
+
+tests/test_loader.py:21: ValueError
+FAILED tests/test_loader.py::test_empty_file - ValueError: empty settings file
+========================= 1 failed, 41 passed in 0.52s =========================
+"""
+
+_LOG = "\n".join(
+    f"2026-01-0{d} 12:00:0{d} INFO worker started job {d} for queue default and finished"
+    for d in range(1, 9)
+)
+
+_KOMPRESS_ROUTES = {CompressionStrategy.TEXT, CompressionStrategy.KOMPRESS}
+
+
+def _numbered(text: str, sep: str, start: int = 1040) -> str:
+    return "\n".join(f"{n:>6}{sep}{line}" for n, line in enumerate(text.splitlines(), start))
+
+
+@pytest.fixture(params=["python", "rust"])
+def router(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> ContentRouter:
+    if request.param == "rust" and importlib.util.find_spec("headroom._core") is None:
+        pytest.skip("native detector not built")
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", request.param)
+    return ContentRouter(ContentRouterConfig())
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        _numbered(_CODE, "→"),  # Claude Code Read
+        _numbered(_CODE, "\t"),  # cat -n / nl -ba
+        "\n".join(f"{n}:{line}" for n, line in enumerate(_CODE.splitlines(), 1)),  # rg -n FILE
+    ],
+    ids=["read_arrow", "cat_n", "rg_n_single_file"],
+)
+def test_numbered_code_view_does_not_route_to_kompress(router: ContentRouter, view: str) -> None:
+    assert router._determine_strategy(view) not in _KOMPRESS_ROUTES
+
+
+def test_partial_read_starting_at_a_docstring_fence_stays_code(router: ContentRouter) -> None:
+    # A read of lines 63-90 that begins at the closing ``` of a docstring example.
+    excerpt = '    ```\n    """\n\n' + _CODE
+    assert router._determine_strategy(_numbered(excerpt, "→", start=63)) not in _KOMPRESS_ROUTES
+
+
+def test_partial_read_ending_inside_a_docstring_log_example_stays_code(
+    router: ContentRouter,
+) -> None:
+    log = "\n".join(
+        f"        2026-12-11 18:26:{n:02d} worker 1: completed queued job {2400 + n} in 101 ms"
+        for n in range(29)
+    )
+    excerpt = (
+        _CODE
+        + '\n\ndef run(self) -> None:\n    """Run queued jobs. Output looks like:\n\n    ```text\n'
+        + log
+    )
+    assert router._determine_strategy(_numbered(excerpt, "→")) not in _KOMPRESS_ROUTES
+
+
+_LOG_LINES = "\n".join(
+    f"2026-12-11 18:26:{n:02d} worker 1: completed queued job {2400 + n} in 101 ms"
+    for n in range(29)
+)
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [("```", "```"), ("````text", "````"), ("```text", "`````")],
+    ids=["bare_fences", "four_backticks", "longer_closer"],
+)
+def test_whole_file_with_docstring_example_before_code_stays_code(
+    router: ContentRouter, opener: str, closer: str
+) -> None:
+    module = (
+        f'"""Job loader.\n\nExample output:\n\n{opener}\n{_LOG_LINES}\n{closer}\n"""\n\n' + _CODE
+    )
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
+def test_grep_hits_in_code_files_do_not_route_to_kompress(router: ContentRouter) -> None:
+    hits = "\n".join(
+        f"src/pkg/loader.py:{n}:{line}"
+        for n, line in enumerate(_CODE.splitlines(), 1)
+        if line.strip()
+    )
+    assert router._determine_strategy(hits) not in _KOMPRESS_ROUTES
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _numbered(_MARKDOWN, "\t"),
+        _numbered(_MARKDOWN, "→"),
+        _numbered(_MARKDOWN_WITH_EXAMPLES, "\t"),  # code only inside fenced examples
+        _numbered(
+            _MARKDOWN_WITH_EXAMPLES.rsplit("```", 1)[0], "\t"
+        ),  # read stops inside the example
+    ],
+    ids=[
+        "cat_n_markdown",
+        "read_arrow_markdown",
+        "markdown_with_fenced_code",
+        "markdown_read_ending_inside_fence",
+    ],
+)
+def test_numbered_prose_view_still_routes_to_kompress(router: ContentRouter, text: str) -> None:
+    assert router._determine_strategy(text) is CompressionStrategy.TEXT
+
+
+def test_fence_inside_a_string_literal_does_not_hide_code(router: ContentRouter) -> None:
+    module = f'EXAMPLE_OUTPUT = """```text\n{_LOG_LINES}\n```\n"""\n\n' + _CODE
+    assert router._determine_strategy(_numbered(module, "\t", start=1)) not in _KOMPRESS_ROUTES
+
+
+def test_plain_nl_source_with_many_blank_lines_stays_code(router: ContentRouter) -> None:
+    # Plain `nl` leaves blank lines unnumbered; they must not crowd the code out
+    # of the detector's sample.
+    prose = [f"# Note {i}: this module loads settings and checks them early." for i in range(45)]
+    source = "\n\n".join(prose + (_CODE * 4).splitlines())
+    n, rows = 0, []
+    for line in source.splitlines():
+        if line.strip():
+            n += 1
+            rows.append(f"{n:>6}\t{line}")
+        else:
+            rows.append("")
+    assert router._determine_strategy("\n".join(rows)) not in _KOMPRESS_ROUTES
+
+
+def test_blank_rows_that_keep_a_sparse_code_view_above_the_cutoff_count(
+    router: ContentRouter,
+) -> None:
+    # 4 code lines among 78 non-blank rows in the detector's 100-row sample score
+    # just above its cutoff; dropping the blanks pulls in prose and dips below it.
+    vocab = (
+        "worker batch waits records long step queue settings loader checks early "
+        "slow retry later because files reach disk before morning everyone notices"
+    ).split()
+    prose = [
+        " ".join(vocab[(i * 7 + k * k * 3) % len(vocab)] for k in range(3 + (i * 5) % 8))
+        for i in range(104)
+    ]
+    window = [f"def step_{i}(self):" for i in range(4)] + prose[:74] + [""] * 22
+    view = _numbered("\n".join(window + prose[74:]), "→", start=201)
+    assert router._determine_strategy(view) not in _KOMPRESS_ROUTES
+
+
+def test_whole_markdown_file_with_bare_fenced_example_stays_text(router: ContentRouter) -> None:
+    guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
+    assert router._determine_strategy(_numbered(guide, "\t", start=1)) is CompressionStrategy.TEXT
+
+
+def test_plain_nl_markdown_with_unnumbered_blank_lines_stays_text(router: ContentRouter) -> None:
+    guide = _MARKDOWN + "\n## Example\n\n```\n" + _CODE + "```\n\nThat is all there is to it.\n"
+    n = 0
+    rows = []
+    for line in guide.splitlines():
+        if line.strip():
+            n += 1
+            rows.append(f"{n:>6}\t{line}")
+        else:
+            rows.append("")  # plain `nl` leaves blank lines unnumbered
+    assert router._determine_strategy("\n".join(rows)) is CompressionStrategy.TEXT
+
+
+def test_huge_numeric_prefix_does_not_raise(router: ContentRouter) -> None:
+    report = (
+        "1" * 4301
+        + ": Batch reference recorded by the reporting service.\n"
+        + "This is a plain text status report about completed work.\n"
+        + "The queue will be checked again after the next scheduled update."
+    )
+    assert router._determine_strategy(report) is CompressionStrategy.TEXT
+
+
+@pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
+def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
+    assert router._determine_strategy(text) is CompressionStrategy.LOG
