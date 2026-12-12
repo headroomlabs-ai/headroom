@@ -1,9 +1,11 @@
 """Tests for recommendation writer — marker-based file updates."""
 
+import random
 import subprocess
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from headroom.learn.models import ProjectInfo, Recommendation, RecommendationTarget
 from headroom.learn.writer import (
@@ -13,9 +15,13 @@ from headroom.learn.writer import (
     CodexWriter,
     GeminiWriter,
     GrokWriter,
+    _close_open_fence,
+    _find_managed_block,
+    _HiddenBlockError,
     _merge_into_file,
     _parse_prior_recommendations,
     _read_text_tolerant,
+    _strip_marker_block,
     extract_marker_block,
 )
 
@@ -34,10 +40,210 @@ def _project(tmp_path: Path) -> ProjectInfo:
     )
 
 
-def _rec(target: RecommendationTarget, section: str, content: str) -> Recommendation:
+def _rec(
+    target: RecommendationTarget, section: str, content: str, saved: int = 0
+) -> Recommendation:
     return Recommendation(
-        target=target, section=section, content=content, confidence=0.8, evidence_count=5
+        target=target,
+        section=section,
+        content=content,
+        confidence=0.8,
+        evidence_count=5,
+        estimated_tokens_saved=saved,
     )
+
+
+# Balanced fenced blocks, as lines. A numbered opener other than "1." is a list item only
+# when no paragraph is open, so the generator swaps it for "1." after prose.
+_FENCED_BLOCKS = [
+    ["```sh", "uv run x", "```"],
+    ["~~~", "uv run x", "~~~"],
+    ["````md", "```", "x", "````"],
+    ["- ```sh", "  uv run x", "  ```"],
+    ["- ```sh", "\tuv run x", "  ```"],
+    ["* ~~~", "  uv run x", "  ~~~"],
+    ["1. ```sh", "   uv run x", "   ```"],
+    ["2. ```sh", "   uv run x", "   ```"],
+    ["-", "  ```sh", "  uv run x", "  ```"],  # an empty item holds the fence
+    ["-", "  - first", "  ```sh", "  uv run x", "  ```"],
+]
+# An unclosed fence and the line that closes it.
+_OPEN_FENCES = [
+    (["```sh", "uv run x"], "```"),
+    (["~~~", "uv run x"], "~~~"),
+    (["- ```sh", "  uv run x"], "  ```"),
+    (["1. ```sh", "   uv run x"], "   ```"),
+    (["2. ```sh", "   uv run x"], "   ```"),
+    (["-", "  ```sh", "  uv run x"], "  ```"),
+    (["-", "  - first", "  ```sh", "  uv run x"], "  ```"),
+]
+
+
+def _markdown_body(rng: random.Random, saved: bool, unclosed: bool) -> tuple[str, str]:
+    """Build a small Markdown body from a grammar; return it and the closer it needs.
+
+    The grammar only puts a fence where CommonMark reads it as one (``_open_fence_at_end``
+    checks every body against a CommonMark parser where one is installed), so a balanced
+    body has no open fence and an unclosed one has exactly one, at its end. ``saved`` says a
+    paragraph (the savings line) precedes it. A fence indented 1-3 columns is at the top
+    level when it is indented less than the content of the open list item, if there is one.
+    """
+    lines: list[str] = []
+    para = saved  # a paragraph is open: a numbered item other than "1." would be prose
+    in_list = False
+    item_pad = 0  # content indent of the list item the next line may still belong to
+
+    def open_item(first: str) -> str:
+        return "1." + first[2:] if para and first.startswith("2.") else first
+
+    def indented_fence() -> tuple[str, str]:
+        indent = " " * rng.randint(1, min(3, item_pad - 1) if item_pad else 3)
+        return indent + rng.choice(["```sh", "~~~"]), indent
+
+    for _ in range(rng.randint(1, 7)):
+        kind = rng.choice(
+            ["prose", "inline", "bullet", "ordered", "lazy", "setext", "atx", "fence", "blank"]
+            + ["indented"] * 2
+        )
+        blank = lines[-1:] == [""]
+        if kind in ("prose", "inline"):
+            lines.append("Plain text." if kind == "prose" else "```Use `uv` for deps.```")
+            lazy = in_list and not blank  # continues the paragraph of the last list item
+            para, in_list = not lazy, lazy
+            item_pad = item_pad if lazy else 0
+        elif kind in ("bullet", "ordered"):
+            number = "1" if para else rng.choice("12")
+            lines.append("- first" if kind == "bullet" else f"{number}. first")
+            if rng.random() < 0.5:
+                lines.append("   continuation")
+            para, in_list, item_pad = False, True, 2 if kind == "bullet" else 3
+        elif kind == "lazy" and in_list and not blank:
+            lines.append("lazy text")
+        elif kind == "setext":
+            lines += ["", "Heading", rng.choice(["=======", "-------"])]
+            para, in_list, item_pad = False, False, 0
+        elif kind == "atx":
+            lines.append("## Title")
+            para, in_list, item_pad = False, False, 0
+        elif kind == "fence":
+            choice = rng.choice(_FENCED_BLOCKS)
+            lines += [open_item(choice[0]), *choice[1:]]
+            para = False
+            in_list = False  # after a fence the next line is no lazy continuation
+            item_pad = {"-": 2, "*": 2, "1": 3, "2": 3}.get(choice[0][0], 0)
+        elif kind == "indented":
+            opener, indent = indented_fence()
+            lines += [opener, "uv run x", indent + opener.lstrip()[0] * 3]  # unindented content
+            para, in_list, item_pad = False, False, 0
+        elif kind == "blank":
+            lines.append("")
+            para = False
+
+    closing = ""
+    if unclosed:
+        if rng.random() < 0.4:
+            opener, indent = indented_fence()
+            tail, closing = [opener, "uv run x"], indent + opener.lstrip()[0] * 3
+        else:
+            tail, closing = rng.choice(_OPEN_FENCES)
+        lines += [open_item(tail[0]), *tail[1:]]
+    return "\n".join(lines), closing
+
+
+def _open_fence_at_end(body: str, saved: bool) -> bool:
+    """Whether CommonMark leaves *body* inside a code fence at its end.
+
+    The oracle drops the last line and compares the fence's content, instead of counting
+    content lines as the writer does: a closing line is no content, so dropping it keeps
+    the content, while dropping a content line changes it.
+    """
+    lines = (("*~7 tokens/session saved*\n" if saved else "") + body).rstrip().split("\n")
+    parse = MarkdownIt("commonmark").parse
+    fences = [t for t in parse("\n".join(lines) + "\n") if t.type == "fence"]
+    if not fences or fences[-1].map[1] < len(lines):
+        return False
+    first = fences[-1].map[0]
+    if first == len(lines) - 1:
+        return True  # the opener is the last line
+    shorter = [t for t in parse("\n".join(lines[:-1]) + "\n") if t.type == "fence"]
+    return all(t.map[0] != first or t.content != fences[-1].content for t in shorter)
+
+
+def _assert_heading_outside_code(text: str, heading: str, label: object) -> None:
+    """CommonMark reads the line *heading* of *text* as a heading, not as code or HTML."""
+    line = text.split("\n").index(heading)
+    starts = {t.map[0] for t in MarkdownIt("commonmark").parse(text) if t.type == "heading_open"}
+    assert line in starts, label
+
+
+def _assert_recommendations_stay_outside_code(
+    applied: list[str], closed: str, label: object
+) -> None:
+    """After every apply the body reads as *closed* and the next section is a real heading."""
+    for text in applied:
+        assert f"\n{closed}\n\n### Second\n" in text, label
+        _assert_heading_outside_code(text, "### Second", label)
+
+
+def _apply_thrice(context_file: Path, recommendations: list[Recommendation]) -> list[str]:
+    """Apply the recommendations to the file three times; return the file after each apply."""
+    applied = []
+    for _ in range(3):
+        context_file.write_text(_merge_into_file(context_file, recommendations))
+        applied.append(context_file.read_text())
+    return applied
+
+
+def _assert_reapply_is_idempotent(applied: list[str], label: object) -> None:
+    """The invariant: one managed block, and the file stops changing after the first apply."""
+    assert applied[2].count(_MARKER_START) == 1, label
+    assert applied[2].count(_MARKER_END) == 1, label
+    assert applied[1] == applied[2], label
+
+
+_HAND_PREFIX = "# Team notes\n\nKeep this text.\n"
+_HAND_SUFFIX = "## Team instructions\n\nNever delete this section.\n"
+
+
+def _apply_between_hand_written_text(
+    context_file: Path, recommendations: list[Recommendation]
+) -> list[str]:
+    """Apply three times; the block sits between two hand-written texts after the first.
+
+    Returns the file after each apply. The safety property for ANY body, ambiguous ones
+    included: both hand-written texts survive every apply byte for byte.
+    """
+    context_file.write_text(_HAND_PREFIX)
+    applied = [_merge_into_file(context_file, recommendations)]
+    context_file.write_text(f"{applied[0].rstrip()}\n\n{_HAND_SUFFIX}")
+    for _ in range(2):
+        context_file.write_text(_merge_into_file(context_file, recommendations))
+        applied.append(context_file.read_text())
+    return applied
+
+
+def _assert_hand_written_text_survives(applied: list[str], label: object) -> None:
+    for text in applied:
+        assert text.startswith(_HAND_PREFIX), label
+    for text in applied[1:]:
+        assert text.count(_HAND_SUFFIX) == 1, label
+
+
+# Lines for the arbitrary-soup property: every construct the fence tracker reads or skips.
+_SOUP = [
+    *["Plain text.", "", "", "- Use uv", "- Use uv", "* item", "+ item", "1. first", "2. second"],
+    *["10) tenth", "  continuation", "   continuation", "    four-space text", "\tuv run x"],
+    *["- ```sh", "* ~~~", "1. ```sh", "2. ```sh", "  - nested", "    - deeper", "  - ```sh"],
+    *["```sh", "```", "~~~", "````md", "````", " ```sh", " ```", "  ```sh", "  ```", "   ```sh"],
+    *["   ```", "    ```sh", "\t```sh", " ~~~", "  ~~~", "   ~~~", "uv run x", "uv run x"],
+    *["  uv run x", "   uv run x", "> quote", "> ```sh", "> code", "Heading", "=======", "-------"],
+    *["## Title", "```Use `uv` for deps.```", "`code`", "***", "- ", "1.", "<div>", "    ```"],
+    *["-   wide item", "  -", "-", "  1.", "   +"],
+]
+
+
+def _soup_body(rng: random.Random) -> str:
+    return "\n".join(rng.choice(_SOUP) for _ in range(rng.randint(1, 9)))
 
 
 class TestClaudeCodeWriter:
@@ -322,18 +528,16 @@ class TestClaudeCodeWriter:
         assert final.count(_MARKER_START) == 2
         assert final.count(_MARKER_END) == 1
 
-    def test_merge_appends_a_block_when_the_end_marker_is_missing(self, tmp_path):
-        """A start marker with no end marker is not a block: the recommendations must land."""
+    def test_merge_leaves_the_file_unchanged_when_the_end_marker_is_missing(self, tmp_path):
+        """A start marker with no end marker may be an older block: neither guess nor append."""
         context_file = tmp_path / "CLAUDE.local.md"
         original = f"{_MARKER_START}\n- Hand-written rule: never force-push\n"
         context_file.write_text(original)
         recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
 
-        final = _merge_into_file(context_file, [recommendation])
-
-        assert final != original
-        assert "- Use uv" in final
-        assert "- Hand-written rule: never force-push" in final
+        with pytest.raises(_HiddenBlockError, match="unchanged"):
+            _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original
 
     def test_merge_keeps_prose_quoting_both_markers_after_the_block(self, tmp_path):
         """Marker quotes in prose below the block are hand-written text, not a second block."""
@@ -421,6 +625,573 @@ class TestClaudeCodeWriter:
         assert final.count(_MARKER_START) == 1
         assert final.count(_MARKER_END) == 1
         assert "- Use uv" in final
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("- use uv\n```sh\nuv run x", "```"),
+            ("- use uv\n~~~\nuv run x", "~~~"),
+            ("- use uv\n````md\n```\nnested", "````"),
+        ],
+    )
+    def test_unclosed_fence_in_a_body_does_not_duplicate_the_block(self, tmp_path, body, closing):
+        """An unclosed fence is closed before the end marker, so a re-apply replaces the block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text("# mine\n")
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Env", body)
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert final.count(_MARKER_START) == 1
+        assert final.count(_MARKER_END) == 1
+        assert f"{closing}\n\n{_MARKER_END}" in final
+
+    def test_unclosed_fence_does_not_swallow_the_next_recommendation(self, tmp_path):
+        """The closing fence ends each body, so a later section stays outside the code block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", "```sh\nuv run x"),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+
+        assert "```sh\nuv run x\n```\n\n### Second\n- plain bullet" in final
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "- ```sh\n  uv run x\n  ```",
+            "1. ```sh\n   uv run x\n   ```",
+            "* ~~~\n  uv run x\n  ~~~",
+        ],
+    )
+    def test_closed_fence_on_a_list_item_gets_no_extra_fence(self, tmp_path, body):
+        """A fence opened on a list item's first line is closed by its indented closer."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+
+        assert f"{body}\n\n### Second\n- plain bullet" in final
+
+    def test_unclosed_fence_on_a_list_item_is_closed_at_the_item_indent(self, tmp_path):
+        """An unclosed list-item fence is closed by an indented fence, not a top-level one."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Env", "- ```sh\n  uv run x")
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert final.count(_MARKER_START) == 1
+        assert "- ```sh\n  uv run x\n  ```\n\n" + _MARKER_END in final
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # inline code on a bullet is not an opener: its info string would hold a backtick
+            "- ```Use `uv` for deps.```\n  ```\n  uv sync\n  ```",
+            "```Use `uv` for deps.```\n```\nuv sync\n```",
+            # a tab counts to the next 4-column stop, so the code line stays in the item
+            "- ````\n  ```\n\tcode\n  ````",
+            "- ```sh\n\tuv run x\n  ```",
+        ],
+    )
+    def test_balanced_body_gets_no_extra_fence_and_stays_findable(self, tmp_path, body):
+        """Inline code and tab indentation neither add a fence nor hide the managed block."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+        assert f"{body}\n\n### Second\n- plain bullet" in final
+
+        context_file.write_text(f"# mine\n\n{body}\n")
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, recommendations))
+        assert context_file.read_text().count(_MARKER_START) == 1
+
+    def test_numbered_prose_does_not_open_a_fence_that_hides_an_example(self, tmp_path):
+        """'2.' continues a paragraph, so the indented fence after it is the real opener."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        example = f"```\n{_MARKER_START}\nEXAMPLE_SENTINEL\n{_MARKER_END}\n```\n"
+        context_file.write_text(
+            "Resume at step two:\n2. ```sh\n   " + example + "\n"
+            f"{_MARKER_START}\n"
+            "## Headroom Learned Patterns\n\n"
+            "### Environment\n"
+            "- old bullet\n\n"
+            f"{_MARKER_END}\n"
+        )
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, [recommendation]))
+
+        final = context_file.read_text()
+        assert "EXAMPLE_SENTINEL" in final
+        assert final.count(_MARKER_START) == 2  # the example's, plus exactly one real block
+        assert final.index("- Use uv") > final.index("EXAMPLE_SENTINEL")
+
+    @pytest.mark.parametrize(
+        ("text", "after_paragraph", "closed"),
+        [
+            ("2. ```sh\n   uv run x", False, True),  # a list item opens the fence ...
+            ("2. ```sh\n   uv run x", True, False),  # ... unless it continues a paragraph
+            ("1. ```sh\n   uv run x", True, True),  # 1. can interrupt a paragraph
+            ("- ```sh\n  uv run x", True, True),  # so can a bullet
+            ("```sh\nuv run x", True, True),  # and a top-level fence
+        ],
+    )
+    def test_numbered_item_interrupts_a_paragraph_only_at_one(self, text, after_paragraph, closed):
+        """The fence is closed only where Markdown reads it as open."""
+        assert (_close_open_fence(text, after_paragraph) != text) is closed
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # a continuation line is part of the item, so "2." is its sibling, not prose
+            "1. first\n   continuation\n2. ```sh\n   uv run x\n   ```",
+            # a setext underline ends the paragraph
+            "Heading\n=======\n2. ```sh\n   uv run x\n   ```",
+            "Heading\n-------\n2. ```sh\n   uv run x\n   ```",
+            "- first\nlazy text\n2. ```sh\n   uv run x\n   ```",
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_balanced_ordered_list_fence_body_is_unchanged(self, tmp_path, body, saved):
+        """No stray fence line lands before the next recommendation (exact body, not counts)."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        final = _merge_into_file(context_file, recommendations)
+        assert f"\n{body}\n\n### Second\n- plain bullet" in final
+
+        applied = []
+        for _ in range(3):
+            context_file.write_text(_merge_into_file(context_file, recommendations))
+            applied.append(context_file.read_text())
+        assert applied[0] == applied[1] == applied[2]
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[2]
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("1. first\n   continuation\n2. ```sh\n   uv run x", "   ```"),
+            ("Heading\n=======\n2. ```sh\n   uv run x", "   ```"),
+        ],
+    )
+    def test_unclosed_ordered_list_fence_is_closed_once(self, body, closing):
+        assert _close_open_fence(body) == f"{body}\n{closing}"
+        assert _close_open_fence(f"{body}\n{closing}") == f"{body}\n{closing}"
+
+    @pytest.mark.parametrize(
+        ("text", "closing"),
+        [
+            ("text\n2. ```sh\n   uv run x", None),  # prose: not a list item, so no fence at all
+            ("1. a\n   ```sh\n   x\n    ```", None),  # a closer may sit one column deeper
+            ("- a\n  - ```sh\n    x", "    ```"),  # a nested item: closed at its content indent
+            ("> ```sh\n> x", "> ```"),  # a blockquote keeps its prefix
+            ("- > ```sh\n  > x", "  > ```"),
+            ("text\n-", None),  # a setext underline, not an empty list item
+            ("Heading\n-\n  ```sh\n  x\n  ```", None),
+            ("Heading\n-\n  ```sh\n  x", "  ```"),  # after the heading the fence is top level
+        ],
+    )
+    def test_a_fence_is_closed_only_where_commonmark_leaves_it_open(self, text, closing):
+        """Nested lists and blockquotes are read by the parser, not guessed at."""
+        expected = text if closing is None else f"{text}\n{closing}"
+        assert _close_open_fence(text) == expected
+        assert _close_open_fence(expected) == expected
+        assert _open_fence_at_end(text, False) is (closing is not None)
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_generated_balanced_bodies_are_never_changed(self, tmp_path, saved):
+        """Differential property: a balanced body is kept byte for byte, and stable on re-apply."""
+        for seed in range(400):
+            body, _ = _markdown_body(random.Random(seed), saved > 0, unclosed=False)
+            assert not _open_fence_at_end(body, saved > 0), (seed, body)
+            assert _close_open_fence(body, saved > 0) == body, (seed, body)
+            if seed % 4:
+                continue
+            context_file = tmp_path / f"{saved}-{seed}.md"
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            applied = _apply_thrice(context_file, recommendations)
+            assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
+            assert applied[0] == applied[1] == applied[2], (seed, body)
+            _assert_reapply_is_idempotent(applied, (seed, body))
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_generated_unclosed_bodies_are_closed_exactly_once(self, tmp_path, saved):
+        for seed in range(400):
+            body, closing = _markdown_body(random.Random(seed), saved > 0, unclosed=True)
+            closed = f"{body}\n{closing}"
+            assert _open_fence_at_end(body, saved > 0), (seed, body)
+            assert _close_open_fence(body, saved > 0) == closed, (seed, body)
+            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            if seed % 4:
+                continue
+            context_file = tmp_path / f"{saved}-{seed}.md"
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            applied = _apply_thrice(context_file, recommendations)
+            assert f"\n{closed}\n\n### Second\n- plain bullet" in applied[0], (seed, body)
+            assert applied[0] == applied[1] == applied[2], (seed, body)
+            _assert_reapply_is_idempotent(applied, (seed, body))
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            # the exact case from review: a top-level fence indented 1 column after a bullet
+            ("- Use uv\n ```sh\nuv run x", " ```"),
+            ("- Use uv\n ~~~\nuv run x", " ~~~"),
+            ("1. Use uv\n  ```sh\nuv run x", "  ```"),
+            ("- Use uv\n\n ```sh\nuv run x", " ```"),
+            ("- Use uv\n  continuation\n ```sh\nuv run x", " ```"),
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_fence_indented_less_than_the_list_item_is_top_level(
+        self, tmp_path, body, closing, saved
+    ):
+        """It sits outside the list, so the unindented command is inside it and gets closed."""
+        closed = f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(closed, saved > 0) == closed
+        assert _open_fence_at_end(body, saved > 0)
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text("# mine\n")
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_thrice(context_file, recommendations)
+
+        assert f"\n{closed}\n\n### Second\n- plain bullet" in applied[0]
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "- Use uv\n ```sh\nuv run x\n ```",
+            "- Use uv\n ```sh\n uv run x\n ```",
+            "1. Use uv\n  ~~~\nuv run x\n  ~~~",
+            # in the item: indented at its content, so a fence inside the list
+            "- Use uv\n  ```sh\n  uv run x\n  ```",
+            "- Use uv\n  - nested\n  ```sh\n  uv run x\n  ```",
+        ],
+    )
+    def test_balanced_fence_after_a_list_item_gets_no_extra_fence(self, tmp_path, body):
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_thrice(context_file, recommendations)
+
+        assert f"\n{body}\n\n### Second\n- plain bullet" in applied[0]
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            # the list item's fence ends at the dedent; the blockquote's runs to the end
+            ("=======\n* item\n   ```sh\n> ```sh", "> ```"),
+            ("- ```sh\n  ```\n  ```sh\n  ~~~\n- Use uv", None),
+            # the dedented " ~~~" leaves the list and opens the fence that runs to the end
+            ("    ```sh\n   uv run x\n* item\n  ```sh\n ~~~\n  - ```sh\n+ item\n ```sh", " ~~~"),
+            ("- Use uv\n    - deeper\n=======\n  continuation\n  ~~~\nuv run x\n ```sh", " ```"),
+            # the second block's own fence line closes the first block's open fence
+            ("   uv run x\n> quote\nuv run x\n2. ```sh\n   ```\n  - nested", None),
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_nested_bodies_follow_commonmark_and_keep_user_text(
+        self, tmp_path, body, closing, saved
+    ):
+        """Bodies the hand-written tracker could only leave open: the parser reads them.
+
+        The fence that runs to the end is closed, the next recommendation stays a heading,
+        hand-written text before and after our block is kept byte for byte, and re-applying
+        keeps one block.
+        """
+        closed = body if closing is None else f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        assert _open_fence_at_end(body, saved > 0) is (closing is not None)
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_between_hand_written_text(context_file, recommendations)
+
+        _assert_hand_written_text_survives(applied, body)
+        _assert_recommendations_stay_outside_code(applied, closed, body)
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        ("body", "saved", "closing"),
+        [
+            # in an empty item the fence ends with the item at the unindented paragraph
+            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 0, None),
+            ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 0, None),
+            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 0, None),
+            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 0, None),
+            # after the savings line a bare "-" is a setext underline and a bare "1." or "+"
+            # is paragraph text (an empty item cannot interrupt a paragraph): no list holds
+            # the fence, so it runs to the end and gets closed
+            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+            ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 7, None),
+            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 7, "   ```"),
+            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+        ],
+    )
+    def test_an_empty_list_item_gets_no_stray_fence(self, tmp_path, body, saved, closing):
+        """A bare marker is an item whose content indent is its width plus one.
+
+        The fence sits in that item, and the unindented paragraph ends both. Read as a
+        nested item alone, the tracker missed the dedent and added an opener that turned the
+        next recommendation into code.
+        """
+        closed = body if closing is None else f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+        ]
+
+        applied = _apply_between_hand_written_text(context_file, recommendations)
+
+        _assert_recommendations_stay_outside_code(applied, closed, body)
+        _assert_hand_written_text_survives(applied, body)
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            # review: the empty item ends at the blank line, so the fence is top level
+            ("-\n\n  ```sh\npwd", "  ```"),
+            ("-\n\n  ```sh\npwd\n  ```", None),
+            ("1.\n\n   ```sh\npwd", "   ```"),
+            # review: "Note" is a top-level paragraph, so "2. ```sh" continues it as prose
+            ("*\n\n  Note\n2. ```sh", None),
+            ("*\n\n  Note\n2. ```sh\n   pwd", None),
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_an_empty_item_does_not_hold_content_after_a_blank_line(
+        self, tmp_path, body, closing, saved
+    ):
+        """An empty item cannot start with a blank line, so what follows is outside the list."""
+        closed = body if closing is None else f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        assert _open_fence_at_end(body, saved > 0) is (closing is not None)
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- Use uv"),
+        ]
+
+        applied = _apply_between_hand_written_text(context_file, recommendations)
+
+        _assert_hand_written_text_survives(applied, body)
+        _assert_recommendations_stay_outside_code(applied, closed, body)
+        _assert_reapply_is_idempotent(applied, body)
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            # review: a bare marker cannot interrupt a paragraph, so the fence is top level
+            ("Run the following:\n+\n   ```sh\npwd", "   ```"),
+            ("Run the following:\n*\n  ~~~\npwd", "  ~~~"),
+            ("Run the following:\n1.\n   ```sh\npwd", "   ```"),
+            ("Run the following:\n+\n   ```sh\npwd\n   ```", None),
+        ],
+    )
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_a_bare_marker_after_prose_does_not_block_fence_repair(
+        self, tmp_path, body, closing, saved
+    ):
+        closed = body if closing is None else f"{body}\n{closing}"
+        assert _close_open_fence(body, saved > 0) == closed
+        assert _open_fence_at_end(body, saved > 0) is (closing is not None)
+        context_file = tmp_path / "CLAUDE.local.md"
+        recommendations = [
+            _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+            _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- Use uv"),
+        ]
+
+        applied = _apply_between_hand_written_text(context_file, recommendations)
+
+        _assert_hand_written_text_survives(applied, body)
+        _assert_recommendations_stay_outside_code(applied, closed, body)
+        _assert_reapply_is_idempotent(applied, body)
+
+    def test_fences_in_a_list_after_an_empty_item_do_not_expose_a_fenced_example(self, tmp_path):
+        """Review: the example's markers stay code, and only the real block is replaced."""
+        hand_written = (
+            "# Notes\n\n1.\n2. ```sh\n   pwd\n   ```\n\n    ```text\n    /work\n   ```\n\n"
+            f"```\n{_MARKER_START}\nEXAMPLE_SENTINEL\n{_MARKER_END}\n```\n\n"
+        )
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            f"{hand_written}{_MARKER_START}\n## Headroom Learned Patterns\n\n"
+            f"### Tooling\n- old bullet\n\n{_MARKER_END}\n"
+        )
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        applied = _apply_thrice(context_file, [recommendation])
+
+        for text in applied:
+            assert text.startswith(hand_written)
+            span = _find_managed_block(text)
+            assert span is not None and span[0] == len(hand_written)
+            assert "- Use uv" in text[len(hand_written) :]
+            assert "- old bullet" not in text
+        _assert_reapply_is_idempotent([t[len(hand_written) :] for t in applied], "example")
+
+    @pytest.mark.parametrize(
+        ("body", "closing"),
+        [
+            ("-\n  ```sh\n  uv run x", "  ```"),
+            ("-\n  - Item\n  ```sh\n  uv run x", "  ```"),
+            ("1.\n   ```sh\n   uv run x", "   ```"),
+        ],
+    )
+    def test_an_unclosed_fence_in_an_empty_list_item_is_closed_at_the_item_indent(
+        self, body, closing
+    ):
+        assert _close_open_fence(body) == f"{body}\n{closing}"
+        assert _close_open_fence(f"{body}\n{closing}") == f"{body}\n{closing}"
+
+    def test_a_block_that_lost_its_end_marker_never_takes_hand_written_text(self, tmp_path):
+        """A closed Markdown example of the markers later in the file is not its end.
+
+        Without a visible end marker the block is not found, and the file is left
+        exactly as it was: no guessed end, no second block appended.
+        """
+        example = (
+            f"```markdown\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
+            f"### Example\n- EXAMPLE_SENTINEL\n\n{_MARKER_END}\n```\n"
+        )
+        broken = f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Old advice\n\n"
+        team = "## Team instructions\n\nNever delete this section.\n\n"
+        context_file = tmp_path / "CLAUDE.local.md"
+        original = f"# mine\n\n{broken}{team}How the block looks:\n\n{example}"
+        context_file.write_text(original)
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        for _ in range(3):
+            with pytest.raises(_HiddenBlockError):
+                _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original
+
+    def test_a_fenced_example_with_a_heading_is_not_carried_forward_as_advice(self, tmp_path):
+        """Nothing is recovered from a block whose end marker a fence hides.
+
+        The fence runs to the end of the file, so an appended block would be hidden in it
+        too: the file is left unchanged instead of growing one invisible copy per apply.
+        """
+        context_file = tmp_path / "CLAUDE.local.md"
+        original = (
+            f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### Old\n- Item\n> Note\n"
+            f"  ```md\n### Example\n- Sample advice\n\n{_MARKER_END}\n"
+        )
+        context_file.write_text(original)
+        recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+
+        for _ in range(3):
+            with pytest.raises(_HiddenBlockError):
+                _merge_into_file(context_file, [recommendation])
+        assert context_file.read_text() == original  # one "### Example", no new section
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Example:\n\n```md\n### Inside\n- Sample advice",  # unclosed: the writer closes it
+            "Example:\n\n```md\n### Inside\n- Sample advice\n```",
+        ],
+    )
+    def test_a_heading_inside_a_fenced_example_is_carried_forward_as_body(self, tmp_path, body):
+        """Carry-forward splits only at top-level headings, never at a heading line in code."""
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            _merge_into_file(
+                context_file,
+                [
+                    _rec(RecommendationTarget.CONTEXT_FILE, "Example", body),
+                    _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+                ],
+            )
+        )
+        closed = _close_open_fence(body)
+        assert closed.endswith("\n```")
+
+        unrelated = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")
+        for _ in range(2):
+            context_file.write_text(_merge_into_file(context_file, [unrelated]))
+            text = context_file.read_text()
+
+            assert f"\n### Example\n{closed}\n\n### Second\n" in text
+            assert text.count("### Inside") == 1
+            assert [r.section for r in _parse_prior_recommendations(text)] == [
+                "Tooling",
+                "Example",
+                "Second",
+            ]
+            _assert_heading_outside_code(text, "### Second", body)
+            assert text.count(_MARKER_START) == 1
+            assert text.count(_MARKER_END) == 1
+
+    @pytest.mark.parametrize("saved", [0, 7])
+    def test_arbitrary_line_soup_never_touches_user_text(self, tmp_path, saved):
+        """Safety and the invariant for ANY body.
+
+        The soup mixes indented and nested fences, tabs, blockquotes, setext, inline code and
+        empty items. At most a closing fence line is appended, a body CommonMark reads as
+        balanced is kept byte for byte, the next recommendation stays a heading, hand-written
+        text before and after the block is kept byte for byte, and re-applying keeps exactly
+        one block and stops changing.
+        """
+        context_file = tmp_path / "CLAUDE.local.md"
+        for seed in range(200):
+            body = _soup_body(random.Random(seed))
+            closed = _close_open_fence(body, saved > 0)
+            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            assert closed == body or closed.startswith(f"{body}\n"), (seed, body)
+            assert closed == body or closed.count("\n") == body.count("\n") + 1, (seed, body)
+            assert closed == body or _open_fence_at_end(body, saved > 0), (seed, body)
+            recommendations = [
+                _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
+                _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),
+            ]
+            applied = _apply_between_hand_written_text(context_file, recommendations)
+            _assert_hand_written_text_survives(applied, (seed, body))
+            _assert_recommendations_stay_outside_code(applied, closed, (seed, body))
+            _assert_reapply_is_idempotent(applied, (seed, body))
+            context_file.write_text("# mine\n")
+            _assert_reapply_is_idempotent(
+                _apply_thrice(context_file, recommendations), (seed, body)
+            )
 
     def test_memory_md_carry_forward(self, tmp_path):
         """Carry-forward also works for MEMORY.md."""
@@ -653,6 +1424,311 @@ class TestLegacyClaudeMdMigration:
         content = claude_md.read_text()
         assert "### Environment" in content
         assert "### Build Commands" in content
+
+
+_HTML_EXAMPLES = {
+    "textarea": (
+        f"<textarea>\n```md\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n```\n</textarea>\n"
+    ),
+    "pre": f"<pre>\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n</pre>\n",
+    "div": f"<div>\n{_MARKER_START}\nDo not force-push.\n{_MARKER_END}\n</div>\n",
+}
+
+
+def _real_block(section: str, body: str) -> str:
+    return (
+        f"{_MARKER_START}\n## Headroom Learned Patterns\n\n### {section}\n{body}\n\n{_MARKER_END}\n"
+    )
+
+
+@pytest.mark.parametrize("kind", sorted(_HTML_EXAMPLES))
+class TestHandwrittenHtmlExamples:
+    """Marker lines inside a longer HTML block are hand-written content, never a boundary."""
+
+    def test_an_example_alone_is_not_a_block(self, kind):
+        assert _find_managed_block(f"# Guide\n\n{_HTML_EXAMPLES[kind]}") is None
+
+    def test_apply_leaves_a_file_with_only_the_example_unchanged(self, tmp_path, kind):
+        """With marker lines but no block, whether they hide an older block is not knowable."""
+        example = _HTML_EXAMPLES[kind]
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(f"# Guide\n\n{example}", encoding="utf-8", newline="\n")
+
+        with pytest.raises(_HiddenBlockError, match="unchanged"):
+            _merge_into_file(
+                context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
+            )
+        assert context_file.read_text(encoding="utf-8") == f"# Guide\n\n{example}"
+
+    def test_apply_replaces_only_the_real_block(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        before = f"# Guide\n\n{example}\n"
+        context_file = tmp_path / "CLAUDE.local.md"
+        context_file.write_text(
+            before + _real_block("Environment", "- old bullet") + "\nTail.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        final = _merge_into_file(
+            context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Tooling", "- Use uv")]
+        )
+
+        assert final.startswith(before)
+        assert final.endswith("\nTail.\n")
+        assert "- Use uv" in final
+        assert final.count("## Headroom Learned Patterns") == 1  # replaced, not appended
+        assert final.count("Do not force-push.") == 1
+
+    def test_migration_leaves_the_example_in_claude_md(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        proj = _project(tmp_path)
+        claude_md = proj.project_path / "CLAUDE.md"
+        claude_md.write_text(
+            f"# My Project\n\n{example}\n" + _real_block("Build Commands", "- cargo check"),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+            proj,
+            dry_run=False,
+        )
+
+        legacy = claude_md.read_text(encoding="utf-8")
+        assert example in legacy
+        assert "Build Commands" not in legacy
+        local = (proj.project_path / "CLAUDE.local.md").read_text(encoding="utf-8")
+        assert "### Build Commands" in local
+        assert local.count("Do not force-push.") == 0
+
+    def test_example_only_claude_md_is_not_migrated(self, tmp_path, kind):
+        example = _HTML_EXAMPLES[kind]
+        proj = _project(tmp_path)
+        claude_md = proj.project_path / "CLAUDE.md"
+        text = f"# My Project\n\n{example}"
+        claude_md.write_text(text, encoding="utf-8", newline="\n")
+
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+            proj,
+            dry_run=False,
+        )
+
+        assert claude_md.read_text(encoding="utf-8") == text
+        assert not result.warnings
+
+    def test_strip_keeps_the_example(self, kind):
+        example = _HTML_EXAMPLES[kind]
+        text = f"# Guide\n\n{example}\n" + _real_block("Environment", "- old bullet")
+        assert _strip_marker_block(text) == f"# Guide\n\n{example.rstrip()}\n"
+
+
+@pytest.mark.parametrize("body", ["<pre>\nnever closed", "<textarea>\nx", "<script>\nx"])
+def test_a_body_ending_in_unterminated_raw_html_keeps_one_block(tmp_path, body):
+    """The end marker must stay findable, or every apply appends another block."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendation = _rec(RecommendationTarget.CONTEXT_FILE, "Tooling", body)
+    for _ in range(3):
+        context_file.write_text(
+            _merge_into_file(context_file, [recommendation]), encoding="utf-8", newline="\n"
+        )
+    assert context_file.read_text(encoding="utf-8").count(_MARKER_START) == 1
+
+
+def test_a_block_with_text_directly_around_its_markers_is_still_found():
+    """Earlier versions wrote the block with no blank line before the start marker."""
+    text = f"Intro line\n{_real_block('Environment', '- bullet')}"
+    span = _find_managed_block(text)
+    assert span is not None
+    assert text[span[0] : span[1]].startswith(_MARKER_START)
+    assert text[span[0] : span[1]].endswith(_MARKER_END)
+
+
+def _apply(path: Path, recommendations: list[Recommendation]) -> str:
+    text = _merge_into_file(path, recommendations)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return text
+
+
+_AMBIGUOUS_FILES = {
+    # an older block whose own <pre> hides its end marker: neither duplicated nor guessed
+    "legacy_pre": _legacy_block("Output", "<pre>\nSample output") + "\nTail notes.\n",
+    # two end marker lines after the start: which one ends the block is not knowable
+    "two_ends": _legacy_block("Output", "<pre>\nSample output") + f"\nExample:\n{_MARKER_END}\n",
+    # the user's own unclosed <pre> before the block hides its start marker
+    "hidden_start": f"# Notes\n\n<pre>\nmy log\n\n{_real_block('Environment', '- bullet')}",
+    # an unmatched start, a hand-written rule, then a closed example quoting the end marker
+    "start_then_closed_example": (
+        f"# Notes\n\n{_MARKER_START}\n- Never force-push\n\n<pre>\n{_MARKER_END}\n</pre>\n"
+    ),
+    # a legacy Output body opens <pre>, which hides the later Testing heading and the end
+    "hidden_later_heading": (
+        f"# My Project\n\n{_MARKER_START}\n## Headroom Learned Patterns\n\n"
+        f"### Output\n<pre>\nSample output\n\n### Testing\n- Run make test\n\n{_MARKER_END}\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_AMBIGUOUS_FILES))
+def test_a_block_that_cannot_be_found_whole_leaves_the_file_unchanged(tmp_path, kind):
+    """No guessed span is replaced and no second block is appended, on any apply."""
+    proj = _project(tmp_path)
+    context_file = proj.project_path / "CLAUDE.local.md"
+    context_file.write_text(_AMBIGUOUS_FILES[kind], encoding="utf-8", newline="\n")
+    before = context_file.read_bytes()
+
+    for _ in range(2):
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Output", "- Use less")],
+            proj,
+            dry_run=False,
+        )
+
+        assert context_file.read_bytes() == before
+        assert context_file not in result.content_by_file
+        assert any(str(context_file) in w and "unchanged" in w for w in result.warnings)
+
+
+def test_migration_keeps_claude_md_when_the_target_hides_the_block(tmp_path):
+    proj = _project(tmp_path)
+    claude_md = proj.project_path / "CLAUDE.md"
+    legacy = _legacy_block("Build Commands", "- cargo check")
+    claude_md.write_text(legacy, encoding="utf-8", newline="\n")
+    local = proj.project_path / "CLAUDE.local.md"
+    local.write_text("# Notes\n\n<pre>\nmy log\n", encoding="utf-8", newline="\n")
+
+    result = ClaudeCodeWriter().write(
+        [_rec(RecommendationTarget.CONTEXT_FILE, "Environment", "- Use uv")],
+        proj,
+        dry_run=False,
+    )
+
+    assert claude_md.read_text(encoding="utf-8") == legacy
+    assert local.read_text(encoding="utf-8") == "# Notes\n\n<pre>\nmy log\n"
+    assert any("unchanged" in w for w in result.warnings)
+
+
+def _shared_testing_block(proj: ProjectInfo) -> tuple[Path, str]:
+    claude_md = proj.project_path / "CLAUDE.md"
+    legacy = _legacy_block("Testing", "- Run make test")
+    claude_md.write_text(legacy, encoding="utf-8", newline="\n")
+    return claude_md, legacy
+
+
+def test_migration_writes_nothing_when_the_combined_block_would_be_hidden(tmp_path, monkeypatch):
+    """CLAUDE.md is cleaned only after the target took old and new learnings together."""
+    import headroom.learn.writer as writer_module
+
+    real_build = writer_module._build_section
+
+    def build_hidden_with_output(recommendations: list[Recommendation]) -> str:
+        # stands in for a new body the repair cannot fix: it hides the end marker
+        section = real_build(recommendations)
+        if any(r.section == "Output" for r in recommendations):
+            section = section.replace(f"\n{_MARKER_END}", f"\n<pre>\n{_MARKER_END}")
+        return section
+
+    monkeypatch.setattr(writer_module, "_build_section", build_hidden_with_output)
+    proj = _project(tmp_path)
+    claude_md, legacy = _shared_testing_block(proj)
+    local = proj.project_path / "CLAUDE.local.md"
+
+    for dry_run in (True, False):
+        result = ClaudeCodeWriter().write(
+            [_rec(RecommendationTarget.CONTEXT_FILE, "Output", "- Use less")],
+            proj,
+            dry_run=dry_run,
+        )
+
+        assert claude_md.read_text(encoding="utf-8") == legacy
+        assert not local.exists()
+        assert result.content_by_file == {}
+        assert any(str(local) in w and "unchanged" in w for w in result.warnings)
+
+
+def test_migration_with_an_html_body_that_hides_a_fence_keeps_every_learning(tmp_path):
+    """Devin's case: <pre> and an unclosed fence in a new body; Testing must not be lost."""
+    proj = _project(tmp_path)
+    claude_md, _ = _shared_testing_block(proj)
+    output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test")
+
+    ClaudeCodeWriter().write([output], proj, dry_run=False)
+
+    local = (proj.project_path / "CLAUDE.local.md").read_text(encoding="utf-8")
+    assert "### Testing\n- Run make test\n" in local
+    assert "### Output\n" in local
+    assert "Testing" not in claude_md.read_text(encoding="utf-8")
+
+
+def test_escaping_an_html_opener_closes_the_fence_it_exposed(tmp_path):
+    """The fence the <pre> held is closed inside its own body; the next heading stays out."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\n```sh\nmake test"),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+    md = MarkdownIt("commonmark")
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert text.count(_MARKER_START) == 1
+        assert text.count(_MARKER_END) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
+        assert "### Output\n&lt;pre>\n```sh\nmake test\n```\n" in text
+        headings = [t.content for t in md.parse(text) if t.type == "inline" and t.level == 1]
+        assert "Testing" in headings
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Output", "Testing"]
+
+
+def test_a_multiline_title_becomes_one_heading_line(tmp_path):
+    """A title split across lines cannot leave a continuation that opens raw HTML."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    recommendations = [
+        _rec(RecommendationTarget.CONTEXT_FILE, "Output\n<pre>", "- Use less"),
+        _rec(RecommendationTarget.CONTEXT_FILE, "Testing", "- Run make test"),
+    ]
+
+    for _ in range(3):
+        text = _apply(context_file, recommendations)
+        assert text.count(_MARKER_START) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
+        assert "### Output <pre>\n- Use less\n" in text
+        prior = _parse_prior_recommendations(text)
+        assert [r.section for r in prior] == ["Output <pre>", "Testing"]
+
+
+def test_titles_that_differ_only_in_inner_spaces_stay_separate(tmp_path):
+    """Joining line breaks must not merge titles whose code spans differ in spacing."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "`grep  -n`", "- Two spaces")])
+    text = _apply(
+        context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "`grep -n`", "- One space")]
+    )
+
+    assert "### `grep  -n`\n- Two spaces\n" in text
+    assert "### `grep -n`\n- One space\n" in text
+    assert [r.section for r in _parse_prior_recommendations(text)] == ["`grep -n`", "`grep  -n`"]
+
+
+@pytest.mark.parametrize(
+    "command", ["- Run `sort < input.txt`", "```sh\nsort < input.txt\n```"], ids=["inline", "fence"]
+)
+def test_html_repair_changes_only_the_opener_not_carried_commands(tmp_path, command):
+    """A carried-forward "<" in code must stay literal: "&lt;" is not unescaped in code."""
+    context_file = tmp_path / "CLAUDE.local.md"
+    _apply(context_file, [_rec(RecommendationTarget.CONTEXT_FILE, "Commands", command)])
+    output = _rec(RecommendationTarget.CONTEXT_FILE, "Output", "<pre>\nSample output")
+
+    for _ in range(3):
+        text = _apply(context_file, [output])
+        assert f"### Commands\n{command}\n" in text
+        assert text.count("&lt;") == 1
+        assert "### Output\n&lt;pre>\nSample output\n" in text
+        assert text.count(_MARKER_START) == 1
+        assert _find_managed_block(text) == (0, len(text) - 1)
 
 
 class TestHomeDirectoryContext:
