@@ -920,6 +920,37 @@ async def test_a_live_pin_dials_the_address_and_an_unguarded_host_dials_the_name
     assert inner.targets == ["api.anthropic.com"]
 
 
+async def test_a_pin_expiring_during_a_failed_dial_is_not_carried_to_the_next_address(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """A dial that fails after the deadline must not start another one."""
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_pinning import PinnedAddressBackend, UnpinnableUpstreamError
+
+    def two_answers(*args: object, **kwargs: object) -> list[object]:
+        return [
+            (None, None, None, None, ("8.8.8.8", 443)),
+            (None, None, None, None, ("1.1.1.1", 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", two_answers)
+    upstream_guard.clear_validated_addresses()
+    assert is_safe_upstream_url("https://dual.example/v1") is True
+
+    class _SlowFailingBackend(_RecordingBackend):
+        async def connect_tcp(
+            self, host: str, port: int, *args: object, **kwargs: object
+        ) -> object:
+            self.targets.append(host)
+            clock.offset = upstream_guard._PIN_TTL_SECONDS + 1.0  # the dial outlives the pin
+            raise httpcore.ConnectTimeout("no route to host")
+
+    inner = _SlowFailingBackend()
+    with pytest.raises(UnpinnableUpstreamError):
+        await PinnedAddressBackend(inner).connect_tcp("dual.example", 443)
+    assert inner.targets == ["8.8.8.8"], f"dialled past the deadline: {inner.targets}"
+
+
 def _client_through_proxy(proxy_url: str) -> httpx.AsyncClient:
     """A client routing everything through ``proxy_url``, SOCKS included.
 
@@ -1455,7 +1486,22 @@ def test_one_clients_lookups_stay_bounded(
     assert slow_zone.slow_calls <= upstream_guard._MAX_LOOKUPS_PER_CLIENT
 
 
-def test_concurrent_checks_of_one_name_share_one_lookup(slow_zone: _SlowZone) -> None:
+def test_concurrent_checks_of_one_name_share_one_lookup(
+    slow_zone: _SlowZone, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from headroom.proxy import upstream_guard
+
+    # DNS is released only once every caller holds the lookup, so a straggler
+    # cannot arrive after it finished and legitimately start a second one.
+    joined: list[object] = []
+    start = upstream_guard._RESOLVER.start
+
+    def join(*args: object, **kwargs: object) -> object:
+        lookup = start(*args, **kwargs)  # type: ignore[arg-type]
+        joined.append(lookup)
+        return lookup
+
+    monkeypatch.setattr(upstream_guard._RESOLVER, "start", join)
     results: list[bool] = []
     callers = [
         threading.Thread(
@@ -1465,13 +1511,14 @@ def test_concurrent_checks_of_one_name_share_one_lookup(slow_zone: _SlowZone) ->
     ]
     for caller in callers:
         caller.start()
-    _wait_for(lambda: slow_zone.slow_calls >= 1)
+    _wait_for(lambda: len(joined) == 5)
     slow_zone.release.set()
     for caller in callers:
         caller.join(10)
 
     assert results == [True] * 5
     assert slow_zone.slow_calls == 1
+    assert all(lookup is joined[0] for lookup in joined)
 
 
 def _wait_for(condition) -> None:  # noqa: ANN001
@@ -1756,6 +1803,97 @@ async def test_a_pooled_connection_keeps_serving_requests_its_pin_still_accepts(
             assert (await client.get("http://gw.example/v1")).status_code == 200
 
     assert dialled.targets == ["20.10.10.10"]
+
+
+def _h2_frames(data: bytes) -> list[object]:
+    import hyperframe.frame
+
+    frames = []
+    while data:
+        frame, length = hyperframe.frame.Frame.parse_frame_header(memoryview(data[:9]))
+        frame.parse_body(memoryview(data[9 : 9 + length]))
+        frames.append(frame)
+        data = data[9 + length :]
+    return frames
+
+
+class _H2RecordingStream(httpcore.AsyncMockStream):
+    """An HTTP/2 server that allows one stream at a time; records what is written."""
+
+    def __init__(self) -> None:
+        import hpack
+        import hyperframe.frame
+        from h2.settings import SettingCodes
+
+        super().__init__(
+            [
+                hyperframe.frame.SettingsFrame(
+                    settings={SettingCodes.MAX_CONCURRENT_STREAMS: 1}
+                ).serialize(),
+                hyperframe.frame.HeadersFrame(
+                    stream_id=1,
+                    data=hpack.Encoder().encode([(b":status", b"200")]),
+                    flags=["END_HEADERS"],
+                ).serialize(),
+                hyperframe.frame.DataFrame(
+                    stream_id=1, data=b"ok", flags=["END_STREAM"]
+                ).serialize(),
+            ]
+        )
+        self.written: list[bytes] = []
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self.written.append(buffer)
+
+
+async def test_a_pin_expiring_while_waiting_for_an_http2_stream_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """The deadline holds at dispatch, not only when the connection takes the request."""
+    import asyncio
+
+    import hyperframe.frame
+
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+    from headroom.proxy.upstream_pinning import UnpinnableUpstreamError, install_upstream_pinning
+
+    _answers(monkeypatch, "gw.example", ["20.10.10.10"])
+    server = _H2RecordingStream()
+
+    class _Backend(_RecordingBackend):
+        async def connect_tcp(
+            self, host: str, port: int, *args: object, **kwargs: object
+        ) -> object:
+            self.targets.append(host)
+            return server
+
+    upstream_guard.clear_validated_addresses()
+    assert await is_safe_upstream_url_async("http://gw.example/v1") is True
+    async with install_upstream_pinning(httpx.AsyncClient(http1=False, http2=True)) as client:
+        pool = client._transport._pool  # type: ignore[attr-defined]
+        pool._network_backend._inner = _Backend()
+        async with client.stream("GET", "http://gw.example/v1") as first:
+            assert first.status_code == 200
+            second = asyncio.create_task(client.get("http://gw.example/v1"))
+            # Wait until the second request has been taken by the connection and
+            # is queued behind the only stream.
+            h2_connection = pool.connections[0]._inner._connection
+            for _ in range(1000):
+                if h2_connection._request_count == 2:
+                    break
+                await asyncio.sleep(0)
+            assert h2_connection._request_count == 2, "the second request never queued"
+            clock.offset = upstream_guard._PIN_TTL_SECONDS + 1.0
+            written_before_expiry = len(server.written)
+        with pytest.raises(UnpinnableUpstreamError):
+            await second
+
+    assert not [
+        frame
+        for frame in _h2_frames(b"".join(server.written[written_before_expiry:]))
+        if isinstance(frame, hyperframe.frame.HeadersFrame)
+    ], "request headers were written on an expired pin"
 
 
 def test_a_remembered_answer_that_lapses_during_the_lookup_is_not_used(

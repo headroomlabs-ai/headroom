@@ -75,13 +75,14 @@ listed. Unset, nothing changes.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from typing import Any
 
 import httpcore
 import httpx
 
 from headroom.proxy.upstream_guard import (
+    UpstreamPin,
     guarded_pin,
     proxied_destination_listed,
 )
@@ -148,11 +149,14 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
             # upstream, an allowlisted host, the proxy itself. Resolve as before.
             return await dial(host)
 
-        if pin.is_expired():
-            # A guarded destination whose judged addresses are too old to
-            # authorise a socket. Resolving the name again is what this module
-            # exists to prevent, so the connection is refused instead.
-            raise _refusal(name, "the addresses it was validated on have expired")
+        async def dial_pinned(address: str) -> httpcore.AsyncNetworkStream:
+            # Checked before every attempt, not once: a failed dial can outlast
+            # the pin, and the next address is no more authorised than the name
+            # once the verdict behind it has expired. Resolving the name again is
+            # what this module exists to prevent, so the connection is refused.
+            if pin.is_expired():
+                raise _refusal(name, "the addresses it was validated on have expired")
+            return await dial(address)
 
         # Try each validated address in turn, in the resolver's own order. A
         # later one is reached only when an earlier one could not be connected
@@ -166,10 +170,10 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
         addresses = pin.addresses
         for address in addresses[:-1]:
             try:
-                return await dial(address)
+                return await dial_pinned(address)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):
                 continue
-        return await dial(addresses[-1])
+        return await dial_pinned(addresses[-1])
 
     async def connect_unix_socket(
         self,
@@ -183,6 +187,29 @@ class PinnedAddressBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
+
+
+_Trace = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
+def _refuse_headers_past(pin: UpstreamPin, host: str, chained: _Trace | None) -> _Trace:
+    """Return an httpcore ``trace`` hook refusing to write headers on an expired pin.
+
+    The connection checks the pin when it takes the request, but the request can
+    still wait inside it afterwards -- for a free HTTP/2 stream, for the socket
+    and TLS handshake -- and outlive the pin there. Writing the request headers
+    is the last point before the upstream sees anything, so the deadline is
+    enforced again at that moment. ``chained`` (the upstream watchdog's hook)
+    still sees every event.
+    """
+
+    async def trace(event: str, info: dict[str, Any]) -> None:
+        if event.endswith(".send_request_headers.started") and pin.is_expired():
+            raise _refusal(host, "the addresses it was validated on expired before it was sent")
+        if chained is not None:
+            await chained(event, info)
+
+    return trace
 
 
 class PinBoundConnection(httpcore.AsyncConnectionInterface):
@@ -223,6 +250,11 @@ class PinBoundConnection(httpcore.AsyncConnectionInterface):
         ):
             self._retired = True
             raise httpcore.ConnectionNotAvailable()
+        if pin is not None:
+            request.extensions = {
+                **request.extensions,
+                "trace": _refuse_headers_past(pin, self._host, request.extensions.get("trace")),
+            }
         return await self._inner.handle_async_request(request)
 
     def can_handle_request(self, origin: httpcore.Origin) -> bool:
