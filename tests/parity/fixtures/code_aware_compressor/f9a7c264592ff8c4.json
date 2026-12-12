@@ -19,7 +19,7 @@
   "input_sha256": "f9a7c264592ff8c4f726600ef7a89beb9ef1a625cad83a6d1700f09466778889",
   "output": {
     "cache_key": null,
-    "compressed": "import { Foo } from './foo';\n\ninterface User {\n    id: number;\n    name: string;\n    email?: string;\n}\ntype Maybe<T> = T | null;\n\nclass Repository<T> {\n    private items: T[] = [];\n    add(item: T): void {\n        this.items.push(item);\n        // [3 lines omitted]\n    }\n}\n\nexport function lookup(users: User[], id: number): Maybe<User> {\n    for (const user of users) {\n        if (user.id === id) {\n            return user;\n        }\n    }\n    // [1 lines omitted]\n}",
+    "compressed": "import { Foo } from './foo';\n\ninterface User {\n    id: number;\n    name: string;\n    email?: string;\n}\n\ntype Maybe<T> = T | null;\n\nexport function lookup(users: User[], id: number): Maybe<User> {\n    for (const user of users) {\n        if (user.id === id) {\n            return user;\n        }\n    }\n    // [1 lines omitted]\n}\n\nclass Repository<T> {\n    private items: T[] = [];\n    add(item: T): void {\n        this.items.push(item);\n        // [3 lines omitted]\n    }\n}",
     "compressed_bodies": 0,
     "compressed_tokens": 117,
     "compression_ratio": 0.9069767441860465,
@@ -36,6 +36,6 @@
     },
     "syntax_valid": true
   },
-  "recorded_at": "2026-11-21T08:10:00.927088+00:00",
+  "recorded_at": "2026-11-30T11:13:49.921414+00:00",
   "transform": "code_aware_compressor"
 }
