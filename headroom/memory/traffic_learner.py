@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -553,6 +554,9 @@ class TrafficLearner:
         self._flush_dirty = False
         self._last_flush_at = 0.0
         self._flush_task: asyncio.Task[None] | None = None
+        self._pending_write_lock = threading.Lock()
+        self._pending_generation = 0
+        self._published_generation = 0
 
         # Cached project roots discovered via the learn plugin registry.
         # Populated lazily in flush_to_file.
@@ -1557,11 +1561,20 @@ class TrafficLearner:
             )
         ]
 
+        self._pending_generation += 1
+        generation = self._pending_generation
+
         def _write() -> None:
-            # tmp + rename so a crash mid-write can't truncate the file.
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps({"version": 1, "patterns": entries}))
-            os.replace(tmp, path)
+            # Cancelling the flush worker leaves any running thread alive.
+            # A queued write can be cancelled. Only a successful replacement
+            # makes an older snapshot obsolete.
+            with self._pending_write_lock:
+                if generation <= self._published_generation:
+                    return
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps({"version": 1, "patterns": entries}), newline="\n")
+                os.replace(tmp, path)
+                self._published_generation = generation
 
         try:
             await asyncio.to_thread(_write)
