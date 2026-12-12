@@ -952,6 +952,9 @@ class CostTracker:
         # every 1h write the 5m rate. The proxy already counted the 5m/1h split
         # and displayed it; it simply never priced it.
         self._saved_write_5m_by_tier: dict[tuple[str, bool], float] = {}
+        # Compression replayed from an earlier turn that this request read
+        # from cache (see ``replayed_saved`` on ``record_tokens``).
+        self._saved_read_by_tier: dict[tuple[str, bool], float] = {}
         self._saved_write_1h_by_tier: dict[tuple[str, bool], float] = {}
         self._saved_list_by_tier: dict[tuple[str, bool], float] = {}
         # Forwarded tokens of requests that compression kept under the model's
@@ -1017,6 +1020,7 @@ class CostTracker:
         self._budget_estimated_records = 0
         self._tokens_saved_by_model.clear()
         self._saved_write_5m_by_tier.clear()
+        self._saved_read_by_tier.clear()
         self._saved_write_1h_by_tier.clear()
         self._saved_list_by_tier.clear()
         self._tier_crossing_by_model.clear()
@@ -1126,6 +1130,7 @@ class CostTracker:
         cache_inferred: bool = False,
         tool_schema_saved: int = 0,
         provider_reported: bool = False,
+        replayed_saved: int = 0,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
 
@@ -1153,6 +1158,10 @@ class CostTracker:
                 counted both.
             provider_reported: True when ``tokens_sent`` is the provider's own
                 billed input (uncached + cache read + cache write).
+            replayed_saved: The share of ``tokens_saved`` an earlier turn of
+                this conversation already removed. It prices as cached-prefix
+                content instead of live zone, and only when the request
+                reported a cache breakdown.
         """
         # Post-guard invariant (all providers): Headroom never forwards a request
         # larger than the original (handlers revert any inflation before sending),
@@ -1203,7 +1212,9 @@ class CostTracker:
             else:
                 row[3] += max(0, tokens_sent)
             row[4] += max(0, output_tokens)
-        if tokens_saved > 0:
+        replayed_saved = min(max(0, replayed_saved), max(0, tokens_saved))
+        fresh_saved = tokens_saved - replayed_saved
+        if fresh_saved > 0:
             # Message compression works the LIVE ZONE only: handlers freeze the
             # cached prefix (system + prior turns) byte-for-byte for prefix-cache
             # safety and compress the newly appended delta. The removed tokens
@@ -1216,7 +1227,7 @@ class CostTracker:
             # below keeps the full-request mix, because deferred schemas do sit
             # in the cached prefix.
             _read, c_w5m, c_w1h, c_list = _bucket_by_cache_mix(
-                tokens_saved,
+                fresh_saved,
                 cache_read_tokens=0,
                 cache_write_tokens=write_eff,
                 cache_write_5m_tokens=write_5m_eff,
@@ -1228,6 +1239,24 @@ class CostTracker:
             self._saved_write_5m_by_tier[wkey] = self._saved_write_5m_by_tier.get(wkey, 0.0) + c_w5m
             self._saved_write_1h_by_tier[wkey] = self._saved_write_1h_by_tier.get(wkey, 0.0) + c_w1h
             self._saved_list_by_tier[wkey] = self._saved_list_by_tier.get(wkey, 0.0) + c_list
+        if replayed_saved > 0 and billed_prompt > 0:
+            r_read, r_w5m, r_w1h, r_list = _bucket_by_cache_mix(
+                replayed_saved,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=write_eff,
+                cache_write_5m_tokens=write_5m_eff,
+                cache_write_1h_tokens=write_1h_eff,
+                uncached_tokens=uncached_tokens,
+                region="history",
+            )
+            rkey = (key, long_context or crossed)
+            for bucket, part in (
+                (self._saved_read_by_tier, r_read),
+                (self._saved_write_5m_by_tier, r_w5m),
+                (self._saved_write_1h_by_tier, r_w1h),
+                (self._saved_list_by_tier, r_list),
+            ):
+                bucket[rkey] = bucket.get(rkey, 0.0) + part
         if tool_schema_saved > 0:
             # Deferred schemas sit in the cached PREFIX, ahead of every cache
             # breakpoint, so on a warm turn they are entirely a cache read --
@@ -1281,7 +1310,9 @@ class CostTracker:
             self._book_folded_usd(
                 model,
                 long_context=long_context,
-                tokens_saved=tokens_saved,
+                savings_long_context=long_context or crossed,
+                tokens_saved=fresh_saved,
+                replayed_saved=replayed_saved,
                 tokens_sent=tokens_sent,
                 cache_read=cache_read_tokens,
                 write=write_eff,
@@ -1549,8 +1580,15 @@ class CostTracker:
         uncached: int,
         output: int,
         tool_schema_saved: int,
+        replayed_saved: int = 0,
+        savings_long_context: bool = False,
     ) -> None:
-        """Price one request whose label was folded, with the read-time formulas."""
+        """Price one request whose label was folded, with the read-time formulas.
+
+        ``long_context`` is the tier the request was billed in.
+        ``savings_long_context`` is the tier its uncompressed prompt would have
+        been billed in, which is the one the removed tokens are valued at.
+        """
         prices = self._get_cache_prices(model)
         if prices:
             cr_price, w5_price, w1h_price, uncached_price = prices
@@ -1564,7 +1602,7 @@ class CostTracker:
                 )
             else:
                 self._folded_input_usd += tokens_sent * uncached_price
-            self._folded_savings_usd += tokens_saved * uncached_price
+            self._folded_savings_usd += (tokens_saved + replayed_saved) * uncached_price
         out_price = self._get_output_price(model, long_context=long_context)
         if out_price:
             self._folded_output_usd += max(0, output) * out_price
@@ -1580,9 +1618,24 @@ class CostTracker:
                 uncached_tokens=uncached,
                 region="live_zone",
             )
-            ca = self._get_cache_prices(model, long_context=long_context, for_billing=False)
+            ca = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
             if ca:
                 self._folded_cache_aware_savings_usd += c5 * ca[1] + c1 * ca[2] + cl * ca[3]
+        if replayed_saved > 0 and cache_read + write + uncached > 0:
+            rd, r5, r1, rl = _bucket_by_cache_mix(
+                replayed_saved,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=write,
+                cache_write_5m_tokens=write_5m,
+                cache_write_1h_tokens=write_1h,
+                uncached_tokens=uncached,
+                region="history",
+            )
+            rp = self._get_cache_prices(model, long_context=savings_long_context, for_billing=False)
+            if rp:
+                self._folded_cache_aware_savings_usd += (
+                    rd * rp[0] + r5 * rp[1] + r1 * rp[2] + rl * rp[3]
+                )
         if tool_schema_saved > 0:
             rd, t5, t1, tl = _bucket_by_cache_mix(
                 tool_schema_saved,
@@ -1785,6 +1838,7 @@ class CostTracker:
         cache_aware_savings_usd = self._folded_cache_aware_savings_usd
         for key in (
             set(self._saved_write_5m_by_tier)
+            | set(self._saved_read_by_tier)
             | set(self._saved_write_1h_by_tier)
             | set(self._saved_list_by_tier)
         ):
@@ -1792,9 +1846,10 @@ class CostTracker:
             prices = self._get_cache_prices(model, long_context=long_context, for_billing=False)
             if not prices:
                 continue
-            _cr_price, cw5_price, cw1h_price, uncached_price = prices
+            cr_price, cw5_price, cw1h_price, uncached_price = prices
             cache_aware_savings_usd += (
-                self._saved_write_5m_by_tier.get(key, 0.0) * cw5_price
+                self._saved_read_by_tier.get(key, 0.0) * cr_price
+                + self._saved_write_5m_by_tier.get(key, 0.0) * cw5_price
                 + self._saved_write_1h_by_tier.get(key, 0.0) * cw1h_price
                 + self._saved_list_by_tier.get(key, 0.0) * uncached_price
             )
