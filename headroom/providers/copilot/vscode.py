@@ -160,6 +160,25 @@ def _managed_block(
     return f"\t{marker}{line_sep}{entries}{line_sep}\t{_MARKER_END}"
 
 
+def _line_span(value: str, start: int, end: int) -> tuple[int, int]:
+    """Return the span of the lines overlapping ``[start, end)``.
+
+    A bare carriage return is a line break, the same as ``\\n``. ``\\r\\n``
+    stays one break, so a Windows line is not split and the byte after it
+    is kept.
+    """
+    line_start = max(value.rfind("\n", 0, start), value.rfind("\r", 0, start)) + 1
+    next_lf = value.find("\n", end)
+    next_cr = value.find("\r", end)
+    breaks = [index for index in (next_lf, next_cr) if index >= 0]
+    if not breaks:
+        return line_start, len(value)
+    boundary = min(breaks)
+    if value.startswith("\r\n", boundary):
+        boundary += 1
+    return line_start, boundary + 1
+
+
 def remove_vscode_proxy_settings(path: Path) -> bool:
     """Remove Headroom's marker-owned settings without reformatting user content."""
     if not path.exists():
@@ -173,13 +192,13 @@ def remove_vscode_proxy_settings(path: Path) -> bool:
         return False
     if start_count != 1 or end_count != 1 or end < start:
         raise click.ClickException(f"Incomplete Headroom marker block in {path}; refusing to edit.")
-    line_start = raw.rfind("\n", 0, start) + 1
-    line_end = raw.find("\n", end)
-    line_end = len(raw) if line_end < 0 else line_end + 1
+    # The block can begin right after a bare CR. Scanning back only to LF
+    # then deletes the user setting that shares that break.
+    line_start, line_end = _line_span(raw, start, end)
     prefix = raw[:line_start]
     suffix = raw[line_end:]
     # The installer owns a preceding comma only when it had to add one.
-    marker_line = raw[line_start : raw.find("\n", start)]
+    marker_line = raw[line_start : _line_span(raw, start, start)[1]]
     code_end = _code_end(prefix)
     if "(comma-added)" in marker_line and prefix[:code_end].endswith(","):
         prefix = prefix[: code_end - 1] + prefix[code_end:]

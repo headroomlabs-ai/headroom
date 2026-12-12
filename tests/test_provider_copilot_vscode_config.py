@@ -363,5 +363,33 @@ def test_remove_keeps_trailing_spaces_on_a_comment_and_the_blank_line(tmp_path: 
     assert path.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.parametrize(
+    "original",
+    [
+        b'{\n  "editor.tabSize": 2\r}\n',
+        b'{\r  "editor.tabSize": 2\r}\r',
+    ],
+    ids=["bare-cr-before-brace", "cr-only"],
+)
+def test_configure_and_remove_keep_a_bare_carriage_return(tmp_path: Path, original: bytes) -> None:
+    """A bare CR is a line break, so cleanup must not swallow the setting before it."""
+    path = tmp_path / "settings.json"
+    path.write_bytes(original)
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+    settings = _live_settings(path)
+    assert settings["editor.tabSize"] == 2
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
+    settings = _live_settings(path)
+    assert settings["editor.tabSize"] == 2
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8789"
+
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_bytes() == original
+
+
 def test_unrouted_profiles_without_vscode_state(tmp_path: Path) -> None:
     assert unrouted_vscode_profiles(tmp_path) == []
