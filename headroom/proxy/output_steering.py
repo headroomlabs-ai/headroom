@@ -54,6 +54,25 @@ def apply_verbosity_steering(body: dict[str, Any], level: int) -> bool:
     return False
 
 
+def openai_chat_steering_target_index(messages: list[Any]) -> int | None:
+    """Index of the message ``apply_openai_chat_verbosity_steering`` writes to.
+
+    That is the last system/developer message, or None when there is none.
+    A system message carrying ``tools`` is a dynamic tool declaration (Kimi
+    ``select_tools``), not a prompt: Kimi rejects it with a 400 once it also
+    has ``content`` (#5236), so it is never a target.
+    """
+    target_index: int | None = None
+    for index, message in enumerate(messages):
+        if (
+            isinstance(message, dict)
+            and message.get("role") in ("system", "developer")
+            and "tools" not in message
+        ):
+            target_index = index
+    return target_index
+
+
 def apply_openai_chat_verbosity_steering(
     body: dict[str, Any],
     level: int,
@@ -80,15 +99,13 @@ def apply_openai_chat_verbosity_steering(
     if not isinstance(messages, list):
         return False
 
-    target: dict[str, Any] | None = None
-    for message in messages:
-        if isinstance(message, dict) and message.get("role") in ("system", "developer"):
-            target = message
-    if target is None:
+    target_index = openai_chat_steering_target_index(messages)
+    if target_index is None:
         # No system prompt to append to — insert one carrying just the block.
         messages.insert(0, {"role": "system", "content": text})
         return True
 
+    target: dict[str, Any] = messages[target_index]
     content = target.get("content")
     if content is None:
         target["content"] = text
@@ -116,7 +133,7 @@ def apply_openai_chat_verbosity_steering(
     return False
 
 
-def _input_already_steered(items: Any) -> bool:
+def input_already_steered(items: Any) -> bool:
     """True when a user message in a Responses ``input`` ends with a steering block.
 
     Only user messages are read, and only a block at the very end counts: that is where
@@ -160,7 +177,7 @@ def apply_openai_responses_verbosity_steering(
     text = steering_text(level)
     if text is None:
         return False
-    if _input_already_steered(body.get("input")):
+    if input_already_steered(body.get("input")):
         return False
 
     instructions = body.get("instructions")
