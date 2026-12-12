@@ -106,16 +106,14 @@ class SQLiteBackend:
     field (one without a default) raises ``TypeError`` on construction.
     """
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, _defer_open: bool = False) -> None:
         self._path = _anchor_db_path(db_path) if db_path else default_db_path()
-        if self._path != _IN_MEMORY_DB_PATH:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._last_purge = 0.0
         self._unreadable_warned = WarnOnce(
             _MAX_REPORTED_UNREADABLE, "unreadable CCR SQLite entries"
         )
-        self._conn: sqlite3.Connection | None = self._open()
+        self._conn: sqlite3.Connection | None = None if _defer_open else self._open()
         self._closed = False
         self._reopen_backoff = _REOPEN_BACKOFF_INITIAL
         self._next_reopen_at = 0.0
@@ -137,6 +135,7 @@ class SQLiteBackend:
     def _open(self) -> sqlite3.Connection:
         file_backed = self._path != _IN_MEMORY_DB_PATH
         if file_backed:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._ensure_private(self._path)
         conn = sqlite3.connect(self._path, check_same_thread=False)
         # Wait for competing writers instead of failing with SQLITE_BUSY —
@@ -187,11 +186,12 @@ class SQLiteBackend:
         try:
             self._conn = self._open()
         except Exception as e:  # noqa: BLE001 - any open failure keeps the store down
-            self._schedule_reopen(now)
+            self._schedule_reopen(time.monotonic())
             raise StoreUnavailableError(f"CCR SQLite store {self._path} reopen failed: {e}") from e
+        if self._next_reopen_at:
+            logger.warning("CCR SQLite store %s reopened; storage is available again.", self._path)
         self._reopen_backoff = _REOPEN_BACKOFF_INITIAL
         self._next_reopen_at = 0.0
-        logger.warning("CCR SQLite store %s reopened; storage is available again.", self._path)
         return self._conn
 
     def close(self) -> None:

@@ -1423,6 +1423,8 @@ def get_compression_store(
     explicitly or created from env (HEADROOM_CCR_BACKEND) when building the global.
     After a global SQLite store closes, the next lookup creates a fresh store
     with its existing database path, capacity and TTL unless explicitly overridden.
+    If reopening fails, reads miss and writes raise StorageError until a later
+    operation reconnects after the SQLite backend's backoff.
 
     Args:
         max_entries: Maximum entries on creation or SQLite reopen. Defaults to
@@ -1452,7 +1454,9 @@ def get_compression_store(
             if backend is None:
                 from .backends.sqlite import SQLiteBackend
 
-                backend = SQLiteBackend(store._closed_sqlite_path)
+                # Let _connection() handle the first open as a retry. A temporary
+                # outage must keep the original path and backoff across lookups.
+                backend = SQLiteBackend(store._closed_sqlite_path, _defer_open=True)
             if max_entries is None:
                 max_entries = store._max_entries
             if default_ttl is None:

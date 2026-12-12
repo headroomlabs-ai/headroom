@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+import headroom.cache.backends.sqlite as sqlite_backend
 import headroom.cache.compression_store as stores
 from headroom.cache.backends.sqlite import SQLiteBackend
 from headroom.cache.compression_store import CompressionStore
+from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.exceptions import StorageError
 
 
@@ -103,6 +105,44 @@ def isolated_global_store(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
     yield
     stores.reset_compression_store()
+
+
+def test_global_reopen_retries_unavailable_database_for_inline_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_global_store: None
+) -> None:
+    path = tmp_path / "ccr.db"
+    original = stores.get_compression_store(backend=SQLiteBackend(path))
+    key = original.store("Original result", "Short result")
+    marker = f"<<ccr:{key},string,15B>>"
+    response = {"content": [marker]}
+    original.close()
+
+    now = 1000.0
+    monkeypatch.setattr(sqlite_backend.time, "monotonic", lambda: now)
+    delay = sqlite_backend._REOPEN_BACKOFF_INITIAL
+    saved = path.rename(tmp_path / "saved.db")
+    path.mkdir()
+    try:
+        resolved = resolve_markers_in_response(response)
+        assert resolved["content"][0].startswith(f"{marker} [unresolved:")
+        replacement = stores.get_compression_store()
+        assert replacement.retrieve(key) is None
+        assert replacement.all_live([key]) is None
+        with pytest.raises(StorageError):
+            replacement.store("During outage", "Short result")
+
+        now += delay
+        assert replacement.retrieve(key) is None  # Second open still fails.
+    finally:
+        path.rmdir()
+        saved.rename(path)
+
+    now += delay
+    assert replacement.retrieve(key) is None  # The second delay doubled.
+    now += delay
+    assert resolve_markers_in_response(response) == {"content": ["Original result"]}
+    assert stores.get_compression_store() is replacement
+    assert original.retrieve(key) is None
 
 
 @pytest.mark.parametrize("path", [":memory:", Path(":memory:")])
