@@ -140,6 +140,20 @@ def test_should_check_true_when_stale():
     assert uc.should_check(now=now + uc._CHECK_TTL_SECONDS + 1) is True
 
 
+@pytest.mark.parametrize(
+    "raw_last_check",
+    ["1700002592000.0", "1e18", "NaN", "Infinity", "1" + "0" * 400],
+    ids=["30-days-ahead", "huge-float", "nan", "infinity", "huge-int"],
+)
+def test_should_check_true_when_last_check_is_not_in_the_past(_workspace, raw_last_check):
+    # Nothing but a probe rewrites the cache, so a timestamp the clock has not
+    # reached yet (skew, or a damaged file) must not count as fresh.
+    (_workspace / uc._CACHE_FILE).write_text(
+        f'{{"last_check": {raw_last_check}, "latest_version": "0.27.0"}}', encoding="utf-8"
+    )
+    assert uc.should_check(now=1_700_000_000.0) is True
+
+
 # --------------------------------------------------------------------------- #
 # format_update_notice
 # --------------------------------------------------------------------------- #
