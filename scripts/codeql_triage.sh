@@ -8,12 +8,13 @@
 # Idempotent per ISO week. The week key is the ISO week of "today" (UTC), so a
 # re-run of Monday's job and a manual dispatch later the same week both find
 # the issue already opened for that week, including a closed one, and reuse it
-# instead of opening another. A reused issue is never edited, reopened or
-# retitled, so its closure stands. Each issue body and update comment records
-# the counts in a hidden marker. A re-run comments with the new counts when
-# they differ from the last recorded ones, or when an open alert changed after
-# that record (its updated_at moves when it is created, reopened or otherwise
-# changed, so one alert closing while another reopens is still reported);
+# instead of opening another. A reused issue is never reopened or retitled, so
+# its closure stands; only its priority label may be raised (see below). Each
+# issue body and update comment records the counts in a hidden marker. A
+# re-run comments with the new counts when they differ from the last recorded
+# ones, or when an open alert changed after that record (its updated_at moves
+# when it is created, reopened or otherwise changed, so one alert closing while
+# another reopens is still reported);
 # otherwise it does nothing. The marker holds only the counts, and the time of
 # the record is the public timestamp of the issue or comment carrying it, so
 # nothing in the issue identifies an alert. Only an issue opened by
@@ -24,10 +25,13 @@
 #
 # A new issue gets a priority label for Vanta's SOC 2 tests, which read P0-P3
 # on every open `security` issue: P1 when critical/high alerts are open, P2
-# when only medium ones are, P3 otherwise. Every run then closes, as not
-# planned, the bot's still-open triage issues from earlier weeks with a link to
-# this week's issue, which carries the current counts. Stale weeks would
-# otherwise pile up and count as unresolved security issues.
+# when only medium ones are, P3 otherwise. A re-run raises an open reused
+# issue's label to that priority when it is higher (never lowers it), before
+# any cleanup, so an open P1 always remains while high alerts are open. Every
+# run then closes, as not planned, the bot's still-open triage issues from
+# earlier weeks with a link to this week's issue, which carries the current
+# counts. Stale weeks would otherwise pile up and count as unresolved security
+# issues.
 #
 # Env: REPO (owner/name), TRIAGE_ASSIGNEE (login). TRIAGE_BOT_LOGIN (default
 # github-actions[bot], the GITHUB_TOKEN identity) is the author whose comments
@@ -93,6 +97,14 @@ count=$((critical + high))
 state="c${critical}-h${high}"
 state_marker="<!-- codeql-triage-state:${state} -->"
 link="https://github.com/$REPO/security/code-scanning?query=is%3Aopen+severity%3Acritical%2Chigh"
+# Priority label for Vanta (see the header).
+if [ "$count" -gt 0 ]; then
+  priority=P1
+elif [ "$medium" -gt 0 ]; then
+  priority=P2
+else
+  priority=P3
+fi
 
 # Listing, not search: the search index lags, so an issue created seconds ago
 # by the previous run could be missed. state=all so a closed issue counts.
@@ -114,11 +126,26 @@ supersede_older_weeks() {
   done
 }
 
-# This week's issue already exists: supersede earlier weeks only if it is open.
-supersede_if_open() {
-  if [ "$(printf '%s' "$issue_json" | jq -r .state)" = "open" ]; then
-    supersede_older_weeks "$1"
+# This week's issue already exists: if it is open, raise its priority label
+# when the current one is higher, then supersede earlier weeks. Promoting first
+# keeps an open issue at the right priority while the older ones close.
+promote_and_supersede_if_open() {
+  local current="$1" held
+  if [ "$(printf '%s' "$issue_json" | jq -r .state)" != "open" ]; then
+    return
   fi
+  # The issue's P labels, most urgent first: P0-P3 sort by urgency.
+  held="$(printf '%s' "$issue_json" \
+    | jq -r '[.labels[] | if type == "object" then .name else . end | select(test("^P[0-3]$"))] | sort | join(",")')"
+  if [ -z "$held" ] || [[ "$priority" < "${held%%,*}" ]]; then
+    if [ -n "$held" ]; then
+      gh issue edit "$current" --repo "$REPO" --add-label "$priority" --remove-label "$held"
+    else
+      gh issue edit "$current" --repo "$REPO" --add-label "$priority"
+    fi
+    echo "Raised #$current to $priority."
+  fi
+  supersede_older_weeks "$current"
 }
 
 if [ -n "$existing" ]; then
@@ -135,7 +162,7 @@ if [ -n "$existing" ]; then
     | awk -v at="$recorded_at" 'NF == 2 && $2 > at { n++ } END { print n + 0 }')"
   if [ -n "$recorded" ] && [ "$recorded_state" = "$state" ] && [ "$changed_since" -eq 0 ]; then
     echo "Week $week_key already has issue #$existing and the open critical/high alerts are unchanged. Nothing to do."
-    supersede_if_open "$existing"
+    promote_and_supersede_if_open "$existing"
     exit 0
   fi
   {
@@ -145,7 +172,7 @@ if [ -n "$existing" ]; then
   } > comment.md
   gh issue comment "$existing" --repo "$REPO" --body-file comment.md
   echo "Week $week_key: posted updated counts to #$existing."
-  supersede_if_open "$existing"
+  promote_and_supersede_if_open "$existing"
   exit 0
 fi
 
@@ -169,14 +196,6 @@ fi
   echo
   echo "All open alerts: https://github.com/$REPO/security/code-scanning"
 } > body.md
-# Priority label for Vanta (see the header).
-if [ "$count" -gt 0 ]; then
-  priority=P1
-elif [ "$medium" -gt 0 ]; then
-  priority=P2
-else
-  priority=P3
-fi
 created="$(gh issue create --repo "$REPO" \
   --title "CodeQL triage: week of $week_start ($count critical/high open)" \
   --body-file body.md \

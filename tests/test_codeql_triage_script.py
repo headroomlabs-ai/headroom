@@ -76,6 +76,12 @@ elif args[:2] == ["issue", "comment"]:
     body = opt("--body") if "--body" in args else open(opt("--body-file")).read()
     issue["comments"].append({"body": body, "user": BOT, "created_at": now})
     save()
+elif args[:2] == ["issue", "edit"]:
+    number = int(args[2])
+    issue = next(i for i in state["issues"] if i["number"] == number)
+    removed = opt("--remove-label").split(",") if "--remove-label" in args else []
+    issue["labels"] = [l for l in issue["labels"] if l not in removed] + [opt("--add-label")]
+    save()
 elif args[:2] == ["issue", "close"]:
     number = int(args[2])
     issue = next(i for i in state["issues"] if i["number"] == number)
@@ -255,6 +261,38 @@ def test_issue_carries_a_priority_label_for_vanta(harness):
     assert medium_only["labels"] == ["security", "P2"]
     assert "Medium alerts open when this issue was opened: 1 " in medium_only["body"]
     assert open_alert["labels"] == ["security", "P1"]
+
+
+def test_a_rerun_raises_the_current_issue_to_p1_before_closing_an_older_p1(harness):
+    set_alerts, state, edit_issue, run = harness
+    set_alerts(_alert(1))
+    run("2026-10-05")  # 1: P1
+    set_alerts()
+    run("2026-10-12")  # 2: an all-clear Monday, P3
+    edit_issue(1, state="open")  # the older P1 is still open
+    assert [i["labels"] for i in state()["issues"]] == [["security", "P1"], ["security", "P3"]]
+
+    set_alerts(_alert(3, created_at="2026-10-14T09:00:00Z"))  # a high alert midweek
+    run("2026-10-14")
+
+    issues = {i["number"]: i for i in state()["issues"]}
+    assert "critical 0, high 1" in issues[2]["comments"][-1]["body"]
+    assert issues[2]["state"] == "open"
+    assert issues[2]["labels"] == ["security", "P1"]  # the open P1 hands off
+    assert issues[1]["state"] == "closed"
+
+    run("2026-10-15")  # unchanged: the label is not touched again
+    assert state()["issues"][1]["labels"] == ["security", "P1"]
+
+
+def test_a_rerun_never_lowers_the_current_issues_priority(harness):
+    set_alerts, state, _, run = harness
+    set_alerts(_alert(1))
+    run("2026-10-05")  # P1
+    set_alerts()
+    run("2026-10-06")  # all clear now: stays P1 until the owner closes it
+
+    assert state()["issues"][0]["labels"] == ["security", "P1"]
 
 
 def test_a_new_week_closes_the_bots_open_issues_from_earlier_weeks(harness):
