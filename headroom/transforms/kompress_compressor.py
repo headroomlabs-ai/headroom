@@ -1662,6 +1662,25 @@ class KompressResult:
 _payload_encoder: Any = None
 
 
+def _payload_encoder_snapshot() -> Any:
+    """The encoder for one measurement, or None while it is unavailable."""
+    global _payload_encoder
+    if _payload_encoder is None:
+        try:
+            from headroom.tokenizers.tiktoken_counter import load_encoding
+
+            _payload_encoder = load_encoding("cl100k_base")
+        except OfflineEgressBlocked:
+            # Deterministic: no cached vocabulary and no network. Latch it.
+            _payload_encoder = False
+        except Exception:
+            # Transient (a slow download, an unreadable cache): leave it unset so
+            # the next payload is measured in tokens once the load succeeds,
+            # instead of downgrading the marker gate to character counts forever.
+            return None
+    return _payload_encoder or None
+
+
 def payload_tokens(text: str) -> int:
     """Token count of a complete payload, in one consistent unit.
 
@@ -1678,20 +1697,33 @@ def payload_tokens(text: str) -> int:
     of the two complete texts in one unit establishes that the shipped
     payload is smaller.
     """
-    global _payload_encoder
-    if _payload_encoder is None:
+    encoder = _payload_encoder_snapshot()
+    if encoder is not None:
         try:
-            import tiktoken
-
-            _payload_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            _payload_encoder = False
-    if _payload_encoder:
-        try:
-            return len(_payload_encoder.encode(text, disallowed_special=()))
+            return len(encoder.encode(text, disallowed_special=()))
         except Exception:
             pass
     return len(text)
+
+
+def payload_token_counts(original: str, candidate: str) -> tuple[int, int]:
+    """Both sides of the CCR gate in one unit, taken once.
+
+    Resolving the unit per call lets a load that lands between the two
+    measurements count the original in characters and the candidate in
+    tokens. The gate then reads 3 tokens as smaller than 160 characters and
+    ships a payload that grew.
+    """
+    encoder = _payload_encoder_snapshot()
+    if encoder is not None:
+        try:
+            return (
+                len(encoder.encode(original, disallowed_special=())),
+                len(encoder.encode(candidate, disallowed_special=())),
+            )
+        except Exception:
+            pass
+    return len(original), len(candidate)
 
 
 def ccr_retrieval_marker(
@@ -2220,8 +2252,7 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         return self._passthrough(content, n_words)
                     compressed = marked
@@ -2663,8 +2694,7 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         results[text_idx] = self._passthrough(content, n_words)
                         continue
