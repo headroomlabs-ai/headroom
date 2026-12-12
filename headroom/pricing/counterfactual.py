@@ -97,6 +97,10 @@ class Region(str, Enum):
     PREFIX = "prefix"
     #: Freshly appended tail. Never a cache read.
     LIVE_ZONE = "live_zone"
+    #: Earlier turns of the conversation. Read from cache in the proportion
+    #: the request as a whole was: all of it on a warm turn, none on a cold
+    #: one, part of it when only the head of the prompt was still cached.
+    HISTORY = "history"
 
 
 #: Why a set of rates is what it is, most to least trustworthy. Surfaced on
@@ -283,6 +287,10 @@ def split_tokens(tokens: int, mix: CacheMix, region: Region | str) -> TokenSplit
     breakpoint, so on a warm turn it IS the read. ``LIVE_ZONE`` excludes reads
     outright — the live zone is appended after the frozen prefix and has never
     been cached.
+    ``HISTORY`` takes the request's own read share: content from earlier turns
+    is spread through the transcript, so it was read from cache as often as the
+    prompt around it was. The observed reads are not a cap on it, because the
+    removed content would have been read on top of them.
 
     Whatever a region cannot attribute falls to ``uncached`` (list price), which
     is the conservative direction: it is the most expensive non-write bucket, so
@@ -301,7 +309,13 @@ def split_tokens(tokens: int, mix: CacheMix, region: Region | str) -> TokenSplit
     # which must keep litellm off the startup path) pass the string.
     region = Region(region)
 
-    read_part = float(min(tokens, mix.read)) if region is Region.PREFIX else 0.0
+    if region is Region.PREFIX:
+        read_part = float(min(tokens, mix.read))
+    elif region is Region.HISTORY:
+        observed = mix.read + mix.write_5m + mix.write_1h + mix.uncached
+        read_part = tokens * mix.read / observed if observed > 0 else 0.0
+    else:
+        read_part = 0.0
     rest = tokens - read_part
     if rest <= 0:
         return TokenSplit(read=read_part)
