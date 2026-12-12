@@ -415,20 +415,26 @@ def _reorders(quoted: str, command: str) -> bool:
     ``pytest tests -q`` for ``pytest -q tests``. Flags and other words each
     keep their order, and the flags must be one contiguous run in both: a
     flag's value cannot be told from an operand, so ``grep -e foo -i file``
-    is not ``grep -i foo -e file``, nor is ``cp a b`` the same as ``cp b a``."""
+    is not ``grep -i foo -e file``, nor is ``cp a b`` the same as ``cp b a``.
+    The run must also end one of the two, since a flag that ends a command
+    takes no value: ``grep -e error logs`` is not ``grep error -e logs``."""
 
-    def parts(words: list[str]) -> tuple[list[str], list[str]] | None:
+    def parts(words: list[str]) -> tuple[list[str], list[str], bool] | None:
         at = [i for i, w in enumerate(words) if w.startswith("-")]
-        if at and at[-1] - at[0] + 1 != len(at):
+        if not at or at[-1] - at[0] + 1 != len(at):
             return None
-        return [w for w in words if not w.startswith("-")], [words[i] for i in at]
+        flags = [words[i] for i in at]
+        return [w for w in words if not w.startswith("-")], flags, at[-1] == len(words) - 1
 
-    shape = parts(quoted.split())
-    return shape is not None and shape == parts(command.split())
+    q, c = parts(quoted.split()), parts(command.split())
+    return q is not None and c is not None and q[:2] == c[:2] and (q[2] or c[2])
 
 
-def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[str]) -> set[str]:
-    """Signatures among *matches* whose whole command rule *text* spells out.
+def _complete_signatures(
+    text: str, matches: list[LoopPattern], all_tokens: set[str]
+) -> tuple[set[str], list[tuple[str, set[str]]]]:
+    """Signatures among *matches* whose whole command rule *text* spells out,
+    and per code span the shell signatures it spells out whole.
 
     A shell command is spelled out when it, or a variant sharing its
     signature, appears as one phrase, so prose words that merely cover its
@@ -438,8 +444,21 @@ def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[
     A command found only inside a longer spelled-out one (``npm test``
     within ``npm test --watch``) is not spelled out. Other tools' inputs have no word
     order, so all of their signature's tokens appearing (*all_tokens*) counts.
+
+    Each code span comes back as written (lowercased, whitespace-collapsed,
+    as :func:`_directory_match` reads text) with the signatures it equals or
+    reorders, so loops one quote names can be ranked together and the quote
+    masked from their directory lookup.
     """
     canonical = _canonical_text(text)
+    # Normalization leaves backticks alone, so both texts hold the same spans.
+    quotes = [
+        (" ".join(raw.group(1).lower().split()), span.group(1), span.span(1))
+        for raw, span in zip(
+            _CODE_SPAN_RE.finditer(text), _CODE_SPAN_RE.finditer(canonical), strict=True
+        )
+    ]
+    quoted: list[set[str]] = [set() for _ in quotes]
     spans: dict[str, list[tuple[int, int]]] = {}
     for lp in matches:
         if not lp.signature.startswith(("bash::", "shell::")):
@@ -454,12 +473,12 @@ def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[
                 end = "" if cut else _COMMAND_END
                 pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
                 found = [m.span() for m in re.finditer(pattern, canonical)]
-                if not cut:
-                    found += [
-                        m.span(1)
-                        for m in _CODE_SPAN_RE.finditer(canonical)
-                        if _reorders(m.group(1), needle)
-                    ]
+                for members, (_, span_text, at) in zip(quoted, quotes, strict=True):
+                    if span_text.startswith(needle) if cut else span_text == needle:
+                        members.add(lp.signature)
+                    elif not cut and _reorders(span_text, needle):
+                        members.add(lp.signature)
+                        found.append(at)
                 spans.setdefault(lp.signature, []).extend(found)
 
     def inside_longer(span: tuple[int, int], sig: str) -> bool:
@@ -474,7 +493,8 @@ def _complete_signatures(text: str, matches: list[LoopPattern], all_tokens: set[
     shell = {
         sig for sig, found in spans.items() if any(not inside_longer(span, sig) for span in found)
     }
-    return shell | all_tokens
+    named = [(raw, members) for (raw, _, _), members in zip(quotes, quoted, strict=True) if members]
+    return shell | all_tokens, named
 
 
 def _directory_match(text: str, cwd: str, commands: tuple[str, ...]) -> int:
@@ -546,13 +566,26 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
                     all_tokens.add(lp.signature)
         # A rule that spells out a loop's whole command is about that command,
         # not about a sibling sharing one word (``npm test`` vs ``npm install``).
-        complete = _complete_signatures(text, matches, all_tokens)
+        complete, quotes = _complete_signatures(text, matches, all_tokens)
         matches = [lp for lp in matches if lp.signature in complete] or matches
         # Loops sharing a signature are variants of one command (pagination,
-        # integers), so each is masked with every variant's rendering.
+        # integers), so each is masked with every variant's rendering. A
+        # quote that spells out several signatures (moved flags) makes them
+        # variants of one command too, masked with that quote as written.
+        group = {lp.signature: lp.signature for lp in matches}
         variants: dict[str, set[str]] = {}
         for lp in matches:
             variants.setdefault(lp.signature, set()).update(_loop_commands(lp))
+        for raw, members in quotes:
+            members &= group.keys()
+            if not members:
+                continue
+            merged = {group[sig] for sig in members}
+            for sig in group:
+                if group[sig] in merged:
+                    group[sig] = min(merged)
+            for sig in members:
+                variants[sig].add(raw)
         masks = {
             sig: tuple(sorted(forms, key=len, reverse=True)) for sig, forms in variants.items()
         }
@@ -561,8 +594,9 @@ def apply_loop_weighting(recommendations: list[Recommendation], loops: list[Loop
         # different commands compete on measured waste alone.
         top: dict[str, int] = {}
         for rank, lp in ranked:
-            top[lp.signature] = max(top.get(lp.signature, 0), rank)
-        pool = [lp for rank, lp in ranked if rank == top[lp.signature]]
+            key = group[lp.signature]
+            top[key] = max(top.get(key, 0), rank)
+        pool = [lp for rank, lp in ranked if rank == top[group[lp.signature]]]
         best = max(pool, key=lambda lp: lp.wasted_tokens, default=None)
         if best is not None:
             rec.estimated_tokens_saved = max(rec.estimated_tokens_saved, best.wasted_tokens)

@@ -557,26 +557,75 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
-    @staticmethod
-    def _pytest_loops() -> list[LoopPattern]:
-        return TestShellLoopsInSeparateDirectories._loops_by_command(
-            ("pytest -q tests", "/repo/web", 8000),
-            ("pytest", "/repo/api", 800),
-        )
+    # Each case runs with the named loop as the cheaper one too, since a rule
+    # wrongly matching both loops still gets the right figure from the costlier.
+    COSTS = pytest.mark.parametrize(
+        ("named_size", "other_size"),
+        [(8000, 800), (800, 8000)],
+        ids=["named-costlier", "named-cheaper"],
+    )
 
-    def test_command_quoted_with_reordered_flags_is_credited_to_its_loop(self):
-        loops = self._pytest_loops()
+    @COSTS
+    def test_command_quoted_with_reordered_flags_is_credited_to_its_loop(
+        self, named_size, other_size
+    ):
+        loops = self._loops_by_command(
+            ("pytest -q tests", "/repo/web", named_size),
+            ("pytest", "/repo/api", other_size),
+        )
         named = next(lp for lp in loops if lp.cwd == "/repo/web")
         rec = self._rec("Run `pytest tests -q` only once in /repo/web.")
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
 
-    def test_shorter_command_quoted_alone_keeps_its_own_loop(self):
-        loops = self._pytest_loops()
+    @COSTS
+    def test_shorter_command_quoted_alone_keeps_its_own_loop(self, named_size, other_size):
+        loops = self._loops_by_command(
+            ("pytest -q tests", "/repo/web", other_size),
+            ("pytest", "/repo/api", named_size),
+        )
         named = next(lp for lp in loops if lp.cwd == "/repo/api")
         rec = self._rec("Run `pytest` only once in /repo/api.")
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    @COSTS
+    def test_option_moved_onto_another_value_is_another_command(self, named_size, other_size):
+        # `grep error -e logs` searches for "logs" in a file named "error".
+        loops = self._loops_by_command(
+            ("grep -e error logs", "/repo/web", named_size),
+            ("grep error -e logs", "/repo/api", other_size),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `grep -e error logs` only once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    @COSTS
+    def test_directory_picks_among_spellings_with_moved_flags(self, named_size, other_size):
+        loops = self._loops_by_command(
+            ("pytest tests -q", "/repo/web", named_size),
+            ("pytest -q tests", "/repo/api", other_size),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        rec = self._rec("Run `pytest tests -q` only once in /repo/web.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == named.wasted_tokens
+
+    @COSTS
+    def test_operand_of_a_reordered_quote_is_not_a_directory(self, named_size, other_size):
+        # The quote's `tests` must not tie the named `web`; `npm test` stays a
+        # separate command at a cost between the two pytest loops.
+        loops = self._loops_by_command(
+            ("pytest -q tests", "/repo/web", named_size),
+            ("pytest -q tests", "/repo/tests", other_size),
+            ("npm test", "/repo/x", 2000),
+        )
+        named = next(lp for lp in loops if lp.cwd == "/repo/web")
+        npm = next(lp for lp in loops if lp.cwd == "/repo/x")
+        rec = self._rec("Run `pytest tests -q` only once in web and `npm test` only once.")
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(named.wasted_tokens, npm.wasted_tokens)
 
     @pytest.mark.parametrize(
         ("command", "prefix", "quoted"),
