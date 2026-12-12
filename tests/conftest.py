@@ -244,6 +244,23 @@ def _reset_copilot_routing_flag():
     reset_request_routed_to_copilot()
 
 
+# Copilot identity-header defaults read the developer's installed VS Code
+# Copilot Chat extension (cached per process). Point discovery at no install so
+# the header assertions do not depend on the machine running the suite.
+@pytest.fixture(autouse=True)
+def _no_installed_copilot_chat(monkeypatch):
+    try:
+        from headroom import copilot_auth
+    except ModuleNotFoundError:
+        yield
+        return
+
+    monkeypatch.setattr(copilot_auth, "_vscode_extension_roots", lambda: ())
+    copilot_auth._installed_copilot_chat_identity.cache_clear()
+    yield
+    copilot_auth._installed_copilot_chat_identity.cache_clear()
+
+
 # `savings_tracker._resolve_litellm_model` is an `lru_cache`d, module-global,
 # process-lifetime cache keyed by model name (bounded — see #2860). Many test
 # files monkeypatch `savings_tracker.litellm` to a fake with different
