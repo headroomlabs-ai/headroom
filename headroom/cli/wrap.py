@@ -93,6 +93,7 @@ from headroom.providers.claude import (
     REMOTE_CONTROL_BASE_URL_ENV,
     TOOL_SEARCH_DEFAULT,
     TOOL_SEARCH_ENV,
+    VSCODE_CLAUDE_TOOL_SEARCH,
     claude_auth_conflict_message,
     claude_auth_conflict_sources,
     claude_effective_env,
@@ -7719,7 +7720,7 @@ def vscode_claude(
             return
         click.echo(f"  Add these values under 'env' in {target_settings}:")
         click.echo(f'  "ANTHROPIC_BASE_URL": "{proxy_url}",')
-        click.echo(f'  "{_TOOL_SEARCH_ENV}": "{_TOOL_SEARCH_DEFAULT}"')
+        click.echo(f'  "{_TOOL_SEARCH_ENV}": "{VSCODE_CLAUDE_TOOL_SEARCH}"')
         if context_1m:
             click.echo(f"  Add this top-level setting to {target_settings}:")
             click.echo(
