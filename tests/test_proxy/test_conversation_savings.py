@@ -1,11 +1,11 @@
-"""Compression savings are counted once per conversation, not once per turn.
+"""Compression is priced as fresh input once per conversation, not once per turn.
 
 OpenAI's ``/v1/responses`` re-sends the whole transcript every turn and the
 router recompresses all of it, so a turn's ``tokens_saved`` is the running
 total for the conversation. Summing that across turns counts every removed
-token again on every remaining turn. Anthropic's frozen cached prefix means
-its ``tokens_saved`` is already novel-only, which is why the two providers'
-lifetime totals were never comparable.
+token again on every remaining turn. Anthropic's ``/v1/messages`` has the same
+shape: the client re-sends the raw transcript and the frozen prefix replays its
+compressed form.
 """
 
 from __future__ import annotations
@@ -139,10 +139,11 @@ def _responses_outcome(**overrides: Any) -> RequestOutcome:
 
 
 @pytest.mark.asyncio
-async def test_running_totals_see_the_novel_figure() -> None:
-    """Two turns of one conversation whose running total grew by 13,214. The
-    savings tracker and the cost tracker must see the growth, not the total
-    twice -- that is the inflation the whole change exists to remove."""
+async def test_running_totals_mark_what_earlier_turns_removed() -> None:
+    """Two turns of one conversation whose running total grew by 13,214. Both
+    requests really are that much smaller, so the trackers count the whole
+    removal each turn, but they must be told that 62,806 of the second one is
+    replay: pricing it as fresh input again is the inflation this prevents."""
     handler = _Handler()
     await emit_request_outcome(
         handler, _responses_outcome(tokens_saved=62_806, conversation_tokens_saved=62_806)
@@ -150,8 +151,10 @@ async def test_running_totals_see_the_novel_figure() -> None:
     await emit_request_outcome(handler, _responses_outcome())
 
     second_call = handler.metrics.record_request.await_args_list[1]
-    assert second_call.kwargs["tokens_saved"] == 13_214
-    assert handler.cost_tracker.record_tokens.call_args_list[1].args[1] == 13_214
+    assert second_call.kwargs["tokens_saved"] == 76_020
+    assert second_call.kwargs["replayed_tokens_saved"] == 62_806
+    cost_call = handler.cost_tracker.record_tokens.call_args_list[1]
+    assert (cost_call.args[1], cost_call.kwargs["replayed_saved"]) == (76_020, 62_806)
 
 
 @pytest.mark.asyncio
@@ -215,7 +218,9 @@ async def test_the_ledger_is_shared_across_requests() -> None:
     get_conversation_savings().novel("conv-a", 70_000)
     handler = _Handler()
     await emit_request_outcome(handler, _responses_outcome())
-    assert handler.metrics.record_request.await_args_list[0].kwargs["tokens_saved"] == 6_020
+    assert (
+        handler.metrics.record_request.await_args_list[0].kwargs["replayed_tokens_saved"] == 70_000
+    )
 
 
 def test_the_streaming_constructor_carries_the_pair() -> None:
@@ -282,14 +287,15 @@ def _responses_body(text: str, **extra: Any) -> dict[str, Any]:
 
 def test_shared_instructions_with_distinct_input_are_not_one_conversation() -> None:
     """Two ordinary payloads, same model and instructions, different user
-    input. The holdout key merges them (its Responses fallback is the
-    instructions prefix); the savings key must not, or independent sessions
-    suppress each other's savings through the process-wide ledger."""
+    input. Neither key may merge them: the holdout key seeds on the opener, and
+    the savings key yields no identity, or independent sessions would share a
+    holdout arm and suppress each other's savings through the process-wide
+    ledger."""
     from headroom.proxy.output_savings_policy import conversation_key_from_body
 
     a_body = _responses_body("fix the failing test")
     b_body = _responses_body("write the release notes")
-    assert conversation_key_from_body(a_body) == conversation_key_from_body(b_body)
+    assert conversation_key_from_body(a_body) != conversation_key_from_body(b_body)
     a, b = savings_conversation_key(a_body), savings_conversation_key(b_body)
     assert a is None and b is None
     ledger = ConversationSavings()
@@ -417,3 +423,177 @@ async def test_the_snapshot_says_whose_request_it_was() -> None:
     assert seen[0].conversation_key == "conv-a"
     assert seen[0].original_tokens == 156_260
     assert dict(seen[1].attribution) == {}
+
+
+# ── Anthropic /v1/messages: the client re-sends the raw transcript ─────
+
+
+def test_anthropic_replayed_history_is_fresh_input_once() -> None:
+    """Claude Code re-sends the raw conversation every turn and the proxy
+    compresses the same old tool result again, so each request's diff is the
+    conversation's running total. Booking that per turn re-counted the first
+    removal on every later request (#5069), and priced each re-count as fresh
+    input when it would have been a cache read (#5092).
+    """
+    import json
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    model = "claude-sonnet-4-6"
+    big = "tool output line that compresses away " * 400
+
+    def apply(**kwargs: Any) -> SimpleNamespace:
+        compressed = [
+            {**m, "content": "compressed"} if m.get("content") == big else m
+            for m in kwargs["messages"]
+        ]
+        return SimpleNamespace(
+            messages=compressed,
+            transforms_applied=["test_strip"],
+            timing={},
+            tokens_before=100,
+            tokens_after=80,
+            waste_signals=None,
+        )
+
+    payload = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "ok"}],
+        "model": model,
+        "usage": {"input_tokens": 10, "output_tokens": 2},
+    }
+    upstream = MagicMock(status_code=200, headers={"content-type": "application/json"})
+    upstream.content = json.dumps(payload).encode()
+    upstream.text = json.dumps(payload)
+    upstream.json.return_value = payload
+
+    turns = [{"role": "user", "content": big}]
+    app = create_app(
+        ProxyConfig(
+            optimize=True,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            mode="token",
+        )
+    )
+    booked: list[int] = []
+    with TestClient(app) as client:
+        proxy = client.app.state.proxy
+        proxy.anthropic_pipeline.apply = MagicMock(side_effect=apply)
+        proxy._retry_request = AsyncMock(return_value=upstream)
+        for follow_up in ("first", "second", "third"):
+            r = client.post(
+                "/v1/messages", json={"model": model, "max_tokens": 16, "messages": turns}
+            )
+            assert r.status_code == 200, r.text
+            booked.append(
+                (proxy.metrics.tokens_saved_total, proxy.metrics.new_input_saved_tokens_total)
+            )
+            turns = [
+                *turns,
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": follow_up},
+            ]
+
+    totals, fresh = zip(*booked, strict=True)
+    assert totals[0] > 1000, "the first turn's removal must be booked"
+    # Every request is that much smaller, so tokens count on every turn ...
+    assert totals[2] == 3 * totals[0], booked
+    # ... but only the first is compression of new input; the rest is replay.
+    assert fresh[2] == fresh[0] == totals[0], booked
+
+
+# ── OpenAI /v1/chat/completions: same replayed transcript ──────────────
+
+
+def test_openai_chat_replayed_history_is_fresh_input_once() -> None:
+    """Chat-completions clients re-send the raw transcript too, so the
+    request's diff is the conversation's running total and must be booked
+    once, not once per turn (#5069)."""
+    import json
+    from types import SimpleNamespace
+
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    model = "gpt-4o"
+    big = "tool output line that compresses away " * 400
+
+    def apply(**kwargs: Any) -> SimpleNamespace:
+        compressed = [
+            {**m, "content": "compressed"} if m.get("content") == big else m
+            for m in kwargs["messages"]
+        ]
+        return SimpleNamespace(
+            messages=compressed,
+            transforms_applied=["test_strip"],
+            timing={},
+            tokens_before=100,
+            tokens_after=80,
+            waste_signals=None,
+        )
+
+    payload = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+    upstream = MagicMock(status_code=200, headers={"content-type": "application/json"})
+    upstream.content = json.dumps(payload).encode()
+    upstream.text = json.dumps(payload)
+    upstream.json.return_value = payload
+
+    turns = [{"role": "user", "content": big}]
+    app = create_app(
+        ProxyConfig(
+            optimize=True,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            mode="token",
+        )
+    )
+    booked: list[int] = []
+    with TestClient(app) as client:
+        proxy = client.app.state.proxy
+        proxy.openai_pipeline.apply = MagicMock(side_effect=apply)
+        proxy._retry_request = AsyncMock(return_value=upstream)
+        for follow_up in ("first", "second", "third"):
+            r = client.post(
+                "/v1/chat/completions",
+                json={"model": model, "messages": turns},
+                headers={"authorization": "Bearer sk-test"},
+            )
+            assert r.status_code == 200, r.text
+            booked.append(
+                (proxy.metrics.tokens_saved_total, proxy.metrics.new_input_saved_tokens_total)
+            )
+            turns = [
+                *turns,
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": follow_up},
+            ]
+
+    totals, fresh = zip(*booked, strict=True)
+    assert totals[0] > 1000, "the first turn's removal must be booked"
+    # Every request is that much smaller, so tokens count on every turn ...
+    assert totals[2] == 3 * totals[0], booked
+    # ... but only the first is compression of new input; the rest is replay.
+    assert fresh[2] == fresh[0] == totals[0], booked
