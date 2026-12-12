@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import functools
 import hashlib
 import json
 import logging
@@ -80,7 +81,22 @@ _OAUTH_TOKEN_KEYS = (
 _EXPIRY_KEYS = ("expires_at", "expiresAt", "expiry", "expires")
 
 
-def _urlopen(request: urllib_request.Request, *, timeout: float) -> Any:
+class _RefuseRedirect(urllib_request.HTTPRedirectHandler):
+    """Fail a redirect instead of following it.
+
+    urllib re-sends every non-content header, ``Authorization`` included, to
+    the redirect target, so a bearer checked against one origin would reach
+    whatever origin that one redirects to. Returning None makes urllib raise
+    the redirect as an ``HTTPError`` (an ``OSError``).
+    """
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _urlopen(
+    request: urllib_request.Request, *, timeout: float, follow_redirects: bool = True
+) -> Any:
     """Open a GitHub request with Headroom's configured corporate trust roots.
 
     Every GitHub call in this module bottoms out here, so this is also the
@@ -96,6 +112,11 @@ def _urlopen(request: urllib_request.Request, *, timeout: float) -> Any:
         urlparse(request.full_url).hostname or request.full_url,
     )
     context = proxy_ssl_context.build_urlopen_context()
+    if not follow_redirects:
+        handlers: list[Any] = [_RefuseRedirect()]
+        if context is not None:
+            handlers.append(urllib_request.HTTPSHandler(context=context))
+        return urllib_request.build_opener(*handlers).open(request, timeout=timeout)
     if context is not None:
         return urllib_request.urlopen(request, timeout=timeout, context=context)
     return urllib_request.urlopen(request, timeout=timeout)
@@ -1028,21 +1049,80 @@ def resolve_copilot_integration_id(client_value: str | None = None) -> str:
     return _DEFAULT_COPILOT_INTEGRATION_ID
 
 
+def _vscode_extension_roots() -> tuple[Path, ...]:
+    home = Path.home()
+    return tuple(
+        home / name / "extensions" for name in (".vscode", ".vscode-insiders", ".vscode-server")
+    )
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
+@functools.lru_cache(maxsize=1)
+def _installed_copilot_chat_identity() -> dict[str, str]:
+    """Identity headers of the newest installed VS Code Copilot Chat extension.
+
+    Headroom's Copilot token is minted for the Copilot Chat integration
+    (``vscode-chat``), so when a client sends no identity of its own (the
+    Copilot CLI in BYOK mode) the honest default is the Chat extension actually
+    installed here, not a version string frozen into this file. Editor-Version
+    is the extension's declared minimum VS Code (``engines.vscode``), an editor
+    version the extension itself vouches for, rather than a guessed one.
+    Empty when no extension is installed. Cached for the process: restart the
+    proxy to pick up an extension update.
+    """
+    best: tuple[tuple[int, ...], dict[str, Any]] | None = None
+    for root in _vscode_extension_roots():
+        for manifest in root.glob("github.copilot-chat-*/package.json"):
+            try:
+                package = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            version = package.get("version") if isinstance(package, dict) else None
+            if not isinstance(version, str) or not _version_key(version):
+                continue
+            if best is None or _version_key(version) > best[0]:
+                best = (_version_key(version), package)
+    if best is None:
+        return {}
+    package = best[1]
+    version = package["version"]
+    identity = {
+        "User-Agent": f"GitHubCopilotChat/{version}",
+        "Editor-Plugin-Version": f"copilot-chat/{version}",
+    }
+    engines = package.get("engines")
+    editor = engines.get("vscode") if isinstance(engines, dict) else None
+    editor_version = re.search(r"\d+\.\d+\.\d+", editor) if isinstance(editor, str) else None
+    if editor_version is not None:
+        identity["Editor-Version"] = f"vscode/{editor_version.group(0)}"
+    return identity
+
+
 def _copilot_chat_header_defaults(integration_id: str | None = None) -> dict[str, str]:
-    return {
-        "User-Agent": os.environ.get("GITHUB_COPILOT_USER_AGENT", _DEFAULT_USER_AGENT).strip()
-        or _DEFAULT_USER_AGENT,
-        "Editor-Version": os.environ.get(
-            "GITHUB_COPILOT_EDITOR_VERSION", _DEFAULT_EDITOR_VERSION
-        ).strip()
-        or _DEFAULT_EDITOR_VERSION,
-        "Editor-Plugin-Version": os.environ.get(
+    """Copilot identity headers for a request whose client sent none.
+
+    Precedence per header: the operator's ``GITHUB_COPILOT_*`` override, then
+    the installed Copilot Chat extension, then the built-in fallback.
+    """
+    installed = _installed_copilot_chat_identity()
+    fallbacks = (
+        ("User-Agent", "GITHUB_COPILOT_USER_AGENT", _DEFAULT_USER_AGENT),
+        ("Editor-Version", "GITHUB_COPILOT_EDITOR_VERSION", _DEFAULT_EDITOR_VERSION),
+        (
+            "Editor-Plugin-Version",
             "GITHUB_COPILOT_EDITOR_PLUGIN_VERSION",
             _DEFAULT_EDITOR_PLUGIN_VERSION,
-        ).strip()
-        or _DEFAULT_EDITOR_PLUGIN_VERSION,
-        "Copilot-Integration-Id": integration_id or resolve_copilot_integration_id(),
+        ),
+    )
+    headers = {
+        name: os.environ.get(env_var, "").strip() or installed.get(name) or default
+        for name, env_var, default in fallbacks
     }
+    headers["Copilot-Integration-Id"] = integration_id or resolve_copilot_integration_id()
+    return headers
 
 
 def _overwrite_header(headers: dict[str, str], name: str, value: str) -> None:
@@ -1520,6 +1600,43 @@ def _fetch_copilot_user_info(token: str) -> dict[str, Any] | None:
         return None
 
     return payload if isinstance(payload, dict) else None
+
+
+def fetch_copilot_models(api_url: str, token: str) -> list[dict[str, Any]] | None:
+    """Return Copilot's ``/models`` ``data`` list, or None when unavailable.
+
+    A metadata call (not billed). Each entry carries ``supported_endpoints``,
+    which decides the wire a model must be spoken on.
+    """
+    url = api_url.rstrip("/") + "/models"
+    token = token.strip()
+    # Both checks, as on the auth path: a Copilot API host, and a trusted
+    # scheme/port for it. The origin check alone accepts any https host on 443.
+    if not token or not is_copilot_api_url(url) or not _is_trusted_copilot_origin(url):
+        return None
+    guard_egress("GitHub Copilot model listing", urlparse(url).hostname)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        **_copilot_chat_header_defaults(),
+    }
+    request = urllib_request.Request(url, headers=headers, method="GET")
+    try:
+        # The origin check above covers this URL only; refuse redirects so the
+        # bearer never follows one to an origin nobody checked.
+        with _urlopen(request, timeout=10.0, follow_redirects=False) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.info(
+            "Unable to list Copilot models from %s (%s); using the per-family wire rule",
+            url,
+            exc,
+        )
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return None
+    return [entry for entry in data if isinstance(entry, dict)]
 
 
 class CopilotTokenProvider:

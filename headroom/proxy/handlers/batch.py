@@ -22,6 +22,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     extract_tags,
     invalid_request_body_message,
+    refuse_if_over_budget,
 )
 from headroom.proxy.outcome import RequestOutcome
 
@@ -64,6 +65,7 @@ class BatchHandlerMixin:
         from headroom.utils import extract_user_query
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Check request body size
@@ -855,6 +857,7 @@ class BatchHandlerMixin:
         from headroom.proxy.helpers import _read_request_json
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Parse request
