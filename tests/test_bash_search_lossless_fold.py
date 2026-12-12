@@ -295,6 +295,43 @@ def test_text_block_starting_on_a_row_after_unterminated_block_stays_whole(ccr_e
     assert [block["text"] for block in out] == [first, second]
 
 
+_tomcat_rows = TOMCAT_LOG.split("\n")
+
+
+@pytest.mark.parametrize("send", [_openai, _anthropic, _openai_text_blocks])
+@pytest.mark.parametrize(
+    "command, output",
+    [
+        # Context rows after match 19 that are neither log rows nor stack frames.
+        pytest.param(
+            "grep -A1 INFO logs/catalina.out",
+            "\n".join(
+                [
+                    *_tomcat_rows[:19],
+                    "java.lang.IllegalStateException: unexpected state",
+                    "request handled by worker 7",
+                    *_tomcat_rows[19:],
+                ]
+            ),
+            id="after-context",
+        ),
+        # A stack frame printed as context before the first match.
+        pytest.param(
+            "grep -B1 INFO logs/catalina.out",
+            "\n".join([JAVA_FRAME, *_tomcat_rows]),
+            id="before-context",
+        ),
+    ],
+)
+def test_timestamped_search_with_context_rows_stays_whole_without_ccr(
+    send, command, output, tokenizer
+):
+    config = ContentRouterConfig(ccr_enabled=False, ccr_inject_marker=False)
+    out, transforms = send(command, output, tokenizer, config)
+    assert "router:bash:search_verbatim" in transforms
+    assert out == output
+
+
 def test_lossless_mode_still_folds_repeated_timestamped_matches(tokenizer):
     # Lossless mode has no markers either, but it never compresses lossily,
     # so its reversible run fold must still get the chance to shrink repeats.

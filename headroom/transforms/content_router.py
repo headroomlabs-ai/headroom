@@ -8404,13 +8404,17 @@ class ContentRouter(Transform):
             for line in (raw.rstrip("\r") for raw in content.split("\n")[:100])
             if line.strip() and line != "--"
         ]
-        stamped = [bool(_TIMESTAMP_ROW_RE.match(line)) for line in rows]
-        # A log record may carry continuation rows, such as a Java stack frame.
-        return (
-            sum(stamped) >= 2
-            and stamped[0]
-            and all(s or _LOG_CONTINUATION_RE.match(line) for s, line in zip(stamped, rows))
+        stamped = sum(1 for line in rows if _TIMESTAMP_ROW_RE.match(line))
+        # A log record may carry continuation rows, such as a Java stack frame,
+        # and `grep -A/-B/-C` prints arbitrary context rows around the matches.
+        # A fragment may also start or end mid-row. Allow such rows as long as
+        # they do not outnumber the log rows.
+        other = sum(
+            1
+            for line in rows
+            if not _TIMESTAMP_ROW_RE.match(line) and not _LOG_CONTINUATION_RE.match(line)
         )
+        return stamped >= 2 and other * 2 <= len(rows)
 
     def _content_cache_key(
         self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
@@ -9160,19 +9164,11 @@ class ContentRouter(Transform):
                         )
                         if search_guard and not search_verbatim:
                             # Other blocks broke the whole-result check, so judge
-                            # each block alone. A block after an unterminated one
-                            # may start with the tail of that row, so it also
-                            # qualifies without its first line.
-                            prev = "\n"
+                            # each block alone.
                             for b in texts:
-                                text = b["text"]
                                 search_block_verbatim[id(b)] = self._bash_search_rows_verbatim(
-                                    text
-                                ) or (
-                                    not prev.endswith("\n")
-                                    and self._bash_search_rows_verbatim(text.partition("\n")[2])
+                                    b["text"]
                                 )
-                                prev = text or prev
                     if search_verbatim or search_block_verbatim.get(id(block), False):
                         new_blocks.append(block)
                         transforms_applied.append("router:bash:search_verbatim")
