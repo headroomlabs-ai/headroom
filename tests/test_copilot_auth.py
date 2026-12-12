@@ -1175,7 +1175,7 @@ def test_is_copilot_api_url_trusts_configured_enterprise_api_url(
     assert not copilot_auth.is_copilot_api_url("https://copilot-api.other.example.com/v1/responses")
 
 
-def test_build_copilot_upstream_url_strips_v1_only_for_copilot_hosts() -> None:
+def test_build_copilot_upstream_url_strips_v1_for_bare_copilot_hosts() -> None:
     assert (
         copilot_auth.build_copilot_upstream_url(
             "https://api.githubcopilot.com",
@@ -1190,6 +1190,70 @@ def test_build_copilot_upstream_url_strips_v1_only_for_copilot_hosts() -> None:
         )
         == "https://api.openai.com/v1/chat/completions"
     )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "path", "expected"),
+    [
+        (
+            "https://open.bigmodel.cn/api/paas/v4",
+            "/v1/chat/completions",
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        ),
+        (
+            "https://open.bigmodel.cn/api/paas/v4/",
+            "v1/chat/completions",
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        ),
+        ("https://example.com/v1", "/v1/responses", "https://example.com/v1/responses"),
+        ("https://example.com/api/v12", "/v1/models", "https://example.com/api/v12/models"),
+        ("https://example.com/v4", "/models", "https://example.com/v4/models"),
+        ("https://example.com/v4", "/v10/models", "https://example.com/v4/v10/models"),
+        ("https://example.com/v4", "/v1", "https://example.com/v4/v1"),
+    ],
+)
+def test_build_copilot_upstream_url_with_versioned_base(
+    base_url: str, path: str, expected: str
+) -> None:
+    assert copilot_auth.build_copilot_upstream_url(base_url, path) == expected
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.deepseek.com",
+        "https://example.com/api",
+        "https://example.com/api/preview4",
+        "https://example.com/api/v4beta",
+        "https://example.com/api/v4/tenant",
+        "https://v4",
+    ],
+)
+def test_build_copilot_upstream_url_preserves_v1_for_unversioned_base(base_url: str) -> None:
+    assert (
+        copilot_auth.build_copilot_upstream_url(base_url, "/v1/chat/completions")
+        == f"{base_url}/v1/chat/completions"
+    )
+
+
+@pytest.mark.parametrize(
+    ("env_var", "base_url", "path"),
+    [
+        ("GITHUB_COPILOT_API_URL", "https://chat.example.test/api/v4", "/v1/messages"),
+        (
+            "GITHUB_COPILOT_PROXY_URL",
+            "https://inline.example.test/api/v12",
+            "/v1/engines/model/completions",
+        ),
+    ],
+)
+def test_build_copilot_upstream_url_keeps_native_paths_on_versioned_copilot_override(
+    monkeypatch: pytest.MonkeyPatch, env_var: str, base_url: str, path: str
+) -> None:
+    # A Copilot override that ends in /vN is still Copilot: its native paths
+    # must not lose /v1 to the generic versioned-base rule.
+    monkeypatch.setenv(env_var, base_url)
+    assert copilot_auth.build_copilot_upstream_url(base_url, path) == f"{base_url}{path}"
 
 
 def test_build_copilot_upstream_url_preserves_v1_messages_for_copilot() -> None:
@@ -1553,6 +1617,148 @@ def test_apply_copilot_api_auth_preserves_existing_headers_case_insensitively(
     assert "Editor-Version" not in headers
     assert "Editor-Plugin-Version" not in headers
     assert "Copilot-Integration-Id" not in headers
+
+
+def _install_copilot_chat(root: Path, version: str, engine: str) -> None:
+    ext = root / f"github.copilot-chat-{version}"
+    ext.mkdir(parents=True)
+    (ext / "package.json").write_text(
+        json.dumps({"name": "copilot-chat", "version": version, "engines": {"vscode": engine}})
+    )
+
+
+def test_apply_copilot_api_auth_identity_defaults_follow_installed_copilot_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A client that sends no identity (Copilot CLI in BYOK mode) gets the newest
+    installed Copilot Chat's identity, not Headroom's frozen copilot-chat/0.35.0;
+    an operator override still wins per header."""
+
+    async def fake_get_api_token(
+        *, integration_id: str | None = None
+    ) -> copilot_auth.CopilotAPIToken:
+        return copilot_auth.CopilotAPIToken(token="copilot-session", expires_at=time.time() + 3600)
+
+    monkeypatch.setattr(
+        copilot_auth.get_copilot_token_provider(), "get_api_token", fake_get_api_token
+    )
+    stable, insiders = tmp_path / "stable", tmp_path / "insiders"
+    _install_copilot_chat(stable, "0.39.2", "^1.110.0")
+    _install_copilot_chat(insiders, "0.41.0", "^1.112.0")
+    monkeypatch.setattr(copilot_auth, "_vscode_extension_roots", lambda: (stable, insiders))
+    monkeypatch.delenv("GITHUB_COPILOT_EDITOR_VERSION", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", raising=False)
+    monkeypatch.setenv("GITHUB_COPILOT_USER_AGENT", "operator-agent")
+
+    headers = asyncio.run(
+        copilot_auth.apply_copilot_api_auth(
+            {}, url="https://api.githubcopilot.com/v1/chat/completions"
+        )
+    )
+
+    assert headers["Editor-Plugin-Version"] == "copilot-chat/0.41.0"
+    assert headers["Editor-Version"] == "vscode/1.112.0"
+    assert headers["User-Agent"] == "operator-agent"
+    assert headers["Copilot-Integration-Id"] == "vscode-chat"
+
+
+def test_fetch_copilot_models_never_sends_token_to_untrusted_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_urlopen(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("must not dial an untrusted origin")
+
+    monkeypatch.setattr(copilot_auth, "_urlopen", fail_urlopen)
+    monkeypatch.delenv("GITHUB_COPILOT_API_URL", raising=False)
+
+    assert copilot_auth.fetch_copilot_models("http://api.githubcopilot.com:8080", "tid") is None
+
+
+def test_fetch_copilot_models_refuses_a_non_copilot_https_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_urlopen(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("must not dial a non-Copilot host")
+
+    monkeypatch.setattr(copilot_auth, "_urlopen", fail_urlopen)
+    monkeypatch.delenv("GITHUB_COPILOT_API_URL", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_PROXY_URL", raising=False)
+
+    assert copilot_auth.fetch_copilot_models("https://models.example.com", "tid") is None
+
+
+def test_fetch_copilot_models_returns_entries_from_trusted_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"data": [{"id": "gpt-6.1-sol", "supported_endpoints": ["/responses"]}, "junk"]}
+    seen: list[str] = []
+
+    class _Response:
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(body).encode()
+
+    def fake_urlopen(
+        request: object, *, timeout: float, follow_redirects: bool = True
+    ) -> _Response:
+        assert follow_redirects is False
+        seen.append(request.full_url)  # type: ignore[attr-defined]
+        return _Response()
+
+    monkeypatch.setattr(copilot_auth, "_urlopen", fake_urlopen)
+
+    models = copilot_auth.fetch_copilot_models("https://api.business.githubcopilot.com/", "tid")
+
+    assert models == [{"id": "gpt-6.1-sol", "supported_endpoints": ["/responses"]}]
+    assert seen == ["https://api.business.githubcopilot.com/models"]
+
+
+def test_urlopen_without_redirects_never_forwards_the_bearer() -> None:
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    reached: list[str | None] = []
+
+    class _Target(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            reached.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    target = HTTPServer(("127.0.0.1", 0), _Target)
+
+    class _Redirector(_Target):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/models")
+            self.end_headers()
+
+    redirector = HTTPServer(("127.0.0.1", 0), _Redirector)
+    for server in (target, redirector):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{redirector.server_port}/models",
+            headers={"Authorization": "Bearer tid"},
+        )
+        with pytest.raises(urllib.error.HTTPError):
+            copilot_auth._urlopen(request, timeout=5.0, follow_redirects=False)
+    finally:
+        for server in (target, redirector):
+            server.shutdown()
+            server.server_close()
+
+    assert reached == []
 
 
 def test_token_provider_reuses_oauth_token_without_exchange(
