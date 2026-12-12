@@ -21,18 +21,14 @@ from headroom.transforms.lossless_compaction import search_unheading
 
 
 def _grep_block() -> str:
-    # Repeated path prefixes → search_heading folds byte-exact (word count flat).
+    # Repeated path prefixes on short rows → search_heading folds byte-exact to
+    # well under half the size (word count flat), so the fold ships on its own.
     paths = [
         "src/services/wallet/overdraft/automated_overdraft_initiation.py",
         "src/services/wallet/overdraft/capacity_limits.py",
     ]
     return (
-        "\n".join(
-            f"{p}:{ln}:    result = compute_overdraft_capacity(business_id, amount)"
-            for p in paths
-            for ln in range(1, 40)
-        )
-        + "\n"
+        "\n".join(f"{p}:{ln}:    result = compute(x)" for p in paths for ln in range(1, 40)) + "\n"
     )
 
 

@@ -3174,3 +3174,171 @@ def test_embedded_json_mixed_tool_output_preserves_every_record(
             assert recovered == rows
         else:
             assert output == content
+
+
+_WEAK_FOLD_HTML = (
+    "<!DOCTYPE html>\n<html><head><title>Release guide</title></head><body>\n"
+    + "\n".join(
+        f'<li><a href="/docs/section-{i}" class="nav-link nav-item-{i}">Section {i}</a></li>'
+        for i in range(40)
+    )
+    + "\n"
+    + '<div class="spacer"></div>\n' * 4
+    + "<article><h1>Release guide</h1>\n"
+    + "\n".join(
+        f"<p>Paragraph {i} explains how the release pipeline handles stage {i}.</p>"
+        for i in range(12)
+    )
+    + "\n</article></body></html>\n"
+)
+
+
+def test_unmarked_html_extraction_does_not_displace_the_fold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A weak lossless fold competes with the lossy compressor in STAGE 0.
+
+    An unmarked HTML extraction is smaller, but tool output rejects it with
+    markers on (#1307); winning on tokens alone lost the fold too.
+    """
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    extractor, seen = _stub_html_extractor("Release guide. Stages one to twelve.")
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+    folded, label = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+    assert label is not None and len(folded) > len(_WEAK_FOLD_HTML) / 2
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "render_page", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _WEAK_FOLD_HTML}],
+        },
+    ]
+    result = router.apply(
+        messages,
+        _ChurnTokenizer(),
+        compress_user_messages=True,
+        protect_recent=0,
+        protect_analysis_context=False,
+    )
+
+    assert seen, "extractor never ran: routing did not reach the HTML strategy"
+    assert result.messages[1]["content"][0]["content"] == folded
+
+
+def test_ungated_compress_keeps_the_smaller_html_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fold-over-unmarked rule is for gated tool output only.
+
+    System-prompt compaction calls ``compress()`` without the tool-output
+    gate, so the smaller extraction still wins there.
+    """
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    prose = "Release guide. Stages one to twelve."
+    extractor, _ = _stub_html_extractor(prose)
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+
+    assert router.compress(_WEAK_FOLD_HTML).compressed == prose
+
+
+def _weak_fold_router(monkeypatch: pytest.MonkeyPatch) -> tuple[ContentRouter, str, list[str]]:
+    """A router whose HTML extraction beats the weak fold of ``_WEAK_FOLD_HTML``."""
+    router = ContentRouter(ContentRouterConfig())
+    monkeypatch.setattr(
+        content_router_module,
+        "_detect_content",
+        lambda content: DetectionResult(ContentType.HTML, 1.0, {}),
+    )
+    prose = "Release guide. Stages one to twelve."
+    extractor, seen = _stub_html_extractor(prose)
+    monkeypatch.setattr(router, "_get_html_extractor", lambda: extractor)
+    return router, prose, seen
+
+
+def test_legacy_function_html_result_is_gated_like_a_tool_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A string-form legacy function result is tool output: no unmarked extraction."""
+    router, prose, seen = _weak_fold_router(monkeypatch)
+    folded, _ = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+
+    result = router.apply(
+        [{"role": "function", "name": "render_page", "content": _WEAK_FOLD_HTML}],
+        _ChurnTokenizer(),
+        protect_recent=0,
+        protect_analysis_context=False,
+    )
+
+    assert seen, "extractor never ran: routing did not reach the HTML strategy"
+    assert result.messages[0]["content"] in (_WEAK_FOLD_HTML, folded)
+
+
+@pytest.mark.parametrize(
+    ("deadline_ms", "results"),
+    [("20000", 1), ("0", 1), ("20000", 2)],
+    ids=["watchdog-thread", "inline", "thread-pool"],
+)
+def test_string_tool_results_are_gated_in_every_compress_worker(
+    monkeypatch: pytest.MonkeyPatch, deadline_ms: str, results: int
+) -> None:
+    """The gate reaches compress() however the string path runs it.
+
+    One cache miss runs on a watchdog thread (or inline without a deadline);
+    several run on a thread pool. Each copies the request context separately,
+    and STAGE 0 must see the gate there to keep the fold over the extraction.
+    """
+    monkeypatch.setenv("HEADROOM_COMPRESSION_DEADLINE_MS", deadline_ms)
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    router, _, _ = _weak_fold_router(monkeypatch)
+    calls: list[tuple[bool, list[str]]] = []
+    compress = router.compress
+
+    def recording_compress(*args: object, **kwargs: object) -> RouterCompressionResult:
+        result = compress(*args, **kwargs)  # type: ignore[arg-type]
+        calls.append((content_router_module._REVERSIBILITY_GATED.get(), result.strategy_chain))
+        return result
+
+    monkeypatch.setattr(router, "compress", recording_compress)
+    messages = [
+        {"role": "tool", "tool_call_id": f"call_{n}", "content": f"{_WEAK_FOLD_HTML}<!-- {n} -->\n"}
+        for n in range(results)
+    ]
+
+    router.apply(messages, _ChurnTokenizer(), protect_recent=0, protect_analysis_context=False)
+
+    assert calls == [(True, ["lossless_log"])] * results
+
+
+def test_legacy_function_result_does_not_replay_an_ungated_cache_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ungated extraction of the same bytes is cached; the function result stays gated."""
+    router, prose, _ = _weak_fold_router(monkeypatch)
+    folded, _ = router._lossless_first(_WEAK_FOLD_HTML, CompressionStrategy.HTML)
+    kwargs = {"protect_recent": 0, "protect_analysis_context": False}
+
+    warm = router.apply(
+        [{"role": "assistant", "content": _WEAK_FOLD_HTML}], _ChurnTokenizer(), **kwargs
+    )
+    assert warm.messages[0]["content"] == prose  # the ungated entry is cached
+
+    result = router.apply(
+        [{"role": "function", "name": "render_page", "content": _WEAK_FOLD_HTML}],
+        _ChurnTokenizer(),
+        **kwargs,
+    )
+    assert result.messages[0]["content"] in (_WEAK_FOLD_HTML, folded)
