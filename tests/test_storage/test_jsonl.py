@@ -65,6 +65,39 @@ def _ids(metrics: list[RequestMetrics]) -> list[str]:
     return [m.request_id for m in metrics]
 
 
+@pytest.mark.windows_newline
+@pytest.mark.parametrize("tail", ["complete", "partial", "terminated", "legacy_crlf"])
+def test_jsonl_append_after_reopening_preserves_record_boundaries(
+    tail: str, tmp_path: Path
+) -> None:
+    path = tmp_path / "metrics.jsonl"
+    timestamp = datetime(2026, 4, 23, tzinfo=timezone.utc)
+    with JSONLStorage(str(path)) as storage:
+        storage.save(_metrics("existing", timestamp))
+
+    original = path.read_bytes()
+    if tail == "complete":
+        original = original.rstrip(b"\r\n")
+    elif tail == "partial":
+        original += b'{"id":"interrupted'
+    elif tail == "legacy_crlf":
+        original = original.rstrip(b"\r\n") + b"\r\n"
+    path.write_bytes(original)
+
+    with JSONLStorage(str(path)) as storage:
+        storage.save(_metrics("next", timestamp + timedelta(seconds=1)))
+
+    with JSONLStorage(str(path)) as reopened:
+        assert _ids(reopened.query()) == ["next", "existing"]
+        assert reopened.count() == 2
+
+    raw = path.read_bytes()
+    assert raw.startswith(original)
+    assert raw.endswith(b"\n")
+    assert not raw.endswith(b"\r\n")
+    assert all(raw.splitlines())
+
+
 @pytest.mark.parametrize("method", ["query", "count", "get_summary_stats"])
 def test_jsonl_aware_time_bounds_are_inclusive(method: str, tmp_path: Path) -> None:
     """Aware bounds preserve their UTC instant and include the exact boundary."""
