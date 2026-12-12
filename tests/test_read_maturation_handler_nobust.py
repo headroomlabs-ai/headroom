@@ -237,12 +237,16 @@ def _drive_session(
     convo=_convo,
     cache_hits: bool = True,
     tools: list[dict] | None = None,
+    totals_out: list[int] | None = None,
 ) -> list[list[dict]]:
     """Drive ``n_turns`` cumulative turns of ``convo`` through the real handler
     with a mocked upstream; return the forwarded message arrays per turn. When
     ``saved_out`` is given, each turn's emitted ``x-headroom-tokens-saved`` is
     appended to it. The upstream caches up to the handler's breakpoint, or
-    reports no cache at all when ``cache_hits`` is False."""
+    reports no cache at all when ``cache_hits`` is False. When ``totals_out`` is
+    given, the funnel's running ``tokens_saved_total`` is appended after each
+    turn, and ``fresh_out`` likewise gets its running new-input
+    (``new_input_saved_tokens_total``) figure."""
     app = create_app(config)
     forwarded: list[list[dict]] = []
     with TestClient(app) as client:
@@ -299,8 +303,10 @@ def _drive_session(
                 assert r.status_code == 200, f"turn {n}: {r.text[:300]}"
                 if saved_out is not None:
                     saved_out.append(int(r.headers.get("x-headroom-tokens-saved", 0)))
+                if totals_out is not None:
+                    totals_out.append(int(proxy.metrics.tokens_saved_total))
                 if fresh_out is not None:
-                    fresh_out.append(proxy.metrics.new_input_saved_tokens_total)
+                    fresh_out.append(int(proxy.metrics.new_input_saved_tokens_total))
         finally:
             proxy._retry_request = original_retry
     return forwarded
@@ -636,3 +642,322 @@ def test_a_replayed_marker_counts_every_turn_but_is_new_input_once(monkeypatch):
     assert fresh[-1] - fresh[first] < saved[first] * 0.2, (
         f"replay turns were booked as compression of new input again: {fresh}"
     )
+
+
+READ2_ID = "toolu_r2"
+BIG2 = BIG.replace("def f_", "def g_")
+
+
+def _two_reads_convo(nquiet: int) -> list[dict]:
+    """Read of /x/foo.py, then on the next turn a Read of /x/bar.py, then
+    ``nquiet`` quiet turns. The two Reads quiesce, and so mature, on
+    consecutive requests."""
+
+    def read(tid: str, path: str, content: str, tail: bool) -> list[dict]:
+        tr: dict = {"type": "tool_result", "tool_use_id": tid, "content": content}
+        if tail:
+            tr["cache_control"] = {"type": "ephemeral"}
+        return [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": tid, "name": "Read", "input": {"file_path": path}}
+                ],
+            },
+            {"role": "user", "content": [tr]},
+        ]
+
+    msgs: list[dict] = [{"role": "user", "content": [{"type": "text", "text": "Read both files"}]}]
+    msgs += read(READ_ID, "/x/foo.py", BIG, tail=(nquiet == 0))
+    if nquiet >= 1:
+        msgs += read(READ2_ID, "/x/bar.py", BIG2, tail=(nquiet == 1))
+    for i in range(2, nquiet + 1):
+        msgs += _quiet_pair(i, tail=(i == nquiet))
+    return msgs
+
+
+def _matured_turn(forwarded: list[list[dict]], tool_use_id: str) -> int | None:
+    for turn, msgs in enumerate(forwarded):
+        for m in msgs:
+            for b in m.get("content") or []:
+                if (
+                    isinstance(b, dict)
+                    and b.get("type") == "tool_result"
+                    and b.get("tool_use_id") == tool_use_id
+                    and "Retrieve original: hash=" in str(b.get("content"))
+                ):
+                    return turn
+    return None
+
+
+def test_consecutive_maturations_each_reach_the_running_total(monkeypatch):
+    """Two Reads maturing on consecutive requests are each new input once.
+
+    The second request replays the first Read's marker and matures the second
+    Read; only the second Read is new input there, and replay turns after both
+    add about nothing (#5069 follow-up). Asserted on the funnel's real running
+    totals, with optimization on and no outcome spy.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=True,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=6,
+        session_id="consecutive-maturation-1",
+        saved_out=saved,
+        convo=_two_reads_convo,
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    # Request totals are each request's own saving.
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
+    first = _matured_turn(forwarded, READ_ID)
+    second = _matured_turn(forwarded, READ2_ID)
+    assert first is not None and second is not None, (first, second, saved)
+    assert second == first + 1, f"setup: Reads must mature back to back ({first}, {second})"
+
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
+    assert booked[first] > 0, f"first maturation booked nothing: {booked}"
+    # The two Reads are the same size, so each maturation books about as much.
+    assert booked[second] > booked[first] * 0.5, (
+        f"second maturation lost from the running total: booked per turn {booked}, "
+        f"emitted per request {saved}"
+    )
+    # Each removal still books once: replay turns after both add ~nothing.
+    assert max(booked[second + 1 :], default=0) < booked[first] * 0.2, booked
+
+
+@pytest.mark.parametrize("cache_hits", [True, False])
+def test_resending_the_first_request_does_not_re_book_a_matured_read(monkeypatch, cache_hits):
+    """A Read that matures on a conversation's first request books once.
+
+    A client can arrive with a transcript whose Read is already quiet, so it
+    matures right away. An exact resend has no parent turn either, so it is
+    measured from zero again. It still removes the Read on the wire, so its
+    request total is that removal, but the Read was already credited as new
+    input and is priced as replay. The turn that extends the transcript is
+    measured from the full total.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=3,
+        session_id=f"first-turn-resend-{cache_hits}",
+        saved_out=saved,
+        convo=lambda n: _convo(3 if n < 2 else 4),
+        cache_hits=cache_hits,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    assert _matured_turn(forwarded, READ_ID) == 0, "setup: the Read must mature at once"
+    assert _matured_turn(forwarded[1:], READ_ID) == 0, "setup: the resend must replay it"
+    assert saved[0] > 0 and totals[0] == saved[0], (saved, totals)
+    # Each request reports its actual wire removal, the replayed marker included.
+    assert min(saved[1:]) >= saved[0] * 0.8, f"a replay turn stopped counting the Read: {saved}"
+    assert [totals[0], totals[1] - totals[0], totals[2] - totals[1]] == saved, (saved, totals)
+    assert novel[0] == saved[0], (saved, novel)
+    assert novel[1] - novel[0] < saved[0] * 0.2, f"resend counted the Read as new: {novel}"
+    assert novel[2] == novel[1], f"the continuation counted the prefix as new: {novel}"
+
+
+def _bulk_then_read_convo(nquiet: int) -> list[dict]:
+    """``_convo`` behind a large JSON Bash output, so every turn's total
+    already holds more router compression than the Read is worth."""
+    rows = [{"id": i, "status": "ok", "service": "api", "region": "eu"} for i in range(900)]
+    bash = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_bulk", "name": "Bash", "input": {"command": "ls"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_bulk", "content": json.dumps(rows)}
+            ],
+        },
+    ]
+    msgs = _convo(nquiet)
+    return [msgs[0], *bash, *msgs[1:]]
+
+
+@pytest.mark.parametrize(
+    ("convo", "requests"),
+    [
+        # nothing else compressed: the Read matures on the third request
+        (_convo, [0, 1, 2, 2, 3]),
+        # the parent turn already holds more compression than the Read
+        (_bulk_then_read_convo, [0, 1, 2, 2, 3]),
+        # the parent turn already holds another matured Read
+        (_two_reads_convo, [0, 1, 2, 3, 3, 4]),
+    ],
+)
+def test_resending_a_later_turn_does_not_re_book_a_matured_read(monkeypatch, convo, requests):
+    """A resend of the turn that matured a Read books nothing.
+
+    The resend is measured from the turn before the maturation, whose total
+    does not hold the marker, although the removal was already booked. Nor
+    may the turn that then extends the transcript book it again.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+
+    config = ProxyConfig(
+        optimize=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=len(requests),
+        session_id=f"later-resend-{convo.__name__}",
+        saved_out=saved,
+        convo=lambda n: convo(requests[n]),
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    # The resend keeps its own request total; only the split says it is replay.
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
+    resend = next(i for i in range(1, len(requests)) if requests[i] == requests[i - 1])
+    matured = resend - 1
+    newest = READ2_ID if convo is _two_reads_convo else READ_ID
+    assert _matured_turn(forwarded, newest) == matured, ("setup", saved, totals)
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
+    assert booked[matured] > 0, f"the maturation booked nothing: {booked}"
+    if convo is _bulk_then_read_convo:
+        assert novel[matured - 1] > booked[matured], f"setup: parent holds too little: {totals}"
+    assert booked[resend:] == [0] * (len(requests) - resend), (
+        f"counted the Read as new again: {novel}"
+    )
+
+
+def test_a_matured_read_recovering_from_an_offset_is_not_new_input(monkeypatch):
+    """A credited Read stays credited while something else offsets it.
+
+    A turn hook adds a tool for one turn after the Read matured. That request
+    removes less on the wire, so it books less. The next request recovers the
+    difference in its total, but the Read was already new input once, so the
+    recovery is priced as replay.
+    """
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy import turn_hooks
+    from headroom.proxy.conversation_savings import reset_conversation_savings
+
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    reset_conversation_savings()
+    offset_turn = 3
+    added: list[int] = []
+
+    class _TemporaryTool:
+        name = "temporary-tool"
+        turn = 0
+
+        def on_request(self, ctx):
+            if self.turn == offset_turn:
+                tools = [
+                    *ctx.tools,
+                    {
+                        "name": "note",
+                        "description": "temporary note " * 1500,
+                        "input_schema": {"type": "object"},
+                    },
+                ]
+                added.append(ctx.count_tools(tools) - ctx.count_tools(ctx.tools))
+                ctx.tools = tools
+            self.turn += 1
+
+    monkeypatch.setattr(turn_hooks, "_hooks", [_TemporaryTool()])
+    config = ProxyConfig(
+        optimize=True,
+        # A warm optional model must not compress the Read before it matures.
+        disable_kompress=True,
+        read_maturation=True,
+        read_maturation_quiesce_turns=2,
+        mode="token",
+        cache_enabled=True,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+    )
+    saved: list[int] = []
+    totals: list[int] = []
+    novel: list[int] = []
+    forwarded = _drive_session(
+        config,
+        n_turns=6,
+        session_id="offset-recovery-1",
+        saved_out=saved,
+        cache_hits=False,
+        totals_out=totals,
+        fresh_out=novel,
+    )
+
+    matured = _first_matured_turn(forwarded)
+    assert matured == offset_turn - 1, ("setup", matured, saved)
+    # The Read is still a marker on the offset turn and after it.
+    assert all(_matured_turn([msgs], READ_ID) == 0 for msgs in forwarded[matured:])
+    full = saved[matured]
+    assert added and 0 < added[0] < full, ("setup: partial offset", added, full)
+    # Each request reports its own wire removal: less by exactly the added tool,
+    # then the whole Read again.
+    assert saved[matured:] == [full, full - added[0], full, full], saved
+    assert [b - a for a, b in zip([0, *totals], totals, strict=False)] == saved, totals
+    booked = [b - a for a, b in zip([0, *novel], novel, strict=False)]
+    assert booked[matured] == full, booked
+    assert booked[matured + 1 :] == [0, 0, 0], f"counted the Read as new again: {booked}"
