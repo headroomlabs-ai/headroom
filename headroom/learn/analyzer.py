@@ -1130,12 +1130,19 @@ def _max_output_tokens(model: str, wanted: int) -> int:
 
     Older models (gpt-4-turbo: 4096) reject a larger ``max_tokens``. A name
     LiteLLM does not list (an Azure deployment, a Bedrock profile) may be one
-    of them, so it gets the 4096 every model accepted before.
+    of them, so it gets the 4096 every model accepted before. ``provider/name``
+    borrows the entry for ``name`` only when that entry is the same provider's:
+    ``azure/chat-latest`` is a deployment alias, not OpenAI's ``chat-latest``.
     """
     pin_litellm_cost_map_local()
     import litellm
 
-    known = litellm.model_cost.get(model) or litellm.model_cost.get(model.split("/", 1)[-1])
+    known = litellm.model_cost.get(model)
+    provider, _, bare = model.partition("/")
+    if known is None and bare:
+        entry = litellm.model_cost.get(bare)
+        if entry and entry.get("litellm_provider") == provider:
+            known = entry
     cap = (known or {}).get("max_output_tokens")
     limit = cap if isinstance(cap, int) and cap > 0 else _UNLISTED_OUTPUT_LIMIT
     return min(wanted, limit)

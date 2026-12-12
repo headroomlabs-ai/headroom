@@ -1539,6 +1539,9 @@ class TestCallLlmRouting:
             ("claude-sonnet-5-5", 16_000),  # listed, room to think
             ("gpt-4-turbo", 4096),  # listed with a lower limit
             ("azure/team-turbo", 4096),  # a deployment name LiteLLM cannot know
+            ("anthropic/claude-sonnet-5-5", 16_000),  # same provider's listed model
+            # A deployment alias that collides with another provider's model name
+            ("azure/chat-latest", 4096),
         ],
     )
     def test_max_tokens_stays_within_the_models_output_limit(self, monkeypatch, model, max_tokens):
@@ -1552,8 +1555,9 @@ class TestCallLlmRouting:
 
         # The table, not whichever LiteLLM release is installed, decides the limits.
         table = {
-            "claude-sonnet-5-5": {"max_output_tokens": 64_000},
-            "gpt-4-turbo": {"max_output_tokens": 4096},
+            "claude-sonnet-5-5": {"max_output_tokens": 64_000, "litellm_provider": "anthropic"},
+            "gpt-4-turbo": {"max_output_tokens": 4096, "litellm_provider": "openai"},
+            "chat-latest": {"max_output_tokens": 16_384, "litellm_provider": "openai"},
         }
         monkeypatch.setattr(litellm, "model_cost", table)
         monkeypatch.setattr(litellm, "completion", completion)
