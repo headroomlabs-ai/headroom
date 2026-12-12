@@ -152,8 +152,8 @@ def test_all_extra_does_not_require_torch_on_macos_x86_64() -> None:
         )
 
 
-def test_proxy_extra_includes_orjson_for_litellm_backends() -> None:
-    """`headroom-ai[all]` must ship orjson for LiteLLM provider backends (GH #2056)."""
+def test_proxy_and_all_extras_exclude_unpatched_orjson() -> None:
+    """`[proxy]` and `[all]` must not pull unpatched orjson (PYSEC-2026-4403..4406)."""
 
     pyproject = tomllib.loads((ROOT / PYPROJECT_FILE).read_text(encoding="utf-8"))
     optional_deps = pyproject["project"]["optional-dependencies"]
@@ -170,8 +170,8 @@ def test_proxy_extra_includes_orjson_for_litellm_backends() -> None:
         environment,
     )
 
-    assert ORJSON_PACKAGE_NAME in selected_proxy_dependency_names
-    assert ORJSON_PACKAGE_NAME in selected_all_dependency_names
+    assert ORJSON_PACKAGE_NAME not in selected_proxy_dependency_names
+    assert ORJSON_PACKAGE_NAME not in selected_all_dependency_names
 
 
 def test_proxy_extra_includes_socks_support_for_websocket_proxy_discovery() -> None:

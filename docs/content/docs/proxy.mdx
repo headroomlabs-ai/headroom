@@ -136,6 +136,7 @@ HEADROOM_SAVINGS_PROFILE=agent-90 headroom proxy --port 8787
 | `--memory` | `false` | Enable persistent user memory and provider-appropriate memory tools. In `--mode cache`, automatic context injection is skipped only for Anthropic `/v1/messages` to preserve prefix stability; OpenAI chat/responses and Gemini append memory to the live-zone tail. Use `--mode token` for automatic memory context on the Anthropic path. |
 | `--memory-db-path` | `{cwd}/.headroom/memory.db` | Override the memory SQLite path |
 | `--no-memory-tools` | `false` | Disable automatic memory tool injection |
+| `--memory-tool-receipts` | `text` | Record proxy-run memory calls in the client stream (`text` or `off`). The calls are hidden from the client (GH #2195), so without a receipt a later turn cannot tell a save ran and saves again (GH #4888). |
 | `--no-memory-context` | `false` | Disable automatic memory context injection |
 | `--memory-top-k` | `10` | Number of memories to inject as context |
 | `--learn` | `false` | Enable live traffic learning; implies `--memory` |
@@ -381,6 +382,7 @@ Coding agents re-read the same files repeatedly; these control how stale reads a
 |---|---|---|
 | `--request-timeout-seconds` / `HEADROOM_REQUEST_TIMEOUT` | `300` | Upstream request timeout (seconds). |
 | `--connect-timeout-seconds` | `10` | Upstream connect timeout (seconds). |
+| `--upstream-watchdog-seconds` / `HEADROOM_UPSTREAM_WATCHDOG_SECONDS` | `60` | Deadline for a request to get onto an upstream connection (pool wait, connect, TLS, HTTP/2 stream slot). On expiry the request fails with `504` and the shared upstream client is replaced; open streams on the old one are left to finish. `0` disables. Waits for response headers and for each body chunk are also capped at the request's own timeouts plus 5s, since httpx does not bound httpcore's internal HTTP/2 waits. |
 | `--retry-max-attempts` | `3` | Upstream retries on transient failure. |
 | `--limit-concurrency` | `1000` | Concurrent connections before returning 503. |
 | `--rpm` / `--tpm` | `60` / unlimited | Requests- and tokens-per-minute rate limits (disable with `--no-rate-limit`). |
@@ -611,7 +613,7 @@ If `HEADROOM_KOMPRESS_ENDPOINT` is set, Kompress inference is offloaded over HTT
 <Callout type="warning" title="Loopback-only by default">
 This route is restricted to loopback callers and answers everyone else with **`404`**, not `403` — deliberately, so it stays invisible to external scanners. A gateway calling it from another host or pod therefore sees what looks like a missing route.
 
-Both the client IP and the inbound `Host:` header must name loopback. In container environments (Docker/Podman), requests forwarded from the container host gateway are also admitted under loopback `Host:` headers. To allow arbitrary remote callers, set `HEADROOM_COMPRESS_ALLOW_REMOTE=1`. `HEADROOM_PROXY_TOKEN` still applies if set. The same policy applies to [`POST /v1/usage`](#relaying-provider-usage-post-v1usage).
+Both the client IP and the inbound `Host:` header must name loopback. In container environments (Docker/Podman), requests from the container host gateway are also admitted under loopback `Host:` headers, but only when `HEADROOM_PROXY_TOKEN` is set or `HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1` declares a `127.0.0.1` publication (the shipped launchers set it). The gateway address alone can't tell the host from another container on the same bridge. To allow arbitrary remote callers, set `HEADROOM_COMPRESS_ALLOW_REMOTE=1`. `HEADROOM_PROXY_TOKEN` still applies if set. The same policy applies to [`POST /v1/usage`](#relaying-provider-usage-post-v1usage).
 </Callout>
 
 #### Message format
