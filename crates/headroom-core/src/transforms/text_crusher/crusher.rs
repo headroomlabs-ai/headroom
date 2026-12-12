@@ -123,7 +123,9 @@ impl TextCrusher {
         let ratio = target_ratio.unwrap_or(cfg.target_ratio).clamp(0.05, 1.0);
 
         let segments = split_segments(content);
-        if segments.len() < cfg.min_segments_for_crush {
+        // A fence inside a list item can close implicitly and indents relative
+        // to its marker, so no segment-level selection is safe for it.
+        if segments.len() < cfg.min_segments_for_crush || has_fence_in_list_item(content) {
             return Self::passthrough(content, segments.len());
         }
 
@@ -241,25 +243,274 @@ fn split_segments(text: &str) -> Vec<String> {
     }
 }
 
-/// ASCII path (unchanged): on newlines, and after `.`/`!`/`?` + whitespace.
+/// Leading indentation of `line` as (columns, bytes), expanding tabs to the
+/// next 4-column tab stop as CommonMark does.
+fn leading_indent(line: &str) -> (usize, usize) {
+    let mut cols = 0;
+    let mut bytes = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - cols % 4,
+            _ => break,
+        }
+        bytes += 1;
+    }
+    (cols, bytes)
+}
+
+/// True if `trimmed` is a valid Markdown ATX heading (`#`..`######` followed
+/// by whitespace or end-of-line), excluding GitHub issue references like `#123`.
+fn is_atx_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
+}
+
+/// If `line` starts a CommonMark list item (`- `, `* `, `+ `, or `1. ` / `1) `),
+/// return the content column where nested blocks (such as indented code fences)
+/// begin.
+fn list_item_content_indent(line: &str) -> Option<usize> {
+    let lead = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[lead..];
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        let after_marker = &rest[1..];
+        let ws = after_marker.bytes().take_while(|&b| b == b' ').count();
+        return Some(lead + 1 + ws);
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let after_digits = &rest[digits..];
+        if let Some(after_delim) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            let extra_ws = after_delim.bytes().take_while(|&b| b == b' ').count();
+            return Some(lead + digits + 2 + extra_ws);
+        }
+    }
+    None
+}
+
+/// If `line` is a valid top-level CommonMark backtick fence opener (at most 3
+/// columns of indentation, 3+ backticks, no backticks in the info string),
+/// return the backtick run length.
+fn opening_backtick_fence_len(line: &str) -> Option<usize> {
+    let (lead_cols, lead_bytes) = leading_indent(line);
+    if lead_cols > 3 {
+        return None;
+    }
+    let rest = &line[lead_bytes..];
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let info = &rest[ticks..];
+    if info.contains('`') {
+        return None;
+    }
+    Some(ticks)
+}
+
+/// True if `line` is a valid top-level CommonMark closing backtick fence for
+/// an open fence of length `open_len` (at most 3 columns of indentation, at
+/// least `open_len` backticks followed only by whitespace).
+fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
+    let (lead_cols, lead_bytes) = leading_indent(line);
+    if lead_cols > 3 {
+        return false;
+    }
+    let rest = &line[lead_bytes..];
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    ticks >= open_len && rest[ticks..].trim().is_empty()
+}
+
+/// True if a backtick or tilde fence may open inside a list item: on the
+/// marker line itself or on a line indented to the item's content column.
+/// Deliberately conservative; a false positive only skips compression.
+fn has_fence_in_list_item(text: &str) -> bool {
+    let is_fence = |s: &str| s.starts_with("```") || s.starts_with("~~~");
+    let mut list_indent = 0;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(content_col) = list_item_content_indent(line) {
+            list_indent = content_col;
+            if is_fence(line[content_col..].trim_start()) {
+                return true;
+            }
+            continue;
+        }
+        if leading_indent(line).0 < list_indent {
+            list_indent = 0;
+        }
+        if list_indent > 0 && is_fence(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip leading Markdown block-container prefixes (`>`, `-`, `*`, `+` + space)
+/// so nested list markers like `> 1.` or `- 1.` are recognized as start-of-item.
+fn strip_markdown_container_prefixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            s = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// True if `cur` ends with a non-terminal dot (a standalone numbered-list
+/// prefix like `1.`, `> 1.`, `- 1.` at the start of the segment, or a
+/// non-sentence-ending abbreviation like `e.g.`, `i.e.`, `Fig.`, `Dr.`).
+fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
+    let trimmed = cur.trim();
+    if !trimmed.ends_with('.') {
+        return false;
+    }
+    let last_word = trimmed.split_whitespace().last().unwrap_or("");
+    let stem = &last_word[..last_word.len() - 1];
+    if stem.is_empty() {
+        return true; // bare "." or "..."
+    }
+    // Numbered list item ONLY when `N.` is the sole token after legal Markdown
+    // container prefixes (never a sentence-ending year like "began in 2019.").
+    if stem.bytes().all(|b| b.is_ascii_digit()) {
+        let after_containers = strip_markdown_container_prefixes(trimmed);
+        return after_containers.split_whitespace().count() == 1;
+    }
+    let lower = stem.to_ascii_lowercase();
+    // Potentially terminal abbreviations ("etc.", "Inc.", "Ltd.") suppress split
+    // only when followed by a lowercase continuation (or, for "etc.", a balanced
+    // lowercase parenthetical continuation).
+    if matches!(lower.as_str(), "inc" | "ltd") {
+        return rest_after_ws
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_lowercase());
+    }
+    if lower == "etc" {
+        let mut it = rest_after_ws.chars();
+        return match it.next() {
+            Some(c) if c.is_lowercase() => true,
+            Some('(') => {
+                if !it.next().is_some_and(|c| c.is_lowercase()) {
+                    return false;
+                }
+                let mut depth = 0usize;
+                let mut close_byte = None;
+                for (bidx, ch) in rest_after_ws.char_indices() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close_byte = Some(bidx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(close) = close_byte {
+                    // After the parenthetical, an uppercase word starts a new
+                    // sentence ("Restart ...", "SSH into ...") unless it is an
+                    // ALL-CAPS conjunction continuing this one ("OR fall back").
+                    let after_paren = rest_after_ws[close + 1..].trim_start();
+                    let next_word = after_paren.split_whitespace().next().unwrap_or("");
+                    let starts_upper = next_word.chars().next().is_some_and(|c| c.is_uppercase());
+                    !starts_upper
+                        || matches!(
+                            next_word.trim_end_matches([',', ';', ':']),
+                            "OR" | "AND" | "NOR" | "BUT"
+                        )
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+    }
+    matches!(
+        lower.as_str(),
+        "e.g"
+            | "i.e"
+            | "vs"
+            | "fig"
+            | "dr"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "prof"
+            | "no"
+            | "vol"
+            | "ref"
+            | "approx"
+            | "st"
+    )
+}
+
+/// ASCII path: keeps top-level Markdown fenced code blocks (` ``` ... ``` `)
+/// atomic and verbatim so fences are never left unbalanced, and splits other
+/// lines on `.`/`!`/`?` + whitespace while guarding against abbreviations and
+/// numbered lists. Fences inside list items never reach this path for
+/// selection (see [`has_fence_in_list_item`]).
 fn split_segments_ascii(text: &str) -> Vec<String> {
     let mut segs = Vec::new();
+    let mut open_fence: Option<usize> = None; // backtick run length
+    let mut fence_buf: Vec<&str> = Vec::new();
+
     for line in text.split('\n') {
         let trimmed = line.trim();
+        if let Some(open_len) = open_fence {
+            fence_buf.push(line);
+            if is_closing_backtick_fence(line, open_len) {
+                segs.push(fence_buf.join("\n"));
+                fence_buf.clear();
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(ticks) = opening_backtick_fence_len(line) {
+            open_fence = Some(ticks);
+            fence_buf.clear();
+            fence_buf.push(line);
+            continue;
+        }
         if trimmed.is_empty() {
+            continue;
+        }
+        // Keep valid ATX Markdown headings and pipe table rows intact.
+        if is_atx_heading(trimmed) || (trimmed.starts_with('|') && trimmed.ends_with('|')) {
+            segs.push(trimmed.to_string());
             continue;
         }
         let mut cur = String::new();
         let mut prev_term = false;
-        for c in trimmed.chars() {
+        for (byte_idx, c) in trimmed.char_indices() {
             if prev_term && c.is_whitespace() {
-                let s = cur.trim();
-                if !s.is_empty() {
-                    segs.push(s.to_string());
+                let rest_after_ws = trimmed[byte_idx + c.len_utf8()..].trim_start();
+                if !ends_with_non_terminal_dot(&cur, rest_after_ws) {
+                    let s = cur.trim();
+                    if !s.is_empty() {
+                        segs.push(s.to_string());
+                    }
+                    cur.clear();
+                    prev_term = false;
+                    continue;
                 }
-                cur.clear();
-                prev_term = false;
-                continue;
             }
             cur.push(c);
             prev_term = matches!(c, '.' | '!' | '?');
@@ -268,6 +519,9 @@ fn split_segments_ascii(text: &str) -> Vec<String> {
         if !s.is_empty() {
             segs.push(s.to_string());
         }
+    }
+    if open_fence.is_some() {
+        segs.push(fence_buf.join("\n"));
     }
     segs
 }
@@ -668,5 +922,214 @@ mod tests {
         // ASCII content compresses identically regardless of the query script
         assert_eq!(with_ascii_q.total_segments, with_cjk_q.total_segments);
         assert!(with_cjk_q.compressed_tokens < with_cjk_q.original_tokens);
+    }
+
+    #[test]
+    fn markdown_code_fences_remain_balanced() {
+        let md = "\
+# Architecture Overview\n\n\
+The proxy inspects every tool output before forwarding. See e.g. the router module.\n\n\
+1. First step parses the request.\n\
+2. Second step routes each block.\n\
+3. Third step compresses payloads.\n\n\
+```python\n\
+def compress(block):\n\
+    if not block:\n\
+        return block\n\
+    return fold(block)\n\
+```\n\n\
+More prose about caching and latency targets. Another sentence about metrics.\n\
+Final sentence summarizing throughput and safety guarantees.\n";
+        let r = TextCrusher::default().compress(md, "compress fold", Some(0.4));
+        let fence_count = r
+            .compressed
+            .lines()
+            .filter(|l| l.trim().starts_with("```"))
+            .count();
+        assert_eq!(fence_count % 2, 0, "unbalanced fences:\n{}", r.compressed);
+        // Abbreviations and numbered lists must not split into broken stubs.
+        let segs = split_segments_ascii("See e.g. the router. 1. First step works.");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], "See e.g. the router.");
+        assert_eq!(segs[1], "1. First step works.");
+
+        // Sentence-ending years and terminal `etc.` must still split sentences.
+        let years = split_segments_ascii("The rollout began in 2019. The migration ended in 2020. Tools like grep, sed, etc. Next sentence starts here.");
+        assert_eq!(years.len(), 4);
+
+        // Inline triple-backtick code span on its own line must NOT open a fence.
+        let inline_span = "```sample implementation```\nSentence one. Sentence two.";
+        let span_segs = split_segments_ascii(inline_span);
+        assert_eq!(span_segs.len(), 3);
+
+        // Inside a real fence, ```example is code, NOT a closing delimiter.
+        let nested_text = "```md\n```example\nbody\n```\nAfter.";
+        let nested_segs = split_segments_ascii(nested_text);
+        assert_eq!(nested_segs.len(), 2);
+        assert!(nested_segs[0].contains("body"));
+
+        // Issue reference `#123` is prose, not a heading, so it still splits.
+        let issue = split_segments_ascii("#123 closed the report. Follow-up tracked here.");
+        assert_eq!(issue.len(), 2);
+
+        // Nested Markdown numbered lists (`> 1.`, `- 1.`) stay intact.
+        let nested_list =
+            split_segments_ascii("> 1. Verify the deployment config.\n- 2. Restart workers.");
+        assert_eq!(nested_list.len(), 2);
+        assert_eq!(nested_list[0], "> 1. Verify the deployment config.");
+        assert_eq!(nested_list[1], "- 2. Restart workers.");
+
+        // Parenthetical continuation after `etc.` stays attached (including nested
+        // Markdown links and ALL-CAPS conjunctions), while a new labeled instruction
+        // `(optional) Restart...` splits cleanly.
+        let paren = split_segments_ascii("Use tar, etc. (if installed) to unpack the archive.");
+        assert_eq!(paren.len(), 1);
+        let md_link =
+            split_segments_ascii("Use tar, etc. (see [docs](https://example.com)) OR fall back.");
+        assert_eq!(md_link.len(), 1);
+        let labeled =
+            split_segments_ascii("Install grep, sed, etc. (optional) Restart the service.");
+        assert_eq!(labeled.len(), 2);
+        assert_eq!(
+            split_segments_ascii("Install grep, sed, etc. (optional) SSH into the server."),
+            vec!["Install grep, sed, etc.", "(optional) SSH into the server."]
+        );
+
+        // Indented 4-space backticks inside a top-level fence are literal code, not a closer.
+        let indented_closer = "```text\n    ```\n```\nThe service accepts local requests.";
+        let ind_segs = split_segments_ascii(indented_closer);
+        assert_eq!(ind_segs.len(), 2);
+        assert_eq!(ind_segs[1], "The service accepts local requests.");
+
+        // Company suffixes split before a new capitalized sentence, stay joined before lowercase.
+        assert_eq!(
+            split_segments_ascii("The contract went to Acme Inc. Delivery begins Monday.").len(),
+            2
+        );
+        assert_eq!(
+            split_segments_ascii("Acme Inc. announced the deal.").len(),
+            1
+        );
+    }
+
+    /// Every top-level fenced block in `text`, byte-for-byte from opener to
+    /// closer (or to EOF, trailing blank lines included).
+    fn fence_blocks(text: &str) -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut cur: Vec<&str> = Vec::new();
+        let mut open: Option<usize> = None;
+        for line in text.split('\n') {
+            if let Some(len) = open {
+                cur.push(line);
+                if is_closing_backtick_fence(line, len) {
+                    blocks.push(cur.join("\n"));
+                    cur.clear();
+                    open = None;
+                }
+            } else if let Some(ticks) = opening_backtick_fence_len(line) {
+                open = Some(ticks);
+                cur.push(line);
+            }
+        }
+        if open.is_some() {
+            blocks.push(cur.join("\n"));
+        }
+        blocks
+    }
+
+    /// Inputs with a fence inside a list item (each must pass through unchanged).
+    const LIST_FENCE_FIXTURES: &[&str] = &[
+        "- Example\n\n    ```sh\n    echo inner\n\n```\necho outer\n```\n\nFollowing paragraph.",
+        "- Example\n  ```sh\n\tdeploy_widget --fast\n  ```\nAfter the list.",
+        "- Example\n  ```sh\n  echo shell_example\nNotes.\n  ```python\n  print(python_example)\n  ```",
+        "1.   Example\n     ```sh\n     echo shell_example\n\n    ```\n```python\nprint(python_example)\n```",
+        "- ```sh\n  cmd_one\n- ```sh\n  cmd_two\n- ```sh\n  cmd_three\n- ```sh\n  cmd_four",
+        "- Run this example:\n  ```sh\n  echo hi\n    ```\nAfter the list.",
+        "- ```sh\n  echo example\n    ```\n\nFollowing paragraph.",
+        "1. ```\n   echo example\n   ```\nFollowing paragraph.",
+        "- Example\n  ~~~sh\n  echo tilde\n  ~~~\nAfter the list.",
+        // Devin: ordered list with fenced items, then two-space top-level fences.
+        "1. First example\n   ```sh\n   echo one\n   ```\n2. Second example\n   ```sh\n   echo two\n   ```\n3. Third example\n   ```sh\n   echo three\n   ```\n\n  ```sh\n  standalone_a\n  ```\n\n  ```sh\n  standalone_b\n  ```\n\n  ```sh\n  standalone_c\n  ```",
+        // Devin: list fence open at EOF with trailing blank lines.
+        "- Example\n  ```sh\n  echo shell_example\n\n\n",
+    ];
+
+    /// Top-level fence inputs that are still compressed segment by segment.
+    const TOP_LEVEL_FENCE_FIXTURES: &[&str] = &[
+        "```text\n    ```\n```\nThe service accepts local requests.",
+        "```md\n```example\nbody\n```\nAfter.",
+        "```python\ndef compress(block):\n    return fold(block)\n```\nMore prose about caching.",
+        "Intro to the tail example.\n```sh\necho shell_example\n\n\n",
+        "  ```sh\n  echo indented_top_level\n  ```\nAfter the fence.",
+    ];
+
+    #[test]
+    fn list_item_fences_pass_through_unchanged() {
+        for fixture in LIST_FENCE_FIXTURES {
+            assert!(has_fence_in_list_item(fixture), "not detected:\n{fixture}");
+            let content = format!("{}\n{fixture}", doc(20));
+            let r = TextCrusher::default().compress(&content, "echo shell_example", Some(0.1));
+            assert_eq!(r.compressed, content);
+            assert_eq!(r.compression_ratio, 1.0);
+        }
+        for fixture in TOP_LEVEL_FENCE_FIXTURES {
+            assert!(
+                !has_fence_in_list_item(fixture),
+                "false positive:\n{fixture}"
+            );
+        }
+        // A fence after a list ends the list, so the document still compresses.
+        assert!(!has_fence_in_list_item(
+            "1. First step.\n2. Second step.\n\n```sh\necho hi\n```"
+        ));
+    }
+
+    #[test]
+    fn top_level_fence_open_at_eof_keeps_trailing_lines() {
+        assert_eq!(
+            split_segments_ascii("Intro to the tail example.\n```sh\necho shell_example\n\n\n"),
+            vec![
+                "Intro to the tail example.",
+                "```sh\necho shell_example\n\n\n"
+            ]
+        );
+    }
+
+    #[test]
+    fn compressed_output_never_unbalances_fences() {
+        for fixture in LIST_FENCE_FIXTURES.iter().chain(TOP_LEVEL_FENCE_FIXTURES) {
+            for content in [
+                format!("{}\n{fixture}", doc(15)),
+                format!("{fixture}\n{}", doc(15)),
+                format!("{}\n{fixture}\n{}", doc(8), doc(8)),
+            ] {
+                let input_blocks: HashSet<String> = fence_blocks(&content).into_iter().collect();
+                for query in [
+                    "",
+                    "echo shell_example python_example deploy_widget cmd_one",
+                ] {
+                    for ratio in [0.1, 0.3, 0.5, 0.8] {
+                        let out = TextCrusher::default().compress(&content, query, Some(ratio));
+                        for block in fence_blocks(&out.compressed) {
+                            assert!(
+                                input_blocks.contains(&block),
+                                "fence block not byte-identical to an input block (ratio {ratio}, query {query:?}):\n{block:?}\n--- output ---\n{}",
+                                out.compressed
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conjunction_with_trailing_comma_continues_etc_parenthetical() {
+        assert_eq!(
+            split_segments_ascii(
+                "Use tar, etc. (if installed) OR, failing that, unzip the archive."
+            ),
+            vec!["Use tar, etc. (if installed) OR, failing that, unzip the archive."]
+        );
     }
 }
