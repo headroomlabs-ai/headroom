@@ -1149,3 +1149,85 @@ def test_a_model_warming_up_mid_request_still_probes_the_slot_once(monkeypatch) 
     assert held.slot_waits == 1, f"{held.slot_waits} workers waited for the held slot"
     assert held.max_waiting == 1
     assert state.kompress_saturated is True
+
+
+class _SlowFreeSlotKompress:
+    """A free execution slot whose calls cost ``per_call_s`` each.
+
+    Records the time cap every call was given and signals once the first
+    call (the probe) is under way, so a test can queue a sibling behind it.
+    """
+
+    uses_execution_slot = True
+    shares_request_deadline = True
+
+    def __init__(self, per_call_s: float) -> None:
+        self.per_call_s = per_call_s
+        self._lock = threading.Lock()
+        self.caps: list[object] = []
+        self.probe_started = threading.Event()
+
+    def is_ready(self) -> bool:
+        return True
+
+    def ensure_background_load(self) -> None:  # pragma: no cover - never reached
+        raise AssertionError("stub is always ready")
+
+    def compress(self, text: str, **kwargs: object) -> _BusyResult:
+        with self._lock:
+            self.caps.append(kwargs.get("_time_budget_cap_seconds"))
+        self.probe_started.set()
+        time.sleep(self.per_call_s)
+        out = text[: max(1, len(text) // 2)]
+        return _BusyResult(
+            compressed=out,
+            compressed_tokens=cr._estimate_tokens(out),
+            saturated=False,
+            slot_acquired=True,
+        )
+
+
+def test_a_block_queued_behind_the_probe_is_readmitted_against_its_spend(
+    monkeypatch,
+) -> None:
+    """#5105 review: a worker queued behind the slot probe used the budget it
+    read before waiting. The probe's inference is charged while it waits, so
+    a sibling whose projected cost no longer fits in what is left must pass
+    through instead of starting with the pre-wait remainder as its cap."""
+    budget = 1.0
+    monkeypatch.setenv("HEADROOM_ML_STAGE_DEADLINE_SECONDS", str(budget))
+    router = cr.ContentRouter(cr.ContentRouterConfig())
+    stub = _SlowFreeSlotKompress(per_call_s=0.6)
+    monkeypatch.setattr(router, "_get_kompress", lambda: stub)
+
+    state = cr._PerRequestRuntimeState(ml_budget_active=True)
+    ctx = contextvars.copy_context()
+    ctx.run(router._runtime_state_var.set, state)
+
+    # Same size, so the probe's measured rate projects ~0.6s for the sibling
+    # against ~0.4s left.
+    probe_text = " ".join(_prose(4_000, seed=41).split()[:200])
+    queued_text = " ".join(_prose(4_000, seed=42).split()[:200])
+    results: dict[str, str] = {}
+
+    def _run(name: str, text: str) -> None:
+        results[name], _ = ctx.copy().run(router._try_ml_compressor, text, "")
+
+    probe = threading.Thread(target=_run, args=("probe", probe_text))
+    probe.start()
+    assert stub.probe_started.wait(timeout=5)
+    # Admitted while the probe is still running: nothing has been charged yet.
+    assert state.ml_elapsed == 0.0
+    queued = threading.Thread(target=_run, args=("queued", queued_text))
+    queued.start()
+    for t in (probe, queued):
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in (probe, queued))
+
+    assert len(stub.caps) == 1, f"queued block reached Kompress with caps {stub.caps}"
+    assert results["queued"] == queued_text, "a refused block must pass through unchanged"
+    assert results["probe"] != probe_text
+    assert state.ml_elapsed <= budget
+    # Both threads are done, so a held turn would block this acquire.
+    assert state.kompress_probe_lock.acquire(timeout=1), "probe turn was not released"
+    state.kompress_probe_lock.release()
