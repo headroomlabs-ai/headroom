@@ -1908,6 +1908,25 @@ def test_ensure_proxy_recovered_feature_restart_failure_raises(monkeypatch) -> N
         wrap_cli._ensure_proxy(8787, False, memory=True)
 
 
+def test_restart_persistent_docker_rejects_invalid_evidence_before_stop(
+    monkeypatch, capsys
+) -> None:
+    manifest = SimpleNamespace(profile="docker-profile", runtime_kind="docker", base_env={})
+    lifecycle_calls: list[str] = []
+    monkeypatch.setenv("HEADROOM_MIN_EVIDENCE", "0")
+    monkeypatch.setattr(install_runtime, "stop_runtime", lambda _: lifecycle_calls.append("stop"))
+    monkeypatch.setattr(
+        install_runtime, "start_persistent_docker", lambda _: lifecycle_calls.append("start")
+    )
+    monkeypatch.setattr(install_runtime, "wait_ready", lambda *args, **kwargs: True)
+
+    restarted = wrap_cli._restart_persistent_proxy(manifest, 8787)
+
+    assert lifecycle_calls == []
+    assert restarted is False
+    assert "HEADROOM_MIN_EVIDENCE must be a positive integer" in capsys.readouterr().out
+
+
 def _dedicated_start(monkeypatch, *, health, manifest=None):
     """Drive a Copilot-seeded wrap that must start a dedicated proxy beside port 8787."""
     calls: list[object] = []

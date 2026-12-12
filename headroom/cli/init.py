@@ -46,6 +46,7 @@ from headroom.install.planner import build_manifest
 from headroom.install.providers import _apply_unix_env_scope, _apply_windows_env_scope
 from headroom.install.runtime import (
     acquire_runtime_start_lock,
+    resolve_docker_evidence_override,
     resolve_headroom_command,
     runtime_ownership,
     runtime_status,
@@ -899,15 +900,22 @@ def _ensure_profile_running(profile: str) -> None:
                     return
                 if wait_ready(manifest, timeout_seconds=1, require_identity=True):
                     return
-                if runtime_status(manifest) == "running":
-                    if wait_ready(
-                        manifest,
-                        timeout_seconds=_STARTUP_READY_TIMEOUT_SECONDS,
-                        require_identity=True,
-                    ):
-                        return
+                running = runtime_status(manifest) == "running"
+                if running and wait_ready(
+                    manifest,
+                    timeout_seconds=_STARTUP_READY_TIMEOUT_SECONDS,
+                    require_identity=True,
+                ):
+                    return
+                docker_managed = runtime_ownership(manifest) == "docker-supervisor"
+                if docker_managed:
+                    try:
+                        resolve_docker_evidence_override(manifest)
+                    except ValueError as exc:
+                        raise click.ClickException(str(exc)) from exc
+                if running:
                     stop_runtime(manifest)
-                if runtime_ownership(manifest) == "docker-supervisor":
+                if docker_managed:
                     start_persistent_docker(manifest)
                 elif manifest.supervisor_kind == SupervisorKind.SERVICE.value:
                     start_supervisor(manifest)

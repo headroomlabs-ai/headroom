@@ -5151,6 +5151,7 @@ def _restart_persistent_proxy(manifest: Any, port: int) -> bool:
     """Restart a persistent deployment after an idle stale-version detection."""
     from headroom.install.models import SupervisorKind
     from headroom.install.runtime import (
+        resolve_docker_evidence_override,
         runtime_ownership,
         start_detached_agent,
         start_persistent_docker,
@@ -5165,6 +5166,7 @@ def _restart_persistent_proxy(manifest: Any, port: int) -> bool:
     )
     try:
         if runtime_ownership(manifest) == "docker-supervisor":
+            resolve_docker_evidence_override(manifest)
             stop_runtime(manifest)
             start_persistent_docker(manifest)
         elif manifest.supervisor_kind == SupervisorKind.SERVICE.value:

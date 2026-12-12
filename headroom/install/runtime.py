@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote
 
+from headroom import settings_store
 from headroom._subprocess import pid_alive, run
 
 from ..proxy.bind_policy import OPEN_BIND_ACK_ENV
@@ -146,12 +147,35 @@ def _mount_source(home: str, subdir: str) -> str:
     return f"{home}/{subdir}"
 
 
+def resolve_docker_evidence_override(manifest: DeploymentManifest) -> str | None:
+    """Validate the effective override before replacing a Docker deployment."""
+    if getattr(manifest, "runtime_kind", None) != RuntimeKind.DOCKER.value:
+        return None
+    base_env = getattr(manifest, "base_env", {})
+    value = base_env.get("HEADROOM_MIN_EVIDENCE", os.environ.get("HEADROOM_MIN_EVIDENCE"))
+    if (
+        "HEADROOM_MIN_EVIDENCE" not in base_env
+        and value == settings_store.seeded_environment().get("HEADROOM_MIN_EVIDENCE")
+        and "--min-evidence" in getattr(manifest, "proxy_args", [])
+    ):
+        return None
+    if value:
+        try:
+            valid = int(value) >= 1
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("HEADROOM_MIN_EVIDENCE must be a positive integer.")
+    return value
+
+
 def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
     """Build the raw foreground command that runs the proxy."""
 
     if manifest.runtime_kind == RuntimeKind.PYTHON.value:
         return [sys.executable, "-P", "-m", "headroom.cli", "proxy", *manifest.proxy_args]
 
+    threshold_override = resolve_docker_evidence_override(manifest)
     _ensure_host_dirs()
     home = str(Path.home())
     container_home = "/tmp/headroom-home"
@@ -234,6 +258,12 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
         # deployment config.
         if name.startswith(PASSTHROUGH_ENV_PREFIXES) and name not in runtime_env:
             command.extend(["--env", name])
+    proxy_args = manifest.proxy_args[_PROXY_ARGS_HOST_PAIR_LEN:]
+    if threshold_override:
+        # Resolve forwarded overrides at launch without changing the saved fallback.
+        if "--min-evidence" in proxy_args:
+            threshold_index = proxy_args.index("--min-evidence")
+            del proxy_args[threshold_index : threshold_index + 2]
     # The image ENTRYPOINT already runs `headroom proxy` (see Dockerfile), so
     # the args appended after the image name are only the proxy flags — never
     # `headroom proxy` again, or Docker would run `headroom proxy headroom
@@ -243,7 +273,7 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
             manifest.image,
             "--host",
             CONTAINER_BIND_HOST,
-            *manifest.proxy_args[_PROXY_ARGS_HOST_PAIR_LEN:],
+            *proxy_args,
         ]
     )
     return command
