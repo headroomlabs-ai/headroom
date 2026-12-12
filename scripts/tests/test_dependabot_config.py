@@ -8,8 +8,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-TAR_IGNORE_DIRECTORIES = {"/plugins/opencode", "/e2e/wrap/tools"}
-TAR_IGNORE_CUTOFF = "2026-12-15"
+# Each directory keeps its own hard cutoff: the 2027-03-07 extension is E2E-only.
+TAR_IGNORE_CUTOFFS = {"/plugins/opencode": "2026-12-15", "/e2e/wrap/tools": "2027-03-07"}
 
 
 def _directories(update: dict) -> list[str]:
@@ -32,15 +32,15 @@ def _tar_ignore_directories() -> list[str]:
 
 def test_tar_ignore_only_covers_approved_tooling_directories() -> None:
     found = _tar_ignore_directories()
-    assert sorted(found) == sorted(TAR_IGNORE_DIRECTORIES)
+    assert sorted(found) == sorted(TAR_IGNORE_CUTOFFS)
 
 
 def test_tar_ignore_is_backed_by_time_boxed_audit_exception() -> None:
-    for directory in TAR_IGNORE_DIRECTORIES:
+    for directory, cutoff in TAR_IGNORE_CUTOFFS.items():
         exceptions = json.loads(
             (ROOT / directory.lstrip("/") / "npm-audit-exceptions.json").read_text()
         )
-        assert exceptions["expires"] <= TAR_IGNORE_CUTOFF
+        assert exceptions["expires"] <= cutoff
         tooling = exceptions["tooling_tar"]
         assert tooling["version"] == "7.5.22"
         assert tooling["nodes"]

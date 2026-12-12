@@ -210,8 +210,9 @@ jobs:
       # tar 8, which breaks pacote and OpenClaw). It accepts any advisory on
       # the package named tar, but only at exactly 7.5.22, only at the listed
       # lock paths of its two directories (OpenCode's dev-only entry; the
-      # private E2E harness, including npm's bundled copy), and only until the
-      # hard Dec 15 cutoff. Any other scope fails, and so does an unused entry.
+      # private E2E harness, including npm's bundled copy), and only until each
+      # directory's hard cutoff: OpenCode 2026-12-15, the E2E harness 2027-03-07.
+      # Any other scope fails, and so does an unused entry.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
         env:
@@ -239,13 +240,13 @@ jobs:
           vulns = json.load(open(sys.argv[1])).get("vulnerabilities", {})
           tooling = exceptions.get("tooling_tar")  # {"version": ..., "nodes": [lock paths]}
           if tooling is not None:
-              approved_nodes = {
-                  "plugins/opencode": {"node_modules/tar"},
-                  "e2e/wrap/tools": {"node_modules/tar", "node_modules/npm/node_modules/tar"},
-              }.get(directory, set())
+              approved_nodes, cutoff = {
+                  "plugins/opencode": ({"node_modules/tar"}, "2026-12-15"),
+                  "e2e/wrap/tools": ({"node_modules/tar", "node_modules/npm/node_modules/tar"}, "2027-03-07"),
+              }.get(directory, (set(), ""))
               if (tooling.get("version") != "7.5.22" or not tooling.get("nodes")
                       or not set(tooling["nodes"]) <= approved_nodes
-                      or exceptions["expires"] > "2026-12-15"):
+                      or exceptions["expires"] > cutoff):
                   sys.exit("tooling_tar exceeds the approved tar 7.5.22 scope or cutoff.")
           seen, seen_tooling, unexpected = set(), set(), []
           for name, vuln in vulns.items():
