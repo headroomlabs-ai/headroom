@@ -42,6 +42,18 @@ from headroom.proxy.tool_schema_savings_policy import (
 logger = logging.getLogger("headroom.proxy")
 
 
+def _default_project() -> str | None:
+    """Capture the request's project when the outcome is constructed.
+
+    The contextvar is bound by the proxy middleware. Reading it here, at
+    construction, preserves attribution on paths whose outcome is emitted
+    from a later task where the contextvar is no longer visible.
+    """
+    from headroom.proxy.project_context import get_current_project
+
+    return get_current_project()
+
+
 @dataclass(frozen=True)
 class RequestOutcome:
     """Immutable, value-equal snapshot of a completed request.
@@ -229,7 +241,17 @@ class RequestOutcome:
     compressed_messages: list[dict[str, Any]] | None = None
     tags: dict[str, Any] = field(default_factory=dict)
     client: str | None = None
-    project: str | None = None
+    project: str | None = field(default_factory=_default_project)
+    def __post_init__(self) -> None:
+        """Promote a project tagged by the request when no field was set.
+
+        Streaming finalizers construct the outcome outside the HTTP middleware's
+        context, so the tags dict is the only channel that survives.
+        """
+        if self.project is None:
+            tagged = (self.tags or {}).get("project")
+            if isinstance(tagged, str) and tagged:
+                object.__setattr__(self, "project", tagged)
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
