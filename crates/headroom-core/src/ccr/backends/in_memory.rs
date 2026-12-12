@@ -128,6 +128,10 @@ impl Default for InMemoryCcrStore {
 }
 
 impl CcrStore for InMemoryCcrStore {
+    fn capacity(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+
     fn put(&self, hash: &str, payload: &str) {
         // Idempotent re-store fast-path: same hash → overwrite payload
         // in place, leave the order queue alone. Common when the same
