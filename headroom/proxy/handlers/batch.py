@@ -21,6 +21,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     extract_tags,
     invalid_request_body_message,
+    refuse_if_over_budget,
 )
 from headroom.proxy.outcome import RequestOutcome
 
@@ -63,6 +64,7 @@ class BatchHandlerMixin:
         from headroom.utils import extract_user_query
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Check request body size
@@ -654,12 +656,12 @@ class BatchHandlerMixin:
             # Convert contents to messages format for CCR handler
             messages, _ = self._gemini_contents_to_messages(contents, system_instruction)
 
-            # Extract system instruction text if present
-            sys_text = None
-            if system_instruction:
-                parts = system_instruction.get("parts", [])
-                if parts and isinstance(parts[0], dict):
-                    sys_text = parts[0].get("text")
+            # Replay the system instruction that was forwarded, including any CCR
+            # retrieval instructions injected into it, with every text part joined.
+            forwarded_system, _ = self._gemini_contents_to_messages(
+                [], forwarded_req.get("request", {}).get("systemInstruction")
+            )
+            sys_text = next((m["content"] for m in forwarded_system), None)
 
             context.add_request(
                 BatchRequestContext(
@@ -854,6 +856,7 @@ class BatchHandlerMixin:
         from headroom.proxy.helpers import _read_request_json
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Parse request
