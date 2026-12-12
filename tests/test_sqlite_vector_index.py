@@ -11,6 +11,7 @@ Tests verify:
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 
 import numpy as np
@@ -228,6 +229,101 @@ class TestSQLiteVectorIndex:
 
         assert len(results) == 1
         assert results[0].memory.session_id == "session1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["user_id", "session_id", "agent_id"])
+    @pytest.mark.parametrize("legacy_sqlite", [False, True])
+    async def test_scope_is_applied_before_nearest_neighbor_limit(
+        self, index, field, legacy_sqlite, monkeypatch
+    ):
+        if legacy_sqlite:
+            monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 37, 2))
+        query = np.zeros(384, dtype=np.float32)
+        query[0] = 1
+        weaker_match = query * 0.8
+        weaker_match[1] = 0.6
+        scope = {"user_id": "dev", "session_id": "work", "agent_id": "editor"}
+        for i in range(12):
+            await index.index(
+                Memory(
+                    content=f"Closer result {i}",
+                    embedding=query,
+                    **{**scope, field: "other"},
+                )
+            )
+        expected = Memory(content="Result in scope", embedding=weaker_match, **scope)
+        await index.index(expected)
+
+        results = await index.search(VectorFilter(query_vector=query, top_k=1, **scope))
+
+        assert [result.memory.id for result in results] == [expected.id]
+        unscoped = await index.search(VectorFilter(query_vector=query, top_k=1))
+        assert unscoped[0].memory.id != expected.id
+
+    @pytest.mark.asyncio
+    async def test_legacy_scope_skips_zero_embeddings_before_limit(self, index, monkeypatch):
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 37, 2))
+        query = np.zeros(384, dtype=np.float32)
+        query[0] = 1
+        for i in range(22):
+            await index.index(
+                Memory(content=f"Closer {i}", user_id="dev", session_id="other", embedding=query)
+            )
+            await index.index(
+                Memory(
+                    content=f"Zero {i}",
+                    user_id="dev",
+                    session_id="work",
+                    embedding=np.zeros_like(query),
+                )
+            )
+        expected = []
+        for i, similarity in enumerate((0.8, 0.6)):
+            embedding = query * similarity
+            embedding[1] = np.sqrt(1 - similarity**2)
+            memory = Memory(
+                content=f"Scoped match {i}", user_id="dev", session_id="work", embedding=embedding
+            )
+            await index.index(memory)
+            expected.append(memory.id)
+        results = await index.search(
+            VectorFilter(query_vector=query, user_id="dev", session_id="work", top_k=2)
+        )
+        assert [result.memory.id for result in results] == expected
+        assert [result.rank for result in results] == [1, 2]
+
+    @pytest.mark.asyncio
+    async def test_legacy_scope_keeps_partial_fast_pass_matches(self, index, monkeypatch):
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 37, 2))
+        query = np.zeros(384, dtype=np.float32)
+        query[0] = 1
+        tied = query * 0.8
+        tied[1] = 0.6
+        expected = set()
+        for i in range(25):
+            keep = i in (0, 24)
+            memory = Memory(
+                content=f"Scoped {i}",
+                user_id="dev",
+                session_id="work",
+                embedding=tied,
+                entity_refs=["kept"] if keep else [],
+            )
+            await index.index(memory)
+            if keep:
+                expected.add(memory.id)
+        for i in range(19):
+            await index.index(
+                Memory(content=f"Closer {i}", user_id="dev", session_id="other", embedding=query)
+            )
+
+        results = await index.search(
+            VectorFilter(
+                query_vector=query, user_id="dev", session_id="work", top_k=2, entity_refs=["kept"]
+            )
+        )
+        assert {result.memory.id for result in results} == expected
+        assert [result.rank for result in results] == [1, 2]
 
     @pytest.mark.asyncio
     async def test_min_similarity_filter(self, index):
