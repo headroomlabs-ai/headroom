@@ -2622,6 +2622,21 @@ def _pending_images(request_id: str) -> _ImageTally:
     return tally
 
 
+def settle_image_turn(turn_key: str, request_id: str | None) -> None:
+    """End one WebSocket turn's staged images.
+
+    A Responses WebSocket stages each response.create under its own
+    `turn_key`, since its outcomes share the connection id. A completed turn
+    hands its facts to `request_id`, the id its outcome claims; a failed or
+    incomplete one (`request_id` None) records no outcome, so its facts are
+    dropped rather than left for the next turn.
+    """
+    with _staged_lock:
+        tally = _staged_images.pop(turn_key, None)
+        if tally is not None and request_id is not None:
+            _pending_images(request_id).merge(tally)
+
+
 def _claim_staged_images(request_id: str) -> _ImageTally:
     """Take what was staged for one request; an empty tally if nothing was."""
     with _staged_lock:

@@ -9230,12 +9230,17 @@ class OpenAIHandlerMixin:
                     logger.warning(f"[{request_id}] WS Memory injection failed: {e!r}")
                     return frame_raw
 
-            from headroom.telemetry.session import record_images
+            from headroom.telemetry.session import record_images, settle_image_turn
+
+            def _ws_image_key() -> str:
+                # Turn-specific: a failed turn's images must not reach the
+                # next turn's outcome, which shares this connection's id.
+                return f"{request_id}:turn{ws_response_create_frames}"
 
             if first_frame_is_create:
                 _first_create = body.get("response", body)
                 if isinstance(_first_create, dict):
-                    record_images(_first_create.get("input"), request_id)
+                    record_images(_first_create.get("input"), _ws_image_key())
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -10000,7 +10005,9 @@ class OpenAIHandlerMixin:
                                         else None
                                     )
                                     if isinstance(inbound_response, dict):
-                                        record_images(inbound_response.get("input"), request_id)
+                                        record_images(
+                                            inbound_response.get("input"), _ws_image_key()
+                                        )
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,
@@ -10200,6 +10207,7 @@ class OpenAIHandlerMixin:
                             nonlocal ws_recorded_attempted_input_tokens_total
                             nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
 
+                            settle_image_turn(_ws_image_key(), request_id)
                             input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
                             output_delta = ws_output_tokens_total - ws_recorded_output_tokens_total
                             cache_read_delta = (
@@ -10482,6 +10490,7 @@ class OpenAIHandlerMixin:
                                     # turn, so hidden output is dropped too.
                                     transforms_applied.clear()
                                     hidden_output_tokens = 0
+                                    settle_image_turn(_ws_image_key(), None)
                                     for buffered_event in event_buffer:
                                         await websocket.send_text(buffered_event)
                                     _reset()

@@ -319,3 +319,34 @@ def test_locally_rejected_image_requests_are_not_counted(monkeypatch):
     session = rows[-1]
     assert session["session"]["turns"] == 1
     assert session["images"]["requests"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal", "counted"),
+    [("response.failed", 0), ("response.incomplete", 0), ("response.completed", 1)],
+)
+async def test_a_failed_websocket_turns_images_do_not_reach_the_next_turn(
+    monkeypatch, terminal, counted
+):
+    """On one Responses WebSocket: an image turn that ends with `terminal`,
+    then a text-only turn that succeeds. The text turn added no image, so the
+    image counts only if its own turn completed."""
+    from tests.test_openai_codex_ws_lifecycle import _USAGE, _run_gated_ws_session
+
+    def create(content: Any) -> str:
+        frame = {"model": "gpt-5.4", "input": [{"role": "user", "content": content}]}
+        return json.dumps({"type": "response.create", "response": frame})
+
+    image = {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_1X1}"}
+    outcomes = await _run_gated_ws_session(
+        monkeypatch,
+        [(_USAGE, [], 0), (_USAGE, [], 0)],
+        terminal_types={0: terminal},
+        frames=[create([image]), create("describe it")],
+    )
+
+    assert outcomes
+    images = emit(*outcomes)["images"]
+    assert (images["requests"], images["new"]) == (counted, counted)
+    assert S._staged_images == {}

@@ -3181,10 +3181,11 @@ class _TurnGatedClient(_FakeWebSocket):
         raise _FakeWebSocketDisconnect("client closed")
 
 
-async def _run_gated_ws_session(monkeypatch, turns, *, terminal_types=None):
+async def _run_gated_ws_session(monkeypatch, turns, *, terminal_types=None, frames=None):
     """Drive one WS session; ``turns`` is a list of
     ``(usage | None, transforms, tool_saved_tokens)``, one per frame.
-    ``terminal_types`` overrides each turn's ``response.completed``.
+    ``terminal_types`` overrides each turn's ``response.completed``;
+    ``frames`` overrides the client's frames (default: ``_first_frame()``).
 
     The compression stub reports each turn's hook tool saving on the
     ``turn_hook_tools_saved_tokens`` tag, as a turn hook does.
@@ -3204,7 +3205,7 @@ async def _run_gated_ws_session(monkeypatch, turns, *, terminal_types=None):
             for i, (usage, _t, _s) in enumerate(turns, start=1)
         ]
     )
-    client_ws = _TurnGatedClient([_first_frame() for _ in turns])
+    client_ws = _TurnGatedClient(frames or [_first_frame() for _ in turns])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
     calls = 0
