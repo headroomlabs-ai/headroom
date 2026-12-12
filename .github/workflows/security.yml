@@ -205,8 +205,17 @@ jobs:
       # advisory is accepted only at its listed path, only while the lock has
       # that exact version there as a bundled copy, and only until `expires`.
       # Any other finding fails, and so does an entry that no longer matches.
+      # `tooling_tar` is the maintainer-approved tar 7.5.22 exception (PR #5117,
+      # widened 2026-12-02 to every tar advisory, since all are fixed only in
+      # tar 8, which breaks pacote and OpenClaw). It accepts any advisory on
+      # the package named tar, but only at exactly 7.5.22, only at the listed
+      # lock paths of its two directories (OpenCode's dev-only entry; the
+      # private E2E harness, including npm's bundled copy), and only until the
+      # hard Dec 15 cutoff. Any other scope fails, and so does an unused entry.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
+        env:
+          AUDIT_DIRECTORY: ${{ matrix.directory }}
         run: |
           if [ ! -f npm-audit-exceptions.json ]; then
             npm audit --package-lock-only --audit-level=low
@@ -217,6 +226,7 @@ jobs:
           python3 - "$RUNNER_TEMP/audit.json" <<'PY'
           import datetime
           import json
+          import os
           import sys
 
           exceptions = json.load(open("npm-audit-exceptions.json"))
@@ -224,8 +234,20 @@ jobs:
               sys.exit(f"npm-audit-exceptions.json expired on {exceptions['expires']}: recheck upstream.")
           allowed = exceptions["advisories"]  # {advisory: {lock path: bundled version}}
           locked = json.load(open("package-lock.json"))["packages"]
+          package = json.load(open("package.json"))
+          directory = os.environ.get("AUDIT_DIRECTORY", "")
           vulns = json.load(open(sys.argv[1])).get("vulnerabilities", {})
-          seen, unexpected = set(), []
+          tooling = exceptions.get("tooling_tar")  # {"version": ..., "nodes": [lock paths]}
+          if tooling is not None:
+              approved_nodes = {
+                  "plugins/opencode": {"node_modules/tar"},
+                  "e2e/wrap/tools": {"node_modules/tar", "node_modules/npm/node_modules/tar"},
+              }.get(directory, set())
+              if (tooling.get("version") != "7.5.22" or not tooling.get("nodes")
+                      or not set(tooling["nodes"]) <= approved_nodes
+                      or exceptions["expires"] > "2026-12-15"):
+                  sys.exit("tooling_tar exceeds the approved tar 7.5.22 scope or cutoff.")
+          seen, seen_tooling, unexpected = set(), set(), []
           for name, vuln in vulns.items():
               for via in vuln["via"]:
                   if isinstance(via, str):
@@ -238,19 +260,36 @@ jobs:
                   for node in vuln["nodes"]:
                       entry = locked.get(node, {})
                       pinned = allowed.get(advisory, {}).get(node)
-                      if pinned and entry.get("version") == pinned and entry.get("inBundle"):
+                      tooling_tar = (
+                          tooling is not None
+                          and name == "tar"
+                          and via.get("name") == "tar"
+                          and node in tooling["nodes"]
+                          and entry.get("version") == "7.5.22"
+                          and (
+                              (directory == "plugins/opencode" and entry.get("dev") is True)
+                              or (directory == "e2e/wrap/tools"
+                                  and package.get("private") is True
+                                  and package.get("name") == "headroom-wrap-e2e-tools")
+                          )
+                      )
+                      if tooling_tar:
+                          seen_tooling.add(node)
+                      elif pinned and entry.get("version") == pinned and entry.get("inBundle"):
                           seen.add((advisory, node))
                       else:
                           found = f"{entry.get('version')}{' bundled' if entry.get('inBundle') else ''}"
                           unexpected.append(f"{advisory} {node} {found} ({via['severity']})")
           stale = [f"{a} {n}" for a, nodes in allowed.items() for n in nodes if (a, n) not in seen]
+          if tooling is not None:
+              stale += [f"tooling_tar {n}" for n in tooling["nodes"] if n not in seen_tooling]
           for line in unexpected:
               print("NOT EXCEPTED:", line)
           for line in stale:
               print("STALE EXCEPTION (fixed? remove it):", line)
           if unexpected or stale:
               sys.exit(1)
-          print(f"Only excepted bundled advisories remain ({len(seen)}), until {exceptions['expires']}.")
+          print(f"Only exact bundled/tooling exceptions remain ({len(seen) + len(seen_tooling)}), until {exceptions['expires']}.")
           PY
 
   # ---- SAST: CodeQL static analysis ------------------------------------
@@ -304,9 +343,13 @@ jobs:
       - name: Install gitleaks
         run: |
           version=8.18.4
+          # SHA-256 of gitleaks_8.18.4_linux_x64.tar.gz from the release's
+          # gitleaks_8.18.4_checksums.txt. Update both lines together.
+          sha256=ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d
           curl -sSfL \
             "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
             -o /tmp/gitleaks.tar.gz
+          echo "${sha256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           sudo install /tmp/gitleaks /usr/local/bin/gitleaks
           gitleaks version
