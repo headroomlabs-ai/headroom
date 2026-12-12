@@ -1983,6 +1983,36 @@ def _codex_exec_envelope_outputs(text: str) -> list[str] | None:
     return outputs if outputs and len(outputs) == len(envelopes) else None
 
 
+# A line as ``cat -n`` (and Claude Code's Read) prints it: the right-aligned line
+# number, a tab, then the file's line.
+_NUMBERED_LINE_RE = re.compile(r"[ ]*([0-9]{1,12})\t")
+
+
+def _strip_line_number_column(text: str) -> str | None:
+    """``text`` without its line-number column, else ``None``.
+
+    Every non-blank line must start with a number and a tab, the numbers counting
+    up by one (a read may start mid-file) or restarting at 1 for the next file of
+    a batched read (``cat -n a.py; cat -n b.py``). Blank lines (``cat -b``) are kept.
+    """
+    lines = text.splitlines()
+    stripped: list[str] = []
+    expected: int | None = None
+    for line in lines:
+        if not line.strip():
+            stripped.append("")
+            continue
+        match = _NUMBERED_LINE_RE.match(line)
+        if match is None:
+            return None
+        number = int(match[1])
+        if expected is not None and number not in (expected, 1):
+            return None
+        expected = number + 1
+        stripped.append(line[match.end() :])
+    return "\n".join(stripped) if expected is not None else None
+
+
 def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     """Finalize read-protection by CONTENT — protect by default, release only DATA.
 
@@ -2010,6 +2040,9 @@ def _read_output_should_be_protected(text: Any, *, command: str = "") -> bool:
     outputs = _codex_exec_envelope_outputs(text)
     if outputs is not None:
         return any(_read_output_should_be_protected(output, command=command) for output in outputs)
+    # `cat -n file.py` puts a number and a tab before every line, which the
+    # detector reads as a TSV column (#5245). Judge the file, not the column.
+    text = _strip_line_number_column(text) or text
     try:
         detection = _detect_content(text)
     except Exception:

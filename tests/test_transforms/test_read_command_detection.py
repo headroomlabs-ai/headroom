@@ -400,3 +400,49 @@ def test_cat_note_with_tree_header_reaches_read_protection(monkeypatch) -> None:
 )
 def test_sed_shell_comments_and_literal_hashes(command: str, expected: bool) -> None:
     assert _is_read_command(command) is expected
+
+
+def _numbered(text: str, start: int = 1) -> str:
+    """``text`` as ``cat -n`` prints it."""
+    return "".join(f"{n:>6}\t{line}\n" for n, line in enumerate(text.splitlines(), start))
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("start", [1, 240])
+def test_line_numbered_source_read_stays_protected(monkeypatch, backend: str, start: int) -> None:
+    # The line-number column read as a TSV column released `cat -n` reads of code (#5245).
+    import inspect
+    import json.decoder
+
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", backend)
+    source = inspect.getsource(json.decoder)
+    assert _read_output_should_be_protected(source, command="cat foo.py")
+    assert _read_output_should_be_protected(_numbered(source, start), command="cat -n foo.py")
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_batched_line_numbered_source_reads_stay_protected(monkeypatch, backend: str) -> None:
+    # Each file of a batched read restarts its numbering at 1.
+    import inspect
+    import json.decoder
+    import json.encoder
+
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", backend)
+    decoder, encoder = inspect.getsource(json.decoder), inspect.getsource(json.encoder)
+    batched = _numbered(decoder) + _numbered(encoder)
+    assert _read_output_should_be_protected(batched, command="cat -n a.py; cat -n b.py")
+    assert _read_output_should_be_protected(batched, command="nl -ba a.py && nl -ba b.py")
+
+
+def test_line_numbered_data_read_is_still_released(monkeypatch) -> None:
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    tsv = "\n".join(f"{i}\tuser_{i}\tcity_{i % 5}\t{i * 3}" for i in range(1, 31))
+    csv = "id,name,city\n" + "\n".join(f"{i},user_{i},city_{i % 5}" for i in range(30))
+    # Ids that do not count up by one are a column of the table, not line numbers.
+    gapped = "\n".join(f"{i * 7}\tuser_{i}\tcity_{i % 5}\t{i * 3}" for i in range(1, 31))
+    assert not _read_output_should_be_protected(tsv, command="cat data.tsv")
+    assert not _read_output_should_be_protected(_numbered(csv), command="cat -n data.csv")
+    assert not _read_output_should_be_protected(
+        _numbered(csv) + _numbered(csv), command="cat -n a.csv b.csv"
+    )
+    assert not _read_output_should_be_protected(gapped, command="cat data.tsv")
