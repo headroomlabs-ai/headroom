@@ -116,7 +116,10 @@ fn classify_string(s: &str, cfg: &ClassifyConfig) -> CellClass {
     // technically succeed as JSON-the-number, but that's a scalar,
     // not a recursion target.
     let trimmed = s.trim_start();
-    if matches!(trimmed.chars().next(), Some('{') | Some('[')) {
+    // A `$serde_json::private::` key would not parse to what the text says.
+    if matches!(trimmed.chars().next(), Some('{') | Some('['))
+        && !super::unique_keys::has_serde_private_key(s)
+    {
         if let Ok(parsed) = serde_json::from_str::<Value>(s) {
             if matches!(parsed, Value::Object(_) | Value::Array(_)) {
                 return CellClass::StringifiedJson(parsed);

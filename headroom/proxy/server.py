@@ -1642,6 +1642,7 @@ class HeadroomProxy(
                     enabled=True,
                     proactive_expansion=config.ccr_proactive_expansion,
                     max_proactive_expansions=config.ccr_max_proactive_expansions,
+                    max_turn_distance=config.ccr_max_turn_distance,
                 )
             )
             if config.ccr_context_tracking
@@ -4552,9 +4553,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         except Exception:
             logger.debug("record_inbound_request failed", exc_info=True)
         try:
-            from headroom.proxy.helpers import redact_for_wire_debug
+            from headroom.proxy.loggable_headers import loggable_headers
 
-            safe_headers = redact_for_wire_debug(headers)
+            safe_headers = loggable_headers(headers)
         except Exception:
             safe_headers = {"redaction_error": True}
         # A desktop or orchestrator polls these every few seconds; at INFO they
@@ -5875,6 +5876,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 # cost.
                 "cost_weighted_savings_percent": float(
                     (summary.get("cost") or {}).get("savings_pct", 0.0) or 0.0
+                ),
+                # False when the session's spend cannot carry a rate, so the
+                # 0.0 above is "unavailable", not a measured zero.
+                "cost_weighted_savings_percent_available": bool(
+                    (summary.get("cost") or {}).get("savings_pct_available", True)
                 ),
             },
             "latency": {
