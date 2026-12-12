@@ -220,6 +220,8 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     bare_plain = False  # the last node line was a bare plain scalar
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r")
+        if i == 0:
+            line = line.removeprefix("﻿")  # a leading BOM is not content
         body = line.lstrip(" ")
         if not body.strip(" \t"):  # a no-break space is content, not blank
             pending.append(i)
