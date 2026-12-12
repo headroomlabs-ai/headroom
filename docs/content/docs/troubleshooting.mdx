@@ -263,6 +263,8 @@ Note that Remote Control does **not** honor `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BAS
 
 **Fix**: Either launch Claude directly, without `ANTHROPIC_BASE_URL`, for sessions that need Remote Control and use Headroom for the rest, or keep both with the [HTTPS proxy route](#keep-remote-control-with-the-https-proxy-route) below.
 
+`headroom init claude` routes Claude Code through the proxy by writing `ANTHROPIC_BASE_URL` into the Claude settings file it configures, and says so when it does. To install only the hooks and MCP tools, run `headroom init claude --no-routing` (add `-g` for user scope). That leaves `ANTHROPIC_BASE_URL` out, and removes the one an earlier `headroom init claude` wrote (an entry it did not write, or one you changed since, is kept and reported), so that file no longer blocks Remote Control. `ANTHROPIC_BASE_URL` set in your shell or in another Claude Code settings file still does: `--no-routing` reports one set in the shell, and leaves both alone. Without `--port`, it keeps the port the earlier init set up. If that init ran on a Headroom version that did not yet record what it wrote, `--no-routing` asks before removing a local proxy URL; without a terminal it keeps the URL and tells you. Claude Code's requests then go straight to Anthropic and Headroom does not compress them, unless you add the HTTPS proxy route below.
+
 ### Keep Remote Control with the HTTPS proxy route
 
 Leave `ANTHROPIC_BASE_URL` unset, so the host check passes, and reach Headroom through `HTTPS_PROXY` instead — the [enterprise proxy path](https://code.claude.com/docs/en/network-config) Claude Code supports. A local [mitmproxy](https://mitmproxy.org/) decrypts `api.anthropic.com` only, with its CA trusted through `NODE_EXTRA_CA_CERTS`, and an addon hands the `/v1/messages*` calls to Headroom. Every other host, including `claude.ai` where the Remote Control bridge lives, stays a raw tunnel, and subscription auth is untouched.
@@ -292,6 +294,7 @@ Remove `ANTHROPIC_BASE_URL` from your shell and every active Claude settings sco
 including `~/.claude/settings.json`, project `.claude/settings.json`, and project
 `.claude/settings.local.json`. A project-scoped `headroom init claude` writes it to
 the last file, so removing only the user setting can leave Remote Control disabled.
+`headroom init claude --no-routing` (with `-g` for the user file) removes the entry it wrote and keeps the hooks.
 Keep the other environment entries and hooks intact.
 
 Full setup, verification steps, caveats and rollback: [`examples/claude_code_remote_control`](https://github.com/headroomlabs-ai/headroom/tree/main/examples/claude_code_remote_control).
