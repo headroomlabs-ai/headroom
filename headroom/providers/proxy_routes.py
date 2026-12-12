@@ -726,7 +726,10 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
         custom_base = request.headers.get("x-headroom-base-url", "").strip()
         if custom_base:
             if not await is_safe_upstream_url_async(custom_base):
-                logger.warning("rejecting unsafe x-headroom-base-url: %s", redact_url(custom_base))
+                logger.warning(
+                    "rejecting unsafe x-headroom-base-url: %s",
+                    redact_url(custom_base, allow_content=False),
+                )
                 raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
             # Only the destination is overridden: keep the provider the request's
             # auth selects, so Anthropic-auth requests still get model-id

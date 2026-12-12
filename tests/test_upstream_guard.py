@@ -1180,6 +1180,108 @@ def test_openai_routes_refuse_a_private_override_instead_of_using_the_default(
     assert configured.hits == [], "the request went to the configured upstream instead"
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gateway.invalid/v1",
+        "ws://gateway.invalid/v1",
+        "ftp://gateway.invalid/v1",
+        "htps://x.invalid",
+    ],
+)
+def test_openai_routes_refuse_an_unusable_override_instead_of_using_the_default(
+    path: str, value: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A present ``x-headroom-base-url`` that is not an http(s) URL is a 400 too.
+
+    The embeddings route and the catch-all already answer 400 for it. Ignoring
+    it sent the prompt and the client's Authorization, meant for the gateway it
+    named, to the configured OpenAI target.
+    """
+    monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
+    with (
+        _InternalService() as configured,
+        TestClient(_app(openai_api_url=configured.url)) as client,
+    ):
+        response = client.post(
+            path,
+            headers={"Authorization": "Bearer client-gateway-key", "x-headroom-base-url": value},
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "input": "hi",
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    assert configured.hits == [], "the request went to the configured upstream instead"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["htp://user:secret@gateway.example/v1?key=tok", "https://user:secret@127.0.0.1/v1?key=tok"],
+)
+@pytest.mark.parametrize("debug_dump", [None, "full"])
+def test_openai_override_rejection_log_has_no_credentials(
+    value: str,
+    debug_dump: str | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rejection warning names the host, never the userinfo, path or query.
+
+    A path segment can carry a credential too (``/bot<token>/``, a gateway's
+    own path-shaped key), and the operator opt-in for full debug content
+    (``HEADROOM_DEBUG_DUMP=full``) must not restore it to THIS warning: the
+    override is rejected, not forwarded, so there is nothing to debug and the
+    redaction holds regardless of that setting.
+    """
+    from fastapi import HTTPException
+
+    from headroom.proxy.handlers.openai import _resolve_openai_upstream_base
+
+    if debug_dump is None:
+        monkeypatch.delenv("HEADROOM_DEBUG_DUMP", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_DEBUG_DUMP", debug_dump)
+
+    with caplog.at_level("WARNING"), pytest.raises(HTTPException) as exc:
+        _resolve_openai_upstream_base({"x-headroom-base-url": value})
+
+    assert exc.value.status_code == 400
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "rejecting unsafe x-headroom-base-url" in logged
+    for secret in ("secret", "user", "tok", "/v1"):
+        assert secret not in logged
+
+
+def test_openai_override_rejection_log_redacts_path_secret_in_full_debug_mode(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path-shaped secret in the override is redacted even with full debug dumps on.
+
+    With ``HEADROOM_DEBUG_DUMP=full``, ``redact_url`` otherwise restores the
+    path for diagnostics; the rejection warning must opt out of that with
+    ``allow_content=False``, since the rejected override is never forwarded and
+    its path can itself be a gateway credential.
+    """
+    from fastapi import HTTPException
+
+    from headroom.proxy.handlers.openai import _resolve_openai_upstream_base
+
+    monkeypatch.setenv("HEADROOM_DEBUG_DUMP", "full")
+    value = "htps://gateway.invalid/fake-path-token"
+
+    with caplog.at_level("WARNING"), pytest.raises(HTTPException) as exc:
+        _resolve_openai_upstream_base({"x-headroom-base-url": value})
+
+    assert exc.value.status_code == 400
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "rejecting unsafe x-headroom-base-url" in logged
+    assert "fake-path-token" not in logged
+
+
 # ---------------------------------------------------------------------------
 # A non-ASCII host is checked and pinned under the name httpcore connects with
 # ---------------------------------------------------------------------------
