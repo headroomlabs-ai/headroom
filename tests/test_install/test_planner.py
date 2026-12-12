@@ -21,6 +21,27 @@ def test_resolve_targets_auto_falls_back_when_detection_empty(monkeypatch) -> No
     ]
 
 
+def test_build_manifest_rejects_a_trailing_dot_profile() -> None:
+    # "demo." names the "demo" directory on Windows, so a new profile may not end in a dot.
+    with pytest.raises(click.ClickException, match="Invalid profile name 'demo.'"):
+        build_manifest(
+            profile="demo.",
+            preset=InstallPreset.PERSISTENT_DOCKER.value,
+            runtime_kind="docker",
+            scope="user",
+            provider_mode="manual",
+            targets=["claude"],
+            port=8787,
+            backend="anthropic",
+            anyllm_provider=None,
+            region=None,
+            proxy_mode="token",
+            memory_enabled=True,
+            telemetry_enabled=False,
+            image="ghcr.io/headroomlabs-ai/headroom:latest",
+        )
+
+
 def test_build_manifest_for_persistent_docker_sets_expected_defaults() -> None:
     manifest = build_manifest(
         profile="default",

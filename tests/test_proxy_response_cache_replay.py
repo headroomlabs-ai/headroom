@@ -370,6 +370,253 @@ def test_buffered_ccr_turn_does_not_write_the_response_cache():
 
 
 # --------------------------------------------------------------------------
+# 3b. A resolved CCR reply is cached resolved; an unresolved one is not cached
+# --------------------------------------------------------------------------
+
+
+_OPENAI_CCR_ORIGINAL = "row 1: the original uncompressed rows\nrow 2: more of them"
+
+
+def _openai_completion(message: dict, finish_reason: str) -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4o",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+    }
+
+
+def _openai_retrieve_reply(hash_key: str) -> dict:
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "headroom_retrieve", "arguments": json.dumps({"hash": hash_key})},
+    }
+    return _openai_completion(
+        {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+    )
+
+
+def _openai_final_reply() -> dict:
+    return _openai_completion({"role": "assistant", "content": "there are 2 rows"}, "stop")
+
+
+def _post_openai_ccr_twice(
+    upstream: list,
+    hash_key: str,
+    memory_handler=None,  # noqa: ANN001
+) -> tuple[list, int]:
+    """POST the same non-streaming chat request twice; return both replies and the upstream call count."""
+    reset_compression_store()
+    remaining = list(upstream)
+    sent: list[dict] = []
+
+    async def _retry(method, url, headers, body, *args, **kwargs):  # noqa: ANN001
+        sent.append(json.loads(json.dumps(body)))
+        status, payload = remaining.pop(0)
+        return httpx.Response(status, json=payload, headers={"content-type": "application/json"})
+
+    request = {
+        "model": "gpt-4o",
+        "messages": [
+            {
+                "role": "user",
+                "content": f"how many rows? [2 items compressed to 0. Retrieve more: hash={hash_key}]",
+            }
+        ],
+    }
+    if memory_handler is not None:
+        # Memory tools are only injected into a request that declares tools.
+        request["tools"] = [
+            {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+        ]
+    replies = []
+    with patch("headroom.proxy.server.AnyLLMBackend"):
+        app = create_app(_ccr_cache_config())
+        with TestClient(app) as client:
+            client.app.state.proxy._retry_request = _retry
+            if memory_handler is not None:
+                client.app.state.proxy.memory_handler = memory_handler
+            for _ in range(2):
+                resp = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer test-key"},
+                    json=request,
+                )
+                assert resp.status_code == 200, resp.text
+                replies.append(resp.json()["choices"][0]["message"])
+    return replies, len(sent)
+
+
+def _store_openai_ccr_original() -> str:
+    reset_compression_store()
+    return get_compression_store(backend=InMemoryBackend()).store(
+        original=_OPENAI_CCR_ORIGINAL,
+        compressed="[2 items compressed to 0]",
+        original_item_count=2,
+        compressed_item_count=0,
+    )
+
+
+def test_openai_cache_replays_the_ccr_resolved_reply():
+    """The first caller got the answer after retrieval; so must the second.
+
+    The cache used to keep the upstream body from before retrieval ran, so an
+    identical request was answered with a bare ``headroom_retrieve`` tool call
+    the client never declared, and no upstream call.
+    """
+    hash_key = _store_openai_ccr_original()
+    try:
+        # Request 1 takes two upstream calls (tool call, then the continuation).
+        replies, upstream_calls = _post_openai_ccr_twice(
+            [(200, _openai_retrieve_reply(hash_key)), (200, _openai_final_reply())], hash_key
+        )
+    finally:
+        reset_compression_store()
+
+    assert upstream_calls == 2, "request 2 should be a cache hit"
+    assert replies[0]["content"] == "there are 2 rows"
+    assert replies[1] == replies[0]
+    assert not replies[1].get("tool_calls")
+
+
+def test_openai_cache_does_not_store_a_reply_still_asking_for_retrieval():
+    """A failed continuation forwards the model's own reply; it must not be pinned in the cache."""
+    hash_key = _store_openai_ccr_original()
+    try:
+        replies, upstream_calls = _post_openai_ccr_twice(
+            [
+                (200, _openai_retrieve_reply(hash_key)),
+                (500, {"error": {"message": "boom"}}),  # request 1: continuation fails
+                (200, _openai_retrieve_reply(hash_key)),
+                (200, _openai_final_reply()),  # request 2: goes upstream and resolves
+            ],
+            hash_key,
+        )
+    finally:
+        reset_compression_store()
+
+    assert upstream_calls == 4, "request 2 must reach the upstream, not the cache"
+    assert replies[1]["content"] == "there are 2 rows"
+
+
+def test_openai_json_array_error_is_forwarded_not_502():
+    """A 4xx whose JSON body is an array reaches the client unchanged.
+
+    ``resp_json`` is then a list; the unresolved-CCR check must not call the
+    dict-only tool-call extractor on it, or the turn becomes a generic 502.
+    """
+    reset_compression_store()
+    error_body = [{"message": "invalid tool schema"}]
+
+    async def _retry(method, url, headers, body, *args, **kwargs):  # noqa: ANN001
+        return httpx.Response(422, json=error_body, headers={"content-type": "application/json"})
+
+    try:
+        with patch("headroom.proxy.server.AnyLLMBackend"):
+            app = create_app(_ccr_cache_config())
+            with TestClient(app) as client:
+                client.app.state.proxy._retry_request = _retry
+                resp = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer test-key"},
+                    json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+                )
+    finally:
+        reset_compression_store()
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == error_body
+
+
+_MEMORY_TOOLS = ("memory_save", "memory_search")
+
+
+class _OpenAIMemoryHandler:
+    """Just enough of the memory handler to run injected OpenAI memory tools."""
+
+    def __init__(self) -> None:
+        self.config = type(
+            "MemoryConfig",
+            (),
+            {"inject_context": False, "inject_tools": True, "project_root_override": ""},
+        )()
+        self.initialized = False
+        self.backend = None
+        self.executed: list[str] = []
+
+    def is_project_unresolved(self, request_context):  # noqa: ANN001
+        return False
+
+    def compute_memory_tool_definitions(self, provider: str) -> list[dict]:
+        return [
+            {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+            for name in _MEMORY_TOOLS
+        ]
+
+    def get_beta_headers(self) -> dict[str, str]:
+        return {}
+
+    @staticmethod
+    def _memory_calls(response: dict) -> list[dict]:
+        message = (response.get("choices") or [{}])[0].get("message") or {}
+        return [
+            call
+            for call in message.get("tool_calls") or []
+            if call.get("function", {}).get("name") in _MEMORY_TOOLS
+        ]
+
+    def has_memory_tool_calls(self, response: dict, provider: str) -> bool:
+        return bool(self._memory_calls(response))
+
+    async def handle_memory_tool_calls(self, response, user_id, provider, **kwargs):  # noqa: ANN001
+        results = []
+        for call in self._memory_calls(response):
+            self.executed.append(call["function"]["name"])
+            results.append({"role": "tool", "tool_call_id": call["id"], "content": "ok"})
+        return results
+
+
+def test_openai_cache_skips_a_turn_a_memory_continuation_replaced():
+    """CCR resolved the reply, then a memory tool ran and its continuation won.
+
+    The client body stays the CCR-resolved one; the cache must not store it,
+    because it is a memory tool call the client cannot run.
+    """
+    hash_key = _store_openai_ccr_original()
+    memory_call = {
+        "id": "call_mem",
+        "type": "function",
+        "function": {"name": "memory_search", "arguments": json.dumps({"query": "rows"})},
+    }
+    memory_reply = _openai_completion(
+        {"role": "assistant", "content": None, "tool_calls": [memory_call]}, "tool_calls"
+    )
+    one_request = [
+        (200, _openai_retrieve_reply(hash_key)),  # model asks for the rows
+        (200, memory_reply),  # CCR continuation: model now calls a memory tool
+        (200, _openai_final_reply()),  # memory continuation succeeds
+    ]
+    handler = _OpenAIMemoryHandler()
+    try:
+        replies, upstream_calls = _post_openai_ccr_twice(
+            one_request + one_request, hash_key, memory_handler=handler
+        )
+    finally:
+        reset_compression_store()
+
+    assert upstream_calls == 6, "request 2 must reach the upstream, not the cache"
+    assert handler.executed == ["memory_search", "memory_search"], "memory tool must run each turn"
+    assert replies[0]["tool_calls"][0]["function"]["name"] == "memory_search"
+    assert replies[1] == replies[0]
+
+
+# --------------------------------------------------------------------------
 # 4. The PERF line marks a cache-served turn
 # --------------------------------------------------------------------------
 

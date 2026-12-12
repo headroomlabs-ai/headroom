@@ -17,9 +17,12 @@
 //! - **Untouched fall-through.** Items < 2, non-object items, or a key
 //!   distribution too uneven for tabular form → return [`Compaction::Untouched`]
 //!   so the existing lossy path takes over.
-//! - **Schema = union of all keys**, sorted by descending frequency then
-//!   alphabetically. Sparse fields keep their slot — cells in rows that
-//!   lack the field render as [`CellValue::Missing`].
+//! - **Schema = union of all keys**, in an order consistent with every
+//!   row's own key order (first-seen order breaks ties), so a decoded row
+//!   has its keys in the original order. When the rows disagree on order,
+//!   the columns fall back to descending frequency then alphabetical,
+//!   and the render is not lossless. Sparse fields keep their slot —
+//!   cells in rows that lack the field render as [`CellValue::Missing`].
 //! - **Heterogeneous case.** When < 50% of keys appear in >= 80% of rows,
 //!   look for a discriminator (a string field present in every row whose
 //!   value distribution partitions cleanly). If found, emit
@@ -28,10 +31,13 @@
 //!   with the same inner key set, where flattening doesn't blow up the
 //!   column count by more than `max_flatten_inner_keys`, gets promoted
 //!   into dotted columns (`meta.region`, `meta.tier`).
-//! - **Stringified-JSON.** Cells that classify as
-//!   [`CellClass::StringifiedJson`] become [`CellValue::Nested`] when the
-//!   parsed value is an array of objects (recursive table); otherwise
-//!   [`CellValue::Scalar`] of the parsed value (saves escaping cost).
+//! - **Nested tables.** A column whose every present, non-null value is
+//!   an array of at least two objects becomes a `table` column of
+//!   [`CellValue::Nested`] sub-compactions, at most
+//!   [`MAX_TABLE_NESTING`] levels deep. Any other column keeps such arrays
+//!   as plain JSON. Strings stay strings, even ones that hold JSON
+//!   ([`CellClass::StringifiedJson`]): a nested table decodes to an array,
+//!   never back to the string.
 //! - **Opaque blob.** [`CellClass::Opaque`] cells become
 //!   [`CellValue::OpaqueRef`] keyed by a 12-char SHA-256 prefix.
 //!
@@ -48,6 +54,12 @@ use sha2::{Digest, Sha256};
 use super::classifier::{classify_cell, CellClass, ClassifyConfig};
 use super::ir::{Bucket, CellValue, Compaction, FieldSpec, Row, Schema};
 use crate::ccr::CcrStore;
+
+/// Deepest chain of `table` cells the compactor builds. Each level
+/// CSV-quotes the one inside it, doubling its quotes, so the bound keeps
+/// the text from growing exponentially. Matches the decoder's bound
+/// ([`super::verify::MAX_TABLE_NESTING`]).
+pub const MAX_TABLE_NESTING: usize = super::verify::MAX_TABLE_NESTING;
 
 /// Config for the compactor.
 #[derive(Debug, Clone)]
@@ -102,7 +114,7 @@ impl Default for CompactConfig {
 /// stored — callers that need `<<ccr:...>>` markers to resolve on
 /// retrieval must use [`compact_with_store`] instead.
 pub fn compact(items: &[Value], cfg: &CompactConfig) -> Compaction {
-    compact_inner(items, cfg, None)
+    compact_inner(items, cfg, None, 0)
 }
 
 /// Like [`compact`], but stash every opaque-blob payload in `store` under
@@ -120,13 +132,15 @@ pub fn compact_with_store(
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
 ) -> Compaction {
-    compact_inner(items, cfg, store)
+    compact_inner(items, cfg, store, 0)
 }
 
+/// `nesting` counts the `table` cells this array sits inside.
 fn compact_inner(
     items: &[Value],
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    nesting: usize,
 ) -> Compaction {
     if items.len() < cfg.min_items {
         return Compaction::Untouched(Value::Array(items.to_vec()));
@@ -149,14 +163,14 @@ fn compact_inner(
 
     if core_ratio < cfg.heterogeneous_core_ratio {
         if let Some(disc) = detect_discriminator(items, &key_freqs, cfg) {
-            return bucket_by(items, &disc, cfg, store);
+            return bucket_by(items, &disc, cfg, store, nesting);
         }
         // No clean discriminator — fall through to a sparse Table
         // rather than refusing. A sparse table is still better than
         // letting the lossy path drop fields wholesale.
     }
 
-    build_homogeneous_table(items, &key_freqs, cfg, store)
+    build_homogeneous_table(items, &key_freqs, cfg, store, nesting)
 }
 
 fn compute_key_freqs(items: &[Value]) -> BTreeMap<String, usize> {
@@ -176,11 +190,9 @@ fn build_homogeneous_table(
     key_freqs: &BTreeMap<String, usize>,
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    nesting: usize,
 ) -> Compaction {
-    // Order: descending frequency, then alphabetical for stability.
-    let mut keys: Vec<(&String, &usize)> = key_freqs.iter().collect();
-    keys.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    let ordered_keys: Vec<String> = keys.into_iter().map(|(k, _)| k.clone()).collect();
+    let ordered_keys = column_order(items, key_freqs);
 
     let total = items.len();
     let mut field_specs: Vec<FieldSpec> = ordered_keys
@@ -198,9 +210,10 @@ fn build_homogeneous_table(
 
     let mut rows: Vec<Row> = items
         .iter()
-        .map(|item| build_row(item, &ordered_keys, cfg, store))
+        .map(|item| build_row(item, &ordered_keys, cfg, store, nesting))
         .collect();
 
+    settle_table_columns(&mut field_specs, &mut rows, items, &ordered_keys);
     flatten_uniform_nested(&mut field_specs, &mut rows, cfg);
 
     Compaction::Table {
@@ -212,11 +225,104 @@ fn build_homogeneous_table(
     }
 }
 
+/// Columns in an order consistent with every row's key order, ties
+/// broken by first appearance; `None` from the merge (rows disagree)
+/// falls back to descending frequency, then alphabetical.
+fn column_order(items: &[Value], key_freqs: &BTreeMap<String, usize>) -> Vec<String> {
+    merged_key_order(items).unwrap_or_else(|| {
+        let mut keys: Vec<(&String, &usize)> = key_freqs.iter().collect();
+        keys.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        keys.into_iter().map(|(k, _)| k.clone()).collect()
+    })
+}
+
+/// Topological merge of the rows' key sequences (Kahn's algorithm over
+/// "a comes right before b in some row" edges, smallest first-seen index
+/// first). `None` when the rows order some pair of keys both ways.
+fn merged_key_order(items: &[Value]) -> Option<Vec<String>> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap, HashSet};
+
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut keys: Vec<&str> = Vec::new();
+    let mut edges: HashSet<(usize, usize)> = HashSet::new();
+    for item in items {
+        let mut prev: Option<usize> = None;
+        for k in item.as_object()?.keys() {
+            let id = *index.entry(k.as_str()).or_insert_with(|| {
+                keys.push(k.as_str());
+                keys.len() - 1
+            });
+            if let Some(p) = prev {
+                edges.insert((p, id));
+            }
+            prev = Some(id);
+        }
+    }
+    let mut indegree = vec![0usize; keys.len()];
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); keys.len()];
+    for &(a, b) in &edges {
+        indegree[b] += 1;
+        next[a].push(b);
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..keys.len())
+        .filter(|&i| indegree[i] == 0)
+        .map(Reverse)
+        .collect();
+    let mut order = Vec::with_capacity(keys.len());
+    while let Some(Reverse(i)) = ready.pop() {
+        order.push(keys[i].to_string());
+        for &j in &next[i] {
+            indegree[j] -= 1;
+            if indegree[j] == 0 {
+                ready.push(Reverse(j));
+            }
+        }
+    }
+    (order.len() == keys.len()).then_some(order)
+}
+
+/// A column becomes `table` when every present, non-null cell is a nested
+/// sub-compaction; in any other column, nested cells go back to the plain
+/// JSON array they came from, so a `json` cell never holds a render.
+fn settle_table_columns(
+    specs: &mut [FieldSpec],
+    rows: &mut [Row],
+    items: &[Value],
+    ordered_keys: &[String],
+) {
+    for (col, spec) in specs.iter_mut().enumerate() {
+        let cells = || rows.iter().filter_map(|r| r.0.get(col));
+        if !cells().any(|c| matches!(c, CellValue::Nested(_))) {
+            continue;
+        }
+        let all_nested = cells().all(|c| {
+            matches!(
+                c,
+                CellValue::Nested(_) | CellValue::Missing | CellValue::Scalar(Value::Null)
+            )
+        });
+        if all_nested {
+            spec.type_tag = "table".into();
+            continue;
+        }
+        let key = &ordered_keys[col];
+        for (row, item) in rows.iter_mut().zip(items) {
+            if let (Some(cell @ CellValue::Nested(_)), Some(v)) =
+                (row.0.get_mut(col), item.get(key))
+            {
+                *cell = CellValue::Scalar(v.clone());
+            }
+        }
+    }
+}
+
 fn build_row(
     item: &Value,
     ordered_keys: &[String],
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    nesting: usize,
 ) -> Row {
     let obj = match item.as_object() {
         Some(o) => o,
@@ -226,39 +332,46 @@ fn build_row(
         .iter()
         .map(|k| match obj.get(k) {
             None => CellValue::Missing,
-            Some(v) => cell_from_value(v, cfg, store),
+            Some(v) => cell_from_value(v, cfg, store, nesting),
         })
         .collect();
     Row::new(cells)
 }
 
-fn cell_from_value(v: &Value, cfg: &CompactConfig, store: Option<&Arc<dyn CcrStore>>) -> CellValue {
+fn cell_from_value(
+    v: &Value,
+    cfg: &CompactConfig,
+    store: Option<&Arc<dyn CcrStore>>,
+    nesting: usize,
+) -> CellValue {
     match classify_cell(v, &cfg.classify) {
         CellClass::Scalar => CellValue::Scalar(v.clone()),
         CellClass::JsonObject => CellValue::Scalar(v.clone()), // flatten pass may promote
         CellClass::JsonArray => {
             // Recurse if the inner array is array-of-objects; else scalar.
             if let Value::Array(items) = v {
-                if items.iter().all(|i| matches!(i, Value::Object(_))) && items.len() >= 2 {
-                    return CellValue::Nested(Box::new(compact_inner(items, cfg, store)));
+                // A table cell keeps one key order for all its rows; rows
+                // that disagree stay a literal JSON array, which does.
+                if nesting < MAX_TABLE_NESTING
+                    && items.len() >= cfg.min_items.max(2)
+                    && items.iter().all(|i| matches!(i, Value::Object(_)))
+                    && merged_key_order(items).is_some()
+                {
+                    return CellValue::Nested(Box::new(compact_inner(
+                        items,
+                        cfg,
+                        store,
+                        nesting + 1,
+                    )));
                 }
             }
             CellValue::Scalar(v.clone())
         }
-        CellClass::StringifiedJson(parsed) => {
-            // If the parsed JSON is an array of objects, recurse into a nested table.
-            if let Value::Array(items) = &parsed {
-                if items.iter().all(|i| matches!(i, Value::Object(_))) && items.len() >= 2 {
-                    return CellValue::Nested(Box::new(compact_inner(items, cfg, store)));
-                }
-            }
-            // Keep any other container-shaped string as a string. Un-escaping it would render it
-            // byte-identically to the value it spells (``"[]"`` vs ``[]``), so the csv-schema decoder
-            // could not restore the original type. The formatter JSON-quotes ambiguous strings in
-            // ``json`` columns, so the round-trip comes back as the original string (same rule as the
-            // scalar-looking case in #4053).
-            CellValue::Scalar(v.clone())
-        }
+        // A string stays a string, even one holding JSON. Un-escaping it
+        // (into a nested table or the value it spells) would decode to
+        // that value, never back to the string (#4053). The formatter
+        // JSON-quotes ambiguous strings in `json` columns.
+        CellClass::StringifiedJson(_) => CellValue::Scalar(v.clone()),
         CellClass::Opaque(kind) => {
             let s = match v {
                 Value::String(s) => s,
@@ -507,45 +620,38 @@ fn bucket_by(
     discriminator: &str,
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    nesting: usize,
 ) -> Compaction {
-    let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for item in items {
+    // Buckets are written in key order; `order` records where each input
+    // row went so the decoder can interleave them back.
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
         let key = item
-            .as_object()
-            .and_then(|m| m.get(discriminator))
-            .and_then(|v| v.as_str())
+            .get(discriminator)
+            .and_then(Value::as_str)
             .unwrap_or("__missing__")
             .to_string();
-        groups.entry(key).or_default().push(item.clone());
+        groups.entry(key).or_default().push(i);
     }
+    let mut order = vec![0usize; items.len()];
     let buckets: Vec<Bucket> = groups
         .into_iter()
-        .map(|(key, group_items)| {
-            let inner = compact_inner(&group_items, cfg, store);
-            match inner {
+        .enumerate()
+        .map(|(b, (key, members))| {
+            for &i in &members {
+                order[i] = b;
+            }
+            let group_items: Vec<Value> = members.iter().map(|&i| items[i].clone()).collect();
+            // Always a table, even for one row: a bucket must decode to
+            // its rows, so it cannot fall back to anything else.
+            let freqs = compute_key_freqs(&group_items);
+            match build_homogeneous_table(&group_items, &freqs, cfg, store, nesting) {
                 Compaction::Table { schema, rows, .. } => Bucket {
                     key: Value::String(key),
                     schema,
                     rows,
                 },
-                _ => {
-                    // Sub-compaction declined — fall back to a degenerate
-                    // single-column "value" table holding the raw items.
-                    Bucket {
-                        key: Value::String(key),
-                        schema: Schema {
-                            fields: vec![FieldSpec {
-                                name: "value".into(),
-                                type_tag: "json".into(),
-                                nullable: false,
-                            }],
-                        },
-                        rows: group_items
-                            .into_iter()
-                            .map(|v| Row::new(vec![CellValue::Scalar(v)]))
-                            .collect(),
-                    }
-                }
+                _ => unreachable!("build_homogeneous_table always returns a Table"),
             }
         })
         .collect();
@@ -553,6 +659,7 @@ fn bucket_by(
         discriminator: discriminator.to_string(),
         buckets,
         original_count: items.len(),
+        order,
     }
 }
 
@@ -677,26 +784,87 @@ mod tests {
     }
 
     #[test]
-    fn stringified_json_array_recurses() {
+    fn stringified_json_stays_a_string() {
+        // A nested table decodes to an array, never back to the string
+        // that held it, so stringified JSON is kept as a string cell.
         let items = vec![
             json!({"event": "batch", "payload": r#"[{"x":1},{"x":2},{"x":3}]"#}),
             json!({"event": "batch", "payload": r#"[{"x":4},{"x":5}]"#}),
         ];
         match compact(&items, &cfg()) {
             Compaction::Table { rows, .. } => {
-                // payload column should be Nested(Compaction::Table).
-                let payload_idx = 1; // depends on order; check both
-                let cell0 = &rows[0].0[0];
-                let cell1 = &rows[0].0[1];
-                let nested_count = [cell0, cell1]
-                    .iter()
-                    .filter(|c| matches!(***c, CellValue::Nested(_)))
-                    .count();
-                let _ = payload_idx;
-                assert_eq!(nested_count, 1, "expected exactly one Nested cell");
+                assert!(matches!(&rows[0].0[1], CellValue::Scalar(Value::String(_))));
             }
             other => panic!("expected Table, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn arrays_of_objects_become_a_table_column() {
+        let items = vec![
+            json!({"id": 1, "rec": [{"x": 1}, {"x": 2}]}),
+            json!({"id": 2, "rec": null}),
+            json!({"id": 3, "rec": [{"x": 3}, {"x": 4}]}),
+        ];
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, rows, .. } => {
+                assert_eq!(schema.fields[1].type_tag, "table");
+                assert!(matches!(&rows[0].0[1], CellValue::Nested(_)));
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_column_mixing_tables_and_other_arrays_stays_json() {
+        let items = vec![
+            json!({"id": 1, "rec": [{"x": 1}, {"x": 2}]}),
+            json!({"id": 2, "rec": [{"x": 3}]}),
+        ];
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, rows, .. } => {
+                assert_eq!(schema.fields[1].type_tag, "json");
+                assert!(matches!(&rows[0].0[1], CellValue::Scalar(Value::Array(_))));
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_rows_that_disagree_on_key_order_stay_json() {
+        let rec: Value = serde_json::from_str(r#"[{"b":1,"c":2},{"c":3,"b":4}]"#).unwrap();
+        let items = vec![
+            json!({"id": 1, "rec": rec.clone()}),
+            json!({"id": 2, "rec": rec}),
+        ];
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, .. } => assert_eq!(schema.fields[1].type_tag, "json"),
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_nesting_is_bounded() {
+        let mut v = json!([{"leaf": 1}, {"leaf": 2}]);
+        for _ in 0..6 {
+            v = json!([{"inner": v.clone()}, {"inner": v}]);
+        }
+        let c = compact(v.as_array().unwrap(), &cfg());
+        fn depth(c: &Compaction) -> usize {
+            match c {
+                Compaction::Table { rows, .. } => rows
+                    .iter()
+                    .flat_map(|r| r.0.iter())
+                    .map(|cell| match cell {
+                        CellValue::Nested(sub) => 1 + depth(sub),
+                        _ => 0,
+                    })
+                    .max()
+                    .unwrap_or(0),
+                _ => 0,
+            }
+        }
+        assert_eq!(depth(&c), MAX_TABLE_NESTING);
     }
 
     #[test]
@@ -743,10 +911,13 @@ mod tests {
                 discriminator,
                 buckets,
                 original_count,
+                order,
             } => {
                 assert_eq!(discriminator, "type");
                 assert_eq!(buckets.len(), 2);
                 assert_eq!(original_count, 4);
+                // Buckets are written in key order: "order" then "user".
+                assert_eq!(order, vec![1, 1, 0, 0]);
                 let total_rows: usize = buckets.iter().map(|b| b.rows.len()).sum();
                 assert_eq!(total_rows, 4);
             }
@@ -773,19 +944,33 @@ mod tests {
     }
 
     #[test]
-    fn stable_field_ordering() {
-        // Frequency descending then alphabetical.
-        let items = vec![
-            json!({"common": 1, "z_rare": 1}),
-            json!({"common": 2, "a_rare": 1}),
-            json!({"common": 3}),
-        ];
+    fn columns_follow_the_rows_key_order() {
+        // First-seen order, consistent with every row.
+        let items: Vec<Value> = [
+            r#"{"common":1,"z_rare":1}"#,
+            r#"{"common":2,"a_rare":1}"#,
+            r#"{"common":3}"#,
+        ]
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
         match compact(&items, &cfg()) {
             Compaction::Table { schema, .. } => {
-                assert_eq!(schema.fields[0].name, "common");
-                // Two rare fields with same freq: alphabetical
-                assert_eq!(schema.fields[1].name, "a_rare");
-                assert_eq!(schema.fields[2].name, "z_rare");
+                assert_eq!(schema.field_names(), vec!["common", "z_rare", "a_rare"]);
+            }
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rows_that_disagree_on_key_order_fall_back_to_frequency_order() {
+        let items: Vec<Value> = [r#"{"b":1,"a":1,"c":1}"#, r#"{"a":2,"b":2}"#]
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, .. } => {
+                assert_eq!(schema.field_names(), vec!["a", "b", "c"]);
             }
             other => panic!("got {other:?}"),
         }
