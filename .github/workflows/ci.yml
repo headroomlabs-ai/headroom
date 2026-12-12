@@ -826,6 +826,12 @@ jobs:
         shell: bash
         run: |
           pytest tests/test_cache_breakpoint_diagnostics.py tests/test_private_state_files.py -v
+      - name: Run the Windows scheduled-task action tests
+        shell: bash
+        # The fallback health task's wscript -> PowerShell chain only runs on
+        # Windows; the ubuntu shards skip these tests.
+        run: |
+          pytest tests/test_install/test_supervisors.py -k fallback_action -v
 
   macos-native-wrapper:
     needs: changes

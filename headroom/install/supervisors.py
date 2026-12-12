@@ -182,13 +182,17 @@ def _render_windows_runner(
 
 
 def _render_windows_vbs_launcher(vbs_path: Path, ps1_path: Path) -> ArtifactRecord:
-    """Render a non-interactive VBS launcher that runs powershell with SW_HIDE (no console window)."""
+    """Render a VBS launcher that runs the PowerShell runner with SW_HIDE (no console window).
+
+    It waits for PowerShell and exits with its status, so Task Scheduler's
+    LastTaskResult reports a failed health run instead of the launcher's 0.
+    """
     vbs_path.parent.mkdir(parents=True, exist_ok=True)
     vbs_content = (
         'Set WshShell = CreateObject("WScript.Shell")\r\n'
         'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
         "scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n"
-        f'WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & scriptDir & "\\{ps1_path.name}""", 0, True\r\n'
+        f'WScript.Quit WshShell.Run("powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & scriptDir & "\\{ps1_path.name}""", 0, True)\r\n'
     )
     _write_private_text(vbs_path, vbs_content, OWNER_ONLY_FILE_MODE)
     return ArtifactRecord(kind="script", path=str(vbs_path))
