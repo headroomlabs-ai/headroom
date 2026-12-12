@@ -347,7 +347,9 @@ def test_exhausted_budget_rejects_billable_non_generation_routes_before_upstream
     upstream = _RecordingUpstream()
     try:
         with TestClient(
-            _app_with_upstream(upstream, budget_limit_usd=0.0), client=("127.0.0.1", 50000)
+            _app_with_upstream(upstream, budget_limit_usd=0.0),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
         ) as client:
             response = client.post(path, headers=headers, json=body)
     finally:
@@ -367,7 +369,9 @@ def test_budget_with_room_still_forwards_billable_non_generation_routes(
     upstream = _RecordingUpstream()
     try:
         with TestClient(
-            _app_with_upstream(upstream, budget_limit_usd=1000.0), client=("127.0.0.1", 50000)
+            _app_with_upstream(upstream, budget_limit_usd=1000.0),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
         ) as client:
             response = client.post(path, headers=headers, json=body)
     finally:
@@ -392,7 +396,9 @@ def test_exhausted_budget_leaves_get_metadata_routes_alone(
     upstream = _RecordingUpstream()
     try:
         with TestClient(
-            _app_with_upstream(upstream, budget_limit_usd=0.0), client=("127.0.0.1", 50000)
+            _app_with_upstream(upstream, budget_limit_usd=0.0),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
         ) as client:
             response = client.get(path, headers=headers)
     finally:
