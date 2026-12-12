@@ -184,6 +184,46 @@ def test_shaped_system_does_not_leak_into_session_snapshot(shaped_client) -> Non
     assert turn2["body"]["messages"][0]["content"].count(STEERING_SENTINEL) == 1
 
 
+def test_steering_behind_dynamic_tool_declaration_copies_the_real_target(monkeypatch) -> None:
+    """A trailing Kimi ``select_tools`` declaration (a system message with
+    ``tools``) is not the steering target, so the private copy must go to the
+    system prompt the injector actually writes to; the caller's dicts (the
+    session snapshot) stay pristine and the declaration gets no content."""
+    import copy
+
+    from headroom.proxy import output_shaper
+    from headroom.proxy.gateway_turn import shape_gateway_body
+
+    monkeypatch.setattr(output_shaper, "shaper_enabled_for", lambda config: True)
+    monkeypatch.setattr(output_shaper, "steering_allowed_for", lambda config: True)
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "3")
+
+    declaration = {"role": "system", "tools": openai_tools()}
+    snapshot = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Load and use a browser tool."},
+        declaration,
+    ]
+    pristine = copy.deepcopy(snapshot)
+    provider_body: dict[str, Any] = {"model": "kimi-for-coding", "messages": snapshot}
+    transforms: list[str] = []
+
+    assert shape_gateway_body(
+        provider_body,
+        provider="openai",
+        model_name="kimi-for-coding",
+        config=object(),
+        input_tokens=100,
+        transforms=transforms,
+    )
+    shaped = provider_body["messages"]
+    assert shaped[0]["content"].startswith(SYSTEM_PROMPT)
+    assert shaped[0]["content"].count(STEERING_SENTINEL) == 1
+    assert "content" not in shaped[2]
+    assert snapshot == pristine
+
+
 # --------------------------------------------------------------------------- #
 # I-GATES                                                                      #
 # --------------------------------------------------------------------------- #

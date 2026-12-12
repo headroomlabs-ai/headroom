@@ -1,11 +1,10 @@
-"""Streaming LiteLLM responses must surface OpenAI prompt-cache usage.
+"""Streaming LiteLLM usage must map cache tokens like the non-streaming path.
 
-LiteLLM reports OpenAI prompt caching only under the nested
-``prompt_tokens_details`` (``cached_tokens`` for reads, ``cache_write_tokens``
-for writes); the top-level ``cache_read_input_tokens`` stays ``None``. The
-streaming path read only the top-level field, so every cached OpenAI turn
-served through ``stream_message`` (e.g. Claude Code on gpt-6.1-terra) reported
-the full prompt as uncached ``input_tokens`` and no cache fields at all.
+OpenAI-dialect providers (OpenAI, Azure) report a cached prefix only in
+``usage.prompt_tokens_details.cached_tokens``. ``_anthropic_usage_from_litellm``
+(non-streaming) reads that field; the streaming loop used to read only the
+top-level ``cache_read_input_tokens`` / ``cache_creation_input_tokens``, so a
+cached streamed turn was reported as plain input with no cache fields.
 """
 
 from __future__ import annotations
@@ -15,8 +14,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-litellm_backend = pytest.importorskip("headroom.backends.litellm")
-LiteLLMBackend = litellm_backend.LiteLLMBackend
+from tests._dotenv import importorskip_no_env_leak
+
+importorskip_no_env_leak("litellm")
+
+from headroom.backends.litellm import LiteLLMBackend  # noqa: E402
 
 
 class _FakeAsyncStream:
@@ -33,64 +35,105 @@ class _FakeAsyncStream:
             raise StopAsyncIteration from None
 
 
-def _text_chunk(text: str, finish_reason: str | None = None):
+def _chunks(usage, trailing: bool):
     delta = SimpleNamespace(
-        content=text, reasoning_content=None, thinking_blocks=None, tool_calls=None
+        reasoning_content=None, thinking_blocks=None, content="hi", tool_calls=None
     )
-    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)])
+    choice = SimpleNamespace(finish_reason="stop", delta=delta)
+    if not trailing:
+        return [SimpleNamespace(choices=[choice], usage=usage)]
+    # OpenAI with stream_options.include_usage: usage arrives on a final
+    # chunk whose choices list is empty.
+    return [SimpleNamespace(choices=[choice], usage=None), SimpleNamespace(choices=[], usage=usage)]
 
 
-def _openai_usage_chunk(prompt: int, completion: int, cached: int, written: int):
-    # Shape LiteLLM 1.111 yields for an OpenAI streaming usage chunk.
-    usage = SimpleNamespace(
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        cache_read_input_tokens=None,
-        cache_creation_input_tokens=None,
-        prompt_tokens_details=SimpleNamespace(
-            cached_tokens=cached, cache_write_tokens=written, cache_creation_tokens=written
-        ),
-    )
-    return SimpleNamespace(choices=[], usage=usage)
-
-
-async def _final_usage(chunks) -> dict:
+async def _final_usage(usage, trailing: bool = False) -> dict:
     with (
         patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as mock_acomp,
         patch("headroom.backends.litellm._fetch_bedrock_inference_profiles", return_value={}),
     ):
-        mock_acomp.return_value = _FakeAsyncStream(chunks)
+        mock_acomp.return_value = _FakeAsyncStream(_chunks(usage, trailing))
         backend = LiteLLMBackend(provider="openai")
-        body = {"model": "gpt-6.1-terra", "messages": [{"role": "user", "content": "hi"}]}
-        events = [ev.data async for ev in backend.stream_message(body, {})]
-    (delta,) = [e for e in events if e.get("type") == "message_delta"]
-    return delta["usage"]
+        body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+        events = [e async for e in backend.stream_message(body, {})]
+    return next(e.data["usage"] for e in events if e.event_type == "message_delta")
 
 
 @pytest.mark.asyncio
-async def test_stream_surfaces_openai_cached_tokens() -> None:
-    usage = await _final_usage(
-        [_text_chunk("OK", "stop"), _openai_usage_chunk(7842, 5, cached=7836, written=0)]
+async def test_stream_maps_openai_dialect_cached_tokens() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=800),
     )
-    assert usage == {
-        "input_tokens": 6,
-        "output_tokens": 5,
-        "cache_read_input_tokens": 7836,
-        "cache_creation_input_tokens": 0,
-    }
+    final = await _final_usage(usage)
+    assert final["input_tokens"] == 200
+    assert final["cache_read_input_tokens"] == 800
+    assert final["output_tokens"] == 5
 
 
 @pytest.mark.asyncio
-async def test_stream_surfaces_openai_cache_writes() -> None:
-    usage = await _final_usage(
-        [_text_chunk("OK", "stop"), _openai_usage_chunk(7842, 5, cached=0, written=7836)]
+async def test_stream_maps_details_cache_creation_tokens() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=600, cache_creation_tokens=300),
     )
-    assert usage["input_tokens"] == 6
-    assert usage["cache_read_input_tokens"] == 0
-    assert usage["cache_creation_input_tokens"] == 7836
+    final = await _final_usage(usage)
+    assert final["input_tokens"] == 100
+    assert final["cache_read_input_tokens"] == 600
+    assert final["cache_creation_input_tokens"] == 300
 
 
 @pytest.mark.asyncio
-async def test_stream_without_usage_chunk_falls_back_to_delta_count() -> None:
-    usage = await _final_usage([_text_chunk("a"), _text_chunk("b", "stop")])
-    assert usage == {"output_tokens": 2}
+async def test_stream_top_level_cache_fields_unchanged() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        cache_read_input_tokens=800,
+        cache_creation_input_tokens=0,
+    )
+    final = await _final_usage(usage)
+    assert final["input_tokens"] == 200
+    assert final["cache_read_input_tokens"] == 800
+
+
+@pytest.mark.asyncio
+async def test_stream_without_cache_reports_full_input() -> None:
+    usage = SimpleNamespace(prompt_tokens=1000, completion_tokens=5)
+    final = await _final_usage(usage)
+    assert final["input_tokens"] == 1000
+    assert "cache_read_input_tokens" not in final
+
+
+@pytest.mark.asyncio
+async def test_trailing_usage_chunk_maps_cached_tokens() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=800),
+    )
+    final = await _final_usage(usage, trailing=True)
+    assert final == {"input_tokens": 200, "output_tokens": 5, "cache_read_input_tokens": 800}
+
+
+@pytest.mark.asyncio
+async def test_trailing_usage_maps_canonical_cache_write_tokens() -> None:
+    # LiteLLM's canonical OpenAI-dialect write field; cache_creation_tokens is
+    # only its older alias.
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=0, cache_write_tokens=800),
+    )
+    final = await _final_usage(usage, trailing=True)
+    assert final == {"input_tokens": 200, "output_tokens": 5, "cache_creation_input_tokens": 800}
+
+
+@pytest.mark.asyncio
+async def test_output_only_trailing_usage_omits_input_tokens() -> None:
+    # A present input_tokens on message_delta is treated as a cumulative update
+    # and would overwrite the message_start count, so an output-only usage
+    # chunk must not invent input_tokens=0.
+    final = await _final_usage(SimpleNamespace(completion_tokens=5), trailing=True)
+    assert final == {"output_tokens": 5}

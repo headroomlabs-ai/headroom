@@ -69,13 +69,29 @@ logger = logging.getLogger(__name__)
 _FALLBACK_WARNING_SHOWN = False
 _UNKNOWN_MODEL_WARNINGS: set[str] = set()
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-_DANGLING_ANSI_STYLE_SUFFIX_RE = re.compile(r"(?:\[[0-9;]*m\])+$")
+_ANSI_STYLE_MARKER_RE = re.compile(r"\[[0-9;]*m\]")
+
+
+def _strip_dangling_style_markers(text: str) -> str:
+    """Drop the run of ``[<digits;>m]`` markers at the end of ``text``.
+
+    Walks back one marker at a time. A ``(?:...)+$`` regex does the same job,
+    but its backtracking is quadratic in the length of the client-supplied
+    model id (CodeQL py/polynomial-redos).
+    """
+    end = len(text)
+    while text.endswith("m]", 0, end):
+        start = text.rfind("[", 0, end - 2)
+        if start < 0 or not _ANSI_STYLE_MARKER_RE.fullmatch(text, start, end):
+            break
+        end = start
+    return text[:end]
 
 
 def sanitize_anthropic_model_id(model: str) -> str:
     """Return an Anthropic model id without terminal styling artifacts."""
     cleaned = _ANSI_ESCAPE_RE.sub("", str(model)).strip()
-    return _DANGLING_ANSI_STYLE_SUFFIX_RE.sub("", cleaned)
+    return _strip_dangling_style_markers(cleaned)
 
 
 # `[1m]` is not only an ANSI artifact: Claude Code appends it to a model id to
@@ -84,13 +100,12 @@ def sanitize_anthropic_model_id(model: str) -> str:
 # keep stripping it before forwarding (#2027) — but the tier it encodes has to
 # be read off the id *before* that happens, or a 1M request gets budgeted as if
 # it were the base model's window.
-_CONTEXT_1M_SUFFIX_RE = re.compile(r"(?:\[1m\])+$")
 CONTEXT_1M_TOKENS = 1_000_000
 
 
 def has_context_1m_suffix(model: str) -> bool:
     """Return True if ``model`` carries Claude Code's ``[1m]`` 1M-tier marker."""
-    return bool(_CONTEXT_1M_SUFFIX_RE.search(_ANSI_ESCAPE_RE.sub("", str(model)).strip()))
+    return _ANSI_ESCAPE_RE.sub("", str(model)).strip().endswith("[1m]")
 
 
 def sanitize_anthropic_model_metadata(value: Any) -> Any:
@@ -548,6 +563,22 @@ def _infer_model_tier(model: str) -> str | None:
     return None
 
 
+def _warn_no_client_once(stacklevel: int) -> None:
+    """Advise SDK callers once per process that counting is approximate."""
+    global _FALLBACK_WARNING_SHOWN
+
+    if _FALLBACK_WARNING_SHOWN:
+        return
+    warnings.warn(
+        "AnthropicProvider: No client provided, using tiktoken approximation. "
+        "For accurate counting, pass an Anthropic client: "
+        "AnthropicProvider(client=Anthropic())",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+    _FALLBACK_WARNING_SHOWN = True
+
+
 class AnthropicTokenCounter(TokenCounter):
     """Token counter for Anthropic models.
 
@@ -570,23 +601,14 @@ class AnthropicTokenCounter(TokenCounter):
             warn: If False, suppresses the no-client UserWarning (useful for
                   internal proxy usage where approximation is intentional).
         """
-        global _FALLBACK_WARNING_SHOWN
-
         self.model = model
         self._client = client
         self._encoding: Any = None
         self._count_cache = TokenCountCache()
         self._use_api = client is not None
 
-        if not self._use_api and warn and not _FALLBACK_WARNING_SHOWN:
-            warnings.warn(
-                "AnthropicProvider: No client provided, using tiktoken approximation. "
-                "For accurate counting, pass an Anthropic client: "
-                "AnthropicProvider(client=Anthropic())",
-                UserWarning,
-                stacklevel=4,
-            )
-            _FALLBACK_WARNING_SHOWN = True
+        if not self._use_api and warn:
+            _warn_no_client_once(stacklevel=5)
 
         # Load tiktoken as fallback — bounded, so a stalled vocab download can't
         # hang token counting inside a request (tiktoken's downloader has no
@@ -821,7 +843,7 @@ class AnthropicProvider(Provider):
         """
         self._client = client
         self._warn = warn
-        self._token_counters: dict[str, AnthropicTokenCounter] = {}
+        self._token_counters: dict[str, TokenCounter] = {}
 
         # Build context limits: defaults -> config file -> env var -> explicit
         self._context_limits = {**ANTHROPIC_CONTEXT_LIMITS}
@@ -847,16 +869,35 @@ class AnthropicProvider(Provider):
     def get_token_counter(self, model: str) -> TokenCounter:
         """Get token counter for a model.
 
-        If a client was provided to the provider, uses the Token Count API.
-        Otherwise falls back to tiktoken approximation.
+        With a client, counts through Anthropic's Token Count API
+        (``AnthropicTokenCounter``): that is Claude's real tokenizer, so it
+        stays distinct from every local approximation.
+
+        Without a client, defers to the tokenizer registry
+        (``headroom.tokenizers.get_tokenizer``), which prices Claude against
+        tiktoken ``o200k_base`` (see ``TokenizerRegistry._create_anthropic``).
+        Proxy handlers count with the registry, and the proxy pipeline counts
+        with this provider, so a second local approximation here
+        (``cl100k_base`` x 1.1) made ``tokens_saved`` a difference of two
+        rulers, about 10% apart on identical messages (#5037). This mirrors
+        ``OpenAIProvider.get_token_counter`` (#2761): one local ruler per model.
         """
         model = sanitize_anthropic_model_id(model)
         if model not in self._token_counters:
-            self._token_counters[model] = AnthropicTokenCounter(
-                model=model,
-                client=self._client,
-                warn=self._warn,
-            )
+            if self._client is not None:
+                self._token_counters[model] = AnthropicTokenCounter(
+                    model=model,
+                    client=self._client,
+                    warn=self._warn,
+                )
+            else:
+                if self._warn:
+                    # Same frame the AnthropicTokenCounter path reports: the
+                    # caller of whoever asked for the counter.
+                    _warn_no_client_once(stacklevel=4)
+                from headroom.tokenizers import get_tokenizer
+
+                self._token_counters[model] = cast(Any, get_tokenizer(model))
         return self._token_counters[model]
 
     def get_context_limit(self, model: str) -> int:
