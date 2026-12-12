@@ -50,15 +50,33 @@ _COMMENT_RES = {
     "ini": re.compile(r"^[#;]"),
 }
 
-# Content where whole-line elision is unsafe: a '#' line inside a YAML block
-# scalar or a TOML multi-line string is data, not a comment. Detection is
-# deliberately over-broad — when in doubt, Tier 2 stays off.
-# Block scalars can be sequence items as well as mapping values; indentation
-# and chomping indicators may appear in either order, and a header can carry
-# a trailing comment. Conservatively skip elision for every such header.
-_YAML_BLOCK_SCALAR_RE = re.compile(
-    r"(?:^|[ \t:])[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE
+# Strict YAML block-scalar header: must be a mapping value (`key: |`) or
+# sequence item (`- |`), optionally carrying anchors (`&name`) and/or tags
+# (`!Sub`, `!!str`) in either order, with NO `#` comment before the indicator.
+# A mapping key may be quoted (and then contain `#`), or plain, where `#` is
+# only a comment when preceded by whitespace (`a#b` is one plain scalar).
+_YAML_KEY = (
+    r"(?:\"(?:[^\"\\\r\n]|\\.)*\"[ \t]*"
+    r"|'(?:[^'\r\n]|'')*'[ \t]*"
+    r"|[^#\s\[\{\"'](?:[^#\r\n]|(?<![ \t])#)*?)"
 )
+_YAML_STRICT_BLOCK_HEADER_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]+|" + _YAML_KEY + r":[ \t]+)"
+    r"(?:(?:&[^\s\[\]\{\},]+|![^\s]+)[ \t]+)*"
+    r"[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$"
+)
+# Compact sequence-mapping block header (`- run: &script |`), where the
+# mapping key (not a `!tag` or `&anchor`) starts after `- ` and sets the
+# indentation baseline rather than the `-` column.
+_YAML_COMPACT_SEQ_MAP_BLOCK_RE = re.compile(
+    r"^[ \t]*-[ \t]+(?![!&*])" + _YAML_KEY + r":[ \t]+"
+    r"(?:(?:&[^\s\[\]\{\},]+|![^\s]+)[ \t]+)*"
+    r"[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$"
+)
+# Standalone block-scalar indicator on its own line (`    |` after `  key:`).
+# Its baseline indentation belongs to the preceding mapping node, so we bail
+# out conservatively rather than guessing.
+_YAML_STANDALONE_BLOCK_RE = re.compile(r"^[ \t]*[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$")
 # A quoted scalar that stays open at the end of its line: its continuation
 # lines are string data even when they start with '#'. A quoted scalar can
 # only begin at the start of a line or right after whitespace or one of the
@@ -171,13 +189,23 @@ class ConfigCompressor:
         # the elided lines are only droppable because the original is stored.
         if self.config.enable_ccr and self._elision_safe(content, flavor):
             stripped, elided = self._strip_comment_lines(content, flavor)
-            if elided > 0:
+            # The marker goes on its own line, so the YAML a reader sees is the
+            # stripped text plus that separator. Verify equivalence on exactly
+            # that prefix: a separator after a final block scalar changes it.
+            displayed = stripped + ("" if stripped.endswith("\n") else "\n")
+            # Only write to CCR store if elision can beat marker overhead and
+            # (for YAML) preserves the parsed document value when PyYAML can parse it.
+            if (
+                elided > 0
+                and len(content) - (len(stripped) + 80) >= self.config.min_savings_chars
+                and (flavor != "yaml" or self._yaml_values_equal(content, displayed))
+            ):
                 ccr_hash = self._store_original(content, stripped)
                 if ccr_hash is not None:
                     marker = (
                         f"[{elided} comment/blank lines elided. Retrieve original: hash={ccr_hash}]"
                     )
-                    working = stripped + ("" if stripped.endswith("\n") else "\n") + marker
+                    working = displayed + marker
                     lines_elided = elided
 
         # Tier 1: reversible run/stanza folding; self-verified round-trip.
@@ -253,22 +281,126 @@ class ConfigCompressor:
         return folded, ccr_hash
 
     @staticmethod
+    def _scan_yaml(content: str) -> tuple[bool, str, int]:
+        """Single shared YAML scanner for both safety checks and comment elision.
+
+        Returns ``(safe_to_elide, stripped_text, elided_count)``.
+        """
+        had_trailing = content.endswith("\n")
+        lines = (content[:-1] if had_trailing else content).split("\n")
+        kept: list[str] = []
+        outer: list[str] = []
+        elided = 0
+        block_indent: int | None = None
+        comment_re = _COMMENT_RES["yaml"]
+
+        for line in lines:
+            if block_indent is not None:
+                if not line.strip():
+                    kept.append(line)
+                    continue
+                indent = len(line) - len(line.lstrip(" \t"))
+                if indent > block_indent:
+                    kept.append(line)
+                    continue
+                block_indent = None
+
+            if comment_re.match(line) or not line.strip():
+                elided += 1
+                continue
+
+            if _YAML_STANDALONE_BLOCK_RE.match(line):
+                return False, content, 0
+
+            kept.append(line)
+            outer.append(line)
+            if _YAML_STRICT_BLOCK_HEADER_RE.match(line):
+                # For a compact sequence-mapping header (`- run: |`), the
+                # mapping key's column is the indentation baseline (not the `-`),
+                # while a direct tagged sequence scalar (`- !<tag:...> |`) keeps
+                # the `-` column as its baseline.
+                stripped_left = line.lstrip(" \t")
+                base_indent = len(line) - len(stripped_left)
+                if _YAML_COMPACT_SEQ_MAP_BLOCK_RE.match(line):
+                    after_dash = stripped_left[1:]
+                    dash_ws = len(after_dash) - len(after_dash.lstrip(" \t"))
+                    block_indent = base_indent + 1 + dash_ws
+                else:
+                    block_indent = base_indent
+
+        # If the file ends inside a block scalar without a trailing newline,
+        # appending the CCR marker's separating '\n' would alter a clip/keep
+        # scalar's value. Decline elision in that case.
+        if block_indent is not None and not had_trailing:
+            return False, content, 0
+
+        if _YAML_OPEN_QUOTE_RE.search("\n".join(outer)):
+            return False, content, 0
+
+        stripped = "\n".join(kept) + ("\n" if had_trailing else "")
+        return True, stripped, elided
+
+    @staticmethod
+    def _yaml_values_equal(original: str, stripped: str) -> bool:
+        """Verify O(n) YAML event-stream equivalence using ``yaml.parse``.
+
+        Comparing parser events instead of ``safe_load`` avoids expanding YAML
+        aliases (preventing exponential CPU / ``RecursionError`` on cyclic or
+        shared aliases) and supports custom tags like CloudFormation's ``!Sub``
+        without constructing arbitrary Python objects. Declines elision if
+        parsing fails.
+        """
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            return True
+        try:
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            orig_events = [
+                (
+                    type(ev).__name__,
+                    getattr(ev, "value", None),
+                    getattr(ev, "tag", None),
+                    getattr(ev, "anchor", None),
+                )
+                for ev in yaml.parse(original, Loader=loader)
+            ]
+            new_events = [
+                (
+                    type(ev).__name__,
+                    getattr(ev, "value", None),
+                    getattr(ev, "tag", None),
+                    getattr(ev, "anchor", None),
+                )
+                for ev in yaml.parse(stripped, Loader=loader)
+            ]
+        except yaml.YAMLError:
+            return False
+        return orig_events == new_events
+
+    @staticmethod
     def _elision_safe(content: str, flavor: str) -> bool:
-        """False when a '#' line could be data (block scalars, multi-line strings)."""
+        """False when a '#' line could be data (open multi-line quotes, standalone
+        YAML block indicators, unterminated trailing block scalars, or TOML triple-quotes).
+        """
         if flavor == "yaml":
-            if _YAML_BLOCK_SCALAR_RE.search(content):
-                return False
-            # Real comment lines cannot open a scalar, and their prose is full
-            # of stray quotes, so look for open quotes on the other lines only.
-            uncommented, _ = ConfigCompressor._strip_comment_lines(content, flavor)
-            return not _YAML_OPEN_QUOTE_RE.search(uncommented)
+            safe, _, _ = ConfigCompressor._scan_yaml(content)
+            return safe
         if flavor == "toml":
             return not _TOML_MULTILINE_RE.search(content)
         return True
 
     @staticmethod
     def _strip_comment_lines(content: str, flavor: str) -> tuple[str, int]:
-        """Drop whole-line comments (and, outside INI, blank lines)."""
+        """Drop whole-line comments (and, outside INI, blank lines).
+
+        For YAML, delegates to :meth:`_scan_yaml` so safety checks and comment
+        elision share the exact same block-scalar state machine.
+        """
+        if flavor == "yaml":
+            _, stripped, elided = ConfigCompressor._scan_yaml(content)
+            return stripped, elided
+
         comment_re = _COMMENT_RES.get(flavor, _COMMENT_RES["yaml"])
         keep_blanks = flavor == "ini"
         had_trailing = content.endswith("\n")
