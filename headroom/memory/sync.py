@@ -88,6 +88,10 @@ class AgentMemoryAdapter(ABC):
         """Hash a note as this adapter represents it on disk."""
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
+    def upgrade_snapshot(self, previous_fingerprint: str, memories: list[Any]) -> int:
+        """Restore notes from an unchanged DB before import. Return the export count."""
+        return 0
+
     @abstractmethod
     async def read_memories(self) -> list[AgentMemory]:
         """Read memories from the agent's native format.
@@ -210,15 +214,15 @@ async def sync(
         all_memories = await backend.get_user_memories(user_id, limit=None)
         current_db_fp = _db_fingerprint(all_memories)
 
-        if (
-            prev.get("agent_fingerprint") == current_agent_fp
-            and prev.get("db_fingerprint") == current_db_fp
-        ):
+        db_unchanged = prev.get("db_fingerprint") == current_db_fp
+        if db_unchanged and prev.get("agent_fingerprint") == current_agent_fp:
             result.duration_ms = (time.monotonic() - start) * 1000
             logger.info(
                 f"Sync [{adapter.agent_name}]: no-op — nothing changed ({result.duration_ms:.1f}ms)"
             )
             return result
+        if db_unchanged and prev.get("agent_fingerprint"):
+            result.exported = adapter.upgrade_snapshot(prev["agent_fingerprint"], all_memories)
     else:
         all_memories = await backend.get_user_memories(user_id, limit=None)
 
@@ -229,7 +233,7 @@ async def sync(
     # Re-fetch if imports happened (new entries)
     if result.imported > 0:
         all_memories = await backend.get_user_memories(user_id, limit=None)
-    result.exported = await sync_export(backend, adapter, user_id, all_memories)
+    result.exported += await sync_export(backend, adapter, user_id, all_memories)
 
     # --- Update sync state ---
     state = _load_sync_state(state_path)

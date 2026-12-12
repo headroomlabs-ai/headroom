@@ -678,6 +678,35 @@ class TestCodexAdapter:
         assert agents_md.read_text(encoding="utf-8").startswith("# Existing instructions\n")
 
     @pytest.mark.asyncio
+    async def test_sync_deduplicates_a_note_after_trimming_line_ends(self, agents_md, tmp_path):
+        backend = FakeBackend()
+        note = "Deployment checklist  \nUse the blue pool.\t\n\n  Keep the rollback steps."
+        backend.add_memory(note)
+        adapter = CodexAdapter(agents_md)
+        state = tmp_path / "state.json"
+        assert (await sync(backend, adapter, "tcms", state)).exported == 1
+        assert [m.content for m in await adapter.read_memories()] == [note]
+
+        before = adapter.fingerprint()
+        cleaned = "\n".join(line.rstrip(" \t") for line in agents_md.read_text().split("\n"))
+        agents_md.write_text(cleaned, encoding="utf-8", newline="\n")
+        assert adapter.fingerprint() != before
+
+        result = await sync(backend, adapter, "tcms", state)
+        assert (result.imported, result.exported) == (0, 0)
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [note]
+        assert agents_md.read_text(encoding="utf-8") == cleaned
+
+    @pytest.mark.asyncio
+    async def test_write_deduplicates_line_end_variants_without_rewriting_the_note(self, agents_md):
+        adapter = CodexAdapter(agents_md)
+        note = "Deployment checklist  \nUse the blue pool."
+        trimmed = "Deployment checklist\nUse the blue pool."
+
+        assert await adapter.write_memories([{"content": note}, {"content": trimmed}]) == 1
+        assert [m.content for m in await adapter.read_memories()] == [note]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("newline", ["\n", "\r\n"])
     async def test_sync_keeps_blank_lines_after_editor_save(self, agents_md, tmp_path, newline):
         backend = FakeBackend()
@@ -697,6 +726,52 @@ class TestCodexAdapter:
         assert (result.imported, result.exported) == (0, 0)
         assert len(await backend.get_user_memories("tcms")) == 1
         assert (await adapter.read_memories())[0].content == note.replace("\r\n", "\n")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("edit", [False, True])
+    async def test_upgrade_of_abbreviated_note_without_heading_row(self, agents_md, tmp_path, edit):
+        class LegacyCodexAdapter(CodexAdapter):
+            async def write_memories(self, memories):
+                # The old writer exported just the first line of each note.
+                bullets = "".join(f"- {mem['content'].splitlines()[0]}\n" for mem in memories)
+                agents_md.write_text(
+                    "<!-- headroom:memory:start -->\n## Headroom Shared Memory\n\n"
+                    f"{bullets}<!-- headroom:memory:end -->\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                return len(memories)
+
+            def fingerprint(self):
+                if not agents_md.exists():
+                    return "empty"
+                data = agents_md.name.encode() + b"\0" + agents_md.read_bytes()
+                return hashlib.sha256(data).hexdigest()[:16]
+
+        backend = FakeBackend()
+        note = "Deployment checklist\nKeep the green pool ready."
+        backend.add_memory(note)
+        state = tmp_path / "state.json"
+        first = await sync(backend, LegacyCodexAdapter(agents_md), "tcms", state)
+        assert (first.imported, first.exported) == (0, 1)
+        if edit:
+            text = agents_md.read_text(encoding="utf-8")
+            agents_md.write_text(
+                text.replace("- Deployment checklist", "- New standalone note"),
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        adapter = CodexAdapter(agents_md)
+        upgraded = await sync(backend, adapter, "tcms", state)
+        assert (upgraded.imported, upgraded.exported) == (int(edit), 1)
+        expected = [note, "New standalone note"] if edit else [note]
+        assert [m.content for m in await backend.get_user_memories("tcms")] == expected
+        assert sorted(m.content for m in await adapter.read_memories()) == sorted(expected)
+        snapshot = agents_md.read_bytes()
+        again = await sync(backend, adapter, "tcms", state)
+        assert (again.imported, again.exported) == (0, 0)
+        assert agents_md.read_bytes() == snapshot
 
     @pytest.mark.asyncio
     async def test_ordinary_sync_rechecks_state_written_by_legacy_renderer(

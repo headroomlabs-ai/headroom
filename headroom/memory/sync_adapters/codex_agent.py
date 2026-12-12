@@ -64,8 +64,45 @@ class CodexAdapter(AgentMemoryAdapter):
         self._path = Path(agents_md_path) if agents_md_path else Path.cwd() / "AGENTS.md"
 
     def memory_content_hash(self, content: str) -> str:
-        """Match both the original note and its LF-normalized file form."""
-        return super().memory_content_hash(_normalize_note(content))
+        """Ignore editor cleanup of line endings and trailing spaces in comparisons."""
+        comparable = "\n".join(line.rstrip(" \t") for line in _normalize_note(content).split("\n"))
+        return super().memory_content_hash(comparable)
+
+    def upgrade_snapshot(self, previous_fingerprint: str, memories: list[Any]) -> int:
+        """Expand the old writer's first-line bullets before they become new DB rows."""
+        if not self._path.is_file():
+            return 0
+        raw = self._path.read_bytes()
+        legacy_hash = hashlib.sha256(self._path.name.encode() + b"\0" + raw).hexdigest()[:16]
+        if legacy_hash != previous_fingerprint:
+            return 0  # A file edited since the last sync needs the ordinary import.
+
+        content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        match = _MARKER_PATTERN.search(content)
+        if not match or _MULTILINE_FORMAT in match.group(1).split("\n"):
+            return 0
+
+        facts = dict.fromkeys(_parse_facts(match.group(1)))
+        notes = {_normalize_note(mem.content): mem for mem in memories}
+        replacements: dict[str, list[str]] = {}
+        for note, mem in notes.items():
+            # Match the old writer exactly. Keep genuine standalone notes and
+            # let ordinary export handle any additional notes for those headings.
+            heading = mem.content.partition("\n")[0].strip()
+            if heading not in facts or heading in notes:
+                continue
+            meta = mem.metadata or {}
+            if (
+                meta.get("source_agent") == self.agent_name
+                and meta.get("sync_direction") == "import"
+            ):
+                continue
+            replacements.setdefault(heading, []).append(note)
+        if not replacements:
+            return 0
+        expanded = dict.fromkeys(note for fact in facts for note in replacements.get(fact, [fact]))
+        self._write_section(content, expanded)
+        return sum(len(group) for group in replacements.values())
 
     async def read_memories(self) -> list[AgentMemory]:
         """Read memories from the headroom section of AGENTS.md."""
@@ -78,7 +115,11 @@ class CodexAdapter(AgentMemoryAdapter):
             return []
 
         return [
-            AgentMemory(content=fact, source_file=self._path.name)
+            AgentMemory(
+                content=fact,
+                source_file=self._path.name,
+                content_hash=self.memory_content_hash(fact),
+            )
             for fact in _parse_facts(match.group(1))
         ]
 
@@ -101,16 +142,23 @@ class CodexAdapter(AgentMemoryAdapter):
         # same first line remain distinct.
         existing_match = _MARKER_PATTERN.search(existing_content)
         facts = dict.fromkeys(_parse_facts(existing_match.group(1))) if existing_match else {}
+        known_hashes = {self.memory_content_hash(fact) for fact in facts}
 
         added = 0
         for mem in memories:
             fact = _normalize_note(mem["content"])
-            if fact and fact not in facts:
+            content_hash = self.memory_content_hash(fact)
+            if fact and content_hash not in known_hashes:
                 facts[fact] = None
+                known_hashes.add(content_hash)
                 added += 1
 
         if not added:
             return 0
+        self._write_section(existing_content, facts)
+        return added
+
+    def _write_section(self, existing_content: str, facts: dict[str, None]) -> None:
         lines = [_MULTILINE_FORMAT, "", "## Headroom Shared Memory", ""]
         for fact in facts:
             first, *continuations = fact.split("\n")
@@ -132,7 +180,6 @@ class CodexAdapter(AgentMemoryAdapter):
             content = section + "\n"
 
         self._path.write_text(content, encoding="utf-8", newline="\n")
-        return added
 
     def fingerprint(self) -> str:
         """Hash of AGENTS.md contents."""
