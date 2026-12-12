@@ -284,6 +284,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **code:** fix two `CodeAwareCompressor` AST-reassembly bugs: an exported JS/TS function or class (`export function foo() {`) produced a duplicated `export export` keyword and invalid syntax, because line-based node slicing (used to preserve indentation) pulled in the preceding `export` sibling's text on top of the `export_statement` handler's own prefix reconstruction. Separately, in every supported language, a doc comment immediately above a top-level function, class, or type was detached from its declaration during extraction and re-emitted in a cluster at the end of the compressed output instead of staying attached to what it documents.
 - * **proxy:** Buffered upstream responses containing a `server_tool_use` (or any other unrecognized Anthropic content block) no longer turn a fully-generated response into an HTTP 502. `StreamingMixin._response_to_sse` raised `ValueError` on unknown block types after the entire upstream generation had already been buffered, so a slow-but-successful response failed and the client retried the whole multi-minute request. Unknown blocks are now emitted verbatim in `content_block_start` (following the existing redacted_thinking` pattern), so `server_tool_use`, `server_tool_result`, `mcp_tool_use`, and future block types round-trip ([#1806](https://github.com/headroomlabs-ai/headroom/issues/1806)).
 
+## [0.47.0](https://github.com/headroomlabs-ai/headroom/compare/v0.46.0...v0.47.0) (2026-12-12)
+
+
+### Features
+
+* **kompress:** pause Kompress while it keeps saving almost nothing ([#5188](https://github.com/headroomlabs-ai/headroom/issues/5188)) ([53a6a79](https://github.com/headroomlabs-ai/headroom/commit/53a6a79bb3408b380cf3185ee5d87f6aba0044d2))
+* **memory:** add opt-in trust score to memory search results ([#5090](https://github.com/headroomlabs-ai/headroom/issues/5090)) ([b3efcc9](https://github.com/headroomlabs-ai/headroom/commit/b3efcc954d55287763bdae3a826624ae883e7d95))
+
+
+### Bug Fixes
+
+* **ccr:** stop re-injecting proactive expansions from many turns back ([#5187](https://github.com/headroomlabs-ai/headroom/issues/5187)) ([cd76c62](https://github.com/headroomlabs-ai/headroom/commit/cd76c62d1a3a3af37908ad8cbe08b24c1aebc0f1))
+* count every request with one token counter ([#5045](https://github.com/headroomlabs-ai/headroom/issues/5045)) ([e4d4277](https://github.com/headroomlabs-ai/headroom/commit/e4d4277ddd310a2409833ffbcb9155c44254c7e6))
+* **install:** launch spawned runner in its own systemd scope ([#5072](https://github.com/headroomlabs-ai/headroom/issues/5072)) ([80afc07](https://github.com/headroomlabs-ai/headroom/commit/80afc07a5e118a121ddc29c405816710c8ab9ad9))
+* **learn:** close an unclosed code fence before the managed block end marker ([#5155](https://github.com/headroomlabs-ai/headroom/issues/5155)) ([345db93](https://github.com/headroomlabs-ai/headroom/commit/345db93e5d393d09f67e5cfb70bcbea6b84290a4))
+* **log-compressor:** keep unclassified failure lines when no ERROR/WARN/FAIL line exists ([#5132](https://github.com/headroomlabs-ai/headroom/issues/5132)) ([e058a06](https://github.com/headroomlabs-ai/headroom/commit/e058a0615534870af167a9284ca739bb8b798e7f))
+* **proxy:** cache the CCR-resolved reply on OpenAI chat ([#5150](https://github.com/headroomlabs-ai/headroom/issues/5150)) ([361b69b](https://github.com/headroomlabs-ai/headroom/commit/361b69bd850ff978967f89f06b5353bf74a989ad))
+* **proxy:** compress against the model window the client declares ([#5185](https://github.com/headroomlabs-ai/headroom/issues/5185)) ([da5d50d](https://github.com/headroomlabs-ai/headroom/commit/da5d50d8913ba54510c2ea53ff66f4710ff87985))
+* **proxy:** record proxy-run memory calls in the client stream ([#4888](https://github.com/headroomlabs-ai/headroom/issues/4888)) ([#4889](https://github.com/headroomlabs-ai/headroom/issues/4889)) ([505eb13](https://github.com/headroomlabs-ai/headroom/commit/505eb1334caf7b7d516a0fe6da1c40622c7f903e))
+* **proxy:** refuse billable batch and passthrough routes once --budget is spent ([#5149](https://github.com/headroomlabs-ai/headroom/issues/5149)) ([4006360](https://github.com/headroomlabs-ai/headroom/commit/40063605f0f0bd745d7da825c6053140a0783afe))
+* **security:** drop unpatched orjson from [proxy] and bump e2e css-what to 8.1.0 ([#5264](https://github.com/headroomlabs-ai/headroom/issues/5264)) ([9b28a8a](https://github.com/headroomlabs-ai/headroom/commit/9b28a8a1397ab2cf8a82b3449c0b3f4fe1a2b13d))
+
+
+### Dependencies
+
+* bump the npm-minor-patch group across 1 directory with 6 updates ([#5241](https://github.com/headroomlabs-ai/headroom/issues/5241)) ([0c368c2](https://github.com/headroomlabs-ai/headroom/commit/0c368c2efc89e770f1e1401d6d2d82872336fd71))
+
 ## [0.46.0](https://github.com/headroomlabs-ai/headroom/compare/v0.45.0...v0.46.0) (2026-12-09)
 
 
