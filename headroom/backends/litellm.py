@@ -1871,10 +1871,11 @@ class LiteLLMBackend(Backend):
                 if hasattr(chunk, "usage") and chunk.usage:
                     cu = chunk.usage
                     final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
-                    final_cache_read_tokens = int(getattr(cu, "cache_read_input_tokens", 0) or 0)
-                    final_cache_write_tokens = int(
-                        getattr(cu, "cache_creation_input_tokens", 0) or 0
-                    )
+                    # Same cache mapping as the non-streaming path, so OpenAI-dialect
+                    # providers that only set prompt_tokens_details are not dropped.
+                    mapped_usage = _anthropic_usage_from_litellm(cu)
+                    final_cache_read_tokens = mapped_usage.get("cache_read_input_tokens", 0)
+                    final_cache_write_tokens = mapped_usage.get("cache_creation_input_tokens", 0)
                     final_output_tokens = int(getattr(cu, "completion_tokens", 0) or 0)
 
                 if not hasattr(chunk, "choices") or not chunk.choices:
