@@ -32,6 +32,92 @@
 //! can recognize: `<<ccr:HASH,KIND,SIZE>>`. This format is fixed across
 //! all built-in formatters so downstream consumers can pattern-match
 //! markers regardless of which formatter produced them.
+//!
+//! # csv-schema wire grammar
+//!
+//! [`CsvSchemaFormatter`] writes, and `verify::decode` (Rust) and
+//! `headroom.transforms.compaction_codec.expand_compacted` (Python) read,
+//! exactly this grammar. Both decoders are total: they return the array
+//! the text encodes, or nothing; never a partial or guessed value.
+//!
+//! ```text
+//! text     = render / json-string     ; a JSON string whose value is a render
+//! render   = table / buckets
+//! table    = header LF legend{K} record{N}
+//! header   = "[" N ["+"] "]{" [column *("," column)] "}" [" __dict:" K]
+//! column   = name ":" type ["?"]                 ; split at the LAST ':'
+//! type     = "int" / "float" / "bool" / "string" / "json" / "null" / "table"
+//! legend   = "@" name "=" json-array-of-strings LF   ; split at the FIRST '='
+//!                                     ; header and legend lines hold no CR
+//! record   = LF                                  ; a table with no columns
+//!          / cell *("," cell) LF                 ; one cell per column
+//! cell     = quoted / bare
+//! quoted   = DQUOTE *(any-but-DQUOTE / DQUOTE DQUOTE) DQUOTE
+//! bare     = *(any but "," DQUOTE CR LF)
+//! buckets  = "__buckets:" cell LF "__order:" run *("," run) LF bucket{B}
+//! run      = index ["*" count]
+//! bucket   = "__key:" cell LF table
+//! N, K, index, count = "0" / %x31-39 *DIGIT       ; K, count >= 1
+//! ```
+//!
+//! - **Text.** A render starts at its first byte and ends with the LF of
+//!   its last record: no leading or trailing text, no CR outside quotes.
+//!   Quoted cells keep CR, LF and CRLF verbatim. At most 64 MiB, and at
+//!   most 64 characters of output per character of text: each present
+//!   cell costs its column path plus its value text (the legend string
+//!   for a legend cell).
+//! - **Removal.** A text containing `<<ccr:`, `__dropped:`,
+//!   `_ccr_dropped` or `Retrieve more: hash=` *anywhere* (quoted or not)
+//!   is not reversible from the text and decodes to nothing. The opt-in
+//!   drop summaries write `__dropped:k` after a header. So does a text
+//!   containing `$serde_json::private::`, or a `json` cell with an object
+//!   key that starts with it once decoded (`\u0024serde_json::...`):
+//!   serde_json (with `arbitrary_precision`) reads such object keys as
+//!   numbers or raw values, so the two decoders could not agree; producers
+//!   leave input containing it uncompacted.
+//! - **Names.** A column name is split on `.` into a path (at most 64
+//!   segments) and its cells are assigned along it, creating objects.
+//!   Assigning over an existing key, or through a non-object, rejects the
+//!   text. Keys appear in the decoded object in column order.
+//! - **Cells.** In every column a bare empty cell is an absent key and a
+//!   bare `null` is JSON null. Otherwise, by column type:
+//!   `string`: the cell text, bare or quoted.
+//!   `int`/`float`: a bare RFC 8259 number token of at most 640 bytes.
+//!   Its digits are kept as written (`1.0`, `1e3`, `-0` stay distinct from
+//!   `1`, `1000`, `0`); only the exponent's spelling is normalised, as
+//!   serde_json writes it (`1E3`, `1e3`, `1E+3` all read as `1e+3`).
+//!   A number inside a `json` cell is held to the same 640 bytes, measured
+//!   in that written form.
+//!   `bool`: bare `true` / `false`. `null`: nothing else.
+//!   `json`: the cell text (bare or quoted) parsed as strict JSON (no
+//!   `NaN`/`Infinity`, no lone surrogates, nesting at most 127, numbers at
+//!   most 640 bytes); text that does not parse is that string. A parsed
+//!   object with a `_compaction` key rejects the text: older renderers
+//!   wrote generated nested tables that way, so it cannot be told from
+//!   data. The writer JSON-quotes any string that would parse.
+//!   `table`: a quoted cell holding a whole nested render (at most three
+//!   levels deep), which decodes to the array it encodes. A header has
+//!   `+` after its row count exactly when it declares a `table` column:
+//!   decoders released before `table` columns read an unknown type as a
+//!   string, and the `+` makes them reject the text instead.
+//!   A column with a legend: a bare decimal index into the legend, or a
+//!   quoted literal string. A legend names a `string` column without one
+//!   yet; a column whose name holds `=` cannot have a legend.
+//! - **Buckets.** `__order:` lists, for each row in input order, the index
+//!   of the bucket it was written to (run-length: `0*3,1,0` is 0,0,0,1,0).
+//!   There are as many buckets as 1 + the largest index; each is used,
+//!   and bucket b's table holds exactly as many records as b appears.
+//!   The `__buckets:` and `__key:` cells are labels for the reader. A
+//!   bucket block without an `__order:` line was written before order was
+//!   recorded and decodes to nothing.
+//! - **Exactness.** Decoding yields the input value with its JSON types,
+//!   object key order and number tokens (up to exponent spelling, above).
+//!   Python, which has no lexical
+//!   numbers, yields what `json.loads` of the input yields.
+//!
+//! Every producer of csv-schema text (`SmartCrusher::crush_array`, the
+//! `DocumentCompactor` walker, Python's `factor_values`) decodes what it
+//! wrote and keeps it only if it gets the input back.
 
 use serde_json::{json, Value};
 
@@ -104,6 +190,7 @@ fn compaction_to_json(c: &Compaction) -> Value {
             discriminator,
             buckets,
             original_count,
+            ..
         } => json!({
             "_compaction": "buckets",
             "_discriminator": discriminator,
@@ -225,15 +312,18 @@ fn write_compaction(out: &mut String, c: &Compaction, fmt: &CsvSchemaFormatter) 
             discriminator,
             buckets,
             original_count,
+            order,
         } => {
             out.push_str("__buckets:");
-            out.push_str(discriminator);
+            out.push_str(&json_scalar_to_csv(&Value::String(discriminator.clone())));
             if fmt.include_drop_summary {
                 let kept: usize = buckets.iter().map(|b| b.rows.len()).sum();
                 if kept < *original_count {
                     out.push_str(&format!(" __dropped:{}", original_count - kept));
                 }
             }
+            out.push_str("\n__order:");
+            out.push_str(&order_runs(order));
             out.push('\n');
             for b in buckets {
                 out.push_str(&format!("__key:{}\n", json_scalar_to_csv(&b.key)));
@@ -260,9 +350,13 @@ fn write_table(
     original_count: usize,
     fmt: &CsvSchemaFormatter,
 ) {
-    // Declaration line: [N]{col:type,col:type,...}
+    // Declaration line: [N]{col:type,col:type,...}, or [N+]{...} when a
+    // column is a `table` (see the module doc).
     out.push('[');
     out.push_str(&rows.len().to_string());
+    if schema.fields.iter().any(|f| f.type_tag == "table") {
+        out.push('+');
+    }
     out.push_str("]{");
     let col_decl: Vec<String> = schema
         .fields
@@ -292,14 +386,14 @@ fn write_table(
             .0
             .iter()
             .enumerate()
-            .map(|(i, c)| format_cell(c, json_cols.get(i).copied().unwrap_or(false)))
+            .map(|(i, c)| format_cell(c, json_cols.get(i).copied().unwrap_or(false), fmt))
             .collect();
         out.push_str(&cells.join(","));
         out.push('\n');
     }
 }
 
-fn format_cell(c: &CellValue, json_col: bool) -> String {
+fn format_cell(c: &CellValue, json_col: bool, fmt: &CsvSchemaFormatter) -> String {
     match c {
         CellValue::Missing => String::new(),
         CellValue::Scalar(Value::String(s)) if json_col && is_ambiguous_json_text(s) => {
@@ -308,18 +402,32 @@ fn format_cell(c: &CellValue, json_col: bool) -> String {
             csv_quote(&serde_json::to_string(s).unwrap_or_default())
         }
         CellValue::Scalar(v) => json_scalar_to_csv(v),
-        CellValue::Nested(sub) => {
-            // Render nested as compact JSON; CSV-quote because it
-            // contains commas and structural chars.
-            let nested_fmt = JsonFormatter::new();
-            csv_quote(&nested_fmt.format(sub))
-        }
+        // A `table` column's cell: the sub-compaction's own render,
+        // CSV-quoted. The column type, not the cell text, says so.
+        CellValue::Nested(sub) => csv_quote(&fmt.format(sub)),
         CellValue::OpaqueRef {
             ccr_hash,
             byte_size,
             kind,
         } => format_ccr_marker(ccr_hash, *byte_size, kind),
     }
+}
+
+/// Run-length `__order:` body: `0*3,1,0` for buckets 0,0,0,1,0.
+fn order_runs(order: &[usize]) -> String {
+    let mut runs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let b = order[i];
+        let n = order[i..].iter().take_while(|&&x| x == b).count();
+        runs.push(if n == 1 {
+            b.to_string()
+        } else {
+            format!("{b}*{n}")
+        });
+        i += n;
+    }
+    runs.join(",")
 }
 
 fn format_ccr_marker(hash: &str, byte_size: usize, kind: &OpaqueKind) -> String {
@@ -463,6 +571,7 @@ fn write_compaction_kv(out: &mut String, c: &Compaction, fmt: &MarkdownKvFormatt
             discriminator,
             buckets,
             original_count,
+            ..
         } => {
             out.push_str("__buckets:");
             out.push_str(discriminator);
@@ -721,16 +830,26 @@ mod tests {
     }
 
     #[test]
-    fn csv_formatter_nested_cell_inline_json() {
+    fn csv_formatter_nested_cell_is_a_quoted_render_in_a_table_column() {
         let items = vec![
-            json!({"event": "batch", "payload": r#"[{"x":1},{"x":2},{"x":3}]"#}),
-            json!({"event": "batch", "payload": r#"[{"x":4},{"x":5}]"#}),
+            json!({"event": "batch", "payload": [{"x": 1}, {"x": 2}, {"x": 3}]}),
+            json!({"event": "batch", "payload": [{"x": 4}, {"x": 5}]}),
         ];
         let c = compact(&items, &cfg());
         let out = CsvSchemaFormatter::new().format(&c);
-        // Nested compaction is JSON-rendered then CSV-quoted, so a
-        // `_compaction":"table"` substring should appear inside quotes.
-        assert!(out.contains("_compaction"), "got: {out}");
+        assert_eq!(
+            out,
+            "[2+]{event:string,payload:table}\n\
+             batch,\"[3]{x:int}\n1\n2\n3\n\"\n\
+             batch,\"[2]{x:int}\n4\n5\n\"\n"
+        );
+    }
+
+    #[test]
+    fn csv_formatter_writes_the_bucket_order() {
+        assert_eq!(order_runs(&[0, 0, 0, 1, 0]), "0*3,1,0");
+        assert_eq!(order_runs(&[2]), "2");
+        assert_eq!(order_runs(&[]), "");
     }
 
     #[test]
@@ -1066,7 +1185,7 @@ mod tests {
         assert!(out.starts_with("__buckets:type"), "got: {out}");
         assert!(out.contains("__key:order"));
         assert!(out.contains("__key:user"));
-        assert!(out.contains("- id:"), "got: {out}");
+        assert!(out.contains("  id:"), "got: {out}");
     }
 
     #[test]
@@ -1095,8 +1214,8 @@ mod tests {
     #[test]
     fn markdown_kv_nested_cell_inline_json() {
         let items = vec![
-            json!({"event": "batch", "payload": r#"[{"x":1},{"x":2},{"x":3}]"#}),
-            json!({"event": "batch", "payload": r#"[{"x":4},{"x":5}]"#}),
+            json!({"event": "batch", "payload": [{"x": 1}, {"x": 2}, {"x": 3}]}),
+            json!({"event": "batch", "payload": [{"x": 4}, {"x": 5}]}),
         ];
         let c = compact(&items, &cfg());
         let out = MarkdownKvFormatter::new().format(&c);
