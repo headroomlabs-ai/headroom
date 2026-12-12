@@ -248,6 +248,7 @@ from headroom.providers.zcode import (
     upstream_to_proxy_urls as _zcode_upstream_to_urls,
 )
 from headroom.proxy.project_context import with_project_prefix as _with_project_prefix
+from headroom.proxy.upstream_guard import allowlisted_destinations, destination_listed
 
 from .main import main
 
@@ -3320,6 +3321,141 @@ def _codex_dotted_key(*parts: str) -> str:
     )
 
 
+_CODEX_GENERATED_PROXY_PATH_RE = re.compile(r"^(?:/p/[^/]+)?/v1$")
+
+
+_CODEX_PROVIDER_TABLE_RE = re.compile(r"^\[model_providers\.headroom\][ \t]*(?:#.*)?$")
+
+
+def _codex_headroom_table_is_managed(content: str) -> bool:
+    """Whether ``[model_providers.headroom]`` sits inside a Headroom marker block.
+
+    ``headroom init codex``, persistent installs and ``wrap codex`` each write
+    the table between their own markers, so a marked table is Headroom's.
+    """
+    from headroom.cli.init import _CODEX_PROVIDER_MARKER_END, _CODEX_PROVIDER_MARKER_START
+    from headroom.providers.codex.install import _CODEX_MARKER_END, _CODEX_MARKER_START
+
+    spans = {
+        _CODEX_PROVIDER_MARKER_START: _CODEX_PROVIDER_MARKER_END,
+        _CODEX_MARKER_START: _CODEX_MARKER_END,
+        _CODEX_TOP_LEVEL_MARKER: _CODEX_END_MARKER,
+    }
+    open_end: str | None = None
+    for line in content.splitlines():
+        stripped = line.strip()
+        if open_end is None:
+            open_end = spans.get(stripped)
+        elif stripped == open_end:
+            open_end = None
+        elif _CODEX_PROVIDER_TABLE_RE.match(stripped):
+            return True
+    return False
+
+
+def _codex_url_port(url: str) -> int | None:
+    """Effective port of ``url`` (scheme default when implicit), else None."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    return {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def _codex_headroom_proxy_ports(port: int) -> set[int]:
+    """Ports Headroom serves its Codex route on.
+
+    This wrap's port, the operator's ``HEADROOM_PORT``, the default port and
+    the ports recorded by ``headroom init`` and persistent installs.
+    The child environment already has ``HEADROOM_PORT`` set to this wrap's
+    port by ``_launch_tool``, so the operator's value is read from this
+    process's own environment.
+    """
+    from headroom.cli.port_discovery import DEFAULT_PROXY_PORT, _manifest_ports, default_port
+
+    return {port, default_port(), DEFAULT_PROXY_PORT, *_manifest_ports(None)}
+
+
+def _codex_marked_route_is_ours(
+    url: str, root_url: object, port: int, environ: Mapping[str, str]
+) -> bool:
+    """Whether a marked ``[model_providers.headroom]`` URL is still Headroom's route.
+
+    The table is ours when it names this wrap's own port. An exact
+    ``HEADROOM_ALLOWED_BASE_URLS`` origin for its port marks the operator's
+    gateway, even when the root ``openai_base_url`` was repointed to the same
+    URL, unless a Headroom proxy identifies itself on ``/livez`` there. The
+    live answer is the only signal that tells a running Headroom proxy from a
+    gateway when the configuration signals disagree, so it must be the
+    explicit ``service: headroom-proxy`` identity; a generic health response
+    leaves the gateway in place. Without an exact entry, Headroom writes the
+    same proxy URL to the table and to the root ``openai_base_url``, so a
+    table that still equals the root is ours. The root key belongs to the
+    built-in provider and is edited on its own, so a root that differs proves
+    nothing either way: the table is then ours on a port Headroom recorded or
+    while a Headroom proxy answers there (``wrap codex --prepare-only --port N``
+    records no port).
+    """
+    from headroom.cli.port_discovery import discovery_enabled, headroom_proxy_identified
+
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    url_port = _codex_url_port(url)
+    # Headroom's route is plain HTTP; never probe an HTTPS gateway over HTTP.
+    if parts.scheme != "http" or parts.hostname != "127.0.0.1" or url_port is None:
+        return False
+    if url_port == port:
+        return True
+    allow = allowlisted_destinations(environ=environ)
+    exact = allow is not None and ("http", "127.0.0.1", url_port) in allow[1]
+    if not exact:
+        if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
+            return True
+        if url_port in _codex_headroom_proxy_ports(port):
+            return True
+    return discovery_enabled(environ) and headroom_proxy_identified(url_port)
+
+
+def _is_generated_codex_proxy_url(
+    url: str, environ: Mapping[str, str], *, managed: bool = False
+) -> bool:
+    """Whether ``url`` is the route Headroom writes for its own Codex provider.
+
+    ``headroom init codex``, persistent installs and ``wrap codex`` all write
+    ``http://127.0.0.1:<port>/v1`` (``/p/<project>/v1`` with a project). Any
+    other URL is not ours. An unmarked table whose origin the operator listed
+    in ``HEADROOM_ALLOWED_BASE_URLS`` is not ours either: a local gateway such
+    as vLLM's default ``http://127.0.0.1:8000/v1`` has the same shape, but the
+    proxy only admits a loopback upstream when it is allowlisted. A ``managed``
+    table (inside a Headroom marker block and still Headroom's route, see
+    ``_codex_marked_route_is_ours``) skips that check, since a bare
+    ``127.0.0.1`` entry for a separate gateway would also cover our own port.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return False
+    if not (
+        parts.scheme == "http"
+        and parts.hostname == "127.0.0.1"
+        and parts.username is None
+        and not parts.query
+        and not parts.fragment
+        and _CODEX_GENERATED_PROXY_PATH_RE.fullmatch(parts.path.rstrip("/")) is not None
+    ):
+        return False
+    if managed:
+        return True
+    allow = allowlisted_destinations(environ=environ)
+    return allow is None or not destination_listed(allow, "http", "127.0.0.1", port)
+
+
 _CODEX_EMBEDDED_MODE_NOTE = (
     "Note: session-scoped routing runs Codex without its shared background server "
     "(embedded mode). To keep the shared server, route through Codex config instead: "
@@ -3333,7 +3469,8 @@ def _codex_session_launch_settings(
     """Build process-local routing while preserving the selected provider id."""
     config_file, _ = _codex_config_paths()
     try:
-        config = loads_codex_config(_read_text(config_file)) if config_file.exists() else {}
+        config_text = _read_text(config_file) if config_file.exists() else ""
+        config = loads_codex_config(config_text) if config_text else {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise click.ClickException(
             f"could not read Codex config for session routing: {exc}"
@@ -3377,12 +3514,27 @@ def _codex_session_launch_settings(
                 f"{_codex_dotted_key(*prefix, 'supports_websockets')}=true",
             )
         )
-        env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
-        display.append(f"{_UPSTREAM_BASE_URL_ENV_VAR}={upstream.rstrip('/')}")
-        overrides.append(
-            f"{_codex_dotted_key(*prefix, 'env_http_headers', _UPSTREAM_BASE_URL_HEADER_NAME)}="
-            f"{_codex_toml_value(_UPSTREAM_BASE_URL_ENV_VAR)}"
+        # Headroom's own table (left by `headroom init codex` or a persistent
+        # install) points at the local proxy, not at a real upstream. Sending
+        # it as X-Headroom-Base-Url makes the proxy reject every request as an
+        # unsafe loopback upstream (#5025). A user's gateway that is merely
+        # named `headroom`, remote or local, is still a real upstream and keeps it.
+        # A marked table is ours unless the operator repointed it at a gateway;
+        # see _codex_marked_route_is_ours for how the two are told apart.
+        managed = (
+            provider == "headroom"
+            and _codex_headroom_table_is_managed(config_text)
+            and _codex_marked_route_is_ours(upstream, config.get("openai_base_url"), port, environ)
         )
+        if provider != "headroom" or not _is_generated_codex_proxy_url(
+            upstream, environ, managed=managed
+        ):
+            env[_UPSTREAM_BASE_URL_ENV_VAR] = upstream.rstrip("/")
+            display.append(f"{_UPSTREAM_BASE_URL_ENV_VAR}={upstream.rstrip('/')}")
+            overrides.append(
+                f"{_codex_dotted_key(*prefix, 'env_http_headers', _UPSTREAM_BASE_URL_HEADER_NAME)}="
+                f"{_codex_toml_value(_UPSTREAM_BASE_URL_ENV_VAR)}"
+            )
 
     if project and "HEADROOM_PROJECT" not in env:
         env["HEADROOM_PROJECT"] = project

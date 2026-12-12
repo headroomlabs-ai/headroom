@@ -21,7 +21,9 @@ import json
 import os
 import re
 import sys
+import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +220,32 @@ def is_headroom_livez(payload: Mapping[str, Any] | None) -> bool:
     if payload.get("service") == _HEADROOM_SERVICE:
         return True
     return "alive" in payload and "version" in payload and "service" not in payload
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# No environment proxies and no redirects: the identity probe never leaves loopback.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def headroom_proxy_identified(port: int, timeout: float = _PROBE_TIMEOUT_SECONDS) -> bool:
+    """True only when ``/livez`` on ``127.0.0.1:port`` names ``service: headroom-proxy``.
+
+    Stricter than :func:`probe_headroom_proxy`, for callers that must tell a
+    Headroom proxy from another local server: the legacy ``alive``+``version``
+    shape is not accepted, since an ordinary health endpoint can return it.
+    The request goes straight to loopback, ignoring ``HTTP_PROXY`` and never
+    following a redirect, so it stays on this machine under ``HEADROOM_OFFLINE``.
+    """
+    try:
+        with _LOOPBACK_OPENER.open(f"http://127.0.0.1:{port}/livez", timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (OSError, HTTPException, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("service") == _HEADROOM_SERVICE
 
 
 def live_ports(ports: Sequence[int], probe: Probe | None = None) -> list[int]:
