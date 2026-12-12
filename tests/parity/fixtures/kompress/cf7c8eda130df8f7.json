@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. ",
+  "input_sha256": "cf7c8eda130df8f71206247f7260b7672b0494fd1ecd8597258cb87ef114dcf2",
+  "output": {
+    "cache_key": null,
+    "compressed": "process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless IndexError or TimeoutError clears, and never skip 2.5 second backoff without approval from on-call engineer. process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless IndexError or TimeoutError clears, and never skip 2.5 second backoff without approval from on-call engineer. process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless IndexError or TimeoutError clears, and never skip 2.5 second backoff without approval from the on-call engineer.",
+    "compressed_tokens": 109,
+    "compression_ratio": 0.8861788617886179,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. The process crashed with SIGILL at 0x7fff2038 in libsystem_kernel.dylib after 3 retries; run /usr/bin/tool --verbose -n 5 and do not retry unless the IndexError or the TimeoutError clears, and never skip the 2.5 second backoff without approval from the on-call engineer. ",
+    "original_tokens": 123
+  },
+  "recorded_at": "2026-11-30T22:17:17.568997+00:00",
+  "transform": "kompress"
+}
