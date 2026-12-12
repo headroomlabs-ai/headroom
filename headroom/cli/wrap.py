@@ -76,6 +76,7 @@ from headroom.copilot_auth import (
     _GENERIC_GITHUB_TOKEN_ENV_VARS,
     _REFRESH_OAUTH_TOKEN_ENV_VAR,
     CopilotSubscriptionTokenResolution,
+    fetch_copilot_models,
     has_oauth_auth,
     resolve_client_bearer_token,
     resolve_copilot_api_url,
@@ -96,6 +97,8 @@ from headroom.providers.claude import (
     claude_auth_conflict_sources,
     claude_effective_env,
     claude_user_settings_path,
+    code_mode_gate_short_message,
+    code_mode_requested,
     configure_vscode_claude_settings,
     detect_claude_code_version,
     remote_control_applies_to_auth,
@@ -129,15 +132,16 @@ from headroom.providers.codex.install import (
 )
 from headroom.providers.codex.threads import retag_to_headroom, retag_to_native
 from headroom.providers.copilot import (
-    build_launch_env as _build_copilot_launch_env,
-)
-from headroom.providers.copilot import (
+    LOCAL_HARNESS_SETTINGS,
     configure_vscode_proxy_settings,
     copilot_harness_settings_enabled,
     remove_vscode_proxy_settings,
     unrouted_vscode_profiles,
     vscode_proxy_url,
     vscode_settings_path,
+)
+from headroom.providers.copilot import (
+    build_launch_env as _build_copilot_launch_env,
 )
 from headroom.providers.copilot import (
     copilot_model_from_args as _copilot_model_from_args_impl,
@@ -5196,9 +5200,11 @@ def _copilot_model_from_args(copilot_args: tuple[str, ...], env: dict[str, str])
     return _copilot_model_from_args_impl(copilot_args, env)
 
 
-def _copilot_default_wire_api_for_model(model: str | None) -> str:
+def _copilot_default_wire_api_for_model(
+    model: str | None, models: list[dict[str, Any]] | None = None
+) -> str:
     """Return the default OpenAI-compatible wire API for a Copilot model."""
-    return _copilot_default_wire_api_for_model_impl(model)
+    return _copilot_default_wire_api_for_model_impl(model, models)
 
 
 def _build_copilot_native_launch_env(
@@ -6874,6 +6880,16 @@ def claude(
                         context_1m_enabled=context_1m,
                     )
                 )
+        if not bedrock_bypass and code_mode_requested(
+            shell=os.environ,
+            user_settings=_claude_settings_env(claude_user_settings_path()),
+            managed_settings=_claude_managed_settings_env(_claude_managed_settings_path()),
+        ):
+            # Issue #4951: Claude Code does not offer Code Mode through a proxy;
+            # tell the user who turned it on why this routed session lacks it.
+            click.echo(
+                "  " + code_mode_gate_short_message(version=detect_claude_code_version(claude_bin))
+            )
         if bedrock_bypass:
             click.echo(
                 f"  Warning: Claude Code is in Bedrock mode ({_CLAUDE_BEDROCK_ENV} from "
@@ -7414,12 +7430,16 @@ def copilot(
             )
 
         if not native:
-            env_wire_api = env.get("COPILOT_PROVIDER_WIRE_API")
-            effective_wire_api = wire_api or (
-                env_wire_api
-                if env_wire_api in {"completions", "responses"}
-                else _copilot_default_wire_api_for_model(selected_model)
-            )
+            effective_wire_api = wire_api or env.get("COPILOT_PROVIDER_WIRE_API") or ""
+            if effective_wire_api not in {"completions", "responses"}:
+                # Copilot's /models names the endpoints each model is served on
+                # (GPT-5+ only on /responses); an explicit wire still wins.
+                models = (
+                    fetch_copilot_models(subscription_resolution.api_url, client_bearer)
+                    if subscription_resolution is not None and selected_model
+                    else None
+                )
+                effective_wire_api = _copilot_default_wire_api_for_model(selected_model, models)
             env["COPILOT_PROVIDER_TYPE"] = "openai"
             # Per-project savings: the Copilot CLI cannot send custom headers, so
             # the project rides as a /p/<name> base-URL prefix the proxy strips.
@@ -7579,13 +7599,15 @@ def vscode_copilot(
             click.echo(
                 "  Keep using Copilot's normal model picker; the selected model is preserved."
             )
-            user_enabled = copilot_harness_settings_enabled(target_settings)
-            for key in user_enabled:
+            bypassing = copilot_harness_settings_enabled(target_settings)
+            for key in bypassing:
+                local = LOCAL_HARNESS_SETTINGS[key]
                 click.echo(
-                    f'  Warning: {target_settings} sets "{key}": true, so chats on the '
-                    "Copilot harness bypass Headroom. Set it to false to route them."
+                    f'  Warning: {target_settings} sets "{key}": {json.dumps(not local)}, so '
+                    "chats on the Copilot harness bypass Headroom. Set it to "
+                    f"{json.dumps(local)} to route them."
                 )
-            if not user_enabled:
+            if not bypassing:
                 click.echo(
                     "  New chats stay on VS Code's Local harness; a chat keeps the engine it "
                     "started with, so start a new chat."
@@ -7598,8 +7620,10 @@ def vscode_copilot(
         click.echo(
             f'  "github.copilot.advanced.debug.overrideCapiUrl": "{vscode_proxy_url(actual_port, _project_name_from_cwd())}",'
         )
-        click.echo('  "chat.defaultToCopilotHarness": false,')
-        click.echo('  "chat.editor.preferCopilotHarness": false')
+        harness = list(LOCAL_HARNESS_SETTINGS.items())
+        for index, (key, value) in enumerate(harness):
+            comma = "," if index < len(harness) - 1 else ""
+            click.echo(f"  {json.dumps(key)}: {json.dumps(value)}{comma}")
 
     _run_proxy_only_watcher(
         agent_label="VS CODE COPILOT",
