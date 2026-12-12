@@ -2010,6 +2010,31 @@ def test_metadata_sync_applies_only_patches_to_version_files(
         assert "refusing to push it" in result.stdout
 
 
+def test_metadata_sync_apply_fails_when_staged_paths_cannot_be_listed(tmp_path: Path) -> None:
+    """A git failure while listing staged paths must stop the job, not skip the check."""
+    repo = _repo_with_allowed_files(tmp_path / "repo")
+    (tmp_path / "sync.patch").write_text(_patch(repo, "bump"), encoding="utf-8")
+    real_git = shutil.which("git")
+    assert real_git
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_git = bin_dir / "git"
+    fake_git.write_text(
+        f'#!/bin/sh\ncase " $* " in *" diff --cached "*) exit 42;; esac\nexec "{real_git}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+
+    result = _run_step(
+        _metadata_sync_push_steps()[_APPLY_STEP],
+        repo,
+        tmp_path,
+        PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    )
+
+    assert result.returncode == 42, result.stdout + result.stderr
+
+
 def test_metadata_sync_allowlist_covers_what_version_sync_writes(tmp_path: Path) -> None:
     """Every file version-sync.py changes, including optional ones, is allowlisted.
 

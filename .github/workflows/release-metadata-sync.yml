@@ -160,7 +160,10 @@ jobs:
           )
           # NUL-separated and with renames split into delete + add, so every
           # path the patch touches is listed verbatim (no quoting, no rename
-          # hiding its source).
+          # hiding its source). Listed by a foreground command first, so a git
+          # failure stops the step instead of ending the loop early.
+          staged="${RUNNER_TEMP}/staged-paths"
+          git diff --cached --no-renames --name-only -z > "$staged"
           while IFS= read -r -d '' path; do
             ok=0
             for name in "${allowed[@]}"; do
@@ -170,7 +173,7 @@ jobs:
               printf '::error::version-sync patch changes %q, which it does not own; refusing to push it\n' "$path"
               exit 1
             fi
-          done < <(git diff --cached --no-renames --name-only -z)
+          done < "$staged"
 
       - name: Commit and push the synced metadata
         env:
