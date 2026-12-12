@@ -220,3 +220,96 @@ def test_non_severity_omissions_keep_count_notice_on_native_path(prefix: str) ->
     assert error in result.compressed.splitlines()
     assert result.stats["errors"] == 1
     assert result.stats["total"] == 101
+
+
+@pytest.mark.parametrize(
+    "needles",
+    [
+        ["Killed"],
+        ["Segmentation fault (core dumped)"],
+        ["npm ERR! code ELIFECYCLE", "npm ERR! errno 1"],
+        ["permission denied: /var/lib/postgres/data"],
+        ["    Reason:       OOMKilled", "    Exit Code:    137"],
+    ],
+)
+def test_unclassified_failure_lines_survive_on_native_path(needles: list[str]) -> None:
+    """A failure line without an ERROR/WARN/FAIL keyword must not be compressed away."""
+    lines = [f"2026-11-30T10:00:{i % 60:02d}Z INFO worker-{i % 7} step {i} ok" for i in range(400)]
+    lines[200:200] = needles
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    kept = result.compressed.splitlines()
+    for needle in needles:
+        assert needle in kept
+    assert result.compressed_line_count < result.original_line_count // 10
+
+
+def test_fallback_never_drops_lines_without_retrieval_when_ccr_is_enabled() -> None:
+    """If the fallback excerpt is too large for CCR, return the original instead."""
+    lines = ["INFO waiting"] * 50
+    lines[5:8] = ["Killed"] * 3
+    lines[26] = "permission denied: " + "x" * 600
+    content = "\n".join(lines)
+    result = LogCompressor(LogCompressorConfig()).compress(content)
+
+    assert result.cache_key is None
+    assert result.compressed == content
+    assert result.compressed_line_count == result.original_line_count == 50
+    assert result.stats["total"] == 50
+    assert result.stats["selected"] == 50
+    assert result.stats["info"] == 46
+
+
+def test_fallback_lines_outrank_context_under_default_cap() -> None:
+    lines = ["INFO waiting"] * 60
+    lines[16] = "Killed"
+    lines[46] = "permission denied: /var/lib/postgres/data"
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    kept = result.compressed.splitlines()
+    assert "Killed" in kept
+    assert "permission denied: /var/lib/postgres/data" in kept
+
+
+def test_repeated_unclassified_failure_lines_are_kept() -> None:
+    lines = [f"2026-11-30T10:00:{i % 60:02d}Z INFO worker step {i} ok" for i in range(400)]
+    for idx in (100, 200, 300):
+        lines[idx] = "Killed"
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress("\n".join(lines))
+
+    assert result.compressed.splitlines().count("Killed") == 3
+    assert result.compressed_line_count < result.original_line_count // 10
+
+
+def test_rarest_fallback_line_survives_when_candidates_exceed_the_cap() -> None:
+    lines = ["Retrying connection"] * 5 + ["INFO waiting"] * 44 + ["permission denied"]
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False, max_total_lines=5)).compress(
+        "\n".join(lines)
+    )
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert "permission denied" in kept
+    assert len(kept) <= 5
+
+
+def test_log_of_only_repeated_failures_keeps_the_last_line() -> None:
+    """No shape is rare, so the fallback keeps the last line instead of nothing."""
+    result = LogCompressor(LogCompressorConfig(enable_ccr=False, error_context_lines=0)).compress(
+        "\n".join(["Killed"] * 400)
+    )
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert kept == ["Killed"]
+
+
+@pytest.mark.parametrize("cap", [0, 1, 5, 9])
+def test_fallback_honours_a_line_cap_below_ten(cap: int) -> None:
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf"]
+    lines = [f"{words[i % 7]} {words[(i // 7) % 7]} {words[(i // 49) % 7]}" for i in range(60)]
+    result = LogCompressor(
+        LogCompressorConfig(enable_ccr=False, error_context_lines=0, max_total_lines=cap)
+    ).compress("\n".join(lines))
+
+    kept = [line for line in result.compressed.splitlines() if not line.startswith("[")]
+    assert result.compressed_line_count == cap
+    assert kept == lines[60 - cap :]

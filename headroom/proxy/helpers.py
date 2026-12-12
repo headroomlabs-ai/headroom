@@ -86,6 +86,9 @@ from headroom.proxy.internal_header_policy import (
     resolve_strip_internal_headers_mode,
     strip_internal_headers,
 )
+from headroom.proxy.loggable_headers import (
+    loggable_headers,
+)
 from headroom.proxy.memory_golden_policy import (
     replay_golden_memory_tool_definition,
     serialize_memory_tool_definition_canonical,
@@ -209,7 +212,7 @@ def capture_codex_wire_debug(
             "method": method,
             "url": url,
             "status_code": status_code,
-            "headers": redact_for_wire_debug(headers or {}),
+            "headers": loggable_headers(headers),
             "body": redact_for_wire_debug(body),
             "raw_text": raw_text,
             "metadata": redact_for_wire_debug(metadata or {}),
@@ -309,6 +312,67 @@ def extract_tags(headers: Any) -> dict[str, str]:
         for k, v in headers.items()
         if k.lower().startswith("x-headroom-") and not is_credential_header(k)
     }
+
+
+MODEL_CONTEXT_HEADER = "x-headroom-model-context"
+
+# Bounds for a client-declared input budget. Below the floor a typo would make
+# every request look many times over budget and compress it as hard as
+# possible; above the ceiling the value is not a real model window.
+_MIN_CLIENT_CONTEXT_LIMIT = 1024
+_MAX_CLIENT_CONTEXT_LIMIT = 100_000_000
+
+
+def client_context_limit(headers: Any) -> int | None:
+    """Return the input budget the client declared for this request's model, or None.
+
+    Gateway aliases such as OpenCode's ``*-free`` models are unknown to the
+    built-in tables and to LiteLLM, which can also answer wrongly for them, so
+    the proxy would fall back to a 128K default for a 1M window. The client
+    already knows the window: the OpenCode plugin sends it as
+    ``x-headroom-model-context``. A value that is not a plain decimal integer
+    inside the bounds above is ignored, and the registry lookup is used.
+    """
+    if headers is None:
+        return None
+    raw = headers.get(MODEL_CONTEXT_HEADER)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value.isascii() or not value.isdigit():
+        return None
+    # Bound the length before int(): Python refuses to convert a decimal
+    # string past its digit limit (4,300 by default) and the ValueError would
+    # fail the request instead of ignoring the header.
+    significant = value.lstrip("0")
+    if len(significant) > len(str(_MAX_CLIENT_CONTEXT_LIMIT)):
+        return None
+    limit = int(significant or "0")
+    if not _MIN_CLIENT_CONTEXT_LIMIT <= limit <= _MAX_CLIENT_CONTEXT_LIMIT:
+        return None
+    return limit
+
+
+def resolve_context_limit(provider: Any, model: str, headers: Any) -> int:
+    """The model's input budget: the client-declared one when valid, else the provider's."""
+    declared = client_context_limit(headers)
+    if declared is not None:
+        return declared
+    return int(provider.get_context_limit(model))
+
+
+def refuse_if_over_budget(cost_tracker: Any) -> None:
+    """Raise 429 when the spend budget is exhausted (as the generation routes do).
+
+    A free function so every handler mixin can reach it without depending on
+    another mixin being composed into the same class.
+    """
+    from fastapi import HTTPException
+
+    if cost_tracker:
+        allowed, _ = cost_tracker.check_budget()
+        if not allowed:
+            raise HTTPException(status_code=429, detail=cost_tracker.budget_denial_detail())
 
 
 def _headroom_bypass_enabled(headers: Any) -> bool:

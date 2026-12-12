@@ -237,9 +237,13 @@ class CCRToolInjector:
             # cache/compression_store.py). Both real lengths are accepted.
             #
             # Standard format: [N <type> compressed to M. Retrieve more: hash=xxx]
-            # Matches items, lines, matches, or any other type
+            # Matches items, lines, matches, or any other type. The optional
+            # parenthesised note (Kompress: "(from N source lines)") is
+            # bounded and cannot cross `]` or a newline, so the scan stays
+            # linear: an unbounded `[^)]+` rescanned to the end of the text
+            # for every unmatched "(" after a compression prefix (quadratic).
             re.compile(
-                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)]+\))?\.(?: Original content preserved\.)? Retrieve more: hash=([a-f0-9]{24})\]"
+                r"\[(\d+) \w+ compressed to (\d+)(?: \([^)\]\n]{0,200}\))?\.(?: Original content preserved\.)? Retrieve more: hash=([a-f0-9]{24})\]"
             ),
             # Legacy format without "to M" or "Retrieve more:" (old TextCompressor)
             re.compile(r"\[(\d+) \w+ compressed\. hash=([a-f0-9]{24})\]"),
@@ -360,16 +364,25 @@ class CCRToolInjector:
         stays a pure, store-independent text scan (that's what the
         existing marker-format test suite exercises).
         """
+        for hash_key in self.marker_hashes(text):
+            if hash_key not in self._detected_hashes:
+                self._detected_hashes.append(hash_key)
+
+    def marker_hashes(self, text: str) -> list[str]:
+        """Hashes of the compression markers in ``text``, in order, without state.
+
+        The one definition of a marker: :meth:`scan_for_markers` uses it, and
+        so does CCR occurrence tracking, so a bare ``hash=<id>`` mention in
+        ordinary text is never taken for a marker by one and not the other.
+        """
+        found: list[str] = []
         for pattern in self._marker_patterns:
-            matches = pattern.findall(text)
-            for match in matches:
-                # Extract hash_key from match (last group is always the hash)
-                if isinstance(match, tuple):
-                    hash_key = match[-1]  # Last capture group is the hash
-                else:
-                    hash_key = match  # Single capture group (generic pattern)
-                if hash_key and hash_key not in self._detected_hashes:
-                    self._detected_hashes.append(hash_key)
+            for match in pattern.findall(text):
+                # The last capture group is always the hash.
+                hash_key = match[-1] if isinstance(match, tuple) else match
+                if hash_key and hash_key not in found:
+                    found.append(hash_key)
+        return found
 
     def verify_ownership(self, store: _HashOwnershipStore | None = None) -> list[str]:
         """Drop any detected hash the compression store doesn't recognize.

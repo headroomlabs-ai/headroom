@@ -1642,6 +1642,7 @@ class HeadroomProxy(
                     enabled=True,
                     proactive_expansion=config.ccr_proactive_expansion,
                     max_proactive_expansions=config.ccr_max_proactive_expansions,
+                    max_turn_distance=config.ccr_max_turn_distance,
                 )
             )
             if config.ccr_context_tracking
@@ -4552,9 +4553,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         except Exception:
             logger.debug("record_inbound_request failed", exc_info=True)
         try:
-            from headroom.proxy.helpers import redact_for_wire_debug
+            from headroom.proxy.loggable_headers import loggable_headers
 
-            safe_headers = redact_for_wire_debug(headers)
+            safe_headers = loggable_headers(headers)
         except Exception:
             safe_headers = {"redaction_error": True}
         # A desktop or orchestrator polls these every few seconds; at INFO they

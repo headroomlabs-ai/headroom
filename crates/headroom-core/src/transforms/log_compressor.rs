@@ -44,7 +44,7 @@
 //!   for human-readable summary output. Preserved for parity but
 //!   future code should treat them as equivalent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -236,6 +236,8 @@ pub struct LogCompressorStats {
     pub runtime_frames_collapsed: usize,
     pub ccr_emitted: bool,
     pub ccr_skip_reason: Option<&'static str>,
+    /// Nothing classified was selected, so unclassified outliers were kept.
+    pub unclassified_fallback: bool,
 }
 
 // ─── Format detector ────────────────────────────────────────────────────
@@ -1189,6 +1191,31 @@ impl LogCompressor {
         let mut cache_key = None;
         if self.config.enable_ccr {
             if ratio >= self.config.min_compression_ratio_for_ccr {
+                if stats.unclassified_fallback {
+                    // The fallback excerpt is too large to emit a retrieval
+                    // marker, so the lines it left out could not be fetched
+                    // back. Unclassified lines carry no severity to tell
+                    // which of them matter, so keep the whole log.
+                    stats.ccr_skip_reason =
+                        Some("fallback excerpt above ccr ratio; returned verbatim");
+                    // Whole-input counts still describe the input; only the
+                    // selection changed, and now every line is kept.
+                    let mut verbatim_stats = output_stats;
+                    verbatim_stats.insert("selected".into(), original_line_count as u64);
+                    return (
+                        LogCompressionResult {
+                            compressed: content.to_string(),
+                            original: content.to_string(),
+                            original_line_count,
+                            compressed_line_count: original_line_count,
+                            format_detected: format,
+                            compression_ratio: 1.0,
+                            cache_key: None,
+                            stats: verbatim_stats,
+                        },
+                        stats,
+                    );
+                }
                 stats.ccr_skip_reason = Some("compression ratio too high");
             } else if let Some(store) = store {
                 let key = md5_hex_24(ccr_source);
@@ -1392,6 +1419,29 @@ impl LogCompressor {
             }
         }
 
+        // Nothing above matched: no ERROR/FAIL/WARN line, trace or summary.
+        // Selecting nothing would compress the whole log away, including a
+        // failure reported in words the level classifier does not know
+        // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
+        // "permission denied"). Keep the unclassified lines that stand out.
+        let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
+        let mut line_cap = adaptive_max;
+        if selected.is_empty() {
+            // `compute_optimal_k` never goes below its minimum of 10, even
+            // when `max_total_lines` is smaller. Lines kept by the fallback
+            // were not kept before, so they honour the configured cap.
+            line_cap = adaptive_max.min(self.config.max_total_lines);
+            // Cap here, while candidates are still ranked by rarity: the
+            // global cap below orders reserved lines by position, so more
+            // reserved lines than it keeps would lose the rarest one.
+            let cap = self.config.max_errors.min(line_cap);
+            for line in self.select_unclassified_outliers(log_lines, cap) {
+                fallback_numbers.insert(line.line_number);
+                selected.insert(line);
+            }
+            stats.unclassified_fallback = !fallback_numbers.is_empty();
+        }
+
         // Add context lines around every selected entry.
         let selected_indices: BTreeSet<usize> = selected.iter().map(|l| l.line_number).collect();
         let mut context_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1416,12 +1466,16 @@ impl LogCompressor {
         }
 
         let mut ordered: Vec<LogLine> = selected.into_iter().collect();
-        if ordered.len() > adaptive_max {
-            let reserved = if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
-                pytest_cap_reserve(log_lines, &short_summary)
-            } else {
-                BTreeSet::new()
-            };
+        if ordered.len() > line_cap {
+            let mut reserved =
+                if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
+                    pytest_cap_reserve(log_lines, &short_summary)
+                } else {
+                    BTreeSet::new()
+                };
+            // Context lines score the same as the outliers they surround;
+            // reserve the outliers so the cap trims context, not them.
+            reserved.extend(fallback_numbers.iter().copied());
             for line in log_lines
                 .iter()
                 .filter(|l| reserved.contains(&l.line_number))
@@ -1433,8 +1487,8 @@ impl LogCompressor {
                     ordered.push(line.clone());
                 }
             }
-            stats.lines_dropped_by_global_cap += ordered.len() - adaptive_max;
-            // Sort reserved lines first, then by score desc; take top adaptive_max,
+            stats.lines_dropped_by_global_cap += ordered.len() - line_cap;
+            // Sort reserved lines first, then by score desc; take top line_cap,
             // restore line order.
             ordered.sort_by(|a, b| {
                 reserved
@@ -1456,10 +1510,58 @@ impl LogCompressor {
                     })
                     .then_with(|| a.line_number.cmp(&b.line_number))
             });
-            ordered.truncate(adaptive_max);
+            ordered.truncate(line_cap);
             ordered.sort_by_key(|l| l.line_number);
         }
         ordered
+    }
+
+    /// Unclassified lines whose shape is rare in the log, rarest first and
+    /// then latest first, at most `cap` of them, returned in line order. A
+    /// shape is rare when it occurs on at most a tenth of the lines (and at
+    /// least once); that bounds each shape, while `cap` bounds the total.
+    ///
+    /// The shape ignores digits, so the repeated lines of a progress or
+    /// request log share one shape and do not qualify, while a failure that
+    /// repeats a few times (three `Killed` lines) still does. When every
+    /// line is distinct, the cap keeps the end of the output, where a
+    /// command reports how it finished. When no shape is rare (a log made
+    /// only of progress lines, or only of `Killed`), shape cannot tell noise
+    /// from failure, so the last unclassified line is kept for the same
+    /// reason.
+    fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
+        // Only unclassified lines need a shape: the level comes from the
+        // words of a line, which the shape keeps, so an unclassified line
+        // never shares a shape with a classified one.
+        let unclassified: Vec<(&LogLine, String)> = log_lines
+            .iter()
+            .filter(|l| l.level == LogLevel::Unknown)
+            .map(|l| (l, line_shape(&l.content)))
+            .filter(|(_, shape)| !shape.is_empty())
+            .collect();
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
+        for (_, shape) in &unclassified {
+            *counts.entry(shape.as_str()).or_insert(0) += 1;
+        }
+        let rare_limit = (log_lines.len() / 10).max(1);
+        // Rank by (count, latest first) on references; clone only what is kept.
+        let mut ranked: Vec<(usize, &LogLine)> = unclassified
+            .iter()
+            .filter_map(|(line, shape)| {
+                let count = counts[shape.as_str()];
+                (count <= rare_limit).then_some((count, *line))
+            })
+            .collect();
+        if ranked.is_empty() {
+            if let Some((last, _)) = unclassified.last() {
+                ranked.push((0, *last));
+            }
+        }
+        ranked.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
+        ranked.truncate(cap);
+        let mut outliers: Vec<LogLine> = ranked.into_iter().map(|(_, line)| line.clone()).collect();
+        outliers.sort_by_key(|l| l.line_number);
+        outliers
     }
 
     pub fn select_with_first_last(&self, lines: &[LogLine], max_count: usize) -> Vec<LogLine> {
@@ -1600,6 +1702,26 @@ impl LogCompressor {
         }
         (output.join("\n"), stats)
     }
+}
+
+/// A line with every run of ASCII digits replaced by `0` and surrounding
+/// whitespace trimmed, so lines that differ only in counters, timestamps or
+/// ids share a shape.
+fn line_shape(content: &str) -> String {
+    let mut shape = String::with_capacity(content.len());
+    let mut in_digits = false;
+    for ch in content.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                shape.push('0');
+            }
+            in_digits = true;
+        } else {
+            shape.push(ch);
+            in_digits = false;
+        }
+    }
+    shape
 }
 
 fn count_level(lines: &[LogLine], level: LogLevel) -> u64 {
@@ -2765,5 +2887,247 @@ mod tests {
         let (result, stats) = c.compress(&content, 1.0);
         assert_eq!(stats.runtime_frames_collapsed, 0);
         assert!(!result.compressed.contains("frames collapsed]"));
+    }
+
+    fn info_noise_with(needles: &[&str]) -> String {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| {
+                format!(
+                    "2026-11-30T10:00:{:02}Z INFO worker-{} step {i} ok",
+                    i % 60,
+                    i % 7
+                )
+            })
+            .collect();
+        for (j, needle) in needles.iter().enumerate() {
+            lines.insert(200 + j, (*needle).to_string());
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn unclassified_failure_lines_survive_when_nothing_else_is_selected() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        for needles in [
+            &["Killed"][..],
+            &["Segmentation fault (core dumped)"][..],
+            &["npm ERR! code ELIFECYCLE", "npm ERR! errno 1"][..],
+            &["permission denied: /var/lib/postgres/data"][..],
+            &["    Reason:       OOMKilled", "    Exit Code:    137"][..],
+        ] {
+            let (result, _) = c.compress(&info_noise_with(needles), 1.0);
+            assert!(
+                result.compressed_line_count > 0,
+                "{needles:?}: kept nothing"
+            );
+            for needle in needles {
+                assert!(
+                    result.compressed.lines().any(|line| line == *needle),
+                    "{needle:?} dropped:\n{}",
+                    result.compressed
+                );
+            }
+            assert!(result.compressed_line_count < result.original_line_count / 10);
+        }
+    }
+
+    #[test]
+    fn unclassified_lines_differing_only_in_digits_keep_only_the_last_one() {
+        // No shape is rare, so shape cannot tell progress noise from a
+        // repeated failure: only the last line is kept, not the repeats.
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let progress: Vec<String> = (0..400)
+            .map(|i| format!("progress step {i} of 400"))
+            .collect();
+        let killed: Vec<String> = (0..400).map(|_| "Killed".to_string()).collect();
+        for lines in [progress, killed] {
+            let (result, stats) = c.compress(&lines.join("\n"), 1.0);
+            let kept: Vec<&str> = result
+                .compressed
+                .lines()
+                .filter(|l| !l.starts_with('['))
+                .collect();
+            assert_eq!(kept, [lines[399].as_str()], "{}", result.compressed);
+            assert!(stats.unclassified_fallback);
+        }
+    }
+
+    #[test]
+    fn last_unclassified_line_is_kept_with_its_context_when_no_shape_is_rare() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let content = vec!["Killed"; 400].join("\n");
+        let (result, _) = c.compress(&content, 1.0);
+        // The last line plus the three default context lines before it.
+        assert_eq!(result.compressed_line_count, 4, "{}", result.compressed);
+    }
+
+    #[test]
+    fn fallback_honours_a_line_cap_below_ten() {
+        // compute_optimal_k never returns less than 10 for diverse input;
+        // the fallback must still stay within max_total_lines.
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let content = lines.join("\n");
+        for context in [0, 3] {
+            for cap in [0, 1, 5, 9] {
+                let c = LogCompressor::new(LogCompressorConfig {
+                    enable_ccr: false,
+                    error_context_lines: context,
+                    max_total_lines: cap,
+                    ..Default::default()
+                });
+                let (result, _) = c.compress(&content, 1.0);
+                let kept: Vec<&str> = result
+                    .compressed
+                    .lines()
+                    .filter(|l| !l.starts_with('['))
+                    .collect();
+                assert!(
+                    result.compressed_line_count <= cap && kept.len() <= cap,
+                    "context={context} cap={cap}: {}",
+                    result.compressed
+                );
+                if context == 0 {
+                    let expected: Vec<&str> =
+                        lines[60 - cap..].iter().map(String::as_str).collect();
+                    assert_eq!(kept, expected, "cap={cap}");
+                } else if cap > 0 {
+                    assert!(kept.contains(&lines[59].as_str()), "cap={cap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unclassified_outliers_keep_the_latest_lines_when_all_are_distinct() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+        let expected: Vec<&str> = lines[50..].iter().map(String::as_str).collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn fallback_excerpt_too_large_for_ccr_returns_the_original() {
+        // The excerpt (line 26 plus context) stays above the CCR ratio, so
+        // no retrieval marker can be emitted; the repeated `Killed` lines
+        // are not one-off outliers and would be dropped unrecoverably.
+        let mut lines: Vec<String> = (0..50).map(|_| "INFO waiting".to_string()).collect();
+        for line in &mut lines[5..=7] {
+            *line = "Killed".to_string();
+        }
+        lines[26] = format!("permission denied: {}", "x".repeat(600));
+        let content = lines.join("\n");
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = cmp().compress_with_store(&content, 1.0, Some(&store));
+
+        assert!(stats.unclassified_fallback);
+        assert!(result.cache_key.is_none());
+        assert_eq!(result.compressed, content);
+        assert_eq!(result.compressed_line_count, result.original_line_count);
+        assert_eq!(result.stats["total"], 50);
+        assert_eq!(result.stats["selected"], 50);
+        assert_eq!(result.stats["info"], 46);
+    }
+
+    #[test]
+    fn repeated_unclassified_failure_lines_are_kept() {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| format!("2026-11-30T10:00:{:02}Z INFO worker step {i} ok", i % 60))
+            .collect();
+        for idx in [100, 200, 300] {
+            lines[idx] = "Killed".to_string();
+        }
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let killed = result.compressed.lines().filter(|l| *l == "Killed").count();
+        assert_eq!(killed, 3, "{}", result.compressed);
+        assert!(result.compressed_line_count < result.original_line_count / 10);
+    }
+
+    #[test]
+    fn fallback_lines_outrank_context_under_the_line_cap() {
+        let mut lines: Vec<String> = (0..60).map(|_| "INFO waiting".to_string()).collect();
+        lines[16] = "Killed".to_string();
+        lines[46] = "permission denied: /var/lib/postgres/data".to_string();
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result.compressed.lines().collect();
+
+        assert!(kept.contains(&"Killed"), "{}", result.compressed);
+        assert!(
+            kept.contains(&"permission denied: /var/lib/postgres/data"),
+            "{}",
+            result.compressed
+        );
+    }
+
+    #[test]
+    fn rarest_fallback_line_survives_when_candidates_exceed_the_cap() {
+        let mut lines: Vec<String> = (0..5).map(|_| "Retrying connection".to_string()).collect();
+        lines.extend((0..44).map(|_| "INFO waiting".to_string()));
+        lines.push("permission denied".to_string());
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            max_total_lines: 5,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+
+        assert!(kept.contains(&"permission denied"), "{}", result.compressed);
+        assert!(kept.len() <= 5, "{}", result.compressed);
     }
 }
