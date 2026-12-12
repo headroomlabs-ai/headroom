@@ -74,6 +74,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
+    refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
 )
@@ -2535,6 +2536,7 @@ class AnthropicHandlerMixin:
                                 lambda: self.anthropic_pipeline.apply(
                                     messages=working_messages,
                                     model=model,
+                                    token_counter=tokenizer,
                                     model_limit=context_limit,
                                     context=extract_user_query(working_messages),
                                     frozen_message_count=frozen_message_count,
@@ -2582,6 +2584,7 @@ class AnthropicHandlerMixin:
                                         lambda: self.anthropic_pipeline.apply(
                                             messages=working_messages,
                                             model=model,
+                                            token_counter=tokenizer,
                                             model_limit=context_limit,
                                             context=extract_user_query(working_messages),
                                             frozen_message_count=frozen_message_count,
@@ -2635,6 +2638,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=working_messages,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(working_messages),
                                         frozen_message_count=frozen_message_count,
@@ -2658,21 +2662,11 @@ class AnthropicHandlerMixin:
                         optimized_messages = result.messages
                         transforms_applied = result.transforms_applied
                         pipeline_timing = result.timing
-                        # Issue #327 / Bug 3: pipeline.apply uses the provider-
-                        # side tokenizer (AnthropicProvider tiktoken estimator),
-                        # which counts ~25% higher than the proxy-side
-                        # EstimatingTokenCounter used to set `original_tokens`
-                        # at line 634. Reusing `result.tokens_after` here
-                        # produced an apples-vs-oranges comparison against
-                        # `original_tokens` in the inflation guard below
-                        # (line ~901): even after a real 12% compression the
-                        # provider-tokenizer figure was higher than the proxy-
-                        # tokenizer baseline, triggering a spurious revert.
-                        # Recount optimized_messages with the proxy tokenizer
-                        # so original_tokens vs optimized_tokens is self-
-                        # consistent. The recount cost (~ms on a 50K-token
-                        # request) is paid once per request and is dwarfed by
-                        # the upstream call latency.
+                        # Count with the handler's `tokenizer`, the ruler that
+                        # set `original_tokens` (#327, #5037). The pipeline got
+                        # the same counter above, but a deferred result
+                        # (background compression) carries no tokens_after, so
+                        # recount here rather than read result.tokens_after.
                         optimized_tokens = tokenizer.count_messages(optimized_messages)
                     elif not is_cache_mode(self.config.mode):
                         async with stage_timer.measure("compression_first_stage"):
@@ -2680,6 +2674,7 @@ class AnthropicHandlerMixin:
                                 lambda: self.anthropic_pipeline.apply(
                                     messages=messages,
                                     model=model,
+                                    token_counter=tokenizer,
                                     model_limit=context_limit,
                                     context=extract_user_query(messages),
                                     frozen_message_count=frozen_message_count,
@@ -2743,6 +2738,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=messages,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(messages),
                                         frozen_message_count=frozen_message_count,
@@ -2816,6 +2812,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=compression_input,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(compression_input),
                                         frozen_message_count=prefix_n,
@@ -5359,6 +5356,11 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] Memory: Detected memory tool call, handling..."
                             )
 
+                            # Bound before the try: the receipt below reads
+                            # both, and a failed handling must not NameError.
+                            turn_content = resp_json.get("content") or []
+                            tool_results: list[dict[str, Any]] = []
+
                             try:
                                 # Execute memory tool calls
                                 tool_results = await self.memory_handler.handle_memory_tool_calls(
@@ -5369,7 +5371,6 @@ class AnthropicHandlerMixin:
                                     tool_names=server_memory_tool_names,
                                 )
 
-                                turn_content = resp_json.get("content") or []
                                 answered = {result.get("tool_use_id") for result in tool_results}
                                 unanswered = [
                                     block
@@ -5466,6 +5467,46 @@ class AnthropicHandlerMixin:
                                     f"[{request_id}] Memory: Tool call handling failed: {e}"
                                 )
                                 # Continue with original response
+
+                            # GH #4888: the client never sees the hidden call or
+                            # its result, so its history shows the model's text
+                            # with no tool call behind it and the model saves
+                            # again. Record what the proxy ran as a trailing
+                            # text block. Only proxy-owned calls: a memory-named
+                            # tool the client declared is the client's to run.
+                            receipt = None
+                            if (
+                                getattr(self.config, "memory_tool_receipts", "text") == "text"
+                                and response.status_code == 200
+                                and isinstance(resp_json.get("content"), list)
+                            ):
+                                from headroom.proxy.memory_tool_stream import format_receipt
+
+                                ran = [
+                                    block
+                                    for block in turn_content
+                                    if isinstance(block, dict)
+                                    and block.get("type") == "tool_use"
+                                    and block.get("name") in server_memory_tool_names
+                                ]
+                                receipt = format_receipt(ran, tool_results)
+                            if receipt:
+                                resp_json = {
+                                    **resp_json,
+                                    "content": [
+                                        *(resp_json.get("content") or []),
+                                        {"type": "text", "text": receipt},
+                                    ],
+                                }
+                                response = httpx.Response(
+                                    status_code=200,
+                                    content=json.dumps(resp_json).encode(),
+                                    headers={
+                                        key: value
+                                        for key, value in response.headers.items()
+                                        if key.lower() not in ("content-encoding", "content-length")
+                                    },
+                                )
 
                         # Buffered response hooks run for every successful turn,
                         # not only the CCR branch. Reuse the request context so
@@ -6289,6 +6330,7 @@ class AnthropicHandlerMixin:
 
         if (capability_error := self._anthropic_batch_capability_error()) is not None:
             return capability_error
+        refuse_if_over_budget(self.cost_tracker)
 
         from headroom.ccr import CCRToolInjector
         from headroom.proxy.helpers import (
