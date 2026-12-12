@@ -524,6 +524,39 @@ async def test_a_choice_that_cannot_be_honoured_is_refused_before_openai(
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "reason"),
+    [
+        (None, {"type": "any"}, "defines no tools"),
+        (None, "required", "defines no tools"),
+        ([], {"type": "any"}, "defines no tools"),
+        # The legacy string form demands a tool just as {"type": "any"} does.
+        ([SERVER_TOOLS[1]], "required", "only Anthropic runs"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_required_tool_with_none_to_send_is_refused_before_openai(
+    stream: bool, tools: list[dict[str, Any]] | None, tool_choice: Any, reason: str
+) -> None:
+    body: dict[str, Any] = {
+        "model": "gpt-6-luna",
+        "tool_choice": tool_choice,
+        "messages": [USER_TURN],
+    }
+    if tools is not None:
+        body["tools"] = tools
+    upstream, reply = await _send(body, stream=stream)
+
+    upstream.assert_not_called()
+    (error,) = reply
+    assert error["type"] == "error"
+    assert error["error"]["type"] == "invalid_request_error"
+    assert reason in error["error"]["message"]
+    if not stream:
+        assert error["status"] == 400
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("tool_choice", [{"type": "auto"}, {"type": "none"}])
 @pytest.mark.asyncio
 async def test_a_free_choice_is_dropped_with_the_last_tool(

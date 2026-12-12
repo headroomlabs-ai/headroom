@@ -818,8 +818,10 @@ def _translated_tool_kwargs(
 
     The error is set when a request for another vendor's model forces a tool
     that is not among the tools sent there (an Anthropic server tool, or a name
-    never defined), or demands a tool when none is left: sending the choice anyway would name a function that
-    does not exist, which the target rejects. A choice that does not force a
+    never defined), or demands a tool (``{"type": "any"}`` or the string
+    ``"required"``) when none was defined or none is left: sending the choice
+    anyway would name a function that does not exist, or demand one that cannot
+    be called, which the target rejects or quietly ignores. A choice that does not force a
     tool is left out when no tool is left, since it cannot stand alone.
     """
     kwargs: dict[str, Any] = {}
@@ -846,8 +848,22 @@ def _translated_tool_kwargs(
     if "tool_choice" not in body:
         return kwargs, None
     choice = body["tool_choice"]
-    if cross_vendor and isinstance(choice, dict):
-        kind, name = choice.get("type"), choice.get("name")
+    if cross_vendor:
+        if isinstance(choice, dict):
+            kind, name = choice.get("type"), choice.get("name")
+        else:
+            # The legacy OpenAI string "required" is the same demand as {"type": "any"}.
+            kind, name = ("any" if choice == "required" else choice), None
+        if kind == "any" and not remaining:
+            if not body.get("tools"):
+                return kwargs, (
+                    "tool_choice requires a tool, but the request defines no tools. "
+                    "Define a tool in tools, or do not require one."
+                )
+            return kwargs, (
+                "tool_choice requires a tool, but every tool in the request is one only "
+                "Anthropic runs, so none can be sent to a model from another vendor."
+            )
         if kind == "tool" and name in dropped:
             return kwargs, (
                 f"tool_choice forces {name!r}, a tool only Anthropic runs, so it cannot be "
@@ -860,11 +876,6 @@ def _translated_tool_kwargs(
                 f"tool_choice forces {name!r}, but no tool by that name is left to send to "
                 "a model from another vendor (tools only Anthropic runs are removed). "
                 "Define that tool in tools, or do not force it."
-            )
-        if kind == "any" and remaining is not None and not remaining:
-            return kwargs, (
-                "tool_choice requires a tool, but every tool in the request is one only "
-                "Anthropic runs, so none can be sent to a model from another vendor."
             )
     if cross_vendor and remaining is not None and not remaining:
         return kwargs, None
