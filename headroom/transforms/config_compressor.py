@@ -93,6 +93,14 @@ _YAML_OPEN_QUOTE_RE = re.compile(
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 
 
+# Length of a CompressionStore hash (SHA-256 truncated to 24 hex chars).
+_CCR_HASH_LEN = 24
+
+
+def _elision_marker(elided: int, ccr_hash: str) -> str:
+    return f"[{elided} comment/blank lines elided. Retrieve original: hash={ccr_hash}]"
+
+
 def _load_toml(content: str) -> dict[str, Any] | None:
     """Parse TOML with the stdlib parser (or the tomli backport); None on error."""
     try:
@@ -193,19 +201,18 @@ class ConfigCompressor:
             # stripped text plus that separator. Verify equivalence on exactly
             # that prefix: a separator after a final block scalar changes it.
             displayed = stripped + ("" if stripped.endswith("\n") else "\n")
-            # Only write to CCR store if elision can beat marker overhead and
-            # (for YAML) preserves the parsed document value when PyYAML can parse it.
+            # Only write to CCR store if elision beats the separator and marker
+            # it adds and (for YAML) preserves the parsed document value when
+            # PyYAML can parse it.
+            projected = len(displayed) + len(_elision_marker(elided, "0" * _CCR_HASH_LEN))
             if (
                 elided > 0
-                and len(content) - (len(stripped) + 80) >= self.config.min_savings_chars
+                and len(content) - projected >= self.config.min_savings_chars
                 and (flavor != "yaml" or self._yaml_values_equal(content, displayed))
             ):
                 ccr_hash = self._store_original(content, stripped)
                 if ccr_hash is not None:
-                    marker = (
-                        f"[{elided} comment/blank lines elided. Retrieve original: hash={ccr_hash}]"
-                    )
-                    working = displayed + marker
+                    working = displayed + _elision_marker(elided, ccr_hash)
                     lines_elided = elided
 
         # Tier 1: reversible run/stanza folding; self-verified round-trip.
@@ -374,7 +381,10 @@ class ConfigCompressor:
                 )
                 for ev in yaml.parse(stripped, Loader=loader)
             ]
-        except yaml.YAMLError:
+        except (yaml.YAMLError, ValueError):
+            # ValueError covers what PyYAML raises outside YAMLError: the pure
+            # loader's out-of-range escapes (`"\U00110000"`) and the C loader's
+            # UnicodeEncodeError on lone surrogates.
             return False
         return orig_events == new_events
 

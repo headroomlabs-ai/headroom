@@ -274,3 +274,54 @@ def test_quoted_hash_key_block_scalar_with_final_newline_still_elides(monkeypatc
     assert result.ccr_hash is not None
     assert _displayed_yaml_value(result.compressed) == "hello\n"
     assert store.retrieve(result.ccr_hash).original_content == content
+
+
+def _commented_configmap(value_line: str) -> str:
+    comments = "".join(
+        f"# note {i}: a long whole-line comment that elision would normally drop\n"
+        for i in range(12)
+    )
+    return (
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n"
+        + comments
+        + "data:\n"
+        + value_line
+        + "\n"
+    )
+
+
+def test_yaml_parser_value_error_declines_elision(monkeypatch) -> None:
+    yaml = pytest.importorskip("yaml")
+    # The pure-Python loader raises ValueError (not YAMLError) on this escape.
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    content = _commented_configmap('  bad: "\\U00110000"')
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 0
+    assert result.ccr_hash is None
+
+
+def test_yaml_parser_unicode_encode_error_declines_elision() -> None:
+    yaml = pytest.importorskip("yaml")
+    if not hasattr(yaml, "CSafeLoader"):
+        pytest.skip("LibYAML C loader not available")
+    # The C loader raises UnicodeEncodeError on a lone surrogate.
+    content = _commented_configmap('  bad: "x\ud800y"')
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 0
+    assert result.ccr_hash is None
+
+
+def test_elision_skipped_when_separator_and_marker_eat_all_savings(monkeypatch) -> None:
+    from headroom.cache.compression_store import CompressionStore
+
+    store = CompressionStore()
+    monkeypatch.setattr("headroom.cache.compression_store.get_compression_store", lambda: store)
+    comment = "# " + "c" * 78 + "\n"  # 81 chars including its newline
+    content = "apiVersion: v1\nkind: ConfigMap\n" + comment + "metadata:\n  name: demo"
+    result = ConfigCompressor().compress(content)
+    assert result.flavor == "yaml"
+    assert result.lines_elided == 0
+    assert result.ccr_hash is None
+    assert store.write_seq == 0
