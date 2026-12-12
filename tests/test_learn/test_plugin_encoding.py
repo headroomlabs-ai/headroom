@@ -76,3 +76,12 @@ def test_codex_rollout_keeps_the_directory_it_ran_in(tmp_path: Path) -> None:
 
     assert result is not None
     assert result.cwd == "/work/app"
+
+    # Without a cwd the rollout names no checkout: its relative paths are not the project's.
+    del lines[0]["payload"]["cwd"]
+    jsonl.write_text("\n".join(json.dumps(line) for line in lines))
+
+    result = CodexPlugin()._scan_jsonl_session(jsonl)
+
+    assert result is not None
+    assert result.cwd is None

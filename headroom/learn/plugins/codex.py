@@ -199,12 +199,13 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                     )
                 )
 
-        return SessionData(session_id=session_id, tool_calls=tool_calls)
+        # A legacy rollout does not say where it ran: its relative paths name no checkout.
+        return SessionData(session_id=session_id, tool_calls=tool_calls, cwd=None)
 
     def _scan_jsonl_session(self, jsonl_path: Path) -> SessionData | None:
         """Parse a modern Codex rollout session stored as JSONL."""
         session_id = jsonl_path.stem
-        cwd = ""
+        cwd: str | None = None  # unknown until session_meta names it
         func_calls: dict[str, tuple[str, dict]] = {}
         tool_calls: list[ToolCall] = []
         msg_index = 0

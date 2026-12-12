@@ -82,6 +82,11 @@ def test_writes_and_edits_are_not_lookups():
         ("search", '"<<EOF" in src'),
         ("read", "README.md"),
     ]
+    # A quote spanning lines keeps its `<<EOF` a pattern on every line it spans.
+    assert _bash("rg 'first\n<<EOF\nlast' src\ncat README.md") == [
+        ("search", '"first\n<<EOF\nlast" in src'),
+        ("read", "README.md"),
+    ]
 
 
 def test_shell_searches_and_listings_are_keyed():
@@ -125,6 +130,18 @@ def test_a_worktree_inside_the_repo_keys_its_files_as_the_repos():
     read = _call("Read", 0, file_path="/repo/.claude/worktrees/w/a.py")
 
     assert lookup_keys(read, roots) == [("read", "a.py")]
+
+
+def test_a_worktree_file_read_by_either_spelling_counts_as_one_lookup():
+    roots = (ROOT, ROOT / ".claude/worktrees/w")
+    sessions = [
+        _session("s1", _call("Bash", 1, command="cat .claude/worktrees/w/a.py")),
+        _session("s2", _call("Read", 2, file_path="/repo/.claude/worktrees/w/a.py")),
+        _session("s3", _call("Bash", 3, command="cd .claude/worktrees && cat w/a.py")),
+    ]
+
+    [lookup] = detect_repeated_lookups(sessions, roots)
+    assert (lookup.target, lookup.sessions) == ("a.py", 3)
 
 
 def test_a_session_and_its_subagents_count_as_one_session():
@@ -205,6 +222,26 @@ def test_sessions_that_ran_outside_the_project_do_not_count():
     in_sub = [ran_in("/repo/sub", 10 + n, "cat a.py") for n in range(3)]
     [lookup] = detect_repeated_lookups([*elsewhere, *in_sub], (ROOT,))
     assert (lookup.target, lookup.sessions) == ("sub/a.py", 3)
+
+
+def test_a_codex_rollout_that_never_names_its_checkout_feeds_no_relative_reads():
+    # Without a cwd in session_meta or a workdir, `cat README.md` could be any repo's.
+    def unknown(n: int, **inp: str) -> SessionData:
+        session = _session(f"s{n}", _call("Bash", n, **inp))
+        session.cwd = None
+        return session
+
+    assert (
+        detect_repeated_lookups([unknown(n, command="cat README.md") for n in range(3)], (ROOT,))
+        == []
+    )
+    edited = _session("e", _call("Read", 20, file_path="a.py"), _call("Edit", 21, file_path="a.py"))
+    edited.cwd = None
+    assert measure_orientation([edited], (ROOT,)) is None
+    # A workdir is checkout evidence.
+    named = [unknown(10 + n, command="cat README.md", workdir="/repo") for n in range(3)]
+    [lookup] = detect_repeated_lookups(named, (ROOT,))
+    assert (lookup.target, lookup.sessions) == ("README.md", 3)
 
 
 def test_scratch_files_and_shell_variables_are_not_project_lookups():

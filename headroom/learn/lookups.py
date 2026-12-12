@@ -109,13 +109,16 @@ class Orientation:
     token_share: float  # share of those sessions' output tokens before the first edit
 
 
-def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = (), cwd: str = "") -> list[tuple[str, str]]:
+def lookup_keys(
+    tc: ToolCall, roots: tuple[Path, ...] = (), cwd: str | None = ""
+) -> list[tuple[str, str]]:
     """The (kind, target) lookups one tool call made; [] for anything else.
 
-    Paths are keyed relative to the deepest of ``roots`` (the project and its
-    worktrees) holding them, so ``Read /repo/a.py`` and ``cat a.py`` share a
-    key; paths outside every root are not keys. ``cwd`` is where the session's
-    relative paths start, relative to the project ("" for its root).
+    Paths are keyed relative to the deepest of ``roots`` (the project first,
+    then its worktrees) holding them, so ``Read /repo/a.py`` and ``cat a.py``
+    share a key; paths outside every root are not keys. ``cwd`` is where the
+    session's relative paths start: absolute, or relative to the project
+    ("" for its root); None when unknown, whose relative paths are then dropped.
     """
     data = tc.input_data if isinstance(tc.input_data, dict) else {}
     name = tc.name.lower()
@@ -123,10 +126,9 @@ def lookup_keys(tc: ToolCall, roots: tuple[Path, ...] = (), cwd: str = "") -> li
     if name in ("bash", "shell"):
         command = data.get("command")
         workdir = data.get("workdir")  # Codex runs a call in its own directory
-        start: str | None = cwd
+        start = cwd
         if isinstance(workdir, str) and workdir:
-            start = _project_path(workdir, roots, cwd)
-            start = "" if start == "." else start
+            start = _join(cwd, workdir)
         keys = _shell_lookups(command, roots, start) if isinstance(command, str) else []
     elif name == "read":
         path = next((data[k] for k in ("file_path", "path", "absolute_path") if data.get(k)), "")
@@ -158,9 +160,9 @@ def detect_repeated_lookups(
     found: dict[tuple[str, str], RepeatedLookup] = {}
     in_sessions: dict[tuple[str, str], set[str]] = {}
     for index, session in enumerate(sessions):
-        start = _start_dir(session, roots)
-        if start is None:
+        if _ran_elsewhere(session, roots):
             continue
+        start = session.cwd
         # A subagent's transcript counts with the session that spawned it.
         conversation = session.parent_session_id or session.session_id or f"#{index}"
         for tc in session.tool_calls:
@@ -191,13 +193,14 @@ def measure_orientation(
 ) -> Orientation | None:
     """Calls and output tokens before the first edit, over sessions that edited.
 
-    Sessions that ran outside ``roots`` are left out. Returns None when no
-    session made an edit (nothing to measure against).
+    Sessions that ran outside ``roots``, or whose transcript does not say where
+    they ran, are left out. Returns None when no session made an edit (nothing
+    to measure against).
     """
     calls_before: list[int] = []
     tokens_before = tokens_total = 0
     for session in sessions:
-        if _start_dir(session, roots) is None:
+        if session.cwd is None or _ran_elsewhere(session, roots):
             continue
         first_edit = next(
             (i for i, tc in enumerate(session.tool_calls) if tc.name.lower() in _EDIT_TOOLS),
@@ -282,16 +285,14 @@ def _line_count(target: str, roots: tuple[Path, ...]) -> int | None:
     return None
 
 
-def _start_dir(session: SessionData, roots: tuple[Path, ...]) -> str | None:
-    """Where ``session`` started, relative to the project; None if it ran elsewhere.
+def _ran_elsewhere(session: SessionData, roots: tuple[Path, ...]) -> bool:
+    """Whether ``session`` records starting outside every root.
 
-    A session with no recorded ``cwd`` was grouped under the project by its
-    scanner and starts at the root.
+    A session whose ``cwd`` is "" was grouped under the project by its scanner;
+    one whose ``cwd`` is None does not say where it ran, so only its absolute
+    paths can count.
     """
-    if not session.cwd:
-        return ""
-    start = _project_path(session.cwd, roots, "")
-    return None if start is None else ("" if start == "." else start)
+    return bool(session.cwd) and _project_path(session.cwd or "", roots, "") is None
 
 
 def _relative(path: str, roots: tuple[Path, ...]) -> str:
@@ -326,13 +327,20 @@ def _paths(paths: list[str], roots: tuple[Path, ...], cwd: str | None) -> list[s
 
 
 def _project_path(path: str, roots: tuple[Path, ...], cwd: str | None) -> str | None:
-    """``path`` relative to the deepest root holding it, or None if no root does."""
+    """``path`` relative to the deepest root holding it, or None if no root does.
+
+    A relative ``path`` is made absolute first (from ``cwd``, then from the
+    project root), so ``.claude/worktrees/w/a.py`` from the project root and
+    ``/repo/.claude/worktrees/w/a.py`` both resolve into the worktree.
+    """
+    joined = _join(cwd, path)
+    if joined is None:
+        return None
+    path = joined
+    if roots and not _is_absolute(path):
+        path = posixpath.join(roots[0].as_posix(), path)
     if _WINDOWS_ABSOLUTE.match(path):
         return _windows_relative(path.replace("\\", "/"), roots)
-    if not _is_absolute(path):
-        if cwd is None:
-            return None
-        path = posixpath.join(cwd, path)
     path = _relative(posixpath.normpath(path), roots)
     if _is_absolute(path) or path == ".." or path.startswith("../"):
         return None
@@ -356,6 +364,13 @@ def _windows_relative(path: str, roots: tuple[Path, ...]) -> str | None:
         if folded.startswith(base + "/"):
             return norm[len(base) + 1 :]
     return None
+
+
+def _join(base: str | None, path: str) -> str | None:
+    """``path`` taken from ``base``; None when it is relative and ``base`` unknown."""
+    if _is_absolute(path):
+        return path
+    return None if base is None else posixpath.join(base, path)
 
 
 def _is_absolute(path: str) -> bool:
@@ -435,34 +450,42 @@ def _strip_heredocs(command: str) -> str:
     """``command`` without heredoc bodies: their lines are data, not commands."""
     out: list[str] = []
     delimiter: str | None = None
+    quote = ""
     for line in command.split("\n"):
         if delimiter is not None:
             if line.strip() == delimiter:
                 delimiter = None
             continue
         out.append(line)
-        delimiter = _heredoc_delimiter(line)
+        delimiter, quote = _heredoc_delimiter(line, quote)
     return "\n".join(out)
 
 
-def _heredoc_delimiter(line: str) -> str | None:
-    """The delimiter of a heredoc this line opens; a quoted ``'<<EOF'`` opens none."""
-    single = double = escaped = False
-    for i, ch in enumerate(line):
-        if escaped:
-            escaped = False
-        elif ch == "\\" and not single:
-            escaped = True
-        elif ch == "'" and not double:
-            single = not single
-        elif ch == '"' and not single:
-            double = not double
-        elif not (single or double) and line.startswith("<<", i) and not line.startswith("<<<", i):
-            if i == 0 or line[i - 1] != "<":
-                match = _HEREDOC.match(line, i)
-                if match:
-                    return match.group(2)
-    return None
+def _heredoc_delimiter(line: str, quote: str = "") -> tuple[str | None, str]:
+    """The delimiter of a heredoc this line opens, and the quote open at its end.
+
+    ``quote`` is the quote still open from earlier lines: a ``<<EOF`` inside a
+    quoted pattern, on this line or one a multiline quote spans, opens nothing.
+    """
+    delimiter: str | None = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif line.startswith("<<", i) and not line.startswith("<<<", i) and line[i - 1 : i] != "<":
+            match = _HEREDOC.match(line, i)
+            if match:
+                delimiter = delimiter or match.group(2)
+                i = match.end()
+                continue
+        i += 1
+    return delimiter, quote
 
 
 def _split_commands(command: str) -> list[tuple[str, bool]]:
