@@ -63,6 +63,10 @@ class ScopeLevel(Enum):
     TURN = "turn"  # Ephemeral, single LLM call
 
 
+class MemoryVersionConflictError(ValueError):
+    """An edit targeted a memory version that already has a successor."""
+
+
 @dataclass
 class Memory:
     """A hierarchically-scoped memory with temporal awareness."""
