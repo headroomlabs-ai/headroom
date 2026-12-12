@@ -856,6 +856,30 @@ def _extract_thinking_content_blocks(message: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _is_tool_arguments_replay(sent: str, replayed: str, piece: str) -> bool:
+    """True when ``piece`` re-sends tool arguments this block already carried.
+
+    LiteLLM fakes the stream for a model missing from its cost map (no
+    native-streaming flag, e.g. ``gpt-6.1-terra`` under 1.101's packaged map),
+    and before 1.112 its synthetic ``response.output_item.added`` carries the
+    finished arguments while the argument deltas replay them: the tool call's
+    opening chunk holds the whole JSON and the next chunks repeat it, so the
+    client reassembled ``{...}{...}``. Arguments never grow once they form a
+    complete JSON value, so a piece continuing a replay of ``sent`` is dropped.
+    """
+    if not sent.startswith(replayed + piece):
+        return False
+    if replayed:  # ``sent`` was checked complete when the replay began
+        return True
+    if not sent.rstrip().endswith("}"):
+        return False
+    try:
+        json.loads(sent)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def _reasoning_from_stream_delta(delta: Any) -> tuple[str, str | None]:
     """Incremental reasoning text and (if present) signature from a litellm
     streaming delta. Prefers ``reasoning_content`` for the text and reads the
@@ -1755,6 +1779,10 @@ class LiteLLMBackend(Backend):
             current_block_index = -1
             active_block_type: str | None = None  # "text" or "tool_use"
             tool_block_map: dict[int, int] = {}  # litellm tc.index → SSE block index
+            # Per tc.index: arguments forwarded, and a replay of them being dropped
+            # (see _is_tool_arguments_replay).
+            tool_args_sent: dict[int, str] = {}
+            tool_args_replayed: dict[int, str] = {}
             stop_reason = "end_turn"
             # Populated from the final usage chunk (stream_options.include_usage=True
             # above). The message_start emitted before this loop always carries
@@ -1951,6 +1979,13 @@ class LiteLLMBackend(Backend):
 
                         # Emit argument deltas
                         if tc.function and tc.function.arguments:
+                            piece = tc.function.arguments
+                            sent = tool_args_sent.get(idx, "")
+                            replayed = tool_args_replayed.get(idx, "")
+                            if _is_tool_arguments_replay(sent, replayed, piece):
+                                tool_args_replayed[idx] = replayed + piece
+                                continue
+                            tool_args_sent[idx] = sent + piece
                             block_idx = tool_block_map[idx]
                             yield StreamEvent(
                                 event_type="content_block_delta",
