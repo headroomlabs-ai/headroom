@@ -13,17 +13,19 @@ import re
 import socket
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpcore
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.routing import WebSocketRoute
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from headroom.proxy.server import ProxyConfig, create_app
 from headroom.proxy.upstream_guard import is_safe_upstream_url
@@ -330,6 +332,9 @@ _BLOCKED = "outbound network blocked in test"
 # before dialing pick their upstream when it arrives.
 _WS_FIRST_FRAME = {"type": "response.create", "response": {"model": "gpt-5", "input": "x"}}
 _WS_MAX_FRAMES = 20
+# Each WebSocket probe must close within this, frames included: an accepted
+# socket that goes silent fails the sweep naming its route instead of hanging.
+_WS_PROBE_DEADLINE_SECONDS = 10.0
 
 
 def _expected_ws_close(exc: WebSocketDisconnect, frames: list[str]) -> bool:
@@ -345,6 +350,58 @@ def _expected_ws_close(exc: WebSocketDisconnect, frames: list[str]) -> bool:
     if exc.code == 1000:
         return any('"type": "error"' in f and _BLOCKED in f for f in frames)
     return (exc.code, exc.reason) == (1011, "upstream connection failed")
+
+
+def _receive_text_by(ws: Any, deadline: float) -> str:
+    """``ws.receive_text()`` that raises TimeoutError at ``deadline`` (monotonic).
+
+    The test session's own receive has no timeout, so it waits on the session's
+    stream through its portal under a deadline instead.
+    """
+
+    async def receive() -> Any:
+        with anyio.fail_after(max(deadline - time.monotonic(), 0)):
+            return await ws._send_rx.receive()
+
+    message = ws.portal.call(receive)
+    ws._raise_on_close(message)
+    return str(message["text"])
+
+
+def _probe_websocket(
+    client: TestClient,
+    path: str,
+    headers: dict[str, str],
+    deadline_seconds: float = _WS_PROBE_DEADLINE_SECONDS,
+) -> str | None:
+    """Open ``path``, send one frame and read to the close; describe a failure.
+
+    A policy refusal or a failed dial to the blocked default upstream is
+    expected and returns None. Any other close, a socket left open past the
+    frame cap, or one silent past the deadline returns a description naming
+    the route. A handler crash is re-raised by the test client.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    frames: list[str] = []
+    stalled = False
+    try:
+        with client.websocket_connect(path, headers=headers) as ws:
+            ws.send_json(_WS_FIRST_FRAME)
+            try:
+                for _ in range(_WS_MAX_FRAMES):
+                    frames.append(_receive_text_by(ws, deadline))
+            except TimeoutError:
+                stalled = True
+    except WebSocketDisconnect as exc:
+        # After a stall, leaving the session disconnects the waiting handler,
+        # which may surface here; the stall is the failure to report.
+        if not stalled:
+            if _expected_ws_close(exc, frames):
+                return None
+            return f"{path}: {exc.code} {exc.reason!r} {frames}"
+    if stalled:
+        return f"{path}: no frame or close within {deadline_seconds:g}s after {len(frames)} frames"
+    return f"{path}: still open after {len(frames)} frames"
 
 
 def _block_outbound_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -444,30 +501,37 @@ def test_no_route_forwards_to_a_loopback_upstream() -> None:
 
             # Some WebSocket handlers dial their upstream at the handshake, others
             # accept first and dial on the first client frame. So each probe sends
-            # one frame and reads until the server closes.
+            # one frame and reads until the server closes, within a deadline.
             for path in sorted(ws_probes):
                 for unlock in _UNLOCK_HEADERS:
                     headers = {**unlock, "x-headroom-base-url": internal.url}
-                    # A policy refusal or a failed dial to the blocked default
-                    # upstream is expected. Any other close, a socket left open,
-                    # or a handler crash (re-raised by the test client) fails
-                    # the sweep.
-                    frames: list[str] = []
-                    try:
-                        with client.websocket_connect(path, headers=headers) as ws:
-                            ws.send_json(_WS_FIRST_FRAME)
-                            for _ in range(_WS_MAX_FRAMES):
-                                frames.append(ws.receive_text())
-                        unexpected_closes.append(f"{path}: still open after {len(frames)} frames")
-                    except WebSocketDisconnect as exc:
-                        if not _expected_ws_close(exc, frames):
-                            unexpected_closes.append(f"{path}: {exc.code} {exc.reason!r} {frames}")
+                    failure = _probe_websocket(client, path, headers)
+                    if failure:
+                        unexpected_closes.append(failure)
         # Read after the client exits: leaving it joins the app's portal, so a
         # handler still forwarding after a probe returned has finished by now.
         reached = list(internal.hits)
 
     assert reached == [], f"routes forwarded to a loopback upstream: {reached}"
     assert unexpected_closes == [], f"WebSocket probes closed unexpectedly: {unexpected_closes}"
+
+
+def test_a_silent_websocket_fails_the_probe_within_its_deadline() -> None:
+    """An accepted socket that reads the first frame and then waits must not hang."""
+    app = FastAPI()
+
+    @app.websocket("/v1/silent")
+    async def silent(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.receive_text()
+        await websocket.receive_text()  # never sent: the probe only sends one
+
+    started = time.monotonic()
+    with TestClient(app) as client:
+        failure = _probe_websocket(client, "/v1/silent", {}, deadline_seconds=0.5)
+
+    assert failure == "/v1/silent: no frame or close within 0.5s after 0 frames"
+    assert time.monotonic() - started < 5
 
 
 def test_sweep_blocker_ignores_an_inherited_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
