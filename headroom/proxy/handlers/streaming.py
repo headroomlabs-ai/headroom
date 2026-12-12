@@ -27,6 +27,7 @@ from headroom.proxy.helpers import (
     parse_sse_events_from_byte_buffer,
     retry_after_ms,
 )
+from headroom.proxy.output_arm_key import remember_response_arm_key
 from headroom.proxy.provider_usage import (
     anthropic_cache_ttl_buckets,
     billed_input_for_provider,
@@ -43,12 +44,15 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.copilot_auth import apply_copilot_api_auth
+from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy import public_errors
 from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamFilter,
     MemoryToolStreamOverflowError,
+    format_receipt,
 )
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
 
 logger = logging.getLogger("headroom.proxy")
@@ -384,11 +388,14 @@ class StreamingMixin:
                                 usage_found[key] = value
 
             elif provider == "openai":
+                response = data.get("response")
+                if isinstance(response, dict) and isinstance(response.get("id"), str):
+                    # Responses ``response.*`` events: the id a next turn's
+                    # ``previous_response_id`` names.
+                    stream_state["response_id"] = response["id"]
                 chunk_usage = data.get("usage")
-                if not isinstance(chunk_usage, dict):
-                    response = data.get("response")
-                    if isinstance(response, dict):
-                        chunk_usage = response.get("usage")
+                if not isinstance(chunk_usage, dict) and isinstance(response, dict):
+                    chunk_usage = response.get("usage")
                 if isinstance(chunk_usage, dict):
                     # Chat Completions streams report prompt/completion tokens.
                     # Responses streams report input/output tokens under
@@ -585,6 +592,43 @@ class StreamingMixin:
 
         # Usage of rounds whose message_delta the client never receives.
         prior_usage: dict[str, int] = {}
+        # Hidden calls the proxy ran this turn and their results, across every
+        # round, for the client-visible receipt (GH #4888).
+        ran_calls: list[dict[str, Any]] = []
+        ran_results: list[dict[str, Any]] = []
+
+        def _receipt_text() -> str | None:
+            """One line naming this turn's hidden calls, or None when off/empty."""
+            if getattr(self.config, "memory_tool_receipts", "text") != "text":
+                return None
+            return format_receipt(ran_calls, ran_results)
+
+        def _receipt_and_close() -> list[bytes]:
+            """Client-bound receipt block (when any) followed by the held tail.
+
+            Held blocks are released first: they are what the client saw
+            before the receipt, and the index the receipt takes must come
+            after theirs. The recorded client message already holds them (it
+            is built from the parsed round, not from what was streamed), so
+            releasing first keeps the client's block order identical to the
+            history the prefix tracker compares it against.
+            """
+            frames: list[bytes] = memory_filter.release_held()
+            text = _receipt_text()
+            if text:
+                frames.extend(memory_filter.receipt_frames(text))
+                # Keep the proxy's own view of the client message in step:
+                # the prefix tracker compares it against what the client
+                # sends back on the next turn.
+                client_message = stream_state.get("memory_client_message")
+                if isinstance(client_message, dict):
+                    client_message["content"] = [
+                        *(client_message.get("content") or []),
+                        {"type": "text", "text": text},
+                    ]
+            frames.extend(memory_filter.closing_frames(prior_usage=prior_usage))
+            return frames
+
         while True:
             content: list[Any] = []
             if response is not None:
@@ -593,7 +637,7 @@ class StreamingMixin:
 
             if not memory_filter.hid_tool_calls:
                 record_visible(response, content, dropped_client_calls=False)
-                for frame in memory_filter.closing_frames(prior_usage=prior_usage):
+                for frame in _receipt_and_close():
                     yield frame
                 return
 
@@ -628,6 +672,8 @@ class StreamingMixin:
                     f"{len(retrieval_calls)} headroom_retrieve call(s) withheld from "
                     "the SSE stream"
                 )
+            ran_calls.extend(memory_calls)
+            ran_results.extend(tool_results)
 
             replayable = response is not None and len(tool_results) == sum(
                 1 for block in content if is_proxy_call(block)
@@ -661,7 +707,7 @@ class StreamingMixin:
                         "continuation; ending the turn after running its proxy calls"
                     )
                 record_visible(response, content, dropped_client_calls=False)
-                for frame in memory_filter.closing_frames(prior_usage=prior_usage):
+                for frame in _receipt_and_close():
                     yield frame
                 return
 
@@ -889,9 +935,8 @@ class StreamingMixin:
         waste_signals: dict[str, int] | None = None,
         status_code: int = 200,
         # Set only by paths whose ``tokens_saved`` is the CONVERSATION's
-        # running total rather than this turn's -- OpenAI ``/v1/responses``,
-        # which re-sends and recompresses the whole transcript every turn.
-        # See ``conversation_savings``.
+        # running total rather than this turn's: every handler that receives
+        # the whole transcript each turn. See ``conversation_savings``.
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
         savings_measure: ItemMeasure | None = None,
@@ -1159,6 +1204,7 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
     ) -> Response | StreamingResponse:
         """Stream response with metrics tracking and memory tool handling.
 
@@ -1208,6 +1254,7 @@ class StreamingMixin:
                 server_memory_tool_names=server_memory_tool_names,
                 client_beta=client_beta,
                 serve_ccr_retrieval=serve_ccr_retrieval,
+                output_arm_key=output_arm_key,
             )
         except (Exception, asyncio.CancelledError):
             self._cleanup_mid_turn_stream(session_key)
@@ -1244,6 +1291,7 @@ class StreamingMixin:
         server_memory_tool_names: frozenset[str] | None = None,
         client_beta: str | None = None,
         serve_ccr_retrieval: bool = False,
+        output_arm_key: str | None = None,
     ) -> Response | StreamingResponse:
         """Actual streaming implementation, guarded by _stream_response's cleanup wrapper."""
         from fastapi.responses import Response, StreamingResponse
@@ -1433,13 +1481,15 @@ class StreamingMixin:
         # Open connection before generator to capture upstream response headers
         # (needed to forward ratelimit headers to the client via StreamingResponse)
         assert self.http_client is not None, "http_client must be initialized before streaming"
-        streaming_client = self._select_streaming_client(url)
         try:
             retry_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             upstream_response = None
             last_connect_error = None
 
             for attempt in range(retry_attempts):
+                # Resolved per attempt: a watchdog expiry may have swapped the
+                # clients, and the retry belongs on the fresh one.
+                streaming_client = self._select_streaming_client(url)
                 request_trace = RequestWriteTrace()
                 try:
                     _upstream_req = streaming_client.build_request(
@@ -1552,7 +1602,7 @@ class StreamingMixin:
             self._cleanup_mid_turn_stream(session_key)
             return StreamingResponse(
                 _error_gen(),
-                status_code=502,
+                status_code=gateway_timeout_status(e, 502),
                 media_type="text/event-stream",
             )
 
@@ -2068,7 +2118,14 @@ class StreamingMixin:
                 )
                 yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
             except Exception as e:
-                logger.error(f"[{request_id}] Unexpected streaming error: {e}")
+                # Name the type and where it was raised: httpx transport errors
+                # raised mid-stream often have an empty str(), which logged as a
+                # bare "error:" line. Messages and the full traceback can quote
+                # request or response content, so describe_exception includes
+                # them only with HEADROOM_DEBUG_DUMP=full.
+                logger.error(
+                    "[%s] Unexpected streaming error: %s", request_id, describe_exception(e)
+                )
                 guarded_tail = _drain_context_guard()
                 if guarded_tail:
                     yield guarded_tail
@@ -2133,6 +2190,8 @@ class StreamingMixin:
                     conversation_tokens_saved=conversation_tokens_saved,
                     savings_measure=savings_measure,
                 )
+                # A next turn naming this response keeps this request's arm.
+                remember_response_arm_key(stream_state.get("response_id"), output_arm_key)
                 if supports_mid_turn_coalescing(client) and pending_messages:
                     pending_event = json.dumps(
                         {"type": "headroom_pending_messages", "messages": pending_messages}
@@ -2182,6 +2241,8 @@ class StreamingMixin:
         prefix_tracker: Any | None = None,
         optimized_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream response from Bedrock backend with metrics tracking.
 
@@ -2443,6 +2504,8 @@ class StreamingMixin:
                     ttfb_ms=stream_state["ttfb_ms"] or 0,
                     pipeline_timing=pipeline_timing,
                     original_messages=original_messages,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
@@ -2470,6 +2533,8 @@ class StreamingMixin:
         optimized_messages: list[dict] | None = None,
         original_messages: list[dict] | None = None,
         backend: Any | None = None,
+        conversation_key: str | None = None,
+        conversation_tokens_saved: int | None = None,
     ) -> StreamingResponse:
         """Stream OpenAI chat completion response from backend.
 
@@ -2683,12 +2748,14 @@ class StreamingMixin:
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,
                     waste_signals=waste_signals,
+                    conversation_key=conversation_key,
+                    conversation_tokens_saved=conversation_tokens_saved,
                 )
                 await self._record_request_outcome(outcome)
 
                 if tokens_saved > 0:
                     logger.info(
-                        f"[{request_id}] {model}: {original_tokens:,} → {optimized_tokens:,} "
+                        f"[{request_id}] {safe_id(model)}: {original_tokens:,} → {optimized_tokens:,} "
                         f"(saved {tokens_saved:,} tokens) via {backend.name} [stream]"
                     )
 
