@@ -127,6 +127,20 @@ class TestSyncImport:
         (memory_dir / f"{slug}.md").write_text("\n".join(fm_lines) + f"\n\n{content}\n")
 
     @pytest.mark.asyncio
+    async def test_codex_comparison_does_not_hide_a_distinct_claude_note(
+        self, backend, claude_dir, tmp_path
+    ):
+        codex = CodexAdapter(tmp_path / "AGENTS.md")
+        note = "Deployment checklist  \nKeep the green pool ready."
+        await codex.write_memories([{"content": note}])
+        assert await sync_import(backend, codex, "tcms") == 1
+
+        plain = note.replace("  \n", "\n")
+        self._write_claude_memory(claude_dir, "Checklist", plain)
+        assert await sync_import(backend, ClaudeCodeAdapter(claude_dir), "tcms") == 1
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [note, plain]
+
+    @pytest.mark.asyncio
     async def test_import_claude_files_to_db(self, backend, claude_dir):
         self._write_claude_memory(claude_dir, "Project codename", "The secret name is TC")
         self._write_claude_memory(claude_dir, "Dark mode", "User prefers dark mode")
@@ -728,8 +742,10 @@ class TestCodexAdapter:
         assert (await adapter.read_memories())[0].content == note.replace("\r\n", "\n")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("edit", [False, True])
-    async def test_upgrade_of_abbreviated_note_without_heading_row(self, agents_md, tmp_path, edit):
+    @pytest.mark.parametrize("edit, variant", [(False, False), (True, False), (False, True)])
+    async def test_upgrade_of_abbreviated_note_without_heading_row(
+        self, agents_md, tmp_path, edit, variant
+    ):
         class LegacyCodexAdapter(CodexAdapter):
             async def write_memories(self, memories):
                 # The old writer exported just the first line of each note.
@@ -751,9 +767,11 @@ class TestCodexAdapter:
         backend = FakeBackend()
         note = "Deployment checklist\nKeep the green pool ready."
         backend.add_memory(note)
+        if variant:
+            backend.add_memory(note.replace("\n", "  \n"))
         state = tmp_path / "state.json"
         first = await sync(backend, LegacyCodexAdapter(agents_md), "tcms", state)
-        assert (first.imported, first.exported) == (0, 1)
+        assert (first.imported, first.exported) == (0, 1 + int(variant))
         if edit:
             text = agents_md.read_text(encoding="utf-8")
             agents_md.write_text(
@@ -766,7 +784,8 @@ class TestCodexAdapter:
         upgraded = await sync(backend, adapter, "tcms", state)
         assert (upgraded.imported, upgraded.exported) == (int(edit), 1)
         expected = [note, "New standalone note"] if edit else [note]
-        assert [m.content for m in await backend.get_user_memories("tcms")] == expected
+        stored = expected + [note.replace("\n", "  \n")] if variant else expected
+        assert [m.content for m in await backend.get_user_memories("tcms")] == stored
         assert sorted(m.content for m in await adapter.read_memories()) == sorted(expected)
         snapshot = agents_md.read_bytes()
         again = await sync(backend, adapter, "tcms", state)

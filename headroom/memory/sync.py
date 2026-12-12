@@ -280,7 +280,9 @@ async def sync_import(
 
     imported = 0
     for am in agent_memories:
-        if am.content_hash in existing_hashes:
+        # Keep adapter-specific comparisons out of the shared DB's content hash.
+        comparison_hash = adapter.memory_content_hash(am.content)
+        if comparison_hash in existing_hashes:
             continue
 
         # Save to DB with lineage metadata
@@ -297,7 +299,7 @@ async def sync_import(
                 **am.metadata,
             },
         )
-        existing_hashes.add(am.content_hash)
+        existing_hashes.add(comparison_hash)
         imported += 1
 
     if imported:
@@ -320,7 +322,7 @@ async def sync_export(
 
     # Read what the agent already has (to avoid re-exporting)
     agent_memories = await adapter.read_memories()
-    agent_hashes: set[str] = {am.content_hash for am in agent_memories}
+    agent_hashes = {adapter.memory_content_hash(am.content) for am in agent_memories}
 
     # Find memories to export (not already in agent, not imported FROM this agent)
     to_export: list[dict[str, Any]] = []

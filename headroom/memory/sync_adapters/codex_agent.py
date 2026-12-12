@@ -85,6 +85,7 @@ class CodexAdapter(AgentMemoryAdapter):
         facts = dict.fromkeys(_parse_facts(match.group(1)))
         notes = {_normalize_note(mem.content): mem for mem in memories}
         replacements: dict[str, list[str]] = {}
+        seen: set[str] = set()
         for note, mem in notes.items():
             # Match the old writer exactly. Keep genuine standalone notes and
             # let ordinary export handle any additional notes for those headings.
@@ -97,7 +98,10 @@ class CodexAdapter(AgentMemoryAdapter):
                 and meta.get("sync_direction") == "import"
             ):
                 continue
-            replacements.setdefault(heading, []).append(note)
+            content_hash = self.memory_content_hash(note)
+            if content_hash not in seen:
+                replacements.setdefault(heading, []).append(note)
+                seen.add(content_hash)
         if not replacements:
             return 0
         expanded = dict.fromkeys(note for fact in facts for note in replacements.get(fact, [fact]))
@@ -115,11 +119,7 @@ class CodexAdapter(AgentMemoryAdapter):
             return []
 
         return [
-            AgentMemory(
-                content=fact,
-                source_file=self._path.name,
-                content_hash=self.memory_content_hash(fact),
-            )
+            AgentMemory(content=fact, source_file=self._path.name)
             for fact in _parse_facts(match.group(1))
         ]
 
