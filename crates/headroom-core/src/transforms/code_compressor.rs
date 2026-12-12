@@ -1325,6 +1325,192 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
     (best.0, confidence)
 }
 
+// ─── Syntax breaker ─────────────────────────────────────────────────────
+
+/// Per-language invalid-syntax circuit breaker. Mirrors the Python
+/// reference's process-wide breaker: when 10 of a language's last 20
+/// compressions produced output that failed validation (and was discarded),
+/// pause AST compression for that language for 30 minutes instead of paying
+/// the parse/compress latency for work that is thrown away.
+/// `HEADROOM_CODE_SYNTAX_BREAKER=0|false|off` disables it.
+mod syntax_breaker {
+    use std::collections::{HashMap, VecDeque};
+    use std::time::{Duration, Instant};
+
+    use super::CodeLanguage;
+
+    const WINDOW: usize = 20;
+    const MIN_FAILURES: usize = 10;
+    pub(super) const COOLDOWN: Duration = Duration::from_secs(1800);
+
+    #[derive(Default)]
+    pub(super) struct Breaker {
+        outcomes: HashMap<CodeLanguage, VecDeque<bool>>,
+        open_until: HashMap<CodeLanguage, Instant>,
+    }
+
+    impl Breaker {
+        pub(super) fn is_open(&self, language: CodeLanguage, now: Instant) -> bool {
+            self.open_until.get(&language).is_some_and(|t| *t > now)
+        }
+
+        /// Record one validation outcome; returns the failure count when
+        /// this outcome tripped the breaker.
+        pub(super) fn record(
+            &mut self,
+            language: CodeLanguage,
+            valid: bool,
+            now: Instant,
+        ) -> Option<usize> {
+            // An outcome from a compression that started before the trip
+            // must not refill the window cleared for the next cooldown.
+            if self.is_open(language, now) {
+                return None;
+            }
+            let window = self.outcomes.entry(language).or_default();
+            if window.len() == WINDOW {
+                window.pop_front();
+            }
+            window.push_back(valid);
+            let failures = window.iter().filter(|ok| !**ok).count();
+            if failures < MIN_FAILURES {
+                return None;
+            }
+            self.open_until.insert(language, now + COOLDOWN);
+            // A fresh window after the cooldown must re-earn the trip.
+            window.clear();
+            Some(failures)
+        }
+    }
+
+    fn enabled() -> bool {
+        let v = std::env::var("HEADROOM_CODE_SYNTAX_BREAKER").unwrap_or_default();
+        !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "off")
+    }
+
+    /// The process-wide breaker shared by every proxy worker thread.
+    fn with_process_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        static BREAKER: std::sync::Mutex<Option<Breaker>> = std::sync::Mutex::new(None);
+        let mut guard = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(Breaker::default))
+    }
+
+    #[cfg(not(test))]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        with_process_breaker(f)
+    }
+
+    // Under `cargo test` each test thread gets its own breaker, so a test
+    // that trips a language cannot pause it for the tests beside it (the
+    // live-zone route runs on the caller's thread). A thread holding a
+    // `ProcessBreaker` guard uses the release-build process-wide one.
+    #[cfg(test)]
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Breaker> = std::cell::RefCell::default();
+        static USE_PROCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    fn with_breaker<R>(f: impl FnOnce(&mut Breaker) -> R) -> R {
+        if USE_PROCESS.with(std::cell::Cell::get) {
+            with_process_breaker(f)
+        } else {
+            LOCAL.with(|b| f(&mut b.borrow_mut()))
+        }
+    }
+
+    /// While the returned guard lives, this thread uses the process-wide
+    /// breaker that release builds use.
+    #[cfg(test)]
+    #[must_use = "the thread reverts to its own breaker when the guard is dropped"]
+    pub(super) fn use_process_breaker() -> ProcessBreaker {
+        USE_PROCESS.with(|u| u.set(true));
+        ProcessBreaker
+    }
+
+    #[cfg(test)]
+    pub(super) struct ProcessBreaker;
+
+    #[cfg(test)]
+    impl Drop for ProcessBreaker {
+        fn drop(&mut self) {
+            USE_PROCESS.with(|u| u.set(false));
+        }
+    }
+
+    pub(super) fn is_open(language: CodeLanguage) -> bool {
+        if !enabled() {
+            return false;
+        }
+        let open = with_breaker(|b| b.is_open(language, Instant::now()));
+        if open {
+            tracing::debug!(
+                language = language.value(),
+                "code compression skipped: syntax breaker open"
+            );
+        }
+        open
+    }
+
+    pub(super) fn record(language: CodeLanguage, valid: bool) {
+        if !enabled() {
+            return;
+        }
+        let tripped = with_breaker(|b| b.record(language, valid, Instant::now()));
+        if let Some(failures) = tripped {
+            tracing::warn!(
+                language = language.value(),
+                failures,
+                window = WINDOW,
+                "code compression paused for 30 min: repeated invalid-syntax output was \
+                 discarded (HEADROOM_CODE_SYNTAX_BREAKER=0 disables this breaker)"
+            );
+        }
+    }
+}
+
+/// Test-only validation-failure seam: lets a test make every rewrite in a
+/// language fail validation, to drive the syntax breaker through the real
+/// compressor and live-zone route. Compiled out of non-test builds.
+mod test_seam {
+    use super::CodeLanguage;
+
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::RefCell<Vec<CodeLanguage>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// While the returned guard lives, every rewrite in `language` on this
+    /// thread fails validation; dropping it (also on panic) lifts that.
+    #[cfg(test)]
+    #[must_use = "the forcing ends when the guard is dropped"]
+    pub(super) fn force_invalid_output(language: CodeLanguage) -> ForcedInvalid {
+        FORCED.with(|f| f.borrow_mut().push(language));
+        ForcedInvalid(language)
+    }
+
+    #[cfg(test)]
+    pub(super) struct ForcedInvalid(CodeLanguage);
+
+    #[cfg(test)]
+    impl Drop for ForcedInvalid {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.borrow_mut().retain(|l| *l != self.0));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_forced_invalid(language: CodeLanguage) -> bool {
+        FORCED.with(|f| f.borrow().contains(&language))
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn output_forced_invalid(_language: CodeLanguage) -> bool {
+        false
+    }
+}
+
 // ─── Compressor ─────────────────────────────────────────────────────────
 
 /// AST-preserving code compressor. Construct with a config and call
@@ -1419,18 +1605,35 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
-        // Parse + compress (tree-sitter always available here).
+        // A language that keeps failing its own output validation is paused.
+        if syntax_breaker::is_open(detected_lang) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
+        }
+
+        // Parse + compress. `None` mirrors the reference's
+        // `except Exception` path (no grammar, parse failure).
         let Some((compressed, structure, symbol_scores)) =
             self.compress_with_ast(code, detected_lang, context)
         else {
-            // AST exception path → fallback/passthrough.
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         };
 
         let compressed_tokens = estimate_tokens(&compressed);
 
         // Verify syntax validity (ERROR + MISSING).
-        let syntax_valid = self.verify_syntax(&compressed, detected_lang);
+        let syntax_valid = self.verify_syntax(&compressed, detected_lang)
+            && !test_seam::output_forced_invalid(detected_lang);
+        // Blame the compressor only for input that parsed: fragments (an
+        // offset Read, a file cut mid-function) were invalid before
+        // compression; they go back unchanged and must not trip the breaker.
+        if !syntax_valid && !self.verify_syntax(code, detected_lang) {
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
+        }
+        syntax_breaker::record(detected_lang, syntax_valid);
+        // Never serve broken code.
         if !syntax_valid {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
@@ -3362,6 +3565,84 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         );
     }
 
+    #[test]
+    fn invalid_input_is_returned_unchanged_and_flagged_invalid() {
+        // #4975: a fragment (file cut mid-function) was invalid before
+        // compression; it goes back unchanged and reports invalid syntax.
+        let code = format!("{}def cut(y):\n    return (y +\n", long_python_fn("whole"));
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert_eq!(r.compressed, code);
+        assert!(!r.syntax_valid);
+    }
+
+    #[test]
+    fn syntax_breaker_trips_after_ten_failures_and_reopens_after_cooldown() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Typescript;
+        for _ in 0..10 {
+            assert_eq!(b.record(lang, true, t0), None);
+        }
+        for i in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None, "failure {i}");
+        }
+        assert!(!b.is_open(lang, t0));
+        assert_eq!(b.record(lang, false, t0), Some(10));
+        assert!(b.is_open(lang, t0));
+        assert!(!b.is_open(CodeLanguage::Python, t0));
+        let later = t0 + syntax_breaker::COOLDOWN;
+        assert!(!b.is_open(lang, later));
+        // The window was cleared: one more failure does not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
+    }
+
+    #[test]
+    fn outcomes_recorded_while_open_do_not_carry_into_the_next_window() {
+        use std::time::Instant;
+        let mut b = syntax_breaker::Breaker::default();
+        let t0 = Instant::now();
+        let lang = CodeLanguage::Go;
+        for _ in 0..10 {
+            b.record(lang, false, t0);
+        }
+        assert!(b.is_open(lang, t0));
+        // Late failures from compressions already in flight when it opened.
+        for _ in 0..9 {
+            assert_eq!(b.record(lang, false, t0), None);
+        }
+        let later = t0 + syntax_breaker::COOLDOWN;
+        // After the cooldown a single failure must not re-trip it.
+        assert_eq!(b.record(lang, false, later), None);
+        assert!(!b.is_open(lang, later));
+    }
+
+    #[test]
+    fn an_open_breaker_returns_the_input_unchanged() {
+        // Breaker state is per test thread under `cargo test`; the env var
+        // is process-wide, so hold the env lock and pin it to enabled.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let methods: String = (0..3)
+            .map(|i| {
+                let body: String = (0..10)
+                    .map(|j| format!("        int v{j} = {j};\n"))
+                    .collect();
+                format!("    public int m{i}() {{\n{body}        return {i};\n    }}\n")
+            })
+            .collect();
+        let code = format!("public class Box {{\n{methods}}}\n");
+        assert_ne!(
+            eager().compress_with(&code, Some("java"), "").compressed,
+            code
+        );
+        for _ in 0..10 {
+            syntax_breaker::record(CodeLanguage::Java, false);
+        }
+        let r = eager().compress_with(&code, Some("java"), "");
+        assert_eq!(r.compressed, code);
+    }
+
     fn perl_script() -> String {
         let subs: String = (0..6)
             .map(|i| {
@@ -3765,6 +4046,129 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
                     manifest.block_outcomes[0].action
                 ),
                 other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
+    }
+
+    /// True when the live-zone route rewrote `code`.
+    fn live_zone_rewrites(code: &str) -> bool {
+        matches!(
+            live_zone_outcome(code),
+            crate::transforms::live_zone::LiveZoneOutcome::Modified { .. }
+        )
+    }
+
+    fn long_typescript() -> String {
+        (0..8)
+            .map(|i| {
+                let body: String = (0..12).map(|j| format!("  const v{j} = {j} * 2;\n")).collect();
+                format!("function handler{i}(input: string): number {{\n{body}  return input.length;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn breaker_pauses_a_failing_language_on_the_live_zone_route() {
+        // Breaker and seam state are per test thread; the env var is
+        // process-wide, so hold the env lock and restore it on exit.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        assert!(
+            live_zone_rewrites(&ts),
+            "TypeScript block must be compressible"
+        );
+        assert!(live_zone_rewrites(&py), "Python block must be compressible");
+
+        // Every TypeScript rewrite now fails validation: ten of them open
+        // the breaker (each is discarded, so the block passes through).
+        {
+            let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+            for _ in 0..10 {
+                assert!(!live_zone_rewrites(&ts));
+            }
+        }
+
+        // (a) The breaker is open: TypeScript passes through even though its
+        // rewrites would validate again.
+        assert!(!live_zone_rewrites(&ts));
+        // (b) Another language still compresses.
+        assert!(live_zone_rewrites(&py));
+        // (c) The opt-out restores compression for the paused language.
+        let _opt_out = ScopedEnv::set("HEADROOM_CODE_SYNTAX_BREAKER", "0");
+        assert!(live_zone_rewrites(&ts));
+    }
+
+    #[test]
+    fn a_trip_on_one_worker_thread_pauses_the_language_on_another() {
+        // Release builds share one breaker across the proxy's worker
+        // threads. Worker A trips TypeScript through the live-zone route;
+        // worker B, a different thread, then sees TypeScript paused while
+        // Python still compresses. A thread on its own (test-local) breaker
+        // is unaffected. No other test uses the process-wide breaker.
+        let _env = crate::test_support::env_lock();
+        let _breaker = ScopedEnv::unset("HEADROOM_CODE_SYNTAX_BREAKER");
+        let ts = long_typescript();
+        let py: String = (0..16)
+            .map(|i| long_python_fn(&format!("handler{i}")))
+            .collect();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(live_zone_rewrites(&ts), "TypeScript must be compressible");
+                    let _forced = test_seam::force_invalid_output(CodeLanguage::Typescript);
+                    for _ in 0..10 {
+                        assert!(!live_zone_rewrites(&ts));
+                    }
+                })
+                .join()
+                .expect("worker A");
+            scope
+                .spawn(|| {
+                    let _shared = syntax_breaker::use_process_breaker();
+                    assert!(!live_zone_rewrites(&ts), "paused on another worker");
+                    assert!(live_zone_rewrites(&py), "other languages still compress");
+                })
+                .join()
+                .expect("worker B");
+            scope
+                .spawn(|| assert!(live_zone_rewrites(&ts)))
+                .join()
+                .expect("test-local thread");
+        });
+    }
+
+    /// Sets or clears an env var for a scope and restores its previous
+    /// value (or absence) on drop, including on panic. Hold
+    /// `test_support::env_lock()` for as long as it lives.
+    struct ScopedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
             }
         }
     }
