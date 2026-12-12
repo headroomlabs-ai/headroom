@@ -23,7 +23,7 @@ def _tool_result(tc_id: str, text: str, **extra) -> dict:
     return {"type": "tool_result", "tool_use_id": tc_id, "content": text, **extra}
 
 
-def _block(msg_id: str, block: dict) -> str:
+def _block(msg_id: object, block: dict) -> str:
     """One content block of a turn, written as its own line like Claude Code does."""
     return json.dumps({"message": {"id": msg_id, "role": "assistant", "content": [block]}})
 
@@ -135,6 +135,20 @@ class TestAuditReads:
 
         assert audit_reads(root).residency_median == 2
         assert simulate_maturation(root).at_risk_edits[2] == 0
+
+    def test_invalid_message_id_counts_as_missing(self, tmp_path):
+        from headroom.audit.maturation import MATURE_FLOOR, simulate_maturation
+
+        bad_id = {"unexpected": "metadata"}
+        lines = [
+            _block(bad_id, _tool_use("r1", "Read", {"file_path": "/x/foo.py"})),
+            _line("user", [_tool_result("r1", "x" * (MATURE_FLOOR + 100))]),
+            _block(bad_id, _tool_use("e1", "Edit", {"file_path": "/x/foo.py"})),
+        ]
+        root = _session(tmp_path, lines)
+
+        assert audit_reads(root).residency_median == 1
+        assert simulate_maturation(root).next_touch_p50 == 1
 
     def test_edit_after_read_in_same_turn_is_stale(self, tmp_path):
         lines = [

@@ -95,6 +95,8 @@ def simulate_maturation(root: Path) -> MaturationSimReport:
                     role, content = msg.get("role"), msg.get("content")
                     if role == "assistant" and isinstance(content, list):
                         msg_id = msg.get("id")
+                        if not isinstance(msg_id, str):
+                            msg_id = None
                         if not msg_id or msg_id not in assistant_ids:
                             assistant_ids.add(msg_id)
                             a_idx += 1

@@ -198,6 +198,8 @@ def _audit_session(path: Path, agg: _Agg) -> None:
 
             if role == "assistant" and isinstance(content, list):
                 msg_id = msg.get("id")
+                if not isinstance(msg_id, str):
+                    msg_id = None
                 if not msg_id or msg_id not in assistant_ids:
                     assistant_ids.add(msg_id)
                     assistant_idx += 1
