@@ -147,6 +147,54 @@ def strip_cache_control(obj: Any) -> Any:
     return obj
 
 
+# JSON Schema keywords whose value is instance data, not a schema: a mapping in
+# them is application data, so a ``properties`` key there is not a property map.
+_SCHEMA_DATA_KEYWORDS = frozenset({"const", "default", "enum", "example", "examples"})
+
+# JSON Schema keywords whose value maps application-chosen names to subschemas:
+# their keys are names, never keywords, so every value is walked as a schema.
+_NAMED_SCHEMA_MAPS = frozenset(
+    {"$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties"}
+)
+
+# Key of the property-order record in the serialized key. Shaping fields arrive
+# as keyword arguments, so they are identifiers and can never use this name.
+_PROPERTY_ORDER_KEY = "property-order"
+
+
+def _property_orders(obj: Any, path: tuple[str | int, ...] = ()) -> list[list[Any]]:
+    """Record the order of every JSON Schema ``properties`` mapping under ``obj``.
+
+    The key is serialized with ``sort_keys``, which is right for request
+    structure but drops the order of a schema's ``properties``, and structured
+    outputs emit an object's keys in the order its schema lists them (within the
+    required and optional groups). The serialized payload is left as it is, so
+    literal values keep their JSON types; this returns ``[path, names]`` for each
+    property map instead, walking other mappings in sorted key order so their
+    own order is still ignored. Values of ``const``/``default``/``enum``/
+    ``example(s)`` are data and are not walked; the entries of ``properties``,
+    ``$defs`` and the other named-subschema maps are walked by value, whatever
+    their names.
+    """
+    orders: list[list[Any]] = []
+    if isinstance(obj, dict):
+        for key in sorted(obj):
+            value = obj[key]
+            if key == "properties" and isinstance(value, dict):
+                orders.append([[*path, key], list(value)])
+                for name in sorted(value):
+                    orders += _property_orders(value[name], (*path, key, name))
+            elif key in _NAMED_SCHEMA_MAPS and isinstance(value, dict):
+                for name in sorted(value):
+                    orders += _property_orders(value[name], (*path, key, name))
+            elif key not in _SCHEMA_DATA_KEYWORDS:
+                orders += _property_orders(value, (*path, key))
+    elif isinstance(obj, list):
+        for index, item in enumerate(obj):
+            orders += _property_orders(item, (*path, index))
+    return orders
+
+
 def compute_semantic_cache_key(
     messages: list[dict],
     model: str,
@@ -169,18 +217,27 @@ def compute_semantic_cache_key(
     application data the model sees, so requests differing there must not share
     a key (see :func:`strip_cache_control`).
 
+    In the shaping fields, the order of each JSON Schema ``properties`` mapping
+    is recorded next to the payload (see :func:`_property_orders`): a
+    structured-output schema or a tool input schema whose properties are
+    reordered asks for a differently ordered reply, so it must not be served the
+    cached one. Requests whose shaping fields hold no ``properties`` mapping
+    keep the key they had before the record existed.
+
     ``partition`` (see :func:`compute_cache_partition`) is mandatory: a shared
     proxy must never answer one caller from another caller's cached response.
     """
     if not partition:
         raise ValueError("semantic cache key requires a caller partition")
-    normalized = json.dumps(
-        {
-            "partition": partition,
-            "model": model,
-            "messages": strip_cache_control(messages),
-            **{k: strip_cache_control(v) for k, v in key_fields.items()},
-        },
-        sort_keys=True,
-    )
+    fields = {k: strip_cache_control(v) for k, v in key_fields.items()}
+    payload: dict[str, Any] = {
+        "partition": partition,
+        "model": model,
+        "messages": strip_cache_control(messages),
+        **fields,
+    }
+    property_orders = _property_orders(fields)
+    if property_orders:
+        payload[_PROPERTY_ORDER_KEY] = property_orders
+    normalized = json.dumps(payload, sort_keys=True)
     return hashlib.sha256(normalized.encode()).hexdigest()[:32]
