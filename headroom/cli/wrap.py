@@ -3384,19 +3384,20 @@ def _codex_marked_route_is_ours(
 ) -> bool:
     """Whether a marked ``[model_providers.headroom]`` URL is still Headroom's route.
 
-    Headroom writes the same proxy URL to the table and to the root
-    ``openai_base_url``. The table is ours when it names this wrap's own
-    port or still equals that root URL. The root key belongs to the built-in
-    provider and is edited on its own, so a root that differs proves nothing
-    either way. The table is then ours while a Headroom proxy identifies
-    itself on ``/livez`` on its port (``wrap codex --prepare-only --port N``
-    records no port). Without that answer, an exact ``HEADROOM_ALLOWED_BASE_URLS``
-    origin for its port marks the operator's gateway, and otherwise a port
-    Headroom recorded keeps the table ours. The live answer outranks the
-    allowlist because it is the only signal that tells a running Headroom
-    proxy from a gateway when the allowlist and the recorded ports disagree,
-    so it must be the explicit ``service: headroom-proxy`` identity; a generic
-    health response leaves the gateway in place.
+    The table is ours when it names this wrap's own port. An exact
+    ``HEADROOM_ALLOWED_BASE_URLS`` origin for its port marks the operator's
+    gateway, even when the root ``openai_base_url`` was repointed to the same
+    URL, unless a Headroom proxy identifies itself on ``/livez`` there. The
+    live answer is the only signal that tells a running Headroom proxy from a
+    gateway when the configuration signals disagree, so it must be the
+    explicit ``service: headroom-proxy`` identity; a generic health response
+    leaves the gateway in place. Without an exact entry, Headroom writes the
+    same proxy URL to the table and to the root ``openai_base_url``, so a
+    table that still equals the root is ours. The root key belongs to the
+    built-in provider and is edited on its own, so a root that differs proves
+    nothing either way: the table is then ours on a port Headroom recorded or
+    while a Headroom proxy answers there (``wrap codex --prepare-only --port N``
+    records no port).
     """
     from headroom.cli.port_discovery import discovery_enabled, headroom_proxy_identified
 
@@ -3410,12 +3411,13 @@ def _codex_marked_route_is_ours(
         return False
     if url_port == port:
         return True
-    if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
-        return True
     allow = allowlisted_destinations(environ=environ)
     exact = allow is not None and ("http", "127.0.0.1", url_port) in allow[1]
-    if not exact and url_port in _codex_headroom_proxy_ports(port):
-        return True
+    if not exact:
+        if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
+            return True
+        if url_port in _codex_headroom_proxy_ports(port):
+            return True
     return discovery_enabled(environ) and headroom_proxy_identified(url_port)
 
 
