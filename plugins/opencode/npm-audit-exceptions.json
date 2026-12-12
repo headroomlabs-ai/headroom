@@ -1,0 +1,11 @@
+{
+  "expires": "2026-12-15",
+  "reason": "Explicit maintainer approval on 2026-12-01 (PR #5117), widened on 2026-12-02 to every tar advisory: temporary tooling-only exception for tar 7.5.22 in this development-only lock entry, used by node-gyp/pacote and never shipped. Every tar advisory published through 2026-12-02 is fixed only in tar 8 (one also in 7.5.24, which the others still affect); tar 8.0.5 breaks pacote extraction (`this.dest.on is not a function`). CI accepts any advisory on the tar package only at exactly 7.5.22, only at node_modules/tar with its dev flag, and only until the hard 2026-12-15 cutoff. No product/runtime path, other version, other package, or expiry extension is authorized. Recheck upstream before the cutoff.",
+  "advisories": {},
+  "tooling_tar": {
+    "version": "7.5.22",
+    "nodes": [
+      "node_modules/tar"
+    ]
+  }
+}

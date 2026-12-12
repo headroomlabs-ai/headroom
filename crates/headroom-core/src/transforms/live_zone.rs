@@ -99,6 +99,7 @@
 //! parameter in the signature now means later PRs are pure
 //! implementation swaps, not signature redesigns.
 
+use std::time::Instant;
 use std::{collections::HashSet, sync::OnceLock};
 
 #[cfg(feature = "ml")]
@@ -113,7 +114,7 @@ use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
 use super::content_detector::{detect_content_type, ContentType};
 use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
-use super::kompress::{Kompress, KompressConfig};
+use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
 use super::pipeline::JsonMinifier;
 use super::search_compressor::{SearchCompressor, SearchCompressorConfig};
@@ -657,10 +658,19 @@ fn run_kompress_init() {
             }
         }
     };
-    let ready = slot.is_some();
     let _ = KOMPRESS_INSTANCE.set(slot);
+    if let Some(Some(kompress)) = KOMPRESS_INSTANCE.get() {
+        // The latency canary (seconds of inference) runs before the slot is
+        // published: both callers are off the request path (the lazy init
+        // thread, the startup warmup thread), and until READY every dispatch
+        // is a NoOp instead of queueing behind the probe for the model.
+        kompress.run_canary();
+    }
     KOMPRESS_STATE.store(kompress_slot::READY, Ordering::Release);
-    tracing::info!(event = "kompress_init_complete", kompress_ready = ready);
+    tracing::info!(
+        event = "kompress_init_complete",
+        kompress_ready = kompress_ready()
+    );
 }
 
 /// Non-blocking request-path accessor for the Kompress slot.
@@ -705,10 +715,24 @@ fn kompress_cached() -> Option<&'static Kompress> {
 /// otherwise fall back to a deterministic no-op. Only the `PlainText`
 /// arm calls it: source code that the code compressor declines is
 /// deliberately not routed here (Kompress drops keywords from code).
+///
+/// `request_started` is when the live-zone request began: every block of
+/// one request shares one `HEADROOM_COMPRESSION_DEADLINE_MS` deadline, as
+/// Python's `ContentRouter.share_request_deadline` does.
 #[cfg(feature = "ml")]
-fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     if let Some(k) = kompress_cached() {
-        let result = k.compress(text);
+        let result = k.compress_with(
+            text,
+            CompressOptions {
+                deadline_started_at: Some(request_started),
+                ..CompressOptions::default()
+            },
+        );
         if !result.is_passthrough() && result.compressed != text {
             return DispatchResult::Compressed {
                 strategy: STRATEGY_KOMPRESS,
@@ -725,7 +749,11 @@ fn kompress_or_noop(text: &str, content_type: ContentType) -> DispatchResult {
 /// deterministic no-op. Separate definition rather than a lint-silenced
 /// unused parameter, so the no-ml build has no dead argument to explain.
 #[cfg(not(feature = "ml"))]
-fn kompress_or_noop(_text: &str, content_type: ContentType) -> DispatchResult {
+fn kompress_or_noop(
+    _text: &str,
+    content_type: ContentType,
+    _request_started: Instant,
+) -> DispatchResult {
     DispatchResult::NoOp {
         content_type: content_type.as_str(),
     }
@@ -761,9 +789,7 @@ pub fn warm_live_zone_compressors() -> bool {
 fn warm_kompress_blocking() -> bool {
     loop {
         match KOMPRESS_STATE.load(Ordering::Acquire) {
-            kompress_slot::READY => {
-                return KOMPRESS_INSTANCE.get().is_some_and(|slot| slot.is_some());
-            }
+            kompress_slot::READY => return kompress_ready(),
             kompress_slot::UNINIT => {
                 if KOMPRESS_STATE
                     .compare_exchange(
@@ -781,6 +807,16 @@ fn warm_kompress_blocking() -> bool {
             _ => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
+}
+
+/// Whether the settled slot holds a model that will compress: loaded, and
+/// not turned off by a failed canary or the failure latch.
+#[cfg(feature = "ml")]
+fn kompress_ready() -> bool {
+    KOMPRESS_INSTANCE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(Kompress::is_enabled)
 }
 
 /// Without the `ml` feature there is no Kompress slot to warm.
@@ -949,6 +985,24 @@ pub fn compress_anthropic_live_zone_with_ccr(
     model: &str,
     ccr_store: Option<&dyn CcrStore>,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    compress_anthropic_live_zone_since(
+        body_raw,
+        frozen_message_count,
+        model,
+        ccr_store,
+        Instant::now(),
+    )
+}
+
+/// [`compress_anthropic_live_zone_with_ccr`] for a request that began at
+/// `request_started`: every block shares that one Kompress deadline origin.
+fn compress_anthropic_live_zone_since(
+    body_raw: &[u8],
+    frozen_message_count: usize,
+    model: &str,
+    ccr_store: Option<&dyn CcrStore>,
+    request_started: Instant,
+) -> Result<LiveZoneOutcome, LiveZoneError> {
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -1039,6 +1093,7 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    request_started,
                 );
                 outcome
             }
@@ -1057,6 +1112,7 @@ pub fn compress_anthropic_live_zone_with_ccr(
                     tokenizer.as_ref(),
                     &mut replacements,
                     ccr_store,
+                    request_started,
                 )
             }
         };
@@ -1131,6 +1187,7 @@ fn compress_one_block(
     tokenizer: &dyn crate::tokenizer::Tokenizer,
     replacements: &mut Vec<Replacement>,
     ccr_store: Option<&dyn CcrStore>,
+    request_started: Instant,
 ) -> BlockOutcome {
     // 1. Byte-threshold gate. Empty content always falls through to
     //    `dispatch_compressor` (which short-circuits on empty), so
@@ -1149,7 +1206,7 @@ fn compress_one_block(
         };
     }
 
-    match dispatch_compressor(content_text, content_type) {
+    match dispatch_compressor(content_text, content_type, request_started) {
         DispatchResult::NoOp { content_type } => BlockOutcome {
             message_index,
             block_index,
@@ -1637,7 +1694,11 @@ enum DispatchResult {
 /// Any arm whose content type is named in
 /// `HEADROOM_LIVE_ZONE_DISABLE_ARMS` short-circuits to a no-op before
 /// the table below is consulted.
-fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult {
+fn dispatch_compressor(
+    text: &str,
+    content_type: ContentType,
+    request_started: Instant,
+) -> DispatchResult {
     if text.is_empty() {
         return DispatchResult::NoOp {
             content_type: content_type.as_str(),
@@ -1750,7 +1811,7 @@ fn dispatch_compressor(text: &str, content_type: ContentType) -> DispatchResult 
             content_type: content_type.as_str(),
         },
 
-        ContentType::PlainText => kompress_or_noop(text, content_type),
+        ContentType::PlainText => kompress_or_noop(text, content_type, request_started),
         // No HTML compressor on the Rust side; pages are handled by
         // upstream extractors, not the proxy.
         ContentType::Html => DispatchResult::NoOp {
@@ -1821,6 +1882,100 @@ mod tests {
             LiveZoneOutcome::Modified { manifest, .. } => manifest,
         };
         manifest.block_outcomes.iter().map(|b| &b.action).collect()
+    }
+
+    /// Every block of a request shares the request's Kompress deadline: with
+    /// a request that started longer ago than the deadline, no block may
+    /// start a fresh deadline and compress. Deterministic, whatever the
+    /// inference speed and ambient config:
+    /// - the expired start is derived from the deadline the loaded instance
+    ///   enforces (read once per process, so the test cannot pin it);
+    /// - the control starts an hour in the future, so its deadline cannot
+    ///   run out (`Instant::elapsed` saturates at zero), and the per-call
+    ///   time budget and slot waits, read on every call, are pinned off.
+    ///
+    /// Skips, saying why, where the check cannot run: no model, a failed
+    /// canary, the deadline disabled, or the plain-text arm switched off.
+    #[cfg(feature = "ml")]
+    #[test]
+    fn blocks_of_an_expired_request_are_not_compressed() {
+        let _guard = crate::test_support::env_lock();
+        let skip = |why: &str| eprintln!("NOTE: skipped, {why}; nothing to check.");
+        if !warm_live_zone_compressors() {
+            return skip("Kompress is not loaded and enabled on this host");
+        }
+        if arm_disabled(ContentType::PlainText) {
+            return skip("HEADROOM_LIVE_ZONE_DISABLE_ARMS turns off the plain-text arm");
+        }
+        let Some(deadline) = kompress_cached().and_then(Kompress::request_deadline) else {
+            return skip("HEADROOM_COMPRESSION_DEADLINE_MS disables the request deadline");
+        };
+        let hour = std::time::Duration::from_secs(3600);
+        let (Some(expired_start), Some(unexpiring_start)) = (
+            Instant::now().checked_sub(deadline + std::time::Duration::from_secs(1)),
+            Instant::now().checked_add(hour),
+        ) else {
+            return skip("the request start falls outside this platform's clock range");
+        };
+        // Per-call bounds: no time budget, no acquire timeout, and a slot wait
+        // far longer than any inference, so only the deadline decides.
+        let pinned = [
+            ("HEADROOM_KOMPRESS_TIME_BUDGET_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_ACQUIRE_TIMEOUT_SECONDS", Some("0")),
+            ("HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS", Some("3600000")),
+            ("HEADROOM_KOMPRESS_MUST_KEEP", None),
+        ];
+        for (name, value) in pinned {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let prose = |round: usize| {
+            (0..60)
+                .map(|i| {
+                    format!(
+                        "City officials announced today that the downtown project will \
+                         proceed despite concerns raised during round {round}.{i}."
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let b = body(json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": prose(1)},
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": prose(2)},
+                ],
+            }],
+        }));
+        let compressed = |o: &LiveZoneOutcome| {
+            outcome_block_actions(o)
+                .iter()
+                .filter(|a| matches!(a, BlockAction::Compressed { .. }))
+                .count()
+        };
+
+        // Control: the same request with a deadline that cannot run out
+        // compresses both blocks, so the assertion below is not vacuous.
+        let fresh =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, unexpiring_start)
+                .unwrap();
+        let expired =
+            compress_anthropic_live_zone_since(&b, 0, DEFAULT_MODEL, None, expired_start).unwrap();
+        for (name, _) in pinned {
+            std::env::remove_var(name);
+        }
+        assert_eq!(compressed(&fresh), 2, "{:?}", outcome_block_actions(&fresh));
+        assert_eq!(
+            compressed(&expired),
+            0,
+            "blocks must share the request's expired deadline, not start their own: {:?}",
+            outcome_block_actions(&expired)
+        );
     }
 
     #[test]
@@ -2229,6 +2384,7 @@ pub fn compress_openai_chat_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
     let messages = parsed
         .get("messages")
@@ -2306,6 +2462,7 @@ pub fn compress_openai_chat_live_zone(
             tokenizer.as_ref(),
             &mut replacements,
             None, // PR-C2: no CCR store yet on the OpenAI path.
+            request_started,
         );
         block_outcomes.push(outcome);
     }
@@ -2686,6 +2843,7 @@ pub fn compress_openai_responses_live_zone(
     _auth_mode: AuthMode,
     model: &str,
 ) -> Result<LiveZoneOutcome, LiveZoneError> {
+    let request_started = Instant::now();
     let parsed: Value = serde_json::from_slice(body_raw).map_err(LiveZoneError::BodyNotJson)?;
 
     // Responses uses `input`. We accept both `input` and `messages`
@@ -2816,6 +2974,7 @@ pub fn compress_openai_responses_live_zone(
             tokenizer.as_ref(),
             &mut replacements,
             None, // PR-C3: no CCR store on the Responses path yet.
+            request_started,
         );
         block_outcomes.push(outcome);
     }
