@@ -234,10 +234,20 @@ def format_timestamp(dt: datetime | None = None) -> str:
 
 
 def parse_timestamp(ts: str) -> datetime:
-    """Parse ISO8601 timestamp string."""
+    """Parse an ISO 8601 timestamp string into a naive UTC datetime.
+
+    This is the read-side counterpart of :func:`format_timestamp`, which writes
+    naive UTC with a ``Z`` suffix. Rows written before that function normalised
+    aware datetimes can carry an explicit offset (for example
+    ``2026-01-01T00:00:00+00:00Z``); those are converted to UTC and returned
+    naive, so callers can compare them with every other stored timestamp.
+    """
     # Handle both with and without Z suffix
     ts = ts.rstrip("Z")
-    return datetime.fromisoformat(ts)
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def create_marker(marker_type: str, **kwargs: Any) -> str:

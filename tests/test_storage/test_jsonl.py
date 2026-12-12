@@ -331,3 +331,35 @@ class TestJSONLCacheOptimizerMetrics:
         assert restored.estimated_cache_hit is False
         assert restored.estimated_savings_percent == 0.0
         assert restored.semantic_cache_hit is False
+
+
+@pytest.mark.parametrize(
+    ("legacy_timestamp", "expected"),
+    [
+        # format_timestamp() before #3116 wrote isoformat() + "Z" for aware datetimes.
+        ("2026-01-01T00:00:00+00:00Z", datetime(2026, 1, 1, 0, 0, 0)),
+        ("2026-01-01T05:00:00+05:00Z", datetime(2026, 1, 1, 0, 0, 0)),
+    ],
+)
+def test_jsonl_legacy_offset_timestamp_rows_are_read_as_naive_utc(
+    legacy_timestamp: str, expected: datetime, tmp_path: Path
+) -> None:
+    """A stored row with an explicit offset must not break query()/count()."""
+    path = tmp_path / "metrics.jsonl"
+    path.write_text(
+        '{"id":"legacy-aware","timestamp":"' + legacy_timestamp + '","model":"gpt-4o",'
+        '"stream":false,"mode":"audit","tokens_input_before":1000,'
+        '"tokens_input_after":800}\n'
+    )
+    with JSONLStorage(str(path)) as storage:
+        storage.save(_metrics("new", datetime(2026, 2, 1, 0, 0, 0)))
+
+        assert _ids(storage.query()) == ["new", "legacy-aware"]
+        assert storage.count(start_time=datetime(2000, 1, 1)) == 2
+        assert storage.count(end_time=datetime(2026, 1, 15)) == 1
+        assert storage.get_summary_stats(start_time=datetime(2000, 1, 1))["total_requests"] == 2
+
+        restored = storage.get("legacy-aware")
+        assert restored is not None
+        assert restored.timestamp == expected
+        assert restored.timestamp.tzinfo is None
