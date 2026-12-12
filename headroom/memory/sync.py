@@ -88,7 +88,9 @@ class AgentMemoryAdapter(ABC):
         """Hash a note as this adapter represents it on disk."""
         return hashlib.sha256(content.encode()).hexdigest()[:16]
 
-    def upgrade_snapshot(self, previous_fingerprint: str, memories: list[Any]) -> int:
+    def upgrade_snapshot(
+        self, previous_fingerprint: str, previous_db: str, memories: list[Any]
+    ) -> int:
         """Restore notes from an unchanged legacy file before import. Return the export count."""
         return 0
 
@@ -216,10 +218,10 @@ async def sync(
                 f"Sync [{adapter.agent_name}]: no-op — nothing changed ({result.duration_ms:.1f}ms)"
             )
             return result
-    elif previous:
+    elif previous and prev.get("db_fingerprint"):
         # The adapter verifies the legacy file itself. New DB rows and --force
         # must not turn an old writer's abbreviation into an imported note.
-        result.exported = adapter.upgrade_snapshot(previous, all_memories)
+        result.exported = adapter.upgrade_snapshot(previous, prev["db_fingerprint"], all_memories)
 
     # --- Phase 1: Import (agent files → DB) ---
     result.imported = await sync_import(backend, adapter, user_id, all_memories)
@@ -276,7 +278,7 @@ async def sync_import(
     for am in agent_memories:
         # Keep adapter-specific comparisons out of the shared DB's content hash.
         comparison_hash = adapter.memory_content_hash(am.content)
-        if comparison_hash in existing_hashes:
+        if am.content_hash in existing_hashes or comparison_hash in existing_hashes:
             continue
 
         # Save to DB with lineage metadata

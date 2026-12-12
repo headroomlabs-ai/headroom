@@ -742,7 +742,25 @@ class TestCodexAdapter:
         assert (await adapter.read_memories())[0].content == note.replace("\r\n", "\n")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("case", ["ordinary", "edited", "variant", "addition", "force"])
+    async def test_edited_import_respects_original_codex_hash(self, agents_md, tmp_path):
+        adapter = CodexAdapter(agents_md)
+        backend = FakeBackend()
+        state = tmp_path / "state.json"
+        note = "Deployment checklist  \nKeep the green pool ready."
+        await adapter.write_memories([{"content": note}])
+        assert (await sync(backend, adapter, "tcms", state)).imported == 1
+        (original,) = await backend.get_user_memories("tcms")
+
+        # The current version retains the original import's lineage metadata.
+        updated = FakeBackend()
+        corrected = updated.add_memory("Corrected checklist", metadata=original.metadata)
+        assert (await sync(updated, adapter, "tcms", state)).imported == 0
+        assert await updated.get_user_memories("tcms") == [corrected]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case", ["ordinary", "edited", "variant", "addition", "force", "switch"]
+    )
     async def test_upgrade_of_abbreviated_note_without_heading_row(self, agents_md, tmp_path, case):
         class LegacyCodexAdapter(CodexAdapter):
             async def write_memories(self, memories):
@@ -764,13 +782,18 @@ class TestCodexAdapter:
 
         backend = FakeBackend()
         note = "Deployment checklist\nKeep the green pool ready."
-        backend.add_memory(note)
+        heading = note.splitlines()[0]
+        backend.add_memory(heading if case == "switch" else note)
         if case == "variant":
             backend.add_memory(note.replace("\n", "  \n"))
         state = tmp_path / "state.json"
         first = await sync(backend, LegacyCodexAdapter(agents_md), "tcms", state)
         assert (first.imported, first.exported) == (0, 2 if case == "variant" else 1)
         expected = [note]
+        if case == "switch":
+            backend = FakeBackend()
+            backend.add_memory(note)
+            expected.append(heading)
         if case == "addition":
             backend.add_memory("Independent note")
             expected.append("Independent note")
@@ -785,7 +808,7 @@ class TestCodexAdapter:
 
         adapter = CodexAdapter(agents_md)
         upgraded = await sync(backend, adapter, "tcms", state, force=case == "force")
-        assert upgraded.imported == int(case == "edited")
+        assert upgraded.imported == int(case in {"edited", "switch"})
         assert upgraded.exported == (2 if case == "addition" else 1)
         stored = expected + [note.replace("\n", "  \n")] if case == "variant" else expected
         assert [m.content for m in await backend.get_user_memories("tcms")] == stored

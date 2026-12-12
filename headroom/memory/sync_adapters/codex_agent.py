@@ -25,7 +25,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
+from headroom.memory.sync import AgentMemory, AgentMemoryAdapter, _db_fingerprint
 
 _MARKER_START = "<!-- headroom:memory:start -->"
 _MARKER_END = "<!-- headroom:memory:end -->"
@@ -68,7 +68,9 @@ class CodexAdapter(AgentMemoryAdapter):
         comparable = "\n".join(line.rstrip(" \t") for line in _normalize_note(content).split("\n"))
         return super().memory_content_hash(comparable)
 
-    def upgrade_snapshot(self, previous_fingerprint: str, memories: list[Any]) -> int:
+    def upgrade_snapshot(
+        self, previous_fingerprint: str, previous_db: str, memories: list[Any]
+    ) -> int:
         """Expand the old writer's first-line bullets before they become new DB rows."""
         if not self._path.is_file():
             return 0
@@ -83,6 +85,14 @@ class CodexAdapter(AgentMemoryAdapter):
             return 0
 
         facts = dict.fromkeys(_parse_facts(match.group(1)))
+        if _db_fingerprint(memories) != previous_db:
+            # A different database can have a multiline note with the same heading.
+            # Exclude unrelated additions and require the remaining rows to match
+            # the saved snapshot before replacing any standalone bullet.
+            represented = [m for m in memories if m.content.partition("\n")[0].strip() in facts]
+            if _db_fingerprint(represented) != previous_db:
+                return 0
+            memories = represented
         notes = {_normalize_note(mem.content): mem for mem in memories}
         replacements: dict[str, list[str]] = {}
         seen: set[str] = set()
