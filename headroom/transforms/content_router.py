@@ -3261,6 +3261,29 @@ class _PerRequestRuntimeState:
     # spend a dozen budgets. Set once per ``apply()``; see
     # ``_try_ml_compressor``.
     kompress_deadline_started_at: float | None = None
+    # Set once Kompress passed a block of THIS request through because its
+    # execution slot stayed busy (#5105). Each later call would wait for the
+    # same busy slot again (``HEADROOM_KOMPRESS_EXECUTION_TIMEOUT_MS``, 3s by
+    # default) and usually pass through too, so a request with several blocks
+    # paid those waits back to back for no savings. Only set on state an
+    # ``apply()`` call owns (``ml_budget_active``); the next request tries
+    # again.
+    kompress_saturated: bool = False
+    # Set once a Kompress call of THIS request actually held the execution
+    # slot (``KompressResult.slot_acquired``). A passthrough that returned
+    # before asking for the slot (a short block, say) does not count: it says
+    # nothing about whether the slot is free. Until then, Pass 2's parallel workers take turns through
+    # ``kompress_probe_lock``: one makes the timed slot wait and the rest see
+    # its outcome, instead of each starting its own wait before the first
+    # one has set ``kompress_saturated``. Reentrant so a nested ML call on
+    # the same thread cannot deadlock.
+    kompress_slot_confirmed: bool = False
+    kompress_probe_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
+
+
+# Returned by ``ContentRouter._take_kompress_probe_turn`` when this request
+# already found the Kompress execution slot busy (#5105).
+_KOMPRESS_SLOT_BUSY = object()
 
 
 # Monotonic counter so each ContentRouter instance gets a uniquely named
@@ -5732,6 +5755,82 @@ class ContentRouter(Transform):
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
 
+    def _admit_ml_block(
+        self, state: _PerRequestRuntimeState, budget: float, text: str
+    ) -> tuple[float | None, bool]:
+        """Decide whether *text* may start ML work against this request's budget.
+
+        Returns ``(remaining, over_budget)``: ``remaining`` is the unspent ML
+        budget in seconds (None when no budget is armed) and ``over_budget``
+        whether the block must pass through. A block is refused when the
+        budget is gone or when its projected cost -- tokens times the worst
+        seconds-per-token measured so far -- does not fit in what is left. A
+        refusal is recorded on the size-gate metric and logged.
+        """
+        remaining = (budget - state.ml_elapsed) if budget > 0 else None
+        # Exhausted is decided before any estimator work, so an over-budget
+        # request stops paying for tokenization too.
+        over_budget = remaining is not None and remaining <= 0.0
+        block_tokens = -1
+        projected = 0.0
+        if remaining is not None and not over_budget:
+            rate = state.ml_seconds_per_token
+            if rate > 0.0:
+                block_tokens = _estimate_tokens(text)
+                projected = block_tokens * rate
+                over_budget = projected > remaining
+        if over_budget:
+            self._observe_kompress_size_gate("deadline")
+            if block_tokens < 0:
+                block_tokens = _estimate_tokens(text)
+            logger.info(
+                "ML stage budget spent (%.1fs of %.1fs used, ~%.1fs projected for a "
+                "~%d tok block, %.1fs left); passing remaining blocks through "
+                "unchanged. Partial compression beats a blown budget.",
+                state.ml_elapsed,
+                budget,
+                projected,
+                block_tokens,
+                max(0.0, remaining or 0.0),
+            )
+        return remaining, over_budget
+
+    @staticmethod
+    def _take_kompress_probe_turn(state: _PerRequestRuntimeState, compressor: Any) -> Any:
+        """Coordinate this request's first wait for the Kompress execution slot (#5105).
+
+        Called at the ready-compressor call site, right before
+        ``compressor.compress``, so it covers every call that can reach the
+        slot, including one whose model finished warming up after an earlier
+        readiness check. Until the request knows whether the slot is free,
+        Pass 2's parallel workers take turns: one makes the timed slot wait
+        and the rest see its outcome instead of starting their own waits.
+
+        Returns ``_KOMPRESS_SLOT_BUSY`` when the slot is known busy (pass the
+        block through), the held ``kompress_probe_lock`` when this call is the
+        probe (the caller releases it once the result is recorded), or None
+        to run the call without the lock.
+        """
+        if state.kompress_saturated:
+            return _KOMPRESS_SLOT_BUSY
+        if (
+            not state.ml_budget_active
+            or state.kompress_slot_confirmed
+            or not getattr(compressor, "uses_execution_slot", False)
+        ):
+            return None
+        lock = state.kompress_probe_lock
+        lock.acquire()
+        if state.kompress_saturated:
+            lock.release()
+            return _KOMPRESS_SLOT_BUSY
+        if state.kompress_slot_confirmed:
+            # A sibling's probe found the slot free while this one waited its
+            # turn: run concurrently with the rest.
+            lock.release()
+            return None
+        return lock
+
     def _try_ml_compressor(
         self,
         content: str,
@@ -5818,32 +5917,12 @@ class ContentRouter(Transform):
         # call, so a projection that guessed low cannot overrun either.
         _ml_state = self._runtime_state_var.get()
         _ml_budget = _ml_stage_deadline_seconds() if _ml_state.ml_budget_active else 0.0
-        _remaining = (_ml_budget - _ml_state.ml_elapsed) if _ml_budget > 0 else None
-        # Exhausted is decided before any estimator work, so an over-budget
-        # request stops paying for tokenization too.
-        _over_budget = _remaining is not None and _remaining <= 0.0
-        _block_tokens = -1
-        _projected = 0.0
-        if _remaining is not None and not _over_budget:
-            _rate = _ml_state.ml_seconds_per_token
-            if _rate > 0.0:
-                _block_tokens = _estimate_tokens(text_to_compress)
-                _projected = _block_tokens * _rate
-                _over_budget = _projected > _remaining
+        # Snapshot of the spend this verdict was computed against, so the call
+        # site can tell whether a sibling charged the budget while this block
+        # waited for its probe turn.
+        _ml_elapsed_at_admission = _ml_state.ml_elapsed
+        _remaining, _over_budget = self._admit_ml_block(_ml_state, _ml_budget, text_to_compress)
         if _over_budget:
-            self._observe_kompress_size_gate("deadline")
-            if _block_tokens < 0:
-                _block_tokens = _estimate_tokens(text_to_compress)
-            logger.info(
-                "ML stage budget spent (%.1fs of %.1fs used, ~%.1fs projected for a "
-                "~%d tok block, %.1fs left); passing remaining blocks through "
-                "unchanged. Partial compression beats a blown budget.",
-                _ml_state.ml_elapsed,
-                _ml_budget,
-                _projected,
-                _block_tokens,
-                max(0.0, _remaining or 0.0),
-            )
             # Unchanged, not the size gate's lossy fallback below: this
             # verdict depends on the request, not the content, and the router
             # caches it, so the bytes must be ones it can keep sending on
@@ -5937,8 +6016,29 @@ class ContentRouter(Transform):
                             "pre-download: headroom-ai[ml] + first-run warmup."
                         )
                         self._kompress_warned = True
+                elif (
+                    _probe_lock := self._take_kompress_probe_turn(_ml_state, compressor)
+                ) is _KOMPRESS_SLOT_BUSY:
+                    # An earlier block of this request already found the
+                    # execution slot busy; pass this one through now instead
+                    # of waiting for the same slot again (#5105).
+                    pass
                 else:
                     try:
+                        # Taking the probe turn can block until a sibling's
+                        # probe finishes and charges its inference to the
+                        # budget, so the verdict above may be stale. Re-admit
+                        # against what is left now; otherwise a queued block
+                        # starts with the pre-wait remainder as its cap. The
+                        # early return still releases the turn (``finally``).
+                        if _remaining is not None and (
+                            _ml_state.ml_elapsed != _ml_elapsed_at_admission
+                        ):
+                            _remaining, _over_budget = self._admit_ml_block(
+                                _ml_state, _ml_budget, text_to_compress
+                            )
+                            if _over_budget:
+                                return content, _estimate_tokens(content)
                         compress_kwargs: dict[str, Any] = {
                             "context": context,
                             "question": question,
@@ -6001,6 +6101,21 @@ class ContentRouter(Transform):
                             # and not charging for it let a request retry its
                             # way past the ceiling.
                             self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
+                        if (
+                            getattr(result, "saturated", False)
+                            and _ml_state.ml_budget_active
+                            and not _ml_state.kompress_saturated
+                        ):
+                            _ml_state.kompress_saturated = True
+                            logger.info(
+                                "Kompress execution slot busy; passing this request's "
+                                "remaining blocks through without waiting for it again"
+                            )
+                        elif _ml_state.ml_budget_active and getattr(result, "slot_acquired", False):
+                            # Only a call that held the slot proves it free; an
+                            # early passthrough (short input, degraded model)
+                            # never asked, so the next sibling keeps probing.
+                            _ml_state.kompress_slot_confirmed = True
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
                         if _yield_governor is not None and _yield_governor.enabled:
@@ -6011,6 +6126,9 @@ class ContentRouter(Transform):
                             )
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
+                    finally:
+                        if _probe_lock is not None:
+                            _probe_lock.release()
 
         if compressed is None:
             return content, _estimate_tokens(content)
@@ -6940,12 +7058,37 @@ class ContentRouter(Transform):
         # marker unredeemable. The helper restores the previous value, so the
         # binding never outlives this call on a reused thread.
         explicit_store = kwargs.get("compression_store")
-        if explicit_store is not None:
-            from ..cache.compression_store import request_compression_store
+        try:
+            if explicit_store is not None:
+                from ..cache.compression_store import request_compression_store
 
-            with request_compression_store(explicit_store):
-                return self._apply(messages, tokenizer, **kwargs)
-        return self._apply(messages, tokenizer, **kwargs)
+                with request_compression_store(explicit_store):
+                    return self._apply(messages, tokenizer, **kwargs)
+            return self._apply(messages, tokenizer, **kwargs)
+        finally:
+            # `_apply` leaves its state bound in this Context (no reset; see
+            # there), and the request's policy fields stay readable after it
+            # returns. Its ML-run fields do not: once the request is over, a
+            # later direct `compress()` in the same Context runs under the
+            # direct-caller rules, without this request's busy-slot verdict
+            # (#5105), ML budget or kompress deadline origin. Bind a copy
+            # rather than resetting the request's own object: a Pass 2 worker
+            # the watchdog stopped waiting for may still be running against
+            # it, and must keep its budget, deadline and busy-slot verdict.
+            state = self._runtime_state_var.get()
+            if state is not self._default_runtime_state:
+                self._runtime_state_var.set(
+                    replace(
+                        state,
+                        ml_budget_active=False,
+                        ml_elapsed=0.0,
+                        ml_seconds_per_token=0.0,
+                        kompress_deadline_started_at=None,
+                        kompress_saturated=False,
+                        kompress_slot_confirmed=False,
+                        kompress_probe_lock=threading.RLock(),
+                    )
+                )
 
     def _apply(
         self,
@@ -8079,8 +8222,14 @@ class ContentRouter(Transform):
                         route_counts.setdefault("netcost_frozen_unlocked", 0)
                         route_counts["netcost_frozen_unlocked"] += 1
                 else:
-                    # Didn't compress — add to skip set
-                    self._cache.mark_skip(content_key)
+                    # Didn't compress — add to skip set. Not when this
+                    # request found the Kompress slot busy (#5105): the block
+                    # may never have reached the model, and a skip entry or a
+                    # frozen verdict would keep it off Kompress on later turns
+                    # after the slot frees up. It is just re-evaluated instead.
+                    _slot_busy = self._runtime_state_var.get().kompress_saturated
+                    if not _slot_busy:
+                        self._cache.mark_skip(content_key)
                     result_slots[slot_idx] = message
                     route_counts["ratio_too_high"] += 1
                     if collect_diagnostics:
@@ -8090,7 +8239,7 @@ class ContentRouter(Transform):
                     # loading ModernBERT must stay re-evaluable on later turns,
                     # so we do NOT freeze it here (the byte-result skip cache
                     # entry can still expire/refresh per the existing TTL).
-                    if freeze_decision and model_ready:
+                    if freeze_decision and model_ready and not _slot_busy:
                         self._record_frozen_verdict(content_key, False)
 
         # Build final message list from slots
@@ -9378,14 +9527,18 @@ class ContentRouter(Transform):
             return result.compressed, True
         # Didn't compress enough — add to skip set. In lossless-only mode this is
         # a "no fold available" passthrough (code/text left verbatim), not a
-        # rejected lossy compression, so bucket it as lossless_noop.
-        self._cache.mark_skip(content_key)
+        # rejected lossy compression, so bucket it as lossless_noop. Not cached
+        # as a skip once this request found the Kompress slot busy (#5105):
+        # the block may never have reached the model.
+        _slot_busy = self._runtime_state_var.get().kompress_saturated
+        if not _slot_busy:
+            self._cache.mark_skip(content_key)
         if route_counts is not None:
             route_counts[_noop_bucket] = route_counts.get(_noop_bucket, 0) + 1
         # Caveat (1): only freeze a "skip" verdict when the ML model is actually
         # ready. A passthrough caused purely by a still-loading ModernBERT must
         # stay re-evaluable on later turns, so we do NOT freeze it here.
-        if freeze_decision and model_ready:
+        if freeze_decision and model_ready and not _slot_busy:
             self._record_frozen_verdict(content_key, False)
         return None, False
 
