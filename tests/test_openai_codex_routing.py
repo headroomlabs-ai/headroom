@@ -1060,7 +1060,13 @@ def _post_responses(handler: _DummyOpenAIHandler, body: dict, headers: dict | No
 
 
 def _booked(handler: _DummyOpenAIHandler) -> list[int]:
-    return [c.kwargs["tokens_saved"] for c in handler.metrics.record_request.await_args_list]
+    """Tokens each request booked as first-time removal, i.e. priced as fresh
+    input. The share an earlier turn already removed still counts as tokens
+    saved, but is priced as cached prefix and is not listed here."""
+    return [
+        c.kwargs["tokens_saved"] - c.kwargs["replayed_tokens_saved"]
+        for c in handler.metrics.record_request.await_args_list
+    ]
 
 
 def test_responses_savings_keep_per_request_accounting_without_identity(monkeypatch):
