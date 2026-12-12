@@ -1,6 +1,7 @@
 """Copilot-specific provider helpers."""
 
 from .vscode import (
+    LOCAL_HARNESS_SETTINGS,
     configure_vscode_proxy_settings,
     copilot_harness_settings_enabled,
     remove_vscode_proxy_settings,
@@ -25,6 +26,7 @@ from .wrap import (
 )
 
 __all__ = [
+    "LOCAL_HARNESS_SETTINGS",
     "build_launch_env",
     "copilot_model_from_args",
     "default_wire_api_for_model",
