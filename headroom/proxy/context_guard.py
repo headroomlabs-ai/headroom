@@ -43,11 +43,13 @@ Kill switch: ``HEADROOM_CONTEXT_GUARD=0``.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
+import secrets
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
@@ -88,7 +90,13 @@ _LEARNED_LIMIT_TTL_SECONDS = 3600.0
 # scope matters for the same reason one step out -- this dict is process-global,
 # and on a shared proxy one tenant's capped key would otherwise clamp the budget
 # of every other tenant on that model.
-_learned_limits: dict[tuple[str, bool, str], tuple[int, float]] = {}
+#
+# Oldest first, and bounded on its own: entries are only dropped when a lookup
+# finds them stale, so a shape that is never asked about again would otherwise
+# stay forever. Past the bound the least recently learned entry goes, which
+# costs at worst one more prompt-too-long error for that shape.
+_LEARNED_LIMITS_MAX = 1024
+_learned_limits: OrderedDict[tuple[str, bool, str], tuple[int, float]] = OrderedDict()
 
 # Give up scanning for message_start beyond this many buffered bytes.
 _MAX_GUARD_BUFFER = 256 * 1024
@@ -122,15 +130,41 @@ def believed_context_limit(model_limit: int, beta_header: str | None) -> int:
     return model_limit
 
 
-def credential_scope(credential: str | None) -> str:
-    """A stable, non-reversible tag for the upstream credential.
+# Scope tags only key the in-memory learned-limit dict above, so they need to be
+# stable within this process and nowhere else. A tag is random, not derived
+# from the credential, and the credential -> tag map is a small LRU. Eviction
+# only gives a credential a new tag and drops the caps learned under the old
+# one; relearning costs at worst one more prompt-too-long error.
+_SCOPE_CACHE_MAX = 256
+_scope_tags: OrderedDict[str, str] = OrderedDict()
+# Guards _scope_tags and _learned_limits together, so learning cannot interleave
+# with the eviction of the tag it learns under.
+_lock = threading.Lock()
 
-    Only ever a truncated digest: the credential itself is never stored, never
-    logged, and never compared outside this function.
+
+def credential_scope(credential: str | None) -> str:
+    """A random, per-process tag for the upstream credential.
+
+    The same credential gets the same tag while it is cached. The tag carries
+    nothing of the credential, which is never logged or persisted. Tags differ
+    between processes, so never persist or compare them across restarts.
     """
     if not credential:
         return ""
-    return hashlib.sha256(credential.strip().encode("utf-8", "ignore")).hexdigest()[:16]
+    key = credential.strip()
+    with _lock:
+        tag = _scope_tags.get(key)
+        if tag is None:
+            tag = secrets.token_hex(16)
+            _scope_tags[key] = tag
+            if len(_scope_tags) > _SCOPE_CACHE_MAX:
+                _, evicted = _scope_tags.popitem(last=False)
+                # Nothing can look up the old tag again: drop what it learned.
+                for learned_key in [k for k in _learned_limits if k[2] == evicted]:
+                    _learned_limits.pop(learned_key, None)
+        else:
+            _scope_tags.move_to_end(key)
+        return tag
 
 
 def credential_scope_from_headers(headers: Any) -> str:
@@ -155,6 +189,11 @@ def _learned_key(model: str, beta_header: str | None, scope: str) -> tuple[str, 
 
 def _learned_limit(key: tuple[str, bool, str]) -> int | None:
     """The unexpired learned maximum for ``key``, dropping it once stale."""
+    with _lock:
+        return _learned_limit_locked(key)
+
+
+def _learned_limit_locked(key: tuple[str, bool, str]) -> int | None:
     entry = _learned_limits.get(key)
     if entry is None:
         return None
@@ -220,8 +259,16 @@ def note_prompt_too_long(
         )
         return None
     key = _learned_key(model, beta_header, scope)
-    previous = _learned_limit(key)
-    _learned_limits[key] = (maximum, time.monotonic())
+    with _lock:
+        if scope and scope not in _scope_tags.values():
+            # The tag was evicted while this request was in flight. Nothing
+            # can look it up again, so storing under it would only leak.
+            return None
+        previous = _learned_limit_locked(key)
+        _learned_limits[key] = (maximum, time.monotonic())
+        _learned_limits.move_to_end(key)
+        while len(_learned_limits) > _LEARNED_LIMITS_MAX:
+            _learned_limits.popitem(last=False)
     if previous != maximum:
         logger.warning(
             "event=context_guard_learned_limit model=%s context_1m=%s limit=%d "
@@ -236,7 +283,8 @@ def note_prompt_too_long(
 
 def reset_learned_limits() -> None:
     """Test hook: clear limits learned from prompt-too-long errors."""
-    _learned_limits.clear()
+    with _lock:
+        _learned_limits.clear()
 
 
 def _data_line(payload: dict[str, Any], original: bytes) -> bytes:

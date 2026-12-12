@@ -34,6 +34,7 @@ from headroom.proxy.helpers import (
     RequestBodyTooLarge,
     _headroom_bypass_enabled,
     _path_for_log,
+    apply_openai_api_key_fallback,
     extract_tags,
     invalid_request_body_message,
     jitter_delay_ms,
@@ -3912,6 +3913,7 @@ class OpenAIHandlerMixin:
                 upstream_base_url,
                 endpoint_name="chat/completions",
                 provider=openai_chat_outcome_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=passthrough_model,
                 _start_time=start_time,
@@ -5769,6 +5771,12 @@ class OpenAIHandlerMixin:
                 # a non-streaming one instead of through a second copy.
                 nonlocal headers, buffered_chat_continuation_status
                 headers = await apply_copilot_api_auth(headers, url=url)
+                headers = apply_openai_api_key_fallback(
+                    headers,
+                    upstream_url=upstream_base_url,
+                    config=self.config,
+                    request_id=request_id,
+                )
                 response = await self._retry_request("POST", url, headers, body)
 
                 # Turn hooks: a registered extension may re-drive this turn
@@ -6715,6 +6723,7 @@ class OpenAIHandlerMixin:
                 openai_upstream_base_url,
                 endpoint_name="responses",
                 provider=passthrough_provider,
+                openai_key_fallback=True,
                 _upstream_request=upstream_request,
                 _model=model if isinstance(model, str) else "unknown",
                 _start_time=start_time,
@@ -7432,6 +7441,12 @@ class OpenAIHandlerMixin:
                 async def _buffered_ccr_operation():
                     nonlocal headers
                     headers = await apply_copilot_api_auth(headers, url=url)
+                    headers = apply_openai_api_key_fallback(
+                        headers,
+                        upstream_url=url,
+                        config=self.config,
+                        request_id=request_id,
+                    )
                     response = await self._retry_request(
                         "POST",
                         url,
@@ -12688,6 +12703,7 @@ class OpenAIHandlerMixin:
         provider: str | None = None,
         *,
         verbatim: bool = False,
+        openai_key_fallback: bool = False,
         _upstream_request: httpx.Request | None = None,
         _model: str | None = None,
         _start_time: float | None = None,
@@ -12701,6 +12717,8 @@ class OpenAIHandlerMixin:
             provider: Optional provider name for stats (e.g., "openai", "anthropic", "gemini")
             verbatim: Skip the opt-in ``compress_passthrough`` Responses
                 compressor, so the body reaches the upstream unchanged.
+            openai_key_fallback: Apply the destination-scoped ``OPENAI_API_KEY``
+                fallback after Copilot auth (native OpenAI handlers only).
         """
         from fastapi.responses import Response
 
@@ -12820,6 +12838,10 @@ class OpenAIHandlerMixin:
                     headers.pop(_hk, None)
 
         headers = await apply_copilot_api_auth(headers, url=url)
+        if openai_key_fallback:
+            headers = apply_openai_api_key_fallback(
+                headers, upstream_url=url, config=getattr(self, "config", None)
+            )
         # Cloudflare bot-management challenges our HTTP/2 fingerprint on
         # ChatGPT's sensitive account endpoints (/backend-api/me,
         # /backend-api/accounts/check), returning a 403 challenge page instead

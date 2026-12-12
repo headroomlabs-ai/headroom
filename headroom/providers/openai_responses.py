@@ -6,6 +6,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import Request
 from fastapi.responses import Response
@@ -68,6 +69,17 @@ def openai_responses_subpath_url(api_base_url: str, sub_path: str, query: str = 
     return url
 
 
+def _stays_under_responses(sub_path: str) -> bool:
+    """False when ``sub_path`` could resolve outside ``/v1/responses/``.
+
+    HTTPX removes literal dot segments and an upstream may decode ``%2e%2e``,
+    so a ``..`` segment in any spelling (or a backslash separator) could reach
+    another endpoint. Such a path must not carry the operator's key.
+    """
+    decoded = unquote(unquote(sub_path)).replace("\\", "/")
+    return not any(segment in {".", ".."} for segment in decoded.split("/"))
+
+
 def normalize_openai_responses_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Return request headers suitable for upstream OpenAI forwarding."""
     upstream_headers = dict(headers)
@@ -80,9 +92,15 @@ async def handle_openai_responses_subpath(
     request: Request,
     api_base_url: str,
     sub_path: str,
+    config: Any = None,
 ) -> Response:
     """Forward a Responses API subpath request to the configured OpenAI upstream."""
+    from headroom.proxy.helpers import apply_openai_api_key_fallback
+
     url = openai_responses_subpath_url(api_base_url, sub_path, request.url.query)
+    headers = normalize_openai_responses_headers(dict(request.headers.items()))
+    if _stays_under_responses(sub_path):
+        headers = apply_openai_api_key_fallback(headers, upstream_url=url, config=config)
     try:
         body = await request.body()
     except ClientDisconnect:
@@ -92,7 +110,7 @@ async def handle_openai_responses_subpath(
         resp = await http_client.request(
             request.method,
             url,
-            headers=normalize_openai_responses_headers(dict(request.headers.items())),
+            headers=headers,
             content=body,
             timeout=120.0,
         )
