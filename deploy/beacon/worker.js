@@ -224,7 +224,11 @@ const NESTED = {
       origin: /^(?:message|tool_result)$/,
       ...nums('n', 'bytes'),
     }],
-    hist: mapOf({ edges: ['num'], counts: ['num'] }),
+    // Named, not mapOf: these two are the only histograms the client sends.
+    hist: {
+      bytes: { edges: ['num'], counts: ['num'] },
+      long_side_px: { edges: ['num'], counts: ['num'] },
+    },
     compression: [{ technique: SLUG, n: 'num' }],
   },
 };
