@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "step 0: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 1: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 2: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 3: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 4: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 5: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 6: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 7: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held",
+  "input_sha256": "50a9616713f424fab56c37fd40d81aa75e2c3ac5e29d18a186159c6aeae8a109",
+  "output": {
+    "cache_key": null,
+    "compressed": "step 0: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 1: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 2: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 3: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 4: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 5: the worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 6: worker picked up queued job and wrote its result shared bucket before releasing lease it held\nstep 7: the worker picked up queued job and wrote its result shared bucket before releasing lease it held",
+    "compressed_tokens": 146,
+    "compression_ratio": 0.7934782608695652,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "step 0: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 1: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 2: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 3: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 4: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 5: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 6: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held\nstep 7: the worker picked up the queued job and wrote its result to the shared bucket before releasing the lease it held",
+    "original_tokens": 184
+  },
+  "recorded_at": "2026-11-30T22:17:17.066557+00:00",
+  "transform": "kompress"
+}
