@@ -63,7 +63,7 @@ elif args[:2] == ["issue", "create"]:
         "title": opt("--title"),
         "body": open(opt("--body-file")).read(),
         "state": "open",
-        "labels": [opt("--label")],
+        "labels": opt("--label").split(","),
         "user": BOT,
         "created_at": now,
         "comments": [],
@@ -73,9 +73,14 @@ elif args[:2] == ["issue", "create"]:
 elif args[:2] == ["issue", "comment"]:
     number = int(args[2])
     issue = next(i for i in state["issues"] if i["number"] == number)
-    issue["comments"].append(
-        {"body": open(opt("--body-file")).read(), "user": BOT, "created_at": now}
-    )
+    body = opt("--body") if "--body" in args else open(opt("--body-file")).read()
+    issue["comments"].append({"body": body, "user": BOT, "created_at": now})
+    save()
+elif args[:2] == ["issue", "close"]:
+    number = int(args[2])
+    issue = next(i for i in state["issues"] if i["number"] == number)
+    issue["state"] = "closed"
+    issue["state_reason"] = opt("--reason")
     save()
 else:
     sys.exit(f"fake gh: unsupported {args}")
@@ -235,6 +240,59 @@ def test_iso_year_boundary_shares_one_week(harness):
     (issue,) = state()["issues"]
     assert "<!-- codeql-triage:2026-W53 -->" in issue["body"]
     assert issue["title"].startswith("CodeQL triage: week of 2026-12-28")
+
+
+def test_issue_carries_a_priority_label_for_vanta(harness):
+    set_alerts, state, _, run = harness
+    run("2026-10-05")  # nothing open: an all-clear review
+    set_alerts(_alert(1, "medium"), _alert(2, "low"))
+    run("2026-10-12")  # only medium and below
+    set_alerts(_alert(1, "medium"), _alert(3))
+    run("2026-10-19")  # an open high alert
+
+    all_clear, medium_only, open_alert = state()["issues"]
+    assert all_clear["labels"] == ["security", "P3"]
+    assert medium_only["labels"] == ["security", "P2"]
+    assert "Medium alerts open when this issue was opened: 1 " in medium_only["body"]
+    assert open_alert["labels"] == ["security", "P1"]
+
+
+def test_a_new_week_closes_the_bots_open_issues_from_earlier_weeks(harness):
+    set_alerts, state, edit_issue, run = harness
+    set_alerts(_alert(1))
+    run("2026-09-21")  # 1: closed by the owner
+    edit_issue(1, state="closed")
+    run("2026-09-28")  # 2: left open, but opened by someone else
+    edit_issue(2, user={"login": "someone"})
+    run("2026-10-05")  # 3: the bot's, still open a week later
+    run("2026-10-06")  # same week, unchanged: nothing older to close yet
+    assert state()["issues"][2]["state"] == "open"
+
+    run("2026-10-12")  # 4: this week's issue
+
+    issues = {i["number"]: i for i in state()["issues"]}
+    assert issues[3]["state"] == "closed"
+    assert issues[3]["state_reason"] == "not planned"
+    assert "Superseded by #4" in issues[3]["comments"][-1]["body"]
+    assert issues[1]["comments"] == []  # already closed: untouched
+    assert issues[2]["state"] == "open"  # not the bot's: untouched
+    assert issues[4]["state"] == "open"
+
+
+def test_a_closed_current_week_does_not_supersede_an_open_earlier_week(harness):
+    set_alerts, state, edit_issue, run = harness
+    set_alerts(_alert(1))
+    run("2026-10-05")  # 1
+    run("2026-10-12")  # 2, which supersedes 1
+    edit_issue(1, state="open")  # the owner reopened last week's issue
+    edit_issue(2, state="closed")  # and closed this week's
+
+    set_alerts(_alert(1), _alert(2, created_at="2026-10-13T09:00:00Z"))
+    run("2026-10-14")  # re-run: comments on the closed #2
+
+    issues = {i["number"]: i for i in state()["issues"]}
+    assert issues[2]["state"] == "closed"
+    assert issues[1]["state"] == "open"  # not replaced by a closed issue
 
 
 def test_no_alerts_still_records_the_review(harness):
