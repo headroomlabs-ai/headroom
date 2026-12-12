@@ -160,7 +160,9 @@ def main() -> int:
         return 0
 
     if command == "ps":
-        names = sorted(state["containers"])
+        # FAKE_DOCKER_EXTRA_NAMES: comma-separated names of unrelated containers.
+        extra = [n for n in os.environ.get("FAKE_DOCKER_EXTRA_NAMES", "").split(",") if n]
+        names = sorted([*state["containers"], *extra])
         if "--format" in args:
             print("\n".join(names))
         return 0
@@ -379,13 +381,17 @@ def _exercise_persistent_removal_failures(
             assert any(profile_root.iterdir()), action
 
         # A container that is already gone stays a quiet success: `stop`
-        # removes it, so `rm` errors and `ps` confirms it is absent.
+        # removes it, so `rm` errors and `ps` confirms it is absent. Names are
+        # case-sensitive, so an unrelated 'headroom-Broken' does not count.
         env["FAKE_DOCKER_FAIL"] = "rm"
+        env["FAKE_DOCKER_EXTRA_NAMES"] = "headroom-Broken"
         removed = _run([*wrapper_command, "install", "remove", "--profile", "broken"], env=env)
         assert "Removed docker-native persistent deployment 'broken'." in removed.stdout
+        assert removed.stderr.strip() == ""
         assert not profile_root.exists()
     finally:
         env.pop("FAKE_DOCKER_FAIL", None)
+        env.pop("FAKE_DOCKER_EXTRA_NAMES", None)
 
 
 def _run(
