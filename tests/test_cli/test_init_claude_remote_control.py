@@ -219,7 +219,8 @@ def test_first_hook_only_init_keeps_a_same_port_manual_url(init_env, monkeypatch
     assert result.exit_code == 0, result.output
     env = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8787"
-    assert "Kept ANTHROPIC_BASE_URL=http://127.0.0.1:8787" in result.output
+    assert f"Kept ANTHROPIC_BASE_URL in {settings}" in result.output
+    assert "127.0.0.1:8787" not in result.output
     assert "Remote Control stays available" not in result.output
 
 
@@ -253,7 +254,8 @@ def test_url_changed_after_routed_init_is_kept(init_env, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     env = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9999"
-    assert "Kept ANTHROPIC_BASE_URL=http://127.0.0.1:9999" in result.output
+    assert f"Kept ANTHROPIC_BASE_URL in {settings}" in result.output
+    assert "127.0.0.1:9999" not in result.output
 
 
 def _make_legacy(init_cli) -> None:
@@ -274,7 +276,8 @@ def test_legacy_routing_is_kept_and_reported_without_confirmation(init_env, monk
     assert result.exit_code == 0, result.output
     env = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18788"
-    assert "Kept ANTHROPIC_BASE_URL=http://127.0.0.1:18788" in result.output
+    assert f"Kept ANTHROPIC_BASE_URL in {settings}" in result.output
+    assert "127.0.0.1:18788" not in result.output
 
 
 def test_legacy_routing_is_removed_once_the_user_confirms(init_env, monkeypatch) -> None:
@@ -540,7 +543,8 @@ def test_hook_only_init_names_a_shell_base_url_instead_of_promising_direct_traff
     assert "api.anthropic.com directly" not in result.output
     assert "Remote Control stays available" not in result.output
     assert f"No ANTHROPIC_BASE_URL in {settings}" in result.output
-    assert "your shell sets ANTHROPIC_BASE_URL=http://127.0.0.1:9999" in result.output
+    assert "your shell sets ANTHROPIC_BASE_URL" in result.output
+    assert "127.0.0.1:9999" not in result.output
     # The shell value is reported, never written into or removed from a file.
     env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
     assert "ANTHROPIC_BASE_URL" not in env
@@ -556,3 +560,57 @@ def test_hook_only_init_scopes_its_claim_to_the_edited_settings_file(init_env, m
     assert f"No ANTHROPIC_BASE_URL in {settings}" in result.output
     assert "other Claude Code settings files" in result.output
     assert "api.anthropic.com directly" not in result.output
+
+
+# A gateway URL can carry credentials in its userinfo, path or query.
+_SECRET_URL = "https://team:s3cr3t-pw@gateway.example.com/v1/tok-abc123?api_key=k-xyz789"
+_SECRETS = ("s3cr3t-pw", "tok-abc123", "k-xyz789", "team:")
+
+
+def test_hook_only_init_never_prints_a_shell_base_url(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", _SECRET_URL)
+
+    result = CliRunner().invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    assert "your shell sets ANTHROPIC_BASE_URL" in result.output
+    for secret in _SECRETS:
+        assert secret not in result.output
+    env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+def test_hook_only_init_never_prints_a_kept_settings_base_url(init_env, monkeypatch) -> None:
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": _SECRET_URL}}), encoding="utf-8")
+
+    result = CliRunner().invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    assert f"Kept ANTHROPIC_BASE_URL in {settings}" in result.output
+    for secret in _SECRETS:
+        assert secret not in result.output
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == _SECRET_URL
+
+
+def test_legacy_removal_prompt_shows_only_scheme_host_and_port(init_env, monkeypatch) -> None:
+    init_cli, _fake_main, settings = init_env
+    prompts: list[str] = []
+    monkeypatch.setattr(init_cli.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(
+        init_cli.click, "confirm", lambda text, default=False: prompts.append(text) or False
+    )
+
+    init_cli._legacy_routing_removal_confirmed(
+        "http://team:s3cr3t-pw@127.0.0.1:8787/tok-abc123?api_key=k-xyz789", settings
+    )
+
+    assert len(prompts) == 1
+    assert "ANTHROPIC_BASE_URL=http://127.0.0.1:8787," in prompts[0]
+    for secret in _SECRETS:
+        assert secret not in prompts[0]

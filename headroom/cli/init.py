@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from headroom import fsutil
 from headroom._subprocess import run
@@ -283,6 +284,19 @@ def _record_claude_routing(profile: str, settings_path: Path, base_url: str | No
     fsutil.write_text(path, json.dumps(records, indent=2, sort_keys=True) + "\n")
 
 
+def _url_origin(url: str) -> str:
+    """``scheme://host[:port]`` of ``url``: no userinfo, path or query, which can hold credentials."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "(unparseable URL)"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{port}' if port is not None else ''}"
+
+
 def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> bool:
     """Ask before removing routing from an install that predates ownership records.
 
@@ -294,7 +308,8 @@ def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> boo
         return False
     return bool(
         click.confirm(
-            f"{settings_path} has ANTHROPIC_BASE_URL={base_url}, most likely written by an "
+            f"{settings_path} has ANTHROPIC_BASE_URL={_url_origin(base_url)}, most likely "
+            "written by an "
             "earlier `headroom init claude` before init recorded what it writes. Remove it?",
             default=False,
         )
@@ -1230,7 +1245,7 @@ def _init_claude(
         click.echo(f"Configured Claude Code ({scope} scope) without provider routing.")
         if retained:
             click.echo(
-                f"Kept ANTHROPIC_BASE_URL={retained} in {settings_path}: Headroom has no "
+                f"Kept ANTHROPIC_BASE_URL in {settings_path}: Headroom has no "
                 "record of writing it, so it was left in place and Claude Code still "
                 "sends its requests there."
             )
@@ -1246,7 +1261,7 @@ def _init_claude(
             if is_custom_anthropic_base_url(shell_url):
                 click.echo(
                     f"No {REMOTE_CONTROL_BASE_URL_ENV} in {settings_path}, but your shell "
-                    f"sets {REMOTE_CONTROL_BASE_URL_ENV}={shell_url}, so Claude Code "
+                    f"sets {REMOTE_CONTROL_BASE_URL_ENV} to a custom endpoint, so Claude Code "
                     "started from it still sends its requests there and Remote Control "
                     "stays off. Unset it in the shell if you want Remote Control."
                 )
