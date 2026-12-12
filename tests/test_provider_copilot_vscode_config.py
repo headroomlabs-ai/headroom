@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import click
@@ -166,6 +167,33 @@ def test_configure_refuses_malformed_and_unmanaged_override(tmp_path: Path) -> N
         assert path.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.parametrize(
+    "original",
+    [
+        '{\n  "settingsSync.ignoredSettings": [\n'
+        '    "github.copilot.advanced.debug.overrideProxyUrl",\n'
+        '    "github.copilot.advanced.debug.overrideCapiUrl"\n  ]\n}\n',
+        '{\n  // "github.copilot.advanced.debug.overrideProxyUrl": "http://old",\n'
+        '  /* "github.copilot.advanced.debug.overrideAuthType": "token" */\n'
+        '  "editor.tabSize": 2\n}\n',
+        '{\n  "editor.tabSize": 2\n'
+        '  // "github.copilot.advanced.debug.overrideProxyUrl": "http://old"\n}\n',
+        '{\n  "http.proxy": "http://host" /* a */\n  // old, "quoted"\n}\n',
+    ],
+    ids=["settings-sync-ignore-list", "commented-out", "commented-out-last", "trailing-comments"],
+)
+def test_configure_ignores_override_key_names_that_are_not_settings(
+    tmp_path: Path, original: str
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8788") == "added"
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
+    assert remove_vscode_proxy_settings(path)
+    assert path.read_text(encoding="utf-8") == original
+
+
 @pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])
 def test_configure_and_remove_preserve_windows_line_endings_and_bom(
     tmp_path: Path, prefix: bytes
@@ -290,6 +318,77 @@ def test_unrouted_profiles_counts_only_live_override_settings(
 @pytest.mark.parametrize("state", ["{not json", [], {"userDataProfiles": {"a": 1}}, {}])
 def test_unrouted_profiles_tolerates_unexpected_vscode_state(tmp_path: Path, state: object) -> None:
     assert unrouted_vscode_profiles(_write_profiles(tmp_path, state)) == []
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        '{\n    "editor.tabSize": 2\n}\n/* Example:\n{ "a": 1 }\n*/\n',
+        '{\n    "editor.tabSize": 2\n}\n// closing brace: }\n',
+        '{\n    "editor.tabSize": 2\n    /* Example: { "a": 1 } */\n}\n/* } */\n',
+    ],
+    ids=["block-comment-after-root", "line-comment-after-root", "block-comments-both-sides"],
+)
+def test_configure_writes_inside_the_root_object_not_a_trailing_comment(
+    tmp_path: Path, original: str
+) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+
+    # Drop block comments first; _live_settings only handles line comments.
+    active = tmp_path / "active.json"
+    written = path.read_text(encoding="utf-8")
+    active.write_text(re.sub(r"/\*.*?\*/", "", written, flags=re.DOTALL), encoding="utf-8")
+    settings = _live_settings(active)
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_remove_keeps_trailing_spaces_on_a_comment_and_the_blank_line(tmp_path: Path) -> None:
+    """A line comment's trailing spaces and the blank line before } survive removal."""
+    path = tmp_path / "settings.json"
+    original = '{\n"editor.tabSize": 2\n// keep this comment  \n\n}\n'
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+    settings = _live_settings(path)
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        b'{\n  "editor.tabSize": 2\r}\n',
+        b'{\r  "editor.tabSize": 2\r}\r',
+    ],
+    ids=["bare-cr-before-brace", "cr-only"],
+)
+def test_configure_and_remove_keep_a_bare_carriage_return(tmp_path: Path, original: bytes) -> None:
+    """A bare CR is a line break, so cleanup must not swallow the setting before it."""
+    path = tmp_path / "settings.json"
+    path.write_bytes(original)
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+    settings = _live_settings(path)
+    assert settings["editor.tabSize"] == 2
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
+    settings = _live_settings(path)
+    assert settings["editor.tabSize"] == 2
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8789"
+
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_bytes() == original
 
 
 def test_unrouted_profiles_without_vscode_state(tmp_path: Path) -> None:
