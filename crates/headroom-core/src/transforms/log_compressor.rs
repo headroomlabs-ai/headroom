@@ -386,30 +386,47 @@ impl LevelClassifier {
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
-    let left_ok =
-        start == 0 || !is_word_byte(bytes[start - 1]) || ends_with_ansi_csi(&bytes[..start]);
+    let left_ok = match visible_byte_before(bytes, start) {
+        None => true,
+        Some(b) => !is_word_byte(b),
+    };
     let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
     left_ok && right_ok
 }
 
-/// True when `prefix` ends with an ANSI CSI SGR/erase escape sequence
-/// (`\x1b[...m` or `\x1b[...K`). Color terminators are ASCII letters, so
-/// `is_word_byte` would otherwise treat `\x1b[31mERROR` as mid-word.
-fn ends_with_ansi_csi(prefix: &[u8]) -> bool {
-    let Some((&final_byte, mut rest)) = prefix.split_last() else {
-        return false;
-    };
+/// Byte immediately before `start` once any ANSI CSI sequences ending at
+/// `start` are skipped. Adjacent escapes are skipped repeatedly, so in
+/// `request\x1b[32mINFO` the visible byte is `t` (INFO is mid-word), while
+/// in `\x1b[31mERROR` there is no visible byte at all (standalone level).
+fn visible_byte_before(bytes: &[u8], start: usize) -> Option<u8> {
+    let mut end = start;
+    while let Some(csi_start) = ansi_csi_start(&bytes[..end]) {
+        end = csi_start;
+    }
+    if end == 0 {
+        None
+    } else {
+        Some(bytes[end - 1])
+    }
+}
+
+/// If `prefix` ends with an ANSI CSI SGR/erase escape sequence
+/// (`\x1b[...m` or `\x1b[...K`), return the index of its ESC byte.
+fn ansi_csi_start(prefix: &[u8]) -> Option<usize> {
+    let (&final_byte, mut rest) = prefix.split_last()?;
     if !matches!(final_byte, b'm' | b'K') {
-        return false;
+        return None;
     }
     while let Some((&b, head)) = rest.split_last() {
         if matches!(b, b'0'..=b'9' | b';' | b':') {
             rest = head;
+        } else if b == b'[' && head.ends_with(&[0x1b]) {
+            return Some(head.len() - 1);
         } else {
-            return b == b'[' && head.ends_with(&[0x1b]);
+            return None;
         }
     }
-    false
+    None
 }
 
 #[inline]
@@ -1876,6 +1893,7 @@ mod tests {
             ("\x1b[38:2:255:0:0mERROR\x1b[0m colon rgb", LogLevel::Error),
             ("\x1b[mERROR reset-prefixed", LogLevel::Error),
             ("\x1b[01;31m\x1b[KERROR\x1b[m\x1b[K grep color", LogLevel::Error),
+            ("request\x1b[32mINFO\x1b[0m ERROR timeout", LogLevel::Error),
         ];
         for (line, expected) in positive {
             let parsed = c.parse_lines(&[line]);
@@ -1888,6 +1906,7 @@ mod tests {
             "[31mERROR occurred",
             "\x1b[31mERROR_CODE=1",
             "\x1b[31mmyERROR occurred",
+            "request\x1b[32mINFO\x1b[0m waiting",
         ];
         for line in negative {
             let parsed = c.parse_lines(&[line]);
@@ -1928,6 +1947,29 @@ mod tests {
         );
         let key = res.cache_key.expect("CCR key should be emitted");
         assert_eq!(store.get(&key).as_deref(), Some(content.as_str()));
+    }
+
+    #[test]
+    fn compress_counts_error_after_ansi_styled_info_suffix() {
+        let mut raw_lines = Vec::with_capacity(200);
+        for i in 0..200 {
+            if i == 50 {
+                raw_lines.push("request\x1b[32mINFO\x1b[0m ERROR timeout".to_string());
+            } else if i == 150 {
+                raw_lines.push("ERROR control".to_string());
+            } else {
+                raw_lines.push(format!("INFO waiting req_id={i}"));
+            }
+        }
+        let content = raw_lines.join("\n");
+        let mut cfg = LogCompressorConfig::default();
+        cfg.enable_ccr = false;
+        cfg.error_context_lines = 0;
+        let (res, _stats) = LogCompressor::new(cfg).compress(&content, 1.0);
+
+        assert_eq!(res.stats.get("errors").copied(), Some(2));
+        assert!(res.compressed.contains("ERROR timeout"), "timeout row retained");
+        assert!(res.compressed.contains("ERROR control"), "control row retained");
     }
 
     #[test]
