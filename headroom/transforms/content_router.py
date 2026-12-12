@@ -944,6 +944,12 @@ _CMD_SEPARATOR_RE = re.compile(r"\|\||&&|;|\n")
 
 # A binary file in a git diff: its payload, or the line that stands in for it.
 _GIT_BINARY_FILE_RE = re.compile(r"^(?:GIT binary patch|Binary files .+ differ)\r?$", re.MULTILINE)
+# A git diff ``index`` line with no text hunk after it: the only place a nonempty
+# file deleted under ``--irreversible-delete`` (or a header cut off before its
+# body) keeps its blob ID.
+_GIT_HUNKLESS_INDEX_RE = re.compile(
+    r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: [0-7]+)?\r?(?:\n(?!--- |@@ )|\Z)", re.MULTILINE
+)
 
 
 def _command_segments(command: str) -> list[str]:
@@ -5303,11 +5309,13 @@ class ContentRouter(Transform):
                         decision_reason = "config_compressor"
 
             elif strategy == CompressionStrategy.DIFF:
-                if _GIT_BINARY_FILE_RE.search(content):
-                    # The diff compressor keeps no GIT binary patch payload, nor
-                    # the index line git apply needs for a binary file, and the
-                    # dense-line fallback would cut its long path lines, so a
-                    # diff with a binary file passes through as it is.
+                if _GIT_BINARY_FILE_RE.search(content) or _GIT_HUNKLESS_INDEX_RE.search(content):
+                    # The diff compressor keeps no GIT binary patch payload and
+                    # no index line (git apply needs a binary file's, and a
+                    # hunkless one holds the only ID of content the diff doesn't
+                    # show), and it caps the file list. The dense-line fallback
+                    # would cut a binary file's long path lines. So such a diff
+                    # passes through as it is.
                     strategy_chain.append(CompressionStrategy.PASSTHROUGH.value)
                     return content, original_tokens, strategy_chain, True
                 compressor = self._get_diff_compressor()

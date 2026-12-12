@@ -1,0 +1,63 @@
+diff --git a/src/legacy/handler_00.py b/src/legacy/handler_00.py
+deleted file mode 100644
+index 393edcc5064101f61cf09991b77e34b83e15ef35..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_01.py b/src/legacy/handler_01.py
+deleted file mode 100644
+index 103b88e7cd95d42acb544ea5c3196fea655c781c..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_02.py b/src/legacy/handler_02.py
+deleted file mode 100644
+index eed0f2924c16411a874f63d2a0388f03ab6fe5aa..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_03.py b/src/legacy/handler_03.py
+deleted file mode 100644
+index aa3023edda19eafa89d9857cfb8aef60f5a8e14f..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_04.py b/src/legacy/handler_04.py
+deleted file mode 100644
+index 773689e4bc0197b3f6894f858edc9ff59e63b55d..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_05.py b/src/legacy/handler_05.py
+deleted file mode 100644
+index 8b6887c6a1719a8e33d72181966dca5bc7c3710e..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_06.py b/src/legacy/handler_06.py
+deleted file mode 100644
+index c65ec83d70d4275ff7436870d3e3b6e43cd28038..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_07.py b/src/legacy/handler_07.py
+deleted file mode 100644
+index 592866b26acebb3af4aad8cc3041cd18cfaa34fe..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_08.py b/src/legacy/handler_08.py
+deleted file mode 100644
+index 9333f79e033f1f5e9b808f20297353e0d3f8cd6e..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_09.py b/src/legacy/handler_09.py
+deleted file mode 100644
+index cdae8708820ff3f98c2fc496b6f610caf24f62d2..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_10.py b/src/legacy/handler_10.py
+deleted file mode 100644
+index c3cf0ff6ab193bc852e64a136babd7e75e84c106..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_11.py b/src/legacy/handler_11.py
+deleted file mode 100644
+index 933c2b9018b6483f72e3abf7f8266bb8ad9d7832..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_12.py b/src/legacy/handler_12.py
+deleted file mode 100644
+index 47fd6ec77d082110db3ccd4481ffb1d93341ccf1..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_13.py b/src/legacy/handler_13.py
+deleted file mode 100644
+index 3934b4d0810403c982b03f43c9f153b927bde7cc..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_14.py b/src/legacy/handler_14.py
+deleted file mode 100644
+index f92fdfaa6a025d4604c8ce499d7ea229421283d5..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_15.py b/src/legacy/handler_15.py
+deleted file mode 100644
+index cd7d13934b4f6cfdf9ce9b4a177e6bdc1ce9de05..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_16.py b/src/legacy/handler_16.py
+deleted file mode 100644
+index 75e591c02497d1a94397c0f8c8aab5832914ffb4..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_17.py b/src/legacy/handler_17.py
+deleted file mode 100644
+index 37317443503fabc623081ea8adaed6662f2ba4c3..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_18.py b/src/legacy/handler_18.py
+deleted file mode 100644
+index f8965e311235d7f76534139b394467dab234325f..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_19.py b/src/legacy/handler_19.py
+deleted file mode 100644
+index e1748601d507fc19d018cfb7d3688fe93a78bb82..0000000000000000000000000000000000000000
+diff --git a/src/legacy/handler_20.py b/src/legacy/handler_20.py
+deleted file mode 100644
+index 3024189be2130c3d6d53403c637e0ad0f7b5c58b..0000000000000000000000000000000000000000

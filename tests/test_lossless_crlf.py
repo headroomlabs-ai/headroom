@@ -244,6 +244,31 @@ def test_binary_only_diff_passes_the_router_whole(ending: Callable[[str], str]) 
 
 
 @pytest.mark.parametrize("ending", [_lf, _crlf])
+def test_irreversible_delete_diff_passes_the_router_whole(
+    ending: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real ``git diff --cached --irreversible-delete --full-index`` of 21 nonempty
+    # files: 63 lines, no hunks. Each index line holds the only ID of a deleted
+    # file, so no fold shrinks it, and the diff compressor would drop every ID
+    # and the 21st file.
+    diff = _fixture("git_diff_irreversible_delete.patch", ending)
+    lines = diff.splitlines()
+    paths = [line.split(" b/")[1] for line in lines if line.startswith("diff --git ")]
+    ids = [line[6:46] for line in lines if line.startswith("index ")]
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False, ccr_inject_marker=False))
+
+    assert (len(lines), len(set(paths)), len(set(ids))) == (63, 21, 21)
+    assert compact_lossless(diff, "diff") == diff
+    out = router.compress(diff).compressed
+    assert [p for p in paths if p not in out] == [] and [i for i in ids if i not in out] == []
+    assert out == diff
+    # A diff with text hunks still goes to the diff compressor when nothing folds.
+    monkeypatch.setenv("HEADROOM_LOSSLESS_COMPACTION", "0")
+    hunks = ending(_diff())
+    assert router.compress(hunks).compressed != hunks
+
+
+@pytest.mark.parametrize("ending", [_lf, _crlf])
 def test_short_binary_diff_keeps_its_long_paths(ending: Callable[[str], str]) -> None:
     # Real ``git diff --full-index`` of three binary assets at 191-character paths:
     # nine lines, under the diff compressor's floor, six of them long enough for
