@@ -3830,6 +3830,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         app.state.periodic_toin_stats_task = None
         app.state.periodic_malloc_trim_task = None
         app.state.orphan_watchdog_task = None
+        app.state.upstream_refresh_task = None
 
         try:
             try:
@@ -3905,6 +3906,18 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                         timeout,
                         exc,
                     )
+
+            # A /health-triggered upstream probe still in flight uses
+            # proxy.http_client; stop it before proxy.shutdown() closes it.
+            upstream_refresh_task = app.state.upstream_refresh_task
+            if upstream_refresh_task is not None:
+                upstream_refresh_task.cancel()
+                await _timed(
+                    asyncio.gather(upstream_refresh_task, return_exceptions=True),
+                    label="upstream_refresh.stop",
+                    timeout=3.0,
+                )
+                app.state.upstream_refresh_task = None
 
             periodic_toin_stats_task = app.state.periodic_toin_stats_task
             if periodic_toin_stats_task is not None:
@@ -4142,9 +4155,14 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             ),
             "upstream": _component_health(
                 enabled=os.environ.get("HEADROOM_SKIP_UPSTREAM_CHECK", "").strip() != "1",
-                ready=bool(_upstream_check_cache["ok"]),
+                ready=bool(_upstream_check_cache["checked"] and _upstream_check_cache["ok"]),
+                checked=bool(_upstream_check_cache["checked"]),
                 url=_upstream_check_cache["url"],
-                error=_upstream_check_cache["error"],
+                error=(
+                    _upstream_check_cache["error"]
+                    if _upstream_check_cache["checked"]
+                    else "upstream not checked yet"
+                ),
             ),
             "kompress": _component_health(
                 enabled=kompress_enabled,
@@ -4402,8 +4420,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # ---------------------------------------------------------------------------
 
     _UPSTREAM_CHECK_TTL = 30.0  # seconds
+    # ``checked`` stays False until a probe has produced a result, so a
+    # ``/health`` served before the first probe (which ``/health`` no longer
+    # awaits) reports the upstream as pending rather than as reachable.
     _upstream_check_cache: dict[str, Any] = {
         "expires_at": 0.0,
+        "checked": False,
         "ok": True,
         "error": None,
         "url": None,
@@ -4429,6 +4451,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # Opt-out: treat upstream as always reachable.
             _upstream_check_cache["ok"] = True
             _upstream_check_cache["error"] = None
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
             return
 
@@ -4449,6 +4472,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             _upstream_check_cache["error"] = (
                 f"upstream check did not finish within {READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS:g}s"
             )
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     async def _probe_upstream_locked() -> None:
@@ -4462,6 +4486,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             if client is None:
                 _upstream_check_cache["ok"] = False
                 _upstream_check_cache["error"] = "proxy client not initialised"
+                _upstream_check_cache["checked"] = True
                 _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
                 return
             probe_token = _in_readiness_probe.set(True)
@@ -4476,7 +4501,35 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _upstream_check_cache["error"] = type(exc).__name__
             finally:
                 _in_readiness_probe.reset(probe_token)
+            _upstream_check_cache["checked"] = True
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
+
+    def _log_upstream_refresh_failure(task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("event=upstream_refresh_failed exc=%r", exc)
+
+    def _refresh_upstream_in_background() -> None:
+        """Refresh a stale upstream check without making the caller wait.
+
+        ``headroom wrap`` identifies a running proxy by its ``/health`` body
+        under a short client timeout. Awaiting the upstream probe there (up to
+        ``READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS``) on a slow network made a
+        live proxy look like a foreign service, so wrap started a second one.
+
+        The task is kept on ``app.state`` so lifespan shutdown can cancel and
+        await it before the HTTP client it uses is closed.
+        """
+        if time.monotonic() < _upstream_check_cache["expires_at"]:
+            return
+        task = getattr(app.state, "upstream_refresh_task", None)
+        if task is not None and not task.done():
+            return
+        task = asyncio.create_task(_check_upstream())
+        task.add_done_callback(_log_upstream_refresh_failure)
+        app.state.upstream_refresh_task = task
 
     # CORS: scoped to localhost by default. The old wildcard origin combined
     # with allow_credentials=True let any web page the user had open read the
@@ -4861,7 +4914,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health(request: Request):
-        await _check_upstream()
+        # Report the last upstream result; never block /health on the probe.
+        _refresh_upstream_in_background()
         # /health echoes upstream API URLs + backend config (the `config`
         # block). That is operational detail an external scanner should not
         # see, so include it only for loopback callers; network callers get the
