@@ -627,13 +627,30 @@ class TestShellLoopsInSeparateDirectories:
         apply_loop_weighting([rec], loops)
         assert rec.estimated_tokens_saved == max(named.wasted_tokens, npm.wasted_tokens)
 
+    @COSTS
+    def test_commands_differing_past_the_digest_cut_stay_apart(self, named_size, other_size):
+        # Integers shrink the signatures below the cut, so they keep the
+        # targets, while both digest samples cut before them and read alike.
+        stem = "grep -e foo " + "1234567890 " * 12
+        loops = self._loops_by_command(
+            (stem + "apps/api", "/repo/api", named_size),
+            (stem + "apps/web", "/repo/web", other_size),
+        )
+        assert len({lp.sample_input for lp in loops}) == 1
+        rec = self._rec(
+            f"Run `{stem}apps/api` only once in /repo/api and `{stem}apps/web` only once."
+        )
+        apply_loop_weighting([rec], loops)
+        assert rec.estimated_tokens_saved == max(lp.wasted_tokens for lp in loops)
+
     @pytest.mark.parametrize(
         ("command", "prefix", "quoted"),
         [
             ("rsync -a build dist", "rsync -a", "rsync -a dist build"),
             ("grep -e foo -i file", "grep", "grep -i foo -e file"),
+            ("git diff -- main", "git diff", "git diff main --"),
         ],
-        ids=["operands-swapped", "flag-values-swapped"],
+        ids=["operands-swapped", "flag-values-swapped", "end-of-options-moved"],
     )
     def test_reordering_that_changes_meaning_is_another_command(self, command, prefix, quoted):
         # The quote copies the other way, or searches for another pattern; only

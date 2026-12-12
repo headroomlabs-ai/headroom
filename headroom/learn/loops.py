@@ -417,11 +417,13 @@ def _reorders(quoted: str, command: str) -> bool:
     flag's value cannot be told from an operand, so ``grep -e foo -i file``
     is not ``grep -i foo -e file``, nor is ``cp a b`` the same as ``cp b a``.
     The run must also end one of the two, since a flag that ends a command
-    takes no value: ``grep -e error logs`` is not ``grep error -e logs``."""
+    takes no value: ``grep -e error logs`` is not ``grep error -e logs``.
+    A ``--`` never moves, as it makes the words after it operands: in
+    ``git diff -- main`` ``main`` is a path, in ``git diff main --`` a branch."""
 
     def parts(words: list[str]) -> tuple[list[str], list[str], bool] | None:
         at = [i for i, w in enumerate(words) if w.startswith("-")]
-        if not at or at[-1] - at[0] + 1 != len(at):
+        if not at or at[-1] - at[0] + 1 != len(at) or "--" in words:
             return None
         flags = [words[i] for i in at]
         return [w for w in words if not w.startswith("-")], flags, at[-1] == len(words) - 1
@@ -473,10 +475,14 @@ def _complete_signatures(
                 end = "" if cut else _COMMAND_END
                 pattern = rf"(?<![\w-]){re.escape(needle)}{end}"
                 found = [m.span() for m in re.finditer(pattern, canonical)]
+                # A cut form is shared by commands that differ past the cut,
+                # so only a whole command ties a quote to its loop.
                 for members, (_, span_text, at) in zip(quoted, quotes, strict=True):
-                    if span_text.startswith(needle) if cut else span_text == needle:
+                    if cut:
+                        continue
+                    if span_text == needle:
                         members.add(lp.signature)
-                    elif not cut and _reorders(span_text, needle):
+                    elif _reorders(span_text, needle):
                         members.add(lp.signature)
                         found.append(at)
                 spans.setdefault(lp.signature, []).extend(found)
