@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import random
 import threading
+from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -424,10 +425,11 @@ class _Conversation:
     endpoint: str = ""
     system_digest: int = 0
     tools_digest: int = 0
-    # (message count, digest) of the history each recent turn carried, newest
-    # last. More than one, because conversations that open with the same
-    # prompt (parallel subagents) share a key and each has its own history.
-    tails: list[tuple[int, int]] = field(default_factory=list)
+    # The history digests each recent turn carried, newest last. More than
+    # one, because conversations that open with the same prompt (parallel
+    # subagents) share a key and each has its own history. Whole, so a turn
+    # that completes late can tell whether a newer one already extended it.
+    tails: list[array[int]] = field(default_factory=list)
 
 
 # Conversation key -> state, least recently used first.
@@ -493,8 +495,8 @@ def _cold_event(state: _Conversation, observation: TurnObservation) -> str:
     return "history_rewritten" if _history_rewritten(state, observation) else "none"
 
 
-def _history_tail(observation: TurnObservation) -> tuple[int, int] | None:
-    """(message count, digest) of the history the next turn must start with.
+def _history_tail(observation: TurnObservation) -> array[int]:
+    """The digests of the history the next turn must start with.
 
     A trailing assistant message is left out: it is a prefill, which the next
     request replaces with the reply it began.
@@ -502,12 +504,16 @@ def _history_tail(observation: TurnObservation) -> tuple[int, int] | None:
     count = len(observation.history)
     if observation.assistant_index is not None and observation.assistant_index == count - 1:
         count -= 1
-    return (count, observation.history[count - 1]) if count > 0 else None
+    return array("Q", observation.history[:count])
 
 
-def _extends(observation: TurnObservation, tail: tuple[int, int]) -> bool:
-    count, digest = tail
-    return len(observation.history) >= count and observation.history[count - 1] == digest
+def _starts_with(history: Sequence[int], tail: Sequence[int]) -> bool:
+    count = len(tail)
+    return len(history) >= count and history[count - 1] == tail[-1]
+
+
+def _extends(observation: TurnObservation, tail: Sequence[int]) -> bool:
+    return _starts_with(observation.history, tail)
 
 
 def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bool:
@@ -521,11 +527,16 @@ def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bo
     return not any(_extends(observation, tail) for tail in state.tails)
 
 
-def _remember_history(state: _Conversation, observation: TurnObservation) -> None:
-    """Replace the history this turn extends with its own, or add a branch."""
+def _remember_history(state: _Conversation, observation: TurnObservation, newest: bool) -> None:
+    """Replace the history this turn extends with its own, or add a branch.
+
+    A turn whose refresh is not the `newest` completed after a later one:
+    when that one already carried this turn's history and more, the next turn
+    continues from it, so this history is not remembered again.
+    """
     state.tails = [tail for tail in state.tails if not _extends(observation, tail)]
     tail = _history_tail(observation)
-    if tail is not None:
+    if tail and (newest or not any(_starts_with(kept, tail) for kept in state.tails)):
         state.tails.append(tail)
     del state.tails[:-MAX_BRANCHES]
 
@@ -835,7 +846,8 @@ def fold_turn(
         # finishes last may have refreshed the cache before one that did not,
         # and then neither the clock nor what was sent is the newest, nor
         # whether that is known.
-        if arrived + waited >= state.last_seen:
+        newest = arrived + waited >= state.last_seen
+        if newest:
             state.last_seen = arrived + waited
             state.model, state.endpoint = observation.model, observation.endpoint
             state.system_digest, state.tools_digest = (
@@ -843,7 +855,7 @@ def fold_turn(
                 observation.tools_digest,
             )
             state.described = True
-        _remember_history(state, observation)
+        _remember_history(state, observation, newest)
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):
