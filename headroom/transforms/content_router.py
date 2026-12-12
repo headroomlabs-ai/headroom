@@ -3263,6 +3263,11 @@ class _PerRequestRuntimeState:
     kompress_probe_lock: Any = field(default_factory=threading.RLock, repr=False, compare=False)
 
 
+# Returned by ``ContentRouter._take_kompress_probe_turn`` when this request
+# already found the Kompress execution slot busy (#5105).
+_KOMPRESS_SLOT_BUSY = object()
+
+
 # Monotonic counter so each ContentRouter instance gets a uniquely named
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
@@ -5727,6 +5732,42 @@ class ContentRouter(Transform):
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
 
+    @staticmethod
+    def _take_kompress_probe_turn(state: _PerRequestRuntimeState, compressor: Any) -> Any:
+        """Coordinate this request's first wait for the Kompress execution slot (#5105).
+
+        Called at the ready-compressor call site, right before
+        ``compressor.compress``, so it covers every call that can reach the
+        slot, including one whose model finished warming up after an earlier
+        readiness check. Until the request knows whether the slot is free,
+        Pass 2's parallel workers take turns: one makes the timed slot wait
+        and the rest see its outcome instead of starting their own waits.
+
+        Returns ``_KOMPRESS_SLOT_BUSY`` when the slot is known busy (pass the
+        block through), the held ``kompress_probe_lock`` when this call is the
+        probe (the caller releases it once the result is recorded), or None
+        to run the call without the lock.
+        """
+        if state.kompress_saturated:
+            return _KOMPRESS_SLOT_BUSY
+        if (
+            not state.ml_budget_active
+            or state.kompress_slot_confirmed
+            or not getattr(compressor, "uses_execution_slot", False)
+        ):
+            return None
+        lock = state.kompress_probe_lock
+        lock.acquire()
+        if state.kompress_saturated:
+            lock.release()
+            return _KOMPRESS_SLOT_BUSY
+        if state.kompress_slot_confirmed:
+            # A sibling's probe found the slot free while this one waited its
+            # turn: run concurrently with the rest.
+            lock.release()
+            return None
+        return lock
+
     def _try_ml_compressor(
         self,
         content: str,
@@ -5751,40 +5792,6 @@ class ContentRouter(Transform):
         Returns:
             Tuple of (compressed, token_count).
         """
-        state = self._runtime_state_var.get()
-        if (
-            not state.ml_budget_active
-            or state.kompress_slot_confirmed
-            or state.kompress_saturated
-            or not self.config.enable_kompress
-            or getattr(self, "_runtime_skip_kompress", False)
-        ):
-            return self._try_ml_compressor_once(content, context, question, target_ratio)
-        compressor = self._get_kompress()
-        if (
-            not compressor
-            or not getattr(compressor, "uses_execution_slot", False)
-            or not compressor.is_ready()
-        ):
-            return self._try_ml_compressor_once(content, context, question, target_ratio)
-        # #5105: until this request knows whether the execution slot is free,
-        # let one worker at a time find out. A parallel sibling that arrived
-        # meanwhile waits here rather than inside its own slot wait, then sees
-        # the outcome: a busy slot passes it straight through, a free one
-        # releases it to run concurrently with the rest.
-        with state.kompress_probe_lock:
-            if not (state.kompress_slot_confirmed or state.kompress_saturated):
-                return self._try_ml_compressor_once(content, context, question, target_ratio)
-        return self._try_ml_compressor_once(content, context, question, target_ratio)
-
-    def _try_ml_compressor_once(
-        self,
-        content: str,
-        context: str,
-        question: str | None = None,
-        target_ratio: float | None = None,
-    ) -> tuple[str, int]:
-        """Body of :meth:`_try_ml_compressor`, without the per-request slot probe."""
         # Kompress is a prose model: dropping a span around ``},{`` can remove
         # an entire JSON record while leaving the remaining document valid
         # (#3673). This boundary sees the final Kompress input, which may be a
@@ -5958,7 +5965,9 @@ class ContentRouter(Transform):
                             "pre-download: headroom-ai[ml] + first-run warmup."
                         )
                         self._kompress_warned = True
-                elif _ml_state.kompress_saturated:
+                elif (
+                    _probe_lock := self._take_kompress_probe_turn(_ml_state, compressor)
+                ) is _KOMPRESS_SLOT_BUSY:
                     # An earlier block of this request already found the
                     # execution slot busy; pass this one through now instead
                     # of waiting for the same slot again (#5105).
@@ -6046,6 +6055,9 @@ class ContentRouter(Transform):
                         compressed_tokens = result.compressed_tokens
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
+                    finally:
+                        if _probe_lock is not None:
+                            _probe_lock.release()
 
         if compressed is None:
             return content, _estimate_tokens(content)
