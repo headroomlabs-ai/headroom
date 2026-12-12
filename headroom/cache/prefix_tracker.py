@@ -83,7 +83,9 @@ _PREFIX_STATE_MAX_TRACKERS = 256
 _PREFIX_STATE_MAX_BYTES = 64 * 1024 * 1024
 # Any CCR reference in saved messages: ``hash=<hex>`` markers (Retrieve
 # more/original, compressed-item counts) and SmartCrusher's ``<<ccr:<hex>``.
-_CCR_HASH_RE = re.compile(r"(?:hash=|<<ccr:)([0-9a-f]{12,24})")
+# Keep the whole reference: explicit producer hashes can exceed the store's
+# default 24 hex characters, and exporting a prefix loses the real original.
+_CCR_HASH_RE = re.compile(r"(?:hash=|<<ccr:)([0-9a-f]{12,64})(?![0-9a-f])")
 
 
 def prefix_state_file() -> str | None:
@@ -1244,6 +1246,11 @@ class PrefixCacheTracker:
         self._last_activity: float = time.time()
         self._last_original_messages: list[dict[str, Any]] = []
         self._last_forwarded_messages: list[dict[str, Any]] = []
+        # Identity of this conversation lineage for savings accounting (see
+        # ``headroom.proxy.conversation_savings``). Random per tracker, so a
+        # restored or re-created tracker counts its transcript once more
+        # rather than aliasing another conversation.
+        self.savings_key: str = os.urandom(8).hex()
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads
