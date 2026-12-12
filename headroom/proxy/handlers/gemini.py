@@ -502,6 +502,9 @@ class GeminiHandlerMixin:
         if not isinstance(contents, list):
             # Malformed contents: nothing to compress, so forward the body as-is
             contents = []
+        from headroom.telemetry.session import record_images
+
+        record_images(contents, request_id)
 
         headers = dict(request.headers.items())
         headers.pop("host", None)
@@ -1337,6 +1340,9 @@ class GeminiHandlerMixin:
 
         model = body.get("model", "unknown")
         contents = request_payload.get("contents", [])
+        from headroom.telemetry.session import record_images
+
+        record_images(contents, request_id)
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)

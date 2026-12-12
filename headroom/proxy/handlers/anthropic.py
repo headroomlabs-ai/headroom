@@ -1615,6 +1615,11 @@ class AnthropicHandlerMixin:
                         },
                     },
                 )
+            # Before the soft-limit passthrough: the biggest bodies are the
+            # image-heavy ones, and every provider handler counts them.
+            from headroom.telemetry.session import record_images
+
+            record_images(body.get("messages") if isinstance(body, dict) else None, request_id)
             if len(original_body_bytes) > COMPRESSION_BODY_MAX_BYTES:
                 logger.info(
                     "[%s] event=compression_passthrough reason=request_body_soft_limit "
@@ -2346,6 +2351,7 @@ class AnthropicHandlerMixin:
             # MemoryDecision. The cache_mode check stays inline because it's
             # Anthropic-specific (sites in openai.py / gemini.py don't have it).
             from headroom.proxy.image_compression_decision import ImageCompressionDecision
+            from headroom.telemetry.session import record_image_compression
 
             _image_decision = ImageCompressionDecision.decide(
                 headers=request.headers, config=self.config, messages=messages
@@ -2365,6 +2371,7 @@ class AnthropicHandlerMixin:
                         )
                         if image_result is not None:
                             body_mutation_tracker.mark_mutated("image_compression")
+                            record_image_compression(image_result["technique"], request_id)
                             logger.info(
                                 f"Image compression: {image_result['technique']} "
                                 f"({image_result['savings_percent']:.0f}% saved, "
