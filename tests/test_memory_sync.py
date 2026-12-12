@@ -24,6 +24,7 @@ import pytest
 
 from headroom.memory.sync import (
     _build_sync_backend,
+    _db_fingerprint,
     _save_sync_state,
     sync,
     sync_export,
@@ -124,6 +125,20 @@ class TestSyncImport:
             fm_lines.append(f"{k}: {v}")
         fm_lines.append("---")
         (memory_dir / f"{slug}.md").write_text("\n".join(fm_lines) + f"\n\n{content}\n")
+
+    @pytest.mark.asyncio
+    async def test_codex_comparison_does_not_hide_a_distinct_claude_note(
+        self, backend, claude_dir, tmp_path
+    ):
+        codex = CodexAdapter(tmp_path / "AGENTS.md")
+        note = "Deployment checklist  \nKeep the green pool ready."
+        await codex.write_memories([{"content": note}])
+        assert await sync_import(backend, codex, "tcms") == 1
+
+        plain = note.replace("  \n", "\n")
+        self._write_claude_memory(claude_dir, "Checklist", plain)
+        assert await sync_import(backend, ClaudeCodeAdapter(claude_dir), "tcms") == 1
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [note, plain]
 
     @pytest.mark.asyncio
     async def test_import_claude_files_to_db(self, backend, claude_dir):
@@ -653,6 +668,189 @@ class TestCodexAdapter:
         adapter = CodexAdapter(agents_md)
         mems = await adapter.read_memories()
         assert mems == []
+
+    @pytest.mark.asyncio
+    async def test_multiline_facts_with_the_same_first_line_round_trip(self, agents_md):
+        agents_md.write_text(
+            "# Existing instructions\n\n"
+            "<!-- headroom:memory:start -->\n"
+            "## Headroom Shared Memory\n\n"
+            "- Legacy one-line fact\n"
+            "<!-- headroom:memory:end -->\n",
+            encoding="utf-8",
+        )
+        adapter = CodexAdapter(agents_md)
+        first = "Deployment checklist\nUse the blue pool.\n\n- Verify the health endpoint."
+        second = "Deployment checklist\nKeep the green pool ready for rollback."
+        assert await adapter.write_memories([{"content": first}, {"content": second}]) == 2
+        assert [m.content for m in await adapter.read_memories()] == [
+            "Legacy one-line fact",
+            first,
+            second,
+        ]
+        assert await adapter.write_memories([{"content": first}]) == 0
+        assert agents_md.read_text(encoding="utf-8").startswith("# Existing instructions\n")
+
+    @pytest.mark.asyncio
+    async def test_sync_deduplicates_a_note_after_trimming_line_ends(self, agents_md, tmp_path):
+        backend = FakeBackend()
+        note = "Deployment checklist  \nUse the blue pool.\t\n\n  Keep the rollback steps."
+        backend.add_memory(note)
+        adapter = CodexAdapter(agents_md)
+        state = tmp_path / "state.json"
+        assert (await sync(backend, adapter, "tcms", state)).exported == 1
+        assert [m.content for m in await adapter.read_memories()] == [note]
+
+        before = adapter.fingerprint()
+        cleaned = "\n".join(line.rstrip(" \t") for line in agents_md.read_text().split("\n"))
+        agents_md.write_text(cleaned, encoding="utf-8", newline="\n")
+        assert adapter.fingerprint() != before
+
+        result = await sync(backend, adapter, "tcms", state)
+        assert (result.imported, result.exported) == (0, 0)
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [note]
+        assert agents_md.read_text(encoding="utf-8") == cleaned
+
+    @pytest.mark.asyncio
+    async def test_write_deduplicates_line_end_variants_without_rewriting_the_note(self, agents_md):
+        adapter = CodexAdapter(agents_md)
+        note = "Deployment checklist  \nUse the blue pool."
+        trimmed = "Deployment checklist\nUse the blue pool."
+
+        assert await adapter.write_memories([{"content": note}, {"content": trimmed}]) == 1
+        assert [m.content for m in await adapter.read_memories()] == [note]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    async def test_sync_keeps_blank_lines_after_editor_save(self, agents_md, tmp_path, newline):
+        backend = FakeBackend()
+        note = newline.join(["Deployment checklist", "", "Keep the green pool ready."])
+        backend.add_memory(note)
+        adapter = CodexAdapter(agents_md)
+        state = tmp_path / "state.json"
+        assert (await sync(backend, adapter, "tcms", state)).exported == 1
+
+        text = agents_md.read_text(encoding="utf-8")
+        agents_md.write_text(
+            "\n".join(line.rstrip() for line in text.split("\n")),
+            encoding="utf-8",
+            newline="\n",
+        )
+        result = await sync(backend, adapter, "tcms", state)
+        assert (result.imported, result.exported) == (0, 0)
+        assert len(await backend.get_user_memories("tcms")) == 1
+        assert (await adapter.read_memories())[0].content == note.replace("\r\n", "\n")
+
+    @pytest.mark.asyncio
+    async def test_edited_import_respects_original_codex_hash(self, agents_md, tmp_path):
+        adapter = CodexAdapter(agents_md)
+        backend = FakeBackend()
+        state = tmp_path / "state.json"
+        note = "Deployment checklist  \nKeep the green pool ready."
+        await adapter.write_memories([{"content": note}])
+        assert (await sync(backend, adapter, "tcms", state)).imported == 1
+        (original,) = await backend.get_user_memories("tcms")
+
+        # The current version retains the original import's lineage metadata.
+        updated = FakeBackend()
+        corrected = updated.add_memory("Corrected checklist", metadata=original.metadata)
+        assert (await sync(updated, adapter, "tcms", state)).imported == 0
+        assert await updated.get_user_memories("tcms") == [corrected]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case", ["ordinary", "edited", "variant", "addition", "force", "switch"]
+    )
+    async def test_upgrade_of_abbreviated_note_without_heading_row(self, agents_md, tmp_path, case):
+        class LegacyCodexAdapter(CodexAdapter):
+            async def write_memories(self, memories):
+                # The old writer exported just the first line of each note.
+                bullets = "".join(f"- {mem['content'].splitlines()[0]}\n" for mem in memories)
+                agents_md.write_text(
+                    "<!-- headroom:memory:start -->\n## Headroom Shared Memory\n\n"
+                    f"{bullets}<!-- headroom:memory:end -->\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                return len(memories)
+
+            def fingerprint(self):
+                if not agents_md.exists():
+                    return "empty"
+                data = agents_md.name.encode() + b"\0" + agents_md.read_bytes()
+                return hashlib.sha256(data).hexdigest()[:16]
+
+        backend = FakeBackend()
+        note = "Deployment checklist\nKeep the green pool ready."
+        heading = note.splitlines()[0]
+        backend.add_memory(heading if case == "switch" else note)
+        if case == "variant":
+            backend.add_memory(note.replace("\n", "  \n"))
+        state = tmp_path / "state.json"
+        first = await sync(backend, LegacyCodexAdapter(agents_md), "tcms", state)
+        assert (first.imported, first.exported) == (0, 2 if case == "variant" else 1)
+        expected = [note]
+        if case == "switch":
+            backend = FakeBackend()
+            backend.add_memory(note)
+            expected.append(heading)
+        if case == "addition":
+            backend.add_memory("Independent note")
+            expected.append("Independent note")
+        if case == "edited":
+            expected.append("New standalone note")
+            text = agents_md.read_text(encoding="utf-8")
+            agents_md.write_text(
+                text.replace("- Deployment checklist", "- New standalone note"),
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        adapter = CodexAdapter(agents_md)
+        upgraded = await sync(backend, adapter, "tcms", state, force=case == "force")
+        assert upgraded.imported == int(case in {"edited", "switch"})
+        assert upgraded.exported == (2 if case == "addition" else 1)
+        stored = expected + [note.replace("\n", "  \n")] if case == "variant" else expected
+        assert [m.content for m in await backend.get_user_memories("tcms")] == stored
+        assert sorted(m.content for m in await adapter.read_memories()) == sorted(expected)
+        snapshot = agents_md.read_bytes()
+        again = await sync(backend, adapter, "tcms", state)
+        assert (again.imported, again.exported) == (0, 0)
+        assert agents_md.read_bytes() == snapshot
+
+    @pytest.mark.asyncio
+    async def test_ordinary_sync_rechecks_state_written_by_legacy_renderer(
+        self, agents_md, tmp_path
+    ):
+        backend = FakeBackend()
+        heading = "Deployment checklist"
+        full = f"{heading}\nKeep the green pool ready."
+        backend.add_memory(full)
+        backend.add_memory(heading)
+        agents_md.write_text(
+            "<!-- headroom:memory:start -->\n"
+            "## Headroom Shared Memory\n\n"
+            f"- {heading}\n"
+            "<!-- headroom:memory:end -->\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        old_fingerprint = hashlib.sha256(
+            agents_md.name.encode() + b"\0" + agents_md.read_bytes()
+        ).hexdigest()[:16]
+        state = tmp_path / "state.json"
+        _save_sync_state(
+            state,
+            {
+                "codex:tcms": {
+                    "agent_fingerprint": old_fingerprint,
+                    "db_fingerprint": _db_fingerprint(await backend.get_user_memories("tcms")),
+                }
+            },
+        )
+        result = await sync(backend, CodexAdapter(agents_md), "tcms", state)
+        assert (result.imported, result.exported) == (0, 1)
+        assert full in [m.content for m in await CodexAdapter(agents_md).read_memories()]
 
     @pytest.mark.asyncio
     async def test_read_nonexistent_file(self, tmp_path):

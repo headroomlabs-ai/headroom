@@ -84,6 +84,16 @@ class AgentMemoryAdapter(ABC):
 
     agent_name: str = "unknown"
 
+    def memory_content_hash(self, content: str) -> str:
+        """Hash a note as this adapter represents it on disk."""
+        return hashlib.sha256(content.encode()).hexdigest()[:16]
+
+    def upgrade_snapshot(
+        self, previous_fingerprint: str, previous_db: str, memories: list[Any]
+    ) -> int:
+        """Restore notes from an unchanged legacy file before import. Return the export count."""
+        return 0
+
     @abstractmethod
     async def read_memories(self) -> list[AgentMemory]:
         """Read memories from the agent's native format.
@@ -197,26 +207,21 @@ async def sync(
     result = SyncResult()
 
     # --- Fast no-op check ---
-    if not force:
-        state = _load_sync_state(state_path)
-        adapter_key = f"{adapter.agent_name}:{user_id}"
-        prev = state.get(adapter_key, {})
-
-        current_agent_fp = adapter.fingerprint()
-        all_memories = await backend.get_user_memories(user_id, limit=None)
-        current_db_fp = _db_fingerprint(all_memories)
-
-        if (
-            prev.get("agent_fingerprint") == current_agent_fp
-            and prev.get("db_fingerprint") == current_db_fp
-        ):
+    adapter_key = f"{adapter.agent_name}:{user_id}"
+    prev = _load_sync_state(state_path).get(adapter_key, {})
+    previous = prev.get("agent_fingerprint")
+    all_memories = await backend.get_user_memories(user_id, limit=None)
+    if not force and previous == adapter.fingerprint():
+        if prev.get("db_fingerprint") == _db_fingerprint(all_memories):
             result.duration_ms = (time.monotonic() - start) * 1000
             logger.info(
                 f"Sync [{adapter.agent_name}]: no-op — nothing changed ({result.duration_ms:.1f}ms)"
             )
             return result
-    else:
-        all_memories = await backend.get_user_memories(user_id, limit=None)
+    elif previous and prev.get("db_fingerprint"):
+        # The adapter verifies the legacy file itself. New DB rows and --force
+        # must not turn an old writer's abbreviation into an imported note.
+        result.exported = adapter.upgrade_snapshot(previous, prev["db_fingerprint"], all_memories)
 
     # --- Phase 1: Import (agent files → DB) ---
     result.imported = await sync_import(backend, adapter, user_id, all_memories)
@@ -225,11 +230,10 @@ async def sync(
     # Re-fetch if imports happened (new entries)
     if result.imported > 0:
         all_memories = await backend.get_user_memories(user_id, limit=None)
-    result.exported = await sync_export(backend, adapter, user_id, all_memories)
+    result.exported += await sync_export(backend, adapter, user_id, all_memories)
 
     # --- Update sync state ---
     state = _load_sync_state(state_path)
-    adapter_key = f"{adapter.agent_name}:{user_id}"
     state[adapter_key] = {
         "agent_fingerprint": adapter.fingerprint(),
         "db_fingerprint": _db_fingerprint(all_memories),
@@ -268,11 +272,13 @@ async def sync_import(
         if h:
             existing_hashes.add(h)
         # Also hash the content directly for safety
-        existing_hashes.add(hashlib.sha256(mem.content.encode()).hexdigest()[:16])
+        existing_hashes.add(adapter.memory_content_hash(mem.content))
 
     imported = 0
     for am in agent_memories:
-        if am.content_hash in existing_hashes:
+        # Keep adapter-specific comparisons out of the shared DB's content hash.
+        comparison_hash = adapter.memory_content_hash(am.content)
+        if am.content_hash in existing_hashes or comparison_hash in existing_hashes:
             continue
 
         # Save to DB with lineage metadata
@@ -289,7 +295,7 @@ async def sync_import(
                 **am.metadata,
             },
         )
-        existing_hashes.add(am.content_hash)
+        existing_hashes.add(comparison_hash)
         imported += 1
 
     if imported:
@@ -312,12 +318,12 @@ async def sync_export(
 
     # Read what the agent already has (to avoid re-exporting)
     agent_memories = await adapter.read_memories()
-    agent_hashes: set[str] = {am.content_hash for am in agent_memories}
+    agent_hashes = {adapter.memory_content_hash(am.content) for am in agent_memories}
 
     # Find memories to export (not already in agent, not imported FROM this agent)
     to_export: list[dict[str, Any]] = []
     for mem in existing_memories:
-        content_hash = hashlib.sha256(mem.content.encode()).hexdigest()[:16]
+        content_hash = adapter.memory_content_hash(mem.content)
 
         # Skip if agent already has it
         if content_hash in agent_hashes:
