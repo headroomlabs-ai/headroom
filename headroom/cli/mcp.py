@@ -145,7 +145,7 @@ def mcp_uninstall(agents: tuple[str, ...]) -> None:
         headroom mcp uninstall                       # every detected agent
         headroom mcp uninstall --agent antigravity   # Antigravity IDE only
     """
-    from headroom.mcp_registry import get_all_registrars
+    from headroom.mcp_registry import MCPUnregisterError, get_all_registrars
 
     registrars = get_all_registrars()
     if agents:
@@ -156,20 +156,27 @@ def mcp_uninstall(agents: tuple[str, ...]) -> None:
             raise SystemExit(1)
 
     removed = False
+    incomplete = False
 
     for registrar in registrars:
         if not registrar.detect():
             continue
         removed_names: list[str] = []
         for server_name in ("headroom", "codebase-memory-mcp"):
-            if registrar.unregister_server(server_name):
-                removed_names.append(server_name)
+            try:
+                if registrar.unregister_server(server_name):
+                    removed_names.append(server_name)
+            except MCPUnregisterError as exc:
+                click.echo(f"✗ {registrar.display_name}: {exc}", err=True)
+                incomplete = True
         if removed_names:
             click.echo(
                 f"✓ {registrar.display_name}: removed {', '.join(removed_names)} MCP server(s)"
             )
             removed = True
 
+    if incomplete:
+        raise SystemExit(1)
     if not removed:
         click.echo("Headroom MCP is not configured. Nothing to uninstall.")
 

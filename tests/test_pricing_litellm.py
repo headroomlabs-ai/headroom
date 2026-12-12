@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from headroom.pricing import litellm_pricing
 from headroom.pricing.litellm_model_resolution import MODEL_ALIASES
 
@@ -171,3 +173,41 @@ def test_litellm_minimax_preregistration_safety_net(monkeypatch) -> None:
     fake_litellm.model_cost["MiniMax-M3"] = {"customised": True}
     litellm_pricing._register_minimax_pricing()
     assert fake_litellm.model_cost["MiniMax-M3"] == {"customised": True}
+
+
+def test_litellm_minimax_alias_tracks_refreshed_prefixed_price() -> None:
+    """MiniMax-M3 pre-registration must not pin a static snapshot across reloads.
+
+    When LiteLLM refreshes ``model_cost`` with updated ``minimax/MiniMax-M3``
+    pricing and replays runtime registrations, ``get_model_pricing("MiniMax-M3")``
+    must resolve to the refreshed prefixed row rather than a stale bare snapshot.
+    """
+    if not litellm_pricing.LITELLM_AVAILABLE:
+        pytest.skip("litellm not available")
+
+    import litellm.utils as litellm_utils
+
+    reapply = getattr(litellm_utils, "reapply_runtime_model_cost_registrations", None)
+    if not callable(reapply):
+        pytest.skip("litellm version does not expose reapply_runtime_model_cost_registrations")
+
+    original_map = litellm_pricing.litellm.model_cost
+    try:
+        litellm_pricing._register_minimax_pricing()
+
+        refreshed_map = dict(original_map)
+        refreshed_map.pop("MiniMax-M3", None)
+        base_row = dict(refreshed_map.get("minimax/MiniMax-M3", {}))
+        base_row["input_cost_per_token"] = 1.2e-6
+        base_row["output_cost_per_token"] = 4.8e-6
+        refreshed_map["minimax/MiniMax-M3"] = base_row
+
+        litellm_pricing.litellm.model_cost = refreshed_map
+        reapply()
+
+        pricing = litellm_pricing.get_model_pricing("MiniMax-M3")
+        assert pricing is not None
+        assert pricing.input_cost_per_1m == pytest.approx(1.20)
+        assert pricing.output_cost_per_1m == pytest.approx(4.80)
+    finally:
+        litellm_pricing.litellm.model_cost = original_map
