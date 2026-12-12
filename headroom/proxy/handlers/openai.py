@@ -38,6 +38,7 @@ from headroom.proxy.helpers import (
     invalid_request_body_message,
     jitter_delay_ms,
     refuse_if_over_budget,
+    resolve_context_limit,
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
@@ -4401,7 +4402,7 @@ class OpenAIHandlerMixin:
             )
         if _decision.should_compress:
             try:
-                context_limit = self.openai_provider.get_context_limit(model)
+                context_limit = resolve_context_limit(self.openai_provider, model, request.headers)
 
                 # F2.1 c5/5: per-request CompressionPolicy. Hoisted out of
                 # the is_token_mode branch so the else (non-token) branch
