@@ -38,7 +38,7 @@ from .models import (
     SessionEvent,
     ToolCall,
 )
-from .writer import extract_marker_block
+from .writer import extract_marker_block, join_bodies
 
 logger = logging.getLogger(__name__)
 
@@ -1208,26 +1208,34 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
     """One recommendation per target and heading, in first-seen order.
 
     The model sometimes splits a section into two entries with the same
-    heading, which wrote that heading twice into the file. Their bullets are
-    joined under it; evidence and savings add up. Headings that differ in any
-    way (``Environment``, ``environment``) stay separate sections, as the
-    writer matches saved headings exactly.
+    heading, which wrote that heading twice into the file. Their bodies are
+    joined under it (see ``join_bodies``); evidence and savings add up. A body
+    that cannot be joined without changing how the other renders stays a
+    separate entry. Headings that differ in any way (``Environment``,
+    ``environment``) stay separate sections, as the writer matches saved
+    headings exactly.
     """
     merged: dict[tuple[RecommendationTarget, str], Recommendation] = {}
+    unmerged: list[Recommendation] = []
     for rec in recommendations:
         key = (rec.target, rec.section)
         first = merged.get(key)
-        merged[key] = (
-            rec
-            if first is None
-            else replace(
-                first,
-                content=f"{first.content}\n{rec.content}",
-                evidence_count=first.evidence_count + rec.evidence_count,
-                estimated_tokens_saved=first.estimated_tokens_saved + rec.estimated_tokens_saved,
-            )
+        if first is None:
+            merged[key] = rec
+            continue
+        saved = first.estimated_tokens_saved + rec.estimated_tokens_saved
+        # The writer puts a savings line, which is paragraph text, before the body.
+        content = join_bodies(first.content, rec.content, after_paragraph=saved > 0)
+        if content is None:
+            unmerged.append(rec)
+            continue
+        merged[key] = replace(
+            first,
+            content=content,
+            evidence_count=first.evidence_count + rec.evidence_count,
+            estimated_tokens_saved=saved,
         )
-    return list(merged.values())
+    return [*merged.values(), *unmerged]
 
 
 def _as_str(val: object) -> str:

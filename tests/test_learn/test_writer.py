@@ -337,7 +337,23 @@ class TestClaudeCodeWriter:
 
         assert "OLD0" not in content and "- OLD1" in content
         assert content.count("### Environment\n") == 1
-        assert "- NEW2\n- NEW3" in content and "- NEW1" in content
+        assert "- NEW2" in content and "- NEW3" in content and "- NEW1" in content
+
+    @pytest.mark.parametrize(
+        ("first", "headings"),
+        [
+            ("<div>CI notes</div>", 1),  # an HTML block that a blank line ends
+            ("```sh\nmake test", 1),  # an unclosed fence: closed before the next body
+            ("<pre>\nCI notes", 2),  # raw HTML no blank line ends: kept apart
+        ],
+    )
+    def test_bodies_merged_under_one_heading_render_independently(self, tmp_path, first, headings):
+        content = self._write_parsed(
+            _project(tmp_path), "", [("Testing", first), ("Testing", "- Run smoke tests")]
+        )
+
+        assert content.count("### Testing\n") == headings
+        assert "<li>Run smoke tests</li>" in MarkdownIt("commonmark").render(content)
 
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""

@@ -96,6 +96,29 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     return text
 
 
+def join_bodies(first: str, second: str, after_paragraph: bool = False) -> str | None:
+    """Join two bodies written under one heading so each renders as it does alone.
+
+    *first* has its open code fence closed and a blank line follows it, which ends a
+    paragraph, a list and a ``<div>``-style HTML block. Returns None when a block of
+    *first* still runs into *second* (raw HTML such as ``<pre>`` or a comment left
+    open): the bodies then stay apart. A list may continue across the gap, since
+    *second*'s items stay list items. ``after_paragraph`` is as in ``_close_open_fence``.
+    """
+    head = _close_open_fence(first, after_paragraph)
+    joined = f"{head}\n\n{second}"
+    boundary = len(_LINE.findall(head + "\n")) + 1  # the first line of *second*
+    for token in _MARKDOWN.parse(joined + "\n"):
+        if (
+            token.level == 0
+            and token.map is not None
+            and token.map[0] < boundary < token.map[1]
+            and token.type not in ("bullet_list_open", "ordered_list_open")
+        ):
+            return None
+    return joined
+
+
 def _find_managed_block(text: str) -> tuple[int, int] | None:
     """Return the ``(start, end)`` offsets of the managed block, or None.
 
