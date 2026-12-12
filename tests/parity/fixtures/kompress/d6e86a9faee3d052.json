@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. ",
+  "input_sha256": "d6e86a9faee3d0522e800c65b5a3d27d4130b3d4c8e65df908e38ce46a6976c2",
+  "output": {
+    "cache_key": null,
+    "compressed": "committee reviewed quarterly report and concluded revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. committee reviewed quarterly report and concluded revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. committee reviewed quarterly report and concluded revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. committee reviewed quarterly report and concluded revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed.",
+    "compressed_tokens": 104,
+    "compression_ratio": 0.896551724137931,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. The committee reviewed the quarterly report and concluded that revenue grew twelve percent while operating costs declined by four percent year over year across all major regional markets surveyed. ",
+    "original_tokens": 116
+  },
+  "recorded_at": "2026-11-30T22:17:16.488744+00:00",
+  "transform": "kompress"
+}
