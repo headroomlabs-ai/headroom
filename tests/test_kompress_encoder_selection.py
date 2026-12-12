@@ -10,9 +10,15 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
-from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+from huggingface_hub.errors import (
+    EntryNotFoundError,
+    LocalEntryNotFoundError,
+    RepositoryNotFoundError,
+)
 
+from headroom.onnx_runtime import _resolve_revision
 from headroom.transforms import kompress_compressor as kc
 from headroom.transforms.kompress_compressor import (
     KompressCompressor,
@@ -61,10 +67,8 @@ def test_uncached_config_keeps_modernbert_base(monkeypatch):
     )
 
 
-def test_pytorch_loader_builds_the_configured_encoder(monkeypatch, tmp_path):
-    _serve(
-        monkeypatch, tmp_path, {"config.json": {"base_model_name": "answerdotai/ModernBERT-large"}}
-    )
+def _build_encoder(monkeypatch, model_id: str) -> list[str]:
+    """Run the PyTorch loader up to encoder construction; return what it built."""
     built: list[str] = []
 
     class FakeModel:
@@ -75,8 +79,57 @@ def test_pytorch_loader_builds_the_configured_encoder(monkeypatch, tmp_path):
     monkeypatch.setattr(kc, "_kompress_cache", {})
     monkeypatch.setattr(kc, "_get_model_class", lambda: FakeModel)
     with pytest.raises(RuntimeError, match="stop after construction"):
-        kc._load_kompress_pytorch("chopratejas/kompress-v2-large")
-    assert built == ["answerdotai/ModernBERT-large"]
+        kc._load_kompress_pytorch(model_id)
+    return built
+
+
+def test_pytorch_loader_builds_the_configured_encoder(monkeypatch, tmp_path):
+    _serve(
+        monkeypatch, tmp_path, {"config.json": {"base_model_name": "answerdotai/ModernBERT-large"}}
+    )
+    assert _build_encoder(monkeypatch, "chopratejas/kompress-v2-large") == [
+        "answerdotai/ModernBERT-large"
+    ]
+
+
+def _private_repo(monkeypatch, tmp_path, *, cached: set[str]):
+    """Hub answers 401 for anything uncached, as for a private repo without a token."""
+
+    def fake_artifact(model_id, filename, *, allow_network):
+        if filename in cached:
+            path = tmp_path / filename
+            path.write_bytes(b"weights")
+            return str(path)
+        if not allow_network:
+            raise LocalEntryNotFoundError(f"{filename} not cached")
+        response = httpx.Response(401, request=httpx.Request("GET", "https://hf.example/x"))
+        raise RepositoryNotFoundError(f"{model_id} is private", response=response)
+
+    monkeypatch.setattr(kc, "_hf_artifact", fake_artifact)
+
+
+def test_warm_private_checkpoint_without_cached_config_keeps_modernbert_base(monkeypatch, tmp_path):
+    """Cached merged.pt, no cached config.json, Hub 401: load as the old loader did."""
+    _private_repo(monkeypatch, tmp_path, cached={"merged.pt"})
+    assert _build_encoder(monkeypatch, "acme/private-kompress") == ["answerdotai/ModernBERT-base"]
+
+
+def test_cold_private_checkpoint_surfaces_the_hub_error(monkeypatch, tmp_path):
+    _private_repo(monkeypatch, tmp_path, cached=set())
+    with pytest.raises(RepositoryNotFoundError):
+        kc._encoder_name("acme/private-kompress", allow_download=True)
+
+
+@pytest.mark.parametrize("name", ["attacker/encoder", ["answerdotai/ModernBERT-large"]])
+def test_unsupported_encoder_name_is_refused(monkeypatch, tmp_path, name):
+    _serve(monkeypatch, tmp_path, {"config.json": {"base_model_name": name}})
+    with pytest.raises(RuntimeError, match="does not support"):
+        kc._encoder_name("acme/kompress", allow_download=True)
+
+
+def test_every_supported_encoder_is_pinned(monkeypatch):
+    monkeypatch.delenv("HEADROOM_HF_PIN", raising=False)
+    assert all(_resolve_revision(name, None) for name in kc._KOMPRESS_ENCODERS)
 
 
 def test_passthrough_reports_the_configured_model():
