@@ -502,7 +502,7 @@ def _render_block(spec: ServerSpec, tail_table: list[str] | None = None) -> str:
         if key not in tables:
             top.append(f"{_toml_key(key)} = {_toml_value(value)}")
     chunks: list[_Chunk] = [(root, top)]
-    if spec.env:
+    if spec.env or tail_table == [*root, "env"]:
         env_lines = ["", f"[mcp_servers.{spec.name}.env]"]
         env_lines += [f"{k} = {_toml_str(v)}" for k, v in spec.env.items()]
         chunks.append(([*root, "env"], env_lines))

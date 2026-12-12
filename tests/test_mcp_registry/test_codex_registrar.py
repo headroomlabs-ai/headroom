@@ -856,6 +856,30 @@ def test_refresh_keeps_the_scope_of_assignments_after_the_end_marker(tmp_path, k
     assert _refresh(registrar, new_port).ok
 
 
+@pytest.mark.parametrize("kind", ["codex", "grok"])
+def test_return_to_default_port_keeps_assignments_after_the_end_marker(tmp_path, monkeypatch, kind):
+    from headroom.mcp_registry.codex import _marker_end
+
+    registrar = _toml_registrar(kind, tmp_path)
+    _install_spec(monkeypatch)
+    custom = build_headroom_spec("http://127.0.0.1:9999")
+    assert registrar.register_server(custom).ok
+    config = registrar._config_file
+    end = _marker_end("headroom")
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace(end, end + '\nCUSTOM_LABEL = "keep"', 1), encoding="utf-8", newline="\n"
+    )
+
+    default = build_headroom_spec()
+    assert default.env == {}
+    result = registrar.register_server(registrar.prepare_refresh(default), force=True)
+
+    assert result.ok
+    env = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["headroom"]["env"]
+    assert env == {"CUSTOM_LABEL": "keep"}
+
+
 def test_refresh_refuses_when_trailing_assignments_cannot_keep_their_table(tmp_path):
     from dataclasses import replace
 
