@@ -50,8 +50,6 @@ def ensure_proxy_dependencies() -> None:
     ]
     if _proxy_requires_onnx_backends():
         required_modules.extend(["magika", "onnxruntime"])
-    if sys.implementation.name != "pypy":
-        required_modules.append("orjson")
 
     try:
         missing = next((module for module in required_modules if find_spec(module) is None), None)
