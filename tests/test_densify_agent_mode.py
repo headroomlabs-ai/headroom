@@ -229,3 +229,17 @@ def test_lossless_verifier_reverts_equal_valued_scalar_type_changes() -> None:
             assert reverted == 1
             assert messages[0] is original
             assert lossless
+
+
+def test_a_render_with_a_table_column_survives_agent_mode() -> None:
+    # Its header is `[N+]{...}`: the `+` marks the nested `table` column.
+    records = [
+        {"id": i, "status": "active", "rec": [{"x": j, "tag": f"t{j % 2}"} for j in range(3)]}
+        for i in range(40)
+    ]
+    res = headroom.densify(_tool_result_messages(records))
+    content = res.messages[2]["content"][0]["content"]
+    assert "+]{" in content, content[:200]
+    assert res.reverted_messages == 0
+    assert is_compacted(content)
+    assert expand_compacted(content) == records
