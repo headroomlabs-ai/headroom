@@ -40,7 +40,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -49,6 +49,8 @@ from ..exceptions import StorageError
 from ..log_safety import describe_exception, safe_id
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ..memory.tracker import ComponentStats
     from .backends import CompressionStoreBackend
 
@@ -260,6 +262,7 @@ class CompressionStore:
 
         self._backend: CompressionStoreBackend = backend or InMemoryBackend()
         self._lock = threading.Lock()
+        self._closed_sqlite_path: Path | None = None
         self._max_entries = max_entries
         self._default_ttl = default_ttl
         self._enable_feedback = enable_feedback
@@ -896,8 +899,20 @@ class CompressionStore:
 
     def clear(self) -> None:
         """Clear all entries. Mainly for testing."""
+        self._clear()
+
+    def _clear(self, *, reset_closed: bool = False) -> None:
+        from .backends.sqlite import SQLiteBackend
+
         with self._lock:
-            self._backend.clear()
+            if reset_closed and isinstance(self._backend, SQLiteBackend):
+                if self._closed_sqlite_path is None:
+                    self._backend.clear(for_reset=True)
+                else:
+                    with closing(SQLiteBackend(self._closed_sqlite_path)) as backend:
+                        backend.clear(for_reset=True)
+            else:
+                self._backend.clear()
             self._retrieval_events.clear()
             self._pending_feedback_events.clear()
             self._eviction_heap.clear()  # MEDIUM FIX #16: Clear heap too
@@ -913,6 +928,8 @@ class CompressionStore:
         registry; closing the store unregisters it so availability reports
         reflect the live store lifecycle instead of a detached one.
         """
+        from .backends.sqlite import SQLiteBackend
+
         with self._lock:
             backend = getattr(self, "_backend", None)
             if backend is not None and hasattr(backend, "close"):
@@ -920,6 +937,8 @@ class CompressionStore:
                     backend.close()
                 except Exception:
                     pass
+            if isinstance(backend, SQLiteBackend):
+                self._closed_sqlite_path = backend._path
 
     def _evict_if_needed(self) -> None:
         """Evict expired, then oldest live entries until below capacity.
@@ -1395,7 +1414,7 @@ def _create_default_ccr_backend() -> CompressionStoreBackend | None:
 
 
 def get_compression_store(
-    max_entries: int = 1000,
+    max_entries: int | None = None,
     default_ttl: int | None = None,
     backend: CompressionStoreBackend | None = None,
 ) -> CompressionStore:
@@ -1404,13 +1423,18 @@ def get_compression_store(
     If a request-scoped store was set (e.g. by SaaS middleware), returns it.
     Otherwise uses lazy-initialized global singleton. Backend can be supplied
     explicitly or created from env (HEADROOM_CCR_BACKEND) when building the global.
+    After a global SQLite store closes, the next lookup creates a fresh store
+    with its existing database path, capacity and TTL unless explicitly overridden.
+    If reopening fails, reads miss and writes raise StorageError until a later
+    operation reconnects after the SQLite backend's backoff.
 
     Args:
-        max_entries: Maximum entries (only used on first call for global store).
-        default_ttl: Default TTL (only used on first call for global store).
-            When omitted, HEADROOM_CCR_TTL_SECONDS overrides the 1800-second default.
-        backend: Custom storage backend (only used on first call for global store).
-                 Defaults to InMemoryBackend if not provided; env backend used if backend is None.
+        max_entries: Maximum entries on creation or SQLite reopen. Defaults to
+            1000 on first creation.
+        default_ttl: Default TTL on creation or SQLite reopen.
+            On first creation, HEADROOM_CCR_TTL_SECONDS overrides the 1800-second default.
+        backend: Storage backend on creation or SQLite reopen. The first store
+            uses the environment's backend when omitted.
 
     Returns:
         Request-scoped CompressionStore if set, else global CompressionStore instance.
@@ -1420,20 +1444,32 @@ def get_compression_store(
         return request_store
 
     global _compression_store
-    if _compression_store is None:
-        with _store_lock:
-            if _compression_store is None:
-                if backend is None:
-                    backend = _create_default_ccr_backend()
-                effective_default_ttl = (
-                    default_ttl if default_ttl is not None else _get_env_default_ttl_seconds()
-                )
-                _compression_store = CompressionStore(
-                    max_entries=max_entries,
-                    default_ttl=effective_default_ttl,
-                    backend=backend,
-                )
-    return _compression_store
+    store = _compression_store
+    if store is not None and store._closed_sqlite_path is None:
+        return store
+
+    with _store_lock:
+        store = _compression_store
+        if store is not None:
+            if store._closed_sqlite_path is None:
+                return store
+            if backend is None:
+                from .backends.sqlite import SQLiteBackend
+
+                # Let _connection() handle the first open as a retry. A temporary
+                # outage must keep the original path and backoff across lookups.
+                backend = SQLiteBackend(store._closed_sqlite_path, _defer_open=True)
+            if max_entries is None:
+                max_entries = store._max_entries
+            if default_ttl is None:
+                default_ttl = store.default_ttl_seconds
+
+        _compression_store = CompressionStore(
+            max_entries=max_entries if max_entries is not None else 1000,
+            default_ttl=default_ttl if default_ttl is not None else _get_env_default_ttl_seconds(),
+            backend=backend if backend is not None else _create_default_ccr_backend(),
+        )
+        return _compression_store
 
 
 def detach_compression_store() -> None:
@@ -1457,12 +1493,12 @@ def detach_compression_store() -> None:
 
 
 def reset_compression_store() -> None:
-    """Reset the global compression store. Mainly for testing."""
+    """Clear and discard the global store. A failed SQLite reset keeps it for retry."""
     global _compression_store
 
     with _store_lock:
         if _compression_store is not None:
-            _compression_store.clear()
+            _compression_store._clear(reset_closed=True)
             if hasattr(_compression_store, "close"):
                 try:
                     _compression_store.close()
