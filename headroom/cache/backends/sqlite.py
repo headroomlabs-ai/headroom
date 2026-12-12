@@ -275,11 +275,11 @@ class SQLiteBackend:
     def _purge_expired(self, now: float) -> int:
         """Delete expired rows using metadata; caller holds ``_lock``."""
         conn = self._connection()
-        cursor = conn.execute(
-            "DELETE FROM ccr_entries WHERE created_at + ttl < ?",
-            (now,),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM ccr_entries WHERE created_at + ttl < ?",
+                (now,),
+            )
         self._last_purge = now
         return cursor.rowcount
 
@@ -344,9 +344,16 @@ class SQLiteBackend:
                         "UPDATE ccr_entries SET entry_json = ? WHERE hash = ?",
                         (json.dumps(asdict(entry), ensure_ascii=False), hash_key),
                     )
-                    return entry, False
             except sqlite3.DatabaseError as e:
                 self._handle_db_error(e, f"record retrieval {safe_id(hash_key)}")
+            else:
+                # The retrieved entry and feedback commit succeeded. Sweep in
+                # a separate transaction so a cleanup failure cannot undo them.
+                try:
+                    self._maybe_purge()
+                except sqlite3.DatabaseError as e:
+                    self._handle_db_error(e, "purge after retrieval")
+                return entry, False
 
         # Feedback is best-effort. A busy writer must not prevent a read of a
         # live original that WAL can still serve.

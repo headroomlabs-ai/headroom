@@ -7,6 +7,7 @@ worker processes — neither holds for the in-memory dict.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -449,6 +450,56 @@ class TestSQLiteBackend:
                 writer.rollback()
             assert store.retrieve(key) is not None
             assert backend.get(key).retrieval_count == 1
+        finally:
+            _close(backend)
+
+    def test_successful_retrieval_sweeps_expired_rows_at_the_normal_interval(
+        self, db_path, monkeypatch
+    ):
+        backend = SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend, enable_feedback=False)
+        clock = time.time()
+        monkeypatch.setattr(time, "time", lambda: clock)
+        try:
+            expired = store.store("short-lived original", "short", ttl=60)
+            live = store.store("long-lived original", "long", ttl=1800)
+            assert set(backend.keys()) == {expired, live}
+
+            clock += 70
+            entry = store.retrieve(live)
+            assert entry is not None and entry.original_content == "long-lived original"
+            assert backend.keys() == [live]
+            assert backend._last_purge == clock
+
+            clock += 1
+            assert store.retrieve(live) is not None
+            assert backend._last_purge == clock - 1
+        finally:
+            _close(backend)
+
+    def test_retrieval_commits_feedback_before_best_effort_sweep(self, db_path, monkeypatch):
+        backend = SQLiteBackend(db_path)
+        store = CompressionStore(backend=backend, enable_feedback=False)
+        clock = time.time()
+        monkeypatch.setattr(time, "time", lambda: clock)
+        key = store.store("long-lived original", "long", ttl=1800)
+        attempts = []
+
+        def busy_sweep(now):
+            with closing(sqlite3.connect(db_path)) as peer:
+                payload = peer.execute(
+                    "SELECT entry_json FROM ccr_entries WHERE hash = ?", (key,)
+                ).fetchone()[0]
+            attempts.append((now, json.loads(payload)["retrieval_count"]))
+            raise sqlite3.OperationalError("database is locked")
+
+        try:
+            monkeypatch.setattr(backend, "_purge_expired", busy_sweep)
+            clock += 70
+            entry = store.retrieve(key)
+            assert entry is not None and entry.original_content == "long-lived original"
+            assert entry.retrieval_count == 1
+            assert attempts == [(clock, 1)]
         finally:
             _close(backend)
 
