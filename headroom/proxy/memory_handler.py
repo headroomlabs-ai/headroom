@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from headroom.memory import qdrant_env
+from headroom.memory.models import MemoryVersionConflictError
 from headroom.memory.storage_router import (
     BackendRouter,
     BackendRouterConfig,
@@ -1572,7 +1573,17 @@ your responses, not to drive new actions."""
                     )
                 update_kwargs["metadata"] = trust_update
 
-            memory = await backend.update_memory(**update_kwargs)
+            try:
+                memory = await backend.update_memory(**update_kwargs)
+            except MemoryVersionConflictError:
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "error": "memory_version_conflict",
+                        "message": "This memory version has already been replaced. Use memory_search "
+                        "to read the current version, then retry with its ID.",
+                    }
+                )
             logger.info(
                 f"Memory: Updated {memory_id} by {self.agent_type} "
                 f"(provider={provider}, reason={reason})"

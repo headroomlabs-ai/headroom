@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...fileperms import connect_private_sqlite
-from ..models import Memory, ScopeLevel, normalize_entity_refs
+from ..models import Memory, MemoryVersionConflictError, ScopeLevel, normalize_entity_refs
 from ..ports import MemoryFilter
 
 if TYPE_CHECKING:
@@ -676,7 +676,8 @@ class SQLiteMemoryStore:
             The saved new memory with lineage fields populated.
 
         Raises:
-            ValueError: If the old memory is missing or already has a successor.
+            ValueError: If the old memory is missing.
+            MemoryVersionConflictError: If the old memory already has a successor.
         """
         if supersede_time is None:
             supersede_time = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -697,7 +698,7 @@ class SQLiteMemoryStore:
                 exists = conn.execute("SELECT 1 FROM memories WHERE id = ?", (old_memory_id,))
                 if exists.fetchone() is None:
                     raise ValueError(f"Memory with ID {old_memory_id} not found")
-                raise ValueError(
+                raise MemoryVersionConflictError(
                     f"Memory {old_memory_id} is already superseded; use its latest version"
                 )
 
