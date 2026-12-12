@@ -7,6 +7,9 @@ import os
 import sys
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# litellm fetches its model-cost map from raw.githubusercontent.com on import
+# unless told to use the copy bundled in the wheel; tests must not reach out.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 import json
 import tempfile
