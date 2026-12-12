@@ -221,28 +221,45 @@ describe("HeadroomClient.getSummary()", () => {
 describe("HeadroomClient.validateSetup()", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("returns valid when healthy", async () => {
-    mockFetch.mockResolvedValue(
-      jsonResponse({
-        status: "healthy",
-        config: { optimize: true },
-      }),
-    );
+  function statusResponse(status: number, data: any) {
+    return { ok: status < 400, status, json: async () => data, text: async () => JSON.stringify(data) };
+  }
+
+  it("returns valid when /readyz reports ready", async () => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ status: "healthy", config: { optimize: true } }))
+      .mockResolvedValueOnce(jsonResponse({ status: "healthy", ready: true }));
 
     const client = new HeadroomClient({ baseUrl: "http://test:8787" });
     const result = await client.validateSetup();
 
     expect(result.valid).toBe(true);
     expect(result.errors).toEqual([]);
+    expect(result.config).toEqual({ optimize: true });
+    expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
+      "http://test:8787/health",
+      "http://test:8787/readyz",
+    ]);
   });
 
-  it("returns invalid when unhealthy", async () => {
-    mockFetch.mockResolvedValue(
-      jsonResponse({
-        status: "unhealthy",
-        config: {},
-      }),
-    );
+  it("returns invalid when /readyz answers 503, even if /health says healthy", async () => {
+    // /health does not await the upstream probe, so before the first probe it
+    // can say healthy while /readyz (which does await it) answers 503.
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ status: "healthy", config: {} }))
+      .mockResolvedValueOnce(statusResponse(503, { status: "unhealthy", ready: false }));
+
+    const client = new HeadroomClient({ baseUrl: "http://test:8787" });
+    const result = await client.validateSetup();
+
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain("Proxy unhealthy");
+  });
+
+  it("falls back to the /health status when the proxy has no /readyz", async () => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ status: "unhealthy", config: {} }))
+      .mockResolvedValueOnce(statusResponse(404, {}));
 
     const client = new HeadroomClient({ baseUrl: "http://test:8787" });
     const result = await client.validateSetup();

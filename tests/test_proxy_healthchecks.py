@@ -446,3 +446,141 @@ def test_health_reports_enabled_proxy_extensions():
         reported = client.get("/health").json()["config"]
 
     assert reported["proxy_extensions"] == ["observability", "routemegood"]
+
+
+def test_health_does_not_wait_on_a_hung_upstream_probe(monkeypatch):
+    """/health must answer while the upstream probe hangs (issue #5200).
+
+    ``headroom wrap`` identifies a running proxy from its /health body under a
+    2s client timeout; blocking /health on the upstream probe made a live proxy
+    look foreign, so wrap started a second proxy on another port.
+    """
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from headroom.cli.wrap import _is_headroom_health, _proxy_health_config
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+    app = create_app(config)
+
+    async def hang(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(side_effect=hang)
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            started = time.monotonic()
+            first = test_client.get("/health")
+            second = test_client.get("/health")
+            elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    for response in (first, second):
+        assert response.status_code == 200
+        payload = response.json()
+        assert _is_headroom_health(payload)
+        assert _proxy_health_config(payload) is not None
+    # The stale check is refreshed in the background, once, not per request.
+    assert probe.await_count == 1
+
+
+def _upstream_checked_app(monkeypatch):
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+    )
+    return create_app(config)
+
+
+def test_health_before_first_probe_does_not_report_unavailable_upstream_as_ready(monkeypatch):
+    """/health no longer awaits the probe, so before the first probe it must not
+    report the upstream as reachable: an unprobed upstream is not ready."""
+    from unittest.mock import AsyncMock, patch
+
+    import httpx
+
+    app = _upstream_checked_app(monkeypatch)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(side_effect=httpx.ConnectError("connection refused (test)"))
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            first = test_client.get("/health").json()
+            readyz = test_client.get("/readyz")
+
+    assert first["ready"] is False
+    assert first["status"] == "unhealthy"
+    assert first["checks"]["upstream"]["ready"] is False
+    assert first["checks"]["upstream"]["checked"] is False
+    assert readyz.status_code == 503
+    assert readyz.json()["checks"]["upstream"]["error"] == "ConnectError"
+
+
+def test_health_is_ready_once_a_real_probe_succeeds(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    app = _upstream_checked_app(monkeypatch)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as test_client:
+        probe = AsyncMock(return_value=SimpleNamespace(status_code=200))
+        with patch.object(test_client.app.state.proxy.http_client, "head", new=probe):
+            readyz = test_client.get("/readyz")
+            health = test_client.get("/health").json()
+
+    assert readyz.status_code == 200
+    assert health["ready"] is True
+    assert health["status"] == "healthy"
+    assert health["checks"]["upstream"]["checked"] is True
+    assert health["checks"]["upstream"]["error"] is None
+    probe.assert_awaited_once()
+
+
+def test_shutdown_cancels_a_blocked_upstream_refresh_before_closing_the_client(monkeypatch):
+    """Leaving the lifespan while a /health-started probe is blocked must cancel
+    and await that probe before proxy.shutdown() closes the HTTP client it uses."""
+    import asyncio
+    import time
+    from unittest.mock import patch
+
+    app = _upstream_checked_app(monkeypatch)
+    probe_cancelled = False
+    events: list[str] = []
+
+    async def blocked_head(*_args, **_kwargs):
+        nonlocal probe_cancelled
+        events.append("probe_started")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            probe_cancelled = True
+            events.append("probe_cancelled")
+            raise
+
+    proxy = app.state.proxy
+    original_shutdown = proxy.shutdown
+
+    async def recording_shutdown():
+        events.append("proxy_shutdown")
+        await original_shutdown()
+
+    with patch.object(proxy, "shutdown", new=recording_shutdown):
+        with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as client:
+            with patch.object(proxy.http_client, "head", new=blocked_head):
+                started = time.monotonic()
+                response = client.get("/health")
+                assert time.monotonic() - started < 2.0
+                assert response.status_code == 200
+                # Let the background probe reach the blocked HEAD.
+                client.portal.call(asyncio.sleep, 0.05)
+                assert events == ["probe_started"]
+
+    assert probe_cancelled
+    assert events == ["probe_started", "probe_cancelled", "proxy_shutdown"]
+    assert getattr(app.state, "upstream_refresh_task", None) is None

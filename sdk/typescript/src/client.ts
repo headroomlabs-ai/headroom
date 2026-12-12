@@ -405,10 +405,24 @@ export class HeadroomClient implements HeadroomClientInterface {
   async validateSetup(): Promise<ValidationResult> {
     const resp = await this._fetch("/health", { method: "GET" });
     const health = (await resp.json()) as any;
+    // /health answers without waiting for the upstream probe, so right after
+    // startup it can predate the first probe. /readyz awaits the probe and
+    // answers 503 when the proxy or its upstream is not ready, so it decides.
+    // A proxy without /readyz (404) falls back to the /health status.
+    let valid: boolean;
+    try {
+      const readyz = await this._fetch("/readyz", { method: "GET" });
+      valid = ((await readyz.json()) as any).ready === true;
+    } catch (error) {
+      if (!(error instanceof HeadroomCompressError)) throw error;
+      if (error.statusCode === 503) valid = false;
+      else if (error.statusCode === 404) valid = health.status === "healthy";
+      else throw error;
+    }
     return {
-      valid: health.status === "healthy",
+      valid,
       provider: "",
-      errors: health.status !== "healthy" ? ["Proxy unhealthy"] : [],
+      errors: valid ? [] : ["Proxy unhealthy"],
       warnings: [],
       config: health.config ?? {},
     };
