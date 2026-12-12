@@ -133,6 +133,9 @@ class SQLiteBackend:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # Without this a DELETE only unlinks the row: the original's bytes stay
+        # in the file's free pages. Per-connection, so it covers every delete.
+        conn.execute("PRAGMA secure_delete=ON")
         conn.executescript(_SCHEMA)
         # Startup hygiene: expired rows are only purged opportunistically
         # on writes, so a quiet store could otherwise hold expired
