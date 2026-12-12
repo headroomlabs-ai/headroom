@@ -219,7 +219,14 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
     # The root object's brace is the last token outside comments; a "}" in a
     # trailing comment is not it. The file already parsed as an object.
     close = _code_end(raw) - 1
-    before = raw[:close].rstrip()
+    prefix_raw = raw[:close]
+    # Trailing spaces on a comment, and a blank line before the brace, are
+    # user text. rstrip() dropped both, so removal rewrote the file. Whitespace
+    # that shares the brace's own line is still dropped: the block has to start
+    # on the next line, and that layout was already not restored byte for byte.
+    stripped = prefix_raw.rstrip()
+    trailing = prefix_raw[len(stripped) :]
+    before = prefix_raw if trailing.endswith(("\n", "\r")) else stripped
     after = raw[close:]
     # The separator goes right after the last token: appended after a trailing
     # line comment it would be commented out.

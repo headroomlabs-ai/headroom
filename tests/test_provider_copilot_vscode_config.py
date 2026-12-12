@@ -348,5 +348,20 @@ def test_configure_writes_inside_the_root_object_not_a_trailing_comment(
     assert path.read_text(encoding="utf-8") == original
 
 
+def test_remove_keeps_trailing_spaces_on_a_comment_and_the_blank_line(tmp_path: Path) -> None:
+    """A line comment's trailing spaces and the blank line before } survive removal."""
+    path = tmp_path / "settings.json"
+    original = '{\n"editor.tabSize": 2\n// keep this comment  \n\n}\n'
+    path.write_text(original, encoding="utf-8")
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+    settings = _live_settings(path)
+    assert settings["github.copilot.advanced.debug.overrideProxyUrl"] == "http://127.0.0.1:8787"
+    assert settings["github.copilot.advanced.debug.overrideCapiUrl"] == "http://127.0.0.1:8787"
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8789") == "updated"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_text(encoding="utf-8") == original
+
+
 def test_unrouted_profiles_without_vscode_state(tmp_path: Path) -> None:
     assert unrouted_vscode_profiles(tmp_path) == []
