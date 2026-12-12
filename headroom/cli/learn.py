@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -93,9 +94,10 @@ Use 'auto' (default) to scan all detected agents."""
     "--target",
     type=str,
     default=None,
-    help="Override the context file learnings are written to (Claude Code only). "
-    "Path is relative to the project root, or absolute. Defaults to CLAUDE.local.md "
-    "(personal, gitignored). Pass CLAUDE.md to write to the team-shared file instead.",
+    help="Override the context file learnings are written to (Claude Code and Gemini/"
+    "Antigravity). Path is relative to the project root, or absolute. Defaults to "
+    "CLAUDE.local.md (personal, gitignored) for Claude Code and GEMINI.md for Gemini. "
+    "Pass CLAUDE.md to write to the team-shared file instead.",
 )
 @click.option(
     "--agent",
@@ -308,8 +310,18 @@ def learn(
                 click.echo("  No conversation data found.")
                 continue
 
+            # Show the analyzer the file the writer will actually update, so a
+            # custom --target keeps its earlier learnings across runs.
+            context_path = getattr(writer, "context_path", None)
+            analysis_proj = proj
+            if context_path:
+                target_file = context_path(proj)
+                if target_file.exists() and not target_file.is_file():
+                    click.echo(f"  Skipping (context target is not a file): {target_file}")
+                    continue
+                analysis_proj = dataclasses.replace(proj, context_file=target_file)
             click.echo(f"  Analyzing with {resolved_model}...")
-            result_data = analyzer.analyze(proj, sessions, on_progress=_on_progress)
+            result_data = analyzer.analyze(analysis_proj, sessions, on_progress=_on_progress)
             total_projects += 1
             total_failures += result_data.total_failures
 
