@@ -565,7 +565,10 @@ def _reject_unsafe_openai_override(raw_base_url: str) -> NoReturn:
     """
     from fastapi import HTTPException
 
-    logger.warning("rejecting unsafe x-headroom-base-url: %s", redact_url(raw_base_url))
+    logger.warning(
+        "rejecting unsafe x-headroom-base-url: %s",
+        redact_url(raw_base_url, allow_content=False),
+    )
     raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
 
 

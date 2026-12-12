@@ -1528,9 +1528,22 @@ def test_model_metadata_routes_reject_an_unsafe_custom_base_url(monkeypatch) -> 
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/v1/models/gpt-5"])
-def test_model_metadata_rejection_redacts_url_credentials(monkeypatch, caplog, path) -> None:
-    """Reject unsafe destinations without exposing URL credentials in the warning."""
+@pytest.mark.parametrize("debug_dump", [None, "full"])
+def test_model_metadata_rejection_redacts_url_credentials(
+    monkeypatch, caplog, path, debug_dump
+) -> None:
+    """Reject unsafe destinations without exposing URL credentials in the warning.
+
+    Repeated with ``HEADROOM_DEBUG_DUMP=full``: the operator opt-in for full
+    debug content must not restore the path on this rejection warning, since a
+    path segment can itself carry a gateway credential and the rejected
+    override is never forwarded, so there is nothing to debug.
+    """
     monkeypatch.setenv("HEADROOM_ALLOWED_BASE_URLS", "")
+    if debug_dump is None:
+        monkeypatch.delenv("HEADROOM_DEBUG_DUMP", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_DEBUG_DUMP", debug_dump)
     calls = []
 
     async def unexpected_passthrough(*args, **kwargs):
@@ -1544,7 +1557,7 @@ def test_model_metadata_rejection_redacts_url_credentials(monkeypatch, caplog, p
             headers={
                 "authorization": "Bearer synthetic-gateway-key",
                 "x-headroom-base-url": (
-                    "https://synthetic-user:synthetic-password@127.0.0.1/v1"
+                    "https://synthetic-user:synthetic-password@127.0.0.1/synthetic-path-token"
                     "?api_key=synthetic-query-secret"
                 ),
             },
@@ -1552,5 +1565,10 @@ def test_model_metadata_rejection_redacts_url_credentials(monkeypatch, caplog, p
     assert response.status_code == 400
     assert calls == []
     assert "rejecting unsafe x-headroom-base-url" in caplog.text
-    for secret in ("synthetic-user", "synthetic-password", "synthetic-query-secret"):
+    for secret in (
+        "synthetic-user",
+        "synthetic-password",
+        "synthetic-path-token",
+        "synthetic-query-secret",
+    ):
         assert secret not in caplog.text
