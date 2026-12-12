@@ -102,6 +102,16 @@ def main() -> int:
     state = cleanup_dead(load_state())
     command = args[0]
 
+    # FAKE_DOCKER_FAIL=daemon: the daemon is unreachable. FAKE_DOCKER_FAIL=rm:
+    # only `rm` errors, as older Docker does for a container that is gone.
+    fail = os.environ.get("FAKE_DOCKER_FAIL", "")
+    if fail == "daemon" and command in ("stop", "rm", "ps"):
+        print("Cannot connect to the Docker daemon. Is the docker daemon running?", file=sys.stderr)
+        return 1
+    if fail == "rm" and command == "rm":
+        print("Error response from daemon: No such container", file=sys.stderr)
+        return 1
+
     if command == "pull":
         return 0
 
@@ -341,6 +351,41 @@ def _exercise_dashboard_gateway_overrides(wrapper_command: list[str], env: dict[
     finally:
         env.pop(trusted_cidrs, None)
         env.pop("FAKE_DOCKER_GATEWAY", None)
+
+
+def _exercise_persistent_removal_failures(
+    wrapper_command: list[str], env: dict[str, str], home: Path
+) -> None:
+    """Issue #5129: a failed container removal must not be reported as done."""
+    profile_root = home / ".headroom" / "deploy" / "broken"
+    _run(
+        [*wrapper_command, "install", "apply", "--profile", "broken", "--port", str(_free_port())],
+        env=env,
+    )
+    assert profile_root.is_dir()
+
+    env["FAKE_DOCKER_FAIL"] = "daemon"
+    try:
+        for action in ("stop", "remove"):
+            failed = _run(
+                [*wrapper_command, "install", action, "--profile", "broken"],
+                env=env,
+                check=False,
+            )
+            assert failed.returncode != 0, action
+            assert "Could not remove container 'headroom-broken'" in failed.stderr, action
+            assert "docker-native persistent deployment" not in failed.stdout, action
+            # The profile is what a retry reads the container name from.
+            assert any(profile_root.iterdir()), action
+
+        # A container that is already gone stays a quiet success: `stop`
+        # removes it, so `rm` errors and `ps` confirms it is absent.
+        env["FAKE_DOCKER_FAIL"] = "rm"
+        removed = _run([*wrapper_command, "install", "remove", "--profile", "broken"], env=env)
+        assert "Removed docker-native persistent deployment 'broken'." in removed.stdout
+        assert not profile_root.exists()
+    finally:
+        env.pop("FAKE_DOCKER_FAIL", None)
 
 
 def _run(
@@ -661,6 +706,24 @@ def test_bash_native_installer_supports_persistent_docker_lifecycle(tmp_path: Pa
         _run([str(wrapper), "install", "restart", "--profile", "smoke"], env=env)
         _run([str(wrapper), "install", "remove", "--profile", "smoke"], env=env)
         assert not manifest_path.parent.exists()
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None or not _bash_supports_4_3(),
+    reason="installer requires bash >= 4.3 (macOS system bash is 3.2)",
+)
+def test_bash_persistent_removal_reports_docker_failures(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run(["bash", str(REPO_ROOT / "scripts" / "install.sh")], env=env, cwd=REPO_ROOT)
+        wrapper = home / ".local" / "bin" / "headroom"
+        _exercise_persistent_removal_failures([str(wrapper)], env, home)
     finally:
         _cleanup_fake_docker(env)
 
@@ -1416,5 +1479,27 @@ def test_powershell_native_installer_supports_persistent_docker_lifecycle(tmp_pa
             env=env,
         )
         assert not manifest_path.parent.exists()
+    finally:
+        _cleanup_fake_docker(env)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or _powershell_executable() is None,
+    reason="Windows PowerShell coverage runs on Windows hosts only",
+)
+def test_powershell_persistent_removal_reports_docker_failures(tmp_path: Path) -> None:
+    powershell = _powershell_executable()
+    assert powershell is not None
+    run_file = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+
+    home = tmp_path / "home"
+    (home / ".local").mkdir(parents=True)
+    env = _build_env(home, tmp_path)
+    env["HEADROOM_DOCKER_IMAGE"] = "headroom:test-image"
+
+    try:
+        _run([*run_file, str(REPO_ROOT / "scripts" / "install.ps1")], env=env, cwd=REPO_ROOT)
+        wrapper = home / ".local" / "bin" / "headroom.ps1"
+        _exercise_persistent_removal_failures([*run_file, str(wrapper)], env, home)
     finally:
         _cleanup_fake_docker(env)
