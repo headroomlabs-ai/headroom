@@ -925,6 +925,8 @@ def test_a_matured_read_recovering_from_an_offset_is_not_new_input(monkeypatch):
     monkeypatch.setattr(turn_hooks, "_hooks", [_TemporaryTool()])
     config = ProxyConfig(
         optimize=True,
+        # A warm optional model must not compress the Read before it matures.
+        disable_kompress=True,
         read_maturation=True,
         read_maturation_quiesce_turns=2,
         mode="token",
