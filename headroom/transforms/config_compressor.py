@@ -221,7 +221,7 @@ def _yaml_scalar_blank_lines(lines: list[str]) -> set[int]:
     for i, raw in enumerate(lines):
         line = raw.rstrip("\r")
         if i == 0:
-            line = line.removeprefix("﻿")  # a leading BOM is not content
+            line = line.removeprefix("\ufeff")  # a leading BOM is not content
         body = line.lstrip(" ")
         if not body.strip(" \t"):  # a no-break space is content, not blank
             pending.append(i)
@@ -452,7 +452,10 @@ class ConfigCompressor:
                 return False
             # Real comment lines cannot open a scalar, and their prose is full
             # of stray quotes, so look for open quotes on the other lines only.
-            uncommented, _ = ConfigCompressor._strip_comment_lines(content, flavor)
+            # A leading BOM must not hide a quote that opens the first line.
+            uncommented, _ = ConfigCompressor._strip_comment_lines(
+                content.removeprefix("\ufeff"), flavor
+            )
             return not _YAML_OPEN_QUOTE_RE.search(uncommented)
         if flavor == "toml":
             return not _TOML_MULTILINE_RE.search(content)

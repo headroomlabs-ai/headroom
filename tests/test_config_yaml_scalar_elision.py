@@ -337,16 +337,31 @@ def test_yaml_blank_lines_after_a_directive_are_elided_by_compress() -> None:
 def test_yaml_blank_lines_after_a_bom_comment_are_elided_by_compress(newline: str) -> None:
     yaml = pytest.importorskip("yaml")
     content = (
-        "﻿# settings\nversion: 2\nname: demo\nmetadata:\n  name: svc\njob:\n"
+        "\ufeff# settings\nversion: 2\nname: demo\nmetadata:\n  name: svc\njob:\n"
         + "".join(f"  option_{i}: value {i}\n\n" for i in range(100))
     ).replace("\n", newline)
     result = ConfigCompressor().compress(content)
     assert result.flavor == "yaml"
     assert result.lines_elided == 100
-    assert result.compressed.startswith("﻿# settings")
+    assert result.compressed.startswith("\ufeff# settings")
 
     shown = result.compressed.rsplit("\n[", 1)[0]
     assert yaml.safe_load(shown) == yaml.safe_load(content)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_yaml_bom_before_a_multiline_root_quote_survives_compress(quote: str, newline: str) -> None:
+    yaml = pytest.importorskip("yaml")
+    content = (
+        f"\ufeff{quote}Deployment notes\n\n  name: demo{quote}\n---\n"
+        + "".join(f"option_{i}: value {i}\n\n" for i in range(100))
+    ).replace("\n", newline)
+    result = ConfigCompressor().compress(content)
+    shown = result.compressed.rsplit("\n[", 1)[0] if result.was_modified else result.compressed
+    shown_docs = list(yaml.safe_load_all(shown))
+    assert shown_docs == list(yaml.safe_load_all(content))
+    assert shown_docs[0] == "Deployment notes\nname: demo"
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
