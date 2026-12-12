@@ -46,6 +46,11 @@ use tree_sitter::{Language, Node, Parser, Tree};
 
 /// Supported programming languages. `value()` matches the Python
 /// `CodeLanguage` enum `.value` strings (used in the serialized result).
+///
+/// `Perl`, `Csharp`, `Php` and `Bash` are recognized (detection, hints) but
+/// have no grammar in this port: Perl and Bash are returned unchanged exactly
+/// as the Python reference does, and C#/PHP fall back to passthrough because
+/// their tree-sitter grammars are not linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeLanguage {
     Python,
@@ -56,6 +61,10 @@ pub enum CodeLanguage {
     Java,
     C,
     Cpp,
+    Perl,
+    Csharp,
+    Php,
+    Bash,
     Unknown,
 }
 
@@ -70,13 +79,17 @@ impl CodeLanguage {
             CodeLanguage::Java => "java",
             CodeLanguage::C => "c",
             CodeLanguage::Cpp => "cpp",
+            CodeLanguage::Perl => "perl",
+            CodeLanguage::Csharp => "csharp",
+            CodeLanguage::Php => "php",
+            CodeLanguage::Bash => "bash",
             CodeLanguage::Unknown => "unknown",
         }
     }
 
-    /// Parse from a lowercase language name. `None` for unrecognized
-    /// (Python raises `ValueError`; callers that need that semantics check
-    /// for `None`).
+    /// Parse from a canonical lowercase language name (the `value()`
+    /// strings). `None` for anything else; see [`coerce_language`] for
+    /// aliases and fence tags.
     pub fn from_name(s: &str) -> Option<Self> {
         Some(match s {
             "python" => CodeLanguage::Python,
@@ -87,12 +100,17 @@ impl CodeLanguage {
             "java" => CodeLanguage::Java,
             "c" => CodeLanguage::C,
             "cpp" => CodeLanguage::Cpp,
+            "perl" => CodeLanguage::Perl,
+            "csharp" => CodeLanguage::Csharp,
+            "php" => CodeLanguage::Php,
+            "bash" => CodeLanguage::Bash,
             "unknown" => CodeLanguage::Unknown,
             _ => return None,
         })
     }
 
-    /// The tree-sitter grammar for this language, or `None` for `Unknown`.
+    /// The tree-sitter grammar for this language, or `None` when this port
+    /// links no grammar for it.
     fn grammar(self) -> Option<Language> {
         Some(match self {
             CodeLanguage::Python => tree_sitter_python::LANGUAGE.into(),
@@ -103,8 +121,35 @@ impl CodeLanguage {
             CodeLanguage::Java => tree_sitter_java::LANGUAGE.into(),
             CodeLanguage::C => tree_sitter_c::LANGUAGE.into(),
             CodeLanguage::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            CodeLanguage::Unknown => return None,
+            CodeLanguage::Perl
+            | CodeLanguage::Csharp
+            | CodeLanguage::Php
+            | CodeLanguage::Bash
+            | CodeLanguage::Unknown => return None,
         })
+    }
+}
+
+/// Map a language hint or markdown fence tag to a [`CodeLanguage`].
+/// Mirrors Python `coerce_language`: canonical names and common aliases
+/// (`js`/`ts`/`py`/`sh`...) map to their language; anything else is
+/// `Unknown`, so the caller falls back to content detection.
+pub fn coerce_language(value: &str) -> CodeLanguage {
+    let key = value.trim().to_lowercase();
+    if let Some(lang) = CodeLanguage::from_name(&key) {
+        return lang;
+    }
+    match key.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "node" => CodeLanguage::Javascript,
+        "ts" | "tsx" => CodeLanguage::Typescript,
+        "py" | "python3" => CodeLanguage::Python,
+        "golang" => CodeLanguage::Go,
+        "rs" => CodeLanguage::Rust,
+        "c++" | "cxx" | "cc" | "hpp" => CodeLanguage::Cpp,
+        "pl" => CodeLanguage::Perl,
+        "phtml" | "php5" | "php7" | "php8" => CodeLanguage::Php,
+        "shell" | "sh" | "zsh" | "shellscript" => CodeLanguage::Bash,
+        _ => CodeLanguage::Unknown,
     }
 }
 
@@ -163,7 +208,9 @@ struct LangConfig {
     prefix_wrapper_node_types: &'static [&'static str],
     /// Emit the output in source order instead of grouped by kind. C and C++
     /// declare before use: grouping moved a namespace above the `#define` or
-    /// `constexpr` it uses. Mirrors `LangConfig.source_ordered`.
+    /// `constexpr` it uses. JavaScript and TypeScript evaluate top-level code
+    /// in order: grouping put `export const name = Base.name;` above
+    /// `export class Base`. Mirrors `LangConfig.source_ordered`.
     source_ordered: bool,
 }
 
@@ -234,12 +281,12 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
             function_nodes: &["function_declaration", "method_definition"],
-            class_nodes: &["class_declaration"],
+            class_nodes: &["class_declaration", "abstract_class_declaration"],
             type_nodes: &["interface_declaration", "type_alias_declaration"],
             body_node_types: &["statement_block"],
             decorator_node: None,
@@ -249,7 +296,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             class_body_node_types: &["class_body"],
             container_node_types: &[],
             prefix_wrapper_node_types: &[],
-            source_ordered: false,
+            source_ordered: true,
         },
         CodeLanguage::Go => LangConfig {
             import_nodes: &["import_declaration"],
@@ -331,7 +378,11 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
             prefix_wrapper_node_types: &["template_declaration"],
             source_ordered: true,
         },
-        CodeLanguage::Unknown => return None,
+        CodeLanguage::Perl
+        | CodeLanguage::Csharp
+        | CodeLanguage::Php
+        | CodeLanguage::Bash
+        | CodeLanguage::Unknown => return None,
     })
 }
 
@@ -446,6 +497,52 @@ struct CodeStructure {
     source_order: Vec<(usize, usize, String)>,
 }
 
+/// Bucket lengths of a [`CodeStructure`], taken before a root node is
+/// visited so the visit can be undone by truncation.
+struct StructureLengths {
+    header_code: usize,
+    imports: usize,
+    type_definitions: usize,
+    class_definitions: usize,
+    function_signatures: usize,
+    function_bodies: usize,
+    top_level_code: usize,
+    other: usize,
+    reorder_unsafe: bool,
+    source_order: usize,
+}
+
+impl CodeStructure {
+    fn lengths(&self) -> StructureLengths {
+        StructureLengths {
+            header_code: self.header_code.len(),
+            imports: self.imports.len(),
+            type_definitions: self.type_definitions.len(),
+            class_definitions: self.class_definitions.len(),
+            function_signatures: self.function_signatures.len(),
+            function_bodies: self.function_bodies.len(),
+            top_level_code: self.top_level_code.len(),
+            other: self.other.len(),
+            reorder_unsafe: self.reorder_unsafe,
+            source_order: self.source_order.len(),
+        }
+    }
+
+    fn truncate_to(&mut self, lengths: &StructureLengths) {
+        self.header_code.truncate(lengths.header_code);
+        self.imports.truncate(lengths.imports);
+        self.type_definitions.truncate(lengths.type_definitions);
+        self.class_definitions.truncate(lengths.class_definitions);
+        self.function_signatures
+            .truncate(lengths.function_signatures);
+        self.function_bodies.truncate(lengths.function_bodies);
+        self.top_level_code.truncate(lengths.top_level_code);
+        self.other.truncate(lengths.other);
+        self.reorder_unsafe = lengths.reorder_unsafe;
+        self.source_order.truncate(lengths.source_order);
+    }
+}
+
 /// Mutable state of one structure extraction: the structure being built,
 /// the captured byte ranges in capture order (rollback truncates them), and
 /// import entries keyed by start byte in insertion order.
@@ -460,6 +557,18 @@ const COMMENT_NODE_TYPES: &[&str] = &["comment", "line_comment", "block_comment"
 /// Grammar siblings that decorate the following declaration (Rust outer
 /// attributes: `#[derive(...)]`, `#[cfg(...)]`).
 const ATTACHED_NODE_TYPES: &[&str] = &["attribute_item"];
+
+/// Whether a body's last token, ignoring trailing comments, is `}`.
+/// Mirrors `_ends_with_closing_brace`.
+fn ends_with_closing_brace(body_node: Node) -> bool {
+    let mut cursor = body_node.walk();
+    let children: Vec<Node> = body_node.children(&mut cursor).collect();
+    children
+        .iter()
+        .rev()
+        .find(|c| !COMMENT_NODE_TYPES.contains(&c.kind()))
+        .is_some_and(|c| c.kind() == "}")
+}
 
 fn is_comment(node: Node) -> bool {
     COMMENT_NODE_TYPES.contains(&node.kind())
@@ -730,7 +839,9 @@ mod prefilter {
     use super::CodeLanguage;
 
     /// (language, patterns) in the Python `_LANGUAGE_PREFILTER` insertion
-    /// order — that order is the stable tie-break for detection.
+    /// order — that order is the stable tie-break for detection. Leading
+    /// indentation is `[^\S\n]*` (whitespace except newline), as in the
+    /// reference, so a line-anchored match never spans blank lines.
     pub fn patterns() -> &'static [(CodeLanguage, Vec<Regex>)] {
         static P: OnceLock<Vec<(CodeLanguage, Vec<Regex>)>> = OnceLock::new();
         P.get_or_init(|| {
@@ -739,69 +850,325 @@ mod prefilter {
                 (
                     CodeLanguage::Python,
                     vec![
-                        c(r"(?m)^\s*(def|class|import|from|async def)\s+\w+"),
-                        c(r"(?m)^\s*@\w+"),
-                        c(r#"(?m)^\s*""""#),
-                        c(r"(?m)^\s*if __name__\s*=="),
+                        c(r"(?m)^[^\S\n]*(def|class|import|from|async def)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*@\w+"),
+                        c(r#"(?m)^[^\S\n]*""""#),
+                        c(r"(?m)^[^\S\n]*if __name__\s*=="),
                     ],
                 ),
                 (
                     CodeLanguage::Javascript,
                     vec![
-                        c(r"(?m)^\s*(function|const|let|var|class|export)\s+\w+"),
-                        c(r"(?m)^\s*async\s+(function|=>)"),
-                        c(r"(?m)^\s*module\.exports"),
-                        c(r#"(?m)^\s*(import|export)\s+.*\s+from\s+['"]"#),
+                        c(r"(?m)^[^\S\n]*(function|const|let|var|class|export)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*async\s+(function|=>)"),
+                        c(r"(?m)^[^\S\n]*module\.exports"),
+                        c(r#"(?m)^[^\S\n]*(import|export)\s+.*\s+from\s+['"]"#),
                     ],
                 ),
                 (
                     CodeLanguage::Typescript,
                     vec![
-                        c(r"(?m)^\s*(interface|type|enum|namespace)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(interface|type|enum|namespace)\s+\w+"),
                         c(r"(?m):\s*(string|number|boolean|any|void|Promise)\b"),
                     ],
                 ),
                 (
                     CodeLanguage::Go,
                     vec![
-                        c(r"(?m)^\s*(func|type|package|import)\s+"),
-                        c(r"(?m)^\s*func\s+\([^)]+\)\s+\w+"),
+                        c(r"(?m)^[^\S\n]*(func|type|package|import)\s+"),
+                        c(r"(?m)^[^\S\n]*func\s+\([^)]+\)\s+\w+"),
                         c(r"(?m)\bstruct\s*\{"),
                     ],
                 ),
                 (
                     CodeLanguage::Rust,
                     vec![
-                        c(r"(?m)^\s*(fn|struct|enum|impl|mod|use|pub)\s+"),
-                        c(r"(?m)^\s*#\["),
+                        c(r"(?m)^[^\S\n]*(fn|struct|enum|impl|mod|use|pub)\s+"),
+                        c(r"(?m)^[^\S\n]*#\["),
                     ],
                 ),
                 (
                     CodeLanguage::Java,
                     vec![
-                        c(r"(?m)^\s*(public|private|protected)\s+(class|interface|enum)"),
-                        c(r"(?m)^\s*package\s+[\w.]+;"),
+                        c(r"(?m)^[^\S\n]*(public|private|protected)\s+(class|interface|enum)"),
+                        c(r"(?m)^[^\S\n]*package\s+[\w.]+;"),
                     ],
                 ),
                 (
                     CodeLanguage::C,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
-                        c(r"(?m)^\s*(int|void|char|float|double)\s+\w+\s*\("),
-                        c(r"(?m)^\s*typedef\s+"),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
+                        c(r"(?m)^[^\S\n]*(int|void|char|float|double)\s+\w+\s*\("),
+                        c(r"(?m)^[^\S\n]*typedef\s+"),
                     ],
                 ),
                 (
                     CodeLanguage::Cpp,
                     vec![
-                        c(r#"(?m)^\s*#include\s*[<"]"#),
+                        c(r#"(?m)^[^\S\n]*#include\s*[<"]"#),
                         c(r"(?m)\bnamespace\s+\w+"),
                         c(r"(?m)::\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Perl,
+                    vec![
+                        c(r"(?m)^[^\S\n]*(sub|package|use|require)\s+[\w:]+"),
+                        c(r"(?m)^[^\S\n]*(my|our|local)\s+[\$@%]"),
+                        c(r"(?m)[\$@%]\w+"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Csharp,
+                    vec![
+                        c(r"(?m)^[^\S\n]*using\s+[\w.]+\s*;"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w.]+"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(public|private|protected|internal|sealed|static|abstract|partial)\s+",
+                            r"(class|struct|record|interface|enum)\b"
+                        )),
+                        c(r"(?m)\bget;\s*set;"),
+                    ],
+                ),
+                (
+                    CodeLanguage::Php,
+                    vec![
+                        c(r"<\?php\b"),
+                        c(r"(?m)^[^\S\n]*namespace\s+[\w\\]+\s*;"),
+                        c(r"(?m)^[^\S\n]*use\s+[\w\\]+(\s+as\s+\w+)?\s*;"),
+                        c(concat!(
+                            r"(?m)^[^\S\n]*(?:(public|private|protected|static|abstract|final)[^\S\n]*)?",
+                            r"function\s+\w+\s*\("
+                        )),
+                        c(r"(?m)\$this->|->\w+\s*\("),
+                    ],
+                ),
+                (
+                    CodeLanguage::Bash,
+                    vec![
+                        c(r"(?m)^[^\S\n]*#!.*\b(?:bash|sh|zsh)\b"),
+                        c(r"(?m)^[^\S\n]*(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|select)\b"),
+                        c(r"(?m)^[^\S\n]*(?:export|source|shopt|declare|local|alias|set|readonly|typeset)\b"),
+                        c(r"(?m)\[\[.*\]\]|\$\{[^}]+\}|\$\([^)]+\)"),
                     ],
                 ),
             ]
         })
     }
+}
+
+fn php_open_tag() -> &'static regex::Regex {
+    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| regex::Regex::new(r"(?m)^\x{feff}?<\?php(?:\s|$)").expect("valid regex"))
+}
+
+/// A recognized language without a linked grammar whose own marker is in
+/// `sample`, with the byte offsets of each marker occurrence: a `<?php` open
+/// tag opening the file or a line, or a C# `using X;` directive or
+/// auto-property (`get; set;`). Bash is decided earlier, by its shebang.
+fn unlinked_language_marker(
+    sample: &str,
+    candidates: &[(CodeLanguage, i64)],
+) -> Option<(CodeLanguage, Vec<usize>)> {
+    let has = |lang: CodeLanguage| candidates.iter().any(|(l, s)| *l == lang && *s > 0);
+    // Offset of the first non-blank character of each match.
+    let starts = |re: &regex::Regex| -> Vec<usize> {
+        re.find_iter(sample)
+            .map(|m| m.start() + (m.as_str().len() - m.as_str().trim_start().len()))
+            .collect()
+    };
+    if has(CodeLanguage::Php) {
+        let at = starts(php_open_tag());
+        if !at.is_empty() {
+            return Some((CodeLanguage::Php, at));
+        }
+    }
+    if has(CodeLanguage::Csharp) {
+        let csharp = prefilter::patterns()
+            .iter()
+            .find(|(l, _)| *l == CodeLanguage::Csharp)
+            .map(|(_, p)| p)
+            .expect("prefilter table covers C#");
+        let mut at = starts(&csharp[0]);
+        at.extend(starts(&csharp[3]));
+        if !at.is_empty() {
+            return Some((CodeLanguage::Csharp, at));
+        }
+    }
+    None
+}
+
+/// What a shebang opening the input says about its interpreter.
+#[derive(Debug, PartialEq, Eq)]
+enum Shebang {
+    /// No `#!` line.
+    Absent,
+    /// The basename of the program it runs (`bash`, `deno`, `python3`).
+    Program(String),
+    /// A form whose program cannot be read with confidence: it may neither
+    /// label the input nor let another grammar rewrite it.
+    Ambiguous,
+}
+
+/// The bytes newer GNU env `-S` splits on: space, tab, newline, vertical
+/// tab, form feed and carriage return. coreutils 8.32 splits only on space,
+/// tab and newline and keeps the other three inside a word, so a `-S`
+/// string holding one reads differently by version.
+const ENV_SPLIT_SEPARATORS: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// Split an `env -S` string as GNU env does, conservatively: space, tab and
+/// newline separate, `'...'` and `"..."` quote. A vertical tab, form feed or
+/// carriage return anywhere (the splitting depends on the coreutils
+/// version), escapes, `$` expansion, `#` comments and unbalanced quotes are
+/// not modelled, so they yield `None`.
+fn split_env_string(s: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (_, '\u{b}' | '\u{c}' | '\r') => return None,
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\' | '$') => return None,
+            (Some(_), c) => word.get_or_insert_with(String::new).push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+            }
+            (None, '\\' | '$') => return None,
+            (None, '#') if word.is_none() => return None,
+            (None, ' ' | '\t' | '\n') => words.extend(word.take()),
+            (None, c) => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// Read the shebang opening `sample`. A direct interpreter path names its
+/// basename. For `env`, options are parsed as GNU env does: `-S` /
+/// `--split-string` splits the rest with quotes, `-i`/`-0`/`-v` flags are
+/// skipped, `-u NAME`, `-C DIR`, `--unset=NAME` and `--chdir=DIR` take a
+/// value, and `VAR=value` assignments precede the program. Anything else
+/// makes the shebang ambiguous.
+fn read_shebang(sample: &str) -> Shebang {
+    let Some(rest) = sample
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("#!"))
+    else {
+        return Shebang::Absent;
+    };
+    let rest = rest.trim();
+    let (path, args) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
+    // A word outside `-S` holding a quote, escape, `$` or a byte only `-S`
+    // would split on (vertical tab, form feed, carriage return) cannot be
+    // read with confidence.
+    let unquoted =
+        |w: &str| !w.contains(['\'', '"', '\\', '$']) && !w.contains(ENV_SPLIT_SEPARATORS);
+    let base = |w: &str| w[w.rfind('/').map_or(0, |i| i + 1)..].to_string();
+    if path.is_empty() || !unquoted(path) {
+        return Shebang::Ambiguous;
+    }
+    if base(path) != "env" {
+        return Shebang::Program(base(path));
+    }
+    // Tokens before `-S` are plain words; `-S` splits everything after it.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut remaining = args.trim_start();
+    while !remaining.is_empty() {
+        let (word, tail) = remaining.split_once([' ', '\t']).unwrap_or((remaining, ""));
+        let split = word
+            .strip_prefix("--split-string=")
+            .or_else(|| (word == "--split-string").then_some(""))
+            .or_else(|| word.strip_prefix("-S"));
+        if let Some(attached) = split {
+            let Some(words) = split_env_string(&format!("{attached} {tail}")) else {
+                return Shebang::Ambiguous;
+            };
+            tokens.extend(words);
+            break;
+        }
+        if !unquoted(word) {
+            return Shebang::Ambiguous;
+        }
+        tokens.push(word.to_string());
+        remaining = tail.trim_start();
+    }
+    let mut tokens = tokens.into_iter();
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "-i" | "-" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {}
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                if tokens.next().is_none() {
+                    return Shebang::Ambiguous;
+                }
+            }
+            t if t.starts_with("--unset=") || t.starts_with("--chdir=") => {}
+            t if t.len() > 2 && (t.starts_with("-u") || t.starts_with("-C")) => {}
+            t if t.starts_with('-') => return Shebang::Ambiguous,
+            t if t.contains('=') => {}
+            t if t.is_empty() || t.contains(ENV_SPLIT_SEPARATORS) => return Shebang::Ambiguous,
+            t => return Shebang::Program(base(t)),
+        }
+    }
+    Shebang::Ambiguous
+}
+
+fn is_shell(program: &str) -> bool {
+    matches!(program, "bash" | "sh" | "zsh" | "dash" | "ksh")
+}
+
+/// True when the shebang forbids rewriting `code` as `language`: it is
+/// ambiguous, or it names a shell and `language` is not Bash. Shell bytes
+/// rewritten by another grammar lose commands.
+fn shebang_blocks_rewrite(code: &str, language: CodeLanguage) -> bool {
+    match read_shebang(code) {
+        Shebang::Absent => false,
+        Shebang::Ambiguous => true,
+        Shebang::Program(p) => is_shell(&p) && language != CodeLanguage::Bash,
+    }
+}
+
+/// True when `code` holds a PHP open tag anywhere: `<?php` followed by an
+/// ASCII space, tab, CR or LF (the only separators PHP's lexer accepts; a
+/// no-break space is not one) or the end of the input, or the echo tag `<?=` (always on
+/// since PHP 5.4). PHP processes these before any other language sees the
+/// text, even inside that language's strings. `<?php-stylesheet` is an XML
+/// processing instruction, not a tag: PHP's lexer requires the whitespace,
+/// and with `short_open_tag` off (the recommended php.ini setting) `<?`
+/// alone opens nothing.
+fn contains_php_tag(code: &str) -> bool {
+    code.contains("<?=")
+        || code.match_indices("<?php").any(|(i, tag)| {
+            code[i + tag.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        })
+}
+
+/// True when byte `pos` lies in literal text of `root`'s parse: a string,
+/// comment, regex literal or JSX text, where another language's keywords are
+/// data rather than code.
+fn inside_literal_text(root: Node, pos: usize) -> bool {
+    let mut node = root.descendant_for_byte_range(pos, pos + 1);
+    while let Some(n) = node {
+        let kind = n.kind();
+        if kind.contains("string")
+            || kind.contains("comment")
+            || kind.contains("regex")
+            || kind == "jsx_text"
+        {
+            return true;
+        }
+        node = n.parent();
+    }
+    false
 }
 
 /// Detect the language of `code`. Mirrors `detect_language`: regex prefilter
@@ -857,12 +1224,47 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
         }
     }
 
+    // Disambiguation: PHP's sigil variables overlap Perl's prefilter; an
+    // explicit `<?php` open tag is unambiguous.
+    if get(&candidates, CodeLanguage::Php).is_some() && sample.contains("<?php") {
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
+    // Perl dominance guard: Perl is not compressed, so a Perl-looking input
+    // is Unknown rather than mis-detected as something that would be.
+    if let Some(perl_score) = get(&candidates, CodeLanguage::Perl) {
+        let best_non_perl = candidates
+            .iter()
+            .filter(|(l, _)| *l != CodeLanguage::Perl)
+            .map(|(_, s)| *s)
+            .max()
+            .unwrap_or(0);
+        if perl_score > best_non_perl {
+            return (CodeLanguage::Unknown, 0.0);
+        }
+        candidates.retain(|(l, _)| *l != CodeLanguage::Perl);
+    }
+
+    // Bash has no linked grammar; a shebang naming it decides, even when
+    // the body also parses as another language (bare commands are valid
+    // JavaScript statements).
+    match read_shebang(&sample) {
+        Shebang::Program(p) if is_shell(&p) => return (CodeLanguage::Bash, 1.0),
+        // The label cannot come from it, and nothing may rewrite it.
+        Shebang::Ambiguous => return (CodeLanguage::Unknown, 0.0),
+        _ => {}
+    }
+    // Checked against the parse phase below (see the marker check there).
+    let marker = unlinked_language_marker(&sample, &candidates);
+
     // Phase 2: tree-sitter, fewest errors then most top-level children.
-    // (tree-sitter is always available in the Rust port.)
+    // The remaining grammar-less candidates are skipped, as the reference
+    // skips a grammar its parser cannot load.
     let code_bytes_src = char_prefix(code, 10000);
     let mut best_lang = CodeLanguage::Unknown;
     let mut min_errors = i64::MAX;
     let mut best_node_count: i64 = 0;
+    let mut best_tree = None;
 
     // Sort candidates by score desc, stable (preserves enum order on ties).
     let mut sorted_candidates = candidates.clone();
@@ -882,6 +1284,22 @@ pub fn detect_language(code: &str) -> (CodeLanguage, f64) {
             min_errors = error_count;
             best_lang = *lang;
             best_node_count = node_count;
+            best_tree = Some(tree);
+        }
+    }
+
+    // C# and PHP have no linked grammar, so the race above cannot weigh
+    // them and a competing grammar would win (PHP read as JavaScript, C# as
+    // Java, which also accepts `using System;`). Their marker wins unless
+    // every occurrence is literal text (a string, comment, regex or JSX
+    // text) in the winning grammar's parse. A clean parse alone does not identify the language.
+    if let Some((lang, at)) = marker {
+        let quoted = best_tree.as_ref().is_some_and(|t: &Tree| {
+            at.iter()
+                .all(|&pos| inside_literal_text(t.root_node(), pos))
+        });
+        if !quoted {
+            return (lang, 1.0);
         }
     }
 
@@ -958,33 +1376,47 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0);
         }
 
-        // Detect or use specified language.
-        let (detected_lang, confidence) = if let Some(lang) = language {
-            match CodeLanguage::from_name(&lang.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else if let Some(hint) = &self.config.language_hint {
-            match CodeLanguage::from_name(&hint.to_lowercase()) {
-                Some(l) => (l, 1.0),
-                None => (CodeLanguage::Unknown, 1.0),
-            }
-        } else {
-            detect_language(code)
+        // Detect or use the specified language. A hint may be an alias or
+        // unrecognized; unknown hints fall back to content detection.
+        let hint = language.filter(|l| !l.is_empty()).or(self
+            .config
+            .language_hint
+            .as_deref()
+            .filter(|l| !l.is_empty()));
+        let (detected_lang, confidence) = match hint.map(coerce_language) {
+            Some(lang) if lang != CodeLanguage::Unknown => (lang, 1.0),
+            _ => detect_language(code),
         };
 
-        // Unknown language → fallback (Kompress) or passthrough.
-        if detected_lang == CodeLanguage::Unknown {
-            // The Rust engine does not own the Kompress model, so this is
-            // always the passthrough branch (fixtures are recorded with
-            // fallback_to_kompress=False). The live-zone dispatcher leaves
-            // the declined block unchanged too: code is never handed to the
+        match detected_lang {
+            // Unknown → fallback (Kompress) or passthrough. The Rust engine
+            // does not own the Kompress model, and the live-zone dispatcher
+            // leaves a declined block unchanged: code is never handed to the
             // prose model, which drops keywords (#4214).
-            return CodeCompressionResult {
-                language: CodeLanguage::Unknown,
-                language_confidence: 0.0,
-                ..passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
-            };
+            CodeLanguage::Unknown => {
+                return passthrough_result(code, original_tokens, CodeLanguage::Unknown, 0.0)
+            }
+            // Perl's parser is quarantined; Perl is never rewritten.
+            // Bash control flow uses anonymous delimiters (`then`/`fi`,
+            // `do`/`done`) a generic reassembler cannot preserve, so shell is
+            // returned byte-for-byte. The reference validates it first; with
+            // no Bash grammar linked there is nothing to validate against,
+            // which it reports as valid too.
+            CodeLanguage::Perl | CodeLanguage::Bash => {
+                return passthrough_result(code, original_tokens, detected_lang, confidence)
+            }
+            _ => {}
+        }
+
+        // A rewrite must not drop or alter bytes of a language its grammar
+        // does not understand. PHP processes its tags before any other
+        // language sees the text (inside that language's strings too), so
+        // with a PHP tag present no other grammar may rewrite the input,
+        // whatever the hint or detection says. Likewise a shebang naming a
+        // shell (when the grammar is not Bash) or one that cannot be read
+        // with confidence: when signals conflict, pass through.
+        if contains_php_tag(code) || shebang_blocks_rewrite(code, detected_lang) {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
         // Parse + compress (tree-sitter always available here).
@@ -1163,14 +1595,14 @@ fn assemble_in_source_order(structure: &CodeStructure, code: &str) -> String {
     parts.join("\n")
 }
 
-/// True when `gap` has a line holding only spaces or tabs between two line
-/// breaks (Python's `\n[ \t]*\n`).
+/// True when `gap` has a line holding only spaces, tabs or a CR between two
+/// line breaks (Python's `\n[ \t\r]*\n`; a CRLF blank line is `\r\n\r\n`).
 fn has_blank_line(gap: &str) -> bool {
     let lines: Vec<&str> = gap.split('\n').collect();
     lines.len() > 2
         && lines[1..lines.len() - 1]
             .iter()
-            .any(|line| line.chars().all(|c| c == ' ' || c == '\t'))
+            .any(|line| line.chars().all(|c| c == ' ' || c == '\t' || c == '\r'))
 }
 
 /// Convert a tree-sitter column (a UTF-8 byte offset) to a char index, for
@@ -1634,14 +2066,11 @@ impl<'a> Ctx<'a> {
     /// every sibling is emitted on its own, comments included, so the line is
     /// cut at the node's end; inside a class or module body a trailing
     /// comment stays, up to its own end. Mirrors `_get_exact_node_lines`.
-    fn exact_node_lines(&self, node: Node) -> Vec<String> {
-        self.exact_node_lines_with(node, None, true)
-    }
-
-    /// `exact_node_lines` with `end_node` (a sibling on the node's last row,
-    /// such as the `;` after a C++ class) moving the cut past that sibling,
-    /// and `trailing_comments: false` cutting at the end exactly, for a
-    /// caller that emits what follows itself.
+    ///
+    /// `end_node` (a sibling on the node's last row, such as the `;` after a
+    /// C++ class) moves the cut past that sibling, and `trailing_comments:
+    /// false` cuts at the end exactly, for a caller that emits what follows
+    /// itself.
     fn exact_node_lines_with(
         &self,
         node: Node,
@@ -1713,7 +2142,10 @@ impl<'a> Ctx<'a> {
         // re-emits the uncaptured wrapper verbatim: its content would appear
         // twice. Undo the nested captures so the wrapper goes out once.
         for child in &root_children {
-            let snapshot = st.structure.clone();
+            // Lengths, not a clone: buckets only grow while a root node is
+            // visited, so truncating undoes it. Cloning every bucket per root
+            // node made a 16,000-line barrel file take seconds.
+            let snapshot = st.structure.lengths();
             let captured_before = st.captured.len();
             let imports_before = st.import_entries.len();
             self.visit(*child, &mut st);
@@ -1721,26 +2153,26 @@ impl<'a> Ctx<'a> {
             let nested_captures = st.captured[captured_before..]
                 .iter()
                 .any(|(s, e)| child.start_byte() <= *s && *e <= child.end_byte());
-            if nested_captures && !st.captured.contains(&child_range) {
-                st.structure = snapshot;
+            // Only this visit can have captured the root node's own range, so
+            // look in its additions: a lookup in the whole list was quadratic.
+            if nested_captures && !st.captured[captured_before..].contains(&child_range) {
+                st.structure.truncate_to(&snapshot);
                 st.captured.truncate(captured_before);
                 st.import_entries.truncate(imports_before);
             } else if self.lang.source_ordered {
                 // Whatever this root node added to the buckets is its text.
+                let st_ref = &st.structure;
                 let added: Vec<String> = [
-                    (&snapshot.header_code, &st.structure.header_code),
-                    (&snapshot.imports, &st.structure.imports),
-                    (&snapshot.type_definitions, &st.structure.type_definitions),
-                    (&snapshot.class_definitions, &st.structure.class_definitions),
-                    (
-                        &snapshot.function_signatures,
-                        &st.structure.function_signatures,
-                    ),
-                    (&snapshot.top_level_code, &st.structure.top_level_code),
-                    (&snapshot.other, &st.structure.other),
+                    (snapshot.header_code, &st_ref.header_code),
+                    (snapshot.imports, &st_ref.imports),
+                    (snapshot.type_definitions, &st_ref.type_definitions),
+                    (snapshot.class_definitions, &st_ref.class_definitions),
+                    (snapshot.function_signatures, &st_ref.function_signatures),
+                    (snapshot.top_level_code, &st_ref.top_level_code),
+                    (snapshot.other, &st_ref.other),
                 ]
                 .into_iter()
-                .flat_map(|(before, after)| after[before.len()..].iter().cloned())
+                .flat_map(|(before, after)| after[before..].iter().cloned())
                 .collect();
                 for text in added {
                     st.structure
@@ -1846,9 +2278,24 @@ impl<'a> Ctx<'a> {
             let mut has_func_or_class = false;
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                if self.lang.is_function(child.kind()) || self.lang.is_class(child.kind()) {
+                // A class goes through the class path so its methods
+                // compress; `export default class {}` is an anonymous
+                // `class` node. A one-line class has nothing to compress and
+                // stays on the function path. Mirrors the Python branch.
+                let is_class = self.lang.is_class(child.kind()) || child.kind() == "class";
+                if self.lang.is_function(child.kind()) || is_class {
                     has_func_or_class = true;
-                    let compressed = self.compress_function_ast(child);
+                    let multi_line = child.start_position().row != child.end_position().row;
+                    let compressed = if is_class && multi_line {
+                        // The export owns what follows the class (a comment,
+                        // a `;`): `export_suffix` below copies it once, as
+                        // `compress_prefix_wrapper` does.
+                        self.compress_class_ast_with(child, false)
+                    } else {
+                        // The export owns what follows the definition here
+                        // too (`export default class {} // note`).
+                        self.compress_function_ast_with(child, false)
+                    };
                     let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                     let export_suffix = &self.code[child.end_byte()..node.end_byte()];
                     st.structure.function_signatures.push(format!(
@@ -1971,8 +2418,16 @@ impl<'a> Ctx<'a> {
 
     /// Compress a function/method body. Mirrors `_compress_function_ast`.
     fn compress_function_ast(&self, node: Node) -> String {
+        self.compress_function_ast_with(node, true)
+    }
+
+    /// `compress_function_ast` with `trailing_comments: false` stopping the
+    /// output at the node's own end, for a caller that copies what follows it
+    /// (`export default class {} // c` holds the comment as a child of the
+    /// export, not of the class). Mirrors the Python keyword.
+    fn compress_function_ast_with(&self, node: Node, trailing_comments: bool) -> String {
         let start_row = node.start_position().row;
-        let node_lines_owned = self.exact_node_lines(node);
+        let node_lines_owned = self.exact_node_lines_with(node, None, trailing_comments);
         let node_lines: Vec<&str> = node_lines_owned.iter().map(|s| s.as_str()).collect();
         let node_text = node_lines.join("\n");
 
@@ -2036,9 +2491,13 @@ impl<'a> Ctx<'a> {
                 opening_brace_line = Some(body_lines[0]);
                 body_lines = body_lines[1..].to_vec();
             }
+            // The parsed `}` also finds the closer when a comment follows it
+            // on its row (`} // end work`, `return t; } // done`); the grammar
+            // puts such a comment inside the body, after the `}`.
             if body_lines
                 .last()
                 .is_some_and(|l| l.trim_end().ends_with('}'))
+                || (!body_lines.is_empty() && ends_with_closing_brace(body_node))
             {
                 closing_brace_line = Some(body_lines[body_lines.len() - 1]);
                 body_lines = body_lines[..body_lines.len() - 1].to_vec();
@@ -2135,6 +2594,31 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             body_stmts.push((child.start_position().row, child.end_position().row));
+        }
+
+        // A statement on the signature row (`work() { this.start();`) is
+        // already in the signature line, and one on the closing-brace row
+        // (`return t; }`) in the closing line: keep only their other rows.
+        // Mirrors the Python clipping.
+        if brace_in_signature || closing_brace_line.is_some() {
+            let first_free = if brace_in_signature {
+                body_start_line + 1
+            } else {
+                0
+            };
+            let last_free = if closing_brace_line.is_some() {
+                body_end_line.checked_sub(1)
+            } else {
+                Some(body_end_line)
+            };
+            body_stmts = body_stmts
+                .into_iter()
+                .filter_map(|(s_row, e_row)| {
+                    let s_row = s_row.max(first_free);
+                    let e_row = e_row.min(last_free?);
+                    (s_row <= e_row).then_some((s_row, e_row))
+                })
+                .collect();
         }
 
         // Statements can share a physical line (`a = 1; b = 2`): merge
@@ -2238,12 +2722,19 @@ impl<'a> Ctx<'a> {
         // C++ `class S {};`: the `;` is a sibling of the class node, and the
         // extractor marks it captured with the class, so it must be emitted
         // here or the output loses it and fails validation.
+        // A body that opens and closes on the class's first row has nothing
+        // to compress either, even when the node runs on past it (C++
+        // `class S {} __attribute__((` / `aligned(32)));`): the rebuild below
+        // renders the rows after the body only when the body closes on a
+        // later row, so it would keep the first row and drop the rest.
         let semicolon = if owns_terminator {
             same_line_trailing_semicolon(node)
         } else {
             None
         };
-        let Some(body_node) = body_node.filter(|_| start_row != node.end_position().row) else {
+        let Some(body_node) = body_node.filter(|body| {
+            start_row != node.end_position().row && body.end_position().row != start_row
+        }) else {
             if let Some(semicolon) = semicolon.filter(|_| !is_top_level(node)) {
                 // In a body the comments stay with the class, on both sides
                 // of the `;`: `class S {} /* note */; ///< docs`.
@@ -2307,7 +2798,15 @@ impl<'a> Ctx<'a> {
         let mut groups: Vec<(Vec<Node>, usize, usize)> = Vec::new();
         let mut bcursor = body_node.walk();
         for child in body_node.children(&mut bcursor) {
-            if !child.is_named() {
+            // A `;` on a row of its own separates members (`x = 1` / `;` /
+            // `["y"] = 2;`): dropping its row joins the next member onto the
+            // previous initializer. A `;` on a member's row is emitted with it.
+            if !child.is_named()
+                && (child.kind() != ";"
+                    || groups
+                        .last()
+                        .is_some_and(|g| child.start_position().row <= g.2))
+            {
                 continue;
             }
             let (first, last) = rows(child);
@@ -2401,7 +2900,52 @@ impl<'a> Ctx<'a> {
                     .chars()
                     .take(char_col(closing_line, body_node.end_position().column))
                     .collect();
-                if let Some(semicolon) = semicolon {
+                if node.end_byte() > body_node.end_byte()
+                    && node.end_position().row == body_end_line
+                {
+                    // The TS/JS grammars put a same-row comment after the body
+                    // inside the class node (`class C {...} // note`). It is
+                    // the class's own text, so nothing else emits it.
+                    closing_text = closing_line
+                        .chars()
+                        .take(char_col(closing_line, node.end_position().column))
+                        .collect();
+                }
+                // A comment (`} /* note` / `continued */`) or a C++ attribute
+                // (`} __attribute__((` / `aligned(32)))`) that starts there
+                // and ends on a later row is inside the class node too: keep
+                // its rows, cut at the node's end.
+                let mut tail_rows: Vec<String> = Vec::new();
+                if node.end_byte() > body_node.end_byte() && node.end_position().row > body_end_line
+                {
+                    closing_text = closing_line.to_string();
+                    let end_row = node.end_position().row;
+                    tail_rows.extend(
+                        self.code_lines[body_end_line + 1..end_row]
+                            .iter()
+                            .map(|s| s.to_string()),
+                    );
+                    let last_row = self.code_lines[end_row];
+                    let mut last_text: String = last_row
+                        .chars()
+                        .take(char_col(last_row, node.end_position().column))
+                        .collect();
+                    if let Some(semicolon) = semicolon {
+                        // The `;` sits on the node's last row, so the
+                        // terminator rules below apply to that row.
+                        if is_top_level(node) {
+                            last_text.push(';');
+                        } else {
+                            let end_col = trailing_comment_end(
+                                semicolon,
+                                last_row,
+                                char_col(last_row, semicolon.end_position().column),
+                            );
+                            last_text = last_row.chars().take(end_col).collect();
+                        }
+                    }
+                    tail_rows.push(last_text);
+                } else if let Some(semicolon) = semicolon {
                     if is_top_level(node) {
                         // A comment before the `;` is emitted on its own.
                         closing_text.push(';');
@@ -2430,9 +2974,16 @@ impl<'a> Ctx<'a> {
                     );
                     closing_text = closing_line.chars().take(end_col).collect();
                 }
-                if !closing_text.trim().is_empty() {
+                let header_row = body_end_line - node_start_line;
+                if header_row < header_lines.len() {
+                    // The body closes on a header row (`@sealed` / `class C {}
+                    // // note`): the header already holds that row whole, so
+                    // it gets the closing text in place and is emitted once.
+                    result_parts[header_row] = closing_text;
+                } else if !closing_text.trim().is_empty() {
                     result_parts.push(closing_text);
                 }
+                result_parts.extend(tail_rows);
             }
         } else if body_end_rel < node_lines.len() {
             result_parts.extend(node_lines[body_end_rel..].iter().map(|s| s.to_string()));
@@ -2469,8 +3020,8 @@ impl<'a> Ctx<'a> {
             // In a body the comments after the wrapper stay with it, as they
             // do for any member (`} /* note */; // why`). Only a held class
             // leaves them to the wrapper: a held function keeps its own
-            // trailing comments (`exact_node_lines`), so appending them here
-            // would repeat them.
+            // trailing comments (`exact_node_lines_with`), so appending them
+            // here would repeat them.
             let last_line = self.code_lines[node.end_position().row];
             let end_col = char_col(last_line, node.end_position().column);
             let comments_end = trailing_comment_end(node, last_line, end_col);
@@ -2764,6 +3315,458 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         assert_eq!(r.compressed, "def f(): pass"); // < min_tokens → passthrough
         assert_eq!(r.compression_ratio, 1.0);
         assert_eq!(r.language, CodeLanguage::Unknown);
+    }
+
+    // ─── Language hints and detection ported from the Python reference ──
+
+    fn eager() -> CodeAwareCompressor {
+        CodeAwareCompressor::new(CodeCompressorConfig {
+            min_tokens_for_compression: 1,
+            enable_ccr: false,
+            fallback_to_kompress: false,
+            ..CodeCompressorConfig::default()
+        })
+    }
+
+    /// A function long enough to be truncated at the default 5-line budget.
+    fn long_python_fn(name: &str) -> String {
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        format!("def {name}(x):\n{body}    return x\n")
+    }
+
+    #[test]
+    fn language_aliases_and_unknown_hints() {
+        let code = long_python_fn("f");
+        let r = eager().compress_with(&code, Some("py"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+        // An unrecognized hint falls back to detection instead of Unknown.
+        let r = eager().compress_with(&code, Some("text"), "");
+        assert_eq!(r.language, CodeLanguage::Python);
+        assert_ne!(r.compressed, code);
+    }
+
+    #[test]
+    fn shell_and_perl_are_returned_unchanged() {
+        let sh = "#!/bin/bash\nset -euo pipefail\nfor f in *.txt; do\n  if [ -s \"$f\" ]; then\n    echo \"$f\"\n  fi\ndone\n";
+        let r = eager().compress_with(sh, Some("sh"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh)
+        );
+        let pl = "use strict;\nmy $x = 1;\nsub add {\n  my ($a, $b) = @_;\n  return $a + $b;\n}\n";
+        let r = eager().compress_with(pl, Some("perl"), "");
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Perl, pl)
+        );
+    }
+
+    fn perl_script() -> String {
+        let subs: String = (0..6)
+            .map(|i| {
+                format!(
+                    "sub handler_{i} {{\n    my ($path, $opts) = @_;\n    my $count = 0;\n    \
+                     for my $line (split /\\n/, $path) {{\n        $count++ if $line =~ /x{i}/;\n    }}\n    \
+                     return $count;\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/usr/bin/perl\nuse strict;\nuse warnings;\n\nmy %seen;\n\n{subs}")
+    }
+
+    fn bash_script() -> String {
+        let fns: String = (0..6)
+            .map(|i| {
+                format!(
+                    "deploy_{i}() {{\n  local target=\"${{1:-prod}}\"\n  if [[ -z \"$target\" ]]; then\n    \
+                     return 1\n  fi\n  for f in ./build/{i}/*; do\n    cp \"$f\" \"/srv/$target/\"\n  \
+                     done\n}}\n\n"
+                )
+            })
+            .collect();
+        format!("#!/bin/bash\nset -euo pipefail\n\n{fns}")
+    }
+
+    #[test]
+    fn undetected_perl_and_detected_bash_are_returned_unchanged() {
+        // No hint: the live-zone dispatcher calls `compress` without one.
+        let perl = perl_script();
+        let r = eager().compress(&perl);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Unknown, perl.as_str())
+        );
+        let sh = bash_script();
+        let r = eager().compress(&sh);
+        assert_eq!(
+            (r.language, r.compressed.as_str()),
+            (CodeLanguage::Bash, sh.as_str())
+        );
+    }
+
+    #[test]
+    fn unambiguous_unlinked_languages_win_detection_and_pass_through() {
+        // PHP and C# have no linked grammar; a competing grammar
+        // (JavaScript, Java) must not be selected over their own markers.
+        let php = "<?php\nfunction greet() { return \"hello\"; }\n";
+        let cs = "using System;\nnamespace Example {\n    public class Greeter {\n        \
+                  public int Value { get; set; }\n    }\n}\n";
+        for (code, lang) in [(php, CodeLanguage::Php), (cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code));
+        }
+    }
+
+    #[test]
+    fn markers_inside_well_parsed_code_do_not_override_its_grammar() {
+        // A PHP tag, shell shebang or C# accessor quoted inside a file that a
+        // linked grammar parses cleanly must not label it PHP/Bash/C# (which
+        // would pass the whole file through uncompressed).
+        let funcs: String = (0..4)
+            .map(|i| long_python_fn(&format!("render{i}")))
+            .collect();
+        for (embedded, label) in [
+            ("<?php\necho 'hi';\n", "php tag"),
+            ("#!/bin/bash\nset -e\necho ok\n", "shebang"),
+            ("public int Value { get; set; }\n", "c# accessor"),
+            ("using System;\nnamespace Example {\n}\n", "c# using"),
+        ] {
+            let py = format!("\"\"\"Template:\n{embedded}\"\"\"\n\n{funcs}");
+            assert_eq!(detect_language(&py).0, CodeLanguage::Python, "{label}");
+            let r = eager().compress(&py);
+            if label == "php tag" {
+                // Labelled Python, but a PHP tag is never rewritten around.
+                assert_eq!(r.compressed, py, "{label}");
+            } else {
+                assert_ne!(r.compressed, py, "{label}: Python file must still compress");
+            }
+        }
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        let js = format!("const tag = `\n<?php echo 1; ?>\n`;\n\n{js_fns}");
+        assert_eq!(detect_language(&js).0, CodeLanguage::Javascript);
+        // A shebang only counts at the very start of the input.
+        let sh = "#!/bin/bash\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n";
+        assert_eq!(detect_language(sh), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
+    fn unlinked_languages_that_also_parse_cleanly_elsewhere_pass_through() {
+        // Bare shell commands are valid JavaScript expression statements and
+        // `using System;` is a valid Java declaration, but a JavaScript or
+        // Java rewrite would corrupt them (a `//` marker is not a Bash
+        // comment). The reference labels both bash / csharp too.
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        let sh = format!(
+            "#!/bin/bash\nfunction diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        );
+        let calls: String = (0..12)
+            .map(|i| format!("        Console.WriteLine(\"line {i}\");\n"))
+            .collect();
+        let cs = format!(
+            "using System;\n\npublic class Greeter {{\n    public void Run() {{\n{calls}    }}\n}}\n"
+        );
+        for (code, lang) in [(&sh, CodeLanguage::Bash), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code), (lang, 1.0));
+            let r = eager().compress(code);
+            assert_eq!((r.language, r.compressed.as_str()), (lang, code.as_str()));
+        }
+    }
+
+    #[test]
+    fn bash_without_a_shebang_and_c_follow_the_reference() {
+        // Shell functions without a shebang are not rewritten; the
+        // reference (which labels this PHP) is no guide here, so the Rust
+        // port must at least not corrupt it.
+        let cmds: String = (0..12).map(|i| format!("  echo step{i};\n")).collect();
+        let sh = format!(
+            "function diagnostics() {{\n  pwd;\n{cmds}}}\n\nfunction report() {{\n{cmds}}}\n"
+        );
+        assert_eq!(eager().compress(&sh).compressed, sh);
+        // C is compressed by a C-family grammar (the reference may pick
+        // C++, which accepts it), never by an unrelated one.
+        let body: String = (0..12)
+            .map(|i| format!("    total += values[{i}] * {i};\n"))
+            .collect();
+        let c: String = std::iter::once("#include <stdio.h>\n\n".to_string())
+            .chain((0..3).map(|k| {
+                format!("static int sum{k}(const int *values) {{\n    int total = 0;\n{body}    return total;\n}}\n\n")
+            }))
+            .collect();
+        assert!(matches!(
+            detect_language(&c).0,
+            CodeLanguage::C | CodeLanguage::Cpp
+        ));
+        let r = eager().compress(&c);
+        assert!(r.syntax_valid && r.compressed != c);
+    }
+
+    fn long_js_helpers() -> String {
+        (0..3)
+            .map(|k| {
+                let body: String = (0..12)
+                    .map(|i| format!("  const w{i} = x + {i};\n"))
+                    .collect();
+                format!("function helper{k}(x) {{\n{body}  return x;\n}}\n\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn php_tags_are_never_rewritten_by_another_grammar() {
+        // PHP processes `<?php` / `<?=` before the JavaScript engine sees the
+        // text, even inside a JavaScript string. A JavaScript rewrite that
+        // omits statements could drop them, so the input passes through,
+        // with or without a hint. The reference labels this PHP.
+        let stmts: String = (0..8)
+            .map(|i| format!("  const v{i} = {i} * 2;\n"))
+            .collect();
+        let code = format!(
+            "function renderLabels() {{\n{stmts}  const tpl = `\n<?php foreach ($labels as $l): ?>\n`;\n  \
+             return <?= json_encode($labels) ?>;\n}}\n\n{}",
+            long_js_helpers()
+        );
+        for hint in [None, Some("javascript")] {
+            assert_eq!(
+                eager().compress_with(&code, hint, "").compressed,
+                code,
+                "{hint:?}"
+            );
+        }
+        // `"<?php"` is not a tag (PHP needs whitespace after it), so plain
+        // JavaScript quoting it still compresses, as in the reference.
+        let quoted = format!("const tag = \"<?php\";\n\n{}", long_js_helpers());
+        assert_ne!(eager().compress(&quoted).compressed, quoted);
+    }
+
+    #[test]
+    fn only_real_php_open_tags_block_a_rewrite() {
+        // `<?php` opens a tag only when followed by whitespace or the end of
+        // the input; `<?php-stylesheet` is an XML processing instruction.
+        let pi = format!(
+            "const header = `<?php-stylesheet href=\"a.css\"?>`;\n\n{}",
+            long_js_helpers()
+        );
+        assert_ne!(eager().compress(&pi).compressed, pi);
+        for tag in ["<?php ", "<?php\n", "<?php\t", "<?= "] {
+            let js = format!("const t = `{tag}x`;\n\n{}", long_js_helpers());
+            assert_eq!(eager().compress(&js).compressed, js, "{tag:?}");
+        }
+        let at_end = format!("{}const t = `\n<?php", long_js_helpers());
+        assert!(contains_php_tag(&at_end));
+        // Only ASCII space, tab, CR and LF end the tag; a no-break space
+        // (U+00A0) does not.
+        assert!(!contains_php_tag("const t = `<?php\u{a0}x`;"));
+        assert!(contains_php_tag("const t = `<?php\rx`;"));
+    }
+
+    /// Shell functions of bare commands: valid JavaScript too, so a wrong
+    /// label would let the JavaScript compressor drop commands and insert a
+    /// `//` marker Bash does not treat as a comment.
+    fn js_parseable_shell_body() -> String {
+        let words = [
+            "pwd", "hostname", "uptime", "whoami", "date", "id", "groups", "env",
+        ];
+        let cmds: String = words.iter().map(|w| format!("  {w};\n")).collect();
+        format!(
+            "function diagnostics() {{\n{cmds}{cmds}}}\n\nfunction report() {{\n{cmds}{cmds}}}\n"
+        )
+    }
+
+    #[test]
+    fn env_shebangs_are_split_like_gnu_env() {
+        let body = js_parseable_shell_body();
+        // Without a shebang the body really is rewritten as JavaScript.
+        assert_ne!(
+            eager()
+                .compress_with(&body, Some("javascript"), "")
+                .compressed,
+            body
+        );
+        for shebang in [
+            "#!/usr/bin/env -S \"bash\"",
+            "#!/usr/bin/env -S 'bash' -e",
+            "#!/usr/bin/env -S -C /tmp bash",
+            "#!/usr/bin/env -S --chdir=/tmp bash",
+            "#!/usr/bin/env -S -u X bash",
+            "#!/usr/bin/env -S -i FOO=\"a b\" bash",
+        ] {
+            let sh = format!("{shebang}\n{body}");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+            assert_eq!(eager().compress(&sh).compressed, sh, "{shebang}");
+        }
+        // Quoted arguments after the program do not change it.
+        let deno = format!(
+            "#!/usr/bin/env -S \"deno\" run --allow-run=\"sh\"\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+    }
+
+    #[test]
+    fn env_split_string_separators_depend_on_the_coreutils_version() {
+        // coreutils 8.32 keeps vertical tab, form feed and carriage return
+        // inside a word; newer GNU env splits on them. A `-S` string holding
+        // one has no single reading, so the shebang is ambiguous and the
+        // input passes through byte for byte, with no hint or a JavaScript
+        // hint, as does a word outside -S holding one. Space, tab and
+        // newline still separate.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env -S bash\u{b}-e",
+            "#!/usr/bin/env -S bash\u{c}-e",
+            "#!/usr/bin/env -S bash\r-e",
+            "#!/usr/bin/env -S\u{b}bash",
+            "#!/usr/bin/env -S X=a\u{b}node bash",
+            "#!/usr/bin/env -S X=a\u{c}node bash",
+            "#!/usr/bin/env -S X=a\rnode bash",
+            "#!/usr/bin/env -S \"X=a\u{b}node\" bash",
+            "#!/usr/bin/env bash\u{b}-e",
+            "#!/bin/bash\u{b}-e",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang:?} {hint:?}"
+                );
+            }
+        }
+        let tab = format!("#!/usr/bin/env -S X=a\tbash -e\n{body}");
+        assert_eq!(detect_language(&tab), (CodeLanguage::Bash, 1.0));
+    }
+
+    #[test]
+    fn an_ambiguous_shebang_passes_the_input_through() {
+        // Forms whose interpreter cannot be read with confidence: an
+        // unknown env option, an unbalanced quote, a variable, a program
+        // name with a space (`-S "deno run"` looks for a program called
+        // `deno run`). None may label the input, and no grammar rewrites
+        // it, even with a hint.
+        let body = js_parseable_shell_body();
+        for shebang in [
+            "#!/usr/bin/env --frobnicate bash",
+            "#!/usr/bin/env -S \"bash",
+            "#!/usr/bin/env -S ${SHELL}",
+            "#!/usr/bin/env -S \"deno run\"",
+        ] {
+            let code = format!("{shebang}\n{body}");
+            for hint in [None, Some("javascript")] {
+                assert_eq!(
+                    eager().compress_with(&code, hint, "").compressed,
+                    code,
+                    "{shebang} {hint:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shebang_names_bash_only_through_its_interpreter() {
+        // `sh` here is a Deno permission argument, not the interpreter.
+        let deno = format!(
+            "#!/usr/bin/env -S deno run --allow-run=sh\n{}",
+            long_js_helpers()
+        );
+        assert_eq!(detect_language(&deno).0, CodeLanguage::Javascript);
+        assert_ne!(eager().compress(&deno).compressed, deno);
+        for shebang in [
+            "#!/bin/bash",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S bash -e",
+            "#!/bin/sh -eu",
+            "#!/usr/bin/env FOO=1 zsh",
+        ] {
+            let sh = format!("{shebang}\nset -e\nif [ -n \"$1\" ]; then\n  echo \"$1\"\nfi\n");
+            assert_eq!(detect_language(&sh), (CodeLanguage::Bash, 1.0), "{shebang}");
+        }
+    }
+
+    #[test]
+    fn csharp_markers_in_javascript_literals_do_not_count() {
+        // A regex literal and JSX text are literal context, like strings.
+        for prefix in [
+            "const accessor = /get; set;/;\n\n",
+            "const snippet = (\n  <pre>\nusing System;\n  </pre>\n);\n\n",
+        ] {
+            let js = format!("{prefix}{}", long_js_helpers());
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+            assert_ne!(eager().compress(&js).compressed, js, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_php_open_tag_settles_detection() {
+        let js_fns: String = (0..4)
+            .map(|i| format!("function render{i}(name) {{\n  return tag + name;\n}}\n\n"))
+            .collect();
+        // `<?php` quoted inside JavaScript is not an open tag.
+        for prefix in ["const tag = \"<?php\";\n\n", "const tag = '<?php ';\n\n"] {
+            let js = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&js).0, CodeLanguage::Javascript, "{prefix}");
+        }
+        // A tag opening the file, or a line after a shebang, is.
+        for prefix in ["<?php\n", "#!/usr/bin/env php\n<?php\n"] {
+            let php = format!("{prefix}{js_fns}");
+            assert_eq!(detect_language(&php), (CodeLanguage::Php, 1.0), "{prefix}");
+        }
+    }
+
+    /// Send `code` as a tool_result through the real live-zone dispatcher
+    /// (the route the proxy uses).
+    fn live_zone_outcome(code: &str) -> crate::transforms::live_zone::LiveZoneOutcome {
+        use crate::transforms::live_zone::{compress_anthropic_live_zone, AuthMode};
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_live", "content": code,
+            }]}],
+        }))
+        .unwrap();
+        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, "claude-sonnet-4-6")
+            .expect("dispatcher accepts the body")
+    }
+
+    #[test]
+    fn php_and_csharp_reach_the_code_compressor_and_pass_through_on_the_live_route() {
+        use crate::transforms::live_zone::{BlockAction, LiveZoneOutcome};
+        let php: String = std::iter::once("<?php\n".to_string())
+            .chain((0..30).map(|i| {
+                format!("function greet{i}($name) {{\n    $greeting = \"hello \" . $name;\n    return $greeting;\n}}\n\n")
+            }))
+            .collect();
+        let classes: String = (0..20)
+            .map(|i| {
+                format!(
+                    "    public class Greeter{i} {{\n        public int Value {{ get; set; }}\n        \
+                     public string Name {{ get; set; }}\n    }}\n"
+                )
+            })
+            .collect();
+        let cs = format!("using System;\nnamespace Example {{\n{classes}}}\n");
+        for (code, lang) in [(&php, CodeLanguage::Php), (&cs, CodeLanguage::Csharp)] {
+            assert_eq!(detect_language(code).0, lang);
+            match live_zone_outcome(code) {
+                LiveZoneOutcome::NoChange { manifest } => assert!(
+                    matches!(
+                        manifest.block_outcomes[0].action,
+                        BlockAction::NoCompressionApplied { ref content_type } if content_type == "source_code"
+                    ),
+                    "{lang:?}: {:?}",
+                    manifest.block_outcomes[0].action
+                ),
+                other => panic!("{lang:?} block was rewritten: {other:?}"),
+            }
+        }
     }
 
     // ─── Wrapper nodes (mirrors tests/test_code_compressor_wrapper_nodes.py) ──
@@ -3362,6 +4365,179 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
     }
 
+    // ─── Exported JS/TS classes (mirrors
+    // tests/test_code_compressor_export_class.py, #5087) ──
+
+    fn export_steps() -> String {
+        body("    t += step({i});", 40)
+    }
+
+    fn ts_method() -> String {
+        format!(
+            "  a(x: number): number {{\n    let t = 0;\n{}\n    return t;\n  }}\n",
+            export_steps()
+        )
+    }
+
+    fn js_method() -> String {
+        format!(
+            "  a(x) {{\n    let t = 0;\n{}\n    return t;\n  }}\n",
+            export_steps()
+        )
+    }
+
+    #[test]
+    fn exported_class_methods_compress() {
+        for (lang, header) in [
+            ("typescript", "export class C {"),
+            ("typescript", "export default class C {"),
+            ("typescript", "export default class {"),
+            ("typescript", "export abstract class C {"),
+            ("typescript", "abstract class C {"),
+            (
+                "typescript",
+                "export class C<T> extends B<T> implements I {",
+            ),
+            ("typescript", "export @sealed class C {"),
+            ("javascript", "export class C {"),
+            ("javascript", "export default class C {"),
+        ] {
+            let method = if lang == "typescript" {
+                ts_method()
+            } else {
+                js_method()
+            };
+            let code = format!("{header}\n{method}}}\n");
+            let r = compress_as(&code, lang);
+            let out = &r.compressed;
+            assert!(out.contains("// ["), "[{header}] {out}");
+            assert!(!out.contains("step(30)"), "[{header}] {out}");
+            assert_eq!(out.matches(header).count(), 1, "[{header}] {out}");
+            assert!(
+                r.compression_ratio < 0.5,
+                "[{header}] {}",
+                r.compression_ratio
+            );
+            assert!(
+                parses(out, lang),
+                "[{header}] output does not parse:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn decorator_before_export_stays_on_the_class() {
+        let code = format!("@sealed\nexport class C {{\n{}}}\n", ts_method());
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert!(out.starts_with("@sealed\nexport class C {\n"), "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    #[test]
+    fn one_line_exported_class_is_kept_once() {
+        let one_line = "export class A { run(): void { go(); } }";
+        let code = format!(
+            "{one_line}\n\nexport function work(): number {{\n  let t = 0;\n{}\n}}\n",
+            export_steps()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert_eq!(out.matches(one_line).count(), 1, "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    #[test]
+    fn exported_class_next_to_exported_function_and_imports() {
+        let code = format!(
+            "import {{ step }} from './step';\nexport function f(): number {{\n  let t = 0;\n{}\n  return t;\n}}\nexport class C {{\n{}}}\n",
+            export_steps(),
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert_eq!(out.matches("// [").count(), 2, "{out}");
+        assert_eq!(out.matches("export class C {").count(), 1, "{out}");
+        let import = out.find("import { step }").unwrap();
+        let function = out.find("export function f").unwrap();
+        let class = out.find("export class C").unwrap();
+        assert!(import < function && function < class, "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `METHOD_EDGE_ROWS` in
+    /// tests/test_code_compressor_export_class.py: rows a method shares with
+    /// its braces are emitted once and the closer is found behind a comment.
+    #[test]
+    fn method_rows_shared_with_braces_compress() {
+        let other = format!(
+            "\nexport function other(): number {{\n  let t = 0;\n{}\n  return t;\n}}\n",
+            export_steps()
+        );
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n{} // end work\n}}\n{other}",
+                    ts_method().trim_end()
+                ),
+                "  } // end work",
+            ),
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n  a(): number {{ this.start();\n    let t = 0;\n{}\n    return t;\n  }}\n}}\n{other}",
+                    export_steps()
+                ),
+                "  a(): number { this.start();",
+            ),
+            (
+                "typescript",
+                format!(
+                    "export class C {{\n  a(): number {{\n    let t = 0;\n{}\n    return t; }}\n}}\n",
+                    export_steps()
+                ),
+                "    return t; }",
+            ),
+            (
+                "java",
+                format!(
+                    "public class A {{\n  int f() {{ int t = 0;\n{}\n    return t; }} // done\n}}\n",
+                    export_steps()
+                ),
+                "    return t; } // done",
+            ),
+        ];
+        for (lang, code, line) in cases {
+            let r = compress_as(&code, lang);
+            let out = &r.compressed;
+            assert!(out.contains("// ["), "[{line}] {out}");
+            assert_eq!(
+                out.lines().filter(|l| *l == line).count(),
+                1,
+                "[{line}] {out}"
+            );
+            assert!(
+                r.compression_ratio < 0.5,
+                "[{line}] {}",
+                r.compression_ratio
+            );
+            assert!(parses(out, lang), "[{line}] output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_standalone_semicolon_between_fields_is_kept`.
+    #[test]
+    fn standalone_semicolon_between_fields_is_kept() {
+        let code = format!(
+            "export class C {{\n  x = 1\n  ;\n  [\"y\"] = 2;\n{}}}\n",
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(out.contains("// ["), "{out}");
+        assert!(out.contains("  x = 1\n  ;\n  [\"y\"] = 2;"), "{out}");
+        assert!(parses(&out, "typescript"));
+    }
+
     /// Mirrors `test_cpp_class_terminator_and_its_comments_appear_once`: what
     /// follows a C++ class on its closing row has one owner (the template
     /// wrapper when it holds the class, else the class) and appears once.
@@ -3422,6 +4598,119 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
         }
     }
 
+    /// Mirrors tests/test_code_compressor_js_source_order.py: JavaScript and
+    /// TypeScript output keeps the source's top-level order, so a value that
+    /// reads a class stays below it.
+    #[test]
+    fn js_ts_top_level_order_is_kept() {
+        let ts = ts_method().replace("  a(x: number)", "  work(x: number)");
+        let js = js_method().replace("  a(x)", "  work(x)");
+        let cases: Vec<(&str, String, Vec<&str>)> = vec![
+            (
+                "typescript",
+                format!("export class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"),
+                vec!["export class Base {", "export const baseName = Base.name;"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "export abstract class Base {{\n{ts}}}\nexport const baseName = Base.name;\n"
+                ),
+                vec![
+                    "export abstract class Base {",
+                    "export const baseName = Base.name;",
+                ],
+            ),
+            (
+                "typescript",
+                format!("export class Base {{}}\nabstract class Child extends Base {{\n{ts}}}\n"),
+                vec!["export class Base {}", "abstract class Child extends Base {"],
+            ),
+            (
+                "typescript",
+                format!(
+                    "function helper(): number {{ return 1; }}\nabstract class Base {{\n{ts}}}\n"
+                ),
+                vec!["function helper(): number", "abstract class Base {"],
+            ),
+            (
+                "typescript",
+                format!("export const Mixin = make();\nexport class C extends Mixin {{\n{ts}}}\n"),
+                vec!["export const Mixin = make();", "export class C extends Mixin {"],
+            ),
+            (
+                "javascript",
+                format!(
+                    "class Widget {{\n{js}}}\nconst widget = new Widget();\nexport default widget;\n"
+                ),
+                vec![
+                    "class Widget {",
+                    "const widget = new Widget();",
+                    "export default widget;",
+                ],
+            ),
+            (
+                "javascript",
+                format!(
+                    "const LIMIT = 10;\nexport function run() {{\n  let t = 0;\n{}\n  return t;\n}}\nexport const result = run();\n",
+                    export_steps()
+                ),
+                vec![
+                    "const LIMIT = 10;",
+                    "export function run() {",
+                    "export const result = run();",
+                ],
+            ),
+        ];
+        for (lang, code, fragments) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            let positions: Vec<usize> = fragments
+                .iter()
+                .map(|f| out.find(f).unwrap_or_else(|| panic!("{f} missing:\n{out}")))
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "order:\n{out}");
+            for f in &fragments {
+                assert_eq!(out.matches(f).count(), 1, "{out}");
+            }
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    #[test]
+    fn js_ts_doc_comment_and_blank_lines_stay_with_their_declarations() {
+        let code = format!(
+            "import {{ step }} from './step';\n\n/** The base. */\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let out = compress_as(&code, "typescript").compressed;
+        assert!(
+            out.starts_with(
+                "import { step } from './step';\n\n/** The base. */\nexport class Base {\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("}\n\nexport const baseName = Base.name;"),
+            "{out}"
+        );
+        assert!(parses(&out, "typescript"));
+    }
+
+    /// Mirrors `test_crlf_blank_lines_between_declarations_are_kept`: a CRLF
+    /// file's blank line (`\r\n\r\n`) is kept between fragments.
+    #[test]
+    fn crlf_blank_lines_between_declarations_are_kept() {
+        let code = format!(
+            "import {{ step }} from './step';\n\nexport class Base {{\n{}}}\n\nexport const baseName = Base.name;\n",
+            ts_method()
+        );
+        let lf = compress_as(&code, "typescript").compressed;
+        let crlf = compress_as(&code.replace('\n', "\r\n"), "typescript").compressed;
+        assert_eq!(lf.matches("\n\n").count(), 2, "{lf}");
+        assert_eq!(crlf.replace('\r', "").matches("\n\n").count(), 2, "{crlf}");
+    }
+
     /// Mirrors `test_function_template_trailing_comment_appears_once`: a
     /// held function keeps its own trailing comments, so the template wrapper
     /// does not append them again.
@@ -3447,6 +4736,26 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
+    }
+
+    /// Mirrors `test_long_function_template_with_comment_after_brace_compresses_once`:
+    /// the template's own body is truncated, the comment after its `}` stays
+    /// once and the namespace keeps its closing brace.
+    #[test]
+    fn long_function_template_with_comment_after_brace_compresses_once() {
+        let code = format!(
+            "namespace n {{\ntemplate <class T> int big(T v) {{\n{}\n    return 1;\n}} // done\n}}\n",
+            body("    step({i});", 40)
+        );
+        let r = compress_as(&code, "cpp");
+        let out = &r.compressed;
+        assert!(r.compression_ratio < 0.5, "{out}");
+        assert!(out.contains("// ["), "{out}");
+        assert!(!out.contains("step(30);"), "{out}");
+        assert!(out.lines().any(|l| l == "} // done"), "{out}");
+        assert_eq!(out.matches("// done").count(), 1, "{out}");
+        assert!(out.trim_end().ends_with('}'), "{out}");
+        assert!(parses(out, "cpp"), "output does not parse:\n{out}");
     }
 
     /// Mirrors `test_nested_closing_comment_without_semicolon_is_kept_once`:
@@ -3517,6 +4826,291 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             assert!(out.lines().any(|l| l == closing_line), "{out}");
             assert_eq!(out.matches(comment).count(), 1, "{out}");
             assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_default_export_closing_comment_appears_once`: the
+    /// export owns what follows an exported class, so a comment or `;` after
+    /// the class's `}` is emitted once.
+    #[test]
+    fn default_export_closing_comment_appears_once() {
+        let ts = ts_method();
+        let js = js_method();
+        let cases: Vec<(&str, String, &str, &str)> = vec![
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}} // Default handler\nexport const enabled = true;\n"),
+                "// Default handler",
+                "} // Default handler",
+            ),
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}} /* marker */\n"),
+                "/* marker */",
+                "} /* marker */",
+            ),
+            (
+                "javascript",
+                format!("export default class {{\n{js}}} // marker\n"),
+                "// marker",
+                "} // marker",
+            ),
+            (
+                "typescript",
+                format!("export default class {{\n{ts}}}; // after the semicolon\n"),
+                "// after the semicolon",
+                "};",
+            ),
+        ];
+        for (lang, code, comment, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_nested_closing_comment_spanning_rows_is_kept_once`: a
+    /// comment that starts after a nested `}` and ends on a later row keeps
+    /// its `*/`, and a declaration after it stays outside the comment.
+    #[test]
+    fn nested_closing_comment_spanning_rows_is_kept_once() {
+        let comment = "/* the inner namespace,\n   continued */";
+        for tail in ["", " int after = 2;"] {
+            let code = format!(
+                "namespace outer {{\nnamespace inner {{\n  int value = 1;\n}} {comment}{tail}\n}}\n\n{}",
+                cpp_work()
+            );
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(
+                out.contains("// ["),
+                "a function body should compress:\n{out}"
+            );
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains(&format!("}} {comment}{tail}")), "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_class_closing_comment_inside_the_class_node_is_kept`:
+    /// the TS/JS grammars put `} // note` inside the class node, and the
+    /// class keeps it once.
+    #[test]
+    fn class_closing_comment_inside_the_class_node_is_kept() {
+        let ts = ts_method();
+        let js = js_method();
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "typescript",
+                format!("export class C {{\n{ts}}} // exported\nexport const x = 1;\n"),
+                "} // exported",
+            ),
+            (
+                "typescript",
+                format!("export default class Named {{\n{ts}}} // named\n"),
+                "} // named",
+            ),
+            (
+                "typescript",
+                format!("@sealed\nexport class D {{\n{ts}}} // decorated\n"),
+                "} // decorated",
+            ),
+            (
+                "typescript",
+                format!("class P {{\n{ts}}} // plain\nconst y = 2;\n"),
+                "} // plain",
+            ),
+            (
+                "javascript",
+                format!("class P {{\n{js}}} // plain js\n"),
+                "} // plain js",
+            ),
+        ];
+        for (lang, code, closing_line) in cases {
+            let out = compress_as(&code, lang).compressed;
+            let comment = closing_line.split_once('}').unwrap().1.trim();
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.lines().any(|l| l == closing_line), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_class_multiline_comment_inside_the_class_node_is_kept`:
+    /// a block comment after the `}` that ends on a later row is kept once.
+    #[test]
+    fn class_multiline_comment_inside_the_class_node_is_kept() {
+        let ts = ts_method();
+        let comment = "/* multi\n   line */";
+        for code in [
+            format!("export class C {{\n{ts}}} {comment}\n"),
+            format!("class C {{\n{ts}}} {comment}\n"),
+            format!("export default class Named {{\n{ts}}} {comment}\n"),
+            format!("export default class {{\n{ts}}} {comment}\n"),
+            format!("export class C {{\n{ts}}} {comment}\nexport const y = 2;\n"),
+        ] {
+            let out = compress_as(&code, "typescript").compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+            assert!(out.contains(&format!("}} {comment}")), "{out}");
+            assert!(parses(&out, "typescript"), "output does not parse:\n{out}");
+        }
+    }
+
+    fn ts_js_work(lang: &str) -> String {
+        let ret = if lang == "typescript" { ": void" } else { "" };
+        format!(
+            "export function run(){ret} {{\n{}\n}}\n",
+            body("    t += step({i});", 40)
+        )
+    }
+
+    /// Mirrors `test_decorated_class_closing_on_its_header_row_is_kept_once`:
+    /// a decorated class whose body opens and closes on one row; the header
+    /// already holds that row, so it is emitted once.
+    #[test]
+    fn decorated_class_closing_on_its_header_row_is_kept_once() {
+        let cases = [
+            (
+                "typescript",
+                "@sealed\nclass C {} /* deployment notes:\nno side effects */\n",
+                "class C {} /* deployment notes:\nno side effects */",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C {} // note\n",
+                "class C {} // note",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C { x = 1; }\n",
+                "class C { x = 1; }",
+            ),
+            (
+                "typescript",
+                "@sealed\nclass C { x = 1; } /* a\n   b */\n",
+                "class C { x = 1; } /* a\n   b */",
+            ),
+            (
+                "javascript",
+                "@sealed\nclass C {} // note\n",
+                "class C {} // note",
+            ),
+        ];
+        for (lang, code, kept) in cases {
+            let code = format!("{code}{}", ts_js_work(lang));
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(kept).count(), 1, "{out}");
+            assert_eq!(out.matches("class C").count(), 1, "{out}");
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_one_line_anonymous_default_export_comment_is_kept_once`:
+    /// the comment after `export default class {}` is a child of the export,
+    /// so the export suffix is its only owner.
+    #[test]
+    fn one_line_anonymous_default_export_comment_is_kept_once() {
+        let cases = [
+            ("typescript", "export default class {} // note"),
+            ("typescript", "export default class {} /* a */ /* b */"),
+            ("typescript", "export default class {} /* a\n   b */"),
+            ("typescript", "export default class { x = 1; } // note"),
+            ("javascript", "export default class {} // note"),
+        ];
+        for (lang, kept) in cases {
+            let code = format!("{kept}\n{}", ts_js_work(lang));
+            let out = compress_as(&code, lang).compressed;
+            assert!(out.contains("// ["), "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert_eq!(out.matches(kept).count(), 1, "{out}");
+            assert_eq!(
+                out.matches("/*").count(),
+                kept.matches("/*").count(),
+                "{out}"
+            );
+            assert_eq!(
+                out.matches("note").count(),
+                kept.matches("note").count(),
+                "{out}"
+            );
+            assert!(parses(&out, lang), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_class_attribute_after_the_body_is_kept`: a GNU
+    /// attribute after a C++ class body is part of the class node and stays.
+    #[test]
+    fn cpp_class_attribute_after_the_body_is_kept() {
+        let method = format!(
+            "  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n",
+            body("    t += step({i});", 40)
+        );
+        let closing = "} __attribute__((aligned(32)));";
+        for code in [
+            format!("class S {{\n{method}{closing}\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{\n{method}{closing}\n}}\n\n{}",
+                cpp_work()
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.lines().any(|l| l == closing), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_class_multiline_attribute_after_the_body_is_kept`:
+    /// an attribute that spans rows after the `}` keeps all its rows, once,
+    /// with the `;`, at the top level and in a namespace.
+    #[test]
+    fn cpp_class_multiline_attribute_after_the_body_is_kept() {
+        let method = format!(
+            "  int a() {{\n    int t = 0;\n{}\n    return t;\n  }}\n",
+            body("    t += step({i});", 40)
+        );
+        let closing = "} __attribute__((\n    aligned(32)));";
+        for code in [
+            format!("class S {{\n{method}{closing}\n\n{}", cpp_work()),
+            format!(
+                "namespace n {{\nclass S {{\n{method}{closing}\n}}\n\n{}",
+                cpp_work()
+            ),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(out.contains(closing), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert_eq!(out.matches("aligned(32)").count(), 1, "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
+        }
+    }
+
+    /// Mirrors `test_cpp_one_row_class_multiline_attribute_is_kept`: a class
+    /// whose body opens and closes on its first row, with an attribute that
+    /// runs onto the next row, is kept as written, and the rest of the file
+    /// still compresses.
+    #[test]
+    fn cpp_one_row_class_multiline_attribute_is_kept() {
+        let cls = "class S {} __attribute__((\n    aligned(32)));";
+        for code in [
+            format!("{cls}\n\n{}", cpp_work()),
+            format!("namespace n {{\n{cls}\n}}\n\n{}", cpp_work()),
+        ] {
+            let out = compress_as(&code, "cpp").compressed;
+            assert!(out.contains(cls), "{out}");
+            assert_eq!(out.matches("__attribute__").count(), 1, "{out}");
+            assert_eq!(out.matches("aligned(32)").count(), 1, "{out}");
+            assert!(!out.contains("step(30)"), "{out}");
+            assert!(parses(&out, "cpp"), "output does not parse:\n{out}");
         }
     }
 
