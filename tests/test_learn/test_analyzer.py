@@ -366,6 +366,33 @@ class TestLLMResponseParser:
         assert recs[0].target == RecommendationTarget.MEMORY_FILE
         assert "curl" in recs[0].content
 
+    def test_a_heading_split_across_entries_is_written_once(self):
+        def rule(section: str, content: str, saved: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": saved}
+
+        raw = {
+            "context_file_rules": [
+                rule("Environment", "- Use `.venv/bin/python`", 900),
+                rule("Paths", "- Tests live in `tests/`", 300),
+                rule("Environment", "- No network: no `uv run`", 600),
+                # Spelled differently: its own section, as the writer matches exactly.
+                rule("environment", "- Python 3.12", 50),
+            ],
+            # The same heading in the other file is a different section.
+            "memory_file_rules": [rule("Environment", "- Prefers short answers", 100)],
+        }
+
+        recs = _parse_llm_response(raw)
+
+        assert [(r.target, r.section) for r in recs] == [
+            (RecommendationTarget.CONTEXT_FILE, "Environment"),
+            (RecommendationTarget.CONTEXT_FILE, "Paths"),
+            (RecommendationTarget.MEMORY_FILE, "Environment"),
+            (RecommendationTarget.CONTEXT_FILE, "environment"),
+        ]
+        assert recs[0].content == "- Use `.venv/bin/python`\n- No network: no `uv run`"
+        assert recs[0].estimated_tokens_saved == 1500
+
     def test_sorts_by_token_savings(self):
         raw = {
             "context_file_rules": [

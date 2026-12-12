@@ -307,6 +307,38 @@ class TestClaudeCodeWriter:
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
 
+    def _write_parsed(self, proj, saved: str, rules: list[tuple[str, str]]) -> str:
+        from headroom.learn.analyzer import _parse_llm_response
+
+        local = proj.project_path / "CLAUDE.local.md"
+        local.write_text(f"{_MARKER_START}\n## Headroom Learned Patterns\n\n{saved}{_MARKER_END}\n")
+        recs = _parse_llm_response(
+            {"context_file_rules": [{"section": h, "content": c} for h, c in rules]}
+        )
+        ClaudeCodeWriter().write(recs, proj, dry_run=False)
+        return local.read_text()
+
+    def test_case_variant_headings_leave_a_saved_section_alone(self, tmp_path):
+        """The model may never have seen the saved section: only an exact heading replaces it."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "### Environment\n- OLD\n\n",
+            [("environment", "- NEW1"), ("ENVIRONMENT", "- NEW2")],
+        )
+
+        assert "- OLD" in content and "- NEW1" in content and "- NEW2" in content
+
+    def test_an_exact_heading_replaces_only_its_own_saved_section(self, tmp_path):
+        content = self._write_parsed(
+            _project(tmp_path),
+            "### Environment\n- OLD0\n\n### ENVIRONMENT\n- OLD1\n\n",
+            [("environment", "- NEW1"), ("Environment", "- NEW2"), ("Environment", "- NEW3")],
+        )
+
+        assert "OLD0" not in content and "- OLD1" in content
+        assert content.count("### Environment\n") == 1
+        assert "- NEW2\n- NEW3" in content and "- NEW1" in content
+
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
         proj = _project(tmp_path)
