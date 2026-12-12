@@ -1968,8 +1968,14 @@ mod tests {
         let (res, _stats) = LogCompressor::new(cfg).compress(&content, 1.0);
 
         assert_eq!(res.stats.get("errors").copied(), Some(2));
-        assert!(res.compressed.contains("ERROR timeout"), "timeout row retained");
-        assert!(res.compressed.contains("ERROR control"), "control row retained");
+        assert!(
+            res.compressed.contains("ERROR timeout"),
+            "timeout row retained"
+        );
+        assert!(
+            res.compressed.contains("ERROR control"),
+            "control row retained"
+        );
     }
 
     #[test]
