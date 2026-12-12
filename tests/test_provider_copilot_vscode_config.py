@@ -83,11 +83,13 @@ def test_configure_keeps_new_chats_on_the_local_harness(tmp_path: Path) -> None:
 
     configure_vscode_proxy_settings(path, "http://127.0.0.1:8787")
 
-    # A chat on the Copilot harness ignores the endpoint overrides, and VS Code
-    # can flip either default by rollout, so both are pinned explicitly.
+    # A chat on the Copilot harness ignores the endpoint overrides. VS Code 1.147
+    # defaults both harness preferences to true and can switch the Local agent off
+    # by experiment, so all three are pinned explicitly.
     settings = _live_settings(path)
     assert settings["chat.defaultToCopilotHarness"] is False
     assert settings["chat.editor.preferCopilotHarness"] is False
+    assert settings["chat.editor.localAgent.enabled"] is True
     assert copilot_harness_settings_enabled(path) == []
     assert remove_vscode_proxy_settings(path) is True
     assert path.read_text(encoding="utf-8") == original
@@ -111,9 +113,21 @@ def test_configure_upgrades_a_block_written_before_the_harness_settings(tmp_path
     settings = _live_settings(path)
     assert settings["chat.defaultToCopilotHarness"] is False
     assert settings["chat.editor.preferCopilotHarness"] is False
+    assert settings["chat.editor.localAgent.enabled"] is True
     assert "github.copilot.advanced.debug.overrideAuthType" not in settings
     assert remove_vscode_proxy_settings(path) is True
     assert path.read_text(encoding="utf-8") == original
+
+
+def test_configure_reports_a_user_disabled_local_agent(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text('{\n\t"chat.editor.localAgent.enabled": false\n}\n', encoding="utf-8")
+
+    configure_vscode_proxy_settings(path, "http://127.0.0.1:8787")
+
+    # Without the Local agent every chat runs on the Copilot harness.
+    assert _live_settings(path)["chat.editor.localAgent.enabled"] is False
+    assert copilot_harness_settings_enabled(path) == ["chat.editor.localAgent.enabled"]
 
 
 @pytest.mark.parametrize("user_value", [True, False])

@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import click
 
@@ -29,10 +30,18 @@ _CAPI_KEY = "github.copilot.advanced.debug.overrideCapiUrl"
 # conclusion that the override mechanism had stopped working.
 _AUTH_KEY = "github.copilot.advanced.debug.overrideAuthType"
 # A chat on VS Code's "Copilot harness" (Agent Host, the bundled Copilot SDK
-# runtime) ignores both endpoint overrides and never reaches the proxy. Both
-# settings default to false but are tagged `experiment: startup`, so a rollout
-# can flip them per user; only an explicit user value pins the Local harness.
-_COPILOT_HARNESS_KEYS = ("chat.defaultToCopilotHarness", "chat.editor.preferCopilotHarness")
+# runtime) ignores both endpoint overrides and never reaches the proxy. These
+# user settings pin new chats to the Local harness, which honours them. By
+# VS Code 1.147 both harness preferences default to true, and the Local agent
+# itself is tagged `experiment: startup`, so a rollout can switch it off; only
+# an explicit user value holds against either.
+LOCAL_HARNESS_SETTINGS: Mapping[str, bool] = MappingProxyType(
+    {
+        "chat.defaultToCopilotHarness": False,
+        "chat.editor.preferCopilotHarness": False,
+        "chat.editor.localAgent.enabled": True,
+    }
+)
 
 
 def _read_settings(path: Path) -> str:
@@ -203,7 +212,9 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
         )
     user_settings = _validate_settings(raw, path)
     managed: dict[str, object] = {_PROXY_KEY: proxy_url, _CAPI_KEY: proxy_url}
-    managed.update({key: False for key in _COPILOT_HARNESS_KEYS if key not in user_settings})
+    managed.update(
+        {key: value for key, value in LOCAL_HARNESS_SETTINGS.items() if key not in user_settings}
+    )
 
     # The root object's brace is the last token outside comments; a "}" in a
     # trailing comment is not it. The file already parsed as an object.
@@ -238,7 +249,9 @@ def configure_vscode_proxy_settings(path: Path, proxy_url: str) -> str:
 def copilot_harness_settings_enabled(path: Path) -> list[str]:
     """Return the harness settings in ``path`` that send new chats around Headroom."""
     settings = _validate_settings(_read_settings(path), path)
-    return [key for key in _COPILOT_HARNESS_KEYS if settings.get(key) is True]
+    return [
+        key for key, local in LOCAL_HARNESS_SETTINGS.items() if settings.get(key) is (not local)
+    ]
 
 
 def unrouted_vscode_profiles(user_dir: Path) -> list[tuple[str, Path]]:
