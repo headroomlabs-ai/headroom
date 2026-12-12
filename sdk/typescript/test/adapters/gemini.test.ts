@@ -431,3 +431,60 @@ describe("Gemini withHeadroom keeps text parts apart", () => {
     expect(mockModel.generateContent).toHaveBeenCalledWith({ contents });
   });
 });
+
+describe("Gemini withHeadroom keeps the frozen prefix and prices attachments", () => {
+  it("restates frozenMessageCount for a split turn and sends a tool attachment as a media block", async () => {
+    const mockModel = { generateContent: vi.fn().mockResolvedValue({}) };
+    mockFetch.mockImplementation(async (_url: string, opts: any) => ({
+      ok: true,
+      json: async () => ({
+        messages: JSON.parse(opts.body).messages,
+        tokens_before: 500,
+        tokens_after: 400,
+        tokens_saved: 100,
+        compression_ratio: 0.8,
+        transforms_applied: ["smart_crusher"],
+        ccr_hashes: [],
+      }),
+    }));
+    // Five cached turns, then a new question. Turn 2 is two proxy messages, so the five
+    // turns are six proxy messages and the chart response sits at index 5.
+    const contents = [
+      { role: "user", parts: [{ text: "Chart the EU latency." }] },
+      { role: "model", parts: [{ functionCall: { id: "call_a", name: "get_metrics", args: { region: "eu" } } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "EU first." },
+          { functionResponse: { id: "call_a", name: "get_metrics", response: { p99: 310 } } },
+          { text: "Now chart it." },
+        ],
+      },
+      { role: "model", parts: [{ functionCall: { id: "call_b", name: "render_chart", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "call_b",
+              name: "render_chart",
+              response: { ok: true },
+              parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }],
+            },
+          },
+        ],
+      },
+      { role: "user", parts: [{ text: "What stands out?" }] },
+    ];
+
+    const wrapped = withHeadroom(mockModel, { baseUrl: "http://test:8787", config: { frozenMessageCount: 5 } });
+    await wrapped.generateContent({ contents });
+
+    const body = JSON.parse(mockFetch.mock.calls[mockFetch.mock.calls.length - 1][1].body);
+    const chart = body.messages.findIndex((m: any) => m.role === "tool" && m.tool_call_id === "call_b");
+    expect(chart).toBe(5);
+    expect(body.config.frozen_message_count).toBe(6);
+    expect(body.messages[chart].content.map((b: any) => b.type)).toEqual(["text", "image_url"]);
+    expect(mockModel.generateContent).toHaveBeenCalledWith({ contents });
+  });
+});

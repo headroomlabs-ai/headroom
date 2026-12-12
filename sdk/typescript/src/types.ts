@@ -116,7 +116,8 @@ export interface ToolMessage {
   /**
    * The tool output. A Vercel AI SDK `content` output keeps its member list: the
    * proxy compresses the text members as fragments of one tool result and passes
-   * the rest through.
+   * the rest through. A Gemini `functionResponse` with attachments is its response
+   * body followed by one block per attachment.
    */
   content: string | Array<TextContentPart | ToolResultMediaPart>;
   tool_call_id: string;
