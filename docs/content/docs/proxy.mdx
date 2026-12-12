@@ -593,7 +593,36 @@ at the proxy. What the proxy does offer Antigravity users:
 
 The Antigravity CLI (`agy`), unlike the IDE, accepts a custom endpoint
 via its `GOOGLE_GEMINI_BASE_URL` setting — the one Antigravity surface
-where a custom model endpoint is supported.
+where a custom model endpoint is supported. That setting only applies to
+the Gemini API key route (`modelProvider: "gemini"` + `GEMINI_API_KEY`).
+
+### Antigravity CLI (`agy`) with a Google sign-in
+
+```bash
+headroom wrap agy                  # Start proxy + launch agy through it
+headroom wrap agy -- -p "prompt"   # Pass args to agy
+```
+
+Signed in with a Google account, `agy` calls the Cloud Code Assist API
+directly and has no base-URL setting. It does honor `HTTPS_PROXY` and an
+extra trusted CA in `AGY_CA_CERT` (its corporate-proxy setup), and
+`wrap agy` uses exactly that:
+
+- A local front (a separate process) receives `agy`'s `HTTPS_PROXY`
+  traffic. It decrypts only `*cloudcode-pa.googleapis.com`, with a CA
+  generated in `~/.headroom/agy-mitm/` that only `agy` trusts (it is never
+  added to the system store). Every other host is tunneled untouched.
+- Model calls (`/v1internal:streamGenerateContent`) go through the proxy,
+  which forwards them to the host `agy` called (passed as
+  `x-headroom-cloudcode-upstream`, accepted only for Cloud Code origins).
+  Every other Cloud Code call goes straight to Google.
+- If the proxy is unreachable, model calls go straight to Google, so `agy`
+  keeps working.
+
+On this path the proxy also compresses large `functionResponse` fields
+(tool results) with the same tool-output policies as other agents: file
+reads and searches stay verbatim by default, while command output, logs
+and JSON are compressed. The front logs to `~/.headroom/logs/agy-front.log`.
 
 ### `POST /v1/compress`
 

@@ -12,6 +12,7 @@ Usage:
     headroom wrap grok                      # Start proxy + Grok CLI
     headroom wrap cursor                    # Start proxy + print Cursor config instructions
     headroom wrap antigravity               # Start proxy + print Antigravity config instructions
+    headroom wrap agy                       # Launch the Antigravity CLI (agy) through Headroom
     headroom wrap grok-build                # Start proxy + configure Grok Build
     headroom wrap openclaw                  # Install + configure OpenClaw plugin
     headroom wrap hermes                    # Start proxy + Hermes agent
@@ -6370,6 +6371,7 @@ def wrap(ctx: click.Context) -> None:
         headroom wrap grok                # Grok CLI (xAI)
         headroom wrap cursor              # Cursor (prints config instructions)
         headroom wrap antigravity         # Antigravity IDE (prints config instructions)
+        headroom wrap agy                 # Antigravity CLI (agy), works with Google sign-in
         headroom wrap grok-build          # Grok Build (updates ~/.grok/config.toml)
         headroom wrap cline               # Cline (VS Code; prints config instructions)
         headroom wrap continue            # Continue (VS Code/JetBrains; injects systemMessage)
@@ -8510,6 +8512,130 @@ def antigravity(
         agent_type="antigravity",
         print_setup_lines=_print_antigravity_setup,
     )
+
+
+# ======================================================================# Antigravity CLI (agy)
+# ======================================================================
+
+
+def _build_agy_launch_env(
+    base_env: Mapping[str, str], front_port: int, ca_bundle: Path
+) -> tuple[dict[str, str], list[str]]:
+    """Env that routes agy through the local intercept front (HTTPS_PROXY + AGY_CA_CERT)."""
+    env = dict(base_env)
+    proxy_url = f"http://127.0.0.1:{front_port}"
+    # Drop any inherited proxy settings so agy's traffic reaches the front.
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    for key in ("NO_PROXY", "no_proxy"):
+        value = env.get(key, "")
+        hosts = [h for h in value.split(",") if h.strip()]
+        # Make sure nothing exempts Cloud Code hosts from the proxy.
+        hosts = [h for h in hosts if "googleapis.com" not in h.lower() and h.strip() != "*"]
+        if hosts:
+            env[key] = ",".join(hosts)
+        else:
+            env.pop(key, None)
+    env["HTTPS_PROXY"] = proxy_url
+    env["AGY_CA_CERT"] = str(ca_bundle)
+    display = [f"HTTPS_PROXY={proxy_url}", f"AGY_CA_CERT={ca_bundle}"]
+    return env, display
+
+
+@wrap.command(context_settings={"ignore_unknown_options": True})
+@_retired_context_tool_option
+@proxy_port_option()
+@click.option("--no-proxy", is_flag=True, help="Skip proxy startup (use existing proxy)")
+@click.option("--learn", is_flag=True, help="Enable live traffic learning")
+@click.option("--memory", is_flag=True, help="Enable persistent cross-session memory")
+@click.option("--verbose", "-v", is_flag=True, help="Verbose output")
+@click.option("--prepare-only", is_flag=True, hidden=True)
+@click.argument("agy_args", nargs=-1, type=click.UNPROCESSED)
+def agy(
+    port: int,
+    no_proxy: bool,
+    learn: bool,
+    memory: bool,
+    verbose: bool,
+    prepare_only: bool,
+    agy_args: tuple,
+) -> None:
+    """Launch the Antigravity CLI (agy) through Headroom proxy.
+
+    \b
+    Works with a Google-account (OAuth) sign-in, where agy has no base-URL
+    setting. agy is launched with HTTPS_PROXY pointing at a local front and
+    AGY_CA_CERT trusting a locally generated CA (agy's own corporate-proxy
+    setup). The front decrypts only Cloud Code Assist traffic
+    (*cloudcode-pa.googleapis.com), sends model calls through Headroom for
+    compression and every other call straight to Google; other hosts are
+    tunneled untouched. If Headroom is unreachable, model calls go straight
+    upstream. The CA lives in ~/.headroom/agy-mitm and is trusted only by agy.
+
+    \b
+    Examples:
+        headroom wrap agy                      # Start proxy + agy
+        headroom wrap agy -- -p "hola"          # Pass args to agy
+        headroom wrap agy --port 9999           # Custom proxy port
+    """
+    if prepare_only:
+        return
+
+    from headroom.providers.antigravity.mitm import (
+        FrontProcess,
+        default_ca_dir,
+        ensure_ca,
+        start_front_process,
+    )
+
+    agy_bin = _require_binary(
+        "agy", install_hint="Install the Antigravity CLI: https://antigravity.google/"
+    )
+
+    ca = ensure_ca()
+    front_log_path = _get_log_path().parent / "agy-front.log"
+    front_log_path.parent.mkdir(parents=True, exist_ok=True)
+    fronts: list[FrontProcess] = []
+
+    def configure_agy_launch(
+        actual_port: int,
+        current_args: tuple,
+        current_env: dict[str, str],
+        current_display: list[str],
+    ) -> tuple[tuple, dict[str, str], list[str]]:
+        front = start_front_process(
+            f"http://127.0.0.1:{actual_port}",
+            default_ca_dir(),
+            front_log_path,
+            verbose=verbose,
+        )
+        fronts.append(front)
+        env, display = _build_agy_launch_env(current_env, front.port, ca.bundle_path)
+        return current_args, env, [*current_display, *display, f"agy front log: {front_log_path}"]
+
+    try:
+        _launch_tool(
+            binary=agy_bin,
+            args=agy_args,
+            env=dict(os.environ),
+            port=port,
+            no_proxy=no_proxy,
+            tool_label="AGY",
+            env_vars_display=[],
+            learn=learn,
+            memory=memory,
+            agent_type="antigravity",
+            configure_launch=configure_agy_launch,
+        )
+    finally:
+        for front in fronts:
+            stats = front.read_stats()
+            click.echo(
+                f"  agy front: {stats['compressed_calls']} model calls via Headroom, "
+                f"{stats['fallbacks']} fallbacks, {stats['direct_calls']} direct calls, "
+                f"{stats['tunnels']} tunnels"
+            )
+            front.stop()
 
 
 # ======================================================================# Grok Build
