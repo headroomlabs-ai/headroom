@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ..config import RequestMetrics
-from ..utils import format_timestamp, parse_timestamp
+from ..utils import parse_timestamp
 from .base import Storage
 
 # Cache optimizer metric columns, shared by the CREATE TABLE schema, the
@@ -24,6 +24,67 @@ _CACHE_OPTIMIZER_COLUMNS: tuple[tuple[str, str], ...] = (
     ("estimated_savings_percent", "REAL DEFAULT 0.0"),
     ("semantic_cache_hit", "INTEGER DEFAULT 0"),
 )
+
+
+def _sqlite_timestamp(value: datetime) -> str:
+    """Use a fixed-width UTC representation so text order matches time order."""
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.isoformat(timespec="microseconds") + "Z"
+
+
+def _normalize_legacy_timestamps(cursor: sqlite3.Cursor) -> None:
+    """Normalize existing timestamps once, inside the schema transaction.
+
+    SQLite date functions round fractions to milliseconds, so parse in Python
+    to retain microseconds. Unparseable values are left untouched.
+    """
+    cursor.execute("CREATE TABLE IF NOT EXISTS headroom_sqlite_migrations (name TEXT PRIMARY KEY)")
+    # Older Headroom versions may write the original format after an upgrade.
+    # Invalidate the marker so the next open normalizes those rows as well.
+    cursor.execute("""
+        CREATE TRIGGER IF NOT EXISTS headroom_timestamp_dirty_insert
+        AFTER INSERT ON requests
+        WHEN length(NEW.timestamp) != 27 OR substr(NEW.timestamp, 20, 1) != '.'
+             OR substr(NEW.timestamp, 27, 1) != 'Z'
+        BEGIN
+            DELETE FROM headroom_sqlite_migrations WHERE name = 'utc_timestamp_microseconds_v1';
+        END
+    """)
+    cursor.execute("""
+        CREATE TRIGGER IF NOT EXISTS headroom_timestamp_dirty_update
+        AFTER UPDATE OF timestamp ON requests
+        WHEN length(NEW.timestamp) != 27 OR substr(NEW.timestamp, 20, 1) != '.'
+             OR substr(NEW.timestamp, 27, 1) != 'Z'
+        BEGIN
+            DELETE FROM headroom_sqlite_migrations WHERE name = 'utc_timestamp_microseconds_v1';
+        END
+    """)
+    migration = "utc_timestamp_microseconds_v1"
+    if cursor.execute(
+        "SELECT 1 FROM headroom_sqlite_migrations WHERE name = ?", (migration,)
+    ).fetchone():
+        return
+
+    reader = cursor.connection.execute("SELECT id, timestamp FROM requests NOT INDEXED")
+    while batch := reader.fetchmany(512):
+        updates = []
+        for request_id, timestamp in batch:
+            if (
+                not isinstance(timestamp, str)
+                or len(timestamp) < 20
+                or timestamp[10] != "T"
+                or not timestamp.endswith("Z")
+            ):
+                continue
+            try:
+                normalized = _sqlite_timestamp(datetime.fromisoformat(timestamp[:-1]))
+            except (ValueError, OverflowError):
+                continue
+            if timestamp != normalized:
+                updates.append((normalized, request_id))
+        cursor.executemany("UPDATE requests SET timestamp = ? WHERE id = ?", updates)
+    cursor.execute("INSERT INTO headroom_sqlite_migrations (name) VALUES (?)", (migration,))
 
 
 class SQLiteStorage(Storage):
@@ -98,6 +159,8 @@ class SQLiteStorage(Storage):
                     if "duplicate column name" not in str(exc).lower():
                         raise
 
+        _normalize_legacy_timestamps(cursor)
+
         # Create indices
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_timestamp ON requests(timestamp)
@@ -163,7 +226,7 @@ class SQLiteStorage(Storage):
             """,
             (
                 metrics.request_id,
-                format_timestamp(metrics.timestamp),
+                _sqlite_timestamp(metrics.timestamp),
                 metrics.model,
                 1 if metrics.stream else 0,
                 metrics.mode,
@@ -246,10 +309,10 @@ class SQLiteStorage(Storage):
 
         if start_time is not None:
             query += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
+            params.append(_sqlite_timestamp(start_time))
         if end_time is not None:
             query += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+            params.append(_sqlite_timestamp(end_time))
         if model is not None:
             query += " AND model = ?"
             params.append(model)
@@ -283,10 +346,10 @@ class SQLiteStorage(Storage):
 
         if start_time is not None:
             query += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
+            params.append(_sqlite_timestamp(start_time))
         if end_time is not None:
             query += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+            params.append(_sqlite_timestamp(end_time))
         if model is not None:
             query += " AND model = ?"
             params.append(model)
@@ -321,10 +384,10 @@ class SQLiteStorage(Storage):
 
         if start_time is not None:
             where_clause += " AND timestamp >= ?"
-            params.append(format_timestamp(start_time))
+            params.append(_sqlite_timestamp(start_time))
         if end_time is not None:
             where_clause += " AND timestamp <= ?"
-            params.append(format_timestamp(end_time))
+            params.append(_sqlite_timestamp(end_time))
 
         cursor.execute(  # nosec B608
             f"""
