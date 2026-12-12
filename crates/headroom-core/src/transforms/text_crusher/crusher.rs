@@ -246,9 +246,16 @@ fn split_segments(text: &str) -> Vec<String> {
 /// Leading indentation of `line` as (columns, bytes), expanding tabs to the
 /// next 4-column tab stop as CommonMark does.
 fn leading_indent(line: &str) -> (usize, usize) {
-    let mut cols = 0;
+    whitespace_from(line, 0)
+}
+
+/// Spaces and tabs at the start of `s`, which begins at column `start_col`:
+/// returns (column after the run, bytes in the run), expanding tabs to the
+/// next 4-column tab stop as CommonMark does.
+fn whitespace_from(s: &str, start_col: usize) -> (usize, usize) {
+    let mut cols = start_col;
     let mut bytes = 0;
-    for b in line.bytes() {
+    for b in s.bytes() {
         match b {
             b' ' => cols += 1,
             b'\t' => cols += 4 - cols % 4,
@@ -270,29 +277,30 @@ fn is_atx_heading(trimmed: &str) -> bool {
     rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
 }
 
-/// If `line` starts a CommonMark list item (`- `, `* `, `+ `, or `1. ` / `1) `),
-/// return the content column where nested blocks (such as indented code fences)
-/// begin.
-fn list_item_content_indent(line: &str) -> Option<usize> {
-    let lead = line.bytes().take_while(|&b| b == b' ').count();
-    let rest = &line[lead..];
-    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
-        let after_marker = &rest[1..];
-        let ws = after_marker.bytes().take_while(|&b| b == b' ').count();
-        return Some(lead + 1 + ws);
-    }
-    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 && digits <= 9 {
-        let after_digits = &rest[digits..];
-        if let Some(after_delim) = after_digits
-            .strip_prefix(". ")
-            .or_else(|| after_digits.strip_prefix(") "))
-        {
-            let extra_ws = after_delim.bytes().take_while(|&b| b == b' ').count();
-            return Some(lead + digits + 2 + extra_ws);
+/// If `line` starts a CommonMark list item (`-`, `*`, `+`, `1.` or `1)`
+/// followed by a space or tab), return the content (column, byte offset)
+/// where nested blocks such as indented code fences begin. Tabs expand to
+/// 4-column tab stops, so the column and byte offset can differ.
+fn list_item_content_indent(line: &str) -> Option<(usize, usize)> {
+    let (lead_cols, lead_bytes) = leading_indent(line);
+    let rest = &line[lead_bytes..];
+    let marker_len = match rest.bytes().next() {
+        Some(b'-' | b'*' | b'+') => 1,
+        _ => {
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let delim = rest.as_bytes().get(digits);
+            if !(1..=9).contains(&digits) || !matches!(delim, Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
         }
+    };
+    let after_marker = &rest[marker_len..];
+    if !after_marker.starts_with([' ', '\t']) {
+        return None;
     }
-    None
+    let (cols, ws_bytes) = whitespace_from(after_marker, lead_cols + marker_len);
+    Some((cols, lead_bytes + marker_len + ws_bytes))
 }
 
 /// If `line` is a valid top-level CommonMark backtick fence opener (at most 3
@@ -339,9 +347,9 @@ fn has_fence_in_list_item(text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(content_col) = list_item_content_indent(line) {
+        if let Some((content_col, content_byte)) = list_item_content_indent(line) {
             list_indent = content_col;
-            if is_fence(line[content_col..].trim_start()) {
+            if is_fence(&line[content_byte..]) {
                 return true;
             }
             continue;
@@ -1048,6 +1056,9 @@ Final sentence summarizing throughput and safety guarantees.\n";
         "- ```sh\n  echo example\n    ```\n\nFollowing paragraph.",
         "1. ```\n   echo example\n   ```\nFollowing paragraph.",
         "- Example\n  ~~~sh\n  echo tilde\n  ~~~\nAfter the list.",
+        // Tab after the marker: content column 4, so the fence is in the item.
+        "-\t```sh\n    echo example\n    ```\nAfter.",
+        "2)\t```sh\n    echo example\n    ```\nAfter.",
         // Devin: ordered list with fenced items, then two-space top-level fences.
         "1. First example\n   ```sh\n   echo one\n   ```\n2. Second example\n   ```sh\n   echo two\n   ```\n3. Third example\n   ```sh\n   echo three\n   ```\n\n  ```sh\n  standalone_a\n  ```\n\n  ```sh\n  standalone_b\n  ```\n\n  ```sh\n  standalone_c\n  ```",
         // Devin: list fence open at EOF with trailing blank lines.
