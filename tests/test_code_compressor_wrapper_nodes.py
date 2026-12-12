@@ -764,6 +764,29 @@ def test_function_template_trailing_comment_appears_once(code, line, comment):
     assert _valid(out, "cpp"), out
 
 
+def test_long_function_template_with_comment_after_brace_compresses_once():
+    # The template's own body is truncated here (no other function supplies
+    # the marker). The comment after its `}` stays once, and the namespace
+    # keeps its closing brace.
+    body = "".join(f"    step({i});\n" for i in range(40))
+    code = (
+        "namespace n {\ntemplate <class T> int big(T v) {\n"
+        + body
+        + "    return 1;\n} // done\n}\n"
+    )
+
+    result = _compress(code, "cpp")
+    out = result.compressed
+
+    assert result.compression_ratio < 0.5, out
+    assert "// [" in out, out
+    assert "step(30);" not in out, out
+    assert "} // done" in out.split("\n"), out
+    assert out.count("// done") == 1, out
+    assert out.rstrip().endswith("}"), out
+    assert _valid(out, "cpp"), out
+
+
 _JAVA_METHOD = (
     "    int work() {\n        int n = 0;\n"
     + _body("        n += {i};", 60)
@@ -833,3 +856,97 @@ def test_nested_closing_comment_without_semicolon_is_kept_once(language, code, c
     assert closing_line in out.split("\n"), out
     assert out.count(comment) == 1, out
     assert _valid(out, language), out
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("", id="comment-alone"),
+        pytest.param(" int after = 2;", id="declaration-after-comment"),
+    ],
+)
+def test_nested_closing_comment_spanning_rows_is_kept_once(tail):
+    # A comment that starts after a nested `}` and ends on a later row keeps
+    # its `*/`, and a declaration after it stays outside the comment.
+    comment = "/* the inner namespace,\n   continued */"
+    code = (
+        "namespace outer {\nnamespace inner {\n  int value = 1;\n} "
+        + comment
+        + tail
+        + "\n}\n\n"
+        + _CPP_WORK
+    )
+
+    out = _compress(code, "cpp").compressed
+
+    assert "// [" in out, "a function body should compress"
+    assert out.count(comment) == 1, out
+    assert ("} " + comment + tail) in out, out
+    assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_class_attribute_after_the_body_is_kept(wrap):
+    # `__attribute__((aligned(32)))` after a C++ class body is part of the
+    # class node; dropping it would change the class's layout.
+    closing = "} __attribute__((aligned(32)));"
+    cls = "class S {\n  int a() {\n    int t = 0;\n" + _body("    t += step({i});", 40)
+    cls += "\n    return t;\n  }\n" + closing + "\n"
+    code = ("namespace n {\n" + cls + "}\n" if wrap else cls) + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert "step(30)" not in out, out
+    assert closing in out.split("\n"), out
+    assert out.count("__attribute__") == 1, out
+    assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_class_multiline_attribute_after_the_body_is_kept(wrap):
+    # An attribute that spans rows is still part of the class node. The
+    # closing renderer used to apply the `;` rules to the `}` row only: at
+    # the top level it wrote `};` and dropped the attribute (as `main` does),
+    # in a body it cut the attribute after its first row and the output did
+    # not parse, so the file came back uncompressed.
+    closing = "} __attribute__((\n    aligned(32)));"
+    cls = "class S {\n  int a() {\n    int t = 0;\n" + _body("    t += step({i});", 40)
+    cls += "\n    return t;\n  }\n" + closing + "\n"
+    code = ("namespace n {\n" + cls + "}\n" if wrap else cls) + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert "step(30)" not in out, out
+    assert closing in out, out
+    assert out.count("__attribute__") == 1, out
+    assert out.count("aligned(32)") == 1, out
+    assert _valid(out, "cpp"), out
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [pytest.param(False, id="top-level"), pytest.param(True, id="in-namespace")],
+)
+def test_cpp_one_row_class_multiline_attribute_is_kept(wrap):
+    # The body opens and closes on the class's first row, and the attribute
+    # runs onto the next row, so the class node ends past its body. The
+    # rebuild renders the rows after the body only when the body closes on a
+    # later row, so it kept `class S {} __attribute__((` and dropped
+    # `aligned(32)));`. The candidate did not parse, and the whole file came
+    # back uncompressed.
+    cls = "class S {} __attribute__((\n    aligned(32)));"
+    code = ("namespace n {\n" + cls + "\n}\n" if wrap else cls + "\n") + "\n" + _CPP_WORK
+
+    out = _compress(code, "cpp").compressed
+
+    assert cls in out, out
+    assert out.count("__attribute__") == 1, out
+    assert out.count("aligned(32)") == 1, out
+    assert "step(30)" not in out, out
+    assert _valid(out, "cpp"), out
