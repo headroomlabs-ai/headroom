@@ -765,16 +765,18 @@ def _anthropic_image_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-# Tier values only Anthropic accepts. OpenAI 400s on them ("Invalid value:
+# Tier value only Anthropic accepts. OpenAI 400s on it ("Invalid value:
 # 'standard_only'", param service_tier); unset is each vendor's default.
-_ANTHROPIC_ONLY_SERVICE_TIERS = frozenset({"standard_only"})
+_ANTHROPIC_ONLY_SERVICE_TIER = "standard_only"
 
 
 def _forwards_service_tier(body: dict[str, Any], litellm_model: str) -> bool:
     """Whether the body's ``service_tier`` may go to ``litellm_model``."""
     if "service_tier" not in body:
         return False
-    return body["service_tier"] not in _ANTHROPIC_ONLY_SERVICE_TIERS or (
+    # Compare with ==, not a set lookup: an invalid non-string value (e.g. a
+    # list) must reach the upstream and get its 400, not raise TypeError here.
+    return body["service_tier"] != _ANTHROPIC_ONLY_SERVICE_TIER or (
         _is_anthropic_family_model(litellm_model)
     )
 

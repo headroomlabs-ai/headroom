@@ -252,6 +252,25 @@ async def test_send_message_forwards_anthropic_service_tier_only_to_claude(
     assert ("service_tier" in mock_acomp.call_args.kwargs) is forwarded
 
 
+@pytest.mark.asyncio
+async def test_send_message_forwards_non_string_service_tier_for_upstream_validation() -> None:
+    """An unhashable tier must reach the upstream (which 400s), not crash with a 500."""
+    with (
+        patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as mock_acomp,
+        patch("headroom.backends.litellm._fetch_bedrock_inference_profiles", return_value={}),
+    ):
+        mock_acomp.return_value = _mock_response()
+        backend = LiteLLMBackend(provider="openai")
+        body = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "service_tier": [],
+        }
+        await backend.send_message(body, {})
+
+    assert mock_acomp.call_args.kwargs["service_tier"] == []
+
+
 # --------------------------------------------------------------------------- #
 # streaming response reconstruction
 # --------------------------------------------------------------------------- #
