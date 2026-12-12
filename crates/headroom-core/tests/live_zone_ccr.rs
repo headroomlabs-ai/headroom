@@ -145,3 +145,94 @@ fn lossless_json_minification_stays_valid_without_a_retrieval_obligation() {
     assert_eq!(content, serde_json::to_string(&value).unwrap());
     assert!(store.get(&compute_key(payload.as_bytes())).is_none());
 }
+
+/// A mixed diff: one collapsible lockfile plus enough dense source edits
+/// that the line savings stay under the 20% CCR threshold. The diff
+/// compressor still advertises `Retrieve full diff: hash=…` because the
+/// lockfile was collapsed.
+fn mixed_lockfile_and_source_diff() -> String {
+    let mut diff = String::from(
+        "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,30 +1,30 @@\n",
+    );
+    for i in 0..30 {
+        diff.push_str(&format!("-checksum = \"old{i:060}\"\n"));
+        diff.push_str(&format!("+checksum = \"new{i:060}\"\n"));
+    }
+    for f in 0..4 {
+        diff.push_str(&format!(
+            "diff --git a/src/mod_{f}.rs b/src/mod_{f}.rs\n--- a/src/mod_{f}.rs\n+++ b/src/mod_{f}.rs\n@@ -1,40 +1,40 @@\n"
+        ));
+        for i in 0..40 {
+            diff.push_str(&format!("-    let value_{i} = compute_old({i}, {f});\n"));
+            diff.push_str(&format!("+    let value_{i} = compute_new({i}, {f});\n"));
+        }
+    }
+    diff
+}
+
+#[test]
+fn mixed_diff_fixture_collapses_lockfile_below_savings_threshold() {
+    use headroom_core::transforms::{DiffCompressor, DiffCompressorConfig};
+    let diff = mixed_lockfile_and_source_diff();
+    let result = DiffCompressor::new(DiffCompressorConfig::default()).compress(&diff, "");
+    assert!(result
+        .compressed
+        .contains("generated/lockfile diff collapsed"));
+    assert!(result.compressed.contains("Retrieve full diff: hash="));
+    assert!(
+        (result.compressed_line_count as f64) >= (result.original_line_count as f64) * 0.8,
+        "fixture must save < 20% of lines: {} -> {}",
+        result.original_line_count,
+        result.compressed_line_count
+    );
+}
+
+#[test]
+fn mixed_diff_without_store_keeps_original_instead_of_unretrievable_hash() {
+    let diff = mixed_lockfile_and_source_diff();
+    let body = body_with_payload(&diff);
+
+    let outcome =
+        compress_anthropic_live_zone(&body, 0, AuthMode::Payg, DEFAULT_MODEL).expect("dispatcher");
+
+    if let LiveZoneOutcome::Modified { new_body, .. } = &outcome {
+        panic!(
+            "no-store path must keep the original diff; got {}",
+            new_body.get()
+        );
+    }
+}
+
+#[test]
+fn mixed_diff_with_store_still_collapses_and_persists_original() {
+    let diff = mixed_lockfile_and_source_diff();
+    let body = body_with_payload(&diff);
+    let store = InMemoryCcrStore::new();
+
+    let outcome = compress_anthropic_live_zone_with_ccr(
+        &body,
+        0,
+        AuthMode::Payg,
+        DEFAULT_MODEL,
+        Some(&store),
+    )
+    .expect("dispatcher");
+
+    let LiveZoneOutcome::Modified { new_body, .. } = outcome else {
+        panic!("with a store the collapsed lockfile must still be emitted");
+    };
+    let new_body = new_body.get().to_string();
+    let advertised = new_body
+        .split("Retrieve full diff: hash=")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("collapsed diff must advertise a full-diff retrieval hash");
+    assert_eq!(
+        store.get(advertised).as_deref(),
+        Some(diff.as_str()),
+        "the advertised full-diff hash must resolve to the original diff"
+    );
+    let hash = compute_key(diff.as_bytes());
+    assert!(new_body.contains(&format!("<<ccr:{hash}>>")));
+    assert_eq!(store.get(&hash).as_deref(), Some(diff.as_str()));
+}
