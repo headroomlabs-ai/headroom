@@ -8,7 +8,7 @@ import os
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ..config import RequestMetrics
 from ..utils import format_timestamp, parse_timestamp
@@ -106,8 +106,14 @@ class JSONLStorage(Storage):
         """Save request metrics."""
         data = self._metrics_to_dict(metrics)
         record = json.dumps(data).encode("utf-8") + b"\n"
-        with open(self.file_path, "a+b") as f:
-            if f.seek(0, os.SEEK_END):
+        journal: BinaryIO
+        try:
+            journal = open(self.file_path, "a+b")
+        except PermissionError:
+            # Write-only journals support the original append, but no tail inspection.
+            journal = open(self.file_path, "ab")
+        with journal as f:
+            if f.readable() and f.seekable() and f.seek(0, os.SEEK_END):
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
                     # Keep an unfinished last line from swallowing this record.

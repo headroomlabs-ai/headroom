@@ -65,6 +65,27 @@ def _ids(metrics: list[RequestMetrics]) -> list[str]:
     return [m.request_id for m in metrics]
 
 
+def test_jsonl_save_can_append_without_reading_the_journal(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "metrics.jsonl"
+    timestamp = datetime(2026, 4, 23, tzinfo=timezone.utc)
+    with JSONLStorage(str(path)) as storage:
+        storage.save(_metrics("existing", timestamp))
+
+    def write_only(file, mode, **kwargs):
+        if "+" in mode or "r" in mode:
+            raise PermissionError("write-only journal")
+        return open(file, mode, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("headroom.storage.jsonl.open", write_only, raising=False)
+        with JSONLStorage(str(path)) as storage:
+            storage.save(_metrics("next", timestamp + timedelta(seconds=1)))
+
+    with JSONLStorage(str(path)) as reopened:
+        assert _ids(reopened.query()) == ["next", "existing"]
+    assert len(path.read_bytes().splitlines()) == 2
+
+
 @pytest.mark.windows_newline
 @pytest.mark.parametrize("tail", ["complete", "partial", "terminated", "legacy_crlf"])
 def test_jsonl_append_after_reopening_preserves_record_boundaries(
