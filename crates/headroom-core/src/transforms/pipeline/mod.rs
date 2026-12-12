@@ -56,6 +56,12 @@
 //!   emits `[Template Tn: ...] (Nx)` + variant table; the exact
 //!   original is recoverable only through CCR when an offload runs
 //!   after the reformat.
+//! - [`reformats::TerminalCleanup`] — terminal cleanup, not lossless:
+//!   drops what a terminal never shows (colour, titles, cursor toggles)
+//!   from command output; a bare `\r` declines. Never run on file reads
+//!   or in byte-exact mode.
+//! - [`reformats::LineRuns`], [`reformats::SearchHeading`], [`reformats::PathHeading`] — exact,
+//!   self-verified lossless folds.
 //!
 //! Offloads:
 //! - [`offloads::JsonOffload`] — wraps `SmartCrusher` for JSON arrays
@@ -95,7 +101,9 @@ pub use config::{
 // docs for rationale.
 pub use offloads::{DiffNoise, DiffOffload, JsonOffload, LogOffload, ProseFieldOffload};
 pub use orchestrator::{CompressionPipeline, CompressionPipelineBuilder, PipelineResult};
-pub use reformats::{JsonMinifier, LogTemplate};
+pub use reformats::{
+    JsonMinifier, LineRuns, LogTemplate, PathHeading, SearchHeading, TerminalCleanup,
+};
 pub use traits::{
     CompressionContext, OffloadOutput, OffloadTransform, ReformatOutput, ReformatTransform,
     TransformError,

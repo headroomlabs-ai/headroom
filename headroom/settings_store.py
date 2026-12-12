@@ -681,6 +681,22 @@ SETTINGS: tuple[SettingField, ...] = (
         tier="advanced",
     ),
     SettingField(
+        "HEADROOM_UPSTREAM_WATCHDOG_SECONDS",
+        "upstream_watchdog_seconds",
+        "Upstream watchdog (s)",
+        "Timeouts",
+        "int",
+        default=None,
+        minimum=0,
+        help=(
+            "Seconds a request may wait to get onto an upstream connection before "
+            "it fails with 504 and the shared upstream client is replaced. "
+            "Default: 60, 0 disables. Catches HTTP/2 connection stalls that the "
+            "other timeouts cannot see."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
         "HEADROOM_ANTHROPIC_BUFFERED_REQUEST_TIMEOUT_SECONDS",
         "anthropic_buffered_request_timeout_seconds",
         "Anthropic buffered timeout (s)",
@@ -750,6 +766,22 @@ SETTINGS: tuple[SettingField, ...] = (
         "bool",
         default=False,
         help="Disable automatic injection of memory_save/memory_search tools.",
+        tier="basic",
+    ),
+    SettingField(
+        "HEADROOM_MEMORY_TOOL_RECEIPTS",
+        "memory_tool_receipts",
+        "Memory tool receipts",
+        "Memory",
+        "str",
+        default="text",
+        choices=("off", "text"),
+        help=(
+            "How to record proxy-run memory tool calls in the client stream. The calls are "
+            "hidden from the client (GH #2195), so without a receipt later turns cannot tell "
+            "a save ran and save again (GH #4888). text (default) appends a short receipt "
+            "block; off leaves the stream clean."
+        ),
         tier="basic",
     ),
     SettingField(

@@ -53,6 +53,34 @@ def _wire(messages: list[dict[str, Any]]) -> str:
     return json.dumps(_strip(messages))
 
 
+@pytest.mark.parametrize("length", [12, 16, 24, 32, 64])
+@pytest.mark.parametrize("style", ["hash", "ccr"])
+def test_restart_keeps_the_complete_explicit_ccr_hash(tmp_path, monkeypatch, length, style):
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    reset_compression_store()
+    ccr = get_compression_store()
+    key = "abcdef0123456789" * 4
+    key = key[:length]
+    ccr.store("original payload", "compressed", explicit_hash=key, ttl=900)
+    # A truncated reference must not accidentally export a different original.
+    if length > 24:
+        ccr.store("unrelated prefix payload", "other", explicit_hash=key[:24], ttl=900)
+    marker = f"[Retrieve original: hash={key}]" if style == "hash" else f"<<ccr:{key},base64,1KB>>"
+    store = SessionTrackerStore()
+    contextvars.Context().run(_send, store, [{"role": "user", "content": marker}])
+    path = str(tmp_path / "state.json")
+    assert store.save_state(path) == 1
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))
+    reset_compression_store()
+
+    assert SessionTrackerStore().load_state(path) == 1
+    assert [record["hash"] for record in saved["ccr"]] == [key]
+    entry = get_compression_store().retrieve(key)
+    assert entry is not None
+    assert entry.original_content == "original payload"
+    reset_compression_store()
+
+
 def _ccr_hashes(messages: list[dict[str, Any]]) -> set[str]:
     """Retrieval references the model sees, found the way the proxy finds them."""
     return set(CCRToolInjector().scan_for_markers(messages))
@@ -264,7 +292,7 @@ def _bad_ref(path: Path) -> None:
 
 def _bad_maturation(path: Path) -> None:
     data = json.loads(path.read_text())
-    data["trackers"][-1]["meta"]["maturation"] = {"matured": [1], "booked": [], "deltas": {}}
+    data["trackers"][-1]["meta"]["maturation"] = {"matured": [1]}
     path.write_text(json.dumps(data))
 
 
@@ -507,16 +535,14 @@ def test_openai_token_mode_replays_its_prefix_after_a_restart(
 
 
 def test_read_maturation_state_survives_a_restart(tmp_path: Path) -> None:
-    """Matured Reads stay booked once: without this a restart books their
-    removal again on every later request of the conversation."""
+    """Matured Reads keep their marker: without this a restart forwards the
+    verbatim Read again and re-writes the provider's cached prefix."""
     from headroom.config import ReadMaturationConfig
     from headroom.transforms.read_maturation import MaturedRead, ReadMaturationManager
 
     store = _two_conversations()
     manager = ReadMaturationManager(ReadMaturationConfig(enabled=True))
     manager._matured["toolu_r00"] = MaturedRead(marker="[Read of /f0.py ...]", ccr_hash="abc")
-    manager._booked.add("toolu_r00")
-    manager._replay_token_deltas["toolu_r00"] = 640
     newest = max(store._trackers.values(), key=lambda t: t._last_activity)
     newest.read_maturation_manager = manager
     path = str(tmp_path / "state.json")
@@ -531,8 +557,21 @@ def test_read_maturation_state_survives_a_restart(tmp_path: Path) -> None:
     adopted.restore_state(state)
 
     assert adopted._matured == manager._matured
-    assert adopted._booked == manager._booked
-    assert adopted._replay_token_deltas == manager._replay_token_deltas
+
+
+def test_read_maturation_state_loads_across_the_removal_of_its_debt_keys() -> None:
+    """Older processes wrote ``booked`` and ``deltas`` beside ``matured`` and
+    require both to load a state file, so they are still written, empty."""
+    from headroom.config import ReadMaturationConfig
+    from headroom.transforms.read_maturation import ReadMaturationManager
+
+    exported = ReadMaturationManager(ReadMaturationConfig(enabled=True)).export_state()
+    assert (exported["booked"], exported["deltas"]) == ([], {})
+
+    legacy = {"matured": {"toolu_r00": ["[marker]", "abc"]}, "booked": ["toolu_r00"], "deltas": {}}
+    assert ReadMaturationManager.validate_state(legacy) == {
+        "matured": {"toolu_r00": ["[marker]", "abc"]}
+    }
 
 
 def test_compress_sidecar_session_replays_its_prefix_after_a_restart(

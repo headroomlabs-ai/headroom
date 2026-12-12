@@ -40,6 +40,12 @@ class FakeBackend:
         self.deleted: list[str] = []
         self.accessed: list[list[str]] = []
         self.raise_on: str | None = None
+        self.stored_metadata: dict[str, dict[str, object]] = {}
+
+    async def get_memory(self, memory_id: str):  # noqa: ANN201
+        if self.raise_on == "get":
+            raise RuntimeError("lookup failed")
+        return SimpleNamespace(id=memory_id, metadata=self.stored_metadata.get(memory_id, {}))
 
     async def search_memories(self, **kwargs):  # noqa: ANN003
         self.searched.append(kwargs)
@@ -880,6 +886,9 @@ async def test_execute_search_update_delete_and_handler_status(
             self.deleted: list[str] = []
             self.saved: list[dict[str, object]] = []
 
+        async def get_memory(self, memory_id: str) -> SimpleNamespace:
+            return SimpleNamespace(metadata={})
+
         async def delete_memory(self, memory_id: str, user_id: str | None = None):  # noqa: ANN201
             self.deleted.append(memory_id)
             return True
@@ -899,6 +908,26 @@ async def test_execute_search_update_delete_and_handler_status(
         "note": "Replaced via delete+save",
     }
     assert no_update_backend.deleted == ["m1"]
+
+    # The delete+save fallback scopes trust to the new content too, keeping the
+    # previous half-life since there is no metadata overlay to inherit it.
+    trusted_previous = SimpleNamespace(
+        metadata={"confidence": 0.9, "verification": ["test_pass"], "decay_half_life_days": 30.0}
+    )
+
+    async def get_trusted(memory_id: str) -> SimpleNamespace:
+        return trusted_previous
+
+    no_update_backend.get_memory = get_trusted  # type: ignore[attr-defined]
+    reset = json.loads(
+        await handler._execute_update({"memory_id": "m1", "new_content": "edited"}, "u1")
+    )
+    assert reset["note"].startswith("Replaced via delete+save. Trust reset")
+    saved = no_update_backend.saved[-1]["metadata"]
+    assert saved["confidence"] == 0.0
+    assert saved["verification"] == []
+    assert saved["decay_half_life_days"] == 30.0
+    assert "trust_asserted_at_utc" in saved
 
     handler._backend = backend
     assert json.loads(await handler._execute_delete({}, "u1")) == {
@@ -1832,3 +1861,211 @@ async def test_search_and_format_context_degrades_gracefully_on_backend_error(
     monkeypatch.setattr(handler, "_ensure_initialized", fail_init)
     result = await handler.search_and_format_context("u1", [{"role": "user", "content": "hello"}])
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_execute_save_stores_trust_fields_in_metadata(handler: MemoryHandler) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+
+    saved = json.loads(
+        await handler._execute_memory_tool(
+            "memory_save",
+            {
+                "content": "Uses pytest",
+                "confidence": 0.8,
+                "decay_half_life_days": 30,
+                "verification": ["human_review", "test_pass", "test_pass"],
+            },
+            "u1",
+        )
+    )
+    assert saved["status"] == "saved"
+    metadata = backend.saved[-1]["metadata"]
+    assert metadata["confidence"] == 0.8
+    assert isinstance(metadata["confidence"], float)
+    assert metadata["decay_half_life_days"] == 30.0
+    assert isinstance(metadata["decay_half_life_days"], float)
+    assert metadata["verification"] == ["human_review", "test_pass"]
+
+
+@pytest.mark.asyncio
+async def test_execute_save_omits_trust_fields_when_absent(handler: MemoryHandler) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+
+    await handler._execute_memory_tool("memory_save", {"content": "Plain fact"}, "u1")
+    metadata = backend.saved[-1]["metadata"]
+    assert "confidence" not in metadata
+    assert "decay_half_life_days" not in metadata
+    assert "verification" not in metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"content": "x", "confidence": 1.5},
+        {"content": "x", "confidence": -0.1},
+        {"content": "x", "confidence": "high"},
+        {"content": "x", "confidence": True},
+        {"content": "x", "decay_half_life_days": 0},
+        {"content": "x", "decay_half_life_days": -3},
+        {"content": "x", "decay_half_life_days": "30"},
+        {"content": "x", "verification": "test_pass"},
+        {"content": "x", "verification": ["test_pass", "rumor"]},
+        {"content": "x", "verification": [1]},
+    ],
+)
+async def test_execute_save_rejects_invalid_trust_fields(
+    handler: MemoryHandler, payload: dict[str, object]
+) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+
+    result = json.loads(await handler._execute_memory_tool("memory_save", payload, "u1"))
+    assert result["status"] == "error"
+    assert result["error"]
+    assert backend.saved == []
+
+
+@pytest.mark.asyncio
+async def test_execute_search_reports_trust_only_for_scored_memories(
+    handler: MemoryHandler,
+) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+    backend.search_results = [
+        make_result("m1", "scored", score=0.9, metadata={"confidence": 0.5}),
+        make_result("m2", "legacy", score=0.8, metadata={"source_agent": "claude"}),
+    ]
+
+    payload = json.loads(await handler._execute_search({"query": "q"}, "u1"))
+    assert payload["count"] == 2
+    assert payload["memories"][0] == {
+        "id": "m1",
+        "content": "scored",
+        "score": 0.9,
+        "entities": [],
+        "trust": 0.5,
+    }
+    assert payload["memories"][1] == {
+        "id": "m2",
+        "content": "legacy",
+        "score": 0.8,
+        "entities": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_search_min_trust_filters_but_keeps_order_and_legacy(
+    handler: MemoryHandler,
+) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+    backend.search_results = [
+        make_result("m1", "trusted", score=0.9, metadata={"confidence": 0.9}),
+        make_result("m2", "weak", score=0.85, metadata={"confidence": 0.2}),
+        make_result("m3", "legacy", score=0.8),
+        make_result("m4", "mid", score=0.7, metadata={"confidence": 0.5}),
+    ]
+
+    payload = json.loads(await handler._execute_search({"query": "q", "min_trust": 0.4}, "u1"))
+    assert payload["count"] == 3
+    assert [m["id"] for m in payload["memories"]] == ["m1", "m3", "m4"]
+    assert payload["memories"][0]["trust"] == 0.9
+    assert "trust" not in payload["memories"][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("min_trust", [-0.1, 1.1, "high", True])
+async def test_execute_search_rejects_invalid_min_trust(
+    handler: MemoryHandler, min_trust: object
+) -> None:
+    backend = FakeBackend()
+    handler._backend = backend
+    backend.search_results = [make_result("m1", "trusted", metadata={"confidence": 0.9})]
+
+    payload = json.loads(
+        await handler._execute_search({"query": "q", "min_trust": min_trust}, "u1")
+    )
+    assert payload["status"] == "error"
+    assert "min_trust" in payload["error"]
+    assert backend.searched == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["raises", "returns_none"])
+async def test_execute_update_refuses_untrusted_edit_when_lookup_fails(
+    handler: MemoryHandler, lookup: str
+) -> None:
+    # A failed lookup must not read as "unscored": that would write no trust
+    # fields and let the new content keep the old confidence and verification.
+    backend = FakeBackend()
+    handler._backend = backend
+    backend.stored_metadata["m1"] = {"confidence": 0.9, "verification": ["test_pass"]}
+    if lookup == "raises":
+        backend.raise_on = "get"
+    else:
+
+        async def missing(memory_id: str) -> None:
+            return None
+
+        backend.get_memory = missing  # type: ignore[method-assign]
+
+    for args in ({}, {"verification": ["human_review"]}, {"decay_half_life_days": 7}):
+        payload = json.loads(
+            await handler._execute_update(
+                {"memory_id": "m1", "new_content": "edited", **args}, "u1"
+            )
+        )
+        assert payload["status"] == "error"
+        assert "update was not applied" in payload["error"]
+    assert backend.updated == []
+
+    # An explicit confidence sets the new version's trust without the lookup.
+    payload = json.loads(
+        await handler._execute_update(
+            {"memory_id": "m1", "new_content": "edited", "confidence": 0.6}, "u1"
+        )
+    )
+    assert payload["status"] == "updated"
+    trust = backend.updated[-1]["metadata"]
+    assert trust["confidence"] == 0.6
+    assert trust["verification"] == []
+
+
+def test_memory_save_variants_and_search_expose_trust_schemas() -> None:
+    from headroom.memory.tools import MEMORY_TOOLS, get_memory_tools_optimized
+
+    def schema(tool: dict[str, object]) -> dict[str, object]:
+        function = tool["function"]
+        assert isinstance(function, dict)
+        params = function["parameters"]
+        assert isinstance(params, dict)
+        return params
+
+    defaults = {tool["function"]["name"]: tool for tool in MEMORY_TOOLS}  # type: ignore[index]
+    optimized = {
+        tool["function"]["name"]: tool  # type: ignore[index]
+        for tool in get_memory_tools_optimized()
+    }
+
+    for tool in (defaults["memory_save"], optimized["memory_save"]):
+        params = schema(tool)
+        properties = params["properties"]
+        required = params["required"]
+        assert isinstance(properties, dict)
+        assert isinstance(required, list)
+        for name in ("confidence", "decay_half_life_days", "verification"):
+            assert name in properties
+            assert name not in required
+
+    assert defaults["memory_search"] is optimized["memory_search"]
+    search_params = schema(defaults["memory_search"])
+    search_properties = search_params["properties"]
+    search_required = search_params["required"]
+    assert isinstance(search_properties, dict)
+    assert isinstance(search_required, list)
+    assert "min_trust" in search_properties
+    assert "min_trust" not in search_required
