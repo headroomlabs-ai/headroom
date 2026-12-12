@@ -123,6 +123,7 @@ def _register_commands() -> None:
         tray,  # noqa: F401
         uninstall,  # noqa: F401
         update,  # noqa: F401
+        verify_hf_cache,  # noqa: F401
         wrap,  # noqa: F401
     )
 

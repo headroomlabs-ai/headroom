@@ -11,6 +11,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import click
+
 from .models import ArtifactRecord, DeploymentManifest, ManagedMutation, iso_utc_now
 from .paths import (
     OWNER_ONLY_DIR_MODE,
@@ -109,6 +111,40 @@ def _save_manifest_at(
         logger.warning("Cannot save deployment manifest: %s — continuing without persistence", path)
 
 
+def _stored_profile(path: Path) -> str | None:
+    """Return the ``profile`` recorded in the manifest at ``path``, if readable."""
+
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8")).get("profile")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return stored if isinstance(stored, str) else None
+
+
+def _refuse_alias_of_other_profile(manifest: DeploymentManifest) -> None:
+    """Refuse a save that a trailing dot would aim at another profile's directory.
+
+    Windows drops a trailing dot, so "demo." and "demo" share a directory. A
+    legacy "demo." manifest may keep rewriting itself; any other manifest that
+    lands on it must not.
+    """
+
+    if not manifest.profile.endswith("."):
+        return
+    stored = _stored_profile(manifest_path(manifest.profile))
+    if stored is not None and stored != manifest.profile:
+        raise click.ClickException(
+            f"Invalid profile name '{manifest.profile}': it would overwrite profile '{stored}'"
+        )
+
+
+def _refuse_alias_delete(profile: str) -> None:
+    """Refuse to delete, under a dotted spelling, a directory that is not that profile's."""
+
+    if profile.endswith(".") and _stored_profile(manifest_path(profile)) != profile:
+        raise click.ClickException(f"Invalid profile name '{profile}': no such dotted profile")
+
+
 def save_manifest(manifest: DeploymentManifest) -> None:
     """Persist a deployment manifest to disk.
 
@@ -121,6 +157,7 @@ def save_manifest(manifest: DeploymentManifest) -> None:
     hand a provider API key to a supervised proxy. See
     :data:`headroom.install.paths.OWNER_ONLY_DIR_MODE`.
     """
+    _refuse_alias_of_other_profile(manifest)
     try:
         _save_manifest_at(
             manifest_path(manifest.profile), manifest, strict=False, owner_only_dir=True
@@ -132,6 +169,7 @@ def save_manifest(manifest: DeploymentManifest) -> None:
 def save_manifest_strict(manifest: DeploymentManifest) -> None:
     """Persist a manifest and propagate errors when recovery depends on it."""
 
+    _refuse_alias_of_other_profile(manifest)
     _save_manifest_at(manifest_path(manifest.profile), manifest, strict=True, owner_only_dir=True)
 
 
@@ -166,6 +204,8 @@ def _migrate_deprecated_image(image: Any) -> Any:
 
 def _manifest_from_payload(payload: dict[str, Any]) -> DeploymentManifest:
     """Build a manifest from its decoded JSON, migrating the retired image repo."""
+    if not isinstance(payload, dict):
+        raise TypeError(f"expected a JSON object, got {type(payload).__name__}")
     payload["mutations"] = [ManagedMutation(**item) for item in payload.get("mutations", [])]
     payload["artifacts"] = [ArtifactRecord(**item) for item in payload.get("artifacts", [])]
     if "image" in payload:
@@ -191,9 +231,15 @@ def load_manifest(profile: str = "default") -> DeploymentManifest | None:
             "Check the file's permissions and that it is UTF-8."
         ) from e
     try:
-        return _manifest_from_payload(json.loads(text))
+        manifest = _manifest_from_payload(json.loads(text))
     except (ValueError, TypeError) as e:
         raise ManifestError(f"deployment profile '{profile}' is corrupt ({path}): {e}") from e
+    # A dotted name reaches this directory only through Windows dropping the dot.
+    # Honour it for the legacy profile that was stored under exactly that name,
+    # never for another profile whose directory it happens to alias.
+    if profile.endswith(".") and manifest.profile != profile:
+        return None
+    return manifest
 
 
 def list_manifests() -> list[DeploymentManifest]:
@@ -232,4 +278,5 @@ def delete_manifest(profile: str = "default") -> None:
 
     root = profile_root(profile)
     if root.exists():
+        _refuse_alias_delete(profile)
         shutil.rmtree(root)
