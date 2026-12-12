@@ -5732,6 +5732,46 @@ class ContentRouter(Transform):
 
         return route_embedded_json(content, _dispatch_span, tok=_estimate_tokens)
 
+    def _admit_ml_block(
+        self, state: _PerRequestRuntimeState, budget: float, text: str
+    ) -> tuple[float | None, bool]:
+        """Decide whether *text* may start ML work against this request's budget.
+
+        Returns ``(remaining, over_budget)``: ``remaining`` is the unspent ML
+        budget in seconds (None when no budget is armed) and ``over_budget``
+        whether the block must pass through. A block is refused when the
+        budget is gone or when its projected cost -- tokens times the worst
+        seconds-per-token measured so far -- does not fit in what is left. A
+        refusal is recorded on the size-gate metric and logged.
+        """
+        remaining = (budget - state.ml_elapsed) if budget > 0 else None
+        # Exhausted is decided before any estimator work, so an over-budget
+        # request stops paying for tokenization too.
+        over_budget = remaining is not None and remaining <= 0.0
+        block_tokens = -1
+        projected = 0.0
+        if remaining is not None and not over_budget:
+            rate = state.ml_seconds_per_token
+            if rate > 0.0:
+                block_tokens = _estimate_tokens(text)
+                projected = block_tokens * rate
+                over_budget = projected > remaining
+        if over_budget:
+            self._observe_kompress_size_gate("deadline")
+            if block_tokens < 0:
+                block_tokens = _estimate_tokens(text)
+            logger.info(
+                "ML stage budget spent (%.1fs of %.1fs used, ~%.1fs projected for a "
+                "~%d tok block, %.1fs left); passing remaining blocks through "
+                "unchanged. Partial compression beats a blown budget.",
+                state.ml_elapsed,
+                budget,
+                projected,
+                block_tokens,
+                max(0.0, remaining or 0.0),
+            )
+        return remaining, over_budget
+
     @staticmethod
     def _take_kompress_probe_turn(state: _PerRequestRuntimeState, compressor: Any) -> Any:
         """Coordinate this request's first wait for the Kompress execution slot (#5105).
@@ -5854,32 +5894,12 @@ class ContentRouter(Transform):
         # call, so a projection that guessed low cannot overrun either.
         _ml_state = self._runtime_state_var.get()
         _ml_budget = _ml_stage_deadline_seconds() if _ml_state.ml_budget_active else 0.0
-        _remaining = (_ml_budget - _ml_state.ml_elapsed) if _ml_budget > 0 else None
-        # Exhausted is decided before any estimator work, so an over-budget
-        # request stops paying for tokenization too.
-        _over_budget = _remaining is not None and _remaining <= 0.0
-        _block_tokens = -1
-        _projected = 0.0
-        if _remaining is not None and not _over_budget:
-            _rate = _ml_state.ml_seconds_per_token
-            if _rate > 0.0:
-                _block_tokens = _estimate_tokens(text_to_compress)
-                _projected = _block_tokens * _rate
-                _over_budget = _projected > _remaining
+        # Snapshot of the spend this verdict was computed against, so the call
+        # site can tell whether a sibling charged the budget while this block
+        # waited for its probe turn.
+        _ml_elapsed_at_admission = _ml_state.ml_elapsed
+        _remaining, _over_budget = self._admit_ml_block(_ml_state, _ml_budget, text_to_compress)
         if _over_budget:
-            self._observe_kompress_size_gate("deadline")
-            if _block_tokens < 0:
-                _block_tokens = _estimate_tokens(text_to_compress)
-            logger.info(
-                "ML stage budget spent (%.1fs of %.1fs used, ~%.1fs projected for a "
-                "~%d tok block, %.1fs left); passing remaining blocks through "
-                "unchanged. Partial compression beats a blown budget.",
-                _ml_state.ml_elapsed,
-                _ml_budget,
-                _projected,
-                _block_tokens,
-                max(0.0, _remaining or 0.0),
-            )
             # Unchanged, not the size gate's lossy fallback below: this
             # verdict depends on the request, not the content, and the router
             # caches it, so the bytes must be ones it can keep sending on
@@ -5974,6 +5994,20 @@ class ContentRouter(Transform):
                     pass
                 else:
                     try:
+                        # Taking the probe turn can block until a sibling's
+                        # probe finishes and charges its inference to the
+                        # budget, so the verdict above may be stale. Re-admit
+                        # against what is left now; otherwise a queued block
+                        # starts with the pre-wait remainder as its cap. The
+                        # early return still releases the turn (``finally``).
+                        if _remaining is not None and (
+                            _ml_state.ml_elapsed != _ml_elapsed_at_admission
+                        ):
+                            _remaining, _over_budget = self._admit_ml_block(
+                                _ml_state, _ml_budget, text_to_compress
+                            )
+                            if _over_budget:
+                                return content, _estimate_tokens(content)
                         compress_kwargs: dict[str, Any] = {
                             "context": context,
                             "question": question,
