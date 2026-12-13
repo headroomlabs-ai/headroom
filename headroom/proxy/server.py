@@ -4161,6 +4161,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             "upstream": _component_health(
                 enabled=os.environ.get("HEADROOM_SKIP_UPSTREAM_CHECK", "").strip() != "1",
                 ready=bool(_upstream_check_cache["ok"]),
+                # Reachability is reported, not gated on: the proxy itself is
+                # up, and a TLS-inspecting middlebox can fail the probe while
+                # real traffic still flows.
+                optional=True,
                 url=_upstream_check_cache["url"],
                 error=_upstream_check_cache["error"],
             ),
@@ -4293,13 +4297,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
     def _health_payload(*, include_config: bool) -> dict[str, Any]:
         checks = _health_checks()
-        # Optional soft components (kompress, session_store) must not degrade
-        # overall health: a cold model cache or a Redis backoff is not a failure.
-        ready = all(
-            check["ready"]
-            for name, check in checks.items()
-            if name not in ("kompress", "session_store")
-        )
+        # Optional soft components must not degrade overall health: a cold
+        # model cache, a Redis backoff or an unreachable upstream is not a
+        # local failure.
+        ready = all(check["ready"] for check in checks.values() if not check.get("optional"))
         payload: dict[str, Any] = {
             "service": "headroom-proxy",
             "status": "healthy" if ready else "unhealthy",
@@ -4440,8 +4441,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def _check_upstream() -> None:
         """Probe the upstream API endpoint and update the cached result.
 
-        Uses a HEAD request with a 5-second timeout — just enough to verify
-        TLS + TCP reachability without triggering an inference call.
+        Uses a HEAD request (GET if HEAD fails) with a 5-second timeout — just
+        enough to verify TLS + TCP reachability without triggering an
+        inference call.
         """
         if os.environ.get("HEADROOM_SKIP_UPSTREAM_CHECK", "").strip() == "1":
             # Opt-out: treat upstream as always reachable.
@@ -4483,17 +4485,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
                 return
             probe_token = _in_readiness_probe.set(True)
+            # Some TLS-inspecting proxies (Zscaler) drop HEAD while passing
+            # GET, so a failed HEAD falls back to GET before calling the
+            # upstream unreachable. Errors carry only the exception type:
+            # their messages can echo the upstream URL and its credentials.
+            failures: list[str] = []
             try:
-                resp = await client.head(url, timeout=5.0)
-                # Any HTTP response (even 4xx/5xx) means TLS+TCP worked.
-                _ = resp.status_code
-                _upstream_check_cache["ok"] = True
-                _upstream_check_cache["error"] = None
-            except Exception as exc:  # noqa: BLE001
-                _upstream_check_cache["ok"] = False
-                _upstream_check_cache["error"] = type(exc).__name__
+                for method, probe in (("HEAD", client.head), ("GET", client.get)):
+                    try:
+                        # Any HTTP response (even 4xx/5xx) means TLS+TCP worked.
+                        await probe(url, timeout=5.0)
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append(f"{method} {type(exc).__name__}")
+                        continue
+                    break
             finally:
                 _in_readiness_probe.reset(probe_token)
+            reachable = len(failures) < 2
+            _upstream_check_cache["ok"] = reachable
+            _upstream_check_cache["error"] = None if reachable else "; ".join(failures)
             _upstream_check_cache["expires_at"] = time.monotonic() + _UPSTREAM_CHECK_TTL
 
     # CORS: scoped to localhost by default. The old wildcard origin combined

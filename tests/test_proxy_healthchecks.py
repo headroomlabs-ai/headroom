@@ -280,37 +280,56 @@ def test_readyz_upstream_check_disabled_by_env_var(monkeypatch):
     assert data["checks"]["upstream"]["ready"] is True
 
 
-def test_readyz_upstream_check_failure_returns_503(monkeypatch):
-    """A failed upstream probe makes /readyz return HTTP 503."""
-    from unittest.mock import AsyncMock, patch
+def test_unreachable_upstream_is_degraded_not_unready(monkeypatch):
+    """An upstream that fails HEAD and GET degrades the check but keeps /readyz ready."""
+    from unittest.mock import AsyncMock
 
     import httpx
 
     monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
-
     config = ProxyConfig(
         optimize=False,
         cache_enabled=False,
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
     )
-    app = create_app(config)
+    refused = AsyncMock(side_effect=httpx.ConnectError("connection refused (test)"))
+    with TestClient(create_app(config)) as test_client:
+        http_client = test_client.app.state.proxy.http_client
+        monkeypatch.setattr(http_client, "head", refused)
+        monkeypatch.setattr(http_client, "get", refused)
+        response = test_client.get("/readyz")
 
-    # Patch the proxy's shared http_client.head so the probe uses the same
-    # client as real traffic (which also means TLS/CA config is consistent).
-    with TestClient(app) as test_client:
-        with patch.object(
-            test_client.app.state.proxy.http_client,
-            "head",
-            new=AsyncMock(side_effect=httpx.ConnectError("connection refused (test)")),
-        ):
-            response = test_client.get("/readyz")
-
-    assert response.status_code == 503
+    assert response.status_code == 200
     data = response.json()
-    assert data["ready"] is False
-    assert data["checks"]["upstream"]["ready"] is False
-    assert data["checks"]["upstream"]["error"] == "ConnectError"
+    assert data["ready"] is True
+    upstream = data["checks"]["upstream"]
+    assert upstream["ready"] is False
+    assert upstream["status"] == "degraded"
+    assert upstream["error"] == "HEAD ConnectError; GET ConnectError"
+
+
+def test_upstream_check_falls_back_to_get_when_head_is_dropped(monkeypatch):
+    """Zscaler drops HEAD but passes GET: a GET 404 proves the upstream reachable."""
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
+    config = ProxyConfig(optimize=False, cache_enabled=False, rate_limit_enabled=False)
+    head = AsyncMock(side_effect=httpx.RemoteProtocolError("Server disconnected"))
+    get = AsyncMock(return_value=SimpleNamespace(status_code=404))
+    with TestClient(create_app(config)) as test_client:
+        http_client = test_client.app.state.proxy.http_client
+        monkeypatch.setattr(http_client, "head", head)
+        monkeypatch.setattr(http_client, "get", get)
+        response = test_client.get("/readyz")
+
+    assert response.status_code == 200
+    upstream = response.json()["checks"]["upstream"]
+    assert upstream["status"] == "healthy"
+    assert upstream["error"] is None
+    get.assert_awaited_once_with("https://api.anthropic.com", timeout=5.0)
 
 
 @pytest.mark.parametrize(
@@ -399,12 +418,12 @@ def test_readyz_does_not_expose_upstream_url_details(monkeypatch):
     with TestClient(create_app(config)) as client:
         probe = AsyncMock(side_effect=httpx.ConnectError("Could not reach " + url))
         monkeypatch.setattr(client.app.state.proxy.http_client, "head", probe)
+        monkeypatch.setattr(client.app.state.proxy.http_client, "get", probe)
         response = client.get("/readyz")
 
-    assert response.status_code == 503
     assert response.json()["checks"]["upstream"]["url"] == "https://llm.example/<path>?<redacted>"
-    assert response.json()["checks"]["upstream"]["error"] == "ConnectError"
-    probe.assert_awaited_once_with(url, timeout=5.0)
+    assert response.json()["checks"]["upstream"]["error"] == "HEAD ConnectError; GET ConnectError"
+    assert probe.await_count == 2
 
 
 def test_health_includes_upstream_check_result(monkeypatch):
