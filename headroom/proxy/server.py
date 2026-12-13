@@ -146,6 +146,7 @@ from headroom.proxy.cost import (
     merge_cost_stats,
     request_cost_usd,
 )
+from headroom.proxy.forwarded_headers import resolve_client_ip
 from headroom.proxy.helpers import (
     COMPRESSION_CACHE_MAX_ENTRIES,
     COMPRESSION_CACHE_TTL_SECONDS,
@@ -218,6 +219,7 @@ from headroom.proxy.ssl_context import (
 )
 from headroom.proxy.tcp_keepalive import install_tcp_keepalive
 from headroom.proxy.tool_schema_savings_policy import tool_schema_saved_from_tags
+from headroom.proxy.upstream_guard import bind_upstream_client, upstream_client_key
 from headroom.proxy.upstream_pinning import install_upstream_pinning
 from headroom.proxy.upstream_watchdog import (
     DEFAULT_UPSTREAM_WATCHDOG_SECONDS,
@@ -1642,6 +1644,7 @@ class HeadroomProxy(
                     enabled=True,
                     proactive_expansion=config.ccr_proactive_expansion,
                     max_proactive_expansions=config.ccr_max_proactive_expansions,
+                    max_turn_distance=config.ccr_max_turn_distance,
                 )
             )
             if config.ccr_context_tracking
@@ -3625,10 +3628,25 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     if not FASTAPI_AVAILABLE:
         raise ImportError("FastAPI required. Install: pip install fastapi uvicorn httpx")
 
-    from headroom.proxy.forwarded_headers import load_trusted_dashboard_client_cidrs
+    from headroom.exceptions import ConfigurationError
+    from headroom.proxy.forwarded_headers import (
+        TRUSTED_GATEWAY_CIDRS_ENV,
+        load_trusted_dashboard_client_cidrs,
+        load_trusted_gateway_cidrs,
+    )
 
     # Parse once at startup so invalid operator configuration fails loudly.
     trusted_dashboard_client_cidrs = load_trusted_dashboard_client_cidrs()
+    # Every HTTP request resolves its client address against the gateway list
+    # (see the upstream-client binding below), so a malformed entry must stop
+    # the proxy here rather than fail each request with a 500.
+    try:
+        load_trusted_gateway_cidrs()
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid {TRUSTED_GATEWAY_CIDRS_ENV} entry: {exc}. Fix the CIDR "
+            f"list (comma-separated, e.g. 10.0.0.0/8) or unset {TRUSTED_GATEWAY_CIDRS_ENV}."
+        ) from exc
 
     from contextlib import asynccontextmanager
 
@@ -4531,6 +4549,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         set_registered_cwd(
             resolve_registered_cwd(config.port, headers.get("x-headroom-session-token"))
         )
+        # Upstream-name lookups are limited per client network, so one caller
+        # cannot take the resolver capacity every other caller needs.
+        bind_upstream_client(upstream_client_key(resolve_client_ip(request)))
         # Path-based Codex identification: stamp X-Client: codex on the
         # Responses endpoint for callers that don't otherwise classify (e.g.
         # Codex Desktop, whose User-Agent isn't a known codex UA). Without it
@@ -5875,6 +5896,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 # cost.
                 "cost_weighted_savings_percent": float(
                     (summary.get("cost") or {}).get("savings_pct", 0.0) or 0.0
+                ),
+                # False when the session's spend cannot carry a rate, so the
+                # 0.0 above is "unavailable", not a measured zero.
+                "cost_weighted_savings_percent_available": bool(
+                    (summary.get("cost") or {}).get("savings_pct_available", True)
                 ),
             },
             "latency": {

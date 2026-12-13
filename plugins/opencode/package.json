@@ -38,7 +38,7 @@
     }
   },
   "devDependencies": {
-    "effect": "4.1.7",
+    "effect": "4.2.1",
     "@opencode/plugin": "^2.0.14",
     "@types/node": "^26.1.1",
     "@typescript/native": "npm:typescript@^7.0.2",
