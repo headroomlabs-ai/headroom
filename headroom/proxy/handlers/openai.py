@@ -57,6 +57,7 @@ from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
+from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.proxy.tool_schema_savings_policy import (
     accumulate_tool_schema_tags,
     net_hook_tool_saving,
@@ -64,7 +65,12 @@ from headroom.proxy.tool_schema_savings_policy import (
     without_deferral_flags,
 )
 from headroom.proxy.turn_hooks import conversation_from, run_responses_create_hooks
-from headroom.proxy.turn_telemetry import begin_turn, capturing_turn, note_cache_attribution
+from headroom.proxy.turn_telemetry import (
+    begin_turn,
+    capturing_turn,
+    note_cache_attribution,
+    responses_conversation,
+)
 from headroom.proxy.upstream_guard import (
     guarded_pin,
     is_safe_upstream_url,
@@ -6611,9 +6617,11 @@ class OpenAIHandlerMixin:
             model=model,
             # The outcome carries a conversation key only for a turn whose
             # savings are booked against one. Called by the read job on the
-            # client's bytes.
+            # client's bytes; the tenant is read now, from this request.
             conversation=functools.partial(
-                turn_conversation_key, session_id=_responses_session_header(request.headers)
+                responses_conversation,
+                session_id=_responses_session_header(request.headers),
+                tenant=get_current_tenant_key(),
             ),
         )
         client = classify_client(headers)

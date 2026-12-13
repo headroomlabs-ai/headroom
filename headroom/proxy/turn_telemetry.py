@@ -37,6 +37,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
 
+from headroom.proxy.conversation_savings import turn_conversation_key
 from headroom.proxy.request_limit_policy import COMPRESSION_BODY_MAX_BYTES
 from headroom.proxy.tenant_key import get_current_tenant_key
 from headroom.telemetry.turns import (
@@ -379,6 +380,17 @@ def first_message_conversation(body: Any, tenant: str) -> str:
             digest.update(b"%d\0" % len(blocks))
             break
     return "anthropic:" + digest.hexdigest()[:32]
+
+
+def responses_conversation(body: Any, *, session_id: str | None, tenant: str) -> str | None:
+    """Name a Responses conversation by `tenant` and the id the client gave it.
+
+    Two tenants may give their conversations the same id: scoped, neither
+    one's turns are timed or compared against the other's. None when the
+    request names no conversation.
+    """
+    key = turn_conversation_key(body, session_id=session_id)
+    return None if key is None else f"{tenant}\0{key}"
 
 
 # How much of a first message goes into its conversation's name: this many

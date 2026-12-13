@@ -648,6 +648,23 @@ def test_a_responses_turn_keeps_its_conversation_when_no_savings_are_booked(beac
     assert sum(gap["hits"]) + sum(gap["misses"]) == 1
 
 
+@pytest.mark.parametrize(("second", "first_turns", "gaps"), [("alpha", 1, 1), ("beta", 2, 0)])
+def test_a_responses_conversation_id_is_scoped_to_its_tenant(beacon, second, first_turns, gaps):
+    """Two tenants may name their conversations alike: neither one's turn is
+    timed or compared against the other's."""
+    client = proxy(Provider())
+    body = {"model": "gpt-4o", "input": [{"role": "user", "content": "hi"}]}
+    for tenant in ("alpha", second):
+        headers = {**OPENAI, "session_id": "thread-1", "X-Headroom-Tenant-ID": tenant}
+        response = client.post("/v1/responses", headers=headers, json=body)
+        assert response.status_code == 200, response.text
+
+    turns = session_event()["turns"]
+    assert turns["n"] == 2
+    assert turns["cold"] == [{"event": "first_turn", "n": first_turns}]
+    assert sum(turns["gap"]["hits"]) + sum(turns["gap"]["misses"]) == gaps
+
+
 def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(beacon):
     def observed(dialect: str, body: dict[str, Any]) -> Any:
         tags: dict[str, Any] = {}
