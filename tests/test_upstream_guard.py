@@ -411,6 +411,121 @@ def test_slow_resolution_is_bounded_and_fails_closed(monkeypatch: pytest.MonkeyP
     assert elapsed < 2.0, f"resolution was not bounded (took {elapsed:.2f}s)"
 
 
+def test_a_lookup_that_overruns_once_is_retried_on_the_same_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One slow answer is not proof the name is unsafe.
+
+    The shared lookup is abandoned on timeout, not cancelled, so the retry
+    joins the same in-flight resolution with a fresh budget instead of costing
+    a second worker. Only a lookup that stays inconclusive through both
+    attempts is refused.
+
+    Driven by the budget, not by wall-clock sleeps: the first wait gets 0.0 so
+    it times out at once while the worker is still blocked, and the second wait
+    releases the lookup and gets a long budget. A retry loop that is missing
+    cannot pass this, and no timing on a loaded runner can flip it.
+    """
+    from headroom.proxy import upstream_guard
+
+    calls: list[object] = []
+    release = threading.Event()
+    budgets: list[float] = [0.0, 5.0]
+
+    def slow_resolution(*args: object, **kwargs: object) -> list[object]:
+        calls.append(args)
+        release.wait(10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("20.10.10.10", 0))]
+
+    def next_budget() -> float:
+        budget = budgets.pop(0)
+        if budget > 1.0:  # the retry's wait: let the lookup answer inside it
+            release.set()
+        return budget
+
+    monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", slow_resolution)
+    monkeypatch.setattr(upstream_guard, "_resolve_timeout_seconds", next_budget)
+    upstream_guard.clear_validated_addresses()
+
+    try:
+        result = is_safe_upstream_url("https://late.example/v1")
+    finally:
+        release.set()
+        _drain()
+
+    assert result is True, "a name that answers before the retry must not be refused"
+    assert len(calls) == 1, f"the retry started a second lookup: {len(calls)}"
+    assert budgets == [], "the retry never ran"
+
+
+def test_a_lookup_that_never_answers_is_refused_after_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both attempts inconclusive: refuse, after exactly two waits."""
+    from headroom.proxy import upstream_guard
+
+    release = threading.Event()
+    budgets: list[float] = []
+
+    def stuck_resolution(*args: object, **kwargs: object) -> list[object]:
+        release.wait(10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("20.10.10.10", 0))]
+
+    def next_budget() -> float:
+        budgets.append(0.05)
+        return 0.05
+
+    monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", stuck_resolution)
+    monkeypatch.setattr(upstream_guard, "_resolve_timeout_seconds", next_budget)
+
+    try:
+        result = is_safe_upstream_url("https://stuck.example/v1")
+    finally:
+        release.set()
+        _drain()
+
+    assert result is False
+    assert len(budgets) == 2, f"expected exactly two bounded waits, got {len(budgets)}"
+
+
+async def test_async_guard_retries_a_timed_out_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The async loop retries on timeout exactly like the sync one."""
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+
+    calls: list[object] = []
+    release = threading.Event()
+    budgets: list[float] = [0.0, 5.0]
+
+    def slow_resolution(*args: object, **kwargs: object) -> list[object]:
+        calls.append(args)
+        release.wait(10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("20.10.10.10", 0))]
+
+    def next_budget() -> float:
+        budget = budgets.pop(0)
+        if budget > 1.0:  # the retry's wait: let the lookup answer inside it
+            release.set()
+        return budget
+
+    monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", slow_resolution)
+    monkeypatch.setattr(upstream_guard, "_resolve_timeout_seconds", next_budget)
+    upstream_guard.clear_validated_addresses()
+
+    try:
+        result = await is_safe_upstream_url_async("https://late-async.example/v1")
+    finally:
+        release.set()
+        _drain()
+
+    assert result is True, "the async guard refused a name that answered during the retry"
+    assert len(calls) == 1, f"the retry started a second lookup: {len(calls)}"
+    assert budgets == [], "the retry never ran"
+
+
 async def test_async_guard_matches_the_sync_policy() -> None:
     """The off-loop wrapper must not diverge from the blocking form."""
     from headroom.proxy.upstream_guard import is_safe_upstream_url_async
