@@ -1,9 +1,9 @@
-"""Regression tests for #4957: Antigravity Cloud Code passthrough routing.
+"""Regression tests for #4957 and #5277: Antigravity Cloud Code passthrough routing.
 
 Non-generateContent Cloud Code endpoints (fetchAvailableModels,
 loadCodeAssist) fall through to the catch-all passthrough route instead of
 the Gemini handler, so Antigravity requests must be resolved to the daily
-sandbox host at that seam as well.
+Cloud Code host at that seam as well.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from headroom.providers.proxy_routes import register_provider_routes
 
-DAILY_CLOUDCODE_TARGET = "https://daily-cloudcode-pa.sandbox.googleapis.com"
+DAILY_CLOUDCODE_TARGET = "https://daily-cloudcode-pa.googleapis.com"
 CLOUDCODE_TARGET = "https://cloudcode.example.test"
 ANTHROPIC_TARGET = "https://anthropic.example.test"
 ANTIGRAVITY_UA = "Antigravity/1.2.3 Darwin/arm64"
@@ -74,6 +74,18 @@ def test_antigravity_fetch_available_models_routes_to_daily_host(
 ) -> None:
     response = client.post(
         "/v1internal:fetchAvailableModels",
+        headers={"user-agent": ANTIGRAVITY_UA},
+        json={},
+    )
+    assert response.status_code == 200
+    assert proxy.calls[-1]["base_url"] == DAILY_CLOUDCODE_TARGET
+
+
+def test_antigravity_load_code_assist_routes_to_daily_host(
+    client: TestClient, proxy: _Proxy
+) -> None:
+    response = client.post(
+        "/v1internal:loadCodeAssist",
         headers={"user-agent": ANTIGRAVITY_UA},
         json={},
     )
