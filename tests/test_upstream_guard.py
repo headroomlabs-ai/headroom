@@ -473,6 +473,26 @@ class _RebindingResolver:
         ]
 
 
+def _refuse_non_loopback_connects(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Make a connect to anything but loopback fail at once, and record it.
+
+    The rebinding test pins a *public* address (8.8.8.8) so the guard accepts
+    the URL; the pinned dial must not actually leave the machine.
+    """
+    refused: list[object] = []
+    real_connect = socket.socket.connect
+
+    def connect(self: socket.socket, address: object) -> None:
+        host = address[0] if isinstance(address, tuple) else address
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            refused.append(address)
+            raise ConnectionRefusedError(f"test refused a non-loopback connect to {address!r}")
+        real_connect(self, address)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    return refused
+
+
 def test_rebinding_after_the_check_cannot_move_the_forward_to_loopback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -485,6 +505,7 @@ def test_rebinding_after_the_check_cannot_move_the_forward_to_loopback(
     """
     resolver = _RebindingResolver("rebind.example", first="8.8.8.8", then="127.0.0.1")
     monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    refused = _refuse_non_loopback_connects(monkeypatch)
 
     with (
         _InternalService() as internal,
@@ -505,6 +526,8 @@ def test_rebinding_after_the_check_cannot_move_the_forward_to_loopback(
     assert status != 404, f"the route did not forward at all: {text}"
     assert internal.hits == [], "the connection followed the rebound answer to loopback"
     assert "internal-only" not in text
+    assert refused, "the pinned public address was never dialled"
+    assert all(address[0] == "8.8.8.8" for address in refused), refused  # type: ignore[index]
 
 
 def _self_signed_cert(tmp_path: Path, hostname: str) -> tuple[str, str]:

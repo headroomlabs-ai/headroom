@@ -37,6 +37,8 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     jitter_delay_ms,
+    refuse_if_over_budget,
+    resolve_context_limit,
     sanitize_forwarded_response_headers,
 )
 from headroom.proxy.identity import resolve_memory_identity
@@ -159,6 +161,20 @@ from headroom.proxy.upstream_watchdog import gateway_timeout_status, is_watchdog
 
 logger = logging.getLogger("headroom.proxy")
 
+# POST sub-paths a passthrough forwards that the provider bills; GET and
+# metadata calls are not listed, so they keep working once the budget is spent.
+_BILLABLE_PASSTHROUGH_SUFFIXES = (
+    "/completions",
+    "/embeddings",
+    "/images/generations",
+    "/images/edits",
+    "/images/variations",
+    "/audio/speech",
+    "/audio/transcriptions",
+    "/audio/translations",
+    ":embedContent",
+    ":batchEmbedContents",
+)
 _OPENAI_RESPONSES_UNIT_CACHE_MAX_ENTRIES = 10_000
 _OPENAI_RESPONSES_TOOL_CONTEXT_LIMIT = 512
 _OPENAI_RESPONSES_UNIT_CACHE_VERSION = "openai_responses_unit_v1"
@@ -2600,8 +2616,13 @@ class OpenAIHandlerMixin:
         timing: dict[str, float] | None = None,
         deadline_started_at: float | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
+        resolve_token_counter: Any = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], dict[str, int], list[str], int]:
         """Run ContentRouter on OpenAI Responses text units.
+
+        ``resolve_token_counter`` returns the counter the caller counts this
+        request with; pass it so the router's savings share the caller's unit
+        (#5037). It is called only once the router actually needs a counter.
 
         This is the Responses provider scaffold: it extracts text-bearing
         request slots into provider-neutral ``CompressionUnit`` objects, lets
@@ -2649,7 +2670,11 @@ class OpenAIHandlerMixin:
         compress_user_units = profile_kwargs.get("compress_user_messages") is not False
 
         try:
-            tokenizer = self.openai_provider.get_token_counter(model)
+            tokenizer = (
+                resolve_token_counter()
+                if resolve_token_counter is not None
+                else self.openai_provider.get_token_counter(model)
+            )
         except Exception as exc:
             logger.debug(
                 "[%s] OpenAI Responses ContentRouter tokenizer unavailable: %s",
@@ -3282,6 +3307,7 @@ class OpenAIHandlerMixin:
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
         proxy_steering: bool = False,
+        token_counter: Any = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int]:
         """Compress an OpenAI Responses payload through the shared router.
 
@@ -3292,6 +3318,11 @@ class OpenAIHandlerMixin:
 
         ``proxy_steering``: the output shaper wrote the steering block at the
         tail of ``instructions``; without it, any such block is the client's.
+
+        ``token_counter`` is the counter the caller counted this request
+        with. A caller that subtracts the returned ``tokens_saved`` from its
+        own count must pass it (#5037); without it one counter is looked up
+        for the whole payload.
         """
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
@@ -3314,6 +3345,18 @@ class OpenAIHandlerMixin:
         transforms: list[str] = []
         reason: str | None = None
 
+        # One counter for the whole payload. Every before/after pair below is
+        # subtracted, and the pairs are summed into tokens_saved, so they must
+        # share one ruler; a fresh provider lookup per count does not promise
+        # that (#5037). Resolved lazily so a payload that counts nothing does
+        # not pay for a lookup, and a failed lookup still fails each count.
+        _resolved_counter: list[Any] = [token_counter] if token_counter is not None else []
+
+        def _counter() -> Any:
+            if not _resolved_counter:
+                _resolved_counter.append(self.openai_provider.get_token_counter(model))
+            return _resolved_counter[0]
+
         tool_compaction_started = time.perf_counter()
         compacted_payload, tools_modified, tools_before_bytes, tools_after_bytes = (
             _compact_openai_responses_tools(working)
@@ -3326,7 +3369,7 @@ class OpenAIHandlerMixin:
             transforms.append("openai:responses:tool_schema_compaction")
             try:
                 tool_token_started = time.perf_counter()
-                tokenizer = self.openai_provider.get_token_counter(model)
+                tokenizer = _counter()
                 tokens_saved += max(
                     0,
                     tokenizer.count_text(_json_debug_dumps(payload.get("tools")))
@@ -3360,7 +3403,7 @@ class OpenAIHandlerMixin:
                     modified = True
                     transforms.append("openai:responses:tool_desc_compaction")
                     try:
-                        tokenizer = self.openai_provider.get_token_counter(model)
+                        tokenizer = _counter()
                         tokens_saved += max(
                             0,
                             tokenizer.count_text(_json_debug_dumps(payload.get("tools")))
@@ -3413,9 +3456,7 @@ class OpenAIHandlerMixin:
                 record_savings(
                     savings_tags if savings_tags is not None else {},
                     "tool_search",
-                    tokens=self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(deferred)
-                    ),
+                    tokens=_counter().count_text(_json_debug_dumps(deferred)),
                     realized=False,
                     estimated=True,
                 )
@@ -3449,18 +3490,14 @@ class OpenAIHandlerMixin:
             _mt_before = 0
             if _msg_key:
                 try:
-                    _mt_before = self.openai_provider.get_token_counter(model).count_text(
-                        _json_debug_dumps(_msgs_before)
-                    )
+                    _mt_before = _counter().count_text(_json_debug_dumps(_msgs_before))
                 except Exception:
                     _mt_before = 0
 
             def _count_responses_tools(value: Any) -> int:
                 if not value:
                     return 0
-                return self.openai_provider.get_token_counter(model).count_text(
-                    _json_debug_dumps(value)
-                )
+                return _counter().count_text(_json_debug_dumps(value))
 
             # Loading is unreadable on OpenAI: a tool a hook un-defers is charged
             # as growth (hook_tool_counts), as the hook ledger does.
@@ -3497,9 +3534,7 @@ class OpenAIHandlerMixin:
                 tools=working.get("tools"),
                 config=getattr(self, "config", None),
                 tags=savings_tags if savings_tags is not None else {},
-                count_messages=lambda value: self.openai_provider.get_token_counter(
-                    model
-                ).count_text(_json_debug_dumps(value)),
+                count_messages=lambda value: _counter().count_text(_json_debug_dumps(value)),
                 count_tools=_count_responses_tools,
                 conversation=conversation,
             )
@@ -3545,7 +3580,7 @@ class OpenAIHandlerMixin:
                 working[_msg_key] = _req_ctx.messages
             if _msg_key and _mt_before:
                 try:
-                    _mt_after = self.openai_provider.get_token_counter(model).count_text(
+                    _mt_after = _counter().count_text(
                         _json_debug_dumps(_measured_messages(_req_ctx) or [])
                     )
                     # Signed: message text a hook added offsets its other savings.
@@ -3613,6 +3648,7 @@ class OpenAIHandlerMixin:
             timing=timing_sink,
             deadline_started_at=deadline_started_at,
             tool_names_by_call_id=tool_names_by_call_id,
+            resolve_token_counter=_counter,
         )
         _add_timing("compression_live_units_total", live_units_started)
         if router_modified:
@@ -3635,7 +3671,7 @@ class OpenAIHandlerMixin:
         if tools_modified:
             try:
                 attempted_token_started = time.perf_counter()
-                tokenizer = self.openai_provider.get_token_counter(model)
+                tokenizer = _counter()
                 attempted_input_tokens += tokenizer.count_text(
                     _json_debug_dumps(payload.get("tools"))
                 )
@@ -3689,11 +3725,13 @@ class OpenAIHandlerMixin:
         conversation: str | None = None,
         tool_names_by_call_id: dict[str, str] | None = None,
         output_arm_key: str | None = None,
+        token_counter: Any = None,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         """``conversation`` is the caller's ``turn_conversation_key``,
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
-        for output shaping, when the caller shapes this request again later."""
+        for output shaping, when the caller shapes this request again later.
+        ``token_counter``: see ``_compress_openai_responses_payload``."""
         timing: dict[str, float] = {}
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
@@ -3750,6 +3788,8 @@ class OpenAIHandlerMixin:
                 compression_kwargs["tool_names_by_call_id"] = tool_names_by_call_id
             if payload.get("instructions") != _instructions_before:
                 compression_kwargs["proxy_steering"] = True
+            if token_counter is not None:
+                compression_kwargs["token_counter"] = token_counter
             while True:
                 try:
                     result = self._compress_openai_responses_payload(
@@ -3768,6 +3808,7 @@ class OpenAIHandlerMixin:
                                 "deadline_started_at",
                                 "conversation",
                                 "proxy_steering",
+                                "token_counter",
                             )
                             if f"unexpected keyword argument '{name}'" in str(exc)
                             and name in compression_kwargs
@@ -4536,7 +4577,7 @@ class OpenAIHandlerMixin:
             )
         if _decision.should_compress:
             try:
-                context_limit = self.openai_provider.get_context_limit(model)
+                context_limit = resolve_context_limit(self.openai_provider, model, request.headers)
 
                 # F2.1 c5/5: per-request CompressionPolicy. Hoisted out of
                 # the is_token_mode branch so the else (non-token) branch
@@ -4599,6 +4640,9 @@ class OpenAIHandlerMixin:
                         lambda: self.openai_pipeline.apply(
                             messages=working_messages,
                             model=model,
+                            # original_tokens was counted with `tokenizer`; the
+                            # pipeline's counts are compared with it (#5037).
+                            token_counter=tokenizer,
                             model_limit=context_limit,
                             context=extract_user_query(working_messages),
                             frozen_message_count=(
@@ -4649,6 +4693,7 @@ class OpenAIHandlerMixin:
                         lambda: self.openai_pipeline.apply(
                             messages=messages,
                             model=model,
+                            token_counter=tokenizer,
                             model_limit=context_limit,
                             context=extract_user_query(messages),
                             frozen_message_count=apply_frozen_count,
@@ -6311,6 +6356,7 @@ class OpenAIHandlerMixin:
                 # Memory: handle memory tool calls in OpenAI Chat Completions response.
                 # After executing tools, send a continuation request so the model
                 # can produce a final user-facing response (not just tool_calls).
+                _memory_continued = False
                 if (
                     self.memory_handler
                     and memory_user_id
@@ -6345,6 +6391,7 @@ class OpenAIHandlerMixin:
                             if cont_response.status_code == 200:
                                 resp_json = cont_response.json()
                                 response = cont_response
+                                _memory_continued = True
 
                             logger.info(
                                 f"[{request_id}] Memory: Handled {len(tool_results)} "
@@ -6352,6 +6399,22 @@ class OpenAIHandlerMixin:
                             )
                     except Exception as e:
                         logger.warning(f"[{request_id}] Memory tool handling failed: {e}")
+
+                # The body the client gets: CCR-resolved when retrieval ran,
+                # else the upstream bytes. The cache stores the same bytes, so
+                # a replay answers like the first caller was answered, and a
+                # reply still asking for headroom_retrieve is never stored.
+                _reply_body = (
+                    json.dumps(_ccr_final_json).encode()
+                    if _ccr_final_json is not None
+                    else response.content
+                )
+                _ccr_unresolved = bool(
+                    self.ccr_response_handler is not None
+                    and isinstance(resp_json, dict)
+                    and resp_json
+                    and self.ccr_response_handler.has_ccr_tool_calls(resp_json, "openai")
+                )
 
                 # Cache response under the SAME key it was looked up by:
                 # cache_lookup_messages is the raw pre-mutation snapshot, not
@@ -6366,11 +6429,15 @@ class OpenAIHandlerMixin:
                     and not stream
                     and cache_partition is not None
                     and response.status_code == 200
+                    and not _ccr_unresolved
+                    # A memory continuation replaced `response` after CCR resolved the
+                    # reply: the client got the CCR body, so no stored body matches it.
+                    and not (_memory_continued and _ccr_final_json is not None)
                 ):
                     await self.cache.set(
                         cache_lookup_messages,
                         model,
-                        response.content,
+                        _reply_body,
                         dict(response.headers),
                         tokens_saved,
                         partition=cache_partition,
@@ -6475,11 +6542,7 @@ class OpenAIHandlerMixin:
                     )
 
                 return Response(
-                    content=(
-                        json.dumps(_ccr_final_json).encode()
-                        if _ccr_final_json is not None
-                        else response.content
-                    ),
+                    content=_reply_body,
                     status_code=response.status_code,
                     headers=response_headers,
                 )
@@ -7287,6 +7350,9 @@ class OpenAIHandlerMixin:
                     savings_tags=tags,
                     conversation=_turn_conversation,
                     output_arm_key=_output_arm_key,
+                    # tokens_saved is subtracted from original_tokens, which
+                    # was counted with `tokenizer` (#5037).
+                    token_counter=tokenizer,
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _transforms:
@@ -12844,6 +12910,8 @@ class OpenAIHandlerMixin:
 
         start_time = _start_time if _start_time is not None else time.time()
         path = request.url.path
+        if request.method == "POST" and path.endswith(_BILLABLE_PASSTHROUGH_SUFFIXES):
+            refuse_if_over_budget(self.cost_tracker)
         if provider == "anthropic" and endpoint_name == "models" and path.startswith("/v1/models/"):
             from headroom.providers.anthropic import sanitize_anthropic_model_id
 

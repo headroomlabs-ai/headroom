@@ -120,14 +120,14 @@
     }
   },
   "devDependencies": {
-    "@ai-sdk/anthropic": "^4.0.111",
-    "@ai-sdk/openai": "^4.0.125",
-    "@ai-sdk/provider": "^4.0.39",
-    "@anthropic-ai/sdk": "^1.14.0",
+    "@ai-sdk/anthropic": "^4.0.115",
+    "@ai-sdk/openai": "^4.0.130",
+    "@ai-sdk/provider": "^4.0.40",
+    "@anthropic-ai/sdk": "^1.17.0",
     "@types/node": "^26.6.11",
-    "ai": "^7.0.184",
+    "ai": "^7.1.1",
     "dotenv": "^18.0.10",
-    "openai": "^7.65.0",
+    "openai": "^7.71.0",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
