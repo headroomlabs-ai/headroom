@@ -66,11 +66,10 @@ ALLOWED_BASE_URLS_ENV = "HEADROOM_ALLOWED_BASE_URLS"
 RESOLVE_TIMEOUT_ENV = "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"
 _DEFAULT_RESOLVE_TIMEOUT_S = 3.0
 # An overrun lookup is abandoned, not cancelled, so a timed-out check retries
-# once without (normally) costing a second worker: while the lookup is still
-# running it joins that same in-flight future with a fresh budget, and only a
-# lookup that finished in the gap submits a new one. What the retry buys is a
-# wider fail-closed window -- a name that answers during the second budget is
-# accepted instead of refused -- so a resolver that is merely slow is not
+# once without costing a second worker: the retry waits again on the same
+# in-flight future with a fresh budget, and never re-submits. What it buys is
+# a wider fail-closed window -- a name that answers during the second budget
+# is accepted instead of refused -- so a resolver that is merely slow is not
 # reported as a name that does not resolve. It cannot tell those apart for
 # good: a lookup still pending after both budgets is refused (or served from
 # the remembered answer, which now costs both budgets to reach).
@@ -680,16 +679,17 @@ def _inconclusive(outcome: list | BaseException | None) -> bool:
     return isinstance(outcome, TimeoutError)
 
 
-def _landed(lookup: Future[list]) -> tuple[bool, list | BaseException | None]:
-    """Read ``lookup`` without waiting: did the answer arrive while we were away?
+def _settled(lookup: Future[list]) -> tuple[bool, list | BaseException | None]:
+    """Read ``lookup`` without waiting: is there an answer to judge yet?
 
-    After a timed-out wait the lookup may have completed in the gap since --
-    and ``_Resolver._finished`` has already dropped it from the in-flight
-    table, so re-entering ``_start_lookup`` would submit a second resolution
-    and throw the answer away: a second worker, a second per-client charge, a
+    The retry keeps waiting on the same future, never re-entering
+    ``_start_lookup``: once a lookup completes, ``_Resolver._finished`` drops
+    it from the in-flight table (on the resolver worker), so a retry that
+    asked for it again could submit a second resolution and throw away the
+    answer already in hand -- a second worker, a second per-client charge, a
     second full budget, and (with a remembered answer) the fresh refusal that
     answer might have carried. Returns ``(True, answer-or-error)`` when there
-    is something to judge, ``(False, None)`` when it is still running.
+    is something to judge, ``(False, None)`` while it is still running.
     """
     try:
         return True, lookup.result(timeout=0)
@@ -721,13 +721,11 @@ def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = Non
         return decided
     remembered = _remembered(url, decided)
     outcome: list | BaseException | None = None
-    lookup: Future[list] | None = None
-    for attempt in range(_RESOLVE_ATTEMPTS):
-        if attempt and lookup is not None:
-            landed, outcome = _landed(lookup)
-            if landed:
-                break
-        lookup = _start_lookup(decided, remembered)
+    # The retry keeps waiting on the same future: once a lookup completes it
+    # leaves the in-flight table, so asking for it again could start a second
+    # resolution and discard the answer already in hand (see `_settled`).
+    lookup: Future[list] | None = _start_lookup(decided, remembered)
+    for _attempt in range(_RESOLVE_ATTEMPTS):
         if lookup is None:
             break
         try:
@@ -735,6 +733,10 @@ def is_safe_upstream_url(url: str, *, scope: dict[str, UpstreamPin] | None = Non
         except (OSError, _FutureTimeout) as error:
             outcome = error
         if not _inconclusive(outcome):
+            break
+        settled, landed = _settled(lookup)
+        if settled:
+            outcome = landed
             break
     return _decide(decided, outcome, remembered, scope)
 
@@ -760,13 +762,9 @@ async def is_safe_upstream_url_async(url: str) -> bool:
         return decided
     remembered = _remembered(url, decided)
     outcome: list | BaseException | None = None
-    lookup: Future[list] | None = None
-    for attempt in range(_RESOLVE_ATTEMPTS):
-        if attempt and lookup is not None:
-            landed, outcome = _landed(lookup)
-            if landed:
-                break
-        lookup = _start_lookup(decided, remembered)
+    # Same future across attempts, for the reason in `_settled`.
+    lookup: Future[list] | None = _start_lookup(decided, remembered)
+    for _attempt in range(_RESOLVE_ATTEMPTS):
         if lookup is None:
             break
         try:
@@ -780,5 +778,9 @@ async def is_safe_upstream_url_async(url: str) -> bool:
         except (OSError, asyncio.TimeoutError) as error:
             outcome = error
         if not _inconclusive(outcome):
+            break
+        settled, landed = _settled(lookup)
+        if settled:
+            outcome = landed
             break
     return _decide(decided, outcome, remembered, scope)
