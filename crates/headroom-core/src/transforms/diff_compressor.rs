@@ -1537,10 +1537,18 @@ fn extract_trailing_patch_envelope(hunks: &[DiffHunk]) -> Vec<String> {
     let body_len = ranges
         .as_ref()
         .map_or(last.lines.len(), |r| hunk_body_len(&last.lines, parents, r));
-    if let Some(sig_idx) = (body_len..last.lines.len()).find(|&i| last.lines[i] == "-- ") {
-        return last.lines[sig_idx..].to_vec();
-    }
-    Vec::new()
+    // The envelope starts at the `-- ` signature, or, when Git omitted it
+    // (`--no-signature`), at the next patch's mbox `From <sha> <date>` line.
+    let start = (body_len..last.lines.len())
+        .find(|&i| last.lines[i] == "-- ")
+        .or_else(|| (body_len..last.lines.len()).find(|&i| is_mbox_from_line(&last.lines[i])));
+    start.map_or_else(Vec::new, |i| last.lines[i..].to_vec())
+}
+
+/// `git format-patch` opens every patch with `From <sha> Mon Sep 17 00:00:00 2001`
+/// (a fixed date that marks the line as a format-patch separator).
+fn is_mbox_from_line(line: &str) -> bool {
+    line.starts_with("From ") && line.ends_with(" Mon Sep 17 00:00:00 2001")
 }
 
 /// Every `git format-patch` envelope line a file carries: envelopes it
@@ -2674,6 +2682,53 @@ Subject: [PATCH 2/2] explain compatibility\n\n"
         assert!(out.contains("Author: Alice <a@example.com>"), "{out}");
         let first_source = out.find("diff --git a/src/m00.rs").expect("source kept");
         assert!(subject < first_source, "subject after its diffs:\n{out}");
+    }
+
+    /// `git format-patch --stdout --no-signature -2`: no `-- ` line separates
+    /// the lockfile's last hunk from the next patch's mbox headers.
+    #[test]
+    fn file_cap_keeps_next_patch_envelope_without_signature() {
+        let mut lock_body = String::new();
+        for i in 0..40 {
+            lock_body.push_str(&format!("-checksum = \"old{i}\"\n+checksum = \"new{i}\"\n"));
+        }
+        let mut stat = String::new();
+        for i in 0..20 {
+            stat.push_str(&format!(" src/m{i:02}.rs | 2 +-\n"));
+        }
+        let mut input = format!(
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nSubject: [PATCH 1/2] bump lock\n\n---\n \
+Cargo.lock | 80 +++++++++++-----------\n 1 file changed, 40 insertions(+), 40 deletions(-)\n\n\
+diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n\
+@@ -1,40 +1,40 @@\n{lock_body}\n\
+From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nSubject: [PATCH 2/2] explain compatibility\n\n---\n{stat} \
+20 files changed, 20 insertions(+), 20 deletions(-)\n\n"
+        );
+        for i in 0..20 {
+            input.push_str(&format!(
+                "diff --git a/src/m{i:02}.rs b/src/m{i:02}.rs\nindex 333..444 100644\n\
+--- a/src/m{i:02}.rs\n+++ b/src/m{i:02}.rs\n@@ -1 +1 @@\n-v1\n+v2\n"
+            ));
+        }
+        let r = DiffCompressor::default().compress(&input, "");
+        let out = &r.compressed;
+        assert!(
+            out.contains("files omitted by max_files: Cargo.lock"),
+            "{out}"
+        );
+        let subject = out
+            .find("Subject: [PATCH 2/2] explain compatibility")
+            .unwrap_or_else(|| panic!("second patch subject lost:\n{out}"));
+        let author = out
+            .rfind("From: Alice <a@example.com>")
+            .unwrap_or_else(|| panic!("second patch author lost:\n{out}"));
+        let first_source = out.find("diff --git a/src/m00.rs").expect("source kept");
+        assert!(
+            author < subject && subject < first_source,
+            "envelope out of place:\n{out}"
+        );
     }
 
     #[test]
