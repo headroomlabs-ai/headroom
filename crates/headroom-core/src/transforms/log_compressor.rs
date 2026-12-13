@@ -120,10 +120,10 @@ pub struct LogLine {
     pub level: LogLevel,
     pub is_stack_trace: bool,
     pub is_summary: bool,
-    /// Error only via an uppercase level token right after a `0`
-    /// (`worker 0 ERROR`, `with 0 ERROR entries`): ambiguous between an ID
-    /// and a zero count, so it is kept but ranked below genuine errors and
-    /// does not use the genuine-error quota.
+    /// Error only via an uppercase level token right after a `0` that is not
+    /// a numbered ID (`with 0 ERROR entries`, but not `worker 0 ERROR`):
+    /// likely a zero count, so it is ranked below genuine errors and only
+    /// fills error quota that genuine errors left unused.
     pub low_confidence_error: bool,
     pub score: f32,
 }
@@ -386,11 +386,13 @@ impl LevelClassifier {
     }
 
     /// Level plus whether an Error result rests only on `0 ERROR`-style
-    /// matches (see `LogLine::low_confidence_error`).
+    /// matches (see `LogLine::low_confidence_error`). Ambiguous matches are
+    /// tracked apart from accepted ones, so a later `WARNING` cannot promote
+    /// them and an accepted `FAIL` is not demoted by them.
     fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
         let bytes = line.as_bytes();
-        let mut best: Option<LogLevel> = None;
-        let mut low_confidence = false;
+        let mut accepted: Option<LogLevel> = None;
+        let mut ambiguous_error = false;
         for m in self.automaton.find_iter(line) {
             if !is_word_boundary(bytes, m.start(), m.end()) {
                 continue;
@@ -402,23 +404,26 @@ impl LevelClassifier {
             {
                 continue;
             }
-            if level == LogLevel::Error && follows_zero(line, m.start()) {
-                if best != Some(LogLevel::Error) {
-                    best = Some(LogLevel::Error);
-                    low_confidence = true;
-                }
+            if level == LogLevel::Error
+                && follows_zero(line, m.start())
+                && !follows_numbered_id(line, m.start())
+            {
+                ambiguous_error = true;
                 continue;
             }
-            best = Some(match best {
+            accepted = Some(match accepted {
                 Some(prev) if level_severity(prev) >= level_severity(level) => prev,
                 _ => level,
             });
-            if best == Some(LogLevel::Error) {
-                low_confidence = false;
+            if accepted == Some(LogLevel::Error) {
                 break;
             }
         }
-        (best.unwrap_or(LogLevel::Unknown), low_confidence)
+        match accepted {
+            Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false),
+            _ if ambiguous_error => (LogLevel::Error, true),
+            other => (other.unwrap_or(LogLevel::Unknown), false),
+        }
     }
 }
 
@@ -447,6 +452,36 @@ fn follows_zero(line: &str, match_start: usize) -> bool {
     let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     cleaned == "0" || cleaned.eq_ignore_ascii_case("zero")
+}
+
+/// True when the `0` before `match_start` is a numbered ID (`worker 0 ERROR`,
+/// `[shard 0 FATAL`) rather than a prose count (`with 0 ERROR entries`).
+fn follows_numbered_id(line: &str, match_start: usize) -> bool {
+    const ID_NOUNS: [&str; 16] = [
+        "worker",
+        "thread",
+        "shard",
+        "node",
+        "rank",
+        "replica",
+        "pod",
+        "partition",
+        "executor",
+        "gpu",
+        "cpu",
+        "core",
+        "task",
+        "job",
+        "process",
+        "slot",
+    ];
+    let noun = line[..match_start]
+        .split_whitespace()
+        .rev()
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    ID_NOUNS.iter().any(|id| noun.eq_ignore_ascii_case(id))
 }
 
 fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
@@ -567,9 +602,11 @@ fn has_inline_cr(content: &str) -> bool {
 }
 
 /// For each `\n`-delimited line that contains inline `\r` progress overwrites,
-/// keep only the final overwritten segment while preserving the entire trailing
-/// `\r+` terminator run (e.g. `\r\n` and PTY `\r\r\n`) intact.
-fn collapse_inline_cr(content: &str) -> String {
+/// keep the final overwritten segment plus any earlier segment carrying a
+/// warning/fail/error level (`ERROR lost\rDownloading 10%\rDownloading 100%`
+/// keeps the error), while preserving the entire trailing `\r+` terminator run
+/// (e.g. `\r\n` and PTY `\r\r\n`) intact.
+fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
     let mut out = String::with_capacity(content.len());
     for (idx, line) in content.split('\n').enumerate() {
         if idx > 0 {
@@ -578,6 +615,13 @@ fn collapse_inline_cr(content: &str) -> String {
         let body = line.trim_end_matches('\r');
         let trailing_crs = &line[body.len()..];
         if let Some(pos) = body.rfind('\r') {
+            for segment in body[..pos].split('\r') {
+                let (level, _) = levels.classify_with_confidence(segment);
+                if matches!(level, LogLevel::Error | LogLevel::Fail | LogLevel::Warn) {
+                    out.push_str(segment);
+                    out.push('\r');
+                }
+            }
             out.push_str(&body[pos + 1..]);
         } else {
             out.push_str(body);
@@ -1372,10 +1416,11 @@ impl LogCompressor {
     ) -> (LogCompressionResult, LogCompressorStats) {
         let mut stats = LogCompressorStats::default();
         // Collapse terminal progress-bar carriage-return overwrites (`foo 10%\rfoo 100%`)
-        // to their final visible segment while preserving CRLF (`\r\n`) endings intact.
+        // to their final visible segment (plus earlier diagnostic segments) while
+        // preserving CRLF (`\r\n`) endings intact.
         let cleaned_owned: String;
         let effective_content: &str = if has_inline_cr(content) {
-            cleaned_owned = collapse_inline_cr(content);
+            cleaned_owned = collapse_inline_cr(content, &self.levels);
             &cleaned_owned
         } else {
             content
@@ -1586,12 +1631,18 @@ impl LogCompressor {
 
         let genuine_errors = self.select_with_first_last(&errors, self.config.max_errors);
         // Low-confidence errors only fill quota that genuine errors left unused.
-        let low_confidence_quota = self.config.max_errors - genuine_errors.len();
+        // Endpoint retention can return more than max_errors, so saturate and
+        // cap the low-confidence pick at the spare quota.
+        let low_confidence_quota = self.config.max_errors.saturating_sub(genuine_errors.len());
         for line in genuine_errors {
             selected.insert(line);
         }
         if low_confidence_quota > 0 {
-            for line in self.select_with_first_last(&low_confidence_errors, low_confidence_quota) {
+            for line in self
+                .select_with_first_last(&low_confidence_errors, low_confidence_quota)
+                .into_iter()
+                .take(low_confidence_quota)
+            {
                 selected.insert(line);
             }
         }
@@ -3108,13 +3159,14 @@ mod tests {
             lc.classify("build finished with 0 failed"),
             LogLevel::Unknown
         );
-        // An uppercase level token after `0` is ambiguous between an ID and a
-        // count: it stays Error (so a lone one is kept) but at low confidence,
-        // ranked below genuine errors and outside their quota.
+        // An uppercase level token after a prose `0` is likely a count: it
+        // stays Error (so a lone one is kept) but at low confidence, ranked
+        // below genuine errors and outside their quota.
         for line in [
             "Summary: 0 ERROR",
             "INFO completed with 0 ERROR entries",
-            "worker 0 ERROR database connection lost",
+            // A later lower-severity match must not promote the zero count.
+            "INFO completed with 0 ERROR entries and 2 WARNING entries",
         ] {
             assert_eq!(
                 lc.classify_with_confidence(line),
@@ -3122,6 +3174,26 @@ mod tests {
                 "{line}"
             );
         }
+        // A numbered ID before the `0` makes the level explicit.
+        for line in [
+            "worker 0 ERROR database connection lost",
+            "[shard 0 FATAL out of memory",
+        ] {
+            assert_eq!(
+                lc.classify_with_confidence(line),
+                (LogLevel::Error, false),
+                "{line}"
+            );
+        }
+        // An accepted FAIL is not demoted by a zero-count ERROR, in either order.
+        assert_eq!(
+            lc.classify_with_confidence("FAIL: expected 0 ERROR entries, found 2"),
+            (LogLevel::Fail, false)
+        );
+        assert_eq!(
+            lc.classify_with_confidence("expected 0 ERROR entries: FAIL"),
+            (LogLevel::Fail, false)
+        );
         // A genuine error elsewhere in the line wins over the `0 ERROR` match.
         assert_eq!(
             lc.classify_with_confidence("worker 0 ERROR then FATAL: disk full"),
@@ -3149,6 +3221,102 @@ mod tests {
         let (res, _) = cmp().compress(&content, 1.0);
         assert!(res.compressed.len() < content.len());
         assert!(res.compressed.contains("ERROR disk full"));
+    }
+
+    /// Long routine log with `special` lines at the given indices, each far
+    /// outside the others' context windows.
+    fn routine_log_with(special: &[(usize, String)], len: usize) -> String {
+        let mut lines: Vec<String> = (0..len)
+            .map(|i| format!("INFO routine batch {i} processed"))
+            .collect();
+        for (idx, line) in special {
+            lines[*idx] = line.clone();
+        }
+        lines.join("\n")
+    }
+
+    fn ten_genuine_errors_from(start: usize) -> Vec<(usize, String)> {
+        (0..10)
+            .map(|i| (start + i * 10, format!("ERROR genuine failure {i}")))
+            .collect()
+    }
+
+    #[test]
+    fn spare_error_quota_never_underflows_or_overfills() {
+        // max_errors=1 with both endpoints kept: two genuine errors exceed
+        // the quota; zero-count reports must not panic or slip in.
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            max_errors: 1,
+            ..LogCompressorConfig::default()
+        });
+        let mut special = vec![
+            (20, "ERROR first genuine".to_string()),
+            (150, "ERROR last genuine".to_string()),
+        ];
+        special.extend([60, 100].map(|i| (i, "INFO completed with 0 ERROR entries".to_string())));
+        let (res, _) = compressor.compress(&routine_log_with(&special, 200), 1.0);
+        assert!(res.compressed.contains("ERROR first genuine"));
+        assert!(res.compressed.contains("ERROR last genuine"));
+        assert!(!res.compressed.contains("0 ERROR entries"));
+
+        // Default quota of ten with nine genuine errors: one spare slot admits
+        // exactly one of two distant zero-count reports.
+        let mut special: Vec<(usize, String)> = ten_genuine_errors_from(20);
+        special.pop();
+        special.push((150, "INFO first report with 0 ERROR entries".into()));
+        special.push((190, "INFO second report with 0 ERROR entries".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert_eq!(res.compressed.matches("with 0 ERROR entries").count(), 1);
+    }
+
+    #[test]
+    fn zero_count_report_with_warning_does_not_crowd_out_genuine_error() {
+        let mut lines: Vec<String> = Vec::new();
+        for report in 0..12 {
+            if report == 11 {
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} before failure")));
+                lines.push("ERROR disk full".into());
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} after failure")));
+            }
+            lines.push("INFO completed with 0 ERROR entries and 2 WARNING entries".into());
+            lines.extend((0..6).map(|i| format!("INFO routine batch {report}.{i} processed")));
+        }
+        let content = lines.join("\n");
+        let (res, _) = cmp().compress(&content, 1.0);
+        assert!(res.compressed.len() < content.len());
+        assert!(res.compressed.contains("ERROR disk full"));
+    }
+
+    #[test]
+    fn explicit_fail_with_zero_error_count_kept_when_error_quota_full() {
+        let mut special = ten_genuine_errors_from(20);
+        special.push((180, "FAIL: expected 0 ERROR entries, found 2".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert!(res
+            .compressed
+            .contains("FAIL: expected 0 ERROR entries, found 2"));
+    }
+
+    #[test]
+    fn numbered_worker_error_kept_before_full_error_quota() {
+        let mut special = ten_genuine_errors_from(60);
+        special.push((20, "worker 0 ERROR database connection lost".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert!(res
+            .compressed
+            .contains("worker 0 ERROR database connection lost"));
+    }
+
+    #[test]
+    fn inline_cr_progress_keeps_earlier_error_segment() {
+        let special = [(
+            100,
+            "ERROR database connection lost\rDownloading 10%\rDownloading 100%".to_string(),
+        )];
+        let (res, _) = cmp().compress(&routine_log_with(&special, 200), 1.0);
+        assert!(res.compressed.contains("ERROR database connection lost"));
+        assert!(res.compressed.contains("Downloading 100%"));
+        assert!(!res.compressed.contains("Downloading 10%\r"));
     }
 
     #[test]
@@ -3212,7 +3380,7 @@ mod tests {
     fn inline_cr_progress_collapsed_preserving_crlf_and_double_cr() {
         let raw = "step 1: 10%\rstep 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n";
         assert_eq!(
-            collapse_inline_cr(raw),
+            collapse_inline_cr(raw, &LevelClassifier::new()),
             "step 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n"
         );
         assert!(!has_inline_cr("line1\r\nline2\r\r\n"));
