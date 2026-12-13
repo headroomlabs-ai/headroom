@@ -18,7 +18,7 @@ import ssl
 import threading
 import time
 import uuid
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime
@@ -9232,15 +9232,27 @@ class OpenAIHandlerMixin:
 
             from headroom.telemetry.session import record_images, settle_image_turn
 
-            def _ws_image_key() -> str:
-                # Turn-specific: a failed turn's images must not reach the
-                # next turn's outcome, which shares this connection's id.
-                return f"{request_id}:turn{ws_response_create_frames}"
+            # Each response.create stages its images under its own key, since
+            # the turns' outcomes share this connection's id. Upstream answers
+            # creates in order, so the keys queue in send order and each
+            # terminal event settles the oldest open turn: a client may send
+            # the next create before the previous response ends.
+            ws_image_turns: deque[str] = deque()
+
+            def _stage_ws_images(create: Any) -> None:
+                key = f"{request_id}:turn{ws_response_create_frames}"
+                ws_image_turns.append(key)
+                if isinstance(create, dict):
+                    record_images(create.get("input"), key)
+
+            def _settle_ws_images(outcome_id: str | None) -> None:
+                """Hand the oldest open turn's images to `outcome_id`, or drop
+                them when that turn records no outcome (None)."""
+                if ws_image_turns:
+                    settle_image_turn(ws_image_turns.popleft(), outcome_id)
 
             if first_frame_is_create:
-                _first_create = body.get("response", body)
-                if isinstance(_first_create, dict):
-                    record_images(_first_create.get("input"), _ws_image_key())
+                _stage_ws_images(body.get("response", body))
                 first_msg_raw = await _prepare_memory_frame(body, first_msg_raw)
                 first_response_body = body.get("response", body)
                 current_response_input = _responses_input_to_items(
@@ -10004,10 +10016,7 @@ class OpenAIHandlerMixin:
                                         if isinstance(inbound_response, dict)
                                         else None
                                     )
-                                    if isinstance(inbound_response, dict):
-                                        record_images(
-                                            inbound_response.get("input"), _ws_image_key()
-                                        )
+                                    _stage_ws_images(inbound_response)
                                     msg = await _prepare_memory_frame(_inbound_frame_body, msg)
                                 (
                                     msg,
@@ -10183,6 +10192,8 @@ class OpenAIHandlerMixin:
                             response_output_items.clear()
 
                         response_started_ms: float | None = None
+                        # Between response.created and its terminal event.
+                        response_open = False
                         completed_response_model = "unknown"
                         # Output of hidden memory-tool completions, waiting for
                         # the continuation's final completion: the output-savings
@@ -10207,7 +10218,7 @@ class OpenAIHandlerMixin:
                             nonlocal ws_recorded_attempted_input_tokens_total
                             nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
 
-                            settle_image_turn(_ws_image_key(), request_id)
+                            _settle_ws_images(request_id)
                             input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
                             output_delta = ws_output_tokens_total - ws_recorded_output_tokens_total
                             cache_read_delta = (
@@ -10451,6 +10462,7 @@ class OpenAIHandlerMixin:
                                 )
 
                                 if event_type == "response.created":
+                                    response_open = True
                                     response_started_ms = time.perf_counter() * 1000.0
                                     response_memory_generation = ws_memory_generation
                                     response_memory_user_id = memory_user_id
@@ -10463,7 +10475,13 @@ class OpenAIHandlerMixin:
                                     "response.failed",
                                     "response.incomplete",
                                 }:
+                                    response_open = False
                                     ws_memory_response_pending = False
+                                elif event_type == "error" and not response_open:
+                                    # A create rejected before any response
+                                    # started gets no terminal event: drop its
+                                    # images so later turns settle their own.
+                                    _settle_ws_images(None)
                                 (
                                     usage_input_tokens,
                                     usage_output_tokens,
@@ -10490,7 +10508,7 @@ class OpenAIHandlerMixin:
                                     # turn, so hidden output is dropped too.
                                     transforms_applied.clear()
                                     hidden_output_tokens = 0
-                                    settle_image_turn(_ws_image_key(), None)
+                                    _settle_ws_images(None)
                                     for buffered_event in event_buffer:
                                         await websocket.send_text(buffered_event)
                                     _reset()
@@ -10650,6 +10668,10 @@ class OpenAIHandlerMixin:
                                 }
                                 continuation_raw = _strip_codex_lite_metadata(json.dumps(cont))
                                 ws_memory_response_pending = True
+                                # The continuation's own terminal event must not
+                                # settle a later client turn. It stages nothing:
+                                # the turn's images went with the hidden outcome.
+                                ws_image_turns.appendleft(f"{request_id}:continuation")
                                 await _send_upstream(
                                     _normalize_ws_response_create_for_upstream(continuation_raw)
                                 )

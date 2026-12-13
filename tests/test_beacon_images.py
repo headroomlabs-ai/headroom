@@ -350,3 +350,31 @@ async def test_a_failed_websocket_turns_images_do_not_reach_the_next_turn(
     images = emit(*outcomes)["images"]
     assert (images["requests"], images["new"]) == (counted, counted)
     assert S._staged_images == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["response.failed", "response.incomplete", "error"])
+async def test_overlapping_websocket_creates_settle_the_turn_that_ended(monkeypatch, terminal):
+    """On one Responses WebSocket: a text-only create, then an image create
+    sent before the first response ends. The first ends with `terminal`
+    (`error`: rejected before it started), the second completes with usage,
+    so the image turn contributes one image."""
+    from tests.test_openai_codex_ws_lifecycle import _USAGE, _run_gated_ws_session
+
+    def create(content: Any) -> str:
+        frame = {"model": "gpt-5.4", "input": [{"role": "user", "content": content}]}
+        return json.dumps({"type": "response.create", "response": frame})
+
+    image = {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_1X1}"}
+    outcomes = await _run_gated_ws_session(
+        monkeypatch,
+        [(_USAGE, [], 0), (_USAGE, [], 0)],
+        terminal_types={0: terminal},
+        frames=[create("hello"), create([image])],
+        overlap=True,
+    )
+
+    assert outcomes
+    images = emit(*outcomes)["images"]
+    assert (images["requests"], images["new"]) == (1, 1)
+    assert S._staged_images == {}
