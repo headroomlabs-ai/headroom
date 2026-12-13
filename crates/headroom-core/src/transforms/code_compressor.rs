@@ -2299,8 +2299,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// Position of a captured root `child` (possibly decorated) in the
-    /// grouped assembly order: imports, then classes, then functions.
-    /// `None` for anything else.
+    /// grouped assembly order (`assemble_compressed`): imports, then type
+    /// aliases, then classes, then functions. `None` for anything else.
     fn grouped_rank(&self, child: Node) -> Option<u8> {
         let definition = if self.lang.decorator_node == Some(child.kind()) {
             child.child_by_field_name("definition")?
@@ -2310,10 +2310,12 @@ impl<'a> Ctx<'a> {
         let kind = definition.kind();
         if self.lang.is_import(kind) {
             Some(0)
-        } else if self.lang.is_class(kind) {
+        } else if self.lang.is_type(kind) {
             Some(1)
-        } else if self.lang.is_function(kind) {
+        } else if self.lang.is_class(kind) {
             Some(2)
+        } else if self.lang.is_function(kind) {
+            Some(3)
         } else {
             None
         }
@@ -5348,5 +5350,32 @@ def keep(config):\n    value = config.get(\"beta\")\n    result = value + 2\n   
             &["registry = {", connect.trim_end(), backend.trim_end()],
         );
         assert!(at[0] < at[1] && at[1] < at[2], "{}", r.compressed);
+    }
+
+    #[test]
+    fn python_recovery_keeps_a_type_alias_after_the_function_it_rebinds() {
+        // Type aliases are assembled before functions; emitting
+        // `type Alias = int` first would leave `Alias` bound to the function.
+        let body: String = (0..12).map(|i| format!("    v{i} = {i} * 2\n")).collect();
+        let alias_fn = format!(
+            "def Alias(x):\n    \"\"\"Say \"hi\"\n    more text\n    \"\"\"\n{body}    return x\n"
+        );
+        let code = format!(
+            "{alias_fn}\n\ntype Alias = int\n\n\n{}",
+            long_python_fn("helper")
+        );
+        let (first_pass, _, _) = eager()
+            .compress_with_ast(&code, CodeLanguage::Python, "", false)
+            .expect("parses");
+        assert!(
+            !eager().verify_syntax(&first_pass, CodeLanguage::Python),
+            "{first_pass}"
+        );
+
+        let r = eager().compress_with(&code, Some("python"), "");
+        assert!(r.syntax_valid);
+        assert!(r.compressed.contains("lines omitted"), "{}", r.compressed);
+        let at = positions(&r.compressed, &[alias_fn.trim_end(), "type Alias = int"]);
+        assert!(at[0] < at[1], "{}", r.compressed);
     }
 }
