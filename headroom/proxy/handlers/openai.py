@@ -2158,18 +2158,44 @@ class _WsTurnMeasures:
     A frame that does not complete with usage is deferred: its savings ride
     with the next completion with usage on the connection.
 
-    A record carries the running total of the newest frame compression
-    rewrote whose response has ended, as the connection-wide total did
-    before, but never one of a frame still awaiting its response.
+    A record carries the completed frame's own ``(conversation, running
+    total)``, so a response that ends out of send order never borrows another
+    conversation's, and books only the deferred savings of that conversation
+    (and of frames compression did not rewrite): the funnel caps a keyed
+    record at its running total, so another conversation's would be lost
+    there. They wait, per conversation, for their own completion. A completed
+    frame compression did not rewrite takes the pair of the newest deferred
+    conversation, else of the newest rewritten frame that has ended; never of
+    one still awaiting its response.
+
+    A failed frame stays listed, so its late terminal event still matches,
+    but only the newest ``_MAX_FAILED_FRAMES`` do: a socket that fails
+    responses without ever sending their terminal events keeps bounded state.
     """
+
+    _MAX_FAILED_FRAMES = 16
+    _MAX_DEFERRED_CONVERSATIONS = 16
 
     def __init__(self) -> None:
         self._frames: list[_WsFrame] = []
         self._completed: _WsFrame | None = None
-        self._deferred = _WsFrame()
+        # Deferred savings by conversation key (``None``: not rewritten); each
+        # frame's ``conversation`` and ``seq`` are those of its newest frame.
+        self._deferred: dict[str | None, _WsFrame] = {}
         self._named = False
         self._sent = 0
         self._settled = _WsFrame()  # the newest rewritten frame that has ended
+
+    def _defer(self, frame: _WsFrame) -> None:
+        key = frame.conversation[0] if frame.conversation else None
+        bucket = self._deferred.setdefault(key, _WsFrame())
+        if frame.conversation is not None and frame.seq >= bucket.seq:
+            bucket.conversation, bucket.seq = frame.conversation, frame.seq
+        bucket.absorb(frame)
+        if len(self._deferred) > self._MAX_DEFERRED_CONVERSATIONS:
+            # Bound the state: the oldest conversation's savings ride unkeyed.
+            oldest = next(k for k in self._deferred if k is not None)
+            self._deferred.setdefault(None, _WsFrame()).absorb(self._deferred.pop(oldest))
 
     def _end(self, frame: _WsFrame) -> None:
         if frame.conversation is not None and frame.seq > self._settled.seq:
@@ -2205,10 +2231,10 @@ class _WsTurnMeasures:
         self._frames.remove(frame)
         self._end(frame)
         if not completed:
-            self._deferred.absorb(frame)
+            self._defer(frame)
             return
         if self._completed is not None:  # a completion no record took
-            self._deferred.absorb(self._completed)
+            self._defer(self._completed)
         self._completed = frame
 
     def errored(self, response_id: str | None) -> None:
@@ -2222,16 +2248,33 @@ class _WsTurnMeasures:
         if frame is not None:
             frame.failed = True
             self._end(frame)
-            self._deferred.absorb(frame)
+            self._defer(frame)
+            failed = [f for f in self._frames if f.failed]
+            for old in failed[: -self._MAX_FAILED_FRAMES]:
+                self._frames.remove(old)
 
     def take_completed(self) -> _WsFrame | None:
         """What the record of the completion just ended books: the completed
-        frame's savings plus every deferred frame's, and the running total.
+        frame's savings plus the deferred ones of its conversation (and of
+        unrewritten frames), with the frame's own running total.
         ``None`` when that response did not complete with usage."""
         frame, self._completed = self._completed, None
         if frame is not None:
-            frame.absorb(self._deferred)
-            frame.conversation = self._settled.conversation
+            keyed = [(k, b) for k, b in self._deferred.items() if k is not None]
+            if frame.conversation is None and keyed:
+                frame.conversation = max(keyed, key=lambda kb: kb[1].seq)[1].conversation
+            own_key = frame.conversation[0] if frame.conversation else None
+            # An unkeyed record (no conversation to cap it) books every conversation's.
+            unkeyed = frame.conversation is not None and own_key is None
+            for key in list(self._deferred) if unkeyed else (own_key, None):
+                bucket = self._deferred.pop(key, None)
+                if bucket is None:
+                    continue
+                if bucket.conversation and bucket.seq > frame.seq and not unkeyed:
+                    frame.conversation, frame.seq = bucket.conversation, bucket.seq
+                frame.absorb(bucket)
+            if frame.conversation is None and frame.saved == 0:
+                frame.conversation = self._settled.conversation
         return frame
 
     def close(self) -> _WsFrame:
@@ -2242,7 +2285,9 @@ class _WsTurnMeasures:
             leftover.absorb(frame)
         self._frames.clear()
         self._completed = None
-        leftover.absorb(self._deferred)
+        for bucket in self._deferred.values():
+            leftover.absorb(bucket)
+        self._deferred.clear()
         return leftover
 
 
@@ -11194,8 +11239,14 @@ class OpenAIHandlerMixin:
                         if residual_input_tokens > 0
                         else (),
                         tags=ws_session_tags,
-                        conversation_key=ws_conversation_key,
-                        conversation_tokens_saved=ws_conversation_tokens_saved,
+                        # Without input usage the residual books no savings
+                        # (above), so it must not move the conversation's
+                        # baseline either: the key and total ride only with
+                        # usage, as the HTTP fallback's do.
+                        conversation_key=ws_conversation_key if residual_input_tokens > 0 else None,
+                        conversation_tokens_saved=(
+                            ws_conversation_tokens_saved if residual_input_tokens > 0 else None
+                        ),
                         client=client,
                         project=ws_turn_project_key,
                         request_messages=ws_messages_for_log

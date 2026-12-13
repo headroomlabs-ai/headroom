@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import itertools
 import json
 import sys
 from typing import Any
@@ -832,3 +833,191 @@ def test_a_record_never_carries_a_running_total_still_in_flight() -> None:
     turns.ended("r4", completed=True)
     booking = turns.take_completed()
     assert booking is not None and (booking.saved, booking.conversation) == (250, ("conv", 250))
+
+
+# ── Reverse completion and zero-input residuals (review of 12-03, 12-12) ──
+
+
+@pytest.mark.asyncio
+async def test_a_reverse_named_completion_books_its_own_conversation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A (thread tA, 2,048 removed) and B (thread tB, 1,024) go out back to
+    back and both are bound by ``response.created``; B completes first. Each
+    record books its own frame under its own conversation: B 1,024 fresh,
+    then A 2,048 fresh. A record that took the newest frame's key booked A's
+    as 1,024 replayed under B's total."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    a = _create([_message("user", _BIG), _message("user", _BIG)], thread_id="tA")
+    b = _create([_message("user", _BIG)], thread_id="tB")
+
+    await _run_ws_session(
+        handler,
+        [a, b],
+        [[_created(1)], [_created(2), _completed(2, 0, 1_000), _completed(1, 0, 2_000)]],
+        pipelined=frozenset({1}),
+    )
+
+    assert [_row(e) for e in _rows(ledger)] == [
+        (1_024, 0, _COLD_USD),
+        (2_048, 0, round(2_048 * 10e-6, 6)),
+    ]
+    assert handler.metrics.tokens_saved_total == 3_072
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rejected_bigs", [1, 5], ids=["smaller-rejected-total", "larger-rejected-total"]
+)
+async def test_a_rejected_frame_without_usage_leaves_the_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    _ten_and_one_per_million: Any,
+    rejected_bigs: int,
+) -> None:
+    """A turn removes 4,096 tokens under a session header. A second socket
+    under that header sends a frame removing 1,024 (or 5,120) and is
+    rejected with no usage. The original transcript is then replayed over
+    the HTTP fallback, with usage: all of its 4,096 removals are replayed
+    history. The usage-less residual of the rejected socket used to replace
+    the baseline (fresh 3,072 after the smaller one) and, after the larger,
+    book a phantom 1,024 of novel tokens with no provider input."""
+    headers = {"authorization": "Bearer test", "user-agent": "codex-cli/0.5", "session_id": "s-1"}
+    baseline = [_message("user", _BIG)] * 4
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(handler, [_create(baseline)], [_completed(1, 0, 6_000)], headers=headers)
+    await _run_ws_session(
+        handler,
+        [_create([_message("user", _BIG)] * rejected_bigs + [_message("user", "other")])],
+        [_REJECTED],
+        headers=headers,
+    )
+    await _run_ws_session(
+        handler,
+        [_create([*baseline, _message("user", "Which?")])],
+        [],
+        headers=headers,
+        fallback_usage=(6_000, 50, 4_000, 0, 2_000, False),
+    )
+
+    booked = [_row(e)[:2] for e in _rows(ledger) if e.get("saved")]
+    assert booked == [(4_096, 0), (4_096, 4_096)]
+    assert handler.metrics.tokens_saved_total == 8_192
+
+
+def test_failed_frames_stay_bounded_and_late_terminal_events_still_match() -> None:
+    """A response that gets ``response.created`` then a standalone ``error``
+    and no terminal event, alternating with a successful named response,
+    used to leave every failed frame listed. Past the bound the oldest are
+    forgotten (their savings are already deferred and booked); a recent one
+    still matches its late terminal event."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    turns = _WsTurnMeasures()
+    booked = 0
+    for n in range(200):
+        turns.sent(_WsFrame(saved=10))
+        turns.created(f"f{n}")
+        turns.errored(None)
+        turns.sent(_WsFrame(saved=5))
+        turns.created(f"ok{n}")
+        turns.ended(f"ok{n}", completed=True)
+        booking = turns.take_completed()
+        assert booking is not None
+        booked += booking.saved
+    assert len(turns._frames) <= turns._MAX_FAILED_FRAMES
+    assert booked + turns.close().saved == 200 * 15
+
+    turns.sent(_WsFrame(saved=7))
+    turns.created("late")
+    turns.errored("late")
+    turns.sent(_WsFrame(saved=3))
+    turns.created("next")
+    turns.ended("late", completed=False)  # its own terminal event, long after
+    assert [f.response_id for f in turns._frames] == ["next"]
+
+
+_A, _B = 200, 50
+
+
+_ENDS = ["completed", "failed", "rejected", "no-usage"]
+# Without response.created responses end in send order, and a rejected frame's
+# error arrives before a later frame is bound, so neither is reversed.
+_PAIRINGS = [
+    pytest.param(
+        a,
+        b,
+        order,
+        same,
+        named,
+        id=f"{a}-{b}-{order}-{'same' if same else 'other'}-conv-{'named' if named else 'unnamed'}",
+    )
+    for a, b, order, same, named in itertools.product(
+        _ENDS, _ENDS, ["forward", "reverse"], [True, False], [True, False]
+    )
+    if order == "forward" or (named and "rejected" not in (a, b))
+]
+
+
+@pytest.mark.parametrize(("a_ends", "b_ends", "order", "same_conversation", "named"), _PAIRINGS)
+def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
+    a_ends: str, b_ends: str, order: str, same_conversation: bool, named: bool
+) -> None:
+    """Two frames sent back to back: each ends (completed with usage, failed,
+    rejected by a standalone ``error``, or completed without usage), named or
+    not, in one conversation or two, in send order or reversed. Oracle: a
+    completed frame's record carries its own conversation and its own
+    removals plus those of earlier-ended failed frames of that same
+    conversation; every other removal waits for its conversation's next
+    completion; nothing is booked twice or lost (what no record took is left
+    at close)."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    frames = {
+        "A": _WsFrame(saved=_A, conversation=("ca", _A)),
+        "B": _WsFrame(saved=_B, conversation=("ca", _A + _B) if same_conversation else ("cb", _B)),
+    }
+    ends = {"A": a_ends, "B": b_ends}
+    pair = {name: f.conversation for name, f in frames.items()}
+    saved = {name: f.saved for name, f in frames.items()}
+    turns = _WsTurnMeasures()
+    for name in "AB":
+        turns.sent(frames[name])
+    rid = {"A": "r1", "B": "r2"}
+    records: dict[str, Any] = {}
+    waiting: list[str] = []  # ended without a record, in the order they ended
+    expected: dict[str, tuple[int, tuple[str, int]]] = {}
+
+    def end(name: str) -> None:
+        if ends[name] == "rejected":
+            turns.errored(None)
+            waiting.append(name)
+        elif ends[name] == "completed":
+            turns.ended(rid[name], completed=True)
+            records[name] = turns.take_completed()
+            same = [w for w in waiting if pair[w][0] == pair[name][0]]
+            total = max(pair[w][1] for w in [name, *same])
+            expected[name] = (saved[name] + sum(saved[w] for w in same), (pair[name][0], total))
+            waiting[:] = [w for w in waiting if w not in same]
+        else:
+            turns.ended(rid[name], completed=False)
+            waiting.append(name)
+
+    if named:
+        for name in "AB":
+            if ends[name] != "rejected":
+                turns.created(rid[name])
+            else:
+                end(name)
+        for name in "AB" if order == "forward" else "BA":
+            if ends[name] != "rejected":
+                end(name)
+    else:
+        for name in "AB":
+            end(name)
+    for name, booking in records.items():
+        assert booking is not None
+        assert (booking.saved, booking.conversation) == expected[name], name
+    left = turns.close()
+    assert sum(r.saved for r in records.values()) + left.saved == _A + _B
