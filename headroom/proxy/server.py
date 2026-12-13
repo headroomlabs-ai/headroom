@@ -5370,7 +5370,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 status_code=400,
                 content={"error": "expected a JSON object with a boolean `enabled`"},
             )
-        enabled: bool = body["enabled"]
+        # Rebuild the flag from literals: log and audit values must not carry
+        # request data (CodeQL py/log-injection), even an already-checked bool.
+        enabled = True if body["enabled"] is True else False
         if _MULTI_WORKER_CONFIG_ENV in os.environ:
             # Each uvicorn worker holds its own config; this request reaches one.
             return JSONResponse(
