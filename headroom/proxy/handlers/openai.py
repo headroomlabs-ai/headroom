@@ -2116,6 +2116,9 @@ def _openai_responses_cache_split(
     )
 
 
+_REWRITTEN_UNKEYED = "\0unkeyed"  # deferred bucket of rewritten frames naming no conversation
+
+
 @dataclass
 class _WsFrame:
     """A ``response.create`` sent upstream, until its response ends, with what
@@ -2163,10 +2166,12 @@ class _WsTurnMeasures:
     conversation's, and books only the deferred savings of that conversation
     (and of frames compression did not rewrite): the funnel caps a keyed
     record at its running total, so another conversation's would be lost
-    there. They wait, per conversation, for their own completion. A completed
-    frame compression did not rewrite takes the pair of the newest deferred
-    conversation, else of the newest rewritten frame that has ended; never of
-    one still awaiting its response.
+    there. They wait, per conversation, for their own completion. A rewritten
+    frame that names no conversation (``previous_response_id``) waits for the
+    next record with no key, or the residual. A completed frame compression
+    did not rewrite takes the pair of the newest deferred conversation, else
+    of the newest rewritten frame that has ended; never of one still awaiting
+    its response, and a keyed record never takes a pair of another key.
 
     A failed frame stays listed, so its late terminal event still matches,
     but only the newest ``_MAX_FAILED_FRAMES`` do: a socket that fails
@@ -2188,13 +2193,15 @@ class _WsTurnMeasures:
 
     def _defer(self, frame: _WsFrame) -> None:
         key = frame.conversation[0] if frame.conversation else None
+        if frame.conversation is not None and key is None:
+            key = _REWRITTEN_UNKEYED  # not the same as a frame nothing rewrote
         bucket = self._deferred.setdefault(key, _WsFrame())
         if frame.conversation is not None and frame.seq >= bucket.seq:
             bucket.conversation, bucket.seq = frame.conversation, frame.seq
         bucket.absorb(frame)
         if len(self._deferred) > self._MAX_DEFERRED_CONVERSATIONS:
             # Bound the state: the oldest conversation's savings ride unkeyed.
-            oldest = next(k for k in self._deferred if k is not None)
+            oldest = next(k for k in self._deferred if k not in (None, _REWRITTEN_UNKEYED))
             self._deferred.setdefault(None, _WsFrame()).absorb(self._deferred.pop(oldest))
 
     def _end(self, frame: _WsFrame) -> None:
@@ -2260,17 +2267,19 @@ class _WsTurnMeasures:
         ``None`` when that response did not complete with usage."""
         frame, self._completed = self._completed, None
         if frame is not None:
-            keyed = [(k, b) for k, b in self._deferred.items() if k is not None]
+            keyed = [b for k, b in self._deferred.items() if k not in (None, _REWRITTEN_UNKEYED)]
             if frame.conversation is None and keyed:
-                frame.conversation = max(keyed, key=lambda kb: kb[1].seq)[1].conversation
+                frame.conversation = max(keyed, key=lambda b: b.seq).conversation
             own_key = frame.conversation[0] if frame.conversation else None
-            # An unkeyed record (no conversation to cap it) books every conversation's.
-            unkeyed = frame.conversation is not None and own_key is None
-            for key in list(self._deferred) if unkeyed else (own_key, None):
+            # A keyed record books its conversation's deferred savings and the
+            # unrewritten frames'; a record with no key has no total to cap
+            # them, so it books every conversation's, rewritten-unkeyed ones
+            # included (they wait for such a record or the residual).
+            for key in (own_key, None) if own_key is not None else list(self._deferred):
                 bucket = self._deferred.pop(key, None)
                 if bucket is None:
                     continue
-                if bucket.conversation and bucket.seq > frame.seq and not unkeyed:
+                if own_key is not None and bucket.conversation and bucket.seq > frame.seq:
                     frame.conversation, frame.seq = bucket.conversation, bucket.seq
                 frame.absorb(bucket)
             if frame.conversation is None and frame.saved == 0:

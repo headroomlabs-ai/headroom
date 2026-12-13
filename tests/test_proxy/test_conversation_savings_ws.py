@@ -941,6 +941,10 @@ def test_failed_frames_stay_bounded_and_late_terminal_events_still_match() -> No
 _A, _B = 200, 50
 
 
+# Which conversations the two frames belong to. ``a-incremental`` and
+# ``b-incremental``: that frame has a ``previous_response_id``, so compression
+# rewrote it but it names no conversation key (``(None, total)``).
+_MIXES = ["same", "other", "a-incremental", "b-incremental"]
 _ENDS = ["completed", "failed", "rejected", "no-usage"]
 # Without response.created responses end in send order, and a rejected frame's
 # error arrives before a later frame is bound, so neither is reversed.
@@ -949,34 +953,43 @@ _PAIRINGS = [
         a,
         b,
         order,
-        same,
+        mix,
         named,
-        id=f"{a}-{b}-{order}-{'same' if same else 'other'}-conv-{'named' if named else 'unnamed'}",
+        id=f"{a}-{b}-{order}-{mix}-{'named' if named else 'unnamed'}",
     )
-    for a, b, order, same, named in itertools.product(
-        _ENDS, _ENDS, ["forward", "reverse"], [True, False], [True, False]
+    for a, b, order, mix, named in itertools.product(
+        _ENDS, _ENDS, ["forward", "reverse"], _MIXES, [True, False]
     )
     if order == "forward" or (named and "rejected" not in (a, b))
 ]
 
 
-@pytest.mark.parametrize(("a_ends", "b_ends", "order", "same_conversation", "named"), _PAIRINGS)
+@pytest.mark.parametrize(("a_ends", "b_ends", "order", "mix", "named"), _PAIRINGS)
 def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
-    a_ends: str, b_ends: str, order: str, same_conversation: bool, named: bool
+    a_ends: str, b_ends: str, order: str, mix: str, named: bool
 ) -> None:
     """Two frames sent back to back: each ends (completed with usage, failed,
     rejected by a standalone ``error``, or completed without usage), named or
-    not, in one conversation or two, in send order or reversed. Oracle: a
-    completed frame's record carries its own conversation and its own
-    removals plus those of earlier-ended failed frames of that same
-    conversation; every other removal waits for its conversation's next
-    completion; nothing is booked twice or lost (what no record took is left
+    not, in one conversation or two, one of them an incremental frame with no
+    conversation key, in send order or reversed. Oracle: a completed frame's
+    record carries its own conversation and its own removals plus those of
+    earlier-ended failed frames of that same conversation (an unkeyed record,
+    every one's); every other removal waits for its conversation's next
+    completion, and a keyed record never takes an unkeyed frame's pair; nothing is booked twice or lost (what no record took is left
     at close)."""
     from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
 
     frames = {
-        "A": _WsFrame(saved=_A, conversation=("ca", _A)),
-        "B": _WsFrame(saved=_B, conversation=("ca", _A + _B) if same_conversation else ("cb", _B)),
+        "A": _WsFrame(saved=_A, conversation=(None if mix == "a-incremental" else "ca", _A)),
+        "B": _WsFrame(
+            saved=_B,
+            conversation={
+                "same": ("ca", _A + _B),
+                "other": ("cb", _B),
+                "a-incremental": ("cb", _B),
+                "b-incremental": (None, _B),
+            }[mix],
+        ),
     }
     ends = {"A": a_ends, "B": b_ends}
     pair = {name: f.conversation for name, f in frames.items()}
@@ -996,8 +1009,11 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
         elif ends[name] == "completed":
             turns.ended(rid[name], completed=True)
             records[name] = turns.take_completed()
-            same = [w for w in waiting if pair[w][0] == pair[name][0]]
-            total = max(pair[w][1] for w in [name, *same])
+            # A keyed record books its conversation's waiting savings; an
+            # unkeyed one has no total to cap them, so it books every one's.
+            keyed = pair[name][0] is not None
+            same = [w for w in waiting if not keyed or pair[w][0] == pair[name][0]]
+            total = max(pair[w][1] for w in [name, *same]) if keyed else pair[name][1]
             expected[name] = (saved[name] + sum(saved[w] for w in same), (pair[name][0], total))
             waiting[:] = [w for w in waiting if w not in same]
         else:
