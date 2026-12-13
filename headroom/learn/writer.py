@@ -96,17 +96,39 @@ def _close_open_fence(text: str, after_paragraph: bool = False) -> str:
     return text
 
 
-def join_bodies(first: str, second: str, after_paragraph: bool = False) -> str | None:
+def _needs_gap(body: str) -> bool:
+    """True if *body* must be kept apart from the savings line above it by a blank line.
+
+    The savings line is paragraph text. A body that starts with a block a paragraph
+    absorbs (``2.`` list item, ``---``, an HTML block that cannot interrupt a
+    paragraph) would render differently below it than below its heading. A body that
+    starts with paragraph text continues the savings line as it always has.
+    """
+    alone = _block_shape("# x\n" + body)
+    below = _block_shape("x\n" + body)
+    # the first three tokens are the lead line's open, inline and close tokens
+    return len(alone) > 3 and alone[3][0] != "paragraph_open" and alone[3:] != below[3:]
+
+
+def _after_paragraph(body: str, annotated: bool) -> bool:
+    """True if the writer puts *body* right below paragraph text (the savings line)."""
+    return annotated and not _needs_gap(body)
+
+
+def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
     """Join two bodies written under one heading so each renders as it does alone.
 
     *first* has its open code fence closed and a blank line follows it, which ends a
     paragraph, a list and a ``<div>``-style HTML block. Returns None when a block of
-    *first* still runs into *second* (raw HTML such as ``<pre>`` or a comment left
-    open): the bodies then stay apart. A list may continue across the gap, since
-    *second*'s items stay list items. ``after_paragraph`` is as in ``_close_open_fence``.
+    *first* still runs into *second* (raw HTML such as ``<pre>`` left open): the
+    bodies then stay apart. A list may continue across the gap, since *second*'s
+    items stay list items. ``annotated`` says the writer puts a savings line above the
+    joined body. The check reads the bodies as the writer writes them, with comment
+    delimiters escaped, so a comment left open is plain text and hides nothing.
     """
-    head = _close_open_fence(first, after_paragraph)
-    joined = f"{head}\n\n{second}"
+    safe = sanitize_block_text(first)
+    head = _close_open_fence(safe, _after_paragraph(safe, annotated))
+    joined = f"{head}\n\n{sanitize_block_text(second)}"
     boundary = len(_LINE.findall(head + "\n")) + 1  # the first line of *second*
     for token in _MARKDOWN.parse(joined + "\n"):
         if (
@@ -116,7 +138,8 @@ def join_bodies(first: str, second: str, after_paragraph: bool = False) -> str |
             and token.type not in ("bullet_list_open", "ordered_list_open")
         ):
             return None
-    return joined
+    # the closing fence, if one was added, carries no comment delimiters
+    return f"{first}{head[len(safe) :]}\n\n{second}"
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:
@@ -254,9 +277,10 @@ def _build_section(recommendations: list[Recommendation]) -> str:
     # Section names and bodies come from transcript-derived analysis (tool
     # output, error text, user messages): they must not close our markers.
     # The annotation line before a body is paragraph text; the heading is not.
+    safe = [sanitize_block_text(r.content) for r in recommendations]
     bodies = [
-        _close_open_fence(sanitize_block_text(r.content), r.estimated_tokens_saved > 0)
-        for r in recommendations
+        _close_open_fence(body, _after_paragraph(body, r.estimated_tokens_saved > 0))
+        for r, body in zip(recommendations, safe)
     ]
     section, rows = _render_section(recommendations, bodies)
     for _ in range(section.count("\n")):
@@ -286,8 +310,9 @@ def _build_section(recommendations: list[Recommendation]) -> str:
             break
         # An HTML block starts with "<" after at most three spaces: that is its opener.
         parts[line] = parts[line].replace("<", "&lt;", 1)
+        escaped = "".join(parts)
         bodies[index] = _close_open_fence(
-            "".join(parts), recommendations[index].estimated_tokens_saved > 0
+            escaped, _after_paragraph(escaped, recommendations[index].estimated_tokens_saved > 0)
         )
         section, rows = _render_section(recommendations, bodies)
     return section
@@ -317,6 +342,8 @@ def _render_section(
         lines.append(f"### {sanitize_block_text(_one_line(rec.section))}")
         if rec.estimated_tokens_saved > 0:
             lines.append(f"*~{rec.estimated_tokens_saved:,} tokens/session saved*")
+            if _needs_gap(body):
+                lines.append("")
         rows.append(sum(len(re.split(r"\r\n|\r|\n", line)) for line in lines))
         lines.append(body)
         lines.append("")

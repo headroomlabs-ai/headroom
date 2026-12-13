@@ -15,6 +15,7 @@ from headroom.learn.writer import (
     CodexWriter,
     GeminiWriter,
     GrokWriter,
+    _after_paragraph,
     _close_open_fence,
     _find_managed_block,
     _HiddenBlockError,
@@ -307,13 +308,17 @@ class TestClaudeCodeWriter:
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
 
-    def _write_parsed(self, proj, saved: str, rules: list[tuple[str, str]]) -> str:
+    def _write_parsed(self, proj, saved: str, rules: list[tuple[str, str] | dict]) -> str:
         from headroom.learn.analyzer import _parse_llm_response
 
         local = proj.project_path / "CLAUDE.local.md"
         local.write_text(f"{_MARKER_START}\n## Headroom Learned Patterns\n\n{saved}{_MARKER_END}\n")
         recs = _parse_llm_response(
-            {"context_file_rules": [{"section": h, "content": c} for h, c in rules]}
+            {
+                "context_file_rules": [
+                    r if isinstance(r, dict) else {"section": r[0], "content": r[1]} for r in rules
+                ]
+            }
         )
         ClaudeCodeWriter().write(recs, proj, dry_run=False)
         return local.read_text()
@@ -354,6 +359,38 @@ class TestClaudeCodeWriter:
 
         assert content.count("### Testing\n") == headings
         assert "<li>Run smoke tests</li>" in MarkdownIt("commonmark").render(content)
+
+    def test_savings_line_keeps_a_merged_numbered_item_and_its_fence(self, tmp_path):
+        """A savings line added by the merge must not turn a ``2.`` item into paragraph text."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Testing", "2. ```sh\n   make test\n   ```"),
+                {
+                    "section": "Testing",
+                    "content": "- Validate the template",
+                    "estimated_tokens_saved": 100,
+                },
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert content.count("### Testing\n") == 1
+        assert '<ol start="2">' in html
+        assert '<code class="language-sh">make test\n</code>' in html
+        assert "<li>Validate the template</li>" in html
+
+    def test_an_escaped_comment_does_not_split_a_merged_heading(self, tmp_path):
+        """The writer escapes comment delimiters, so an open comment hides nothing."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [("Templates", "<!-- Add a note here"), ("Templates", "- Validate the template")],
+        )
+
+        assert content.count("### Templates\n") == 1
+        assert "<li>Validate the template</li>" in MarkdownIt("commonmark").render(content)
 
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
@@ -889,7 +926,10 @@ class TestClaudeCodeWriter:
             body, closing = _markdown_body(random.Random(seed), saved > 0, unclosed=True)
             closed = f"{body}\n{closing}"
             assert _open_fence_at_end(body, saved > 0), (seed, body)
-            assert _close_open_fence(body, saved > 0) == closed, (seed, body)
+            assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed, (
+                seed,
+                body,
+            )
             assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
             if seed % 4:
                 continue
@@ -920,7 +960,7 @@ class TestClaudeCodeWriter:
     ):
         """It sits outside the list, so the unindented command is inside it and gets closed."""
         closed = f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _close_open_fence(closed, saved > 0) == closed
         assert _open_fence_at_end(body, saved > 0)
         context_file = tmp_path / "CLAUDE.local.md"
@@ -982,7 +1022,7 @@ class TestClaudeCodeWriter:
         keeps one block.
         """
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -1004,13 +1044,13 @@ class TestClaudeCodeWriter:
             ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 0, None),
             ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 0, None),
             ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 0, None),
-            # after the savings line a bare "-" is a setext underline and a bare "1." or "+"
-            # is paragraph text (an empty item cannot interrupt a paragraph): no list holds
-            # the fence, so it runs to the end and gets closed
-            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+            # right below the savings line a bare "-" would be a setext underline and a bare
+            # "1." or "+" paragraph text, so the writer leaves a blank line after it and the
+            # empty item still holds the fence
+            ("-\n  - Item\n  ```sh\n  uv run x\n\nOutside paragraph", 7, None),
             ("-\n  - Item\n  ```sh\n  uv run x\n  ```\n\nOutside paragraph", 7, None),
-            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 7, "   ```"),
-            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 7, "  ```"),
+            ("1.\n   - Item\n   ```sh\n   uv run x\n\nOutside paragraph", 7, None),
+            ("+\n  ```sh\n  uv run x\n\nOutside paragraph", 7, None),
         ],
     )
     def test_an_empty_list_item_gets_no_stray_fence(self, tmp_path, body, saved, closing):
@@ -1021,7 +1061,7 @@ class TestClaudeCodeWriter:
         next recommendation into code.
         """
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
             _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
@@ -1051,7 +1091,7 @@ class TestClaudeCodeWriter:
     ):
         """An empty item cannot start with a blank line, so what follows is outside the list."""
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -1080,7 +1120,7 @@ class TestClaudeCodeWriter:
         self, tmp_path, body, closing, saved
     ):
         closed = body if closing is None else f"{body}\n{closing}"
-        assert _close_open_fence(body, saved > 0) == closed
+        assert _close_open_fence(body, _after_paragraph(body, saved > 0)) == closed
         assert _open_fence_at_end(body, saved > 0) is (closing is not None)
         context_file = tmp_path / "CLAUDE.local.md"
         recommendations = [
@@ -1223,11 +1263,12 @@ class TestClaudeCodeWriter:
         context_file = tmp_path / "CLAUDE.local.md"
         for seed in range(200):
             body = _soup_body(random.Random(seed))
-            closed = _close_open_fence(body, saved > 0)
-            assert _close_open_fence(closed, saved > 0) == closed, (seed, body)
+            after = _after_paragraph(body, saved > 0)  # no blank line below the savings line
+            closed = _close_open_fence(body, after)
+            assert _close_open_fence(closed, after) == closed, (seed, body)
             assert closed == body or closed.startswith(f"{body}\n"), (seed, body)
             assert closed == body or closed.count("\n") == body.count("\n") + 1, (seed, body)
-            assert closed == body or _open_fence_at_end(body, saved > 0), (seed, body)
+            assert closed == body or _open_fence_at_end(body, after), (seed, body)
             recommendations = [
                 _rec(RecommendationTarget.CONTEXT_FILE, "First", body, saved),
                 _rec(RecommendationTarget.CONTEXT_FILE, "Second", "- plain bullet"),

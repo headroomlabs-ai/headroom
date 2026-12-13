@@ -1225,7 +1225,7 @@ def _merge_same_section(recommendations: list[Recommendation]) -> list[Recommend
             continue
         saved = first.estimated_tokens_saved + rec.estimated_tokens_saved
         # The writer puts a savings line, which is paragraph text, before the body.
-        content = join_bodies(first.content, rec.content, after_paragraph=saved > 0)
+        content = join_bodies(first.content, rec.content, annotated=saved > 0)
         if content is None:
             unmerged.append(rec)
             continue
