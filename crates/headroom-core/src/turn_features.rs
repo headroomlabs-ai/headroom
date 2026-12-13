@@ -199,6 +199,9 @@ pub struct NewToolResult {
     /// none. Pairs a result with its forwarded copy whatever order the two
     /// bodies list them in. In-memory matching only; never export.
     pub call: u64,
+    /// Another new result of the same body, sampled or not, names the same
+    /// call, so the call does not identify this one.
+    pub shared_call: bool,
 }
 
 /// How long the request asks the provider to keep its prompt cache.
@@ -337,7 +340,7 @@ impl<'de> Visitor<'de> for RunningDigests {
         let mut hasher = std::hash::DefaultHasher::new();
         let mut digests = Vec::new();
         while digests.len() < MAX_HISTORY_DIGESTS {
-            let message = HashJson(&mut hasher, Unhashed::OnBlock, None);
+            let message = HashJson(&mut hasher, Unhashed::OnBlock, None, 0);
             if seq.next_element_seed(message)?.is_none() {
                 return Ok(digests);
             }
@@ -368,11 +371,42 @@ enum Unhashed {
 /// members, and leaves cache breakpoints out as [`Unhashed`] says. The flag,
 /// when given, is set once a breakpoint has been left out. Every kind of
 /// value is hashed under its own tag, so `null`, `false`, `0` and `""` differ.
+/// The last field is the depth of the value; values [`MAX_HASH_DEPTH`] deep or
+/// deeper are hashed as their text, so the parser's depth limit never stops
+/// a digest.
 struct HashJson<'h>(
     &'h mut std::hash::DefaultHasher,
     Unhashed,
     Option<&'h Cell<bool>>,
+    usize,
 );
+
+/// Depth from which [`HashJson`] hashes a value as text, well above any real
+/// message or schema and below the parser's recursion limit of 128.
+const MAX_HASH_DEPTH: usize = 64;
+
+/// Hash JSON text without the whitespace between its tokens, so the digest
+/// does not depend on how the text is laid out.
+fn hash_text_layout_free(text: &str, hasher: &mut std::hash::DefaultHasher) {
+    b'r'.hash(hasher);
+    let (mut in_string, mut escaped) = (false, false);
+    for &byte in text.as_bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        hasher.write_u8(byte);
+    }
+}
 
 impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
     type Value = ();
@@ -425,10 +459,16 @@ impl<'de> Visitor<'de> for HashJson<'_> {
             _ => Unhashed::Nowhere,
         };
         b'['.hash(self.0);
-        while seq
-            .next_element_seed(HashJson(self.0, inside, self.2))?
-            .is_some()
-        {}
+        if self.3 + 1 >= MAX_HASH_DEPTH {
+            while let Some(raw) = seq.next_element::<&RawValue>()? {
+                hash_text_layout_free(raw.get(), self.0);
+            }
+        } else {
+            while seq
+                .next_element_seed(HashJson(self.0, inside, self.2, self.3 + 1))?
+                .is_some()
+            {}
+        }
         b']'.hash(self.0);
         Ok(())
     }
@@ -453,7 +493,11 @@ impl<'de> Visitor<'de> for HashJson<'_> {
             };
             let mut member = std::hash::DefaultHasher::new();
             key.hash(&mut member);
-            map.next_value_seed(HashJson(&mut member, inside, self.2))?;
+            if self.3 + 1 >= MAX_HASH_DEPTH {
+                hash_text_layout_free(map.next_value::<&RawValue>()?.get(), &mut member);
+            } else {
+                map.next_value_seed(HashJson(&mut member, inside, self.2, self.3 + 1))?;
+            }
             members = members.wrapping_add(member.finish());
         }
         b'{'.hash(self.0);
@@ -485,9 +529,11 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
     for one in after {
         if !known.contains(&one.call) {
             unknown.push(one);
-        } else if by_call.insert(one.call, one).is_some() {
+        } else if one.shared_call {
             // Answered twice in the forwarded body: no single counterpart.
             return None;
+        } else {
+            by_call.insert(one.call, one);
         }
     }
     let mut unknown = unknown.into_iter();
@@ -526,15 +572,13 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
     Some(outcomes)
 }
 
-/// The calls that exactly one of `results` names.
+/// The calls of `results` that exactly one new result of their body names,
+/// counting the results past the sample too.
 fn known_calls(results: &[NewToolResult]) -> HashSet<u64> {
-    let mut seen: HashMap<u64, usize> = HashMap::new();
-    for one in results {
-        *seen.entry(one.call).or_default() += 1;
-    }
-    seen.into_iter()
-        .filter(|&(call, count)| call != 0 && count == 1)
-        .map(|(call, _)| call)
+    results
+        .iter()
+        .filter(|one| one.call != 0 && !one.shared_call)
+        .map(|one| one.call)
         .collect()
 }
 
@@ -572,6 +616,7 @@ fn read(
         system_open: true,
         wanted,
         others: 0,
+        calls: HashMap::new(),
     };
     walk.features.model = body.model.as_deref().unwrap_or_default().to_string();
     if let Some(tools) = body.tools.map(RawValue::get) {
@@ -607,6 +652,9 @@ fn read(
     }
     if let Some(hasher) = walk.system.take() {
         walk.features.system_digest = hasher.finish().max(1);
+    }
+    for one in &mut walk.features.new_tool_results {
+        one.shared_call = walk.calls.get(&one.call).is_some_and(|&count| count > 1);
     }
     Ok(walk.features)
 }
@@ -978,13 +1026,14 @@ struct Walk {
     wanted: HashSet<u64>,
     /// New results kept that answer no call of `wanted`.
     others: usize,
+    /// How many new results name each call, over the whole body.
+    calls: HashMap<u64, u32>,
 }
 
 /// Digest of the tool definitions, or 0 for none, and whether any of them
 /// may carry a cache breakpoint: one was seen, or the scan stopped before the
-/// end, such as at the parser's depth limit inside a schema. The digest is the
-/// same wherever a breakpoint sits on a definition and however the JSON is
-/// laid out.
+/// end. The digest is the same however the JSON is laid out, and, for a list,
+/// wherever a breakpoint sits on a definition.
 fn tools_digest(tools: &str) -> (u64, bool) {
     struct Definitions<'m>(&'m Cell<bool>);
 
@@ -999,7 +1048,12 @@ fn tools_digest(tools: &str) -> (u64, bool) {
             let mut hasher = std::hash::DefaultHasher::new();
             let mut any = false;
             while seq
-                .next_element_seed(HashJson(&mut hasher, Unhashed::OnDefinition, Some(self.0)))?
+                .next_element_seed(HashJson(
+                    &mut hasher,
+                    Unhashed::OnDefinition,
+                    Some(self.0),
+                    0,
+                ))?
                 .is_some()
             {
                 any = true;
@@ -1017,7 +1071,7 @@ fn tools_digest(tools: &str) -> (u64, bool) {
             // and a later definition may still carry a breakpoint.
             marked.set(true);
             let mut hasher = std::hash::DefaultHasher::new();
-            tools.trim().hash(&mut hasher);
+            hash_text_layout_free(tools, &mut hasher);
             hasher.finish().max(1)
         });
     (digest, marked.get())
@@ -1124,6 +1178,9 @@ impl Walk {
             id.hash(&mut hasher);
             hasher.finish().max(1)
         });
+        if call != 0 {
+            *self.calls.entry(call).or_default() += 1;
+        }
         if !self.wanted.remove(&call) {
             if self.others >= MAX_NEW_RESULTS {
                 return;
@@ -1150,6 +1207,7 @@ impl Walk {
             digest: hasher.finish(),
             markers,
             call,
+            shared_call: false,
         });
     }
 
@@ -1544,23 +1602,64 @@ mod tests {
     }
 
     #[test]
+    fn a_call_answered_again_past_the_sample_pairs_the_same_whether_read_once_or_twice() {
+        let output = |i: usize| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")});
+        let mut outputs: Vec<serde_json::Value> = (0..MAX_NEW_RESULTS).map(output).collect();
+        outputs.push(output(0));
+        let body = serde_json::to_vec(&json!({"previous_response_id": "resp_1", "input": outputs}))
+            .unwrap();
+        let dialect = Dialect::OpenAiResponses;
+        let client = extract(&body, dialect).unwrap();
+        let forwarded = extract_forwarded(&body, dialect, &client).unwrap();
+
+        let read_once = fold_outcomes(&client, &client);
+        let read_twice = fold_outcomes(&client, &forwarded);
+
+        assert_eq!(read_once, read_twice, "identical bytes give one answer");
+        assert_eq!(read_once.map(|folds| folds.len()), Some(MAX_NEW_RESULTS));
+    }
+
+    #[test]
+    fn a_forwarded_body_answering_a_sampled_call_twice_past_the_sample_has_no_folds() {
+        let output = |i: usize| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")});
+        let mut outputs: Vec<serde_json::Value> = (0..MAX_NEW_RESULTS + 1).map(output).collect();
+        let body = |outputs: &[serde_json::Value]| {
+            serde_json::to_vec(&json!({"previous_response_id": "resp_1", "input": outputs}))
+                .unwrap()
+        };
+        let dialect = Dialect::OpenAiResponses;
+        let client = extract(&body(&outputs), dialect).unwrap();
+        outputs[MAX_NEW_RESULTS] = output(0);
+        let forwarded = extract_forwarded(&body(&outputs), dialect, &client).unwrap();
+
+        assert_eq!(fold_outcomes(&client, &forwarded), None);
+    }
+
+    #[test]
     fn a_breakpoint_after_a_tool_schema_past_the_depth_limit_is_counted() {
         let mut schema = json!({"type": "string"});
         for _ in 0..140 {
             schema = json!({"type": "array", "items": schema});
         }
-        let found = features(
-            json!({
-                "tools": [
-                    {"name": "deep", "input_schema": schema},
-                    {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
-                ],
-                "messages": [{"role": "user", "content": "hi"}],
-            }),
-            Dialect::AnthropicMessages,
-        );
+        let body = json!({
+            "tools": [
+                {"name": "deep", "input_schema": schema},
+                {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            ],
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let read = |text: Vec<u8>| extract(&text, Dialect::AnthropicMessages).unwrap();
+        let compact = read(serde_json::to_vec(&body).unwrap());
+        let pretty = read(serde_json::to_vec_pretty(&body).unwrap());
 
-        assert_eq!((found.breakpoints, found.cache_ttl), (1, CacheTtl::OneHour));
+        assert_eq!(
+            (compact.breakpoints, compact.cache_ttl),
+            (1, CacheTtl::OneHour)
+        );
+        assert_eq!(
+            compact.tools_digest, pretty.tools_digest,
+            "layout is not content"
+        );
     }
 
     #[test]
@@ -2251,6 +2350,7 @@ mod tests {
             system_open: true,
             wanted: HashSet::new(),
             others: 0,
+            calls: HashMap::new(),
         };
 
         for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {
