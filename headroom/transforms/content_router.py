@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import getopt
 import hashlib
-import heapq
 import itertools
 import json
 import logging
@@ -84,6 +83,7 @@ from .compressor_registry import (
     CompressOutput,
 )
 from .content_detector import (
+    _CODE_PATTERNS,
     ContentType,
     DetectionResult,
     _try_detect_git_status,
@@ -1886,18 +1886,36 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     # Fence parsing can be fooled (a fence inside a string literal, a view that
     # skips lines), so code safety must not depend on it: split the view at every
     # line holding a fence marker and judge each piece alone. Any piece of code
-    # is enough, unless the text outside fences is a Markdown document. Only the
-    # largest pieces are judged, so a view with many fences costs a bounded
-    # number of detector calls.
+    # is enough, unless the text outside fences is a Markdown document. Only a
+    # bounded number of pieces reach the detector: those with the most lines
+    # that look like code, then the largest. If a piece left unjudged still has
+    # such a line, it may be code, so the view is kept as code.
     if _has_markdown_heading(_outside_fences(body_lines, False)):
         return None
-    sized = [(sum(1 for line in p if line.strip()), p) for p in _split_at_fence_markers(body_lines)]
-    sized = [(size, p) for size, p in sized if size >= _CODE_VIEW_MIN_LINES]
-    for _, piece in heapq.nlargest(_CODE_VIEW_MAX_FENCE_PIECES, sized, key=lambda s: s[0]):
+    ranked = sorted(
+        (
+            (_code_signal_lines(p), sum(1 for line in p if line.strip()), p)
+            for p in _split_at_fence_markers(body_lines)
+        ),
+        key=lambda r: (r[0], r[1]),
+        reverse=True,
+    )
+    ranked = [r for r in ranked if r[1] >= _CODE_VIEW_MIN_LINES]
+    for _, _, piece in ranked[:_CODE_VIEW_MAX_FENCE_PIECES]:
         body = _detect_code(piece)
         if body is not None:
             return _as_code_view(body)
+    if any(signal for signal, _, _ in ranked[_CODE_VIEW_MAX_FENCE_PIECES:]):
+        return DetectionResult(content_type=ContentType.SOURCE_CODE, confidence=0.8, metadata={})
     return None
+
+
+_CODE_SIGNAL_PATTERNS = tuple(p for group in _CODE_PATTERNS.values() for p in group)
+
+
+def _code_signal_lines(lines: list[str]) -> int:
+    """How many of ``lines`` match a source-code pattern (``def``, ``import``, ...)."""
+    return sum(1 for line in lines if any(p.match(line) for p in _CODE_SIGNAL_PATTERNS))
 
 
 _FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")

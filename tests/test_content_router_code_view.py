@@ -280,6 +280,32 @@ def test_large_numbered_prose_report_bounds_detector_calls(
     assert calls <= 16
 
 
+def test_source_after_more_than_four_long_examples_stays_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    prose = "".join(
+        f"Step {i} copies the nightly archive into the reporting area again.\n" for i in range(12)
+    )
+    example = "```text\n" + prose + "```\n"
+    module = (
+        '"""Archive helpers.\n\n'
+        + example * 3
+        + '"""\n\n'
+        + 'USAGE = """```text\n'
+        + prose
+        + '```"""\n\n'
+        + "import os\n"
+        + "import sys\n"
+        + "from pathlib import Path\n\n"
+        + "def archive_root() -> Path:\n"
+        + "    return Path(os.environ.get('ARCHIVE', sys.prefix))\n"
+    )
+    view = _numbered(module, "\t", start=1)
+    strategy = ContentRouter(ContentRouterConfig())._determine_strategy(view)
+    assert strategy not in _KOMPRESS_ROUTES
+
+
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
 def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.LOG
