@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -249,7 +250,8 @@ pub struct TurnFeatures {
     pub retrievals: Vec<String>,
     /// Tool results that arrived after the last assistant turn.
     pub new_results: u32,
-    /// The first [`MAX_NEW_RESULTS`] of them.
+    /// The first [`MAX_NEW_RESULTS`] of them, and, when read with
+    /// [`extract_forwarded`], the counterparts of the client's sample.
     pub new_tool_results: Vec<NewToolResult>,
 }
 
@@ -465,7 +467,9 @@ impl<'de> Visitor<'de> for HashJson<'_> {
 /// A result that names a call no other result in its request names is paired
 /// with the forwarded one that answers the same call, so the order the two
 /// bodies list them in does not matter. The rest, which name no call or share
-/// one, are paired by position among themselves.
+/// one, are paired by position among themselves. Read `outbound` with
+/// [`extract_forwarded`], so the counterpart of every sampled client result is
+/// kept wherever the forwarded body lists it.
 ///
 /// `None` when the two requests do not carry the same number of new results,
 /// or do not answer the same calls: there is no honest pairing then and the
@@ -475,31 +479,23 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
         return None;
     }
     let (before, after) = (&inbound.new_tool_results, &outbound.new_tool_results);
-    let known = |results: &[NewToolResult]| {
-        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        for one in results {
-            *seen.entry(one.call).or_default() += 1;
+    let known = known_calls(before);
+    let mut by_call: HashMap<u64, &NewToolResult> = HashMap::new();
+    let mut unknown = Vec::new();
+    for one in after {
+        if !known.contains(&one.call) {
+            unknown.push(one);
+        } else if by_call.insert(one.call, one).is_some() {
+            // Answered twice in the forwarded body: no single counterpart.
+            return None;
         }
-        seen.into_iter()
-            .filter(|&(call, count)| call != 0 && count == 1)
-            .map(|(call, _)| call)
-            .collect::<std::collections::HashSet<u64>>()
-    };
-    let known_calls = known(before);
-    if known_calls != known(after) {
-        return None;
     }
-    let by_call: std::collections::HashMap<u64, &NewToolResult> = after
-        .iter()
-        .filter(|one| known_calls.contains(&one.call))
-        .map(|one| (one.call, one))
-        .collect();
-    let mut unknown = after.iter().filter(|one| !known_calls.contains(&one.call));
+    let mut unknown = unknown.into_iter();
     let forwarded: Vec<&NewToolResult> = before
         .iter()
         .map(|one| match by_call.get(&one.call) {
             Some(&same_call) => Some(same_call),
-            None => unknown.next(),
+            None => unknown.next().filter(|other| other.call == one.call),
         })
         .collect::<Option<_>>()?;
     let outcomes = before
@@ -530,8 +526,43 @@ pub fn fold_outcomes(inbound: &TurnFeatures, outbound: &TurnFeatures) -> Option<
     Some(outcomes)
 }
 
+/// The calls that exactly one of `results` names.
+fn known_calls(results: &[NewToolResult]) -> HashSet<u64> {
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    for one in results {
+        *seen.entry(one.call).or_default() += 1;
+    }
+    seen.into_iter()
+        .filter(|&(call, count)| call != 0 && count == 1)
+        .map(|(call, _)| call)
+        .collect()
+}
+
 /// Read the features of one request body.
 pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeaturesError> {
+    read(body, dialect, HashSet::new())
+}
+
+/// Read the features of the body forwarded for `client`, to pair with it in
+/// [`fold_outcomes`]. Beside the first [`MAX_NEW_RESULTS`] new tool results,
+/// it keeps the one answering each call `client` sampled, wherever it sits:
+/// a forwarded body may list its results in another order, and the plain
+/// sample would then miss some counterparts.
+pub fn extract_forwarded(
+    body: &[u8],
+    dialect: Dialect,
+    client: &TurnFeatures,
+) -> Result<TurnFeatures, TurnFeaturesError> {
+    read(body, dialect, known_calls(&client.new_tool_results))
+}
+
+/// Read one body, keeping the new tool result that answers each call of
+/// `wanted` beside the first [`MAX_NEW_RESULTS`] others.
+fn read(
+    body: &[u8],
+    dialect: Dialect,
+    wanted: HashSet<u64>,
+) -> Result<TurnFeatures, TurnFeaturesError> {
     NODES_LEFT.set(MAX_NODES);
     let body: Body<'_> = serde_json::from_slice(body)?;
     let mut walk = Walk {
@@ -539,6 +570,8 @@ pub fn extract(body: &[u8], dialect: Dialect) -> Result<TurnFeatures, TurnFeatur
         features: TurnFeatures::default(),
         system: None,
         system_open: true,
+        wanted,
+        others: 0,
     };
     walk.features.model = body.model.as_deref().unwrap_or_default().to_string();
     if let Some(tools) = body.tools.map(RawValue::get) {
@@ -940,11 +973,18 @@ struct Walk {
     /// system messages that lead the conversation are its system prompt: a
     /// reminder injected later is history, and must not read as a new prompt.
     system_open: bool,
+    /// Calls whose new result is kept beyond the sample; each is dropped
+    /// once its result is seen.
+    wanted: HashSet<u64>,
+    /// New results kept that answer no call of `wanted`.
+    others: usize,
 }
 
 /// Digest of the tool definitions, or 0 for none, and whether any of them
-/// carries a cache breakpoint. The digest is the same wherever a breakpoint
-/// sits on a definition and however the JSON is laid out.
+/// may carry a cache breakpoint: one was seen, or the scan stopped before the
+/// end, such as at the parser's depth limit inside a schema. The digest is the
+/// same wherever a breakpoint sits on a definition and however the JSON is
+/// laid out.
 fn tools_digest(tools: &str) -> (u64, bool) {
     struct Definitions<'m>(&'m Cell<bool>);
 
@@ -973,7 +1013,9 @@ fn tools_digest(tools: &str) -> (u64, bool) {
     let digest = reader
         .deserialize_seq(Definitions(&marked))
         .unwrap_or_else(|_| {
-            // Not a list: hashed as the text it is.
+            // Not a list, or not read to its end: hashed as the text it is,
+            // and a later definition may still carry a breakpoint.
+            marked.set(true);
             let mut hasher = std::hash::DefaultHasher::new();
             tools.trim().hash(&mut hasher);
             hasher.finish().max(1)
@@ -1077,8 +1119,16 @@ impl Walk {
             return;
         }
         self.features.new_results += 1;
-        if self.features.new_tool_results.len() >= MAX_NEW_RESULTS {
-            return;
+        let call = call.as_deref().map_or(0, |id| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            id.hash(&mut hasher);
+            hasher.finish().max(1)
+        });
+        if !self.wanted.remove(&call) {
+            if self.others >= MAX_NEW_RESULTS {
+                return;
+            }
+            self.others += 1;
         }
         let mut hasher = std::hash::DefaultHasher::new();
         let mut markers = Vec::new();
@@ -1099,11 +1149,7 @@ impl Walk {
             tokens,
             digest: hasher.finish(),
             markers,
-            call: call.as_deref().map_or(0, |id| {
-                let mut hasher = std::hash::DefaultHasher::new();
-                id.hash(&mut hasher);
-                hasher.finish().max(1)
-            }),
+            call,
         });
     }
 
@@ -1468,6 +1514,53 @@ mod tests {
         );
 
         assert_eq!(fold_outcomes(&inbound, &outbound), None);
+    }
+
+    #[test]
+    fn fold_outcomes_pair_every_sampled_result_when_the_forwarded_order_differs() {
+        let calls = MAX_NEW_RESULTS + 1;
+        let mut input = vec![json!({"role": "user", "content": "run them"})];
+        input.extend((0..calls).map(|i| {
+            json!({"type": "function_call", "name": "shell", "call_id": format!("c{i}"), "arguments": "{}"})
+        }));
+        let outputs: Vec<serde_json::Value> = (0..calls)
+            .map(|i| json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i}")}))
+            .collect();
+        let mut moved = outputs.clone();
+        moved.rotate_right(1);
+        let body = |outputs: Vec<serde_json::Value>| {
+            let mut items = input.clone();
+            items.extend(outputs);
+            serde_json::to_vec(&json!({ "input": items })).unwrap()
+        };
+        let dialect = Dialect::OpenAiResponses;
+        let inbound = extract(&body(outputs), dialect).unwrap();
+        let outbound = extract_forwarded(&body(moved), dialect, &inbound).unwrap();
+
+        let outcomes = fold_outcomes(&inbound, &outbound).expect("every sampled call is answered");
+
+        assert_eq!(outcomes.len(), MAX_NEW_RESULTS);
+        assert!(outcomes.iter().all(|fold| fold.kind == FoldKind::Unchanged));
+    }
+
+    #[test]
+    fn a_breakpoint_after_a_tool_schema_past_the_depth_limit_is_counted() {
+        let mut schema = json!({"type": "string"});
+        for _ in 0..140 {
+            schema = json!({"type": "array", "items": schema});
+        }
+        let found = features(
+            json!({
+                "tools": [
+                    {"name": "deep", "input_schema": schema},
+                    {"name": "Bash", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                ],
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            Dialect::AnthropicMessages,
+        );
+
+        assert_eq!((found.breakpoints, found.cache_ttl), (1, CacheTtl::OneHour));
     }
 
     #[test]
@@ -2156,6 +2249,8 @@ mod tests {
             features: TurnFeatures::default(),
             system: None,
             system_open: true,
+            wanted: HashSet::new(),
+            others: 0,
         };
 
         for text in ["", "a", "abcd", &"x".repeat(35), &"line\n".repeat(999)] {

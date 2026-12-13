@@ -48,8 +48,8 @@ use headroom_core::transforms::{
     TextCrusherResult as RustTextCrusherResult,
 };
 use headroom_core::turn_features::{
-    extract as rust_extract_turn_features, fold_outcomes as rust_fold_outcomes,
-    Dialect as RustTurnDialect,
+    extract as rust_extract_turn_features, extract_forwarded as rust_extract_forwarded,
+    fold_outcomes as rust_fold_outcomes, Dialect as RustTurnDialect,
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
@@ -1905,7 +1905,7 @@ fn turn_features<'py>(
             let forwarded = if std::ptr::eq::<[u8]>(&*outbound, &*inbound) {
                 client.clone()
             } else {
-                rust_extract_turn_features(&outbound, dialect)?
+                rust_extract_forwarded(&outbound, dialect, &client)?
             };
             let history = headroom_core::turn_features::history_digests(&outbound);
             Ok::<_, headroom_core::turn_features::TurnFeaturesError>((client, forwarded, history))
