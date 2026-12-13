@@ -1665,6 +1665,9 @@ class TestCallLlmRouting:
             ("anthropic/claude-sonnet-5-5", 16_000),  # same provider's listed model
             # A deployment alias that collides with another provider's model name
             ("azure/chat-latest", 4096),
+            # Listed under a LiteLLM provider subtype of the prefix's provider
+            ("vertex_ai/gemini-2.5-pro", 16_000),
+            ("bedrock/us.anthropic.claude-sonnet-4-6", 16_000),
         ],
     )
     def test_max_tokens_stays_within_the_models_output_limit(self, monkeypatch, model, max_tokens):
@@ -1681,6 +1684,14 @@ class TestCallLlmRouting:
             "claude-sonnet-5-5": {"max_output_tokens": 64_000, "litellm_provider": "anthropic"},
             "gpt-4-turbo": {"max_output_tokens": 4096, "litellm_provider": "openai"},
             "chat-latest": {"max_output_tokens": 16_384, "litellm_provider": "openai"},
+            "gemini-2.5-pro": {
+                "max_output_tokens": 65_535,
+                "litellm_provider": "vertex_ai-language-models",
+            },
+            "us.anthropic.claude-sonnet-4-6": {
+                "max_output_tokens": 64_000,
+                "litellm_provider": "bedrock_converse",
+            },
         }
         monkeypatch.setattr(litellm, "model_cost", table)
         monkeypatch.setattr(litellm, "completion", completion)

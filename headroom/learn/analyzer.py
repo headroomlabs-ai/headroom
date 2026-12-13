@@ -1196,6 +1196,8 @@ def _max_output_tokens(model: str, wanted: int) -> int:
     of them, so it gets the 4096 every model accepted before. ``provider/name``
     borrows the entry for ``name`` only when that entry is the same provider's:
     ``azure/chat-latest`` is a deployment alias, not OpenAI's ``chat-latest``.
+    LiteLLM files some models under a provider subtype (``vertex_ai-language-models``,
+    ``bedrock_converse``); those count as the same provider.
     """
     pin_litellm_cost_map_local()
     import litellm
@@ -1204,7 +1206,8 @@ def _max_output_tokens(model: str, wanted: int) -> int:
     provider, _, bare = model.partition("/")
     if known is None and bare:
         entry = litellm.model_cost.get(bare)
-        if entry and entry.get("litellm_provider") == provider:
+        listed = (entry or {}).get("litellm_provider") or ""
+        if listed == provider or listed.startswith((f"{provider}-", f"{provider}_")):
             known = entry
     cap = (known or {}).get("max_output_tokens")
     limit = cap if isinstance(cap, int) and cap > 0 else _UNLISTED_OUTPUT_LIMIT
