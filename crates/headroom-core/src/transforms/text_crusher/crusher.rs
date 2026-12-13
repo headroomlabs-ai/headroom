@@ -278,10 +278,13 @@ fn is_atx_heading(trimmed: &str) -> bool {
 }
 
 /// If `line` starts a CommonMark list item (`-`, `*`, `+`, `1.` or `1)`
-/// followed by a space or tab), return the content (column, byte offset)
-/// where nested blocks such as indented code fences begin. Tabs expand to
-/// 4-column tab stops, so the column and byte offset can differ.
-fn list_item_content_indent(line: &str) -> Option<(usize, usize)> {
+/// followed by a space or tab), return the content column where nested
+/// blocks such as indented code fences begin, plus the byte offset of the
+/// marker-line content when it can open a fence. Tabs expand to 4-column tab
+/// stops, so the column and byte offset can differ. A blank marker line or
+/// more than four columns of padding counts as one column of padding, as in
+/// CommonMark; the marker line then cannot open a fence.
+fn list_item_content_indent(line: &str) -> Option<(usize, Option<usize>)> {
     let (lead_cols, lead_bytes) = leading_indent(line);
     let rest = &line[lead_bytes..];
     let marker_len = match rest.bytes().next() {
@@ -299,8 +302,12 @@ fn list_item_content_indent(line: &str) -> Option<(usize, usize)> {
     if !after_marker.starts_with([' ', '\t']) {
         return None;
     }
-    let (cols, ws_bytes) = whitespace_from(after_marker, lead_cols + marker_len);
-    Some((cols, lead_bytes + marker_len + ws_bytes))
+    let marker_end = lead_cols + marker_len;
+    let (cols, ws_bytes) = whitespace_from(after_marker, marker_end);
+    if cols - marker_end > 4 || after_marker[ws_bytes..].trim_end_matches('\r').is_empty() {
+        return Some((marker_end + 1, None));
+    }
+    Some((cols, Some(lead_bytes + marker_len + ws_bytes)))
 }
 
 /// If `line` is a valid top-level CommonMark backtick fence opener (at most 3
@@ -325,7 +332,8 @@ fn opening_backtick_fence_len(line: &str) -> Option<usize> {
 
 /// True if `line` is a valid top-level CommonMark closing backtick fence for
 /// an open fence of length `open_len` (at most 3 columns of indentation, at
-/// least `open_len` backticks followed only by whitespace).
+/// least `open_len` backticks followed only by spaces or tabs, plus the `\r`
+/// of a CRLF line ending).
 fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
     let (lead_cols, lead_bytes) = leading_indent(line);
     if lead_cols > 3 {
@@ -333,7 +341,11 @@ fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
     }
     let rest = &line[lead_bytes..];
     let ticks = rest.bytes().take_while(|&b| b == b'`').count();
-    ticks >= open_len && rest[ticks..].trim().is_empty()
+    ticks >= open_len
+        && rest[ticks..]
+            .trim_end_matches('\r')
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
 }
 
 /// True if a backtick or tilde fence may open inside a list item: on the
@@ -341,23 +353,27 @@ fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
 /// Deliberately conservative; a false positive only skips compression.
 fn has_fence_in_list_item(text: &str) -> bool {
     let is_fence = |s: &str| s.starts_with("```") || s.starts_with("~~~");
-    let mut list_indent = 0;
+    // Content columns of the open list items, outermost first.
+    let mut open_items: Vec<usize> = Vec::new();
     for line in text.split('\n') {
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
             continue;
         }
+        // A line indented less than an item's content column ends that item
+        // (and its children) but leaves enclosing items open.
+        let indent = leading_indent(line).0;
+        while open_items.last().is_some_and(|&col| indent < col) {
+            open_items.pop();
+        }
         if let Some((content_col, content_byte)) = list_item_content_indent(line) {
-            list_indent = content_col;
-            if is_fence(&line[content_byte..]) {
+            open_items.push(content_col);
+            if content_byte.is_some_and(|b| is_fence(&line[b..])) {
                 return true;
             }
             continue;
         }
-        if leading_indent(line).0 < list_indent {
-            list_indent = 0;
-        }
-        if list_indent > 0 && is_fence(trimmed) {
+        if !open_items.is_empty() && is_fence(trimmed) {
             return true;
         }
     }
@@ -1063,6 +1079,12 @@ Final sentence summarizing throughput and safety guarantees.\n";
         "1. First example\n   ```sh\n   echo one\n   ```\n2. Second example\n   ```sh\n   echo two\n   ```\n3. Third example\n   ```sh\n   echo three\n   ```\n\n  ```sh\n  standalone_a\n  ```\n\n  ```sh\n  standalone_b\n  ```\n\n  ```sh\n  standalone_c\n  ```",
         // Devin: list fence open at EOF with trailing blank lines.
         "- Example\n  ```sh\n  echo shell_example\n\n\n",
+        // Dedenting from a tab-delimited child keeps the parent item open.
+        "100. Parent\n     -\tChild\n\n     ```sh\n     echo example\n     ```",
+        // Padding wider than four columns, or a blank marker line, counts as
+        // one column, so the content column is 5.
+        "100. \t\tprintf hello\n\n     ```sh\n     echo example\n     ```",
+        "100. \t\n     ```sh\n     echo example\n     ```",
     ];
 
     /// Top-level fence inputs that are still compressed segment by segment.
@@ -1093,6 +1115,22 @@ Final sentence summarizing throughput and safety guarantees.\n";
         assert!(!has_fence_in_list_item(
             "1. First step.\n2. Second step.\n\n```sh\necho hi\n```"
         ));
+    }
+
+    #[test]
+    fn closer_suffix_is_markdown_whitespace_only() {
+        // U+00A0 after the backticks is not Markdown whitespace, so that line
+        // is code and the block ends at the real closer.
+        let block = "```\nfirst line\n```\u{a0}\nsecond line\n```";
+        assert_eq!(
+            split_segments_ascii(&format!("{block}\nFollowing paragraph.")),
+            vec![block, "Following paragraph."]
+        );
+        let crlf = "```\r\ncode \r\n``` \t\r";
+        assert_eq!(
+            split_segments_ascii(&format!("{crlf}\nAfter.\r")),
+            vec![crlf, "After."]
+        );
     }
 
     #[test]
