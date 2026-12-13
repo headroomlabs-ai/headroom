@@ -68,6 +68,9 @@ dependencies = [
     "litellm>=1.96.2,<2.0",
     "click>=8.5.0",               # CLI framework; PYSEC-2026-2132 fix (command injection in click.edit())
     "rich>=13.0.0",               # Rich terminal output
+    # CommonMark block parser for `headroom learn` managed-block boundaries. Already
+    # installed through rich, whose own floor is the same (rich 15 metadata).
+    "markdown-it-py>=2.2.0",
     # >=1.45.2: CVE-2026-114603 tracestate parsing; CVE-2026-126360 traceparent ReDoS.
     # <1.46: 1.46.0 (2026-12-04) changed get_logger(), and fastapi 0.165.1's own
     # telemetry still calls it the old way, so the proxy answered every request,
@@ -107,9 +110,6 @@ dependencies = [
 proxy = [
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0,<1.0",
-    # LiteLLM provider backends (e.g. openrouter) expect orjson at runtime but
-    # litellm only declares it under its own [proxy] extra (GH #2056).
-    "orjson>=3.9.14; platform_python_implementation != 'PyPy'",
     "httpx[http2]>=0.24.0",
     "openai>=2.14.0",             # OpenAI API format support
     # SDK 2 constructor-callback API (GH #2658). 2.2.0 fixes CVE-2026-59951

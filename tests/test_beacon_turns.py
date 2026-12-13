@@ -721,3 +721,56 @@ def test_a_long_stream_completing_last_after_a_dropped_capture_is_not_an_early_e
 
     assert sum(stats.gap_ratio[1]) == 2, "A's and C's misses are still counted"
     assert stats.gap_ratio[2] == [0] * 6, "but neither as early"
+
+
+@pytest.mark.parametrize("a_completes", [10_020.0, 10_400.0])
+def test_a_long_stream_completing_last_does_not_restore_the_history_a_newer_turn_extended(
+    a_completes,
+):
+    """A refreshes the cache at 10010 with history (11, 22); B refreshes it at
+    10310 carrying A's history and more. C at 10420 starts with A's history
+    but not B's, which rewrote what B left: whether A completes before or after
+    B, C is a rewritten history and not an early eviction."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    a = _fold(
+        a_completes,
+        {"total_latency_ms": (a_completes - 10_000.0) * 1000, "ttfb_ms": 10_000.0},
+        history=(11, 22),
+        **same,
+    )
+    b = _fold(
+        10_320.0,
+        {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0},
+        history=(11, 22, 33, 44),
+        **same,
+    )
+    # Folded in completion order.
+    stats = _sequence(*([a, b] if a_completes < 10_320.0 else [b, a]))
+    rewritten = T.COLD_EVENTS.index("history_rewritten")
+    before = (stats.cold[rewritten], list(stats.gap_ratio[2]))
+    _fold(10_420.0, history=(11, 22, 55, 66, 77, 88), **same)(stats)
+
+    assert stats.cold[rewritten] == before[0] + 1, "C rewrote B's history"
+    assert stats.gap_ratio[2] == before[1], "so its miss is not an early eviction"
+
+
+def test_a_long_stream_completing_last_keeps_a_branch_no_newer_turn_extended():
+    """A sibling sharing the key completes after a newer turn of another
+    branch: its history is still one the next turn may continue."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    stats = _sequence(
+        _fold(
+            10_320.0,
+            {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0},
+            history=(11, 22, 33, 44),
+            **same,
+        ),
+        _fold(
+            10_400.0, {"total_latency_ms": 400_000.0, "ttfb_ms": 10_000.0}, history=(11, 99), **same
+        ),
+    )
+    rewritten = T.COLD_EVENTS.index("history_rewritten")
+    before = stats.cold[rewritten]
+    _fold(10_420.0, history=(11, 99, 55, 66), **same)(stats)
+
+    assert stats.cold[rewritten] == before, "C continues the sibling's history"
