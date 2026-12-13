@@ -1042,6 +1042,23 @@ def _compact_openai_responses_tools(
     return compact_tools(payload)
 
 
+def _responses_input_ends_in_user_prompt(items: Any) -> bool:
+    """False when a list ``input`` has no current user prompt to recall for.
+
+    A string input is the prompt. A list whose last conversational item is not
+    a user item (a tool result, say) continues a turn the provider has already
+    cached, so no lookup. Trailing Codex ``additional_tools`` declarations are
+    metadata, not conversation, and are skipped.
+    """
+    if not isinstance(items, list):
+        return True
+    for item in reversed(items):
+        if isinstance(item, dict) and item.get("type") == "additional_tools":
+            continue
+        return isinstance(item, dict) and item.get("role") == "user"
+    return False
+
+
 def _codex_additional_tools_lift_enabled() -> bool:
     from headroom.proxy import runtime_env
 
@@ -6903,7 +6920,9 @@ class OpenAIHandlerMixin:
         # (FUTURE: move context injection to post-compression for
         # uniform "memory text rides uncompressed across all
         # handlers" semantics — separate PR with cache-stability tests).
-        from headroom.proxy.gateway_responses import build_view as build_responses_view
+        from headroom.proxy.gateway_responses import (
+            build_recall_messages as build_responses_recall_messages,
+        )
         from headroom.proxy.helpers import get_memory_injection_mode
         from headroom.proxy.memory_decision import MemoryDecision
         from headroom.proxy.memory_query import MemoryQuery
@@ -6918,9 +6937,6 @@ class OpenAIHandlerMixin:
         if not codex_project_features_allowed:
             tags["memory_skip_reason"] = "project_unresolved"
         if responses_memory_decision.inject:
-            # `messages` holds a string input only; list input (Codex) carries the
-            # turn as items, so the memory query reads it through the chat view.
-            memory_messages = build_responses_view(body).messages
             try:
                 # Memory context now routes exclusively to the live-zone tail
                 # (latest non-frozen user item). Instructions are part of the
@@ -6932,6 +6948,7 @@ class OpenAIHandlerMixin:
                     from headroom.proxy.helpers import log_memory_injection
 
                     tags["memory_skip_reason"] = "cache_mode"
+                    memory_messages = build_responses_recall_messages(body)
                     log_memory_injection(
                         request_id=request_id,
                         session_id=None,
@@ -6942,12 +6959,7 @@ class OpenAIHandlerMixin:
                     )
                 elif (
                     self.memory_handler.config.inject_context
-                    and isinstance(body.get("input"), list)
-                    and not (
-                        body["input"]
-                        and isinstance(body["input"][-1], dict)
-                        and body["input"][-1].get("role") == "user"
-                    )
+                    and not _responses_input_ends_in_user_prompt(body.get("input"))
                 ):
                     # Live-zone tail only, as on Chat Completions (#4680): when
                     # the input ends with a function call and its output, the
@@ -6964,6 +6976,9 @@ class OpenAIHandlerMixin:
                         query=None,
                     )
                 elif self.memory_handler.config.inject_context:
+                    # List input (Codex) carries the turn as items; the query
+                    # reads whole items, built only once a lookup is due.
+                    memory_messages = build_responses_recall_messages(body)
                     try:
                         memory_context = await asyncio.wait_for(
                             self.memory_handler.search_and_format_context(
@@ -8887,7 +8902,9 @@ class OpenAIHandlerMixin:
                 or getattr(self.config, "memory_project_root_override", "")
                 or None
             )
-            from headroom.proxy.gateway_responses import build_view as build_responses_view
+            from headroom.proxy.gateway_responses import (
+                build_recall_messages as build_responses_recall_messages,
+            )
             from headroom.proxy.helpers import (
                 append_text_to_latest_user_input_item,
                 get_memory_injection_mode,
@@ -9053,7 +9070,7 @@ class OpenAIHandlerMixin:
                         from headroom.utils import extract_user_query
 
                         ws_tags["memory_skip_reason"] = "cache_mode"
-                        ws_msgs = build_responses_view(ws_response_body).messages
+                        ws_msgs = build_responses_recall_messages(ws_response_body)
                         log_memory_injection(
                             request_id=request_id,
                             session_id=session_id,
@@ -9064,12 +9081,7 @@ class OpenAIHandlerMixin:
                         )
                     elif (
                         self.memory_handler.config.inject_context
-                        and isinstance(ws_response_body.get("input"), list)
-                        and not (
-                            ws_response_body["input"]
-                            and isinstance(ws_response_body["input"][-1], dict)
-                            and ws_response_body["input"][-1].get("role") == "user"
-                        )
+                        and not _responses_input_ends_in_user_prompt(ws_response_body.get("input"))
                     ):
                         # Live-zone tail only, as on the HTTP path (#4704): a
                         # frame ending in a function call output has no current
@@ -9082,7 +9094,7 @@ class OpenAIHandlerMixin:
                             query=None,
                         )
                     elif self.memory_handler.config.inject_context:
-                        ws_msgs = build_responses_view(ws_response_body).messages
+                        ws_msgs = build_responses_recall_messages(ws_response_body)
                         try:
                             async with stage_timer.measure("memory_context"):
                                 memory_context = await asyncio.wait_for(

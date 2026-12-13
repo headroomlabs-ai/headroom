@@ -546,6 +546,63 @@ async def test_memory_lookup_skips_list_frame_ending_in_tool_output():
     assert "list the files" not in memory.queries
 
 
+def _items_frame(items: list[dict]) -> str:
+    return json.dumps({"type": "response.create", "response": {"input": items}})
+
+
+def _user_item(*texts: str) -> dict:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text} for text in texts],
+    }
+
+
+@pytest.mark.asyncio
+async def test_memory_lookup_reaches_user_item_before_additional_tools():
+    first, _later = _issue_2059_turns()
+    tools_item = {"type": "additional_tools", "tools": []}
+    frame = _items_frame([_user_item("opening prompt"), tools_item])
+    memory = _MemoryHandler()
+
+    upstream = await _run_ws_frames([first, frame], memory)
+
+    forwarded = json.loads(upstream.sent[1])["response"]["input"]
+    assert memory.queries[-1] == "opening prompt"
+    assert forwarded[0]["content"][0]["text"] == "opening prompt\n\ncurrent memory: opening prompt"
+    assert forwarded[1] == tools_item
+
+
+@pytest.mark.asyncio
+async def test_memory_lookup_skips_tool_output_followed_by_additional_tools():
+    first, _later = _issue_2059_turns()
+    items = [
+        _user_item("list the files"),
+        {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "a.py"},
+        {"type": "additional_tools", "tools": []},
+    ]
+    memory = _MemoryHandler()
+
+    upstream = await _run_ws_frames([first, _items_frame(items)], memory)
+
+    assert json.loads(upstream.sent[1])["response"]["input"] == items
+    assert "list the files" not in memory.queries
+
+
+@pytest.mark.asyncio
+async def test_memory_lookup_queries_with_every_block_of_a_multipart_prompt():
+    first, _later = _issue_2059_turns()
+    frame = _items_frame(
+        [_user_item("Which test checks the retry policy?", "Context: payments service")]
+    )
+    memory = _MemoryHandler()
+
+    await _run_ws_frames([first, frame], memory)
+
+    assert memory.queries[-1] == "Which test checks the retry policy?\nContext: payments service"
+
+
 @pytest.mark.asyncio
 async def test_later_frame_compression_receives_memory_prepared_input():
     first, later = _issue_2059_turns()
