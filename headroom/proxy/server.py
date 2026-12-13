@@ -155,6 +155,7 @@ from headroom.proxy.helpers import (
     MAX_COMPRESSION_CACHE_SESSIONS,
     RETRYABLE_OVERLOAD_STATUSES,
     RequestWriteTrace,
+    _path_for_log,
     _setup_file_logging,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
@@ -2974,7 +2975,7 @@ class HeadroomProxy(
                 logger.warning(
                     "[%s] rejecting guarded upstream %s that no longer passes the guard",
                     request_id or "-",
-                    path_for_log or url,
+                    _path_for_log(path_for_log or url),
                 )
                 raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
             # Resolved per attempt: a watchdog expiry may have swapped the

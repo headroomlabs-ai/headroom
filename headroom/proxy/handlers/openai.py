@@ -5725,11 +5725,9 @@ class OpenAIHandlerMixin:
                 "(stream:false upstream, resynthesized as chat.completion.chunk)"
             )
 
-        if custom_upstream_base_url is not None and not await refresh_lapsed_upstream_pin_async(
-            custom_upstream_base_url
-        ):
+        if not await refresh_lapsed_upstream_pin_async(url):
             logger.warning(
-                "[%s] rejecting x-headroom-base-url that no longer passes the guard", request_id
+                "[%s] rejecting guarded upstream that no longer passes the guard", request_id
             )
             raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
 
@@ -7410,11 +7408,9 @@ class OpenAIHandlerMixin:
                     describe_exception(exc),
                 )
 
-        if custom_upstream_base_url is not None and not await refresh_lapsed_upstream_pin_async(
-            custom_upstream_base_url
-        ):
+        if not await refresh_lapsed_upstream_pin_async(url):
             logger.warning(
-                "[%s] rejecting x-headroom-base-url that no longer passes the guard", request_id
+                "[%s] rejecting guarded upstream that no longer passes the guard", request_id
             )
             raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
 

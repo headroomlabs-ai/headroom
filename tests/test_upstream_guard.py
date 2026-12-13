@@ -2523,3 +2523,197 @@ async def test_openai_responses_and_passthrough_refresh_expired_pin_and_reject_r
             )
         assert pt_refused.value.status_code == 400
         assert dialled.targets == ["20.10.10.10"]
+
+
+async def test_gemini_generate_content_and_count_tokens_preserve_400_on_lapsed_pin_refusal(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """Gemini generateContent (sync + stream) and countTokens must surface HTTP 400, never 502."""
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+    from headroom.proxy.upstream_pinning import install_upstream_pinning
+    from tests.test_openai_codex_routing import _DummyTokenizer
+
+    monkeypatch.setattr("headroom.tokenizers.get_tokenizer", lambda model: _DummyTokenizer())
+    _answers(
+        monkeypatch,
+        "gw.example",
+        ["20.10.10.10", "127.0.0.1", "20.10.10.10", "127.0.0.1", "20.10.10.10", "127.0.0.1"],
+    )
+    dialled = _KeepAliveBackend()
+    proxy = HeadroomProxy(
+        ProxyConfig(
+            host="127.0.0.1",
+            port=_free_port(),
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+        )
+    )
+
+    payload = b'{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
+
+    def _gemini_req(path: str, query: bytes = b"") -> Request:
+        async def _receive() -> dict[str, object]:
+            return {"type": "http.request", "body": payload, "more_body": False}
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": query,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        return Request(scope, _receive)
+
+    async with install_upstream_pinning(httpx.AsyncClient()) as client:
+        client._transport._pool._network_backend._inner = dialled  # type: ignore[attr-defined]
+        proxy.http_client = client
+
+        # 1. Non-streaming generateContent: lapsed pin fails revalidation -> HTTP 400 (not 502)
+        upstream_guard.clear_validated_addresses()
+        assert await is_safe_upstream_url_async("http://gw.example") is True
+        clock.offset += upstream_guard._PIN_TTL_SECONDS + 1.0
+        with pytest.raises(HTTPException) as sync_refused:
+            await proxy.handle_gemini_generate_content(
+                _gemini_req("/v1beta/models/gemini-2.5-flash:generateContent"),
+                "gemini-2.5-flash",
+                upstream_base_url="http://gw.example",
+            )
+        assert sync_refused.value.status_code == 400
+
+        # 2. Streaming streamGenerateContent: lapsed pin fails revalidation -> HTTP 400 (not 502)
+        upstream_guard.clear_validated_addresses()
+        assert await is_safe_upstream_url_async("http://gw.example") is True
+        clock.offset += upstream_guard._PIN_TTL_SECONDS + 1.0
+        with pytest.raises(HTTPException) as stream_refused:
+            await proxy.handle_gemini_stream_generate_content(
+                _gemini_req("/v1beta/models/gemini-2.5-flash:streamGenerateContent", b"alt=sse"),
+                "gemini-2.5-flash",
+                upstream_base_url="http://gw.example",
+            )
+        assert stream_refused.value.status_code == 400
+
+        # 3. countTokens: lapsed pin fails revalidation -> HTTP 400 (not 502)
+        upstream_guard.clear_validated_addresses()
+        assert await is_safe_upstream_url_async("http://gw.example") is True
+        clock.offset += upstream_guard._PIN_TTL_SECONDS + 1.0
+        with pytest.raises(HTTPException) as count_refused:
+            await proxy.handle_gemini_count_tokens(
+                _gemini_req("/v1beta/models/gemini-2.5-flash:countTokens"),
+                "gemini-2.5-flash",
+                upstream_base_url="http://gw.example",
+            )
+        assert count_refused.value.status_code == 400
+
+        assert dialled.targets == []
+
+
+async def test_retry_request_pin_refusal_redacts_query_credentials_in_logs(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Pin refusal warnings must strip query credentials (e.g. Gemini ?key=...) from logged URLs."""
+    import logging
+
+    from fastapi import HTTPException
+
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig
+    from headroom.proxy.upstream_guard import is_safe_upstream_url_async
+
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", "127.0.0.1"])
+    proxy = HeadroomProxy(
+        ProxyConfig(
+            host="127.0.0.1",
+            port=_free_port(),
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+        )
+    )
+    secret_key = "AIzaSuperSecretTestKey999"
+    url_with_key = (
+        f"http://gw.example/v1beta/models/gemini-2.5-flash:generateContent?key={secret_key}"
+    )
+
+    upstream_guard.clear_validated_addresses()
+    assert await is_safe_upstream_url_async(url_with_key) is True
+    clock.offset += upstream_guard._PIN_TTL_SECONDS + 1.0
+
+    with caplog.at_level(logging.WARNING, logger="headroom.proxy"):
+        with pytest.raises(HTTPException) as refused:
+            await proxy._retry_request("POST", url_with_key, {}, {"contents": []})
+
+    assert refused.value.status_code == 400
+    assert secret_key not in caplog.text
+    assert "http://gw.example/v1beta/models/gemini-2.5-flash:generateContent" in caplog.text
+
+
+async def test_chatgpt_responses_ignores_expired_unused_custom_gateway_override(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    """ChatGPT-authenticated Responses requests must not 400 on an expired unused custom gateway."""
+    from starlette.requests import Request
+
+    from headroom.proxy import upstream_guard
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig
+    from headroom.proxy.upstream_pinning import install_upstream_pinning
+    from tests.test_openai_codex_routing import _DummyTokenizer
+
+    monkeypatch.setattr("headroom.tokenizers.get_tokenizer", lambda model: _DummyTokenizer())
+    # Entry check sees public IP for gw.example; later re-check sees internal IP.
+    _answers(monkeypatch, "gw.example", ["20.10.10.10", "127.0.0.1"])
+    dialled = _KeepAliveBackend()
+    proxy = HeadroomProxy(
+        ProxyConfig(
+            host="127.0.0.1",
+            port=_free_port(),
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+        )
+    )
+
+    payload = b'{"model":"gpt-5","input":"hello","store":false}'
+
+    async def _receive() -> dict[str, object]:
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "query_string": b"",
+            "headers": [
+                (b"authorization", b"Bearer chatgpt-token"),
+                (b"chatgpt-account-id", b"acct-test"),
+                (b"content-type", b"application/json"),
+                (b"x-headroom-base-url", b"http://gw.example/v1"),
+            ],
+        },
+        _receive,
+    )
+
+    # Expire the unused custom gateway pin during pre-send processing (before dispatch).
+    orig_count = proxy._count_tokens_offloaded
+
+    async def _slow_count(*args: object, **kwargs: object) -> object:
+        result = await orig_count(*args, **kwargs)  # type: ignore[arg-type]
+        clock.offset += upstream_guard._PIN_TTL_SECONDS + 1.0
+        return result
+
+    monkeypatch.setattr(proxy, "_count_tokens_offloaded", _slow_count)
+
+    async with install_upstream_pinning(httpx.AsyncClient()) as client:
+        client._transport._pool._network_backend._inner = dialled  # type: ignore[attr-defined]
+        proxy.http_client = client
+        upstream_guard.clear_validated_addresses()
+
+        resp = await proxy.handle_openai_responses(req)
+        assert resp.status_code == 200
+        assert dialled.targets == ["chatgpt.com"]
