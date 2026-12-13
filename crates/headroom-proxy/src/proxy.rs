@@ -54,6 +54,11 @@ use headroom_core::compression_policy::CompressionPolicy;
 pub struct AppState {
     pub config: Arc<Config>,
     pub client: reqwest::Client,
+    /// Same settings as `client`, but never through an outbound proxy
+    /// (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, system settings). Every
+    /// request carrying the front relay proof goes through it, so the
+    /// proof reaches the configured Python upstream directly or not at all.
+    pub relay_client: reqwest::Client,
     /// PR-D1: AWS credentials source (the `aws-config` default chain,
     /// asked again before the cached credentials expire; see
     /// `bedrock::credentials`). `None` when the proxy boots
@@ -104,6 +109,30 @@ pub struct AppState {
 /// overhead).
 const DRIFT_DETECTOR_CAPACITY: usize = 1000;
 
+/// The upstream HTTP client. `direct` turns off every outbound proxy,
+/// environment and system alike; the generic client keeps honoring them.
+fn upstream_client(config: &Config, direct: bool) -> Result<reqwest::Client, ProxyError> {
+    let mut builder = reqwest::Client::builder();
+    // Corporate roots handed over as PEM files, added on top of the
+    // bundled + OS roots (see `crate::tls`).
+    for cert in crate::tls::extra_root_certificates() {
+        builder = builder.add_root_certificate(cert);
+    }
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .connect_timeout(config.upstream_connect_timeout)
+        .timeout(config.upstream_timeout)
+        // Don't auto-follow redirects: pass them through verbatim.
+        .redirect(reqwest::redirect::Policy::none())
+        // Pool needs to be allowed to be idle for long-lived streams.
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        // Both HTTP/1.1 and HTTP/2 negotiated via ALPN.
+        .build()
+        .map_err(ProxyError::Upstream)
+}
+
 impl AppState {
     pub fn new(config: Config) -> Result<Self, ProxyError> {
         // Two rustls crypto providers are linked into this binary (ring via
@@ -112,22 +141,8 @@ impl AppState {
         // dependency — would panic without one. Pin it before the first TLS
         // client is built. Idempotent; see `crate::tls`.
         crate::tls::install_process_crypto_provider();
-        let mut builder = reqwest::Client::builder();
-        // Corporate roots handed over as PEM files, added on top of the
-        // bundled + OS roots (see `crate::tls`).
-        for cert in crate::tls::extra_root_certificates() {
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder
-            .connect_timeout(config.upstream_connect_timeout)
-            .timeout(config.upstream_timeout)
-            // Don't auto-follow redirects: pass them through verbatim.
-            .redirect(reqwest::redirect::Policy::none())
-            // Pool needs to be allowed to be idle for long-lived streams.
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            // Both HTTP/1.1 and HTTP/2 negotiated via ALPN.
-            .build()
-            .map_err(ProxyError::Upstream)?;
+        let client = upstream_client(&config, false)?;
+        let relay_client = upstream_client(&config, true)?;
 
         // PR-D4: lazy ADC token source. Provider resolution is
         // deferred to first `bearer()` call so proxy startup stays
@@ -148,6 +163,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             client,
+            relay_client,
             bedrock_credentials: None,
             drift_state: DriftState::new(DRIFT_DETECTOR_CAPACITY),
             beta_sticky: cache_stabilization::beta_sticky::BetaStickyState::new(
@@ -687,6 +703,14 @@ pub(crate) async fn forward_http(
         &state.config.upstream,
         state.config.python_upstream,
     );
+    // The proof only ever travels straight to the configured upstream: an
+    // outbound proxy from the environment would be one more party holding it.
+    let upstream_client = if outgoing_headers.contains_key(crate::inbound_auth::RELAY_PROOF_HEADER)
+    {
+        &state.relay_client
+    } else {
+        &state.client
+    };
 
     // ─── COMPRESSION GATE ──────────────────────────────────────────────
     //
@@ -1177,8 +1201,7 @@ pub(crate) async fn forward_http(
         // sets its own Content-Length from the body bytes — the
         // existing `build_forward_request_headers` already strips
         // the client-supplied Content-Length for us.
-        match state
-            .client
+        match upstream_client
             .request(reqwest_method, upstream_url.clone())
             .headers(outgoing_headers)
             .body(body_to_send)
@@ -1198,8 +1221,7 @@ pub(crate) async fn forward_http(
         let body_stream =
             TryStreamExt::map_err(req.into_body().into_data_stream(), std::io::Error::other);
         let reqwest_body = reqwest::Body::wrap_stream(body_stream);
-        match state
-            .client
+        match upstream_client
             .request(reqwest_method, upstream_url.clone())
             .headers(outgoing_headers)
             .body(reqwest_body)

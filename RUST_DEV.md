@@ -128,8 +128,10 @@ Python proxy trusts loopback callers (no token needed, and access to
   `X-Headroom-Proxy-Token: <token>` or `Authorization: Bearer <token>`,
   or gets `401 {"error":"unauthorized"}`. Loopback peers that name this
   proxy by a loopback `Host` (`127.0.0.1`, `[::1]`, `localhost`) are
-  exempt, as in the Python proxy; so is a loopback peer that sends no
-  `Host` at all (a raw HTTP/1.0 client; browsers always send one). The token is removed from the request
+  exempt, as in the Python proxy; so is a loopback peer making an HTTP/1.0
+  request with no `Host` at all (a raw client; browsers always send one).
+  An HTTP/1.1 request without `Host`, or one whose `Host` is present but
+  not readable text, is not exempt. The token is removed from the request
   before it is forwarded (`Authorization` only when it carries the token).
 - A loopback peer under any other `Host` (a hosts-file alias, a same-host
   reverse proxy that keeps the public `Host`, or a browser page whose
@@ -148,7 +150,10 @@ Python proxy trusts loopback callers (no token needed, and access to
   non-local callers: a verifying Python proxy refuses what the front
   relays for them otherwise (`403`). The front drops any
   `X-Headroom-Front-Proof` a client sends, and never sends one without
-  `--python-upstream`.
+  `--python-upstream`. A request carrying the proof is sent
+  directly to `--upstream`, never through an outbound proxy from the
+  environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`); every other
+  request still honors those settings.
 - A caller that is not local here (a non-loopback peer, or a loopback
   peer whose `Host` is not a loopback name) is never forwarded over HTTP with a
   `Host` that may name loopback (including scoped IPv6 such as
