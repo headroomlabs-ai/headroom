@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderValue, Request, StatusCode, Version};
 use headroom_proxy::inbound_auth::{ProxyToken, FRONT_REMOTE_HEADER, RELAY_PROOF_HEADER};
 use headroom_proxy::{build_app, AppState, Config};
 use tower::util::ServiceExt;
@@ -374,6 +374,7 @@ async fn loopback_peer_without_a_host_is_relayed_as_local() {
     let app = build_app(AppState::new(config).unwrap());
     let mut req = Request::builder()
         .method("GET")
+        .version(Version::HTTP_10)
         .uri("/v1/models")
         .body(Body::empty())
         .unwrap();
@@ -384,6 +385,70 @@ async fn loopback_peer_without_a_host_is_relayed_as_local() {
     let host = seen[0].headers.get("host").unwrap().to_str().unwrap();
     assert!(is_loopback_name(host), "{host}");
     assert!(seen[0].headers.get(RELAY_PROOF_HEADER).is_none());
+}
+
+/// Status a loopback peer gets for a request with `version` and, when
+/// given, these raw `Host` bytes (none otherwise), and whether the
+/// upstream was contacted.
+async fn loopback_request_with_host(
+    token: Option<&str>,
+    version: Version,
+    host: Option<&[u8]>,
+) -> (StatusCode, bool) {
+    let up = upstream().await;
+    let mut config = Config::for_test(up.uri().parse().unwrap());
+    config.proxy_token = token.and_then(ProxyToken::new);
+    let app = build_app(AppState::new(config).unwrap());
+    let mut builder = Request::builder()
+        .method("GET")
+        .version(version)
+        .uri("/v1/models");
+    if let Some(host) = host {
+        builder = builder.header("host", HeaderValue::from_bytes(host).unwrap());
+    }
+    let mut req = builder.body(Body::empty()).unwrap();
+    let peer: SocketAddr = LOCAL.parse().unwrap();
+    req.extensions_mut().insert(ConnectInfo(peer));
+    let status = app.oneshot(req).await.unwrap().status();
+    (status, !up.received_requests().await.unwrap().is_empty())
+}
+
+#[tokio::test]
+async fn loopback_peer_with_an_unreadable_host_is_not_local() {
+    // A Host that is present but not visible ASCII is not a missing one:
+    // it must not take the hostless exception, on either HTTP version.
+    for version in [Version::HTTP_10, Version::HTTP_11] {
+        for host in [&b"\xff"[..], &b"127.0.0.1:8787\xff"[..]] {
+            assert_eq!(
+                loopback_request_with_host(Some(TOKEN), version, Some(host)).await,
+                (StatusCode::UNAUTHORIZED, false),
+                "{version:?} {host:?}"
+            );
+            assert_eq!(
+                loopback_request_with_host(None, version, Some(host)).await,
+                (StatusCode::FORBIDDEN, false),
+                "{version:?} {host:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn loopback_peer_without_a_host_on_http_1_1_is_not_local() {
+    // HTTP/1.1 requires Host; only a genuinely hostless HTTP/1.0 request is
+    // the raw local client the exception is for.
+    assert_eq!(
+        loopback_request_with_host(Some(TOKEN), Version::HTTP_11, None).await,
+        (StatusCode::UNAUTHORIZED, false)
+    );
+    assert_eq!(
+        loopback_request_with_host(None, Version::HTTP_11, None).await,
+        (StatusCode::FORBIDDEN, false)
+    );
+    assert_eq!(
+        loopback_request_with_host(Some(TOKEN), Version::HTTP_10, None).await,
+        (StatusCode::OK, true)
+    );
 }
 
 #[tokio::test]

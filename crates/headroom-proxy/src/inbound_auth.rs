@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -334,15 +334,21 @@ pub async fn inbound_gate(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let loopback_peer = peer.as_ref().is_some_and(is_loopback);
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| req.uri().authority().map(|a| a.as_str()));
-    // A browser always sends a Host, so a loopback peer without one (a raw
-    // HTTP/1.0 client on this machine) is not the rebound-page shape: it is
-    // local, like a loopback Host.
-    let local = loopback_peer && (host.is_none() || is_loopback_host_header(host));
+    let host_header = req.headers().get(header::HOST);
+    let authority = req.uri().authority().map(|a| a.as_str());
+    // A present but unreadable Host is no Host to trust: it never falls
+    // back to the target's authority, and is not the hostless case below.
+    let host = match host_header {
+        Some(h) => h.to_str().ok(),
+        None => authority,
+    };
+    // A browser always sends a Host, so a loopback peer making a genuinely
+    // hostless HTTP/1.0 request (a raw client on this machine) is not the
+    // rebound-page shape: it is local, like a loopback Host. HTTP/1.1
+    // requires a Host, so its absence there earns nothing.
+    let hostless =
+        req.version() == Version::HTTP_10 && host_header.is_none() && authority.is_none();
+    let local = loopback_peer && (hostless || is_loopback_host_header(host));
     let mut authenticated = false;
     if let Some(token) = &token {
         // Answered here and empty, never relayed upstream without a
