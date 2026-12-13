@@ -2228,7 +2228,12 @@ def content_cache_key(
 # replaying it. "code-never-kompress": before #4214, code could reach Kompress
 # and lose keywords; a cache made then must not be served after the fix.
 # "whole-clocks": the search fold stopped cutting a clock behind a prefix in two.
-_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks"
+# "csv-schema-v2": SmartCrusher's csv-schema renders gained `__order:` bucket
+# lines, `table` columns and key-order-preserving columns; older renders of
+# the same input differ and some no longer decode.
+# "split-beats-fold": a relevance split ships only when it has fewer tokens
+# than the lossless fold; a split cached before that may be the weaker one.
+_ROUTING_POLICY_REVISION = "code-never-kompress,whole-clocks,csv-schema-v2,split-beats-fold"
 
 
 def _config_namespace(config: Any) -> str:
@@ -2646,7 +2651,42 @@ class CompressionStrategy(Enum):
     TABULAR = "tabular"
     CONFIG = "config"
     MIXED = "mixed"
+    # A byte/data-lossless fold was the only thing that ran (see
+    # ``ContentRouter._lossless_first``); ``strategy_chain`` names the fold.
+    LOSSLESS = "lossless"
     PASSTHROUGH = "passthrough"
+
+
+# Strategies whose format-native lossless fold shares their name
+# (``lossless_<value>``); see ``ContentRouter._lossless_first``.
+_FOLD_NATIVE_STRATEGIES = frozenset(
+    {
+        CompressionStrategy.SEARCH,
+        CompressionStrategy.LOG,
+        CompressionStrategy.DIFF,
+        CompressionStrategy.CONFIG,
+    }
+)
+
+
+def _executed_strategy(requested: CompressionStrategy, chain: list[str]) -> CompressionStrategy:
+    """Name the strategy that actually ran, given the executed ``chain``.
+
+    ``requested`` is what content detection picked. The dispatch can return
+    before that compressor is ever reached (JSON minify, a lossless fold, the
+    lossless-mode passthrough), and metrics, the result cache and logs must not
+    credit a compressor that did not run (#5158). SEARCH/LOG/DIFF/CONFIG keep
+    their name for their own fold, which is that strategy's first stage.
+    """
+    if chain == [CompressionStrategy.JSON_MINIFIER.value]:
+        return CompressionStrategy.JSON_MINIFIER
+    if chain == [CompressionStrategy.PASSTHROUGH.value]:
+        return CompressionStrategy.PASSTHROUGH
+    if chain and all(step.startswith("lossless_") for step in chain):
+        if requested in _FOLD_NATIVE_STRATEGIES and chain == [f"lossless_{requested.value}"]:
+            return requested
+        return CompressionStrategy.LOSSLESS
+    return requested
 
 
 @dataclass
@@ -2860,6 +2900,24 @@ def _is_small_shell_result(tool_name: Any, text: Any, bash_tool_names: frozenset
         return False
     name = str(tool_name or "").lower()
     return name in bash_tool_names and len(text) < _shell_result_min_chars()
+
+
+def _kompress_yield_counts(text: str, result: Any) -> tuple[int, int]:
+    """Input and output size of one Kompress call, for the low-yield pause.
+
+    The governor sums these across its window, so every call must be in one
+    unit, and the unit must cost nothing on the request path. Characters are
+    that unit: the one ``payload_tokens`` itself falls back to, with no
+    tokenizer to load (a cold ``cl100k_base`` load is a download without a
+    timeout, after the ML budget is already charged). Backend counts (word
+    counts, payload tokens) and the router's heuristic estimate are never
+    mixed in. Unchanged text, from a call that gave up on its time budget or
+    an execution slot, is measured once, as zero saving.
+    """
+    compressed = getattr(result, "compressed", text)
+    if not isinstance(compressed, str) or compressed == text:
+        return len(text), len(text)
+    return len(text), len(compressed)
 
 
 @dataclass
@@ -3400,6 +3458,11 @@ class ContentRouter(Transform):
         except ValueError:
             self._kompress_max_tokens = 50000
         self._kompress_gate_fires: int = 0
+        # #5105: pause Kompress while its recent calls keep saving almost
+        # nothing (opt-in, HEADROOM_KOMPRESS_MIN_YIELD).
+        from .kompress_yield import KompressYieldGovernor
+
+        self._kompress_yield = KompressYieldGovernor.from_env()
         # Phase 2 (#1171): when enabled, the size-gate routes oversized text to
         # the fast extractive TextCrusher (real prose savings) instead of the
         # LogCompressor (~0 savings on prose). Opt-in, default off.
@@ -4289,8 +4352,7 @@ class ContentRouter(Transform):
                     bias=bias,
                 )
             )
-            if _section_chain == [CompressionStrategy.JSON_MINIFIER.value]:
-                strategy = CompressionStrategy.JSON_MINIFIER
+            strategy = _executed_strategy(strategy, _section_chain)
 
             if (
                 compressed_content != section.content
@@ -4376,8 +4438,10 @@ class ContentRouter(Transform):
         compressed, compressed_tokens, strategy_chain, reversible = self._apply_strategy_to_content(
             content, strategy, context, question=question, bias=bias
         )
-        if strategy_chain == [CompressionStrategy.JSON_MINIFIER.value]:
-            strategy = CompressionStrategy.JSON_MINIFIER
+        # The routing decision keeps the detected content type; only the
+        # strategy is narrowed to what ran.
+        content_type = self._content_type_from_strategy(strategy)
+        strategy = _executed_strategy(strategy, strategy_chain)
 
         return RouterCompressionResult(
             compressed=compressed,
@@ -4387,7 +4451,7 @@ class ContentRouter(Transform):
             unrecoverable_sections=not reversible and "embedded_json" in strategy_chain,
             routing_log=[
                 RoutingDecision(
-                    content_type=self._content_type_from_strategy(strategy),
+                    content_type=content_type,
                     strategy=strategy,
                     original_tokens=original_tokens,
                     compressed_tokens=compressed_tokens,
@@ -5033,9 +5097,10 @@ class ContentRouter(Transform):
         # Stage B/C — prompt-conditioned relevance split for LOG/SEARCH: keep the
         # high-relevance records byte-verbatim (lossless-folded) and send only the
         # low-value tail to the lossy compressor (Kompress; CCR-marked and thus
-        # recoverable when markers are on). It self-gates on beating the whole-
-        # block fold, so when it fires it is strictly smaller than the STAGE 0
-        # floor; otherwise it returns None and we keep the fold below. DIFF is
+        # recoverable when markers are on). The split only checks itself against
+        # `compact_lossless` of the block, which can be weaker than the STAGE 0
+        # fold (a search fold of clock rows), so it is adopted only when it has
+        # fewer tokens than the fold; otherwise we keep the fold below. DIFF is
         # excluded — Kompressing hunks breaks `git apply`.
         if self.config.relevance_split and strategy in (
             CompressionStrategy.LOG,
@@ -5043,10 +5108,12 @@ class ContentRouter(Transform):
         ):
             kind = "log" if strategy is CompressionStrategy.LOG else "search"
             split = self._relevance_split_compress(content, kind, context)
-            if split is not None:
+            if split is not None and (split_tokens := _estimate_tokens(split)) < _estimate_tokens(
+                _ll_content
+            ):
                 return (
                     split,
-                    _estimate_tokens(split),
+                    split_tokens,
                     [kind, "relevance_split"],
                     bool(CCR_RETRIEVAL_MARKER_RE.search(split)),
                 )
@@ -5835,6 +5902,14 @@ class ContentRouter(Transform):
         # thread on a 274MB download that races the compression timeout and
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
+        _yield_governor = getattr(self, "_kompress_yield", None)
+        _yield_ticket = _yield_governor.admit() if _yield_governor is not None else 0
+        if _yield_ticket is None:
+            # Same unchanged-bytes passthrough as the ML budget above: the
+            # router caches the verdict, so the block keeps these bytes on
+            # later turns and the prompt cache holds.
+            return content, _estimate_tokens(content)
+
         if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
             compressor = self._get_kompress()
             if compressor:
@@ -5928,6 +6003,12 @@ class ContentRouter(Transform):
                             self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
+                        if _yield_governor is not None and _yield_governor.enabled:
+                            _yield_governor.record(
+                                _yield_ticket,
+                                *_kompress_yield_counts(text_to_compress, result),
+                                time.monotonic() - _ml_started,
+                            )
                     except Exception as e:
                         logger.warning("Kompress failed: %s", e)
 
@@ -8335,11 +8416,27 @@ class ContentRouter(Transform):
             locs: list[tuple[int, int | None, int | None]] = []
             dblocks: list[DedupBlock] = []
             tool_name_map = self._build_tool_name_map(messages)
+            # File reads (``Read``, ``read_file``, …) are protected with the
+            # verbatim tools: the pointer names Headroom's message index, which
+            # no client shows the model, so a folded read is unreadable to it
+            # even though the earlier copy is still in the window (#5064).
             verbatim_tool_ids = {
                 tool_id
                 for tool_id, name in tool_name_map.items()
                 if is_tool_excluded(name, DEFAULT_VERBATIM_EXCLUDE_TOOLS)
+                or is_tool_excluded(name, DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS)
             }
+            read_command_tool_ids = self._protect_read_tool_ids
+            read_commands = self._tool_call_commands
+
+            def _is_protected_read(tool_id: Any, text: str) -> bool:
+                # Same outcome as the per-block ``read_protected`` guard
+                # (HEADROOM_PROTECT_READS): a shell file read whose output is
+                # not confidently DATA keeps its exact bytes. Mirrors the
+                # Responses path's ``read_protected_call_ids``.
+                return tool_id in read_command_tool_ids and _read_output_should_be_protected(
+                    text, command=read_commands.get(tool_id, "")
+                )
 
             def _is_user_read_observation(idx: int) -> bool:
                 # A file read can land in a plain ``role:user`` STRING (text
@@ -8366,18 +8463,25 @@ class ContentRouter(Transform):
                         if not isinstance(block, dict) or block.get("type") != "tool_result":
                             continue
                         tc = block.get("content")
+                        tool_use_id = block.get("tool_use_id")
                         protected = (
                             frozen
                             or _carries_cache_control(block)
-                            or block.get("tool_use_id") in verbatim_tool_ids
+                            or tool_use_id in verbatim_tool_ids
                         )
                         if isinstance(tc, str) and tc:
                             locs.append((i, bidx, None))
-                            dblocks.append(DedupBlock(text=tc, turn=i, protected=protected))
+                            dblocks.append(
+                                DedupBlock(
+                                    text=tc,
+                                    turn=i,
+                                    protected=protected or _is_protected_read(tool_use_id, tc),
+                                )
+                            )
                         elif isinstance(tc, list):
                             # Anthropic tool_result carries LIST content (a `text`
-                            # sub-block holds the bash/read output). The string-only
-                            # path above skipped these entirely, so reads never
+                            # sub-block holds the tool output). The string-only
+                            # path above skipped these entirely, so nothing
                             # deduped on Anthropic models. Dedup the single text
                             # sub-block (the common form); leave multi-text/mixed
                             # blocks verbatim to stay trivially lossless.
@@ -8393,7 +8497,12 @@ class ContentRouter(Transform):
                                 si, sub = text_subs[0]
                                 locs.append((i, bidx, si))
                                 dblocks.append(
-                                    DedupBlock(text=sub["text"], turn=i, protected=protected)
+                                    DedupBlock(
+                                        text=sub["text"],
+                                        turn=i,
+                                        protected=protected
+                                        or _is_protected_read(tool_use_id, sub["text"]),
+                                    )
                                 )
                 elif isinstance(content, str) and content:
                     # Tool output as a STRING under any harness label: OpenAI/Kimi
@@ -8404,10 +8513,12 @@ class ContentRouter(Transform):
                     if role in ("tool", "function") or (
                         role == "user" and _is_user_read_observation(i)
                     ):
+                        tool_call_id = msg.get("tool_call_id")
                         protected = (
                             frozen
                             or ("cache_control" in msg)
-                            or msg.get("tool_call_id") in verbatim_tool_ids
+                            or tool_call_id in verbatim_tool_ids
+                            or _is_protected_read(tool_call_id, content)
                         )
                         locs.append((i, None, None))
                         dblocks.append(DedupBlock(text=content, turn=i, protected=protected))
@@ -8696,8 +8807,8 @@ class ContentRouter(Transform):
                 # read (cat/sed/head/...) whose content is SOURCE CODE — pass it verbatim
                 # so the agent keeps exact bytes to edit from. A read of DATA (json/csv/
                 # log/lockfile/text) is not byte-patched, so it falls through to its
-                # content-specific compressor. Cross-turn dedup still runs later, so
-                # re-reads of the same file are losslessly de-duplicated either way.
+                # content-specific compressor. Cross-turn dedup leaves a protected
+                # read alone too (see ``_cross_turn_dedup_messages``).
                 if tool_use_id in getattr(
                     self, "_protect_read_tool_ids", ()
                 ) and _read_output_should_be_protected(

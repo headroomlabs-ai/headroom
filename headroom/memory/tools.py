@@ -89,6 +89,22 @@ The importance score (0.0-1.0) helps prioritize memories during retrieval:
                         },
                         "description": "Relationships between entities mentioned in this memory. Enables graph-based queries like 'who does Alice work with?'",
                     },
+                    "confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "How confident you are this memory is correct. Enables a trust score on search results.",
+                    },
+                    "decay_half_life_days": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Days after which trust halves. Use for facts likely to go stale (e.g. code structure).",
+                    },
+                    "verification": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["test_pass", "human_review"]},
+                        "description": "Evidence that this memory was verified; each kind raises trust.",
+                    },
                 },
                 "required": ["content", "importance"],
             },
@@ -146,6 +162,12 @@ Best practices:
                         "maximum": 50,
                         "description": "Maximum number of memories to retrieve. Default is 10. Use higher values when you need comprehensive context.",
                     },
+                    "min_trust": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Drop results whose trust score is below this. Memories saved without confidence have no trust score and are never dropped.",
+                    },
                 },
                 "required": ["query"],
             },
@@ -191,6 +213,22 @@ The update creates a new version while preserving history, allowing point-in-tim
                     "reason": {
                         "type": "string",
                         "description": "Explanation for why this memory is being updated (e.g., 'user correction', 'information changed', 'adding detail'). Stored for audit trail.",
+                    },
+                    "confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "How confident you are the new content is correct. Restates trust for the new version: if this memory had a trust score and you omit it, the new version's trust resets to 0.",
+                    },
+                    "decay_half_life_days": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Days after which the new version's trust halves. Restated with confidence; if omitted, the previous half-life is kept.",
+                    },
+                    "verification": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["test_pass", "human_review"]},
+                        "description": "Evidence that the new content was verified. Restates trust for the new version: if omitted, the new version keeps no evidence.",
                     },
                 },
                 "required": ["memory_id", "new_content"],
@@ -409,6 +447,22 @@ DO NOT save: transient information, sensitive data (passwords, keys), redundant 
                     "description": "If true, save in background and return immediately with task_id. "
                     "Use for zero-latency responses. The save will complete asynchronously. "
                     "Check status via memory system's get_task_status(task_id).",
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "How confident you are this memory is correct. Enables a trust score on search results.",
+                },
+                "decay_half_life_days": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Days after which trust halves. Use for facts likely to go stale (e.g. code structure).",
+                },
+                "verification": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["test_pass", "human_review"]},
+                    "description": "Evidence that this memory was verified; each kind raises trust.",
                 },
             },
             "required": ["content", "importance"],

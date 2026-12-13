@@ -74,6 +74,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     invalid_request_body_message,
     is_third_party_model,
+    refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
 )
@@ -1701,6 +1702,11 @@ class AnthropicHandlerMixin:
             # any Headroom-owned state.
             client_anthropic_version = request.headers.get("anthropic-version")
             client_anthropic_beta = request.headers.get("anthropic-beta")
+            # x-headroom-model-context is stripped from the outbound headers
+            # the response guards see, so resolve it once here and pass it on.
+            from headroom.proxy.helpers import client_context_limit
+
+            declared_context_limit = client_context_limit(request.headers)
             safeguard_capable_request = is_safeguard_capable_request(body, client_anthropic_beta)
             raw_model = body.get("model") or model_override or "unknown"
             model = (
@@ -1941,6 +1947,19 @@ class AnthropicHandlerMixin:
                 "thinking": body.get("thinking"),
                 "output_config": body.get("output_config"),
             }
+            # Structured-output schemas, MCP servers, skill containers and
+            # context-editing strategies change the reply as much as tools or
+            # thinking do; without them a request asking for another schema or
+            # MCP server is answered from the previous caller's entry. Only keyed
+            # when sent, so requests without these fields keep their old keys.
+            for _shaping_field in (
+                "output_format",
+                "mcp_servers",
+                "container",
+                "context_management",
+            ):
+                if body.get(_shaping_field) is not None:
+                    cache_key_fields[_shaping_field] = body[_shaping_field]
             # Snapshot the lookup messages too. `messages` is the primary cache
             # key component, but it is reassigned below by the security scan, the
             # pre_compress hook, and image compression, so caching the response
@@ -2146,9 +2165,16 @@ class AnthropicHandlerMixin:
             # The synthetic system message folds the top-level system prompt
             # into both derivations, so conversations sharing an explicit
             # header id but differing in system prompt keep separate lineages.
+            # Claude Code's per-request attribution block is left out: it
+            # changes between turns of one conversation.
+            from headroom.cache.prefix_tracker import session_key_system
+
             system_prompt = body.get("system")
             session_messages = (
-                [{"role": "system", "content": system_prompt}, *original_client_messages]
+                [
+                    {"role": "system", "content": session_key_system(system_prompt)},
+                    *original_client_messages,
+                ]
                 if system_prompt is not None
                 else original_client_messages
             )
@@ -2397,9 +2423,16 @@ class AnthropicHandlerMixin:
                 )
             if _decision.should_compress and not _skip_compression_for_backpressure:
                 try:
-                    from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
+                    from headroom.proxy.helpers import (
+                        COMPRESSION_TIMEOUT_SECONDS,
+                        resolve_context_limit,
+                    )
 
-                    context_limit = self.anthropic_provider.get_context_limit(model)
+                    # ``headers`` is the outbound copy with x-headroom-* stripped;
+                    # the client-declared window is on the inbound request.
+                    context_limit = resolve_context_limit(
+                        self.anthropic_provider, model, request.headers
+                    )
                     # Context pressure must be computed against the window the
                     # request is really subject to: raised to 1M when the
                     # client sent a context-1m beta (a 1M session is NOT 5x
@@ -2515,6 +2548,7 @@ class AnthropicHandlerMixin:
                                 lambda: self.anthropic_pipeline.apply(
                                     messages=working_messages,
                                     model=model,
+                                    token_counter=tokenizer,
                                     model_limit=context_limit,
                                     context=extract_user_query(working_messages),
                                     frozen_message_count=frozen_message_count,
@@ -2562,6 +2596,7 @@ class AnthropicHandlerMixin:
                                         lambda: self.anthropic_pipeline.apply(
                                             messages=working_messages,
                                             model=model,
+                                            token_counter=tokenizer,
                                             model_limit=context_limit,
                                             context=extract_user_query(working_messages),
                                             frozen_message_count=frozen_message_count,
@@ -2615,6 +2650,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=working_messages,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(working_messages),
                                         frozen_message_count=frozen_message_count,
@@ -2638,21 +2674,11 @@ class AnthropicHandlerMixin:
                         optimized_messages = result.messages
                         transforms_applied = result.transforms_applied
                         pipeline_timing = result.timing
-                        # Issue #327 / Bug 3: pipeline.apply uses the provider-
-                        # side tokenizer (AnthropicProvider tiktoken estimator),
-                        # which counts ~25% higher than the proxy-side
-                        # EstimatingTokenCounter used to set `original_tokens`
-                        # at line 634. Reusing `result.tokens_after` here
-                        # produced an apples-vs-oranges comparison against
-                        # `original_tokens` in the inflation guard below
-                        # (line ~901): even after a real 12% compression the
-                        # provider-tokenizer figure was higher than the proxy-
-                        # tokenizer baseline, triggering a spurious revert.
-                        # Recount optimized_messages with the proxy tokenizer
-                        # so original_tokens vs optimized_tokens is self-
-                        # consistent. The recount cost (~ms on a 50K-token
-                        # request) is paid once per request and is dwarfed by
-                        # the upstream call latency.
+                        # Count with the handler's `tokenizer`, the ruler that
+                        # set `original_tokens` (#327, #5037). The pipeline got
+                        # the same counter above, but a deferred result
+                        # (background compression) carries no tokens_after, so
+                        # recount here rather than read result.tokens_after.
                         optimized_tokens = tokenizer.count_messages(optimized_messages)
                     elif not is_cache_mode(self.config.mode):
                         async with stage_timer.measure("compression_first_stage"):
@@ -2660,6 +2686,7 @@ class AnthropicHandlerMixin:
                                 lambda: self.anthropic_pipeline.apply(
                                     messages=messages,
                                     model=model,
+                                    token_counter=tokenizer,
                                     model_limit=context_limit,
                                     context=extract_user_query(messages),
                                     frozen_message_count=frozen_message_count,
@@ -2723,6 +2750,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=messages,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(messages),
                                         frozen_message_count=frozen_message_count,
@@ -2796,6 +2824,7 @@ class AnthropicHandlerMixin:
                                     lambda: self.anthropic_pipeline.apply(
                                         messages=compression_input,
                                         model=model,
+                                        token_counter=tokenizer,
                                         model_limit=context_limit,
                                         context=extract_user_query(compression_input),
                                         frozen_message_count=prefix_n,
@@ -3025,11 +3054,6 @@ class AnthropicHandlerMixin:
             # state (matured markers) rides on the prefix tracker — same
             # affinity and TTL cleanup as the freeze state. Advisory:
             # must never fail the request.
-            # Bound when maturation runs, so the final accounting step below
-            # can charge this request's replayed-marker debt. Every earlier
-            # `tokens_saved` assignment is overwritten by that recount, so the
-            # adjustment belongs there and nowhere else.
-            _maturation_mgr = None
             if self.config.read_maturation and not _bypass:
                 try:
                     from headroom.config import ReadMaturationConfig
@@ -3051,7 +3075,6 @@ class AnthropicHandlerMixin:
                         if state is not None:
                             prefix_tracker.restored_maturation_state = None
                             maturation_mgr.restore_state(state)
-                    _maturation_mgr = maturation_mgr
                     # Never below the floor finalize_turn just replayed: the
                     # pipeline's freeze is clamped to what the local compression
                     # cache can byte-replay, which stops at the first tool_result
@@ -3267,6 +3290,14 @@ class AnthropicHandlerMixin:
                     # `feedback_no_silent_fallbacks`.
                     if self.ccr_context_tracker and ccr_workspace_key:
                         self._turn_counter += 1
+                        from headroom.ccr.context_tracker import marker_occurrences
+
+                        # Age a context by where its marker sits, not by
+                        # its content hash alone: identical output in
+                        # another conversation is a new occurrence (#709).
+                        ccr_occurrences = marker_occurrences(
+                            optimized_messages, injector.detected_hashes
+                        )
                         for hash_key in injector.detected_hashes:
                             # Get compression metadata from store
                             store = get_compression_store()
@@ -3291,6 +3322,7 @@ class AnthropicHandlerMixin:
                                     workspace_key=ccr_workspace_key,
                                     query_context=entry.get("query_context", ""),
                                     sample_content=entry.get("compressed_content", "")[:500],
+                                    occurrence_keys=ccr_occurrences.get(hash_key) or None,
                                 )
                     elif self.ccr_context_tracker and not ccr_workspace_key:
                         logger.info(
@@ -4084,34 +4116,11 @@ class AnthropicHandlerMixin:
                     optimized_tokens += _tool_tokens_after
                 # A tool a turn hook added is sent too: it reduces the saving.
                 optimized_tokens += _th_tool_growth
-                # First-appearance accounting for matured Reads. The client
-                # re-sends the raw conversation every turn, so this diff would
-                # otherwise re-book a matured Read's removal on every request
-                # until end of session. Charged here, on the request's real
-                # endpoints, because after maturation the marker usually
-                # reaches the wire through the cached-prefix replay rather than
-                # through the maturation pass — and because every earlier
-                # `tokens_saved` assignment is overwritten right here.
-                # tok_before/tok_after stay the honest wire counts; only the
-                # booked saving is first-appearance.
-                _replay_debt = 0
-                if _maturation_mgr is not None:
-                    try:
-                        _replay_debt = _maturation_mgr.replayed_token_debt(
-                            _orig_snapshot, optimized_messages, tokenizer.count_text
-                        )
-                    except Exception:
-                        # Advisory, like the maturation pass itself: a failure
-                        # here must not skip the recount around it.
-                        logger.debug("maturation replay debt skipped", exc_info=True)
                 # Signed, then clamped once: message text a hook added offsets
                 # the tool definitions it removed (booked on the tag above).
                 tokens_saved = net_hook_tool_saving(
-                    original_tokens - optimized_tokens - _replay_debt, tags, _th_saved
+                    original_tokens - optimized_tokens, tags, _th_saved
                 )
-                # Without the replay debt: differencing the running total is
-                # already first-appearance, and subtracting the debt as well
-                # would hide new compression behind a matured Read.
                 _conversation_saved = max(0, original_tokens - optimized_tokens)
                 # Attribute the fold to the hook ONLY when the hook itself reduced
                 # tokens (same-tokenizer pre vs post) — not when the recount above
@@ -4824,6 +4833,7 @@ class AnthropicHandlerMixin:
                         server_memory_tool_names=server_memory_tool_names,
                         client_beta=client_anthropic_beta or "",
                         serve_ccr_retrieval=serve_ccr_retrieval_in_stream,
+                        declared_context_limit=declared_context_limit,
                     )
                 else:
                     # Whatever set it — the client's own ``stream: false`` or
@@ -5368,6 +5378,11 @@ class AnthropicHandlerMixin:
                                 f"[{request_id}] Memory: Detected memory tool call, handling..."
                             )
 
+                            # Bound before the try: the receipt below reads
+                            # both, and a failed handling must not NameError.
+                            turn_content = resp_json.get("content") or []
+                            tool_results: list[dict[str, Any]] = []
+
                             try:
                                 # Execute memory tool calls
                                 tool_results = await self.memory_handler.handle_memory_tool_calls(
@@ -5378,7 +5393,6 @@ class AnthropicHandlerMixin:
                                     tool_names=server_memory_tool_names,
                                 )
 
-                                turn_content = resp_json.get("content") or []
                                 answered = {result.get("tool_use_id") for result in tool_results}
                                 unanswered = [
                                     block
@@ -5475,6 +5489,46 @@ class AnthropicHandlerMixin:
                                     f"[{request_id}] Memory: Tool call handling failed: {e}"
                                 )
                                 # Continue with original response
+
+                            # GH #4888: the client never sees the hidden call or
+                            # its result, so its history shows the model's text
+                            # with no tool call behind it and the model saves
+                            # again. Record what the proxy ran as a trailing
+                            # text block. Only proxy-owned calls: a memory-named
+                            # tool the client declared is the client's to run.
+                            receipt = None
+                            if (
+                                getattr(self.config, "memory_tool_receipts", "text") == "text"
+                                and response.status_code == 200
+                                and isinstance(resp_json.get("content"), list)
+                            ):
+                                from headroom.proxy.memory_tool_stream import format_receipt
+
+                                ran = [
+                                    block
+                                    for block in turn_content
+                                    if isinstance(block, dict)
+                                    and block.get("type") == "tool_use"
+                                    and block.get("name") in server_memory_tool_names
+                                ]
+                                receipt = format_receipt(ran, tool_results)
+                            if receipt:
+                                resp_json = {
+                                    **resp_json,
+                                    "content": [
+                                        *(resp_json.get("content") or []),
+                                        {"type": "text", "text": receipt},
+                                    ],
+                                }
+                                response = httpx.Response(
+                                    status_code=200,
+                                    content=json.dumps(resp_json).encode(),
+                                    headers={
+                                        key: value
+                                        for key, value in response.headers.items()
+                                        if key.lower() not in ("content-encoding", "content-length")
+                                    },
+                                )
 
                         # Buffered response hooks run for every successful turn,
                         # not only the CCR branch. Reuse the request context so
@@ -5851,6 +5905,7 @@ class AnthropicHandlerMixin:
                                             headers=headers,
                                             request_id=request_id,
                                             client_beta=client_anthropic_beta or "",
+                                            declared_context_limit=declared_context_limit,
                                         ),
                                         status_code=response.status_code,
                                         headers=response_headers,
@@ -5981,6 +6036,7 @@ class AnthropicHandlerMixin:
                                 headers=headers,
                                 request_id=request_id,
                                 client_beta=client_anthropic_beta or "",
+                                declared_context_limit=declared_context_limit,
                             )
                             try:
                                 sse_events = self._response_to_sse(resp_json, "anthropic")
@@ -6020,6 +6076,7 @@ class AnthropicHandlerMixin:
                                 headers=headers,
                                 request_id=request_id,
                                 client_beta=client_anthropic_beta or "",
+                                declared_context_limit=declared_context_limit,
                             ),
                             status_code=response.status_code,
                             headers=response_headers,
@@ -6170,6 +6227,7 @@ class AnthropicHandlerMixin:
         headers: dict[str, str],
         request_id: str,
         client_beta: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> bytes:
         """Apply the context guard to a buffered (non-streaming) message body.
 
@@ -6196,6 +6254,7 @@ class AnthropicHandlerMixin:
             headers=headers,
             request_id=request_id,
             client_beta=client_beta,
+            declared_context_limit=declared_context_limit,
         ):
             return content
         return json.dumps(payload).encode()
@@ -6208,6 +6267,7 @@ class AnthropicHandlerMixin:
         headers: dict[str, str],
         request_id: str,
         client_beta: str | None = None,
+        declared_context_limit: int | None = None,
     ) -> bool:
         """Nudge a parsed message's usage in place; True when it changed.
 
@@ -6216,6 +6276,10 @@ class AnthropicHandlerMixin:
         the streaming guard. ``client_beta`` is the beta the client itself
         sent (its gauge follows it; session-sticky merging can add context-1m
         to the outbound header); None falls back to the outbound header.
+        ``declared_context_limit`` is the window the client declared with
+        ``x-headroom-model-context``; it replaces the registry lookup so the
+        gauge matches the budget compression used. Beta and learned-limit
+        handling apply to it as they do to the registry value.
         """
         try:
             from headroom.proxy.context_guard import (
@@ -6230,7 +6294,11 @@ class AnthropicHandlerMixin:
                 return False
             if not isinstance(payload, dict) or payload.get("type") != "message":
                 return False
-            model_limit = self.anthropic_provider.get_context_limit(model)
+            model_limit = (
+                declared_context_limit
+                if declared_context_limit is not None
+                else self.anthropic_provider.get_context_limit(model)
+            )
             beta_header = headers.get("anthropic-beta")
             return bool(
                 nudge_response_usage(
@@ -6298,6 +6366,7 @@ class AnthropicHandlerMixin:
 
         if (capability_error := self._anthropic_batch_capability_error()) is not None:
             return capability_error
+        refuse_if_over_budget(self.cost_tracker)
 
         from headroom.ccr import CCRToolInjector
         from headroom.proxy.helpers import (
