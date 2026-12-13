@@ -425,11 +425,12 @@ class _Conversation:
     endpoint: str = ""
     system_digest: int = 0
     tools_digest: int = 0
-    # The history digests each recent turn carried, newest last. More than
-    # one, because conversations that open with the same prompt (parallel
-    # subagents) share a key and each has its own history. Whole, so a turn
-    # that completes late can tell whether a newer one already extended it.
-    tails: list[array[int]] = field(default_factory=list)
+    # (cache refresh time, history digests) of each recent turn, oldest
+    # refresh first. More than one, because conversations that open with the
+    # same prompt (parallel subagents) share a key and each has its own
+    # history. Whole and timed, so a turn that completes late can tell whether
+    # a turn refreshed after it already extended its history.
+    tails: list[tuple[float, array[int]]] = field(default_factory=list)
 
 
 # Conversation key -> state, least recently used first.
@@ -524,20 +525,24 @@ def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bo
     """
     if not observation.history or not state.tails or observation.assistant_index is None:
         return False  # nothing to compare, so not known to have changed
-    return not any(_extends(observation, tail) for tail in state.tails)
+    return not any(_extends(observation, tail) for _, tail in state.tails)
 
 
-def _remember_history(state: _Conversation, observation: TurnObservation, newest: bool) -> None:
+def _remember_history(state: _Conversation, observation: TurnObservation, refreshed: float) -> None:
     """Replace the history this turn extends with its own, or add a branch.
 
-    A turn whose refresh is not the `newest` completed after a later one:
-    when that one already carried this turn's history and more, the next turn
-    continues from it, so this history is not remembered again.
+    Turns complete out of order. When a turn that refreshed the cache after
+    this one already carried this turn's history and more, the next turn
+    continues from it, so this history is not remembered again. A branch
+    refreshed before this one says nothing about whether it was extended.
     """
-    state.tails = [tail for tail in state.tails if not _extends(observation, tail)]
+    state.tails = [kept for kept in state.tails if not _extends(observation, kept[1])]
     tail = _history_tail(observation)
-    if tail and (newest or not any(_starts_with(kept, tail) for kept in state.tails)):
-        state.tails.append(tail)
+    if tail and not any(
+        when > refreshed and _starts_with(kept, tail) for when, kept in state.tails
+    ):
+        state.tails.append((refreshed, tail))
+        state.tails.sort(key=lambda kept: kept[0])
     del state.tails[:-MAX_BRANCHES]
 
 
@@ -846,8 +851,7 @@ def fold_turn(
         # finishes last may have refreshed the cache before one that did not,
         # and then neither the clock nor what was sent is the newest, nor
         # whether that is known.
-        newest = arrived + waited >= state.last_seen
-        if newest:
+        if arrived + waited >= state.last_seen:
             state.last_seen = arrived + waited
             state.model, state.endpoint = observation.model, observation.endpoint
             state.system_digest, state.tools_digest = (
@@ -855,7 +859,7 @@ def fold_turn(
                 observation.tools_digest,
             )
             state.described = True
-        _remember_history(state, observation, newest)
+        _remember_history(state, observation, arrived + waited)
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):
