@@ -676,7 +676,13 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     details = getattr(litellm_usage, "prompt_tokens_details", None)
     if details is not None:
         cache_read = cache_read or int(getattr(details, "cached_tokens", 0) or 0)
-        cache_write = cache_write or int(getattr(details, "cache_creation_tokens", 0) or 0)
+        # LiteLLM's canonical OpenAI-dialect write field is cache_write_tokens;
+        # cache_creation_tokens is its older alias.
+        cache_write = cache_write or int(
+            getattr(details, "cache_write_tokens", 0)
+            or getattr(details, "cache_creation_tokens", 0)
+            or 0
+        )
     prompt_tokens = int(getattr(litellm_usage, "prompt_tokens", 0) or 0)
     usage: dict[str, Any] = {
         "input_tokens": max(prompt_tokens - cache_read - cache_write, 0),
@@ -965,6 +971,22 @@ def _anthropic_image_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
     else:
         return None
     return {"type": "image_url", "image_url": {"url": url}}
+
+
+# Tier value only Anthropic accepts. OpenAI 400s on it ("Invalid value:
+# 'standard_only'", param service_tier); unset is each vendor's default.
+_ANTHROPIC_ONLY_SERVICE_TIER = "standard_only"
+
+
+def _forwards_service_tier(body: dict[str, Any], litellm_model: str) -> bool:
+    """Whether the body's ``service_tier`` may go to ``litellm_model``."""
+    if "service_tier" not in body:
+        return False
+    # Compare with ==, not a set lookup: an invalid non-string value (e.g. a
+    # list) must reach the upstream and get its 400, not raise TypeError here.
+    return body["service_tier"] != _ANTHROPIC_ONLY_SERVICE_TIER or (
+        _is_anthropic_family_model(litellm_model)
+    )
 
 
 def _is_anthropic_family_model(litellm_model: str) -> bool:
@@ -1802,8 +1824,9 @@ class LiteLLMBackend(Backend):
                 )
             kwargs.update(tool_kwargs)
             self._apply_openai_params(kwargs, body)
-            # Standard provider param — forward it instead of silently dropping.
-            if "service_tier" in body:
+            # Standard provider param — forward it instead of silently dropping,
+            # unless it is a tier only Anthropic knows (see _forwards_service_tier).
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
 
             # System prompt (Anthropic puts it in body, OpenAI in messages)
@@ -1907,7 +1930,7 @@ class LiteLLMBackend(Backend):
                 "stream": True,
             }
 
-            if "service_tier" in body:
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
