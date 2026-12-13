@@ -297,12 +297,13 @@ class GatewayTurn:
         )
 
     def _steering_tokens(self, system_before: Any) -> int:
-        """Tokens output steering added to a system prompt a hook rewrote.
+        """Tokens output steering added to the system prompt of a hook turn.
 
-        The rewrite is booked (a cut as a saving, growth in ``tokens_after``)
-        before the steering block is appended to that prompt, so the handler
-        charges the block's tokens either way. An untouched prompt is not in
-        the counts at all, and neither is the block appended to it."""
+        A hook that rewrote the system prompt (a cut booked as a saving,
+        growth in ``tokens_after``) or folded the messages has its savings
+        settled before the steering block is appended, so the handler charges
+        the block's tokens either way. A turn no hook changed keeps its
+        prompt out of the counts, and the block appended to it as well."""
         system_after = self._fields["body"].get("system") if self._fields else None
         transformer = self._transformer
         result = transformer.result if transformer is not None else None
@@ -310,7 +311,10 @@ class GatewayTurn:
             self.provider != "anthropic"
             or transformer is None
             or result is None
-            or transformer.system_tokens_before == transformer.system_tokens_after
+            or (
+                transformer.system_tokens_before == transformer.system_tokens_after
+                and not transformer.folded_messages
+            )
             or system_after is system_before
         ):
             return 0

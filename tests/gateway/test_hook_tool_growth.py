@@ -352,15 +352,26 @@ class _FoldMessagesGrowSystem:
         ctx.system = [{**block, "text": block["text"] + "Be brief."} for block in ctx.system]
 
 
+class _FoldMessagesOnly:
+    name = savings_source = "fold_only"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.messages = [{**m, "content": "folded"} for m in ctx.messages]
+
+
 @pytest.mark.parametrize(
-    "hook", [_ShortenSystem, _FoldMessagesGrowSystem], ids=["system-cut", "system-growth"]
+    "hook",
+    [_ShortenSystem, _FoldMessagesGrowSystem, _FoldMessagesOnly],
+    ids=["system-cut", "system-growth", "message-fold"],
 )
 def test_steering_is_in_the_forwarded_token_count_and_ratio(
     make_headroom_client, monkeypatch, hook
 ) -> None:
     """The steering block the gateway appends is forwarded, so ``tokens_after``
     and the compression ratio count it, not only the saving, whether the hook
-    shortened the system prompt or grew it while folding messages."""
+    shortened the system prompt, grew it while folding messages, or only
+    folded messages and left it untouched."""
     from headroom.proxy.turn_hooks import clear_turn_hooks
     from headroom.tokenizers import get_tokenizer
 
