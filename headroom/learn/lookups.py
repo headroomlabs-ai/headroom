@@ -24,6 +24,7 @@ project) does not count, and only paths inside the project become keys.
 
 from __future__ import annotations
 
+import ntpath
 import posixpath
 import re
 import shlex
@@ -415,9 +416,14 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
     target = next((a for a in args if not a.startswith("-")), None)
     if target is None or "$" in target or target.startswith("~"):
         return None
-    if _is_absolute(target):
-        return posixpath.normpath(target)
-    return None if cwd is None else posixpath.normpath(posixpath.join(cwd, target))
+    path = _join(cwd, target)
+    if path is None:
+        return None
+    if _WINDOWS_ABSOLUTE.match(path):
+        # ntpath keeps the drive or share root (`C:\repo\..` is `C:\`), which
+        # `_project_path` then rejects as outside the project.
+        return ntpath.normpath(path).replace("\\", "/")
+    return posixpath.normpath(path)
 
 
 def _without_redirects(words: list[str]) -> tuple[list[str], bool]:

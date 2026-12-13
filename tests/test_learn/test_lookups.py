@@ -199,6 +199,27 @@ def test_windows_paths_compare_without_case_and_a_drive_root_is_outside():
     assert (lookup.target, lookup.sessions) == ("README.md", 3)
 
 
+def test_cd_up_from_a_windows_directory_keeps_its_drive():
+    roots = (Path("C:/repo"),)
+
+    def keys(command: str, cwd: str) -> list[tuple[str, str]]:
+        return lookup_keys(_call("Bash", 0, command=command), roots, cwd)
+
+    assert keys("cd ..; cat README.md", "C:\\repo\\src\\pkg") == [("read", "src/README.md")]
+    assert keys("cd ..; ls", "C:\\repo") == []  # lists the drive root, not the repo
+
+
+def test_cd_up_from_a_unc_share_keeps_the_share():
+    roots = (Path("//server/share/repo"),)
+
+    def keys(command: str, cwd: str) -> list[tuple[str, str]]:
+        return lookup_keys(_call("Bash", 0, command=command), roots, cwd)
+
+    cwd = "\\\\server\\share\\repo\\src\\pkg"
+    assert keys("cd ..; cat README.md", cwd) == [("read", "src/README.md")]
+    assert keys("cd ../../..; ls", cwd) == []  # the share root is outside the repo
+
+
 def test_a_codex_call_runs_in_its_own_workdir():
     # The rollout says the session started in /repo/sub; this call ran in /repo.
     call = _call("Bash", 0, command="cat README.md", workdir="/repo")
