@@ -754,6 +754,32 @@ def test_a_long_stream_completing_last_does_not_restore_the_history_a_newer_turn
     assert stats.gap_ratio[2] == before[1], "so its miss is not an early eviction"
 
 
+@pytest.mark.parametrize("a_completes", [10_120.0, 10_240.0])
+def test_a_late_completion_is_kept_when_only_an_older_refresh_extended_it(a_completes):
+    """X carried (11, 22, 33, 44) at refresh 10010; A sends (11, 22) at refresh
+    10110; B, another branch, refreshes at 10210. X's tail predates A and B
+    never extended it, so whether A completes before or after B, C continuing
+    A's history is not a rewrite, and its miss within the TTL is early."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    timing = {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}
+    x = _fold(10_020.0, timing, history=(11, 22, 33, 44), **same)
+    a = _fold(
+        a_completes,
+        {"total_latency_ms": (a_completes - 10_100.0) * 1000, "ttfb_ms": 10_000.0},
+        history=(11, 22),
+        **same,
+    )
+    b = _fold(10_220.0, timing, history=(11, 99, 77, 88), **same)
+    # Folded in completion order.
+    stats = _sequence(x, *([a, b] if a_completes < 10_220.0 else [b, a]))
+    rewritten = T.COLD_EVENTS.index("history_rewritten")
+    before = (stats.cold[rewritten], sum(stats.gap_ratio[2]))
+    _fold(10_260.0, history=(11, 22, 55, 66), **same)(stats)
+
+    assert stats.cold[rewritten] == before[0], "C continues A's history"
+    assert sum(stats.gap_ratio[2]) == before[1] + 1, "so its miss is an early eviction"
+
+
 def test_a_long_stream_completing_last_keeps_a_branch_no_newer_turn_extended():
     """A sibling sharing the key completes after a newer turn of another
     branch: its history is still one the next turn may continue."""
