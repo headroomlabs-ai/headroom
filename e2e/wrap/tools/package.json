@@ -14,6 +14,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "npm": "12.2.2",
     "cross-spawn": "7.1.2",
+    "css-what": "8.1.0",
     "ws": "8.23.1",
     "zod": "4.6.7",
     "openclaw": {
