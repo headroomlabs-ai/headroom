@@ -152,6 +152,9 @@ class _Turn:
     def observation(self, transforms_applied: Any) -> TurnObservation | None:
         return self._observation
 
+    def conversation_or(self, key: str | None) -> str | None:
+        return self.conversation or key
+
 
 def turn_outcome(observation: TurnObservation | None, **fields: Any) -> Any:
     """An outcome whose request the proxy captured for the `turns` section.

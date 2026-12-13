@@ -102,6 +102,9 @@ class _ExampleTurn:
     def observation(self, transforms_applied: Any) -> Any:
         return self._observation
 
+    def conversation_or(self, key: str | None) -> str | None:
+        return key
+
 
 def _sample_payload() -> dict[str, Any]:
     """One session payload, built through the real aggregator.

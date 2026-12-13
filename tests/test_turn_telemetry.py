@@ -665,6 +665,41 @@ def test_a_responses_conversation_id_is_scoped_to_its_tenant(beacon, second, fir
     assert sum(turns["gap"]["hits"]) + sum(turns["gap"]["misses"]) == gaps
 
 
+def test_an_unread_responses_turn_still_moves_its_tenants_conversation(beacon, monkeypatch):
+    """A turn the reader drops falls back to the outcome's savings key. Scoped
+    to the tenant like a read turn's name, it moves the same conversation's
+    idle clock: the turn one second after it is a one-second gap."""
+    client = proxy(Provider())
+    clock = time.time
+    ahead = [0.0]
+    monkeypatch.setattr(time, "time", lambda: clock() + ahead[0])
+    headers = {**OPENAI, "session_id": "thread-1", "X-Headroom-Tenant-ID": "alpha"}
+    body = {
+        "model": "gpt-4o",
+        "input": [
+            {"role": "user", "content": "check the job"},
+            {"type": "function_call", "call_id": "call_1", "name": "logs", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": job_log()},
+        ],
+    }
+
+    def ask(at: float) -> None:
+        ahead[0] = at
+        response = client.post("/v1/responses", headers=headers, json=body)
+        assert response.status_code == 200, response.text
+
+    ask(100.0)
+    with monkeypatch.context() as full:
+        full.setattr(turn_telemetry, "MAX_PENDING", 0)
+        ask(180.0)
+    ask(181.0)
+    turns = session_event()["turns"]
+    idle = [hit + miss for hit, miss in zip(turns["gap"]["hits"], turns["gap"]["misses"])]
+
+    assert (turns["n"], turns["dropped"]) == (2, 1)
+    assert idle[T.bucket(T.TURN_GAP_EDGES_S, 1.0)] == 1 and sum(idle) == 1, idle
+
+
 def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(beacon):
     def observed(dialect: str, body: dict[str, Any]) -> Any:
         tags: dict[str, Any] = {}

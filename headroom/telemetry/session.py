@@ -1762,7 +1762,7 @@ def _fold_extra(
         observation = capture.observation(get("transforms_applied", ()))
         # The proxy's own name for the conversation first: the outcome has a
         # key only on turns whose savings are booked against one.
-        conversation = capture.conversation or get("conversation_key", None)
+        conversation = capture.conversation_or(get("conversation_key", None))
         if observation is None:
             skip_turn(
                 sess.turn_stats,

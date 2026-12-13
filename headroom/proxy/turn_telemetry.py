@@ -237,6 +237,16 @@ class TurnCapture:
         named: str | None = future.result()["conversation"]
         return named
 
+    def conversation_or(self, key: str | None) -> str | None:
+        """The conversation's name, else `key`, the outcome's own, scoped to
+        the tenant as `responses_conversation` scopes a name: a Responses
+        turn the reader dropped then moves the conversation its read turns
+        are named under, and one tenant's key never meets another's."""
+        named = self.conversation
+        if named is not None or key is None:
+            return named
+        return f"{self._tenant}\0{key}"
+
     def note_server_retrieval(self, marker: str, client_calls: int) -> None:
         if len(self._server_retrievals) < MAX_SERVER_RETRIEVALS:
             self._server_retrievals.append((marker, client_calls))
