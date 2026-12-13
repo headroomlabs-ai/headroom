@@ -853,7 +853,9 @@ parse_install_apply_args() {
           out_min_evidence="${1#*=}"
           shift
         fi
-        validate_positive_integer "${out_min_evidence}"
+        # Match Python's decimal digit limit without overflowing Bash arithmetic.
+        [[ ${#out_min_evidence} -le 4300 && "${out_min_evidence}" =~ ^0*[1-9][0-9]*$ ]] ||
+          die "Invalid value '${out_min_evidence}'"
         # JSON numbers cannot begin with a leading zero.
         out_min_evidence="${out_min_evidence#"${out_min_evidence%%[!0]*}"}"
         ;;

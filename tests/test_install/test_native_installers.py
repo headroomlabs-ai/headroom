@@ -833,6 +833,11 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
         assert not profile_path.exists()
 
         max_evidence = " +9_" + "9" * 4299 + " "
+        if shell == "bash":
+            apply("--min-evidence=" + "9" * 4300)
+            launch = launched_args()
+            assert launch[launch.index("--min-evidence") + 1] == "9" * 4300
+
         for override in (None, "", "11", " +0_11 ", max_evidence):
             if override is not None:
                 env[evidence_env] = override
@@ -866,6 +871,16 @@ def test_native_installer_preserves_learning_controls(shell: str, tmp_path: Path
         manifest_bytes = manifest_path.read_bytes()
         container_state_path = Path(env["FAKE_DOCKER_STATE"])
         container_state = container_state_path.read_bytes()
+        if shell == "bash":
+            # This 4,301-digit value wraps to 1 in Bash arithmetic.
+            result = apply("--min-evidence", "1" + "0" * 4299 + "1", check=False)
+            assert _read_fake_docker_log(env) == docker_calls
+            assert result.returncode != 0
+            assert "Invalid value" in result.stderr
+            assert manifest_path.read_bytes() == manifest_bytes
+            assert state_path.read_bytes() == state
+            assert container_state_path.read_bytes() == container_state
+
         start_command = [*wrapper_command, "install", "start", "--profile", "learning"]
         apply_command = [
             *wrapper_command,
