@@ -1312,7 +1312,21 @@ def _varied_code_inputs() -> list[str]:
         f"{cpp_basic}\n// variant 1",
         f"{typescript_basic}\n// variant 1",
         f"{python_orchestrator}\n# variant 1",
+        *_real_source_safety_inputs(),
     ]
+
+
+_SAFETY_INPUT_DIR = Path(__file__).resolve().parent / "code_compressor_inputs"
+
+
+def _real_source_safety_inputs() -> list[str]:
+    """Scrubbed (ASCII-only) slices of headroom's own source covering the
+    CodeAwareCompressor safety checks: a definition after top-level code
+    (returned unchanged), Rust attributes kept on their items, a file cut
+    mid-expression (invalid input, returned unchanged), and a multi-line
+    `impl` header. Stored as `.txt` so linters and test collectors skip
+    the deliberately invalid fragment."""
+    return [path.read_text(encoding="utf-8") for path in sorted(_SAFETY_INPUT_DIR.glob("*.txt"))]
 
 
 def _docstring_mode_inputs() -> list[str]:
