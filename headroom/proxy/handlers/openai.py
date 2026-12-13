@@ -2189,9 +2189,13 @@ class _WsTurnMeasures:
         self._deferred: dict[str | None, _WsFrame] = {}
         self._named = False
         self._sent = 0
-        self._settled = _WsFrame()  # the newest rewritten frame that has ended
+        # Per conversation key, the pair of its newest-sent rewritten frame
+        # whose response has ended: what the funnel's baseline must hold.
+        self._latest: dict[str, _WsFrame] = {}
 
     def _defer(self, frame: _WsFrame) -> None:
+        if not (frame.saved or frame.attempted or frame.rows or frame.tool_tags):
+            return  # nothing to carry: a zero bucket must not hand out a pair
         key = frame.conversation[0] if frame.conversation else None
         if frame.conversation is not None and key is None:
             key = _REWRITTEN_UNKEYED  # not the same as a frame nothing rewrote
@@ -2205,8 +2209,13 @@ class _WsTurnMeasures:
             self._deferred.setdefault(None, _WsFrame()).absorb(self._deferred.pop(oldest))
 
     def _end(self, frame: _WsFrame) -> None:
-        if frame.conversation is not None and frame.seq > self._settled.seq:
-            self._settled = _WsFrame(conversation=frame.conversation, seq=frame.seq)
+        key = frame.conversation[0] if frame.conversation else None
+        known = self._latest.get(key) if key is not None else None
+        if key is not None and (known is None or frame.seq > known.seq):
+            self._latest.pop(key, None)
+            self._latest[key] = _WsFrame(conversation=frame.conversation, seq=frame.seq)
+            if len(self._latest) > 512:  # bound: the oldest conversation restarts
+                self._latest.pop(next(iter(self._latest)))
 
     def _bound(self, response_id: str | None) -> _WsFrame | None:
         return next((f for f in self._frames if response_id and f.response_id == response_id), None)
@@ -2236,6 +2245,8 @@ class _WsTurnMeasures:
         if frame is None:
             return
         self._frames.remove(frame)
+        if frame.failed:  # an error already ended it; this is its late terminal event
+            return
         self._end(frame)
         if not completed:
             self._defer(frame)
@@ -2267,7 +2278,11 @@ class _WsTurnMeasures:
         ``None`` when that response did not complete with usage."""
         frame, self._completed = self._completed, None
         if frame is not None:
-            keyed = [b for k, b in self._deferred.items() if k not in (None, _REWRITTEN_UNKEYED)]
+            keyed = [
+                b
+                for k, b in self._deferred.items()
+                if k not in (None, _REWRITTEN_UNKEYED) and b.saved
+            ]
             if frame.conversation is None and keyed:
                 frame.conversation = max(keyed, key=lambda b: b.seq).conversation
             own_key = frame.conversation[0] if frame.conversation else None
@@ -2279,11 +2294,11 @@ class _WsTurnMeasures:
                 bucket = self._deferred.pop(key, None)
                 if bucket is None:
                     continue
-                if own_key is not None and bucket.conversation and bucket.seq > frame.seq:
-                    frame.conversation, frame.seq = bucket.conversation, bucket.seq
                 frame.absorb(bucket)
-            if frame.conversation is None and frame.saved == 0:
-                frame.conversation = self._settled.conversation
+            if own_key is not None and own_key in self._latest:
+                # The newest-sent frame of this conversation that has ended:
+                # this frame's own unless a newer one ended first.
+                frame.conversation = self._latest[own_key].conversation
         return frame
 
     def close(self) -> _WsFrame:
