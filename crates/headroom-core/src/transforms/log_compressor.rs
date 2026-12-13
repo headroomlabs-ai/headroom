@@ -395,6 +395,9 @@ impl LevelClassifier {
         let bytes = line.as_bytes();
         let mut accepted: Option<LogLevel> = None;
         let mut ambiguous_error = false;
+        // A warning level that is not itself a count (`WARN: ...`, not
+        // `2 WARNING entries`) stays a warning beside a zero-count ERROR.
+        let mut explicit_warn = false;
         for m in self.automaton.find_iter(line) {
             if !is_word_boundary(bytes, m.start(), m.end()) {
                 continue;
@@ -413,6 +416,9 @@ impl LevelClassifier {
                 ambiguous_error = true;
                 continue;
             }
+            if level == LogLevel::Warn && !follows_count(line, m.start()) {
+                explicit_warn = true;
+            }
             accepted = Some(match accepted {
                 Some(prev) if level_severity(prev) >= level_severity(level) => prev,
                 _ => level,
@@ -423,7 +429,7 @@ impl LevelClassifier {
         }
         match accepted {
             Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false),
-            _ if ambiguous_error => (LogLevel::Error, true),
+            _ if ambiguous_error && !explicit_warn => (LogLevel::Error, true),
             other => (other.unwrap_or(LogLevel::Unknown), false),
         }
     }
@@ -454,6 +460,14 @@ fn follows_zero(line: &str, match_start: usize) -> bool {
     let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     cleaned == "0" || cleaned.eq_ignore_ascii_case("zero")
+}
+
+/// True when the whitespace token right before `match_start` is a number
+/// (`2 WARNING entries`), so the keyword names what was counted.
+fn follows_count(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// True when the `0` before `match_start` is a numbered ID (`worker 0 ERROR`,
@@ -604,10 +618,13 @@ fn has_inline_cr(content: &str) -> bool {
 }
 
 /// For each `\n`-delimited line that contains inline `\r` progress overwrites,
-/// keep the final overwritten segment plus any earlier segment carrying a
-/// warning/fail/error level (`ERROR lost\rDownloading 10%\rDownloading 100%`
-/// keeps the error), while preserving the entire trailing `\r+` terminator run
-/// (e.g. `\r\n` and PTY `\r\r\n`) intact.
+/// keep the final overwritten segment plus any earlier segment that is not a
+/// progress update of it: one carrying a warning/fail/error level, or one whose
+/// words differ from the final segment's (`ERROR lost\rDownloading 10%\rDownloading
+/// 100%` keeps the error and drops `Downloading 10%`). Each kept segment becomes
+/// its own line, so severity selection and the unclassified fallback see it as a
+/// separate record. The trailing `\r+` terminator run (e.g. `\r\n` and PTY
+/// `\r\r\n`) stays on the final segment.
 fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
     let mut out = String::with_capacity(content.len());
     for (idx, line) in content.split('\n').enumerate() {
@@ -617,20 +634,34 @@ fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
         let body = line.trim_end_matches('\r');
         let trailing_crs = &line[body.len()..];
         if let Some(pos) = body.rfind('\r') {
+            let final_segment = &body[pos + 1..];
             for segment in body[..pos].split('\r') {
                 let (level, _) = levels.classify_with_confidence(segment);
-                if matches!(level, LogLevel::Error | LogLevel::Fail | LogLevel::Warn) {
+                if segment.trim().is_empty() {
+                    continue;
+                }
+                if matches!(level, LogLevel::Error | LogLevel::Fail | LogLevel::Warn)
+                    || !is_progress_update_of(segment, final_segment)
+                {
                     out.push_str(segment);
-                    out.push('\r');
+                    out.push('\n');
                 }
             }
-            out.push_str(&body[pos + 1..]);
+            out.push_str(final_segment);
         } else {
             out.push_str(body);
         }
         out.push_str(trailing_crs);
     }
     out
+}
+
+/// True when `segment` is an earlier frame of the progress line `last`: both
+/// carry the same letters once digits, bars and punctuation are ignored
+/// (`Downloading 10%` vs `Downloading 100%`).
+fn is_progress_update_of(segment: &str, last: &str) -> bool {
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    letters(segment) == letters(last)
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -3296,6 +3327,13 @@ mod tests {
                 "{line}"
             );
         }
+        // An explicit warning level beside a zero-count ERROR stays a warning.
+        assert_eq!(
+            lc.classify_with_confidence(
+                "WARN: falling back to read-only mode after observing 0 ERROR entries"
+            ),
+            (LogLevel::Warn, false)
+        );
         // A numbered ID before the `0` makes the level explicit.
         for line in [
             "worker 0 ERROR database connection lost",
@@ -3455,6 +3493,64 @@ mod tests {
         assert!(res.compressed.contains("ERROR database connection lost"));
         assert!(res.compressed.contains("Downloading 100%"));
         assert!(!res.compressed.contains("Downloading 10%\r"));
+    }
+
+    /// `max_errors=3` with two errors before and one after `diagnostic`, all
+    /// outside each other's context windows: the error quota is full.
+    fn compress_between_full_error_quota(diagnostic: &str) -> String {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            max_errors: 3,
+            ..LogCompressorConfig::default()
+        });
+        let special = [
+            (20, "ERROR first failure".to_string()),
+            (60, "ERROR second failure".to_string()),
+            (120, diagnostic.to_string()),
+            (180, "ERROR final failure".to_string()),
+        ];
+        compressor
+            .compress(&routine_log_with(&special, 230), 1.0)
+            .0
+            .compressed
+    }
+
+    #[test]
+    fn inline_cr_warning_segment_kept_when_error_quota_full() {
+        for diagnostic in [
+            "WARN: falling back to read-only mode\rERROR retrying",
+            "ERROR retrying\rWARN: falling back to read-only mode",
+        ] {
+            let compressed = compress_between_full_error_quota(diagnostic);
+            assert!(
+                compressed.contains("WARN: falling back to read-only mode"),
+                "{diagnostic:?}: {compressed}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_warning_with_zero_error_count_kept_when_error_quota_full() {
+        let diagnostic = "WARN: falling back to read-only mode after observing 0 ERROR entries";
+        assert!(compress_between_full_error_quota(diagnostic).contains(diagnostic));
+    }
+
+    #[test]
+    fn inline_cr_unclassified_diagnostic_kept_for_fallback() {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let special = [(
+            100,
+            "permission denied: /var/lib/postgres/data\rDownloading 100%".to_string(),
+        )];
+        let (res, _) = compressor.compress(&routine_log_with(&special, 200), 1.0);
+        assert!(
+            res.compressed
+                .contains("permission denied: /var/lib/postgres/data"),
+            "{}",
+            res.compressed
+        );
     }
 
     #[test]
