@@ -15,6 +15,7 @@ from headroom.install.state import load_manifest, save_manifest
 def test_learning_project_storage_round_trips_into_runtime(monkeypatch, tmp_path: Path) -> None:
     """A persistent profile must carry learning/project storage without patches."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
 
     manifest = build_manifest(
         profile="memory-project",
