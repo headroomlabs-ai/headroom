@@ -1895,16 +1895,17 @@ def test_codex_session_launch_settings_drop_upstream_for_marked_route_under_bare
 
 
 def _stub_headroom_probe(monkeypatch: pytest.MonkeyPatch, live: set[int]) -> list[int]:
-    """Answer the Headroom ``/livez`` probe for ``live`` ports; return probed ports."""
+    """Answer ``/livez`` as Headroom on ``live`` ports, with nothing listening
+    elsewhere; return the probed ports."""
     import headroom.cli.port_discovery as port_discovery
 
     probed: list[int] = []
 
-    def probe(port: int, *args: object, **kwargs: object) -> bool:
+    def probe(port: int, *args: object, **kwargs: object) -> bool | None:
         probed.append(port)
-        return port in live
+        return True if port in live else None
 
-    monkeypatch.setattr(port_discovery, "headroom_proxy_identified", probe)
+    monkeypatch.setattr(port_discovery, "headroom_proxy_identity", probe)
     return probed
 
 
@@ -1965,11 +1966,13 @@ def test_codex_session_launch_settings_root_url_edit_keeps_marked_route_ours(
 ) -> None:
     # Only the built-in provider's root openai_base_url changed; init's marked
     # table still points at the proxy, so it must not become the upstream.
+    # Nothing answers on 8787 here, so the default port decides.
     _set_test_home(monkeypatch, tmp_path)
     codex_home = tmp_path / "custom-codex-home"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setattr(wrap_mod, "_project_name_from_cwd", lambda: None)
+    probed = _stub_headroom_probe(monkeypatch, live=set())
     (codex_home / "config.toml").write_text(
         "# --- Headroom init provider ---\n"
         'model_provider = "headroom"\n'
@@ -1988,6 +1991,7 @@ def test_codex_session_launch_settings_root_url_edit_keeps_marked_route_ours(
         environ={"CODEX_HOME": str(codex_home), "HEADROOM_ALLOWED_BASE_URLS": "127.0.0.1"},
     )
 
+    assert probed == [8787]
     assert args == (
         "--config",
         'model_providers.headroom.base_url="http://127.0.0.1:9898/v1"',
@@ -2012,6 +2016,7 @@ def test_codex_session_launch_settings_marked_route_on_recorded_init_port(
     import headroom.install.state as install_state
 
     monkeypatch.setattr(install_state, "list_manifests", lambda: [SimpleNamespace(port=8790)])
+    probed = _stub_headroom_probe(monkeypatch, live=set())
     (codex_home / "config.toml").write_text(
         "# --- Headroom init provider ---\n"
         'model_provider = "headroom"\n'
@@ -2026,6 +2031,7 @@ def test_codex_session_launch_settings_marked_route_on_recorded_init_port(
     _, env, _ = wrap_mod._codex_session_launch_settings(
         port=9898, codex_args=("resume", "s"), environ=environ
     )
+    assert probed == [8790]
     assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
 
 
@@ -2063,6 +2069,7 @@ def test_codex_session_launch_settings_marked_route_on_unrecorded_port_matching_
     import headroom.install.state as install_state
 
     monkeypatch.setattr(install_state, "list_manifests", lambda: [SimpleNamespace(port=8795)])
+    probed = _stub_headroom_probe(monkeypatch, live=set())
     (codex_home / "config.toml").write_text(
         f"{marker_start}\n"
         'model_provider = "headroom"\n'
@@ -2081,6 +2088,7 @@ def test_codex_session_launch_settings_marked_route_on_unrecorded_port_matching_
         environ={"CODEX_HOME": str(codex_home), "HEADROOM_ALLOWED_BASE_URLS": "127.0.0.1"},
     )
 
+    assert probed == [wrap_mod._codex_url_port(proxy_url)]
     assert args == (
         "--config",
         'model_providers.headroom.base_url="http://127.0.0.1:8787/v1"',
@@ -2375,11 +2383,12 @@ def _launch_against_allowlisted_gateway(
     tmp_path: Path,
     server_port: int,
     root_url: str = "https://api.openai.com/v1",
+    allowed: str = "exact",
 ) -> tuple[str, tuple[str, ...], dict[str, str]]:
     # Init's marked table on the server's port, a root repointed at the
-    # built-in OpenAI URL (or at the same URL as the table), an exact allowlist
-    # entry for that port and a wrap on 9898: the configuration signals
-    # disagree, so only the probe decides.
+    # built-in OpenAI URL (or at the same URL as the table), an allowlist entry
+    # covering that port (its exact origin or the bare 127.0.0.1 host) and a
+    # wrap on 9898: the configuration signals disagree, so only the probe decides.
     provider_url = f"http://127.0.0.1:{server_port}/v1"
     if root_url == "same-as-provider":
         root_url = provider_url
@@ -2389,7 +2398,9 @@ def _launch_against_allowlisted_gateway(
         codex_args=("resume", "s"),
         environ={
             "CODEX_HOME": str(codex_home),
-            "HEADROOM_ALLOWED_BASE_URLS": f"http://127.0.0.1:{server_port}",
+            "HEADROOM_ALLOWED_BASE_URLS": (
+                f"http://127.0.0.1:{server_port}" if allowed == "exact" else "127.0.0.1"
+            ),
         },
     )
     return provider_url, args, env
@@ -2410,24 +2421,27 @@ def _launch_against_allowlisted_gateway(
     ["https://api.openai.com/v1", "same-as-provider"],
     ids=["root-builtin-openai", "root-repointed-too"],
 )
+@pytest.mark.parametrize("allowed", ["exact", "bare-host"])
 def test_codex_session_launch_settings_probe_tells_proxy_from_gateway(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     livez: dict[str, Any] | None,
     ours: bool,
     root_url: str,
+    allowed: str,
 ) -> None:
     # Decided by a real /livez request to a real local server: only the
-    # explicit Headroom identity makes the exact-allowlisted port ours. A
-    # gateway's generic {"alive", "version"} health answer is inconclusive
-    # and keeps the gateway, also when the operator repointed both the root
-    # openai_base_url and the marked table at it, so the two URLs match.
+    # explicit Headroom identity makes the allowlisted port ours. A gateway's
+    # generic {"alive", "version"} health answer is inconclusive and keeps the
+    # gateway, also when the operator repointed both the root openai_base_url
+    # and the marked table at it, so the two URLs match, and also when a bare
+    # 127.0.0.1 entry rather than the exact origin allowlists it.
     for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
     server = _serve_json({"/livez": (200, livez, None)} if livez is not None else {})
     try:
         provider_url, args, env = _launch_against_allowlisted_gateway(
-            monkeypatch, tmp_path, server.server_address[1], root_url
+            monkeypatch, tmp_path, server.server_address[1], root_url, allowed
         )
     finally:
         server.shutdown()
@@ -2533,8 +2547,74 @@ def test_codex_session_launch_settings_marked_route_on_operator_headroom_port(
         },
     )
 
-    assert probed == []
+    assert probed == [8790]
     assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
+
+
+@pytest.mark.parametrize(
+    ("livez", "ours"),
+    [
+        (_HEADROOM_LIVEZ, True),
+        ({"alive": True, "version": "1.0"}, False),
+        ({"status": "ok"}, False),
+    ],
+    ids=["headroom-proxy", "legacy-shape-gateway", "other-server"],
+)
+def test_codex_session_launch_settings_probe_outranks_operator_port_under_bare_allowlist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, livez: dict[str, Any], ours: bool
+) -> None:
+    # HEADROOM_PORT names the marked table's port, but a bare 127.0.0.1 entry
+    # also covers a gateway there. Whatever answers /livez on that port
+    # outranks the recorded port: only Headroom's identity drops the upstream.
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    server = _serve_json({"/livez": (200, livez, None)})
+    server_port = server.server_address[1]
+    provider_url = f"http://127.0.0.1:{server_port}/v1"
+    codex_home = _init_config_with_root(
+        monkeypatch, tmp_path, provider_url, "https://api.openai.com/v1"
+    )
+    monkeypatch.setenv("HEADROOM_PORT", str(server_port))
+    try:
+        _, env, _ = wrap_mod._codex_session_launch_settings(
+            port=9898,
+            codex_args=("resume", "s"),
+            environ={
+                "CODEX_HOME": str(codex_home),
+                "HEADROOM_ALLOWED_BASE_URLS": "127.0.0.1",
+                "HEADROOM_PORT": "9898",
+            },
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if ours:
+        assert wrap_mod._UPSTREAM_BASE_URL_ENV_VAR not in env
+    else:
+        assert env[wrap_mod._UPSTREAM_BASE_URL_ENV_VAR] == provider_url
+
+
+def test_headroom_proxy_identity_tells_no_listener_from_other_server() -> None:
+    import socket
+
+    from headroom.cli.port_discovery import headroom_proxy_identity
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    assert headroom_proxy_identity(closed_port) is None
+    for routes, expected in (
+        ({"/livez": (200, _HEADROOM_LIVEZ, None)}, True),
+        ({"/livez": (200, {"status": "ok"}, None)}, False),
+        ({}, False),
+    ):
+        server = _serve_json(routes)
+        try:
+            assert headroom_proxy_identity(server.server_address[1]) is expected
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 _HEADROOM_TABLE = '[model_providers.headroom]\nbase_url = "http://127.0.0.1:8787/v1"\n'

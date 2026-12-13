@@ -3384,14 +3384,16 @@ def _codex_marked_route_is_ours(
 ) -> bool:
     """Whether a marked ``[model_providers.headroom]`` URL is still Headroom's route.
 
-    The table is ours when it names this wrap's own port. An exact
-    ``HEADROOM_ALLOWED_BASE_URLS`` origin for its port marks the operator's
-    gateway, even when the root ``openai_base_url`` was repointed to the same
-    URL, unless a Headroom proxy identifies itself on ``/livez`` there. The
-    live answer is the only signal that tells a running Headroom proxy from a
-    gateway when the configuration signals disagree, so it must be the
-    explicit ``service: headroom-proxy`` identity; a generic health response
-    leaves the gateway in place. Without an exact entry, Headroom writes the
+    The table is ours when it names this wrap's own port. When
+    ``HEADROOM_ALLOWED_BASE_URLS`` covers its port, by exact origin or by a
+    bare ``127.0.0.1`` host, the operator may have repointed both the table and
+    the root ``openai_base_url`` at a gateway there, so whatever answers
+    ``/livez`` on that port decides: the explicit ``service: headroom-proxy``
+    identity makes it ours, and any other answer (a generic health response,
+    another JSON, a 404) leaves the gateway in place. The live answer is the
+    only signal that tells a running Headroom proxy from a gateway when the
+    configuration signals disagree. With nothing listening there, an exact
+    entry still marks the operator's gateway. Otherwise Headroom writes the
     same proxy URL to the table and to the root ``openai_base_url``, so a
     table that still equals the root is ours. The root key belongs to the
     built-in provider and is edited on its own, so a root that differs proves
@@ -3399,7 +3401,7 @@ def _codex_marked_route_is_ours(
     while a Headroom proxy answers there (``wrap codex --prepare-only --port N``
     records no port).
     """
-    from headroom.cli.port_discovery import discovery_enabled, headroom_proxy_identified
+    from headroom.cli.port_discovery import discovery_enabled, headroom_proxy_identity
 
     try:
         parts = urllib.parse.urlsplit(url.strip())
@@ -3412,13 +3414,18 @@ def _codex_marked_route_is_ours(
     if url_port == port:
         return True
     allow = allowlisted_destinations(environ=environ)
-    exact = allow is not None and ("http", "127.0.0.1", url_port) in allow[1]
-    if not exact:
-        if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
-            return True
-        if url_port in _codex_headroom_proxy_ports(port):
-            return True
-    return discovery_enabled(environ) and headroom_proxy_identified(url_port)
+    listed = allow is not None and destination_listed(allow, "http", "127.0.0.1", url_port)
+    discover = discovery_enabled(environ)
+    identity = headroom_proxy_identity(url_port) if listed and discover else None
+    if identity is not None:
+        return identity
+    if allow is not None and ("http", "127.0.0.1", url_port) in allow[1]:
+        return False
+    if isinstance(root_url, str) and root_url.strip().rstrip("/") == url.strip().rstrip("/"):
+        return True
+    if url_port in _codex_headroom_proxy_ports(port):
+        return True
+    return not listed and discover and headroom_proxy_identity(url_port) is True
 
 
 def _is_generated_codex_proxy_url(
