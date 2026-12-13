@@ -343,11 +343,24 @@ def test_steering_after_message_growth_settles_the_signed_delta_once(
     assert out["tokens_saved"] + out["tool_tokens_saved"] == expected
 
 
+class _FoldMessagesGrowSystem:
+    name = savings_source = "fold_grow"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.messages = [{**m, "content": "folded"} for m in ctx.messages]
+        ctx.system = [{**block, "text": block["text"] + "Be brief."} for block in ctx.system]
+
+
+@pytest.mark.parametrize(
+    "hook", [_ShortenSystem, _FoldMessagesGrowSystem], ids=["system-cut", "system-growth"]
+)
 def test_steering_is_in_the_forwarded_token_count_and_ratio(
-    make_headroom_client, monkeypatch
+    make_headroom_client, monkeypatch, hook
 ) -> None:
     """The steering block the gateway appends is forwarded, so ``tokens_after``
-    and the compression ratio count it, not only the saving."""
+    and the compression ratio count it, not only the saving, whether the hook
+    shortened the system prompt or grew it while folding messages."""
     from headroom.proxy.turn_hooks import clear_turn_hooks
     from headroom.tokenizers import get_tokenizer
 
@@ -357,14 +370,14 @@ def test_steering_is_in_the_forwarded_token_count_and_ratio(
     body = {
         "model": "claude-sonnet-4-5",
         "system": system,
-        "messages": [{"role": "user", "content": "hi"}],
+        "messages": [{"role": "user", "content": _LONG}],
         "gateway": {"can_redrive": False, "can_relay_response": False},
     }
 
     def _out(shaper: str) -> dict[str, Any]:
         clear_turn_hooks()
         monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", shaper)
-        register_turn_hook(_ShortenSystem())
+        register_turn_hook(hook())
         resp = compress(make_headroom_client(optimize=False), json.loads(json.dumps(body)))
         assert resp.status_code == 200, resp.text
         return resp.json()
@@ -380,3 +393,8 @@ def test_steering_is_in_the_forwarded_token_count_and_ratio(
     assert shaped["tokens_before"] == plain["tokens_before"]
     assert shaped["tokens_after"] == plain["tokens_after"] + steering
     assert shaped["compression_ratio"] == shaped["tokens_after"] / shaped["tokens_before"]
+
+    def _headline(out: dict[str, Any]) -> int:
+        return int(out["tokens_saved"]) + int(out["tool_tokens_saved"])
+
+    assert _headline(shaped) == _headline(plain) - steering
