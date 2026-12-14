@@ -974,6 +974,67 @@ def test_publication_after_both_ownership_checks_is_refused(tmp_path, caplog, mo
     assert second.read_bytes() == claimed
 
 
+def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    """The reverse order: the explicitly configured backend publishes second.
+
+    Both backends load while ``toin.v3.json`` is absent. The ``toin.json``
+    backend publishes while the explicit backend is serializing; the explicit
+    save must refuse rather than rename over that store.
+    """
+    legacy = tmp_path / "toin.json"
+    explicit = tmp_path / "toin.v3.json"
+    _legacy_v2_store(legacy, range(0, 2))
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(explicit), auto_save_interval=0))
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(legacy), auto_save_interval=0))
+    assert not explicit.exists()
+
+    real_mkstemp = fs_backend_module.tempfile.mkstemp
+    published: list[bytes] = []
+
+    def mkstemp_then_claim(*args, **kwargs):
+        created = real_mkstemp(*args, **kwargs)
+        if not published:
+            published.append(b"")
+            with monkeypatch.context() as inner:
+                inner.setattr(fs_backend_module.tempfile, "mkstemp", real_mkstemp)
+                _record(other, 5)
+                other.save()  # the toin.json backend's first publication
+            published[0] = explicit.read_bytes()
+        return created
+
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", mkstemp_then_claim)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(toin, 9)
+        toin.save()
+
+    assert published[0]
+    assert explicit.read_bytes() == published[0]
+    assert toin._dirty
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
+
+
+def test_explicit_v3_backend_keeps_saving_after_its_first_publication(tmp_path) -> None:
+    """Exclusive first publication applies once: later saves replace the own store."""
+    explicit = tmp_path / "toin.v3.json"
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(explicit), auto_save_interval=0))
+    _record(toin, 1)
+    toin.save()
+    _record(toin, 2)
+    toin.save()
+    assert not toin._dirty
+
+    restarted = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(explicit), auto_save_interval=0)
+    )
+    saved = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert {_signature(1).structure_hash, _signature(2).structure_hash} <= saved
+
+
 def test_transient_read_error_at_startup_still_allows_the_next_save(tmp_path) -> None:
     """One failed ownership probe must not guard the store for the whole process.
 

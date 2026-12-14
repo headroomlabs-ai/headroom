@@ -266,6 +266,10 @@ class FileSystemTOINBackend:
         # A store published there later by another instance carries history
         # this process never loaded, so it must not be replaced either.
         self._destination_read = False
+        # Set when load() found a versioned file configured in place
+        # (``toin.v3.json``) absent: a ``toin.json`` backend derives the same
+        # path, so the first publication must not replace a store it claims.
+        self._publish_exclusive = False
         if store_version:
             self.configure_version(store_version)
 
@@ -543,22 +547,28 @@ class FileSystemTOINBackend:
         published by hard link instead: the kernel fails with
         ``FileExistsError`` rather than replacing whatever appeared, making the
         first publication atomic against another backend claiming the path.
-        A destination this process read or wrote is replaced as before, as is a
-        malformed one (it holds no readable history) and the unversioned layout
-        (no other configured path can claim that file).
+        The same holds for a versioned file configured in place
+        (``toin.v3.json``) that was absent at load, since a ``toin.json``
+        backend derives that path. A destination this process read or wrote is
+        replaced as before, as is a malformed one (it holds no readable
+        history) and the unversioned layout (no other configured path can
+        claim that file).
         """
-        if self._pre_upgrade_path is None or self._destination_read:
+        if not self._publish_exclusive and (
+            self._pre_upgrade_path is None or self._destination_read
+        ):
             Path(tmp_path).replace(self._path)
             return
-        state = self._destination_state()
-        if state in ("ours", "foreign", "unreadable"):
-            raise ValueError(
-                f"TOIN store {self._path} was published after this process started; "
-                "refusing to overwrite history this process never loaded"
-            )
-        if state == "malformed":
-            Path(tmp_path).replace(self._path)
-            return
+        if self._pre_upgrade_path is not None:
+            state = self._destination_state()
+            if state in ("ours", "foreign", "unreadable"):
+                raise ValueError(
+                    f"TOIN store {self._path} was published after this process started; "
+                    "refusing to overwrite history this process never loaded"
+                )
+            if state == "malformed":
+                Path(tmp_path).replace(self._path)
+                return
         try:
             os.link(tmp_path, self._path)
         except FileExistsError:
@@ -638,6 +648,11 @@ class FileSystemTOINBackend:
         # Only the versioned layout has a destination another configured path
         # can claim; elsewhere this process always owns the file.
         self._destination_read = self._pre_upgrade_path is None or destination_state == "ours"
+        self._publish_exclusive = (
+            self._pre_upgrade_path is None
+            and self._store_version is not None
+            and not _store_present(self._path)
+        )
         read_path = self._read_path(destination_state)
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
@@ -738,6 +753,7 @@ class FileSystemTOINBackend:
                 self._publish(tmp_path)
                 # The destination now holds this process's own store.
                 self._destination_read = True
+                self._publish_exclusive = False
             except Exception:
                 try:
                     Path(tmp_path).unlink()
