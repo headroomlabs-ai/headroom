@@ -306,6 +306,77 @@ def test_source_after_more_than_four_long_examples_stays_code(
     assert strategy not in _KOMPRESS_ROUTES
 
 
+_ARCHIVE_NOTE = (
+    "from the archive we copied the nightly records.\n"
+    "Every record reached the reporting area.\n"
+    "The next report will arrive tomorrow.\n"
+)
+_ARCHIVE_INTRO = "This report summarizes the batches completed this week.\n\n"
+_ARCHIVE_SOURCE = (
+    "import os\n"
+    "import sys\n"
+    "from pathlib import Path\n\n"
+    "def archive_root() -> Path:\n"
+    "    return Path(os.environ.get('ARCHIVE', sys.prefix))\n"
+)
+
+
+def _fenced(body: str, opener: str = "```text", closer: str = "```") -> str:
+    return f"{opener}\n{body}{closer}\n"
+
+
+def _long_examples_then_source() -> str:
+    prose = "".join(
+        f"Step {i} copies the nightly archive into the reporting area again.\n" for i in range(12)
+    )
+    example = _fenced(prose)
+    return (
+        '"""Archive helpers.\n\n'
+        + example * 3
+        + '"""\n\n'
+        + 'USAGE = """```text\n'
+        + prose
+        + '```"""\n\n'
+        + _ARCHIVE_SOURCE
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "is_code"),
+    [
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE) * 4, False),
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE) * 5, False),
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE) * 9, False),
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE, "```md") * 6, False),
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE, "```") * 6, False),
+        (_ARCHIVE_INTRO + _fenced(_ARCHIVE_NOTE, "~~~text", "~~~") * 6, False),
+        (_ARCHIVE_INTRO + _fenced("import duties were filed today.\n" + _ARCHIVE_NOTE) * 6, False),
+        (_long_examples_then_source(), True),
+        ('"""Archive notes.\n\n' + _fenced(_ARCHIVE_NOTE) * 6 + '"""\n\n' + _ARCHIVE_SOURCE, True),
+        ("".join(f'TAG_{i} = "```"\n' + _ARCHIVE_SOURCE for i in range(6)), True),
+    ],
+    ids=[
+        "four_text_blocks",
+        "five_text_blocks",
+        "nine_text_blocks",
+        "md_tagged_blocks",
+        "bare_blocks",
+        "tilde_blocks",
+        "two_keyword_lines_per_block",
+        "source_after_four_long_examples",
+        "source_after_six_keyword_examples",
+        "source_split_by_string_fences",
+    ],
+)
+def test_keyword_like_prose_lines_do_not_make_fenced_prose_code(
+    monkeypatch: pytest.MonkeyPatch, text: str, is_code: bool
+) -> None:
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    view = _numbered(text, "\t", start=1)
+    strategy = ContentRouter(ContentRouterConfig())._determine_strategy(view)
+    assert (strategy not in _KOMPRESS_ROUTES) is is_code
+
+
 @pytest.mark.parametrize("text", [_PYTEST, _LOG], ids=["pytest", "log"])
 def test_command_output_routing_is_unchanged(router: ContentRouter, text: str) -> None:
     assert router._determine_strategy(text) is CompressionStrategy.LOG

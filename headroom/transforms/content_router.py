@@ -83,9 +83,11 @@ from .compressor_registry import (
     CompressOutput,
 )
 from .content_detector import (
+    _CODE_MIN_CONFIDENCE,
     _CODE_PATTERNS,
     ContentType,
     DetectionResult,
+    _try_detect_code,
     _try_detect_git_status,
     _try_detect_log,
     _try_detect_search,
@@ -1888,8 +1890,9 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
     # line holding a fence marker and judge each piece alone. Any piece of code
     # is enough, unless the text outside fences is a Markdown document. Only a
     # bounded number of pieces reach the detector: those with the most lines
-    # that look like code, then the largest. If a piece left unjudged still has
-    # such a line, it may be code, so the view is kept as code.
+    # that look like code, then the largest. A piece left unjudged keeps the view
+    # as code only if the regex code scorer alone would call it code: a lone
+    # keyword-like prose line ("from the archive ...") is not enough.
     if _has_markdown_heading(_outside_fences(body_lines, False)):
         return None
     ranked = sorted(
@@ -1905,7 +1908,7 @@ def _try_detect_code_view(content: str) -> DetectionResult | None:
         body = _detect_code(piece)
         if body is not None:
             return _as_code_view(body)
-    if any(signal for signal, _, _ in ranked[_CODE_VIEW_MAX_FENCE_PIECES:]):
+    if any(_scores_as_code(piece) for _, _, piece in ranked[_CODE_VIEW_MAX_FENCE_PIECES:]):
         return DetectionResult(content_type=ContentType.SOURCE_CODE, confidence=0.8, metadata={})
     return None
 
@@ -1916,6 +1919,21 @@ _CODE_SIGNAL_PATTERNS = tuple(p for group in _CODE_PATTERNS.values() for p in gr
 def _code_signal_lines(lines: list[str]) -> int:
     """How many of ``lines`` match a source-code pattern (``def``, ``import``, ...)."""
     return sum(1 for line in lines if any(p.match(line) for p in _CODE_SIGNAL_PATTERNS))
+
+
+def _scores_as_code(lines: list[str]) -> bool:
+    """Whether the regex code scorer calls ``lines`` code, as shown or without blanks.
+
+    It needs several same-language pattern hits at a minimum share of the
+    rows, so it never runs a detector backend and stays cheap per piece.
+    """
+    as_shown = "\n".join(lines)
+    compact = "\n".join(line for line in lines if line.strip())
+    return any(
+        (result := _try_detect_code(probe)) is not None
+        and result.confidence >= _CODE_MIN_CONFIDENCE
+        for probe in (as_shown, compact)
+    )
 
 
 _FENCE_ANYWHERE_RE = re.compile(r"`{3,}|~{3,}")
