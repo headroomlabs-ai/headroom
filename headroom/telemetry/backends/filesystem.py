@@ -257,6 +257,11 @@ class FileSystemTOINBackend:
         # Set when load() could not read the store (e.g. a permission error):
         # what is on disk is unknown, so save() must not replace it.
         self._read_blocked = False
+        # Set when load() fell back to the pre-upgrade store because this
+        # layout's store could not be opened. Restored read access alone does
+        # not reconcile that history: memory holds the legacy snapshot only, so
+        # save() stays guarded until a load actually reads the store.
+        self._destination_unread = False
         if store_version:
             self.configure_version(store_version)
 
@@ -566,7 +571,9 @@ class FileSystemTOINBackend:
 
     def _read_store(self) -> dict[str, Any]:
         """Read the active store; OSError propagates to load()."""
-        read_path = self._read_path()
+        destination_state = self._destination_state()
+        self._destination_unread = destination_state == "unreadable"
+        read_path = self._path if destination_state == "ours" else self._read_path()
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
         )
@@ -625,6 +632,14 @@ class FileSystemTOINBackend:
                     "refusing to overwrite history this process never loaded"
                 )
             self._refuse_foreign_store()
+            if self._destination_unread:
+                # Access returned after startup, but the migrated store was
+                # never read: writing now would replace it with a snapshot that
+                # lacks its history. A load that reads it clears the guard.
+                raise ValueError(
+                    f"TOIN store {self._path} could not be read at load; "
+                    "refusing to overwrite migrated history this process never loaded"
+                )
             if self._store_version is not None and "owner" not in data:
                 # Every versioned write carries its owner, so the next start
                 # recognises this store as its own and not a neighbor's.

@@ -906,6 +906,61 @@ def test_destination_becoming_unreadable_after_load_is_not_replaced(
     assert "owned by a differently configured path" in failure.error
 
 
+def test_read_denial_cleared_before_save_keeps_the_migrated_store(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    """Restored read access must not let a stale snapshot replace the store.
+
+    Load could not open the migrated store and fell back to the configured
+    legacy file. Access returns without a reload, so what memory holds is the
+    legacy snapshot plus whatever was learned since, not the migrated history.
+    The save must refuse until that store is loaded and reconciled.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    _record(seeded, 3)
+    seeded.save()
+    second_before = second.read_bytes()
+
+    real_open = open
+    denial = {"active": True}
+
+    def guarded_open(file, *args, **kwargs):
+        if denial["active"] and Path(file) == second:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+    assert loaded == {_signature(0).structure_hash, _signature(1).structure_hash}
+    assert _signature(3).structure_hash not in loaded  # the migrated store was unreadable
+
+    denial["active"] = False  # access returns; nothing re-reads the migrated store
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == second_before
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "could not be read at load" in failure.error
+
+    # A restart that can read the store reconciles both histories and writes again.
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    reconciled = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert _signature(3).structure_hash in reconciled
+    _record(restarted, 4)
+    restarted.save()
+    final = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    assert {pattern.tool_signature_hash for pattern in final._patterns.values()} >= {
+        _signature(3).structure_hash,
+        _signature(4).structure_hash,
+    }
+
+
 def test_malformed_destination_does_not_strand_the_legacy_store(tmp_path) -> None:
     """Unreadable JSON at the write target must not hide the pre-upgrade store.
 
