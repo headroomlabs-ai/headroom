@@ -1303,6 +1303,14 @@ def to_schema(
         # operator export that matches the stored text is still an export.
         env_raw = os.environ.get(field.env)
         seeded_env = _SEEDED_ENV.get(field.env)
+        # A pending clear: the file no longer holds the key, but the value the
+        # process is still running is the one this process seeded from it. The
+        # UI needs this because the running value otherwise looks like a setting
+        # that is still stored -- re-entering it would match the displayed
+        # baseline and never be written, so the restart would apply the clear.
+        pending_clear = (
+            field.key not in stored and seeded_env is not None and env_raw == seeded_env
+        )
         fields.append(
             {
                 "key": field.key,
@@ -1325,6 +1333,7 @@ def to_schema(
                 and runtime[field.key] != environment_effective[field.key],
                 "value": _mask(field, effective.get(field.key)),
                 "stored": _mask(field, stored.get(field.key)),
+                "pending_clear": pending_clear,
             }
         )
     groups: list[str] = []

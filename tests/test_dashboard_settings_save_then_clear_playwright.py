@@ -28,7 +28,9 @@ expect = playwright.expect
 sync_playwright = playwright.sync_playwright
 
 
-def _field(key: str, label: str, type_: str, default, value, stored) -> dict:
+def _field(
+    key: str, label: str, type_: str, default, value, stored, pending_clear: bool = False
+) -> dict:
     return {
         "key": key,
         "env": f"HEADROOM_{key.upper()}",
@@ -47,6 +49,7 @@ def _field(key: str, label: str, type_: str, default, value, stored) -> dict:
         "runtime_override": False,
         "value": value,
         "stored": stored,
+        "pending_clear": pending_clear,
     }
 
 
@@ -76,6 +79,9 @@ class _Store:
                 None,
                 self.running_timeout,
                 self.timeout,
+                # A clear is pending whenever the file is empty but the process
+                # still runs a value: the proxy has not restarted yet.
+                pending_clear=self.timeout is None,
             ),
         ]
         return {
@@ -138,8 +144,13 @@ def _input_for(page: Page, label: str):  # type: ignore[no-untyped-def,valid-typ
 
 def _save(page: Page, store: _Store, expected_posts: int) -> None:  # type: ignore[valid-type]
     page.get_by_role("button", name="Save", exact=True).click()
-    for _ in range(100):
-        if len(store.posts) >= expected_posts:
+    # Wait for the whole save, not just the request: the form re-reads its
+    # schema afterwards, and typing into a field while that is in flight gets
+    # overwritten.
+    for _ in range(200):
+        if len(store.posts) >= expected_posts and not page.evaluate(
+            "() => Alpine.$data(document.body).busy"
+        ):
             break
         page.wait_for_timeout(50)
     assert len(store.posts) >= expected_posts, store.posts
@@ -165,21 +176,34 @@ def test_saving_then_clearing_in_one_visit_sends_a_null() -> None:
         browser.close()
 
 
-def test_reopening_after_a_clear_does_not_write_the_old_value_back() -> None:
+def test_reopening_after_a_clear_shows_the_clear_and_writes_nothing_back() -> None:
     # A pending clear: the file no longer holds the timeout, but the running
-    # proxy still uses 8s, so that is what the form displays.
+    # proxy still uses 8s. The box must show the file (empty), not the process.
     store = _Store(running_timeout=8.0)
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page()
         _open_settings(page, store)
 
-        expect(_input_for(page, "Timeout Seconds")).to_have_value("8")
+        expect(_input_for(page, "Timeout Seconds")).to_have_value("")
         assert (
             page.evaluate("() => Object.keys(Alpine.$data(document.body).editableValues())") == []
         )
+        browser.close()
 
-        _input_for(page, "Timeout Seconds").fill("")
+
+def test_re_entering_the_cleared_value_restores_it() -> None:
+    # The flip side: after a clear, typing the running value back is a real edit
+    # against the file. If the form baselines on the running value instead, the
+    # typed number looks unchanged and the restart applies the clear.
+    store = _Store(running_timeout=8.0)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        _input_for(page, "Timeout Seconds").fill("8")
         _save(page, store, 1)
-        assert store.posts[0] == {"upstream_resolve_timeout_s": None}
+        assert store.posts[0] == {"upstream_resolve_timeout_s": 8}
+        assert store.timeout == 8
         browser.close()

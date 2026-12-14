@@ -201,7 +201,14 @@
                         // pre-save one. Either way the baseline is what is displayed, so
                         // an untouched field is never posted back.
                         const effective = schema.values ? schema.values[f.key] : f.value;
-                        const shown = this.isEmptyValue(f.stored) ? effective : f.stored;
+                        // Empty when the clear is only pending: the running process
+                        // still holds the old value, but the file -- what the restart
+                        // applies -- does not. Showing the old value here would make a
+                        // re-entered value look unchanged and never be posted.
+                        let shown;
+                        if (!this.isEmptyValue(f.stored)) shown = f.stored;
+                        else if (f.pending_clear) shown = '';
+                        else shown = effective;
                         this.values[f.key] = shown;
                         this.baselines[f.key] = shown;
                     }

@@ -497,6 +497,36 @@ class TestUpstreamGuardKnobs:
         assert field["env_override"] is False
         assert field["value"] == "api.freepi.ai"
 
+    def test_pending_clear_is_reported_to_the_ui(self, workspace, monkeypatch):
+        # The file no longer holds the key, but the process still runs the value
+        # it seeded from the file. Without this flag the UI shows that value as
+        # if it were stored, so re-entering it matches the baseline and is never
+        # written -- the restart then applies the clear the operator undid.
+        _clear_env(monkeypatch)
+        settings_store.save({"upstream_resolve_timeout_s": 5})
+        settings_store.apply_to_environ(settings_store.load())
+        assert self._timeout_field()["pending_clear"] is False
+
+        settings_store.save({"upstream_resolve_timeout_s": None})
+        field = self._timeout_field()
+        assert field["stored"] is None
+        assert field["value"] == 5.0
+        assert field["pending_clear"] is True
+
+    def test_never_saved_knob_is_not_a_pending_clear(self, workspace, monkeypatch):
+        _clear_env(monkeypatch)
+        field = self._timeout_field()
+        assert field["stored"] is None
+        assert field["pending_clear"] is False
+
+    @staticmethod
+    def _timeout_field() -> dict:
+        return next(
+            f
+            for f in settings_store.to_schema()["fields"]
+            if f["key"] == "upstream_resolve_timeout_s"
+        )
+
     def test_seed_marker_carries_digests_not_values(self, workspace, monkeypatch):
         # The marker is inherited by every worker and by anything a wrapped
         # process spawns, and seeded values can be credentials, so it must not
