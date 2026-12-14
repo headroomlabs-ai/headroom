@@ -866,6 +866,46 @@ def test_unreadable_neighbor_destination_is_not_overwritten(tmp_path, caplog, mo
     assert "owned by a differently configured path" in failure.error
 
 
+def test_destination_becoming_unreadable_after_load_is_not_replaced(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    """Ownership readable at load can fail at save; the target stays untouched.
+
+    The store is this proxy's own when loaded. It then becomes unreadable (a
+    neighboring account republished it with private permissions). Ownership
+    cannot be verified any more, so the save is refused rather than renaming
+    over history this process can no longer inspect.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    _record(seeded, 3)
+    seeded.save()
+    second_before = second.read_bytes()
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    assert {_signature(3).structure_hash} <= {
+        pattern.tool_signature_hash for pattern in toin._patterns.values()
+    }
+    real_open = open
+
+    def guarded_open(file, *args, **kwargs):
+        if Path(file) == second:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == second_before
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "owned by a differently configured path" in failure.error
+
+
 def test_malformed_destination_does_not_strand_the_legacy_store(tmp_path) -> None:
     """Unreadable JSON at the write target must not hide the pre-upgrade store.
 
