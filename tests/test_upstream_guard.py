@@ -2215,6 +2215,7 @@ def test_concurrent_same_host_requests_succeed_under_pool_contention(
 
     calls = 0
     calls_lock = threading.Lock()
+    dns_release = threading.Event()
     real_getaddrinfo = socket.getaddrinfo
 
     def _resolve(host: object, *args: object, **kwargs: object) -> list[object]:
@@ -2223,20 +2224,30 @@ def test_concurrent_same_host_requests_succeed_under_pool_contention(
             return real_getaddrinfo(host, *args, **kwargs)  # type: ignore[arg-type]
         with calls_lock:
             calls += 1
+        assert dns_release.wait(timeout=5), "fake DNS lookup was never released"
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("99.83.234.4", 0))]
+
+    joined: list[object] = []
+    joined_lock = threading.Lock()
+    start = upstream_guard._RESOLVER.start
+
+    def _join(*args: object, **kwargs: object) -> object:
+        lookup = start(*args, **kwargs)  # type: ignore[arg-type]
+        with joined_lock:
+            joined.append(lookup)
+        return lookup
 
     monkeypatch.delenv("HEADROOM_ALLOWED_BASE_URLS", raising=False)
     monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+    monkeypatch.setattr(upstream_guard._RESOLVER, "start", _join)
     upstream_guard.clear_validated_addresses()
 
     workers = upstream_guard._RESOLVER_POOL._max_workers
     release, futures = _saturate_resolver_pool(workers - 1)
     results: list[bool] = []
     results_lock = threading.Lock()
-    barrier = threading.Barrier(8, timeout=5)
 
     def _worker() -> None:
-        barrier.wait()
         verdict = is_safe_upstream_url("https://api.subq.ai/v1")
         with results_lock:
             results.append(verdict)
@@ -2245,14 +2256,19 @@ def test_concurrent_same_host_requests_succeed_under_pool_contention(
         threads = [threading.Thread(target=_worker) for _ in range(8)]
         for t in threads:
             t.start()
+        # Hold the fake DNS response until all 8 callers share the in-flight lookup.
+        _wait_for(lambda: len(joined) == 8)
+        dns_release.set()
         for t in threads:
             t.join(10)
     finally:
+        dns_release.set()
         _release_pool(release, futures)
         _drain()
 
     assert results == [True] * 8
-    assert calls >= 1 and calls <= 2
+    assert calls == 1
+    assert all(lookup is joined[0] for lookup in joined)
 
 
 def test_ip_literals_are_judged_without_pool_under_saturation(
