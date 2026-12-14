@@ -362,6 +362,36 @@ def test_an_oversized_plain_body_is_trimmed_to_fit():
     assert _body_of(raw)["shapes"]["truncated"] is True
 
 
+def test_turn_rows_are_thinned_evenly_and_retrieval_rows_survive():
+    """A saturated body sheds turn rows before shape rows, but only down to a
+    floor, evenly across the sorted sample, and never a retrieval row."""
+    payload = _saturated().payload("heartbeat")
+    data = [f"{index}.1.2.3" for index in range(32)]
+    retrievals = [f"{index}.9.9.9" for index in range(16)]
+    payload["turns"] = {
+        "n": 600,
+        "rows": {
+            "fields": "a.b.c.d",
+            "seen": 600,
+            "data": list(data),
+            "retrieval_seen": 40,
+            "retrieval_data": list(retrievals),
+            "truncated": False,
+        },
+    }
+
+    raw = S._fit_to_wire(payload, _resource(), compress=False)
+    body = _body_of(raw)
+    rows = body["turns"]["rows"]
+
+    assert len(raw) <= 64 * 1024
+    assert rows["data"] == data[::4] and len(rows["data"]) == S.MIN_TURN_ROWS_SENT
+    assert rows["retrieval_data"] == retrievals
+    assert rows["truncated"] is True
+    assert body["turns"]["n"] == 600
+    assert len(body["shapes"]["by_content"]) >= S.MIN_SHAPE_ROWS_SENT
+
+
 def test_trimming_never_costs_a_v1_counter():
     """The whole point of shedding shapes is that nothing else is shed."""
     payload = _saturated().payload("heartbeat")
