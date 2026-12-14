@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -831,6 +832,43 @@ def test_neighbor_store_present_before_load_is_not_read_into_history(tmp_path) -
 
     assert loaded == first_hashes
     assert second.read_bytes() == second_before
+
+
+def test_transient_read_error_at_startup_still_allows_the_next_save(tmp_path) -> None:
+    """One failed ownership probe must not guard the store for the whole process.
+
+    The destination fails to open once and succeeds afterwards. Startup then
+    reads the migrated store, so its history is reconciled: the guard must not
+    fire, and the patterns recorded afterwards must survive a restart.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    _record(seeded, 3)
+    seeded.save()
+
+    real_open = open
+    attempts = {"destination": 0}
+
+    def flaky_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file) == second:
+            attempts["destination"] += 1
+            if attempts["destination"] == 1:
+                raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    with patch("builtins.open", flaky_open):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+        loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+        assert _signature(3).structure_hash in loaded  # migrated history read
+        _record(toin, 9)
+        toin.save()
+
+    assert not toin._dirty
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    saved = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert {_signature(3).structure_hash, _signature(9).structure_hash} <= saved
 
 
 def test_unreadable_neighbor_destination_is_not_overwritten(tmp_path, caplog, monkeypatch) -> None:

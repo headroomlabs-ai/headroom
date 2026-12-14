@@ -427,6 +427,20 @@ class FileSystemTOINBackend:
         )
 
     def _destination_state(self) -> str:
+        """Classify the write target, retrying once when a read error is transient.
+
+        A single failed open is not proof that the store is unreadable: an
+        atomic republish by another process clears on retry, and treating it as
+        permanently unreadable would guard the write target for the rest of the
+        process's life. A persistent denial classifies ``unreadable`` on both
+        attempts and keeps the guard.
+        """
+        state = self._classify_destination()
+        if state == "unreadable":
+            state = self._classify_destination()
+        return state
+
+    def _classify_destination(self) -> str:
         """Classify the write target: ours, foreign, absent, unreadable, malformed.
 
         Re-evaluated on every load and save: the destination can be free when
@@ -470,11 +484,11 @@ class FileSystemTOINBackend:
         """True when the write target may hold history this backend must not replace."""
         return self._destination_state() in ("foreign", "unreadable")
 
-    def _read_path(self) -> Path:
-        """Path to load: this version's store when it is ours, else the pre-upgrade one."""
-        if self._pre_upgrade_path is None:
+    def _read_path(self, state: str) -> Path:
+        """Path to load for a write target in ``state``."""
+        if self._pre_upgrade_path is None or state == "ours":
             return self._path
-        return self._path if self._destination_state() == "ours" else self._pre_upgrade_path
+        return self._pre_upgrade_path
 
     @property
     def path(self) -> Path:
@@ -572,8 +586,10 @@ class FileSystemTOINBackend:
     def _read_store(self) -> dict[str, Any]:
         """Read the active store; OSError propagates to load()."""
         destination_state = self._destination_state()
+        # The guard mirrors the store this load actually read: reading the owned
+        # destination reconciles its history, so no write guard is needed.
         self._destination_unread = destination_state == "unreadable"
-        read_path = self._path if destination_state == "ours" else self._read_path()
+        read_path = self._read_path(destination_state)
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
         )
