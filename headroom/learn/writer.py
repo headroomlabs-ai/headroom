@@ -115,31 +115,44 @@ def _after_paragraph(body: str, annotated: bool) -> bool:
     return annotated and not _needs_gap(body)
 
 
+# A link reference definition renders nothing; a blank line, then it, ends any list,
+# paragraph or HTML block a blank line alone would not, so the next body starts afresh.
+_BODY_SEPARATOR = "[//]: # (headroom:learn)"
+
+
+def _render_body(body: str, annotated: bool) -> str:
+    """HTML of *body* written under a heading, as ``_build_section`` writes it."""
+    safe = sanitize_block_text(body)
+    closed = _close_open_fence(safe, _after_paragraph(safe, annotated))
+    lines = ["### x"]
+    if annotated:
+        lines.append("*~1 tokens/session saved*")
+        if _needs_gap(closed):
+            lines.append("")
+    html: str = _MARKDOWN.render("\n".join([*lines, closed, ""]))
+    return html
+
+
 def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
     """Join two bodies written under one heading so each renders as it does alone.
 
-    *first* has its open code fence closed and a blank line follows it, which ends a
-    paragraph, a list and a ``<div>``-style HTML block. Returns None when a block of
-    *first* still runs into *second* (raw HTML such as ``<pre>`` left open): the
-    bodies then stay apart. A list may continue across the gap, since *second*'s
-    items stay list items. ``annotated`` says the writer puts a savings line above the
-    joined body. The check reads the bodies as the writer writes them, with comment
-    delimiters escaped, so a comment left open is plain text and hides nothing.
+    The joined body must render, below the heading and the savings line when
+    ``annotated``, as *first* below them followed by *second* below a heading of its
+    own: no list, paragraph, HTML block or link reference runs from one into the other.
+    *first* has its open code fence closed. When a blank line alone is not enough
+    (two lists would become one, an ordered list would renumber), a separator line
+    that renders nothing goes between them. Returns None when neither keeps both
+    bodies as they are (raw HTML such as ``<pre>`` left open): they then stay apart.
     """
+    heading = _MARKDOWN.render("### x\n")
+    expected = _render_body(first, annotated) + _render_body(second, False)[len(heading) :]
     safe = sanitize_block_text(first)
-    head = _close_open_fence(safe, _after_paragraph(safe, annotated))
-    joined = f"{head}\n\n{sanitize_block_text(second)}"
-    boundary = len(_LINE.findall(head + "\n")) + 1  # the first line of *second*
-    for token in _MARKDOWN.parse(joined + "\n"):
-        if (
-            token.level == 0
-            and token.map is not None
-            and token.map[0] < boundary < token.map[1]
-            and token.type not in ("bullet_list_open", "ordered_list_open")
-        ):
-            return None
-    # the closing fence, if one was added, carries no comment delimiters
-    return f"{first}{head[len(safe) :]}\n\n{second}"
+    closing = _close_open_fence(safe, _after_paragraph(safe, annotated))[len(safe) :]
+    for gap in ("\n\n", f"\n\n{_BODY_SEPARATOR}\n\n"):
+        joined = f"{first}{closing}{gap}{second}"
+        if _render_body(joined, annotated) == expected:
+            return joined
+    return None
 
 
 def _find_managed_block(text: str) -> tuple[int, int] | None:

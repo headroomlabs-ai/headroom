@@ -392,6 +392,52 @@ class TestClaudeCodeWriter:
         assert content.count("### Templates\n") == 1
         assert "<li>Validate the template</li>" in MarkdownIt("commonmark").render(content)
 
+    @pytest.mark.parametrize("saved", [0, 100])
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            ("2. Restart the worker", "7. Verify the replication state"),
+            ("1. Stop the worker", "1. Start the worker"),
+            ("1. Stop the worker", "2. Start the worker"),
+            ("1) Stop the worker", "2) Start the worker"),
+            ("1. Stop the worker\nand drain it", "2. Start the worker"),  # lazy continuation
+            ("- Use uv", "- No network"),
+            ("- Use uv", "* No network"),
+            ("- Use uv\nfor everything", "- No network"),
+            ("- Use uv\n\n  in every repo", "  No network"),  # would join the item
+            ("```sh\nmake test", "1. Run smoke tests"),
+            ("Setup\n-----", "- Use uv"),
+            ("    make test", "    make lint"),  # indented code
+            ("| a |\n|---|\n| 1 |", "| b |\n|---|\n| 2 |"),
+            ("<!-- note", "- Use uv"),
+            ("<div>CI</div>", "3. Run smoke tests"),
+            ("See [the guide]", "[the guide]: docs/guide.md"),  # definitions are global
+            ("[the guide]: docs/guide.md", "See [the guide]"),
+            ("<pre>\nCI notes", "- Use uv"),  # kept apart
+        ],
+    )
+    def test_merged_bodies_render_as_under_two_headings(self, tmp_path, first, second, saved):
+        """Merging two rules under one heading renders each body as two headings did.
+
+        Two rules for one section used to be written under a heading each, in one
+        document, so a link reference definition reaches the other body either way.
+        """
+
+        def html(rules: list[dict], name: str) -> str:
+            (tmp_path / name).mkdir()
+            out = MarkdownIt("commonmark").render(
+                self._write_parsed(_project(tmp_path / name), "", rules)
+            )
+            return out.replace("<h3>Recovery</h3>\n", "").replace("<h3>Recovery 2</h3>\n", "")
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        merged = html([rule("Recovery", first, saved), rule("Recovery", second, 0)], "merged")
+        apart = html([rule("Recovery", first, saved), rule("Recovery 2", second, 0)], "apart")
+        # the second body adds no savings, so the merged savings line is the first one's
+        assert merged == apart
+
     def test_carries_forward_prior_sections_not_resurfaced(self, tmp_path):
         """Re-running learn must not drop prior sections that the new run didn't re-surface."""
         proj = _project(tmp_path)
