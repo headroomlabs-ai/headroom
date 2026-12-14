@@ -10,6 +10,8 @@ once per session, kept apart from writes, and shown to the model.
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from headroom.learn.analyzer import SessionAnalyzer, _build_digest
 from headroom.learn.lookups import (
     detect_repeated_lookups,
@@ -218,6 +220,55 @@ def test_cd_up_from_a_unc_share_keeps_the_share():
     cwd = "\\\\server\\share\\repo\\src\\pkg"
     assert keys("cd ..; cat README.md", cwd) == [("read", "src/README.md")]
     assert keys("cd ../../..; ls", cwd) == []  # the share root is outside the repo
+
+
+_DRIVE = "C:\\repo\\src\\pkg"
+_UNC = "\\\\server\\share\\repo\\src\\pkg"
+
+
+@pytest.mark.parametrize(
+    ("cwd", "command", "expected"),
+    [
+        # A drive session stays a drive session after each cd.
+        (_DRIVE, "cd ..; cd '..\\docs'; cat README.md", ["docs/README.md"]),
+        (_DRIVE, "cd ..; cd ../../../repo; cat README.md", ["README.md"]),
+        (_DRIVE, "cd ..; cd ..; cd ..; cd ..; ls", []),  # clamped at C:\, outside
+        (_DRIVE, "cd ..; cd 'D:\\repo'; cat a.py", []),  # another drive
+        (_DRIVE, "cd ..; cd 'D:\\x'; cd 'C:\\repo\\docs'; cat a.md", ["docs/a.md"]),
+        (_DRIVE, "cd ..; cd '\\repo\\docs'; cat a.md", ["docs/a.md"]),  # root of C:
+        ("C:/repo", "cd 'src\\pkg'; cd ../lib; cat a.py", ["src/lib/a.py"]),
+        # A UNC session keeps its share, whichever way its slashes lean.
+        (_UNC, "cd ..; cd '..\\docs'; cat README.md", ["docs/README.md"]),
+        (_UNC, "cd ..; cd ../../../repo; cat README.md", ["README.md"]),
+        (_UNC, "cd ..; cd ..; cd ..; cd ..; ls", []),  # clamped at the share, outside
+        (_UNC, 'cd "..\\..\\.."; cd repo/docs; cat a.md', ["docs/a.md"]),
+        (_UNC, "cd ..; cd //server/share/repo/docs; cat a.md", ["docs/a.md"]),
+        (_UNC, "cd ..; cd '\\\\other\\share\\repo'; cat a.md", []),
+        ("//server/share/repo/src/pkg", "cd ..; cd '..\\docs'; cat README.md", ["docs/README.md"]),
+        ("//server/share/repo/src", "cd ..; cd ../../repo/docs; cat a.md", ["docs/a.md"]),
+    ],
+)
+def test_chained_cds_keep_a_windows_session_anchored(
+    cwd: str, command: str, expected: list[str]
+) -> None:
+    roots = (Path("C:/repo"), Path("//server/share/repo"))
+    keys = lookup_keys(_call("Bash", 0, command=command), roots, cwd)
+    assert [target for _, target in keys] == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("cd ..; cd docs; cat a.md", ["docs/a.md"]),
+        ("cd ../..; cd repo/docs; cat a.md", ["docs/a.md"]),
+        ("cd ..; cd ../..; ls", []),
+        ("cd '..\\docs'; cat a.md", ["src/..\\docs/a.md"]),  # a backslash is a name char
+        ("cd //repo/docs; cat a.md", []),
+    ],
+)
+def test_chained_cds_in_a_posix_session_are_unchanged(command: str, expected: list[str]) -> None:
+    keys = lookup_keys(_call("Bash", 0, command=command), (ROOT,), "/repo/src")
+    assert [target for _, target in keys] == expected
 
 
 def test_a_codex_call_runs_in_its_own_workdir():
