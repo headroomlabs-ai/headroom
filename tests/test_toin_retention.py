@@ -834,6 +834,53 @@ def test_neighbor_store_present_before_load_is_not_read_into_history(tmp_path) -
     assert second.read_bytes() == second_before
 
 
+def test_destination_published_during_startup_is_not_overwritten(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    """A store published after the presence probe carries history never loaded.
+
+    Startup finds the destination absent and reads the legacy store. Another
+    instance publishes a stamped store there before this process saves. The
+    save must be refused, not overwrite the migrated pattern: a later restart
+    loads and reconciles it.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    _record(seeded, 3)
+    seeded.save()
+    migrated = second.read_bytes()
+    second.unlink()
+
+    real_present = fs_backend_module._store_present
+    published: list[bool] = []
+
+    def present_then_publish(path: Path) -> bool:
+        result = real_present(path)
+        if path == second and not published:
+            published.append(True)
+            second.write_bytes(migrated)  # atomic publish by another instance
+        return result
+
+    monkeypatch.setattr(fs_backend_module, "_store_present", present_then_publish)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+        loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+        assert loaded == {_signature(0).structure_hash, _signature(1).structure_hash}
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == migrated
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    reconciled = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert _signature(3).structure_hash in reconciled  # the migrated pattern survived
+
+
 def test_transient_read_error_at_startup_still_allows_the_next_save(tmp_path) -> None:
     """One failed ownership probe must not guard the store for the whole process.
 

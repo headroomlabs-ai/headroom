@@ -262,6 +262,10 @@ class FileSystemTOINBackend:
         # not reconcile that history: memory holds the legacy snapshot only, so
         # save() stays guarded until a load actually reads the store.
         self._destination_unread = False
+        # True when this process has read, or written, the owned destination.
+        # A store published there later by another instance carries history
+        # this process never loaded, so it must not be replaced either.
+        self._destination_read = False
         if store_version:
             self.configure_version(store_version)
 
@@ -589,6 +593,7 @@ class FileSystemTOINBackend:
         # The guard mirrors the store this load actually read: reading the owned
         # destination reconciles its history, so no write guard is needed.
         self._destination_unread = destination_state == "unreadable"
+        self._destination_read = destination_state == "ours"
         read_path = self._read_path(destination_state)
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
@@ -656,6 +661,14 @@ class FileSystemTOINBackend:
                     f"TOIN store {self._path} could not be read at load; "
                     "refusing to overwrite migrated history this process never loaded"
                 )
+            if not self._destination_read and self._destination_state() == "ours":
+                # Another instance published this store after startup loaded its
+                # own history. Its patterns were never read here, so the write
+                # would drop them; a restart reconciles the two histories.
+                raise ValueError(
+                    f"TOIN store {self._path} was published after this process "
+                    "started; refusing to overwrite history this process never loaded"
+                )
             if self._store_version is not None and "owner" not in data:
                 # Every versioned write carries its owner, so the next start
                 # recognises this store as its own and not a neighbor's.
@@ -679,6 +692,8 @@ class FileSystemTOINBackend:
                         f"({self._max_load_bytes} bytes)"
                     )
                 Path(tmp_path).replace(self._path)
+                # The destination now holds this process's own store.
+                self._destination_read = True
             except Exception:
                 try:
                     Path(tmp_path).unlink()
