@@ -159,6 +159,21 @@ def _volume_is_case_insensitive(parent: Path) -> bool | None:
     return result
 
 
+def _store_present(path: Path) -> bool:
+    """``Path.exists`` that raises when ``path`` cannot be checked.
+
+    From Python 3.12, ``Path.exists`` returns False on any OSError, so an
+    untraversable directory looks like a missing store. Only a missing entry
+    means absent here; permission errors propagate so load() records the
+    store as unread instead of letting a later save replace it.
+    """
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _version_paths(path: Path, store_version: str) -> tuple[Path, Path | None]:
     """Return ``(versioned_write_path, base_rollback_path)``.
 
@@ -420,7 +435,7 @@ class FileSystemTOINBackend:
     def _read_path(self) -> Path:
         """Path to load: this version's store, else the pre-upgrade one."""
         if self._pre_upgrade_path is not None and (
-            self._foreign_destination or not self._path.exists()
+            self._foreign_destination or not _store_present(self._path)
         ):
             return self._pre_upgrade_path
         return self._path
@@ -519,7 +534,7 @@ class FileSystemTOINBackend:
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
         )
-        if not read_path.exists():
+        if not _store_present(read_path):
             return {}
 
         try:

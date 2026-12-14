@@ -820,15 +820,22 @@ def test_access_restored_after_startup_does_not_erase_unread_history(
     seeded.save()
     before = store.read_bytes()
 
-    real_exists = Path.exists
+    real_exists, real_stat = Path.exists, Path.stat
 
     def exists(self: Path, *args, **kwargs) -> bool:
         if self == store:
             raise PermissionError(13, "Permission denied", str(self))
         return real_exists(self, *args, **kwargs)
 
+    def stat(self: Path, *args, **kwargs):
+        if self == store:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    # Python 3.11: an untraversable directory makes both raise.
     with monkeypatch.context() as patch:
         patch.setattr(Path, "exists", exists)
+        patch.setattr(Path, "stat", stat)
         toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
     assert toin._patterns == {}
 
@@ -837,6 +844,48 @@ def test_access_restored_after_startup_does_not_erase_unread_history(
         toin.save()
 
     assert store.read_bytes() == before
+    assert toin._dirty
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "could not be read" in failure.error
+
+
+def test_suppressed_permission_error_does_not_erase_unread_history(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Python 3.12+ ``Path.exists`` reports an untraversable store as absent.
+
+    It swallows the ``PermissionError`` the 3.11 variant above raises, so the
+    store must be detected by a status check that keeps permission errors:
+    an inaccessible store is unread history, not a missing file.
+    """
+    base = tmp_path / "toin.v3.json"
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
+    for index in range(3):
+        _record(seeded, index)
+    seeded.save()
+    before = base.read_bytes()
+
+    real_exists, real_stat = Path.exists, Path.stat
+
+    def exists(self: Path, *args, **kwargs) -> bool:
+        return False if self == base else real_exists(self, *args, **kwargs)
+
+    def stat(self: Path, *args, **kwargs):
+        if self == base:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", exists)
+        patch.setattr(Path, "stat", stat)
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
+    assert toin._patterns == {}
+
+    _record(toin, 9)
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin.save()
+
+    assert base.read_bytes() == before
     assert toin._dirty
     [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
     assert "could not be read" in failure.error
