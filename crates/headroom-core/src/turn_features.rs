@@ -340,10 +340,10 @@ impl<'de> Visitor<'de> for RunningDigests {
         let mut hasher = std::hash::DefaultHasher::new();
         let mut digests = Vec::new();
         while digests.len() < MAX_HISTORY_DIGESTS {
-            let message = HashJson(&mut hasher, Unhashed::OnBlock, None, 0);
-            if seq.next_element_seed(message)?.is_none() {
+            let Some(message) = seq.next_element::<&RawValue>()? else {
                 return Ok(digests);
-            }
+            };
+            hash_json(message.get(), &mut hasher, Unhashed::OnBlock, None);
             digests.push(hasher.clone().finish());
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
@@ -351,7 +351,7 @@ impl<'de> Visitor<'de> for RunningDigests {
     }
 }
 
-/// Where [`HashJson`] leaves a `cache_control` member out of the digest:
+/// Where [`hash_json`] leaves a `cache_control` member out of the digest:
 /// only where the APIs define one. Anywhere else it is content, such as a
 /// tool argument that happens to have that name.
 #[derive(Clone, Copy, PartialEq)]
@@ -366,143 +366,218 @@ enum Unhashed {
     Nowhere,
 }
 
-/// Feeds a JSON value to a hasher as it is read, allocating nothing. The
-/// digest does not depend on whitespace or on the order of an object's
-/// members, and leaves cache breakpoints out as [`Unhashed`] says. The flag,
-/// when given, is set once a breakpoint has been left out. Every kind of
-/// value is hashed under its own tag, so `null`, `false`, `0` and `""` differ.
-/// The last field is the depth of the value; values [`MAX_HASH_DEPTH`] deep or
-/// deeper are hashed as their text, so the parser's depth limit never stops
-/// a digest.
-struct HashJson<'h>(
-    &'h mut std::hash::DefaultHasher,
-    Unhashed,
-    Option<&'h Cell<bool>>,
-    usize,
-);
-
-/// Depth from which [`HashJson`] hashes a value as text, well above any real
-/// message or schema and below the parser's recursion limit of 128.
-const MAX_HASH_DEPTH: usize = 64;
-
-/// Hash JSON text without the whitespace between its tokens, so the digest
-/// does not depend on how the text is laid out.
-fn hash_text_layout_free(text: &str, hasher: &mut std::hash::DefaultHasher) {
-    b'r'.hash(hasher);
-    let (mut in_string, mut escaped) = (false, false);
-    for &byte in text.as_bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else if byte == b'"' {
-            in_string = true;
-        } else if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
-            continue;
-        }
-        hasher.write_u8(byte);
-    }
+/// A list or object [`hash_json`] is inside of.
+enum Frame {
+    /// How the elements of the list are read.
+    List(Unhashed),
+    Object {
+        /// How the object itself is read.
+        how: Unhashed,
+        /// The sum of the digests of its members so far.
+        members: u64,
+        /// Whether a member's value is being read, and whether it counts.
+        member: Option<bool>,
+    },
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for HashJson<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for HashJson<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("any JSON value")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        (b'b', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        (b'i', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        (b'u', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        (b'f', value.to_bits()).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<(), E> {
-        (b's', value).hash(self.0);
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<(), E> {
-        b'n'.hash(self.0);
-        Ok(())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let inside = match self.1 {
-            Unhashed::OnBlocks => Unhashed::OnBlock,
-            _ => Unhashed::Nowhere,
-        };
-        b'['.hash(self.0);
-        if self.3 + 1 >= MAX_HASH_DEPTH {
-            while let Some(raw) = seq.next_element::<&RawValue>()? {
-                hash_text_layout_free(raw.get(), self.0);
-            }
-        } else {
-            while seq
-                .next_element_seed(HashJson(self.0, inside, self.2, self.3 + 1))?
-                .is_some()
-            {}
-        }
-        b']'.hash(self.0);
-        Ok(())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let breakpoint_here = matches!(self.1, Unhashed::OnDefinition | Unhashed::OnBlock);
-        // Each member is hashed on its own and the digests added up, so the
-        // order the members were written in does not matter. Keys arrive
-        // decoded, so an escaped spelling of one is the same key.
-        let mut members = 0u64;
-        while let Some(key) = map.next_key::<Cow<'_, str>>()? {
-            if breakpoint_here && key == "cache_control" {
-                map.next_value::<IgnoredAny>()?;
-                if let Some(seen) = self.2 {
-                    seen.set(true);
+/// Feed the JSON value `text` to `hasher`, leaving cache breakpoints out as
+/// `how` says and setting `seen`, when given, once one was left out.
+///
+/// The digest is of the value, not of its spelling: it does not depend on
+/// whitespace, on the order of an object's members, on how a string is
+/// escaped, or on how a number is written (`1e2`, `1E+2` and `100.0` are one
+/// number; `100`, an integer, is another, as `serde_json::Value` has it).
+/// Every kind of value is hashed under its own tag, so `null`, `false`, `0`
+/// and `""` differ. The walk keeps its own stack, so no depth of nesting
+/// stops it. `text` must be valid JSON, as a [`RawValue`] is; other text is
+/// still hashed, to no particular digest, and never panics.
+fn hash_json(
+    text: &str,
+    hasher: &mut std::hash::DefaultHasher,
+    how: Unhashed,
+    seen: Option<&Cell<bool>>,
+) {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    let mut stack: Vec<Frame> = Vec::new();
+    // One per member being read: its key and value are hashed on their own
+    // and the digests added up, so member order does not matter.
+    let mut members: Vec<std::hash::DefaultHasher> = Vec::new();
+    let mut next = how;
+    'value: loop {
+        at = skip_space(bytes, at);
+        let target = members.last_mut().unwrap_or(&mut *hasher);
+        match bytes.get(at) {
+            None => return,
+            Some(b'[') => {
+                b'['.hash(target);
+                at += 1;
+                let inside = match next {
+                    Unhashed::OnBlocks => Unhashed::OnBlock,
+                    _ => Unhashed::Nowhere,
+                };
+                stack.push(Frame::List(inside));
+                at = skip_space(bytes, at);
+                if bytes.get(at) != Some(&b']') {
+                    next = inside;
+                    continue 'value;
                 }
-                continue;
             }
-            let inside = match (self.1, &*key) {
-                (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
-                _ => Unhashed::Nowhere,
-            };
-            let mut member = std::hash::DefaultHasher::new();
-            key.hash(&mut member);
-            if self.3 + 1 >= MAX_HASH_DEPTH {
-                hash_text_layout_free(map.next_value::<&RawValue>()?.get(), &mut member);
-            } else {
-                map.next_value_seed(HashJson(&mut member, inside, self.2, self.3 + 1))?;
+            Some(b'{') => {
+                at += 1;
+                stack.push(Frame::Object {
+                    how: next,
+                    members: 0,
+                    member: None,
+                });
             }
-            members = members.wrapping_add(member.finish());
+            Some(b'"') => {
+                let end = string_end(bytes, at);
+                (b's', &*decode_string(text.get(at..end).unwrap_or_default())).hash(target);
+                at = end;
+            }
+            Some(b't') => {
+                (b'b', true).hash(target);
+                at += 4;
+            }
+            Some(b'f') => {
+                (b'b', false).hash(target);
+                at += 5;
+            }
+            Some(b'n') => {
+                b'n'.hash(target);
+                at += 4;
+            }
+            Some(_) => {
+                let start = at;
+                at += 1;
+                while matches!(
+                    bytes.get(at),
+                    Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                ) {
+                    at += 1;
+                }
+                hash_number(text.get(start..at).unwrap_or_default(), target);
+            }
         }
-        b'{'.hash(self.0);
-        members.hash(self.0);
-        Ok(())
+        // Close what that value completes, up to where the next one starts.
+        loop {
+            at = skip_space(bytes, at);
+            match stack.last_mut() {
+                None => return,
+                Some(Frame::List(inside)) => {
+                    let inside = *inside;
+                    at += 1;
+                    if bytes.get(at - 1) == Some(&b',') {
+                        next = inside;
+                        continue 'value;
+                    }
+                    stack.pop();
+                    b']'.hash(members.last_mut().unwrap_or(&mut *hasher));
+                }
+                Some(Frame::Object {
+                    how,
+                    members: sum,
+                    member,
+                }) => {
+                    let opened = member.is_none();
+                    if let Some(counts) = member.take() {
+                        let digest = members.pop().map_or(0, |member| member.finish());
+                        if counts {
+                            *sum = sum.wrapping_add(digest);
+                        }
+                    }
+                    let more = if opened {
+                        bytes.get(at) != Some(&b'}')
+                    } else {
+                        at += 1;
+                        bytes.get(at - 1) == Some(&b',')
+                    };
+                    if !more {
+                        if opened {
+                            at += 1;
+                        }
+                        let sum = *sum;
+                        stack.pop();
+                        let target = members.last_mut().unwrap_or(&mut *hasher);
+                        b'{'.hash(target);
+                        sum.hash(target);
+                        continue;
+                    }
+                    at = skip_space(bytes, at);
+                    let end = string_end(bytes, at);
+                    let key = decode_string(text.get(at..end).unwrap_or_default());
+                    at = skip_space(bytes, end) + 1; // the `:`
+                    let mut digest = std::hash::DefaultHasher::new();
+                    if matches!(*how, Unhashed::OnDefinition | Unhashed::OnBlock)
+                        && key == "cache_control"
+                    {
+                        if let Some(seen) = seen {
+                            seen.set(true);
+                        }
+                        *member = Some(false);
+                    } else {
+                        key.hash(&mut digest);
+                        *member = Some(true);
+                    }
+                    next = match (*how, &*key) {
+                        (Unhashed::OnBlock, "content" | "tool_calls") => Unhashed::OnBlocks,
+                        _ => Unhashed::Nowhere,
+                    };
+                    members.push(digest);
+                    continue 'value;
+                }
+            }
+        }
+    }
+}
+
+fn skip_space(bytes: &[u8], mut at: usize) -> usize {
+    while matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        at += 1;
+    }
+    at
+}
+
+/// Where the JSON string starting at the quote at `at` ends, past its
+/// closing quote.
+fn string_end(bytes: &[u8], at: usize) -> usize {
+    let mut index = at + 1;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'\\' => index += 2,
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The text a JSON string literal, quotes included, stands for.
+fn decode_string(literal: &str) -> Cow<'_, str> {
+    if !literal.contains('\\') {
+        let inner = literal.strip_prefix('"').unwrap_or(literal);
+        return Cow::Borrowed(inner.strip_suffix('"').unwrap_or(inner));
+    }
+    serde_json::from_str::<String>(literal).map_or(Cow::Borrowed(literal), Cow::Owned)
+}
+
+/// Hash a JSON number by its value: an integer that fits 64 bits as that
+/// integer, any other number as the nearest `f64`, as `serde_json` reads it.
+fn hash_number(text: &str, hasher: &mut std::hash::DefaultHasher) {
+    if !text.contains(['.', 'e', 'E']) {
+        if let Ok(value) = text.parse::<u64>() {
+            return (b'u', value).hash(hasher);
+        }
+        if text != "-0" {
+            if let Ok(value) = text.parse::<i64>() {
+                return (b'i', value).hash(hasher);
+            }
+        }
+    }
+    match text.parse::<f64>() {
+        Ok(value) => (b'f', value.to_bits()).hash(hasher),
+        Err(_) => (b'x', text).hash(hasher),
     }
 }
 
@@ -1031,8 +1106,8 @@ struct Walk {
 }
 
 /// Digest of the tool definitions, or 0 for none, and whether any of them
-/// may carry a cache breakpoint: one was seen, or the scan stopped before the
-/// end. The digest is the same however the JSON is laid out, and, for a list,
+/// may carry a cache breakpoint: one was seen, or the definitions are not a
+/// list. The digest is the same however the JSON is laid out, and, for a list,
 /// wherever a breakpoint sits on a definition.
 fn tools_digest(tools: &str) -> (u64, bool) {
     struct Definitions<'m>(&'m Cell<bool>);
@@ -1047,15 +1122,13 @@ fn tools_digest(tools: &str) -> (u64, bool) {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
             let mut hasher = std::hash::DefaultHasher::new();
             let mut any = false;
-            while seq
-                .next_element_seed(HashJson(
+            while let Some(definition) = seq.next_element::<&RawValue>()? {
+                hash_json(
+                    definition.get(),
                     &mut hasher,
                     Unhashed::OnDefinition,
                     Some(self.0),
-                    0,
-                ))?
-                .is_some()
-            {
+                );
                 any = true;
             }
             Ok(if any { hasher.finish().max(1) } else { 0 })
@@ -1067,11 +1140,11 @@ fn tools_digest(tools: &str) -> (u64, bool) {
     let digest = reader
         .deserialize_seq(Definitions(&marked))
         .unwrap_or_else(|_| {
-            // Not a list, or not read to its end: hashed as the text it is,
-            // and a later definition may still carry a breakpoint.
+            // Not a list: hashed as the value it is, and its breakpoints
+            // are left to the full read.
             marked.set(true);
             let mut hasher = std::hash::DefaultHasher::new();
-            hash_text_layout_free(tools, &mut hasher);
+            hash_json(tools, &mut hasher, Unhashed::Nowhere, None);
             hasher.finish().max(1)
         });
     (digest, marked.get())
@@ -1660,6 +1733,62 @@ mod tests {
             compact.tools_digest, pretty.tools_digest,
             "layout is not content"
         );
+    }
+
+    #[test]
+    fn digests_are_of_the_json_value_at_any_depth() {
+        // Each spelling of the same object, nested in a tool schema and in a
+        // tool call's input, under none, some and more lists than the parser
+        // allows by default.
+        const SAME: [&str; 8] = [
+            r#"{"a":"x","b":1,"c":100.0}"#,
+            r#"{"b":1,"a":"x","c":100.0}"#,
+            r#"{"a":"\u0078","b":1,"c":100.0}"#,
+            r#"{"\u0061":"x","b":1,"c":100.0}"#,
+            r#"{"a":"x","b":1,"c":1e2}"#,
+            r#"{"a":"x","b":1,"c":1E+2}"#,
+            "{ \"c\" : 10.0e1 ,\n\t\"b\" : 1 , \"a\" : \"\\u0078\" }",
+            r#"[{"a":"x","b":1,"c":100.0}]"#,
+        ];
+        const OTHER: [&str; 4] = [
+            r#"{"a":"y","b":1,"c":100.0}"#,
+            r#"{"a":"x","b":1.0,"c":100.0}"#,
+            r#"{"a":"x","b":1}"#,
+            r#"{"a":"x","b":1,"c":100.0,"d":null}"#,
+        ];
+        let digests = |object: &str, depth: usize| {
+            let nested = format!("{}{object}{}", "[".repeat(depth), "]".repeat(depth));
+            let tools = format!(
+                r#"[{{"name":"deep","input_schema":{{"type":"object","properties":{{"p":{nested}}}}}}}]"#
+            );
+            let messages = format!(
+                r#"[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"v":{nested}}}}}]}}]"#
+            );
+            let body = format!(r#"{{"tools":{tools},"messages":{messages}}}"#);
+            let tools = extract(body.as_bytes(), Dialect::AnthropicMessages)
+                .unwrap()
+                .tools_digest;
+            (tools, history_digests(body.as_bytes()))
+        };
+        for depth in [0, 70, 200] {
+            // The first entry nests its object in one list fewer.
+            let original = digests(SAME[0], depth + 1);
+            assert_eq!(original.1.len(), 2);
+            for (index, spelling) in SAME.iter().enumerate().skip(1) {
+                let depth = if index == SAME.len() - 1 {
+                    depth
+                } else {
+                    depth + 1
+                };
+                assert_eq!(digests(spelling, depth), original, "{spelling} at {depth}");
+            }
+            for changed in OTHER {
+                let other = digests(changed, depth + 1);
+                assert_ne!(other.0, original.0, "{changed} at {depth}");
+                assert_ne!(other.1[1], original.1[1], "{changed} at {depth}");
+                assert_eq!(other.1[0], original.1[0], "{changed} at {depth}");
+            }
+        }
     }
 
     #[test]

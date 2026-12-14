@@ -41,3 +41,32 @@ def test_a_deep_tool_schema_keeps_the_tools_digest_across_layouts():
 
     assert (read_compact["breakpoints"], read_compact["cache_ttl"]) == (1, 2)
     assert read_compact["tools_digest"] == read_pretty["tools_digest"]
+
+
+@pytest.mark.parametrize("depth", [0, 70, 200])
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        '{"b":1,"a":"x"}',
+        '{"a":"\\u0078","b":1}',
+        '{"\\u0061":"x","b":1}',
+        '{ "a" : "x" ,\n "b" : 1 }',
+    ],
+)
+def test_the_tools_and_history_digests_are_of_the_value_at_any_depth(depth, spelling):
+    def read(obj: str) -> tuple:
+        nested = "[" * depth + obj + "]" * depth
+        body = (
+            '{"tools":[{"name":"deep","input_schema":{"type":"object",'
+            f'"properties":{{"p":{nested}}}}}}}],"messages":['
+            '{"role":"user","content":"hi"},{"role":"assistant","content":'
+            f'[{{"type":"tool_use","id":"t1","name":"f","input":{{"v":{nested}}}}}]}}]}}'
+        ).encode()
+        json.loads(body)
+        found = core.turn_features(body, body, "anthropic")
+        return found["tools_digest"], found["history_digests"]
+
+    original = read('{"a":"x","b":1}')
+
+    assert read(spelling) == original
+    assert read('{"a":"y","b":1}') != original
