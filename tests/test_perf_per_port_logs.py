@@ -313,7 +313,10 @@ def test_open_log_tail_keeps_a_record_starting_exactly_at_the_window(
     assert "req-00005" in got[-1]
 
 
-def test_open_log_tail_ignores_bytes_appended_while_parsing(workspace: Path) -> None:
+@pytest.mark.parametrize("cap_relative_to_size", [-2048, 0, 2048])
+def test_open_log_tail_ignores_bytes_appended_while_parsing(
+    workspace: Path, cap_relative_to_size: int
+) -> None:
     """The window ends at the size observed on entry, not at EOF.
 
     Yielding a live handle and streaming to EOF keeps following a log that is
@@ -326,7 +329,8 @@ def test_open_log_tail_ignores_bytes_appended_while_parsing(workspace: Path) -> 
     ]
     log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    with analyzer._open_log_tail(log_path, 2048) as handle:
+    cap = log_path.stat().st_size + cap_relative_to_size
+    with analyzer._open_log_tail(log_path, cap) as handle:
         with log_path.open("a", encoding="utf-8") as appending:
             appending.write(
                 _perf_line("2026-10-09 00:00:00,000", "req-99999", "claude-opus-4-6") + "\n"
@@ -337,23 +341,26 @@ def test_open_log_tail_ignores_bytes_appended_while_parsing(workspace: Path) -> 
     assert "req-00039" in got
 
 
-@pytest.mark.parametrize("extra_bytes", [0, 1, 16])
-def test_open_log_tail_uses_the_open_file_metadata(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
+def test_open_log_tail_stays_bounded_after_rotation(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log_path = workspace / "logs" / "proxy-8787.log"
-    record = b"some log text\n"
-    log_path.write_bytes(record)
-    stat = Path.stat
+    rotated_path = log_path.with_suffix(".log.1")
+    tail = b"final record\n"
+    log_path.write_bytes(b"older record\n" * 50 + tail)
 
-    def stat_path(path: Path, *args, **kwargs):
-        if path == log_path:
-            raise AssertionError("The open log stream owns the snapshot size")
-        return stat(path, *args, **kwargs)
+    def open_during_rotation(path, *args, **kwargs):
+        assert path == log_path
+        # Move the file before opening it so the fixture also works on Windows.
+        # When open returns, the descriptor still holds the original log.
+        log_path.rename(rotated_path)
+        original = open(rotated_path, *args, **kwargs)
+        log_path.write_bytes(b"new\n")
+        return original
 
-    monkeypatch.setattr(Path, "stat", stat_path)
-    with analyzer._open_log_tail(log_path, len(record) + extra_bytes) as handle:
-        assert list(handle) == ["some log text\n"]
+    monkeypatch.setattr(analyzer, "open", open_during_rotation, raising=False)
+    with analyzer._open_log_tail(log_path, len(tail)) as handle:
+        assert list(handle) == [tail.decode("utf-8")]
 
 
 @pytest.fixture
