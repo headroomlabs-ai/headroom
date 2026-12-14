@@ -676,12 +676,82 @@ def test_configured_path_cannot_clobber_another_instance_stores(tmp_path, caplog
 
     with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
         toin_a = ToolIntelligenceNetwork(TOINConfig(storage_path=str(legacy), auto_save_interval=0))
-    assert not toin_a._patterns  # Foreign history must never be imported.
+    # Foreign history must never be imported; A keeps its own legacy store.
+    assert {pattern.tool_signature_hash for pattern in toin_a._patterns.values()} == {
+        _signature(index).structure_hash for index in range(2)
+    }
     toin_a.save()
 
     assert v3.read_text(encoding="utf-8") == b_before
     [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
     assert "owned by a differently configured path" in failure.error
+
+
+def _legacy_v2_store(path: Path, indices: range) -> set[str]:
+    """Write an ownerless v2 store holding ``indices``; return its signature hashes."""
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path="", auto_save_interval=0))
+    for index in indices:
+        _record(toin, index)
+    data = toin.export_patterns()
+    data["version"] = "2.0"
+    data.pop("owner", None)
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+    return {_signature(index).structure_hash for index in indices}
+
+
+def test_ownerless_legacy_neighbor_at_the_migration_destination_is_preserved(
+    tmp_path, caplog
+) -> None:
+    """An occupied destination without this path's owner stamp is not ours.
+
+    Two independently configured proxies keep ownerless v2 stores at
+    ``toin.json`` and ``toin.v3.json``. Upgrading the first derives
+    ``toin.v3.json`` as its write target, which the second already occupies.
+    Missing ownership is not evidence of a migration: the first proxy loads
+    its own legacy store, and the neighbor's file stays byte-identical.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    first_hashes = _legacy_v2_store(first, range(0, 2))
+    second_hashes = _legacy_v2_store(second, range(5, 7))
+    first_before = first.read_bytes()
+    second_before = second.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+        loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+        assert loaded == first_hashes
+        assert not loaded & second_hashes
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == second_before
+    assert first.read_bytes() == first_before
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "owned by a differently configured path" in failure.error
+
+
+def test_ownerless_legacy_neighbor_at_a_redirected_destination_is_preserved(tmp_path) -> None:
+    """The legacy redirect from a version-named path checks the sibling's owner too.
+
+    ``toin.v3.json`` holds a v2 store, so writes move to ``toin.v3.json.v3``.
+    An ownerless store already there belongs to a proxy configured at that
+    name: it is neither imported nor replaced.
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+    own_hashes = _legacy_v2_store(configured, range(0, 2))
+    neighbor_hashes = _legacy_v2_store(sibling, range(5, 7))
+    sibling_before = sibling.read_bytes()
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(configured), auto_save_interval=0))
+    loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+    assert loaded == own_hashes
+    assert not loaded & neighbor_hashes
+    _record(toin, 9)
+    toin.save()
+
+    assert sibling.read_bytes() == sibling_before
 
 
 @pytest.mark.parametrize(
@@ -1344,7 +1414,10 @@ def test_toin_size_rejection_preserves_store_and_dirty_state(
 ) -> None:
     base = tmp_path / "toin.json"
     path = _current_store_path(base)
-    _saved_store(path, 3 if oversized_on_load else 1)
+    data = _saved_store(path, 3 if oversized_on_load else 1)
+    # This proxy's own store: stamped with the configured path's owner.
+    owner = FileSystemTOINBackend(str(base))._owner_token()
+    path.write_text(json.dumps({"owner": owner, **data}), encoding="utf-8", newline="\n")
     original = path.read_bytes()
     limit = len(original) - 1 if oversized_on_load else len(original) + 128
     toin = ToolIntelligenceNetwork(

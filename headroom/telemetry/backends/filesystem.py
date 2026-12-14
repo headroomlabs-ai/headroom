@@ -239,6 +239,7 @@ class FileSystemTOINBackend:
         self._configured_path = self._path
         self._owner: Path | None = None
         self._store_version: str | None = None
+        self._foreign_destination = False
         if store_version:
             self.configure_version(store_version)
 
@@ -249,6 +250,20 @@ class FileSystemTOINBackend:
         if self._store_version is not None:
             raise ValueError("TOIN backend already configured for a different version")
         self._store_version = store_version
+        self._route_versioned_store(store_version)
+        # Moving off the configured name only claims a destination that is
+        # free or positively ours. An occupied one without this path's version
+        # and owner stamp — a neighbor's ownerless legacy store included — is
+        # another proxy's history: it is neither loaded nor replaced, and this
+        # proxy keeps reading its own pre-upgrade store.
+        self._foreign_destination = (
+            self._pre_upgrade_path is not None
+            and self._path.exists()
+            and not self._destination_is_ours(self._path)
+        )
+
+    def _route_versioned_store(self, store_version: str) -> None:
+        """Choose the write target and pre-upgrade source for ``store_version``."""
         self._path, self._pre_upgrade_path = _version_paths(self._configured_path, store_version)
         if self._pre_upgrade_path is not None:
             return
@@ -390,9 +405,18 @@ class FileSystemTOINBackend:
             and existing.get("owner") == self._owner_token()
         )
 
+    def _destination_is_ours(self, path: Path) -> bool:
+        """True when an existing write target carries this path's version and owner."""
+        if self._oversized(path):
+            version, owner = self._store_header(path)
+            return version == self._store_version and owner == self._owner_token()
+        return self._migrated_store_exists(path)
+
     def _read_path(self) -> Path:
         """Path to load: this version's store, else the pre-upgrade one."""
-        if not self._path.exists() and self._pre_upgrade_path is not None:
+        if self._pre_upgrade_path is not None and (
+            self._foreign_destination or not self._path.exists()
+        ):
             return self._pre_upgrade_path
         return self._path
 
@@ -447,6 +471,11 @@ class FileSystemTOINBackend:
         """
         if not self._path.exists():
             return
+        if self._foreign_destination:
+            raise ValueError(
+                f"TOIN store {self._path} is owned by a differently configured "
+                "path; refusing to overwrite another instance's history"
+            )
         try:
             with open(self._path) as f:
                 existing = json.load(f)
@@ -521,6 +550,10 @@ class FileSystemTOINBackend:
                     f"size limit ({self._max_load_bytes} bytes); refusing to overwrite it"
                 )
             self._refuse_foreign_store()
+            if self._store_version is not None and "owner" not in data:
+                # Every versioned write carries its owner, so the next start
+                # recognises this store as its own and not a neighbor's.
+                data = {"owner": self._owner_token(), **data}
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
             fd, tmp_path = tempfile.mkstemp(dir=self._path.parent, prefix=".toin_", suffix=".tmp")
