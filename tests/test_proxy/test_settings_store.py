@@ -406,7 +406,7 @@ class TestUpstreamGuardKnobs:
         by_key = {f.key: f for f in settings_store.SETTINGS}
         allowed = by_key["allowed_base_urls"]
         assert allowed.env == "HEADROOM_ALLOWED_BASE_URLS"
-        assert (allowed.group, allowed.type, allowed.tier) == ("Endpoints", "csv-list", "advanced")
+        assert (allowed.group, allowed.type, allowed.tier) == ("Endpoints", "host-list", "advanced")
         timeout = by_key["upstream_resolve_timeout_s"]
         assert timeout.env == "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"
         assert (timeout.group, timeout.type, timeout.tier) == ("Endpoints", "float", "advanced")
@@ -428,6 +428,42 @@ class TestUpstreamGuardKnobs:
         with pytest.raises(settings_store.SettingsValidationError) as excinfo:
             settings_store.save({"upstream_resolve_timeout_s": 0})
         assert "upstream_resolve_timeout_s" in excinfo.value.field_errors
+
+    def test_allowlist_rejects_entries_the_guard_would_drop(self, workspace):
+        # The guard drops what it cannot parse and still treats a set-but-empty
+        # list as an active allowlist, so a malformed entry saved here would deny
+        # every client-supplied upstream after the restart that applies it.
+        for bad in (
+            "https://gateway.example.com:844x",
+            "https://user:pass@gateway.example.com",
+            "ftp://gateway.example.com",
+            "https://gateway.example.com/api",
+            "gateway.example.com:notaport",
+        ):
+            with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+                settings_store.save({"allowed_base_urls": bad})
+            assert "allowed_base_urls" in excinfo.value.field_errors, bad
+        assert settings_store.load() == {}
+
+    def test_allowlist_accepts_hosts_and_origins(self, workspace):
+        settings_store.save({"allowed_base_urls": " api.freepi.ai , https://gw.example.com:8443 "})
+        assert settings_store.load()["allowed_base_urls"] == (
+            "api.freepi.ai,https://gw.example.com:8443"
+        )
+
+    def test_seeded_provenance_survives_a_spawned_worker(self, workspace, monkeypatch):
+        # ``headroom proxy --workers N`` seeds the saved settings in the parent
+        # and uvicorn spawns workers that import this module fresh: the marker in
+        # the environment is the only thing that tells them the values are
+        # Headroom's own, not operator exports (which would lock every field).
+        _clear_env(monkeypatch)
+        settings_store.apply_to_environ({"allowed_base_urls": "api.freepi.ai"})
+        monkeypatch.setattr(settings_store, "_SEEDED_ENV", {})
+        field = next(
+            f for f in settings_store.to_schema()["fields"] if f["key"] == "allowed_base_urls"
+        )
+        assert field["env_override"] is False
+        assert field["value"] == "api.freepi.ai"
 
 
 class TestRegistryDriftAgainstClick:

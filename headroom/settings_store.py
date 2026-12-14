@@ -24,6 +24,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from headroom import paths
 
@@ -47,7 +48,7 @@ class SettingField:
     key: str
     label: str
     group: str
-    type: str  # "bool" | "int" | "float" | "str" | "enum" | "optional-bool" | "csv-list"
+    type: str  # "bool" | "int" | "float" | "str" | "enum" | "optional-bool" | "csv-list" | "host-list"
     default: Any = None
     choices: tuple[str, ...] = ()
     help: str = ""
@@ -843,7 +844,7 @@ SETTINGS: tuple[SettingField, ...] = (
         "allowed_base_urls",
         "Allowed base URL hosts",
         "Endpoints",
-        "csv-list",
+        "host-list",
         default=None,
         help=(
             "Comma-separated hosts or URLs admitted for a client-supplied x-headroom-base-url. "
@@ -909,6 +910,38 @@ def _normalize_values(values: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+_UPSTREAM_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+
+
+def host_list_entry_problem(entry: str) -> str | None:
+    """Return why ``entry`` cannot name a destination, or ``None`` when it can.
+
+    Mirrors the grammar ``headroom.proxy.upstream_guard.allowlisted_destinations``
+    accepts for ``HEADROOM_ALLOWED_BASE_URLS``: a bare host with an optional port,
+    or a URL on a safe scheme. The guard drops what it cannot parse and still
+    treats a set-but-empty list as an active allowlist, so one malformed entry
+    silently denies *every* client-supplied upstream -- which is why it is refused
+    here, at save time, rather than stored and discovered after a restart.
+    Embedded credentials are refused as well: the guard matches on host and port
+    only, so userinfo would buy nothing and sit in ``settings.json`` in plain text.
+    """
+    has_scheme = "://" in entry
+    parsed = urlparse(entry if has_scheme else f"//{entry}")
+    if has_scheme and parsed.scheme.lower() not in _UPSTREAM_SCHEMES:
+        return f"scheme must be one of {sorted(_UPSTREAM_SCHEMES)}"
+    if not parsed.hostname:
+        return "missing host"
+    if parsed.username is not None or parsed.password is not None:
+        return "embedded credentials are not allowed; the guard matches host and port only"
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return "must be a host or an origin (scheme://host[:port]), not a path"
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "invalid port"
+    return None
+
+
 def _coerce(field: SettingField, value: Any) -> Any:
     """Coerce a raw JSON/env value to the field's Python type.
 
@@ -956,6 +989,15 @@ def _coerce(field: SettingField, value: Any) -> Any:
         tokens = [str(token).strip() for token in tokens]
         tokens = [token for token in tokens if token]
         return ",".join(tokens) if tokens else None
+    if field.type == "host-list":
+        tokens = value if isinstance(value, list | tuple) else str(value).split(",")
+        entries = [str(token).strip() for token in tokens]
+        entries = [entry for entry in entries if entry]
+        for entry in entries:
+            problem = host_list_entry_problem(entry)
+            if problem is not None:
+                raise ValueError(f"{entry!r}: {problem}")
+        return ",".join(entries) if entries else None
     if field.type == "header-map":
         if isinstance(value, dict):
             parsed = value
@@ -1103,9 +1145,46 @@ def save(values: dict[str, Any]) -> None:
 # changes underneath it.
 _SEEDED_ENV: dict[str, str] = {}
 
+# The seed record travels in the environment, because module state does not
+# cross a process boundary. A uvicorn worker started with ``--workers N``
+# imports this module fresh and inherits the parent's ``os.environ``: without
+# the marker it would read the values the parent seeded as if an operator had
+# exported them, and every saved setting would render locked in the dashboard.
+# The marker carries the exact pairs the parent inserted, so provenance stays
+# provenance -- not value equality against the settings file.
+SEEDED_ENV_MARKER = "HEADROOM_SETTINGS_SEEDED_ENV"
+
+
+def _publish_seeded_environment() -> None:
+    """Mirror the seed record into the environment for spawned workers."""
+    if not _SEEDED_ENV:
+        return
+    os.environ[SEEDED_ENV_MARKER] = json.dumps(_SEEDED_ENV, sort_keys=True)
+
+
+def hydrate_seeded_environment() -> None:
+    """Adopt the seed record a parent process published, if any.
+
+    Idempotent and fail-open: a marker that does not parse leaves the record as
+    it is, and values the current process inserted itself always win.
+    """
+    raw = os.environ.get(SEEDED_ENV_MARKER)
+    if not raw:
+        return
+    try:
+        pairs = json.loads(raw)
+    except (ValueError, TypeError):
+        return
+    if not isinstance(pairs, dict):
+        return
+    for env_name, value in pairs.items():
+        if isinstance(env_name, str) and isinstance(value, str):
+            _SEEDED_ENV.setdefault(env_name, value)
+
 
 def seeded_environment() -> dict[str, str]:
     """Return the env vars Headroom inserted at startup, with their values."""
+    hydrate_seeded_environment()
     return dict(_SEEDED_ENV)
 
 
@@ -1122,6 +1201,7 @@ def apply_to_environ(values: dict[str, Any]) -> None:
         serialized = _serialize(field, value)
         os.environ[field.env] = serialized
         _SEEDED_ENV[field.env] = serialized
+    _publish_seeded_environment()
 
 
 def _coerce_runtime_values(runtime_values: dict[str, Any] | None) -> dict[str, Any]:
@@ -1189,6 +1269,7 @@ def to_schema(
     defaults belong in ``env_override_exclusions`` so they are not presented as
     explicit operator exports.
     """
+    hydrate_seeded_environment()
     stored = load()
     environment_effective = effective_values(stored)
     runtime = _coerce_runtime_values(runtime_values)

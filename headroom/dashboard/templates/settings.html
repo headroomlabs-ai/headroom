@@ -112,8 +112,8 @@
                                                :disabled="isLocked(field)"
                                                x-model.number="values[field.key]">
                                     </template>
-                                    <!-- csv-list -->
-                                    <template x-if="field.type === 'csv-list'">
+                                    <!-- csv-list / host-list -->
+                                    <template x-if="field.type === 'csv-list' || field.type === 'host-list'">
                                         <input type="text" class="rounded px-2 py-1 text-sm w-56"
                                                placeholder="comma,separated"
                                                :disabled="isLocked(field)"
@@ -196,9 +196,13 @@
                         const schema = await res.json();
                         this.fields = schema.fields || [];
                         this.groups = schema.groups || [];
-                        // Seed the editable model from the effective values.
+                        // Seed the editable model from the stored value when there is
+                        // one. The effective value can still be the pre-save value until
+                        // the restart that applies it, and posting it back would silently
+                        // revert the pending edit when the operator saves something else.
                         for (const f of this.fields) {
-                            this.values[f.key] = schema.values ? schema.values[f.key] : f.value;
+                            const effective = schema.values ? schema.values[f.key] : f.value;
+                            this.values[f.key] = this.isEmptyValue(f.stored) ? effective : f.stored;
                             this.storedValues[f.key] = f.stored;
                         }
                         // The server tells us whether this is a supervised install
