@@ -465,6 +465,16 @@ class TestUpstreamGuardKnobs:
         assert field["env_override"] is False
         assert field["value"] == "api.freepi.ai"
 
+    def test_seed_marker_carries_digests_not_values(self, workspace, monkeypatch):
+        # The marker is inherited by every worker and by anything a wrapped
+        # process spawns, and seeded values can be credentials, so it must not
+        # be a plaintext copy of the settings.
+        _clear_env(monkeypatch)
+        settings_store.apply_to_environ({"anthropic_extra_headers": '{"Api-Key": "sk-secret"}'})
+        marker = os.environ[settings_store.SEEDED_ENV_MARKER]
+        assert "sk-secret" not in marker
+        assert "ANTHROPIC_TARGET_API_HEADERS" in marker
+
 
 class TestRegistryDriftAgainstClick:
     """Guards against the registry silently falling behind the real CLI surface.

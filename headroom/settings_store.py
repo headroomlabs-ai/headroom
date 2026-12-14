@@ -16,6 +16,7 @@ startup. ``save()`` writes atomically (temp file + ``os.replace``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -1150,36 +1151,52 @@ _SEEDED_ENV: dict[str, str] = {}
 # imports this module fresh and inherits the parent's ``os.environ``: without
 # the marker it would read the values the parent seeded as if an operator had
 # exported them, and every saved setting would render locked in the dashboard.
-# The marker carries the exact pairs the parent inserted, so provenance stays
-# provenance -- not value equality against the settings file.
+#
+# The marker carries digests, not values. A seeded value can be a credential
+# (``ANTHROPIC_TARGET_API_HEADERS`` is a secret field), and this variable is
+# inherited by every worker and by any agent a wrapped process spawns, so the
+# record must not be a plaintext copy of the settings. A digest still answers
+# the only question provenance asks -- "is the value in the environment the one
+# this process put there?" -- and a later operator export re-hashes differently,
+# which is exactly the distinction `_SEEDED_ENV` exists to keep.
 SEEDED_ENV_MARKER = "HEADROOM_SETTINGS_SEEDED_ENV"
+
+
+def _seed_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def _publish_seeded_environment() -> None:
     """Mirror the seed record into the environment for spawned workers."""
     if not _SEEDED_ENV:
         return
-    os.environ[SEEDED_ENV_MARKER] = json.dumps(_SEEDED_ENV, sort_keys=True)
+    digests = {env_name: _seed_digest(value) for env_name, value in _SEEDED_ENV.items()}
+    os.environ[SEEDED_ENV_MARKER] = json.dumps(digests, sort_keys=True)
 
 
 def hydrate_seeded_environment() -> None:
     """Adopt the seed record a parent process published, if any.
 
     Idempotent and fail-open: a marker that does not parse leaves the record as
-    it is, and values the current process inserted itself always win.
+    it is, values the current process inserted itself always win, and an entry
+    whose digest no longer matches the environment is an operator export since
+    -- so it is deliberately not adopted.
     """
     raw = os.environ.get(SEEDED_ENV_MARKER)
     if not raw:
         return
     try:
-        pairs = json.loads(raw)
+        digests = json.loads(raw)
     except (ValueError, TypeError):
         return
-    if not isinstance(pairs, dict):
+    if not isinstance(digests, dict):
         return
-    for env_name, value in pairs.items():
-        if isinstance(env_name, str) and isinstance(value, str):
-            _SEEDED_ENV.setdefault(env_name, value)
+    for env_name, digest in digests.items():
+        if not isinstance(env_name, str) or not isinstance(digest, str):
+            continue
+        current = os.environ.get(env_name)
+        if current is not None and _seed_digest(current) == digest:
+            _SEEDED_ENV.setdefault(env_name, current)
 
 
 def seeded_environment() -> dict[str, str]:
