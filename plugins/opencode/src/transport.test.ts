@@ -63,6 +63,8 @@ function proxyServer(pathPrefix: string = "/v1"): Promise<{
 describe("Headroom OpenCode transport", () => {
   it("preserves the native result and child process for promisified exec and execFile", async () => {
     const proxyUrl = "http://127.0.0.1:8787/v1";
+    // Skip the shim preload, which imports dist/index.js before a local build.
+    vi.spyOn(fs, "existsSync").mockReturnValue(false);
     installHeadroomTransport({ proxyUrl });
 
     const env = { ...process.env };
