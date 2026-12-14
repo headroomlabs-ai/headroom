@@ -3152,19 +3152,16 @@ def _turn_events(index: int, usage: dict | None, terminal: str) -> list[str]:
     ]
 
 
-class _TurnGatedUpstream(_FakeUpstream):
-    """Streams turn N's events only after the handler sent N frames upstream
-    (with ``overlap``, only after every turn's frame was sent)."""
+class _ScriptedUpstream(_FakeUpstream):
+    """Streams each ``(frames_sent, events)`` step of ``script`` only after the
+    handler sent that many frames upstream."""
 
-    def __init__(self, turns: list[list[str]], *, overlap: bool = False) -> None:
+    def __init__(self, script: list[tuple[int, list[str]]]) -> None:
         super().__init__([], hold_after_events=True)
-        self._turns = turns
-        self._overlap = overlap
+        self._script = script
 
     async def _iter(self):
-        for sent_needed, events in enumerate(self._turns, start=1):
-            if self._overlap:
-                sent_needed = len(self._turns)
+        for sent_needed, events in self._script:
             while len(self.sent) < sent_needed:
                 await asyncio.sleep(0.002)
             for event in events:
@@ -3204,29 +3201,44 @@ class _TurnGatedClient(_FakeWebSocket):
 
 
 async def _run_gated_ws_session(
-    monkeypatch, turns, *, terminal_types=None, frames=None, overlap=False
+    monkeypatch,
+    turns,
+    *,
+    terminal_types=None,
+    frames=None,
+    overlap=False,
+    script=None,
+    memory=False,
 ):
     """Drive one WS session; ``turns`` is a list of
     ``(usage | None, transforms, tool_saved_tokens)``, one per frame.
     ``terminal_types`` overrides each turn's ``response.completed``
     (``"error"`` rejects the create before any response starts);
     ``frames`` overrides the client's frames (default: ``_first_frame()``);
-    ``overlap`` sends every frame before the first response ends.
+    ``overlap`` sends every frame before the first response ends;
+    ``script`` overrides the upstream events (see ``_ScriptedUpstream``);
+    ``memory`` enables transparent memory tools for the session.
 
     The compression stub reports each turn's hook tool saving on the
     ``turn_hook_tools_saved_tokens`` tag, as a turn hook does.
     """
     monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "0")
     monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
-    upstream = _TurnGatedUpstream(
-        [
-            _turn_events(i, usage, (terminal_types or {}).get(i - 1, "response.completed"))
+    upstream = _ScriptedUpstream(
+        script
+        or [
+            (
+                len(turns) if overlap else i,
+                _turn_events(i, usage, (terminal_types or {}).get(i - 1, "response.completed")),
+            )
             for i, (usage, _t, _s) in enumerate(turns, start=1)
-        ],
-        overlap=overlap,
+        ]
     )
     client_ws = _TurnGatedClient(frames or [_first_frame() for _ in turns], overlap=overlap)
     handler = _DummyOpenAIHandler()
+    if memory:
+        client_ws.headers["x-headroom-user-id"] = "user-1"
+        handler.memory_handler = _MemoryWsHandler()
     handler.config.optimize = True
     calls = 0
 

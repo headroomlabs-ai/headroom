@@ -378,3 +378,178 @@ async def test_overlapping_websocket_creates_settle_the_turn_that_ended(monkeypa
     images = emit(*outcomes)["images"]
     assert (images["requests"], images["new"]) == (1, 1)
     assert S._staged_images == {}
+
+
+def _ws_create(content: Any, lane: str | None) -> str:
+    frame: dict[str, Any] = {"model": "gpt-5.4", "input": [{"role": "user", "content": content}]}
+    if lane is not None:
+        frame["stream_id"] = lane
+    return json.dumps({"type": "response.create", "response": frame})
+
+
+def _ws_event(kind: str, rid: str | None, lane: str | None) -> str:
+    """A server event; named lanes carry their stream_id, the default lane none."""
+    event: dict[str, Any] = {"type": kind}
+    if lane is not None:
+        event["stream_id"] = lane
+    if kind == "error":
+        event["error"] = {"code": "previous_response_not_found"}
+    else:
+        response: dict[str, Any] = {"id": rid} if rid else {}
+        if kind == "response.completed":
+            response["usage"] = {"input_tokens": 100, "output_tokens": 10}
+        event["response"] = response
+    return json.dumps(event)
+
+
+# Turns: (has image, lane). Script: (turn index, event kind); `-` on a lane
+# drops it from the event (a terminal that names only its response id).
+_LANE_CASES = {
+    # The reviewer's case: text on one named stream, image on another; the
+    # image completes, then the text fails.
+    "named-text-fails-after-image": (
+        [(False, "planner"), (True, "research")],
+        [(0, "created"), (1, "created"), (1, "completed"), (0, "failed")],
+        (1, 1),
+    ),
+    "named-text-incomplete-after-image": (
+        [(False, "planner"), (True, "research")],
+        [(0, "created"), (1, "created"), (1, "completed"), (0, "incomplete")],
+        (1, 1),
+    ),
+    "default-text-fails-after-named-image": (
+        [(False, None), (True, "research")],
+        [(0, "created"), (1, "created"), (1, "completed"), (0, "failed")],
+        (1, 1),
+    ),
+    "named-text-fails-after-default-image": (
+        [(False, "planner"), (True, None)],
+        [(0, "created"), (1, "created"), (1, "completed"), (0, "failed")],
+        (1, 1),
+    ),
+    "named-image-fails-after-text-completes": (
+        [(True, "planner"), (False, "research")],
+        [(0, "created"), (1, "created"), (1, "completed"), (0, "failed")],
+        (0, 0),
+    ),
+    "same-named-lane-runs-in-order": (
+        [(False, "main"), (True, "main")],
+        [(0, "created"), (0, "failed"), (1, "created"), (1, "completed")],
+        (1, 1),
+    ),
+    "named-text-rejected-image-completes": (
+        [(False, "planner"), (True, "research")],
+        [(1, "created"), (0, "error"), (1, "completed")],
+        (1, 1),
+    ),
+    "named-image-rejected-text-completes": (
+        [(True, "planner"), (False, "research")],
+        [(1, "created"), (0, "error"), (1, "completed")],
+        (0, 0),
+    ),
+    "terminals-without-stream-id-bind-by-response-id": (
+        [(False, "planner"), (True, "research")],
+        [(0, "created"), (1, "created"), (1, "completed-"), (0, "failed-")],
+        (1, 1),
+    ),
+    "two-image-lanes-one-fails": (
+        [(True, "planner"), (True, "research")],
+        [(0, "created"), (1, "created"), (0, "failed"), (1, "completed")],
+        (1, 1),
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("turns", "steps", "expected"), _LANE_CASES.values(), ids=_LANE_CASES)
+async def test_websocket_image_tallies_settle_per_stream(monkeypatch, turns, steps, expected):
+    """Creates on several stream_id lanes of one Responses WebSocket, all sent
+    before any response ends; events interleave across lanes. Each terminal
+    event settles the turn whose response it ends, so only completed image
+    turns count."""
+    from tests.test_openai_codex_ws_lifecycle import _USAGE, _run_gated_ws_session
+
+    image = {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_1X1}"}
+    events = []
+    for turn, kind in steps:
+        lane = turns[turn][1]
+        if kind.endswith("-"):
+            kind, lane = kind[:-1], None
+        if kind != "error":
+            kind = f"response.{kind}"
+        events.append(_ws_event(kind, f"r_{turn}" if kind != "error" else None, lane))
+    outcomes = await _run_gated_ws_session(
+        monkeypatch,
+        [(_USAGE, [], 0) for _ in turns],
+        frames=[_ws_create([image] if has else "hello", lane) for has, lane in turns],
+        overlap=True,
+        script=[(len(turns), events)],
+    )
+
+    assert outcomes
+    images = emit(*outcomes)["images"]
+    assert (images["requests"], images["new"]) == expected
+    assert S._staged_images == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", [None, "main"])
+@pytest.mark.parametrize("next_terminal", ["response.failed", "response.completed"])
+async def test_websocket_memory_continuation_settles_its_own_turn(monkeypatch, lane, next_terminal):
+    """An image turn answered through a hidden memory-tool call and its
+    continuation, then a text-only turn on the same lane: the image counts
+    once, whatever the text turn's ending."""
+    from tests.test_openai_codex_ws_lifecycle import _USAGE, _run_gated_ws_session
+
+    image = {"type": "input_image", "image_url": f"data:image/png;base64,{PNG_1X1}"}
+    call = {
+        "type": "function_call",
+        "id": "fc-1",
+        "call_id": "call-1",
+        "name": "memory_search",
+        "arguments": "{}",
+    }
+
+    def item(kind: str) -> str:
+        event: dict[str, Any] = {"type": kind, "item": call}
+        if lane is not None:
+            event["stream_id"] = lane
+        return json.dumps(event)
+
+    script = [
+        (
+            1,
+            [
+                _ws_event("response.created", "r_hidden", lane),
+                item("response.output_item.added"),
+                item("response.output_item.done"),
+                _ws_event("response.completed", "r_hidden", lane),
+            ],
+        ),
+        (
+            2,
+            [
+                _ws_event("response.created", "r_cont", lane),
+                _ws_event("response.completed", "r_cont", lane),
+            ],
+        ),
+        (
+            3,
+            [
+                _ws_event("response.created", "r_text", lane),
+                _ws_event(next_terminal, "r_text", lane),
+            ],
+        ),
+    ]
+    outcomes = await _run_gated_ws_session(
+        monkeypatch,
+        [(_USAGE, [], 0), (_USAGE, [], 0)],
+        frames=[_ws_create([image], lane), _ws_create("thanks", lane)],
+        script=script,
+        memory=True,
+    )
+
+    assert outcomes
+    images = emit(*outcomes)["images"]
+    assert (images["requests"], images["new"]) == (1, 1)
+    assert S._staged_images == {}
