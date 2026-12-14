@@ -640,3 +640,34 @@ def test_zero_budget_load_reaches_the_free_lock_once_modules_are_imported(monkey
     with pytest.raises(_ReachedModelConstruction):
         kc._load_kompress("kompress-ready-modules")
     assert not spawned, "a ready import was still handed to a worker"
+
+
+def test_lazy_tokenizer_import_still_runs_under_the_deadline(monkeypatch):
+    """``transformers`` being imported does not make ``AutoTokenizer`` cheap.
+
+    ``transformers`` is a lazy module: ``AutoTokenizer`` is served by its module
+    ``__getattr__``, which imports a submodule on first touch. A fast path keyed
+    on the top-level module walked straight past a zero budget and blocked in the
+    caller until that submodule import finished.
+    """
+    monkeypatch.setenv(ENV, "0")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_BACKEND", "pytorch")
+    monkeypatch.setattr(kc, "_kompress_cache", {})
+
+    torch_mod = ModuleType("torch")
+    transformers_mod = ModuleType("transformers")
+
+    def _lazy_attribute(name: str) -> object:
+        time.sleep(1.0)  # stands in for the submodule import behind the attribute
+        return object
+
+    transformers_mod.__dict__["__getattr__"] = _lazy_attribute
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_mod)
+    monkeypatch.setattr(kc, "_get_model_class", lambda: pytest.fail("reached model construction"))
+
+    started = time.monotonic()
+    with pytest.raises(kc.KompressModelBusy):
+        kc._load_kompress("kompress-lazy-tokenizer")
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.3, f"waited {elapsed:.2f}s in a 0s-budget load"

@@ -432,12 +432,38 @@ def _modules_initialised(names: tuple[str, ...]) -> bool:
     return True
 
 
+def _attribute_available(module_name: str, attribute: str) -> bool:
+    """True when ``module_name.attribute`` is already in the module's dict.
+
+    ``transformers`` is a lazy module: ``AutoTokenizer`` is served by a module
+    ``__getattr__`` that imports a submodule on first touch. Asking for the
+    attribute would perform that import in the caller, so only a present entry
+    counts as "nothing left to import".
+    """
+    module = sys.modules.get(module_name)
+    if module is None:
+        return False
+    return attribute in getattr(module, "__dict__", {})
+
+
+def _tokenizer_ready() -> bool:
+    """``_load_auto_tokenizer`` has nothing left to import."""
+    return _modules_initialised(("transformers",)) and _attribute_available(
+        "transformers", "AutoTokenizer"
+    )
+
+
+def _ml_stack_ready() -> bool:
+    """``_load_ml_stack`` has nothing left to import."""
+    return _modules_initialised(("torch",)) and _tokenizer_ready()
+
+
 def _import_bounded(
     model_id: str,
     deadline: float,
     key: str,
     loader: Callable[[], Any],
-    modules: tuple[str, ...] = (),
+    ready: Callable[[], bool] | None = None,
 ) -> Any:
     """Run (or join) ``loader``, but not for longer than the remaining budget.
 
@@ -457,12 +483,12 @@ def _import_bounded(
     for one load and restored afterwards must not be handed to the next. Once
     the import has completed, a re-run is a ``sys.modules`` lookup.
     """
-    if modules and _modules_initialised(modules):
-        # Already imported: hand it over inline. Spawning the worker here would
-        # race the caller's non-blocking join -- a microsecond import that has
-        # not started yet looks alive -- and report contention on a free stack
-        # before model construction. Reading ``sys.modules`` now also honours a
-        # module swapped in since the last load.
+    if ready is not None and ready():
+        # Nothing left to import: hand it over inline. Spawning the worker here
+        # would race the caller's non-blocking join -- an instantaneous import
+        # that has not started yet looks alive -- and report contention on a free
+        # stack before model construction. Evaluating readiness now also honours
+        # a module swapped in since the last load.
         return loader()
     with _inflight_imports_guard:
         entry = _inflight_imports.get(key)
@@ -536,7 +562,7 @@ def _load_auto_tokenizer() -> Any:
 
 def _import_ml_stack(model_id: str, deadline: float) -> tuple[Any, Any]:
     stack: tuple[Any, Any] = _import_bounded(
-        model_id, deadline, "torch+transformers", _load_ml_stack, ("torch", "transformers")
+        model_id, deadline, "torch+transformers", _load_ml_stack, _ml_stack_ready
     )
     return stack
 
@@ -544,7 +570,7 @@ def _import_ml_stack(model_id: str, deadline: float) -> tuple[Any, Any]:
 def _import_auto_tokenizer(model_id: str, deadline: float) -> Any:
     """``transformers.AutoTokenizer``, bounded whatever the import is doing."""
     return _import_bounded(
-        model_id, deadline, "transformers", _load_auto_tokenizer, ("transformers",)
+        model_id, deadline, "transformers", _load_auto_tokenizer, _tokenizer_ready
     )
 
 
