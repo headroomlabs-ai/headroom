@@ -599,3 +599,44 @@ def test_mps_fallback_probe_runs_under_the_shared_deadline(monkeypatch):
     finally:
         release.set()
     assert elapsed < 0.15, f"waited {elapsed:.3f}s past a 0.02s budget"
+
+
+def test_zero_budget_load_reaches_the_free_lock_once_modules_are_imported(monkeypatch):
+    """Zero-wait mode waits for nothing -- including an import with nothing to do.
+
+    The load lock is free and ``torch``/``transformers`` are already imported, so
+    a zero budget must still reach model construction. Routing the ready stack
+    through the import worker made that depend on thread scheduling: the
+    caller's non-blocking join sees the freshly started worker alive and reports
+    ``stage=import`` busy before construction.
+    """
+    monkeypatch.setenv(ENV, "0")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_BACKEND", "pytorch")
+    monkeypatch.setattr(kc, "_kompress_cache", {})
+
+    spawned: list[str] = []
+
+    class _SpyRegistry(dict):
+        def __setitem__(self, key, value):
+            spawned.append(key)
+            super().__setitem__(key, value)
+
+    monkeypatch.setattr(kc, "_inflight_imports", _SpyRegistry())
+
+    torch_mod = ModuleType("torch")
+    transformers_mod = ModuleType("transformers")
+    transformers_mod.AutoTokenizer = object()
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_mod)
+
+    class _ReachedModelConstruction(RuntimeError):
+        pass
+
+    def _construct() -> None:
+        raise _ReachedModelConstruction
+
+    monkeypatch.setattr(kc, "_get_model_class", _construct)
+
+    with pytest.raises(_ReachedModelConstruction):
+        kc._load_kompress("kompress-ready-modules")
+    assert not spawned, "a ready import was still handed to a worker"

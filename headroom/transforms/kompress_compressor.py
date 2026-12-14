@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -415,11 +416,28 @@ _inflight_imports: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
 _inflight_imports_guard = threading.Lock()
 
 
+def _modules_initialised(names: tuple[str, ...]) -> bool:
+    """True when every module is imported *and* has finished initialising.
+
+    Presence in ``sys.modules`` is not readiness -- importlib publishes the
+    module before running ``exec_module`` -- so the window that matters is
+    importlib's own ``spec._initializing`` flag.
+    """
+    for name in names:
+        module = sys.modules.get(name)
+        if module is None:
+            return False
+        if getattr(getattr(module, "__spec__", None), "_initializing", False):
+            return False
+    return True
+
+
 def _import_bounded(
     model_id: str,
     deadline: float,
     key: str,
     loader: Callable[[], Any],
+    modules: tuple[str, ...] = (),
 ) -> Any:
     """Run (or join) ``loader``, but not for longer than the remaining budget.
 
@@ -439,6 +457,13 @@ def _import_bounded(
     for one load and restored afterwards must not be handed to the next. Once
     the import has completed, a re-run is a ``sys.modules`` lookup.
     """
+    if modules and _modules_initialised(modules):
+        # Already imported: hand it over inline. Spawning the worker here would
+        # race the caller's non-blocking join -- a microsecond import that has
+        # not started yet looks alive -- and report contention on a free stack
+        # before model construction. Reading ``sys.modules`` now also honours a
+        # module swapped in since the last load.
+        return loader()
     with _inflight_imports_guard:
         entry = _inflight_imports.get(key)
         if entry is None or not entry[0].is_alive():
@@ -511,14 +536,16 @@ def _load_auto_tokenizer() -> Any:
 
 def _import_ml_stack(model_id: str, deadline: float) -> tuple[Any, Any]:
     stack: tuple[Any, Any] = _import_bounded(
-        model_id, deadline, "torch+transformers", _load_ml_stack
+        model_id, deadline, "torch+transformers", _load_ml_stack, ("torch", "transformers")
     )
     return stack
 
 
 def _import_auto_tokenizer(model_id: str, deadline: float) -> Any:
     """``transformers.AutoTokenizer``, bounded whatever the import is doing."""
-    return _import_bounded(model_id, deadline, "transformers", _load_auto_tokenizer)
+    return _import_bounded(
+        model_id, deadline, "transformers", _load_auto_tokenizer, ("transformers",)
+    )
 
 
 _execution_semaphores: dict[str, threading.BoundedSemaphore] = {}
