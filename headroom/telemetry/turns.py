@@ -517,6 +517,11 @@ def _extends(observation: TurnObservation, tail: Sequence[int]) -> bool:
     return _starts_with(observation.history, tail)
 
 
+def _supersedes(newer: tuple[float, Sequence[int]], older: tuple[float, Sequence[int]]) -> bool:
+    """`newer` refreshed the cache no earlier than `older` and carried its history."""
+    return newer[0] >= older[0] and _starts_with(newer[1], older[1])
+
+
 def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bool:
     """The request starts with none of the histories recent turns carried.
 
@@ -529,20 +534,22 @@ def _history_rewritten(state: _Conversation, observation: TurnObservation) -> bo
 
 
 def _remember_history(state: _Conversation, observation: TurnObservation, refreshed: float) -> None:
-    """Replace the history this turn extends with its own, or add a branch.
+    """Replace the histories this turn extends with its own, or add a branch.
 
-    Turns complete out of order. When a turn that refreshed the cache after
-    this one already carried this turn's history and more, the next turn
-    continues from it, so this history is not remembered again. A branch
-    refreshed before this one says nothing about whether it was extended.
+    Turns complete out of order, so only refresh times decide: a history is
+    dropped when a turn refreshed no earlier carried it and more, whichever
+    of the two completed first. A late completion may add an older branch
+    but never removes one refreshed after it.
     """
-    state.tails = [kept for kept in state.tails if not _extends(observation, kept[1])]
     tail = _history_tail(observation)
-    if tail and not any(
-        when > refreshed and _starts_with(kept, tail) for when, kept in state.tails
-    ):
-        state.tails.append((refreshed, tail))
-        state.tails.sort(key=lambda kept: kept[0])
+    if not tail:
+        return
+    new = (refreshed, tail)
+    if any(_supersedes(kept, new) for kept in state.tails):
+        return
+    state.tails = [kept for kept in state.tails if not _supersedes(new, kept)]
+    state.tails.append(new)
+    state.tails.sort(key=lambda kept: kept[0])
     del state.tails[:-MAX_BRANCHES]
 
 
