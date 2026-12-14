@@ -1755,10 +1755,14 @@ def _fold_extra(
     # not (MCP, WebSocket) simply contribute no turn.
     capture = tags.get(TURN_TAG) if is_dict_tags else None
     if capture is not None:
+        # The observation before the name: the read can finish between the
+        # two, and a name read first would miss a turn the observation then
+        # describes, filing it under the outcome's key instead. Read second,
+        # the name comes from the same finished read whenever there is one.
+        observation = capture.observation(get("transforms_applied", ()))
         # The proxy's own name for the conversation first: the outcome has a
         # key only on turns whose savings are booked against one.
-        conversation = capture.conversation or get("conversation_key", None)
-        observation = capture.observation(get("transforms_applied", ()))
+        conversation = capture.conversation_or(get("conversation_key", None))
         if observation is None:
             skip_turn(
                 sess.turn_stats,
@@ -1766,6 +1770,7 @@ def _fold_extra(
                 now=now,
                 by_design=capture.skipped,
                 kind=kind,
+                get=get,
             )
         else:
             fold_turn(

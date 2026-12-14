@@ -2928,6 +2928,7 @@ class HeadroomProxy(
         """
         from headroom.proxy.body_forwarding import select_outbound_body
         from headroom.proxy.helpers import log_outbound_request
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         last_error = None
         reasons = list(mutation_reasons or [])
@@ -2938,6 +2939,7 @@ class HeadroomProxy(
             mutation_reasons=reasons,
         )
         outbound_bytes, source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
 
         log_outbound_request(

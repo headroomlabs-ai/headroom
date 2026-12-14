@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from headroom.proxy.anthropic_wire import AnthropicSSEEnvelope
+from headroom.proxy.turn_telemetry import note_server_retrieval
 
 from ..cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from .tool_calls import (
@@ -67,6 +68,16 @@ def _openai_message_extras(message: dict[str, Any]) -> dict[str, Any]:
         for key, value in message.items()
         if key not in ("role", "content", "tool_calls") and value
     }
+
+
+def _note_served(calls: list[CCRToolCall], results: list[Any], client_calls: int) -> None:
+    """Tell turn telemetry which retrievals found their content.
+
+    A hash that has expired or was never stored was asked for, not served.
+    """
+    for call, result in zip(calls, results, strict=True):
+        if result.success:
+            note_server_retrieval(call.hash_key, client_calls)
 
 
 @dataclass
@@ -133,13 +144,16 @@ class CCRResponseHandler:
         self._retrieval_count = 0
         self._retrieval_count_lock = __import__("threading").Lock()
 
-    def serve_withheld_retrievals(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def serve_withheld_retrievals(
+        self, tool_calls: list[dict[str, Any]], *, client_calls: int = 0
+    ) -> list[dict[str, Any]]:
         """Run Anthropic ``headroom_retrieve`` calls withheld from a stream.
 
         Returns one ``tool_result`` block per call that names a hash, in call
         order, for the continuation round the streaming path sends upstream.
         A call without a parsable hash gets no result, so the caller can tell
-        the round cannot be replayed.
+        the round cannot be replayed. ``client_calls`` is how many client tool
+        calls the model made in the same turn, for telemetry.
         """
         ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
         if not ccr_calls:
@@ -147,6 +161,7 @@ class CCRResponseHandler:
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
         results = [self._execute_retrieval(call) for call in ccr_calls]
+        _note_served(ccr_calls, results, client_calls)
         message = self._create_tool_result_message(results, "anthropic")
         return list(message.get("content", []))
 
@@ -555,6 +570,7 @@ class CCRResponseHandler:
 
             # Execute all CCR retrievals
             results = [self._execute_retrieval(call) for call in ccr_calls]
+            _note_served(ccr_calls, results, len(other_calls))
 
             # Log retrieval stats
             total_items = sum(r.items_retrieved for r in results)

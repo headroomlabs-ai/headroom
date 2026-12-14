@@ -33,6 +33,7 @@ from headroom.proxy.provider_usage import (
     usage_int,
 )
 from headroom.proxy.token_counting import gemini_output_tokens
+from headroom.proxy.turn_telemetry import note_cache_attribution
 
 if TYPE_CHECKING:
     from fastapi.responses import Response, StreamingResponse
@@ -664,7 +665,10 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(retrieval_calls)
+                retrieval_results = ccr_handler.serve_withheld_retrievals(
+                    retrieval_calls,
+                    client_calls=sum(1 for block in content if is_client_call(block)),
+                )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(
                     f"[{request_id}] CCR: Served {len(retrieval_results)}/"
@@ -1084,9 +1088,11 @@ class StreamingMixin:
             # `hasattr` guard: stub trackers in tests may implement only the
             # freeze API, not the full PrefixCacheTracker surface.
             if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                miss = prefix_tracker.classify_cache_miss(
-                    cache_read_tokens=cache_read_tokens,
-                    current_forwarded_messages=forwarded_messages,
+                miss = note_cache_attribution(
+                    prefix_tracker.classify_cache_miss(
+                        cache_read_tokens=cache_read_tokens,
+                        current_forwarded_messages=forwarded_messages,
+                    )
                 )
                 if miss.is_miss:
                     logger.info(
@@ -1381,6 +1387,7 @@ class StreamingMixin:
             codex_wire_debug_enabled,
             log_outbound_request,
         )
+        from headroom.proxy.turn_telemetry import note_forwarded_body
 
         outbound = select_outbound_body(
             body=body,
@@ -1389,6 +1396,7 @@ class StreamingMixin:
             mutation_reasons=list(mutation_reasons or []),
         )
         outbound_bytes, outbound_source = outbound.content, outbound.source
+        note_forwarded_body(outbound_bytes, url)
         outbound_headers = {**headers, "content-type": "application/json"}
         log_outbound_request(
             forwarder="streaming",
@@ -2434,9 +2442,11 @@ class StreamingMixin:
                     cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
                     cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
                     if provider == "anthropic" and hasattr(prefix_tracker, "classify_cache_miss"):
-                        miss = prefix_tracker.classify_cache_miss(
-                            cache_read_tokens=cache_read_tokens,
-                            current_forwarded_messages=tracker_messages,
+                        miss = note_cache_attribution(
+                            prefix_tracker.classify_cache_miss(
+                                cache_read_tokens=cache_read_tokens,
+                                current_forwarded_messages=tracker_messages,
+                            )
                         )
                         if miss.is_miss:
                             logger.info(

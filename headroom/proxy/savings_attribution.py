@@ -10,6 +10,8 @@ import warnings
 from collections.abc import Iterable, MutableMapping
 from typing import Any
 
+from headroom.telemetry.turns import TURN_TAG
+
 SAVINGS_ATTRIBUTION_TAG = "_headroom_savings_attribution"
 _NAME_RE = re.compile(r"[^a-z0-9_.-]+")
 _SCOPE_KEY = "headroom_savings_attribution"
@@ -305,7 +307,7 @@ def _row_for(rows: list[dict[str, Any]], key: tuple[str, bool, bool]) -> dict[st
     return next((row for row in rows if isinstance(row, dict) and _key(row) == key), None)
 
 
-_INTERNAL_TAGS = frozenset({SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG})
+_INTERNAL_TAGS = frozenset({SAVINGS_ATTRIBUTION_TAG, STAGE_TIMING_TAG, TURN_TAG})
 
 
 def public_tags(tags: MutableMapping[str, Any] | None) -> dict[str, Any]:
