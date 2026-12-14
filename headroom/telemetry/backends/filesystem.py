@@ -254,7 +254,6 @@ class FileSystemTOINBackend:
         self._configured_path = self._path
         self._owner: Path | None = None
         self._store_version: str | None = None
-        self._foreign_destination = False
         # Set when load() could not read the store (e.g. a permission error):
         # what is on disk is unknown, so save() must not replace it.
         self._read_blocked = False
@@ -276,11 +275,8 @@ class FileSystemTOINBackend:
         # proxy keeps reading its own pre-upgrade store. A destination that
         # cannot be stat'ed (an untraversable directory raises on Python 3.11)
         # is left to load() and save(), whose errors the caller already guards.
-        try:
-            occupied = self._pre_upgrade_path is not None and self._path.exists()
-        except OSError:
-            occupied = False
-        self._foreign_destination = occupied and not self._destination_is_ours(self._path)
+        # The check is repeated in _read_path() and save(): the destination can
+        # be claimed, or freed, at any point while this process runs.
 
     def _route_versioned_store(self, store_version: str) -> None:
         """Choose the write target and pre-upgrade source for ``store_version``."""
@@ -425,17 +421,40 @@ class FileSystemTOINBackend:
             and existing.get("owner") == self._owner_token()
         )
 
-    def _destination_is_ours(self, path: Path) -> bool:
-        """True when an existing write target carries this path's version and owner."""
-        if self._oversized(path):
-            version, owner = self._store_header(path)
-            return version == self._store_version and owner == self._owner_token()
-        return self._migrated_store_exists(path)
+    def _destination_claimed(self) -> bool:
+        """True when another configured path occupies this backend's write target.
+
+        Evaluated on every load and save: the destination can be free when the
+        backend is built and claimed before the first load, or freed after a
+        load. Only a store naming this layout version *and* this configured
+        path's owner stamp is ours; an ownerless legacy store, a foreign token
+        or a different layout version is another proxy's history. A file that
+        cannot be parsed (corrupt, zero-length, unreadable) is not history
+        either proxy can read, so it stays writable as before.
+        """
+        if self._pre_upgrade_path is None:
+            return False
+        try:
+            if not _store_present(self._path):
+                return False
+            if self._oversized(self._path):
+                version, owner = self._store_header(self._path)
+                return not (version == self._store_version and owner == self._owner_token())
+            with open(self._path, encoding="utf-8") as f:
+                existing = json.load(f)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return False
+        if not isinstance(existing, dict):
+            return False
+        owner = existing.get("owner")
+        if isinstance(owner, str) and owner and owner != self._owner_token():
+            return True
+        return not (existing.get("version") == self._store_version and owner == self._owner_token())
 
     def _read_path(self) -> Path:
         """Path to load: this version's store, else the pre-upgrade one."""
         if self._pre_upgrade_path is not None and (
-            self._foreign_destination or not _store_present(self._path)
+            self._destination_claimed() or not _store_present(self._path)
         ):
             return self._pre_upgrade_path
         return self._path
@@ -491,7 +510,7 @@ class FileSystemTOINBackend:
         """
         if not self._path.exists():
             return
-        if self._foreign_destination:
+        if self._destination_claimed():
             raise ValueError(
                 f"TOIN store {self._path} is owned by a differently configured "
                 "path; refusing to overwrite another instance's history"
@@ -612,8 +631,6 @@ class FileSystemTOINBackend:
                         f"({self._max_load_bytes} bytes)"
                     )
                 Path(tmp_path).replace(self._path)
-                # The destination now holds this proxy's own stamped store.
-                self._foreign_destination = False
             except Exception:
                 try:
                     Path(tmp_path).unlink()

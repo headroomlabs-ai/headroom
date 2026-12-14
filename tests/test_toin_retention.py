@@ -780,6 +780,59 @@ def test_saves_continue_after_the_conflicting_destination_is_archived(tmp_path) 
     assert {_signature(8).structure_hash, _signature(9).structure_hash} <= saved
 
 
+def test_neighbor_store_claimed_after_load_is_not_replaced_at_save(tmp_path, caplog) -> None:
+    """A destination free at load time can be claimed before the first save.
+
+    The proxy configured at ``toin.json`` finds ``toin.v3.json`` absent and
+    loads its own legacy store. An independent ownerless v2 store then appears
+    at that derived destination. Saving must not replace it: only a store
+    naming this layout version and this path's owner stamp is ours to write,
+    whether it arrived before or after load.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    first_hashes = _legacy_v2_store(first, range(0, 2))
+    first_before = first.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+        loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+        assert loaded == first_hashes
+
+        _legacy_v2_store(second, range(5, 7))
+        second_before = second.read_bytes()
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == second_before
+    assert first.read_bytes() == first_before
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "owned by a differently configured path" in failure.error
+
+
+def test_neighbor_store_present_before_load_is_not_read_into_history(tmp_path) -> None:
+    """A destination claimed between construction and load stays out of history.
+
+    The write target is chosen when the backend is built, so the neighbor's
+    store can land in that window. Load must still read this proxy's own
+    pre-upgrade store, not import the neighbor's patterns.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    first_hashes = _legacy_v2_store(first, range(0, 2))
+
+    backend = FileSystemTOINBackend(str(first), store_version="3.0")
+    assert backend.path == second
+    assert not second.exists()  # write target chosen while it was free
+    _legacy_v2_store(second, range(5, 7))  # an independent neighbor lands there
+    second_before = second.read_bytes()
+
+    loaded = {entry["tool_signature_hash"] for entry in backend.load()["patterns"].values()}
+
+    assert loaded == first_hashes
+    assert second.read_bytes() == second_before
+
+
 def test_an_untraversable_store_directory_does_not_break_initialization(
     tmp_path, monkeypatch
 ) -> None:
