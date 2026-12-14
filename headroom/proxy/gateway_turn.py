@@ -1003,6 +1003,17 @@ class RequestTransformer:
     def folded_messages(self) -> bool:
         return self.result is not None and self.result.messages_rewritten
 
+    @property
+    def hook_changed_request(self) -> bool:
+        """A request hook changed what is sent: system prompt, messages or tools."""
+        return (
+            self.system_tokens_before != self.system_tokens_after
+            or self.folded_messages
+            or self.message_growth_tokens > 0
+            or self.tool_growth_tokens > 0
+            or self.hook_tool_saved_tokens > 0
+        )
+
     def run(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         transforms: list[str] = []
         headers: dict[str, str] = {}

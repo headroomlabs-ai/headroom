@@ -360,28 +360,114 @@ class _FoldMessagesOnly:
         ctx.messages = [{**m, "content": "folded"} for m in ctx.messages]
 
 
+_RESIDENT_TOOL = {
+    "name": "lookup",
+    "description": "Look a record up by its id. Returns the record as JSON.",
+    "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}},
+}
+
+
+def _trim_tools(ctx: Any) -> None:
+    ctx.tools = [
+        {**t, "description": "Look a record up by its id."} if t.get("name") == "lookup" else t
+        for t in ctx.tools
+    ]
+
+
+class _TrimToolOnly:
+    """A schema trim smaller than the steering block; system and messages kept."""
+
+    name = savings_source = "tool_trim"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        _trim_tools(ctx)
+
+
+class _DropToolsOnly:
+    name = savings_source = "tool_drop"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.tools = []
+
+
+class _AddToolOnly:
+    name = savings_source = "tool_add"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.tools = [*(ctx.tools or []), dict(_ADDED_TOOL)]
+
+
+class _GrowMessagesOnly:
+    name = savings_source = "message_growth"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.messages = [*ctx.messages, {"role": "user", "content": "Answer briefly."}]
+
+
+class _ShortenSystemTrimTool(_ShortenSystem):
+    name = savings_source = "system_tool_trim"
+
+    def on_request(self, ctx: Any) -> None:
+        super().on_request(ctx)
+        _trim_tools(ctx)
+
+
+class _FoldMessagesTrimTool:
+    name = savings_source = "fold_tool_trim"
+    stream_safe = True
+
+    def on_request(self, ctx: Any) -> None:
+        ctx.messages = [{**m, "content": "folded"} for m in ctx.messages]
+        _trim_tools(ctx)
+
+
 @pytest.mark.parametrize(
-    "hook",
-    [_ShortenSystem, _FoldMessagesGrowSystem, _FoldMessagesOnly],
-    ids=["system-cut", "system-growth", "message-fold"],
+    ("hook", "long_messages"),
+    [
+        (_ShortenSystem, True),
+        (_FoldMessagesGrowSystem, True),
+        (_FoldMessagesOnly, True),
+        (_TrimToolOnly, False),
+        (_DropToolsOnly, False),
+        (_AddToolOnly, False),
+        (_GrowMessagesOnly, False),
+        (_ShortenSystemTrimTool, False),
+        (_FoldMessagesTrimTool, True),
+    ],
+    ids=[
+        "system-cut",
+        "system-growth",
+        "message-fold",
+        "tool-trim",
+        "tool-drop",
+        "tool-add",
+        "message-growth",
+        "system-cut-tool-trim",
+        "message-fold-tool-trim",
+    ],
 )
 def test_steering_is_in_the_forwarded_token_count_and_ratio(
-    make_headroom_client, monkeypatch, hook
+    make_headroom_client, monkeypatch, hook, long_messages
 ) -> None:
-    """The steering block the gateway appends is forwarded, so ``tokens_after``
-    and the compression ratio count it, not only the saving, whether the hook
-    shortened the system prompt, grew it while folding messages, or only
-    folded messages and left it untouched."""
+    """The steering block the gateway appends is forwarded on every hook turn,
+    so ``tokens_after`` and the compression ratio count it, not only the
+    saving, whatever the hook changed: the system prompt, the messages, the
+    tools, or a combination. A saving smaller than the block reports zero."""
     from headroom.proxy.turn_hooks import clear_turn_hooks
     from headroom.tokenizers import get_tokenizer
 
-    monkeypatch.delenv("HEADROOM_VERBOSITY_LEVEL", raising=False)
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
     monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "0")
     system = [{"type": "text", "text": _STYLE, "cache_control": {"type": "ephemeral"}}]
     body = {
         "model": "claude-sonnet-4-5",
         "system": system,
-        "messages": [{"role": "user", "content": _LONG}],
+        "tools": [dict(_RESIDENT_TOOL)],
+        "messages": [{"role": "user", "content": _LONG if long_messages else "hi"}],
         "gateway": {"can_redrive": False, "can_relay_response": False},
     }
 
@@ -408,4 +494,4 @@ def test_steering_is_in_the_forwarded_token_count_and_ratio(
     def _headline(out: dict[str, Any]) -> int:
         return int(out["tokens_saved"]) + int(out["tool_tokens_saved"])
 
-    assert _headline(shaped) == _headline(plain) - steering
+    assert _headline(shaped) == max(0, _headline(plain) - steering)
