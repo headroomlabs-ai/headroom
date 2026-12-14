@@ -218,36 +218,13 @@ def test_dashboard_session_metrics_do_not_repeat_proxy_tokens_without_new_contex
 
 
 def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify that the /stats endpoint includes a 'throughput' key in the response.
-
-    The server's _compute_throughput closure does a fresh
-    `from headroom.perf.analyzer import ...` on every call, so we patch the
-    names directly on the `headroom.perf.analyzer` module so the local import
-    inside the closure picks up our fakes.
-
-    Skipped locally when headroom._core (Rust extension) is not compiled.
-    """
+    """A successful throughput scan is included in the stats response."""
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
     import headroom.perf.analyzer as _analyzer_mod
+    from headroom.proxy.server import ProxyConfig, create_app
 
-    try:
-        from headroom.proxy.server import (
-            _throughput_cache,
-            create_app,
-            require_loopback,
-        )
-    except (ImportError, ModuleNotFoundError) as exc:
-        pytest.skip(f"headroom._core not available (Rust extension not compiled): {exc}")
-
-    from headroom.config import ProxyConfig
-
-    # Reset the module-level cache so CI doesn't reuse a stale value
-    _throughput_cache.update({"expires_at": 0.0, "value": None})
-
-    # Patch at the module level so the local import inside _compute_throughput
-    # picks up our stubs instead of the real implementations.
     monkeypatch.setattr(
         _analyzer_mod,
         "parse_log_files",
@@ -271,7 +248,6 @@ def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
             ccr_context_tracking=False,
         )
     )
-    app.dependency_overrides[require_loopback] = lambda: None
 
     with TestClient(app) as client:
         response = client.get("/stats")
@@ -338,38 +314,30 @@ def test_stats_throughput_timeout_does_not_block_the_endpoint(
     assert elapsed < 4.0, elapsed
 
 
-def test_stats_throughput_timeout_reuses_the_in_flight_scan(
+@pytest.mark.asyncio
+async def test_concurrent_stats_requests_share_one_throughput_scan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A timed-out scan is re-awaited, not restarted.
-
-    The cache gate fires whenever the cached value is null, so a scan that
-    times out before ever producing a value would otherwise be launched again
-    by every later /stats call — piling up executor threads that cannot be
-    cancelled. Three requests against one slow scan must start exactly one.
-    """
     pytest.importorskip("fastapi")
+    import asyncio
     import threading
-    import time as _time
 
-    from fastapi.testclient import TestClient
+    from httpx import ASGITransport, AsyncClient
 
-    import headroom.perf.analyzer as _analyzer_mod
+    import headroom.perf.analyzer as analyzer
     from headroom.proxy.server import ProxyConfig, create_app
 
     started = []
     gate = threading.Event()
 
-    def _slow_parse(last_n_hours=1.0, **_kwargs):
+    def slow_parse(**_kwargs):
         started.append(1)
-        gate.wait(timeout=10.0)
-        return _analyzer_mod.PerfReport()
+        gate.wait(timeout=8.0)
+        return analyzer.PerfReport()
 
-    monkeypatch.setattr(_analyzer_mod, "parse_log_files", _slow_parse)
+    monkeypatch.setattr(analyzer, "parse_log_files", slow_parse)
     monkeypatch.setattr(
-        _analyzer_mod,
-        "build_perf_summary",
-        lambda report: {"throughput": {"input_wall_clock": 7.0}},
+        analyzer, "build_perf_summary", lambda report: {"throughput": {"input_wall_clock": 7.0}}
     )
 
     app = create_app(
@@ -384,22 +352,18 @@ def test_stats_throughput_timeout_reuses_the_in_flight_scan(
             ccr_context_tracking=False,
         )
     )
-
     try:
-        with TestClient(app) as client:
-            for _ in range(3):
-                response = client.get("/stats")
-                assert response.status_code == 200
-                assert response.json()["throughput"] is None
-            assert len(started) == 1, started
-            # Releasing the scan lets the next request serve its result.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            responses = await asyncio.wait_for(
+                asyncio.gather(*(client.get("/stats") for _ in range(4))), timeout=3.5
+            )
+            assert all(response.status_code == 200 for response in responses)
+            assert all(response.json()["throughput"] is None for response in responses)
+            assert len(started) == 1
+
             gate.set()
-            deadline = _time.monotonic() + 10.0
-            while _time.monotonic() < deadline:
-                payload = client.get("/stats").json()["throughput"]
-                if payload is not None:
-                    break
-            assert payload == {"input_wall_clock": 7.0}
-            assert len(started) == 1, started
+            response = await client.get("/stats")
+            assert response.json()["throughput"] == {"input_wall_clock": 7.0}
+            assert len(started) == 1
     finally:
         gate.set()

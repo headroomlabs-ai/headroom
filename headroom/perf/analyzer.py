@@ -283,13 +283,16 @@ def _open_log_tail(log_file: Path, max_tail_bytes: int | None) -> Iterator[Itera
             yield text
         return
 
-    with open(log_file, "rb") as raw:
-        size = log_file.stat().st_size
-        if size <= max_tail_bytes:
-            yield io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
-            return
-        raw.seek(size - max_tail_bytes - 1)
-        window = raw.read(max_tail_bytes + 1)
+    with open(log_file, "rb", buffering=0) as raw:
+        size = os.fstat(raw.fileno()).st_size
+        offset = max(0, size - max_tail_bytes)
+        start = max(0, offset - 1)
+        raw.seek(start)
+        window = raw.read(size - start)
+
+    if offset == 0:
+        yield io.StringIO(window.decode("utf-8", errors="replace"), newline=None)
+        return
 
     if window[:1] == b"\n":
         window = window[1:]

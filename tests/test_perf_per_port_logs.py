@@ -337,6 +337,25 @@ def test_open_log_tail_ignores_bytes_appended_while_parsing(workspace: Path) -> 
     assert "req-00039" in got
 
 
+@pytest.mark.parametrize("extra_bytes", [0, 1, 16])
+def test_open_log_tail_uses_the_open_file_metadata(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: int
+) -> None:
+    log_path = workspace / "logs" / "proxy-8787.log"
+    record = b"some log text\n"
+    log_path.write_bytes(record)
+    stat = Path.stat
+
+    def stat_path(path: Path, *args, **kwargs):
+        if path == log_path:
+            raise AssertionError("The open log stream owns the snapshot size")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_path)
+    with analyzer._open_log_tail(log_path, len(record) + extra_bytes) as handle:
+        assert list(handle) == ["some log text\n"]
+
+
 @pytest.fixture
 def headroom_log_state(request: pytest.FixtureRequest):
     """Restore the headroom logger level and drop the debug filter from root handlers."""
