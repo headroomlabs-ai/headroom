@@ -803,6 +803,45 @@ def test_an_untraversable_store_directory_does_not_break_initialization(
     assert toin._patterns == {}
 
 
+def test_access_restored_after_startup_does_not_erase_unread_history(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A store startup could not read is never replaced by later learning.
+
+    The directory denies traversal while TOIN starts, so the existing store
+    is not loaded. Once access returns, a save would otherwise overwrite that
+    history with only the patterns learned since startup.
+    """
+    base = tmp_path / "toin.json"
+    store = _current_store_path(base)
+    seeded = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
+    for index in range(3):
+        _record(seeded, index)
+    seeded.save()
+    before = store.read_bytes()
+
+    real_exists = Path.exists
+
+    def exists(self: Path, *args, **kwargs) -> bool:
+        if self == store:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", exists)
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
+    assert toin._patterns == {}
+
+    _record(toin, 9)
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin.save()
+
+    assert store.read_bytes() == before
+    assert toin._dirty
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "could not be read" in failure.error
+
+
 @pytest.mark.parametrize(
     ("configured", "expected_write", "expected_pre_upgrade"),
     [

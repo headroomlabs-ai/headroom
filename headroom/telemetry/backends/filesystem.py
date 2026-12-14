@@ -240,6 +240,9 @@ class FileSystemTOINBackend:
         self._owner: Path | None = None
         self._store_version: str | None = None
         self._foreign_destination = False
+        # Set when load() could not read the store (e.g. a permission error):
+        # what is on disk is unknown, so save() must not replace it.
+        self._read_blocked = False
         if store_version:
             self.configure_version(store_version)
 
@@ -496,8 +499,22 @@ class FileSystemTOINBackend:
         """Load TOIN data from the JSON file.
 
         Returns:
-            Parsed JSON data, or empty dict if file doesn't exist or is corrupt.
+            Parsed JSON data, or empty dict if the file doesn't exist, is
+            corrupt, or cannot be read. An unreadable store blocks later saves
+            until a load succeeds, so history this process never saw is not
+            replaced by what it learned since.
         """
+        try:
+            data = self._read_store()
+        except OSError as e:
+            self._read_blocked = True
+            logger.warning("Failed to load TOIN data from %s: %s", self._path, e)
+            return {}
+        self._read_blocked = False
+        return data
+
+    def _read_store(self) -> dict[str, Any]:
+        """Read the active store; OSError propagates to load()."""
         read_path = self._read_path()
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
@@ -523,7 +540,7 @@ class FileSystemTOINBackend:
                             f"TOIN store {read_path} belongs to another configured path"
                         )
                 return data
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             logger.warning("Failed to load TOIN data from %s: %s", read_path, e)
             return {}
 
@@ -550,6 +567,11 @@ class FileSystemTOINBackend:
                 raise ValueError(
                     f"Existing TOIN data file {self._path} exceeds the configured "
                     f"size limit ({self._max_load_bytes} bytes); refusing to overwrite it"
+                )
+            if self._read_blocked:
+                raise ValueError(
+                    f"TOIN store {self._path} could not be read at load; "
+                    "refusing to overwrite history this process never loaded"
                 )
             self._refuse_foreign_store()
             if self._store_version is not None and "owner" not in data:
