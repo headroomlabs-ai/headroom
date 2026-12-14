@@ -27,12 +27,19 @@ pub mod classifier;
 pub mod compactor;
 pub mod formatter;
 pub mod ir;
+pub mod unique_keys;
+pub mod verify;
 pub mod walker;
 
 pub use classifier::{classify_cell, CellClass, ClassifyConfig};
 pub use compactor::{compact, compact_with_store, CompactConfig};
 pub use formatter::{CsvSchemaFormatter, Formatter, JsonFormatter, MarkdownKvFormatter};
 pub use ir::{Bucket, CellValue, Compaction, FieldSpec, OpaqueKind, Row, Schema};
+pub use unique_keys::{
+    has_serde_private_key, keys_are_unique, parses_faithfully, SERDE_PRIVATE_PREFIX,
+};
+use verify::decodes_to_with_ccr;
+pub use verify::{decode, decodes_to, same_json};
 pub use walker::{
     compact_document, emit_opaque_ccr_marker, try_parse_json_container, DocumentCompactor,
 };
@@ -114,6 +121,27 @@ impl CompactionStage {
         let c = compact(items, &self.config);
         let rendered = self.formatter.format(&c);
         (c, rendered)
+    }
+
+    /// Whether `rendered` (this stage's output for `items`) decodes back
+    /// to exactly `items` from the text alone. Checked for the csv-schema
+    /// formatter, the one with a decoder ([`verify::decodes_to`]); the
+    /// `json` and `markdown-kv` presets have none yet and are taken as
+    /// rendered.
+    pub fn round_trips(&self, rendered: &str, items: &[serde_json::Value]) -> bool {
+        self.formatter.name() != "csv-schema" || decodes_to(rendered, items)
+    }
+
+    /// Whether `rendered` decodes to exactly `items` once its
+    /// `<<ccr:HASH,...>>` cells are replaced by `resolve(HASH)`: reversible
+    /// with the CCR store, not from the text. Only for csv-schema.
+    pub fn round_trips_with_ccr(
+        &self,
+        rendered: &str,
+        items: &[serde_json::Value],
+        resolve: verify::CcrResolver<'_>,
+    ) -> bool {
+        self.formatter.name() == "csv-schema" && decodes_to_with_ccr(rendered, items, resolve)
     }
 
     /// Like [`Self::run`], but stash every opaque-blob payload into `store`

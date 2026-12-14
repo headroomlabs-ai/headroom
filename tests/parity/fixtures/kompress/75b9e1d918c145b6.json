@@ -1,0 +1,23 @@
+{
+  "config": {
+    "chunk_words": 350,
+    "device": "auto",
+    "enable_ccr": false,
+    "min_input_words": 64,
+    "model_id": "chopratejas/kompress-v2-base",
+    "score_threshold": 0.5
+  },
+  "input": "Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. ",
+  "input_sha256": "75b9e1d918c145b6f89f9820008d1de0533c6012330cfc156cf39017d7153200",
+  "output": {
+    "cache_key": null,
+    "compressed": "Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; request could not be processed because upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; request could not be processed because upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; request could not be processed because upstream returned an unexpected payload shape repeatedly.",
+    "compressed_tokens": 84,
+    "compression_ratio": 0.9333333333333333,
+    "model_used": "chopratejas/kompress-v2-base",
+    "original": "Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. Traceback (most recent call last): File main.py line 42 in handler raise ValueError invalid token; the request could not be processed because the upstream returned an unexpected payload shape repeatedly. ",
+    "original_tokens": 90
+  },
+  "recorded_at": "2026-11-30T22:17:12.215902+00:00",
+  "transform": "kompress"
+}

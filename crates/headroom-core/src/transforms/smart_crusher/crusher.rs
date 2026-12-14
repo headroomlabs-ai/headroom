@@ -33,6 +33,7 @@
 //! Python side, locking byte-equal output. The TOIN/CCR/feedback
 //! integration ports happen later (Stage 3c.2 follow-ups).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -53,6 +54,69 @@ use crate::ccr::CcrStore;
 use crate::relevance::RelevanceScorer;
 use crate::transforms::adaptive_sizer::compute_optimal_k;
 use crate::transforms::anchor_selector::AnchorSelector;
+
+/// CCR writes held back until [`Self::commit`]: a lossless candidate's
+/// opaque blobs are stored only if the candidate ships. Keyed by hash, so
+/// a blob repeated across rows is held once.
+#[derive(Default)]
+struct StagedCcrWrites(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+impl StagedCcrWrites {
+    /// Store the blobs in `wanted` (the shipped compaction's
+    /// [`Compaction::opaque_hashes`]), and only those: a column settled
+    /// back to JSON stages blobs the render does not use. Checks the
+    /// whole set before writing anything: false when one was never
+    /// staged or the store cannot hold them all at once. Writes in sorted
+    /// order, so the outcome does not depend on iteration order.
+    ///
+    /// A re-stored hash keeps its old place in a FIFO store's eviction
+    /// order, so this batch's new blobs can evict an older one it needs.
+    /// Each pass re-stores what went missing, now as a fresh entry; once
+    /// every needed blob is fresh, evictions only take older, unneeded
+    /// entries, so a set that fits is in place after at most
+    /// `wanted.len()` extra passes. Still missing then (a concurrent
+    /// writer, say): false, and the render must not ship.
+    fn commit(&self, store: &dyn CcrStore, wanted: &BTreeSet<&str>) -> bool {
+        let writes = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let fits = !store.capacity().is_some_and(|cap| wanted.len() > cap);
+        if !fits || !wanted.iter().all(|hash| writes.contains_key(*hash)) {
+            return false;
+        }
+        let mut missing: Vec<&str> = wanted.iter().copied().collect();
+        for _ in 0..=wanted.len() {
+            for hash in &missing {
+                store.put(hash, &writes[*hash]);
+            }
+            // Re-check the whole set: this pass's writes may have evicted
+            // blobs an earlier pass already confirmed.
+            missing = wanted
+                .iter()
+                .copied()
+                .filter(|hash| store.get(hash).is_none())
+                .collect();
+            if missing.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl CcrStore for StagedCcrWrites {
+    fn put(&self, hash: &str, payload: &str) {
+        let mut writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        writes.insert(hash.to_string(), payload.to_string());
+    }
+
+    fn get(&self, hash: &str) -> Option<String> {
+        let writes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        writes.get(hash).cloned()
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
 
 type ProseHook<'a> = dyn Fn(&str, &str) -> Option<(String, String)> + 'a;
 
@@ -81,7 +145,12 @@ pub struct CrushArrayResult {
     pub items: Vec<Value>,
     /// Strategy debug string. One of:
     /// - `"none:adaptive_at_limit"` / `"skip:<reason>"` — passthrough
-    /// - `"lossless:table"` / `"lossless:buckets"` — lossless wins
+    /// - `"lossless:table"` / `"lossless:buckets"` — lossless wins: the
+    ///   render alone decodes to exactly the input
+    /// - `"ccr_backed:table"` / `"ccr_backed:buckets"` — the render's
+    ///   opaque cells are `<<ccr:...>>` markers; it decodes to the input
+    ///   only with the CCR store, which holds every blob it references
+    ///   when it ships (a render the store cannot hold does not ship)
     /// - `"smart_sample"` / `"top_n"` / `"cluster"` / `"time_series"` —
     ///   lossy path with row-dropping.
     pub strategy_info: String,
@@ -449,12 +518,26 @@ impl SmartCrusher {
         bias: f64,
         prose_hook: Option<&ProseHook<'_>>,
     ) -> (String, bool, String) {
+        // serde_json reads `$serde_json::private::*` keys as numbers or raw
+        // values, so the parsed value would not be the text: leave it alone.
+        if super::compaction::has_serde_private_key(content) {
+            return (content.to_string(), false, String::new());
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(content) else {
             return (content.to_string(), false, String::new());
         };
 
-        let (crushed, info) =
-            self.process_value_with_hook(&parsed, 0, query_context, bias, prose_hook);
+        // The hook's markers point into its caller's store, not ours.
+        let hook_refs = std::cell::RefCell::new(BTreeSet::new());
+        let recording = |s: &str, q: &str| {
+            let out = prose_hook?(s, q)?;
+            hook_refs
+                .borrow_mut()
+                .extend(ccr_references(&out.0).map(str::to_string));
+            Some(out)
+        };
+        let hook = prose_hook.map(|_| &recording as &ProseHook<'_>);
+        let (crushed, info) = self.process_value_with_hook(&parsed, 0, query_context, bias, hook);
 
         // An unchanged value is passthrough, regardless of container type
         // or whitespace. Preserve its bytes, escapes, and numeric forms
@@ -462,6 +545,18 @@ impl SmartCrusher {
         // diagnostic strategy information for decisions that made no edit.
         if crushed == parsed {
             return (content.to_string(), false, info);
+        }
+        // `parsed` kept only the last value of a repeated key; a rewrite
+        // from it would drop the others without a trace (and a lossless
+        // check against `parsed` cannot see that). Leave such JSON alone.
+        if !super::compaction::keys_are_unique(content) {
+            return (content.to_string(), false, String::new());
+        }
+
+        // Each array commits its own blobs, so a later sibling's commit
+        // can evict an earlier one's: check the document as it ships.
+        if !self.new_references_resolve(&crushed, &parsed, &hook_refs.borrow()) {
+            return (content.to_string(), false, String::new());
         }
 
         // Re-serialize with Python `safe_json_dumps` formatting:
@@ -472,6 +567,25 @@ impl SmartCrusher {
         let result = crate::transforms::anchor_selector::python_safe_json_dumps(&crushed);
         let was_modified = result != content.trim();
         (result, was_modified, info)
+    }
+
+    /// True when every CCR reference in `crushed` that neither the input
+    /// (`parsed`) already held nor the prose hook wrote (`external`)
+    /// resolves in the store. Without a store nothing here writes one:
+    /// nothing to check. Each document is walked once.
+    fn new_references_resolve(
+        &self,
+        crushed: &Value,
+        parsed: &Value,
+        external: &BTreeSet<String>,
+    ) -> bool {
+        let Some(store) = &self.ccr_store else {
+            return true;
+        };
+        let existing = value_references(parsed);
+        value_references(crushed)
+            .into_iter()
+            .all(|h| existing.contains(h) || external.contains(h) || store.get(h).is_some())
     }
 
     /// Maximum recursion depth for nested JSON. Mirrors Python's
@@ -749,8 +863,10 @@ impl SmartCrusher {
             // rendered CSV+schema string), use that string directly.
             // Re-encoding it as JSON would produce a quoted string
             // literal — double-encoded — which is not what callers
-            // expect in the wrapping field.
-            if processed != parsed {
+            // expect in the wrapping field. Embedded JSON that repeats
+            // a key is kept as it is, like a top-level document (see
+            // `smart_crush_content_with_hook`).
+            if processed != parsed && super::compaction::keys_are_unique(s) {
                 let rendered = match &processed {
                     Value::String(rendered_str) => rendered_str.clone(),
                     _ => serde_json::to_string(&processed).unwrap_or_else(|_| s.to_string()),
@@ -879,12 +995,26 @@ impl SmartCrusher {
         // lossless rendering shrinks the input by at least that much,
         // ship it — nothing dropped, no CCR retrieval needed.
         // Otherwise fall through to the lossy path.
+        //
+        // "Lossless" is checked, not assumed: csv-schema text must
+        // decode back to exactly `items` (order, types, key order). Rows
+        // whose keys disagree on order, or a key with a `.` that would
+        // read back as a nested path, fail here and take the ordinary
+        // path instead.
         if let Some(stage) = &self.compaction {
             // Thread the CCR store so opaque-blob `<<ccr:HASH,...>>` markers
             // emitted by lossless:table compaction are actually retrievable
             // (issue #1083); the row-drop lossy path below stores its own
             // payload separately.
-            let (c, rendered) = stage.run_with_store(items, self.ccr_store.as_ref());
+            // The blobs go to a staging store first and reach the real
+            // one only when the candidate ships, so a rejected render
+            // leaves nothing unreachable behind.
+            let staged = self
+                .ccr_store
+                .as_ref()
+                .map(|_| Arc::new(StagedCcrWrites::default()));
+            let staged_dyn = staged.clone().map(|s| s as Arc<dyn CcrStore>);
+            let (c, rendered) = stage.run_with_store(items, staged_dyn.as_ref());
             if c.was_compacted() {
                 let input_bytes = estimate_array_bytes(&item_strings);
                 let savings_ratio = if input_bytes > 0 {
@@ -892,11 +1022,34 @@ impl SmartCrusher {
                 } else {
                     0.0
                 };
-                if savings_ratio >= self.config.lossless_min_savings_ratio {
+                // The ratio first: it is cheap, the decode is not.
+                // "lossless" means the text alone decodes to `items`. A
+                // render whose opaque cells are CCR markers decodes only
+                // with the store; it ships too, labelled `ccr_backed`.
+                // A NaN minimum compares false both ways: read it as unmet.
+                let min_ratio = self.config.lossless_min_savings_ratio;
+                let label = if min_ratio.is_nan() || savings_ratio < min_ratio {
+                    None
+                } else if stage.round_trips(&rendered, items) {
+                    Some("lossless")
+                } else {
+                    let resolve = |hash: &str| staged.as_ref().and_then(|s| s.get(hash));
+                    (staged.is_some() && stage.round_trips_with_ccr(&rendered, items, &resolve))
+                        .then_some("ccr_backed")
+                };
+                // Every marker the render ships must be retrievable; a
+                // render the store cannot back falls through below.
+                let label = label.filter(|_| match (&staged, &self.ccr_store) {
+                    (Some(staged), Some(store)) => {
+                        staged.commit(store.as_ref(), &c.opaque_hashes())
+                    }
+                    _ => true,
+                });
+                if let Some(label) = label {
                     let kind = compaction_kind_str(&c);
                     return CrushArrayResult {
                         items: items.to_vec(), // nothing dropped
-                        strategy_info: format!("lossless:{kind}"),
+                        strategy_info: format!("{label}:{kind}"),
                         ccr_hash: None,
                         dropped_summary: String::new(),
                         compacted: Some(rendered),
@@ -1203,6 +1356,41 @@ impl SmartCrusher {
 }
 
 // ---------- helpers ----------
+
+/// The CCR hashes `text` points at: `<<ccr:HASH...>>` markers (opaque
+/// blobs, dropped rows and items) and the json formatter's
+/// `{"_ccr":"HASH"}` cells.
+fn ccr_references(text: &str) -> impl Iterator<Item = &str> {
+    let markers = text.split("<<ccr:").skip(1);
+    let cells = text.split(r#""_ccr":""#).skip(1);
+    markers
+        .chain(cells)
+        .map(hex_prefix)
+        .filter(|h| !h.is_empty())
+}
+
+/// Every CCR reference in the strings and keys of `value`, once each.
+fn value_references(value: &Value) -> BTreeSet<&str> {
+    let mut refs = BTreeSet::new();
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(s) => refs.extend(ccr_references(s)),
+            Value::Array(xs) => stack.extend(xs),
+            Value::Object(o) => {
+                refs.extend(o.keys().flat_map(|k| ccr_references(k)));
+                stack.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+fn hex_prefix(s: &str) -> &str {
+    let end = s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len());
+    &s[..end]
+}
 
 /// Group key that mirrors Python's `_crush_mixed_array` switch on
 /// `isinstance`. Note the bool-before-number ordering: in Python, bool
@@ -2283,6 +2471,366 @@ mod tests {
         assert!(result.ccr_hash.is_none());
         // items preserved (full original).
         assert_eq!(result.items.len(), 50);
+    }
+
+    #[test]
+    fn interleaved_rows_ship_as_lossless_buckets_that_keep_their_order() {
+        // Interleaved kinds bucket by `kind`. The render records each row's
+        // bucket in `__order:`, so it decodes back to the input order and
+        // may go out as lossless.
+        let c = crusher();
+        let items: Vec<Value> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    json!({"kind": "a", "id": i, "alpha": i})
+                } else {
+                    json!({"kind": "b", "id": i, "beta": format!("b{i}"), "gamma": i})
+                }
+            })
+            .collect();
+        let result = c.crush_array(&items, "", 1.0);
+        assert_eq!(result.strategy_info, "lossless:buckets");
+        let text = result.compacted.expect("buckets ship");
+        assert!(super::super::compaction::decodes_to(&text, &items));
+    }
+
+    #[test]
+    fn serde_private_keys_in_the_input_are_left_alone() {
+        // serde_json (arbitrary_precision) parses this object as the number
+        // 1, so any rewrite of the parsed value would drop the object.
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"v":{{"$serde_json::private::Number":"1"}}}}"#))
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
+    }
+
+    #[test]
+    fn json_with_an_escaped_serde_private_key_is_left_alone() {
+        // `\u0024` is `$`: the parser decodes the key before serde_json
+        // sees it, so this object, too, would become the number 1.
+        let rows: Vec<String> = (0..50)
+            .map(|i| {
+                let kind = if i % 2 == 0 { "a" } else { "b" };
+                format!(
+                    r#"{{"id":{i},"kind":"{kind}","v":{{"\u0024serde_json::private::Number":"1"}}}}"#
+                )
+            })
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
+    }
+
+    #[test]
+    fn json_with_a_repeated_key_is_left_alone() {
+        // `Value` keeps only the last "note"; a table of it would drop the
+        // first one with no marker.
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"note":"old {i}","status":"ok","note":"new {i}"}}"#))
+            .collect();
+        let text = format!("[{}]", rows.join(","));
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(!result.was_modified, "{}", result.strategy);
+        assert_eq!(result.compressed, text);
+    }
+
+    #[test]
+    fn embedded_json_with_a_repeated_key_is_left_alone() {
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"id":{i},"note":"old {i}","status":"ok","note":"new {i}"}}"#))
+            .collect();
+        let inner = format!("[{}]", rows.join(","));
+        let text = serde_json::to_string(&json!({ "payload": inner })).unwrap();
+        let result = crusher().crush(&text, "", 1.0);
+        assert!(
+            result.compressed.contains(r#"old 7"#),
+            "{}",
+            result.compressed
+        );
+    }
+
+    /// Rows whose `blob` cell is opaque, plus the crusher (with a store)
+    /// that crushed them; `extra` adds a field to every row.
+    fn crush_blobs(extra: Option<(&str, Value)>) -> (SmartCrusher, CrushArrayResult) {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| {
+                let mut row = json!({"line": i, "blob": format!("{i}{}", "x".repeat(300))});
+                if let Some((k, v)) = &extra {
+                    row[*k] = v.clone();
+                }
+                row
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        (crusher, result)
+    }
+
+    fn marker_hashes(text: &str) -> Vec<String> {
+        text.split("<<ccr:")
+            .skip(1)
+            .filter_map(|m| m.split(',').next().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn opaque_blobs_are_stored_only_when_the_table_ships() {
+        let (crusher, shipped) = crush_blobs(None);
+        let table = shipped.compacted.expect("table ships at ratio 0.0");
+        let hashes = marker_hashes(&table);
+        assert_eq!(hashes.len(), 10, "{table}");
+        let store = crusher.ccr_store().unwrap();
+        assert!(hashes.iter().all(|h| store.get(h).is_some()));
+
+        // A dotted key fails the decode check: the table is rejected and
+        // none of its blobs may stay behind in the store.
+        let (crusher, rejected) = crush_blobs(Some(("a.b", json!(1))));
+        assert!(rejected.compacted.is_none());
+        let store = crusher.ccr_store().unwrap();
+        assert!(hashes.iter().all(|h| store.get(h).is_none()));
+    }
+
+    #[test]
+    fn a_render_never_ships_markers_the_store_cannot_hold() {
+        // Ten distinct blobs, a store that holds four: shipping the table
+        // would leave six markers that nothing can resolve.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let rows: Vec<Value> = (0..10)
+            .map(|i| json!({"line": i, "blob": format!("{i}{}", "x".repeat(300))}))
+            .collect();
+        let mut crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(4, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(
+            !result.strategy_info.starts_with("ccr_backed:"),
+            "{}",
+            result.strategy_info
+        );
+        // The lossy fallback's own `<<ccr:HASH N_rows_offloaded>>` is
+        // stored by the runtime, not here; only the render's blobs are.
+        if let Some(text) = &result.compacted {
+            for hash in referenced_hashes(text) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash} in {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn blobs_of_a_column_settled_back_to_json_are_not_stored() {
+        // `rec` mixes arrays of records holding blobs with an empty array,
+        // so it stays a json column and its blobs stay inline; the blobs
+        // staged while trying it as a table must not reach the store.
+        let rows: Vec<Value> = (0..12)
+            .map(|i| {
+                let rec = if i == 0 {
+                    json!([])
+                } else {
+                    json!([{"k": 1, "blob": format!("{i}{}", "y".repeat(300))},
+                           {"k": 2, "blob": format!("{i}{}", "z".repeat(300))}])
+                };
+                json!({"id": i, "status": "ok", "rec": rec})
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        let table = result.compacted.expect("the table ships");
+        assert!(
+            table.contains(&"y".repeat(300)),
+            "blobs stay inline: {table}"
+        );
+        let referenced: std::collections::HashSet<String> =
+            marker_hashes(&table).into_iter().collect();
+        assert_eq!(
+            crusher.ccr_store().unwrap().len(),
+            referenced.len(),
+            "{table}"
+        );
+    }
+
+    /// Blob hashes a render references, as `<<ccr:HASH,...>>` text
+    /// markers or as structured `{"_ccr": HASH}` cells (json formatter).
+    fn referenced_hashes(text: &str) -> Vec<String> {
+        ccr_references(text).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn every_blob_a_structured_render_references_is_stored() {
+        for format in ["json", "markdown-kv"] {
+            let rows: Vec<Value> = (0..12)
+                .map(|i| {
+                    json!({"id": i, "status": "ok",
+                           "blob": format!("{i}{}", "x".repeat(300)),
+                           "rec": [{"k": 1, "blob": format!("{i}{}", "y".repeat(300))},
+                                   {"k": 2, "blob": format!("{i}{}", "z".repeat(300))}]})
+                })
+                .collect();
+            let crusher = SmartCrusher::with_compaction_format(
+                SmartCrusherConfig {
+                    lossless_min_savings_ratio: 0.0,
+                    ..SmartCrusherConfig::default()
+                },
+                format,
+            )
+            .unwrap();
+            let result = crusher.crush_array(&rows, "", 1.0);
+            let text = result.compacted.expect("the render ships");
+            let hashes = referenced_hashes(&text);
+            assert!(!hashes.is_empty(), "{format}: {text}");
+            let store = crusher.ccr_store().unwrap();
+            for hash in hashes {
+                assert!(store.get(&hash).is_some(), "{format}: dead {hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn marker_text_in_a_quoted_cell_is_data_not_a_reference() {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({"line": i, "blob": format!("{i}{}", "x".repeat(300)),
+                       "note": "Previous result: <<ccr:deadbeefcafe,string,300B>>"})
+            })
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(
+            result.strategy_info.starts_with("ccr_backed:"),
+            "{}",
+            result.strategy_info
+        );
+        let store = crusher.ccr_store().unwrap();
+        assert_eq!(store.len(), 10, "only the ten real blobs are stored");
+    }
+
+    #[test]
+    fn a_render_that_fits_is_admitted_whatever_the_store_holds() {
+        // FIFO stores of capacity n, already full with the blobs a render
+        // needs at the oldest end: re-storing them does not move them, so
+        // the render's new blobs evict them unless commit puts them back.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let cases: [(usize, &[&str], &[&str]); 3] = [
+            (2, &["a1", "b1"], &["a1", "c1"]),
+            (3, &["a1", "b1", "f1"], &["a1", "b1", "c1"]),
+            (3, &["f1", "a1", "b1"], &["a1", "c1", "d1"]),
+        ];
+        for (capacity, held, wanted) in cases {
+            let store = InMemoryCcrStore::with_capacity_and_ttl(capacity, DEFAULT_TTL);
+            held.iter().for_each(|h| store.put(h, "old"));
+            let staged = StagedCcrWrites::default();
+            wanted.iter().for_each(|h| staged.put(h, "new"));
+            assert!(
+                staged.commit(&store, &wanted.iter().copied().collect()),
+                "{held:?} + {wanted:?} at capacity {capacity}"
+            );
+            assert!(wanted.iter().all(|h| store.get(h).is_some()));
+        }
+    }
+
+    #[test]
+    fn sibling_tables_never_ship_markers_their_combined_blobs_evicted() {
+        // Each field's ten blobs fit the fifteen-entry store, but not both:
+        // the second table's commit evicts five of the first one's.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let field = |name: &str| -> Vec<Value> {
+            (0..10)
+                .map(|i| json!({"line": i, "blob": format!("{name}{i}{}", "x".repeat(300))}))
+                .collect()
+        };
+        let mut crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        });
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(15, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+
+        let one = json!({"before": field("before")}).to_string();
+        assert!(crusher.crush(&one, "", 1.0).was_modified, "one table ships");
+
+        let both = json!({"before": field("b"), "after": field("a")}).to_string();
+        let result = crusher.crush(&both, "", 1.0);
+        let out: Value = serde_json::from_str(&result.compressed).unwrap();
+        for table in out.as_object().unwrap().values().filter_map(Value::as_str) {
+            for hash in referenced_hashes(table) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hash_quoted_as_plain_text_does_not_vouch_for_an_evicted_marker() {
+        // Same eviction as above, but the input also quotes every blob
+        // hash as ordinary text: that is not a reference the input held,
+        // so the evicted markers must still be caught.
+        use crate::ccr::{InMemoryCcrStore, DEFAULT_TTL};
+        let field = |name: &str| -> Vec<Value> {
+            (0..10)
+                .map(|i| json!({"line": i, "blob": format!("{name}{i}{}", "x".repeat(300))}))
+                .collect()
+        };
+        let both = json!({"before": field("b"), "after": field("a")});
+        let config = || SmartCrusherConfig {
+            lossless_min_savings_ratio: 0.0,
+            ..SmartCrusherConfig::default()
+        };
+        let roomy = SmartCrusher::new(config());
+        let learned = roomy.crush(&both.to_string(), "", 1.0).compressed;
+        let hashes = referenced_hashes(&learned);
+        assert_eq!(hashes.len(), 20, "{learned}");
+
+        let mut crusher = SmartCrusher::new(config());
+        let store: Arc<dyn CcrStore> =
+            Arc::new(InMemoryCcrStore::with_capacity_and_ttl(15, DEFAULT_TTL));
+        crusher.ccr_store = Some(store.clone());
+        let mut input = both;
+        input["note"] = json!(hashes.join(" "));
+        let result = crusher.crush(&input.to_string(), "", 1.0);
+        let out: Value = serde_json::from_str(&result.compressed).unwrap();
+        for table in ["before", "after"].iter().filter_map(|k| out[k].as_str()) {
+            for hash in referenced_hashes(table) {
+                assert!(store.get(&hash).is_some(), "dead marker {hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nan_minimum_savings_ratio_never_admits_a_render() {
+        let rows: Vec<Value> = (0..50)
+            .map(|i| json!({"id": i, "status": "ok", "level": "info"}))
+            .collect();
+        let crusher = SmartCrusher::new(SmartCrusherConfig {
+            lossless_min_savings_ratio: f64::NAN,
+            ..SmartCrusherConfig::default()
+        });
+        let result = crusher.crush_array(&rows, "", 1.0);
+        assert!(result.compacted.is_none(), "{}", result.strategy_info);
+    }
+
+    #[test]
+    fn a_staged_blob_repeated_across_rows_is_held_once() {
+        let staged = StagedCcrWrites::default();
+        for _ in 0..3 {
+            staged.put("h", "payload");
+        }
+        assert_eq!(staged.len(), 1);
     }
 
     #[test]
