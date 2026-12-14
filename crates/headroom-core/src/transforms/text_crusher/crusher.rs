@@ -123,9 +123,10 @@ impl TextCrusher {
         let ratio = target_ratio.unwrap_or(cfg.target_ratio).clamp(0.05, 1.0);
 
         let segments = split_segments(content);
-        // A fence inside a list item can close implicitly and indents relative
-        // to its marker, so no segment-level selection is safe for it.
-        if segments.len() < cfg.min_segments_for_crush || has_fence_in_list_item(content) {
+        // A fence inside a list item or block quote can close implicitly and
+        // indents relative to its container, so no segment-level selection is
+        // safe for it.
+        if segments.len() < cfg.min_segments_for_crush || has_fence_in_container(content) {
             return Self::passthrough(content, segments.len());
         }
 
@@ -277,104 +278,124 @@ fn is_atx_heading(trimmed: &str) -> bool {
     rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t')
 }
 
-/// If `line` starts a CommonMark list item (`-`, `*`, `+`, `1.` or `1)`
-/// followed by a space or tab), return the content column where nested
-/// blocks such as indented code fences begin, plus the byte offset of the
-/// marker-line content when it can open a fence. Tabs expand to 4-column tab
-/// stops, so the column and byte offset can differ. A blank marker line or
-/// more than four columns of padding counts as one column of padding, as in
-/// CommonMark; the marker line then cannot open a fence.
-fn list_item_content_indent(line: &str) -> Option<(usize, Option<usize>)> {
-    let (lead_cols, lead_bytes) = leading_indent(line);
-    let rest = &line[lead_bytes..];
-    let marker_len = match rest.bytes().next() {
+/// If `s` (starting at column `col`) begins with a CommonMark list marker
+/// (`-`, `*`, `+`, `1.` or `1)` followed by a space, tab or end of line),
+/// return (content column, bytes up to the content). Tabs expand to 4-column
+/// tab stops. A blank marker line or more than four columns of padding counts
+/// as one column of padding, as in CommonMark; the returned bytes then cover
+/// the whole rest of the line, since it cannot open a fence.
+fn list_marker(s: &str, col: usize) -> Option<(usize, usize)> {
+    let marker_len = match s.bytes().next() {
         Some(b'-' | b'*' | b'+') => 1,
         _ => {
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            let delim = rest.as_bytes().get(digits);
+            let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let delim = s.as_bytes().get(digits);
             if !(1..=9).contains(&digits) || !matches!(delim, Some(b'.' | b')')) {
                 return None;
             }
             digits + 1
         }
     };
-    let after_marker = &rest[marker_len..];
-    if !after_marker.starts_with([' ', '\t']) {
+    let after_marker = &s[marker_len..];
+    if !after_marker.trim_end_matches('\r').is_empty() && !after_marker.starts_with([' ', '\t']) {
         return None;
     }
-    let marker_end = lead_cols + marker_len;
+    let blank = after_marker.trim_end_matches(['\r', ' ', '\t']).is_empty();
+    let marker_end = col + marker_len;
     let (cols, ws_bytes) = whitespace_from(after_marker, marker_end);
-    if cols - marker_end > 4 || after_marker[ws_bytes..].trim_end_matches('\r').is_empty() {
-        return Some((marker_end + 1, None));
+    if blank || cols - marker_end > 4 {
+        return Some((marker_end + 1, s.len()));
     }
-    Some((cols, Some(lead_bytes + marker_len + ws_bytes)))
+    Some((cols, marker_len + ws_bytes))
 }
 
-/// If `line` is a valid top-level CommonMark backtick fence opener (at most 3
-/// columns of indentation, 3+ backticks, no backticks in the info string),
-/// return the backtick run length.
-fn opening_backtick_fence_len(line: &str) -> Option<usize> {
+/// If `line` is a valid top-level CommonMark fence opener (at most 3 columns
+/// of indentation, 3+ backticks or tildes, no backticks in a backtick fence's
+/// info string), return the fence byte and run length.
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
     let (lead_cols, lead_bytes) = leading_indent(line);
     if lead_cols > 3 {
         return None;
     }
     let rest = &line[lead_bytes..];
-    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
-    if ticks < 3 {
+    let ch = *rest
+        .as_bytes()
+        .first()
+        .filter(|&&b| b == b'`' || b == b'~')?;
+    let run = rest.bytes().take_while(|&b| b == ch).count();
+    if run < 3 || (ch == b'`' && rest[run..].contains('`')) {
         return None;
     }
-    let info = &rest[ticks..];
-    if info.contains('`') {
-        return None;
-    }
-    Some(ticks)
+    Some((ch, run))
 }
 
-/// True if `line` is a valid top-level CommonMark closing backtick fence for
-/// an open fence of length `open_len` (at most 3 columns of indentation, at
-/// least `open_len` backticks followed only by spaces or tabs, plus the `\r`
-/// of a CRLF line ending).
-fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
+/// True if `line` is a valid top-level CommonMark closing fence for an open
+/// fence of byte `ch` and length `open_len` (at most 3 columns of
+/// indentation, at least `open_len` copies of `ch` followed only by spaces or
+/// tabs, plus the `\r` of a CRLF line ending).
+fn is_closing_fence(line: &str, (ch, open_len): (u8, usize)) -> bool {
     let (lead_cols, lead_bytes) = leading_indent(line);
     if lead_cols > 3 {
         return false;
     }
     let rest = &line[lead_bytes..];
-    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
-    ticks >= open_len
-        && rest[ticks..]
+    let run = rest.bytes().take_while(|&b| b == ch).count();
+    run >= open_len
+        && rest[run..]
             .trim_end_matches('\r')
             .bytes()
             .all(|b| b == b' ' || b == b'\t')
 }
 
-/// True if a backtick or tilde fence may open inside a list item: on the
-/// marker line itself or on a line indented to the item's content column.
+/// True if a backtick or tilde fence may open inside a list item or block
+/// quote (after any chain of container markers on one line, such as `- - `,
+/// `> 1. ` or a bare `100.`, or on a line indented to an open item's content
+/// column), or sits indented 4+ columns where it is not a fence at all.
 /// Deliberately conservative; a false positive only skips compression.
-fn has_fence_in_list_item(text: &str) -> bool {
+fn has_fence_in_container(text: &str) -> bool {
     let is_fence = |s: &str| s.starts_with("```") || s.starts_with("~~~");
     // Content columns of the open list items, outermost first.
     let mut open_items: Vec<usize> = Vec::new();
+    // A top-level fence being skipped: its lines are code, not containers.
+    let mut top_fence: Option<(u8, usize)> = None;
     for line in text.split('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() {
+        if let Some(fence) = top_fence {
+            if is_closing_fence(line, fence) {
+                top_fence = None;
+            }
+            continue;
+        }
+        if line.trim_start().is_empty() {
             continue;
         }
         // A line indented less than an item's content column ends that item
         // (and its children) but leaves enclosing items open.
-        let indent = leading_indent(line).0;
+        let (indent, lead_bytes) = leading_indent(line);
         while open_items.last().is_some_and(|&col| indent < col) {
             open_items.pop();
         }
-        if let Some((content_col, content_byte)) = list_item_content_indent(line) {
-            open_items.push(content_col);
-            if content_byte.is_some_and(|b| is_fence(&line[b..])) {
-                return true;
+        // Strip every container marker that opens on this line.
+        let (mut col, mut pos, mut in_container) = (indent, lead_bytes, false);
+        loop {
+            let rest = &line[pos..];
+            if let Some(quoted) = rest.strip_prefix('>') {
+                let (c, b) = whitespace_from(quoted, col + 1);
+                (col, pos, in_container) = (c, pos + 1 + b, true);
+            } else if let Some((content_col, bytes)) = list_marker(rest, col) {
+                open_items.push(content_col);
+                let (c, b) = whitespace_from(&rest[bytes..], content_col);
+                (col, pos, in_container) = (c, pos + bytes + b, true);
+            } else {
+                break;
             }
-            continue;
         }
-        if !open_items.is_empty() && is_fence(trimmed) {
+        // A fence indented 4+ columns is code or paragraph text, but trimming
+        // it for a segment would turn it into a real fence.
+        if (in_container || !open_items.is_empty() || indent > 3) && is_fence(&line[pos..]) {
             return true;
+        }
+        if !in_container {
+            top_fence = opening_fence(line);
         }
     }
     false
@@ -486,29 +507,29 @@ fn ends_with_non_terminal_dot(cur: &str, rest_after_ws: &str) -> bool {
     )
 }
 
-/// ASCII path: keeps top-level Markdown fenced code blocks (` ``` ... ``` `)
+/// ASCII path: keeps top-level Markdown fenced code blocks (` ``` ` or `~~~`)
 /// atomic and verbatim so fences are never left unbalanced, and splits other
 /// lines on `.`/`!`/`?` + whitespace while guarding against abbreviations and
 /// numbered lists. Fences inside list items never reach this path for
-/// selection (see [`has_fence_in_list_item`]).
+/// selection (see [`has_fence_in_container`]), nor do fences in block quotes.
 fn split_segments_ascii(text: &str) -> Vec<String> {
     let mut segs = Vec::new();
-    let mut open_fence: Option<usize> = None; // backtick run length
+    let mut open_fence: Option<(u8, usize)> = None; // fence byte, run length
     let mut fence_buf: Vec<&str> = Vec::new();
 
     for line in text.split('\n') {
         let trimmed = line.trim();
-        if let Some(open_len) = open_fence {
+        if let Some(fence) = open_fence {
             fence_buf.push(line);
-            if is_closing_backtick_fence(line, open_len) {
+            if is_closing_fence(line, fence) {
                 segs.push(fence_buf.join("\n"));
                 fence_buf.clear();
                 open_fence = None;
             }
             continue;
         }
-        if let Some(ticks) = opening_backtick_fence_len(line) {
-            open_fence = Some(ticks);
+        if let Some(fence) = opening_fence(line) {
+            open_fence = Some(fence);
             fence_buf.clear();
             fence_buf.push(line);
             continue;
@@ -1041,17 +1062,17 @@ Final sentence summarizing throughput and safety guarantees.\n";
     fn fence_blocks(text: &str) -> Vec<String> {
         let mut blocks = Vec::new();
         let mut cur: Vec<&str> = Vec::new();
-        let mut open: Option<usize> = None;
+        let mut open: Option<(u8, usize)> = None;
         for line in text.split('\n') {
-            if let Some(len) = open {
+            if let Some(fence) = open {
                 cur.push(line);
-                if is_closing_backtick_fence(line, len) {
+                if is_closing_fence(line, fence) {
                     blocks.push(cur.join("\n"));
                     cur.clear();
                     open = None;
                 }
-            } else if let Some(ticks) = opening_backtick_fence_len(line) {
-                open = Some(ticks);
+            } else if let Some(fence) = opening_fence(line) {
+                open = Some(fence);
                 cur.push(line);
             }
         }
@@ -1099,7 +1120,7 @@ Final sentence summarizing throughput and safety guarantees.\n";
     #[test]
     fn list_item_fences_pass_through_unchanged() {
         for fixture in LIST_FENCE_FIXTURES {
-            assert!(has_fence_in_list_item(fixture), "not detected:\n{fixture}");
+            assert!(has_fence_in_container(fixture), "not detected:\n{fixture}");
             let content = format!("{}\n{fixture}", doc(20));
             let r = TextCrusher::default().compress(&content, "echo shell_example", Some(0.1));
             assert_eq!(r.compressed, content);
@@ -1107,12 +1128,12 @@ Final sentence summarizing throughput and safety guarantees.\n";
         }
         for fixture in TOP_LEVEL_FENCE_FIXTURES {
             assert!(
-                !has_fence_in_list_item(fixture),
+                !has_fence_in_container(fixture),
                 "false positive:\n{fixture}"
             );
         }
         // A fence after a list ends the list, so the document still compresses.
-        assert!(!has_fence_in_list_item(
+        assert!(!has_fence_in_container(
             "1. First step.\n2. Second step.\n\n```sh\necho hi\n```"
         ));
     }
@@ -1179,6 +1200,120 @@ Final sentence summarizing throughput and safety guarantees.\n";
                 "Use tar, etc. (if installed) OR, failing that, unzip the archive."
             ),
             vec!["Use tar, etc. (if installed) OR, failing that, unzip the archive."]
+        );
+    }
+
+    /// Reviewer cases: a bare empty marker before an indented fence, and a
+    /// fence opened under two list markers on one line.
+    #[test]
+    fn empty_marker_and_stacked_marker_fences_pass_through() {
+        let prefix = format!(
+            "{}\n",
+            "Routine status line with enough words to rank.\n".repeat(20)
+        );
+        for fixture in [
+            "100.\n     ```sh\n     echo example\n     ```\n",
+            "- - ```sh\n    echo example\n",
+        ] {
+            let input = format!("{prefix}{fixture}");
+            let r = TextCrusher::default().compress(&input, "echo example", Some(0.1));
+            assert_eq!(r.compressed, input);
+        }
+    }
+
+    /// CommonMark oracle: for each fenced code block, its source text and
+    /// whether it sits inside a list item or block quote.
+    fn oracle_fences(text: &str) -> Vec<(String, bool)> {
+        use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+        let mut depth = 0usize;
+        let mut out = Vec::new();
+        for (event, range) in Parser::new(text).into_offset_iter() {
+            match event {
+                Event::Start(Tag::Item | Tag::BlockQuote(_)) => depth += 1,
+                Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => depth -= 1,
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                    out.push((text[range].trim_end_matches('\n').to_string(), depth > 0))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Generated CommonMark container/fence combinations checked against a
+    /// real parser: every fence the parser places inside a list item or block
+    /// quote must make the input pass through unchanged, and every fenced
+    /// block in compressed output must be byte-identical to an input block.
+    #[test]
+    fn fences_match_commonmark_oracle() {
+        let markers = [
+            "- ", "* ", "+ ", "1. ", "100. ", "2) ", "-\t", "1.\t", "-   ", "1.     ", "- - ",
+            "1. - ", "- 1. ", "- - - ", "> ", ">", "> - ", "- > ", "> > ", "- \t",
+        ];
+        let pads = [
+            "", "  ", "   ", "    ", "     ", "      ", "\t", "> ", ">   ", "  > ",
+        ];
+        let fences = [
+            ("```sh", "```"),
+            ("~~~", "~~~"),
+            ("````", "````"),
+            ("```", "`````"),
+        ];
+        let prefix = format!(
+            "{}\n",
+            "Routine status line with enough words to rank.\n".repeat(20)
+        );
+        let mut container_cases = 0;
+        let mut failures = Vec::new();
+        for marker in markers {
+            for pad in pads {
+                for (open, close) in fences {
+                    let closed = format!("{pad}{close}\nFollowing paragraph.\n");
+                    for tail in [closed.as_str(), "", "Following paragraph.\n"] {
+                        let body = format!("{pad}echo example\n{tail}");
+                        for fixture in [
+                            format!("{marker}{open}\n{body}"),
+                            format!("{marker}Example\n{pad}{open}\n{body}"),
+                            format!("{}\n{pad}{open}\n{body}", marker.trim_end()),
+                        ] {
+                            let input = format!("{prefix}{fixture}");
+                            let in_fences = oracle_fences(&input);
+                            let r =
+                                TextCrusher::default().compress(&input, "echo example", Some(0.1));
+                            if in_fences.iter().any(|(_, nested)| *nested) {
+                                container_cases += 1;
+                                if r.compressed != input {
+                                    failures.push(fixture);
+                                }
+                                continue;
+                            }
+                            let in_blocks: HashSet<String> =
+                                in_fences.into_iter().map(|(b, _)| b).collect();
+                            if oracle_fences(&r.compressed)
+                                .iter()
+                                .any(|(b, _)| !in_blocks.contains(b))
+                            {
+                                failures.push(format!("TOPLEVEL {fixture}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            container_cases > 1000,
+            "only {container_cases} container cases"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of the generated fixtures failed, e.g.:\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(15)
+                .map(|f| format!("{f:?}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 }
