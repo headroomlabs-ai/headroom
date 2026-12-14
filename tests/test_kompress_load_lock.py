@@ -56,7 +56,7 @@ def _drain_import_threads(timeout: float = 5.0) -> None:
 def _clean_lock(monkeypatch):
     """Guarantee the module lock is free, so a leaked test cannot poison others."""
     monkeypatch.delenv(ENV, raising=False)
-    # A cached import result would skip the import stage these tests measure.
+    # A leftover import worker would be joined instead of the import these tests measure.
     _drain_import_threads()
     if kc._kompress_lock.locked():  # pragma: no cover - defensive
         kc._kompress_lock.release()
@@ -492,8 +492,8 @@ def test_auto_loader_reports_busy_while_a_backend_probe_is_paused(
 def test_probe_within_answers_a_memoised_verdict_inside_a_zero_budget():
     """A probe that already has a verdict must not spawn a worker for it.
 
-    ``_probe_within`` runs probes with ``cache=False``, so the registry never
-    keeps a second copy of a verdict the probe's own ``lru_cache`` holds. Having
+    The registry never keeps a finished verdict, so the probe's own
+    ``lru_cache`` is the only copy. Having
     to start a worker to re-read that cache reported ``KompressModelBusy`` on a
     zero wait budget even though the answer was already available.
     """
@@ -531,12 +531,71 @@ def test_probe_cleanup_keeps_a_replacement_worker_for_later_callers():
 
     kc._inflight_imports.pop(key, None)
     try:
-        assert (
-            kc._import_bounded("kompress-replaced", time.monotonic() + 5, key, loader, cache=False)
-            is True
-        )
+        assert kc._import_bounded("kompress-replaced", time.monotonic() + 5, key, loader) is True
         assert kc._inflight_imports.get(key, (None, {}))[0] is replacement, (
             "cleanup removed the replacement probe"
         )
     finally:
         kc._inflight_imports.pop(key, None)
+
+
+def test_successive_loads_see_the_modules_restored_between_them(monkeypatch):
+    """A finished import must not outlive the modules it returned.
+
+    Tests (and anything else) can swap ``torch``/``transformers`` in
+    ``sys.modules`` for a single load and restore them afterwards. A registry that
+    kept a completed import's value forever handed those temporary doubles to
+    every later load instead of the modules actually installed.
+    """
+    first = (ModuleType("torch"), ModuleType("transformers"))
+    second = (ModuleType("torch"), ModuleType("transformers"))
+    for _torch_mod, transformers_mod in (first, second):
+        transformers_mod.AutoTokenizer = object()
+
+    for torch_mod, transformers_mod in (first, second):
+        with patch.dict(sys.modules, {"torch": torch_mod, "transformers": transformers_mod}):
+            deadline = time.monotonic() + 5
+            torch_seen, tokenizer_seen = kc._import_ml_stack("kompress-successive", deadline)
+            assert torch_seen is torch_mod, "a previous load's torch double survived"
+            assert tokenizer_seen is transformers_mod.AutoTokenizer
+            assert (
+                kc._import_auto_tokenizer("kompress-successive", deadline)
+                is transformers_mod.AutoTokenizer
+            ), "a previous load's AutoTokenizer double survived"
+
+
+def test_mps_fallback_probe_runs_under_the_shared_deadline(monkeypatch):
+    """The ONNX probe in the ``pytorch_mps`` fallback shares the call's budget.
+
+    A failed MPS validation falls back to ONNX CPU, and the availability probe
+    it consults imports ``onnxruntime``. Run inline, a paused probe kept a 20 ms
+    call blocked past 150 ms.
+    """
+    monkeypatch.setenv(ENV, "0.02")
+    monkeypatch.setattr(kc, "_selected_backend", lambda: "pytorch_mps")
+    monkeypatch.setattr(kc, "_kompress_cache", {})
+    release = threading.Event()
+
+    def pytorch_loader(model_id, device="auto", **kwargs):
+        if device == "mps":
+            raise RuntimeError("MPS validation failed")
+        pytest.fail("fell back to PyTorch CPU instead of reporting busy")
+
+    def paused_probe() -> bool:
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(kc, "_load_kompress_pytorch", pytorch_loader)
+    monkeypatch.setattr(kc, "_is_onnx_available", paused_probe)
+    monkeypatch.setattr(
+        kc, "_load_kompress_onnx", lambda *a, **k: pytest.fail("the paused probe answered")
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises(kc.KompressModelBusy):
+            kc._load_kompress("kompress-mps-probe")
+        elapsed = time.monotonic() - started
+        assert not release.is_set()
+    finally:
+        release.set()
+    assert elapsed < 0.15, f"waited {elapsed:.3f}s past a 0.02s budget"

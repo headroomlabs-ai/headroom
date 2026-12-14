@@ -420,8 +420,6 @@ def _import_bounded(
     deadline: float,
     key: str,
     loader: Callable[[], Any],
-    *,
-    cache: bool = True,
 ) -> Any:
     """Run (or join) ``loader``, but not for longer than the remaining budget.
 
@@ -436,12 +434,13 @@ def _import_bounded(
     already true for the whole window this is meant to cover. Every path goes
     through here instead.
 
-    Use ``cache=False`` for availability probes, which cache their own results.
+    Only the *in-flight* worker is shared, never a finished one's value: the
+    result is whatever ``sys.modules`` held while it ran, and a module swapped in
+    for one load and restored afterwards must not be handed to the next. Once
+    the import has completed, a re-run is a ``sys.modules`` lookup.
     """
     with _inflight_imports_guard:
         entry = _inflight_imports.get(key)
-        if cache and entry is not None and "value" in entry[1]:
-            return entry[1]["value"]
         if entry is None or not entry[0].is_alive():
             box: dict[str, Any] = {}
 
@@ -468,13 +467,12 @@ def _import_bounded(
         # instead of paying for the import again.
         _report_load_busy(model_id, 0.0, stage="import")
         raise KompressModelBusy(model_id)
-    if not cache:
-        # Only drop our own worker: a concurrent caller may already have
-        # replaced a dead entry with a fresh one, and removing that would lose
-        # the probe other callers are about to join.
-        with _inflight_imports_guard:
-            if _inflight_imports.get(key, (None, {}))[0] is worker:
-                _inflight_imports.pop(key, None)
+    # Only drop our own worker: a concurrent caller may already have replaced a
+    # dead entry with a fresh one, and removing that would lose the import other
+    # callers are about to join.
+    with _inflight_imports_guard:
+        if _inflight_imports.get(key, (None, {}))[0] is worker:
+            _inflight_imports.pop(key, None)
     error = box.get("error")
     if error is not None:
         raise error
@@ -893,9 +891,6 @@ def _probe_within(model_id: str, deadline: float, key: str, probe: Callable[[], 
     :class:`KompressModelBusy` instead of answering, so contention never
     masquerades as "no ML stack installed"; the worker keeps running and the
     ``lru_cache`` on the probe is filled by it, never by the caller's timeout.
-
-    ``cache=False``: the probe memoises itself, so this registry must not hold a
-    second, independently-aged copy of the verdict.
     """
     # A verdict already in the probe's own cache costs one dict lookup, so answer
     # it inline: spawning a worker for it would report contention on a zero wait
@@ -903,7 +898,7 @@ def _probe_within(model_id: str, deadline: float, key: str, probe: Callable[[], 
     cache_info = getattr(probe, "cache_info", None)
     if cache_info is not None and cache_info().currsize:
         return bool(probe())
-    return bool(_import_bounded(model_id, deadline, key, probe, cache=False))
+    return bool(_import_bounded(model_id, deadline, key, probe))
 
 
 def is_kompress_available() -> bool:
@@ -1537,7 +1532,8 @@ def _load_kompress(
                 model_id,
                 exc,
             )
-            if _is_onnx_available():
+            # Same budget as the rest of the call: this probe imports onnxruntime.
+            if _probe_within(model_id, deadline, "probe-onnx", _is_onnx_available):
                 return _load_kompress_onnx(
                     model_id,
                     use_coreml=False,
