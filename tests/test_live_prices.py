@@ -655,3 +655,134 @@ def test_offline_never_fetches(monkeypatch):
     assert not live_prices.is_price_refresh_enabled()
     assert live_prices.refresh_litellm_prices() is None
     assert calls == []
+
+
+# --- Existing deployments price exactly as before until an operator opts in ---
+
+
+@pytest.mark.parametrize(
+    ("value", "enabled"),
+    [
+        (None, False),
+        ("", False),
+        ("off", False),
+        ("0", False),
+        ("maybe", False),
+        ("on", True),
+        ("1", True),
+        ("TRUE", True),
+        (" yes ", True),
+    ],
+)
+def test_the_refresh_runs_only_when_opted_in(monkeypatch, value, enabled):
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    if value is None:
+        monkeypatch.delenv("HEADROOM_PRICE_REFRESH", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_PRICE_REFRESH", value)
+
+    assert live_prices.is_price_refresh_enabled() is enabled
+
+
+def test_offline_overrides_an_opt_in(monkeypatch):
+    monkeypatch.setenv("HEADROOM_PRICE_REFRESH", "on")
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+
+    assert not live_prices.is_price_refresh_enabled()
+
+
+def test_a_proxy_that_did_not_opt_in_never_fetches(monkeypatch):
+    monkeypatch.delenv("HEADROOM_PRICE_REFRESH", raising=False)
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    calls = _serve(monkeypatch, {})
+
+    asyncio.run(asyncio.wait_for(live_prices.refresh_periodically(interval=0.01), timeout=5))
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "name", ["GPT-4o", "Gpt-4O-Mini", "Claude-Sonnet-4-5", "DeepSeek-Flash", "Gemini-2.5-Pro"]
+)
+def test_before_any_refresh_a_mixed_case_name_prices_as_it_always_did(
+    monkeypatch, isolated_catalog, name
+):
+    """Without a refresh, Headroom matches catalog keys exactly, as it did before live prices."""
+    import headroom.price_table_generation as generation
+    from headroom.pricing.litellm_pricing import get_model_pricing
+
+    monkeypatch.setattr(generation, "_generation", 0)
+    live_prices._clear_price_caches()
+    assert name not in litellm.model_cost and name.lower() in litellm.model_cost
+
+    assert get_model_pricing(name) is None
+
+
+# --- One mechanism owns the table: litellm's register_model record (>= 1.113) ---
+
+
+def _adopt_or_skip():
+    from headroom.pricing.litellm_pricing import _litellm_adopt_model_cost_map
+
+    adopt = _litellm_adopt_model_cost_map()
+    if adopt is None:
+        pytest.skip("this litellm has no reload path that replays register_model")
+    return adopt
+
+
+NEGOTIATED = "headroom-test-negotiated-model"
+
+
+@pytest.mark.parametrize("upstream_lists_it", [True, False])
+def test_an_operator_registered_price_survives_a_refresh(
+    monkeypatch, isolated_catalog, upstream_lists_it
+):
+    """A price set with litellm.register_model stands, as it does over litellm's own reload."""
+    _adopt_or_skip()
+    litellm.register_model({NEGOTIATED: {**NEW_ROW, "input_cost_per_token": 1e-06}})
+    table = dict(litellm.model_cost)
+    table[NEW_MODEL] = NEW_ROW  # something changed, so the refresh publishes
+    if upstream_lists_it:
+        table[NEGOTIATED] = NEW_ROW
+    else:
+        table.pop(NEGOTIATED, None)
+    _serve(monkeypatch, table)
+
+    live_prices.refresh_litellm_prices()
+
+    assert litellm.model_cost[NEGOTIATED]["input_cost_per_token"] == 1e-06
+    assert litellm.model_cost[NEW_MODEL]["input_cost_per_token"] == NEW_ROW["input_cost_per_token"]
+
+
+@pytest.mark.parametrize("order", ["refresh_then_reload", "reload_then_refresh", "refresh_twice"])
+def test_deepseek_and_minimax_ownership_in_any_reload_order(
+    monkeypatch, minimax_prefixed_only, order
+):
+    """DeepSeek off-peak rows persist; the MiniMax bare row follows its prefixed row."""
+    from headroom.pricing.litellm_pricing import _register_minimax_pricing, get_model_pricing
+
+    adopt = _adopt_or_skip()
+    _register_minimax_pricing()
+    model, ours = next(iter(_DEEPSEEK_V4_PRICING.items()))
+    upstream = {k: v for k, v in litellm.model_cost.items() if k != MINIMAX_BARE}
+    upstream[MINIMAX_PREFIXED] = {**NEW_ROW, "input_cost_per_token": 1.2e-06}
+    for key in (model, f"deepseek/{model}"):
+        upstream[key] = {**upstream.get(key, {}), "input_cost_per_token": 1.0}  # peak
+    _serve(monkeypatch, upstream)
+
+    def litellm_reload():
+        adopt(copy.deepcopy(upstream))
+        live_prices._clear_price_caches()
+
+    steps = {
+        "refresh_then_reload": (live_prices.refresh_litellm_prices, litellm_reload),
+        "reload_then_refresh": (litellm_reload, live_prices.refresh_litellm_prices),
+        "refresh_twice": (live_prices.refresh_litellm_prices, live_prices.refresh_litellm_prices),
+    }[order]
+    for step in steps:
+        step()
+
+    for key in (model, f"deepseek/{model}"):
+        assert litellm.model_cost[key]["input_cost_per_token"] == ours["input_cost_per_token"]
+    for name in (MINIMAX_BARE, MINIMAX_PREFIXED):  # bare: own row or the prefixed one
+        assert get_model_pricing(name).input_cost_per_1m == pytest.approx(1.20)

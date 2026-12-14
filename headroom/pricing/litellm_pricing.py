@@ -165,13 +165,31 @@ def publish_price_table(table: dict[str, Any]) -> None:
     of the old table that stores rows after the drop is itself still in flight,
     and drops them on its way out (:func:`call_litellm`). A caller with more
     caches to clear after this holds :func:`tracked_lookup` across them too.
+
+    On litellm >= 1.113 the table goes in through litellm's own reload path
+    (``adopt_model_cost_map``), which writes every ``register_model`` call
+    (Headroom's DeepSeek rows and an operator's own prices) back on top, exactly
+    as litellm's background reload does. Older litellm has no such record, so
+    the table is bound directly.
     """
     global _catalog_index
     with tracked_lookup():
+        adopt = _litellm_adopt_model_cost_map()
+        if adopt is not None:
+            adopt(table)
+        else:
+            litellm.model_cost = table
+        table = litellm.model_cost
         _catalog_index = (table, len(table), {key.lower(): key for key in table})
-        litellm.model_cost = table
         advance_price_table_generation()
         invalidate_litellm_lookup_caches()
+
+
+def _litellm_adopt_model_cost_map() -> Callable[[dict[str, Any]], Any] | None:
+    """litellm's reload entry point (>= 1.113), or None on a release without one."""
+    core = getattr(litellm, "litellm_core_utils", None)
+    adopt = getattr(getattr(core, "get_model_cost_map", None), "adopt_model_cost_map", None)
+    return adopt if callable(adopt) else None
 
 
 def invalidate_litellm_lookup_caches() -> None:
@@ -203,7 +221,7 @@ def call_litellm(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
 
 
 def catalog_key(name: str) -> str | None:
-    """The ``litellm.model_cost`` key for ``name``, matched case-insensitively.
+    """The ``litellm.model_cost`` key for ``name``, matched case-insensitively after a refresh.
 
     Headroom looks names up through this, then hands LiteLLM the exact key, so
     LiteLLM's own lowercase index is never consulted. That index is a global
@@ -217,6 +235,10 @@ def catalog_key(name: str) -> str | None:
     table = litellm.model_cost
     if name in table:
         return name
+    if price_table_generation() == 0:
+        # No refresh has run, so LiteLLM's index is current: match exactly, as
+        # Headroom did before live prices, and leave the rest to LiteLLM.
+        return None
     index = _catalog_index
     if index is None or index[0] is not table or index[1] != len(table):
         try:

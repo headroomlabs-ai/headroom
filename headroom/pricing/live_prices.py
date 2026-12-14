@@ -12,8 +12,11 @@ table once the proxy is serving and again every day, and merges it into
 ``litellm.model_cost``. Startup never waits on it, and a failed fetch leaves the
 bundled table in place. Each ``--workers`` process has its own table and fetches
 its own copy. A proxy without the launcher pin has already downloaded the table
-during import, so its first refresh changes nothing. Disabled by
-``HEADROOM_PRICE_REFRESH=off``, by ``HEADROOM_OFFLINE``, and without litellm.
+during import, so its first refresh changes nothing.
+
+Off unless ``HEADROOM_PRICE_REFRESH`` is ``1``, ``true``, ``on`` or ``yes``, so
+an existing deployment prices exactly as before until its operator opts in.
+``HEADROOM_OFFLINE`` and a missing litellm always disable it.
 """
 
 from __future__ import annotations
@@ -47,11 +50,11 @@ def is_price_refresh_enabled() -> bool:
 
     if is_offline() or not LITELLM_AVAILABLE:
         return False
-    return os.environ.get("HEADROOM_PRICE_REFRESH", "").strip().lower() not in {
-        "0",
-        "off",
-        "false",
-        "no",
+    return os.environ.get("HEADROOM_PRICE_REFRESH", "").strip().lower() in {
+        "1",
+        "on",
+        "true",
+        "yes",
     }
 
 
@@ -194,7 +197,7 @@ def refresh_litellm_prices() -> int | None:
     except (OSError, http.client.HTTPException, ValueError) as exc:
         logger.warning(
             "event=price_table_refresh_failed url=%s error=%s; savings keep using the "
-            "price table bundled with litellm. Set HEADROOM_PRICE_REFRESH=off to stop trying.",
+            "price table bundled with litellm. Unset HEADROOM_PRICE_REFRESH to stop trying.",
             LITELLM_PRICES_URL,
             type(exc).__name__,
         )
