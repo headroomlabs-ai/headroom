@@ -754,6 +754,55 @@ def test_ownerless_legacy_neighbor_at_a_redirected_destination_is_preserved(tmp_
     assert sibling.read_bytes() == sibling_before
 
 
+def test_saves_continue_after_the_conflicting_destination_is_archived(tmp_path) -> None:
+    """Once this proxy writes the freed destination, later saves keep landing there.
+
+    A neighbor's store blocks the derived write target at startup. After the
+    operator archives it, the first save creates this proxy's own stamped
+    store; every later save must keep updating it rather than refuse it as
+    the neighbor's, or learning after the first save is lost on restart.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+    _legacy_v2_store(second, range(5, 7))
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    second.rename(tmp_path / "toin.v3.json.archived")
+    _record(toin, 8)
+    toin.save()
+    _record(toin, 9)
+    toin.save()
+    assert not toin._dirty
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    saved = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert {_signature(8).structure_hash, _signature(9).structure_hash} <= saved
+
+
+def test_an_untraversable_store_directory_does_not_break_initialization(
+    tmp_path, monkeypatch
+) -> None:
+    """A store the process cannot stat degrades to an empty TOIN, not a crash.
+
+    ``Path.exists`` raises ``PermissionError`` on Python 3.11 when a directory
+    on the path cannot be searched. Startup must leave that to the guarded
+    load instead of failing while choosing the write target.
+    """
+    base = tmp_path / "toin.json"
+    blocked = _current_store_path(base)
+    real_exists = Path.exists
+
+    def exists(self: Path, *args, **kwargs) -> bool:
+        if self == blocked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(base), auto_save_interval=0))
+    assert toin._patterns == {}
+
+
 @pytest.mark.parametrize(
     ("configured", "expected_write", "expected_pre_upgrade"),
     [

@@ -255,12 +255,14 @@ class FileSystemTOINBackend:
         # free or positively ours. An occupied one without this path's version
         # and owner stamp — a neighbor's ownerless legacy store included — is
         # another proxy's history: it is neither loaded nor replaced, and this
-        # proxy keeps reading its own pre-upgrade store.
-        self._foreign_destination = (
-            self._pre_upgrade_path is not None
-            and self._path.exists()
-            and not self._destination_is_ours(self._path)
-        )
+        # proxy keeps reading its own pre-upgrade store. A destination that
+        # cannot be stat'ed (an untraversable directory raises on Python 3.11)
+        # is left to load() and save(), whose errors the caller already guards.
+        try:
+            occupied = self._pre_upgrade_path is not None and self._path.exists()
+        except OSError:
+            occupied = False
+        self._foreign_destination = occupied and not self._destination_is_ours(self._path)
 
     def _route_versioned_store(self, store_version: str) -> None:
         """Choose the write target and pre-upgrade source for ``store_version``."""
@@ -573,6 +575,8 @@ class FileSystemTOINBackend:
                         f"({self._max_load_bytes} bytes)"
                     )
                 Path(tmp_path).replace(self._path)
+                # The destination now holds this proxy's own stamped store.
+                self._foreign_destination = False
             except Exception:
                 try:
                     Path(tmp_path).unlink()
