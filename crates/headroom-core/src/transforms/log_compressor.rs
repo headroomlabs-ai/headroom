@@ -390,7 +390,10 @@ fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
         None => true,
         Some(b) => !is_word_byte(b),
     };
-    let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+    let right_ok = match visible_byte_after(bytes, end) {
+        None => true,
+        Some(b) => !is_word_byte(b),
+    };
     left_ok && right_ok
 }
 
@@ -410,6 +413,18 @@ fn visible_byte_before(bytes: &[u8], start: usize) -> Option<u8> {
     }
 }
 
+/// Byte immediately after `end` once any ANSI CSI sequences starting at
+/// `end` are skipped. Adjacent escapes are skipped repeatedly, so in
+/// `\x1b[32mINFO\x1b[0mRMATION` the visible byte is `R` (INFO is mid-word),
+/// while in `\x1b[31mERROR\x1b[0m` there is no visible byte (standalone level).
+fn visible_byte_after(bytes: &[u8], end: usize) -> Option<u8> {
+    let mut pos = end;
+    while let Some(csi_end) = ansi_csi_end(&bytes[pos..]) {
+        pos += csi_end;
+    }
+    bytes.get(pos).copied()
+}
+
 /// If `prefix` ends with an ANSI CSI SGR/erase escape sequence
 /// (`\x1b[...m` or `\x1b[...K`), return the index of its ESC byte.
 fn ansi_csi_start(prefix: &[u8]) -> Option<usize> {
@@ -422,6 +437,26 @@ fn ansi_csi_start(prefix: &[u8]) -> Option<usize> {
             rest = head;
         } else if b == b'[' && head.ends_with(&[0x1b]) {
             return Some(head.len() - 1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// If `suffix` starts with an ANSI CSI SGR/erase escape sequence
+/// (`\x1b[...m` or `\x1b[...K`), return its length in bytes.
+fn ansi_csi_end(suffix: &[u8]) -> Option<usize> {
+    if suffix.len() < 3 || suffix[0] != 0x1b || suffix[1] != b'[' {
+        return None;
+    }
+    let mut i = 2;
+    while i < suffix.len() {
+        let b = suffix[i];
+        if matches!(b, b'0'..=b'9' | b';' | b':') {
+            i += 1;
+        } else if matches!(b, b'm' | b'K') {
+            return Some(i + 1);
         } else {
             return None;
         }
@@ -1894,6 +1929,11 @@ mod tests {
             ("\x1b[mERROR reset-prefixed", LogLevel::Error),
             ("\x1b[01;31m\x1b[KERROR\x1b[m\x1b[K grep color", LogLevel::Error),
             ("request\x1b[32mINFO\x1b[0m ERROR timeout", LogLevel::Error),
+            ("\x1b[32mINFO\x1b[0mRMATION ERROR timeout", LogLevel::Error),
+            (
+                "\x1b[32mINFO\x1b[0m\x1b[KRMATION ERROR timeout",
+                LogLevel::Error,
+            ),
         ];
         for (line, expected) in positive {
             let parsed = c.parse_lines(&[line]);
@@ -1907,6 +1947,7 @@ mod tests {
             "\x1b[31mERROR_CODE=1",
             "\x1b[31mmyERROR occurred",
             "request\x1b[32mINFO\x1b[0m waiting",
+            "\x1b[32mINFO\x1b[0mRMATION waiting",
         ];
         for line in negative {
             let parsed = c.parse_lines(&[line]);
@@ -1955,6 +1996,35 @@ mod tests {
         for i in 0..200 {
             if i == 50 {
                 raw_lines.push("request\x1b[32mINFO\x1b[0m ERROR timeout".to_string());
+            } else if i == 150 {
+                raw_lines.push("ERROR control".to_string());
+            } else {
+                raw_lines.push(format!("INFO waiting req_id={i}"));
+            }
+        }
+        let content = raw_lines.join("\n");
+        let mut cfg = LogCompressorConfig::default();
+        cfg.enable_ccr = false;
+        cfg.error_context_lines = 0;
+        let (res, _stats) = LogCompressor::new(cfg).compress(&content, 1.0);
+
+        assert_eq!(res.stats.get("errors").copied(), Some(2));
+        assert!(
+            res.compressed.contains("ERROR timeout"),
+            "timeout row retained"
+        );
+        assert!(
+            res.compressed.contains("ERROR control"),
+            "control row retained"
+        );
+    }
+
+    #[test]
+    fn compress_counts_error_after_ansi_styled_info_prefix() {
+        let mut raw_lines = Vec::with_capacity(200);
+        for i in 0..200 {
+            if i == 50 {
+                raw_lines.push("\x1b[32mINFO\x1b[0mRMATION ERROR timeout".to_string());
             } else if i == 150 {
                 raw_lines.push("ERROR control".to_string());
             } else {
