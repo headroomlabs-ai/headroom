@@ -833,6 +833,64 @@ def test_neighbor_store_present_before_load_is_not_read_into_history(tmp_path) -
     assert second.read_bytes() == second_before
 
 
+def test_unreadable_neighbor_destination_is_not_overwritten(tmp_path, caplog, monkeypatch) -> None:
+    """A destination that cannot be read is not assumed free at save time.
+
+    The neighbor's store opens with a permission error while the directory
+    stays writable. Ownership cannot be verified, so the proxy keeps its own
+    legacy history and refuses the write instead of replacing the file.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    first_hashes = _legacy_v2_store(first, range(0, 2))
+    _legacy_v2_store(second, range(5, 7))
+    second_before = second.read_bytes()
+    real_open = open
+
+    def guarded_open(file, *args, **kwargs):
+        if Path(file) == second:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+        loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+        assert loaded == first_hashes
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == second_before
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "owned by a differently configured path" in failure.error
+
+
+def test_malformed_destination_does_not_strand_the_legacy_store(tmp_path) -> None:
+    """Unreadable JSON at the write target must not hide the pre-upgrade store.
+
+    The destination holds bytes no proxy can parse, so it carries no history:
+    the load falls back to the configured legacy store, and the save that
+    follows keeps those patterns instead of starting a fresh store that would
+    orphan them.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    first_hashes = _legacy_v2_store(first, range(0, 2))
+    second.write_text("{", encoding="utf-8", newline="\n")
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+    assert loaded == first_hashes
+    _record(toin, 9)
+    toin.save()
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    saved = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert first_hashes <= saved
+    assert _signature(9).structure_hash in saved
+
+
 def test_an_untraversable_store_directory_does_not_break_initialization(
     tmp_path, monkeypatch
 ) -> None:

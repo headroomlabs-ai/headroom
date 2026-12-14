@@ -421,43 +421,55 @@ class FileSystemTOINBackend:
             and existing.get("owner") == self._owner_token()
         )
 
-    def _destination_claimed(self) -> bool:
-        """True when another configured path occupies this backend's write target.
+    def _destination_state(self) -> str:
+        """Classify the write target: ours, foreign, absent, unreadable, malformed.
 
-        Evaluated on every load and save: the destination can be free when the
-        backend is built and claimed before the first load, or freed after a
-        load. Only a store naming this layout version *and* this configured
-        path's owner stamp is ours; an ownerless legacy store, a foreign token
-        or a different layout version is another proxy's history. A file that
-        cannot be parsed (corrupt, zero-length, unreadable) is not history
-        either proxy can read, so it stays writable as before.
+        Re-evaluated on every load and save: the destination can be free when
+        the backend is built, claimed before the first load, or freed later.
+        Only a store naming this layout version *and* this configured path's
+        owner stamp is ours. ``unreadable`` (open/parse of the bytes failed with
+        an OS error) is not evidence that the file is free: it may be another
+        proxy's history this process simply cannot read, so it is treated like
+        a foreign store. ``malformed`` (bytes readable, JSON invalid) holds no
+        history either proxy can use, so it stays writable and does not hide
+        the pre-upgrade store.
         """
         if self._pre_upgrade_path is None:
-            return False
+            return "absent"
+        # A store the process cannot even stat propagates: load() records the
+        # store as unread and save() refuses, as it does for any read error.
+        if not _store_present(self._path):
+            return "absent"
+        if self._oversized(self._path):
+            version, owner = self._store_header(self._path)
+            if version == self._store_version and owner == self._owner_token():
+                return "ours"
+            return "foreign"
         try:
-            if not _store_present(self._path):
-                return False
-            if self._oversized(self._path):
-                version, owner = self._store_header(self._path)
-                return not (version == self._store_version and owner == self._owner_token())
             with open(self._path, encoding="utf-8") as f:
                 existing = json.load(f)
-        except (OSError, ValueError, UnicodeDecodeError):
-            return False
+        except OSError:
+            return "unreadable"
+        except (ValueError, UnicodeDecodeError):
+            return "malformed"
         if not isinstance(existing, dict):
-            return False
+            return "malformed"
         owner = existing.get("owner")
         if isinstance(owner, str) and owner and owner != self._owner_token():
-            return True
-        return not (existing.get("version") == self._store_version and owner == self._owner_token())
+            return "foreign"
+        if existing.get("version") == self._store_version and owner == self._owner_token():
+            return "ours"
+        return "foreign"
+
+    def _destination_claimed(self) -> bool:
+        """True when the write target may hold history this backend must not replace."""
+        return self._destination_state() in ("foreign", "unreadable")
 
     def _read_path(self) -> Path:
-        """Path to load: this version's store, else the pre-upgrade one."""
-        if self._pre_upgrade_path is not None and (
-            self._destination_claimed() or not _store_present(self._path)
-        ):
-            return self._pre_upgrade_path
-        return self._path
+        """Path to load: this version's store when it is ours, else the pre-upgrade one."""
+        if self._pre_upgrade_path is None:
+            return self._path
+        return self._path if self._destination_state() == "ours" else self._pre_upgrade_path
 
     @property
     def path(self) -> Path:
@@ -508,13 +520,18 @@ class FileSystemTOINBackend:
         no ``owner`` key predates this check and stays writable, so upgrades
         and the pre-upgrade rewrite path are unaffected.
         """
+        if self._pre_upgrade_path is not None:
+            # Versioned layout: the write target is ours only when it positively
+            # carries this layout version and this configured path's owner stamp.
+            # A store this process cannot read is not assumed free.
+            if self._destination_claimed():
+                raise ValueError(
+                    f"TOIN store {self._path} is owned by a differently configured "
+                    "path; refusing to overwrite another instance's history"
+                )
+            return
         if not self._path.exists():
             return
-        if self._destination_claimed():
-            raise ValueError(
-                f"TOIN store {self._path} is owned by a differently configured "
-                "path; refusing to overwrite another instance's history"
-            )
         try:
             with open(self._path) as f:
                 existing = json.load(f)
