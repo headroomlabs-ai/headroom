@@ -1770,6 +1770,7 @@ def _fold_extra(
                 now=now,
                 by_design=capture.skipped,
                 kind=kind,
+                get=get,
             )
         else:
             fold_turn(

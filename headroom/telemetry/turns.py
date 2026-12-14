@@ -783,6 +783,23 @@ class TurnStats:
         }
 
 
+def _provider_times(now: float, get: Callable[..., Any]) -> tuple[float, float]:
+    """When the provider looked its cache up and when it refreshed it.
+
+    `now` is when the response completed. The provider looked its cache up
+    when the request arrived, and refreshed it when it had processed the
+    request, about when the first byte came back: a long stream after that
+    is idle time for the cache.
+    """
+    took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
+    waited = min(max(float(get("ttfb_ms", 0.0) or 0.0), 0.0) / 1000.0, took)
+    return now - took, now - took + waited
+
+
+def _no_timings(name: str, default: Any = None) -> Any:
+    return default
+
+
 def skip_turn(
     stats: TurnStats,
     *,
@@ -790,6 +807,7 @@ def skip_turn(
     now: float,
     by_design: bool = False,
     kind: str = "",
+    get: Callable[..., Any] = _no_timings,
 ) -> None:
     """Account for a captured turn that produced no observation.
 
@@ -799,7 +817,9 @@ def skip_turn(
     short. Its idle clock moves too, and what the turn before was sent with
     stops being known, unless `kind` says the provider's cache was not
     touched: the proxy answered from its own response cache, or the provider
-    refused or failed the request.
+    refused or failed the request. The clock moves exactly as a described
+    turn's would: to when the provider refreshed the cache, read from the
+    outcome's timings through `get`, and only forward.
     """
     if by_design:
         stats.skipped += 1
@@ -808,8 +828,10 @@ def skip_turn(
     state = _conversation(conversation)
     state.turn += 1
     if kind != TURN_KINDS[0] and kind not in _FAILED_KINDS:
-        state.described = False
-        state.last_seen = now
+        _, refreshed = _provider_times(now, get)
+        if refreshed >= state.last_seen:
+            state.described = False
+            state.last_seen = refreshed
 
 
 def fold_turn(
@@ -830,13 +852,7 @@ def fold_turn(
     """
     state = _conversation(conversation)
     turn = state.turn + 1
-    # `now` is when the response completed. The provider looked its cache up
-    # when the request arrived, and refreshed it when it had processed the
-    # request, about when the first byte came back: a long stream after that
-    # is idle time for the cache.
-    took = max(float(get("total_latency_ms", 0.0) or 0.0), 0.0) / 1000.0
-    waited = min(max(float(get("ttfb_ms", 0.0) or 0.0), 0.0) / 1000.0, took)
-    arrived = now - took
+    arrived, refreshed = _provider_times(now, get)
     gap = max(arrived - state.last_seen, 0.0) if state.last_seen else None
     cold = _index(COLD_EVENTS, _cold_event(state, observation))
     # Whether the turn before is known well enough to say nothing changed.
@@ -846,20 +862,20 @@ def fold_turn(
     # leaves the clock and what the conversation was last sent with alone.
     shared = None
     if kind not in _FAILED_KINDS:
-        shared = _touch_segment(observation, arrived, arrived + waited)
+        shared = _touch_segment(observation, arrived, refreshed)
         # Requests overlap and complete out of order: a long stream that
         # finishes last may have refreshed the cache before one that did not,
         # and then neither the clock nor what was sent is the newest, nor
         # whether that is known.
-        if arrived + waited >= state.last_seen:
-            state.last_seen = arrived + waited
+        if refreshed >= state.last_seen:
+            state.last_seen = refreshed
             state.model, state.endpoint = observation.model, observation.endpoint
             state.system_digest, state.tools_digest = (
                 observation.system_digest,
                 observation.tools_digest,
             )
             state.described = True
-        _remember_history(state, observation, arrived + waited)
+        _remember_history(state, observation, refreshed)
 
     stats.n += 1
     for index, tokens in enumerate(observation.context[: len(CONTEXT_FIELDS)]):

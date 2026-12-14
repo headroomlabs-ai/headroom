@@ -700,6 +700,131 @@ def test_an_unread_responses_turn_still_moves_its_tenants_conversation(beacon, m
     assert idle[T.bucket(T.TURN_GAP_EDGES_S, 1.0)] == 1 and sum(idle) == 1, idle
 
 
+class SlowProvider(Provider):
+    """A provider that takes from the request's arrival to `last` on the
+    shared clock `ahead` to answer. A streamed reply's first event leaves at
+    `first`, its terminal event at `last`; a buffered reply leaves whole at
+    `last`. `window` is None for an answer at once."""
+
+    def __init__(self, ahead: list[float]) -> None:
+        super().__init__()
+        self.ahead = ahead
+        self.window: tuple[float, float] | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        window, self.window = self.window, None
+        body = json.loads(request.content)
+        if window is None or not body.get("stream"):
+            response = super().__call__(request)
+            if window is not None:
+                self.ahead[0] = window[1]
+            return response
+        turn_telemetry.drain()
+        self.sent.append(body)
+        if request.url.path.endswith("/responses"):
+            done = self._response(body)
+            opening = {"type": "response.created", "response": {**done, "status": "in_progress"}}
+            events = [
+                f"event: response.created\ndata: {json.dumps(opening)}\n\n",
+                "event: response.completed\ndata: "
+                + json.dumps({"type": "response.completed", "response": done})
+                + "\n\n",
+            ]
+        else:
+            done = self._chat_completion(body)
+            chunk = {"id": done["id"], "object": "chat.completion.chunk", "model": body["model"]}
+            delta = {"index": 0, "delta": {"role": "assistant", "content": "ok"}}
+            finish = {"index": 0, "delta": {}, "finish_reason": "stop"}
+            events = [
+                f"data: {json.dumps({**chunk, 'choices': [delta]})}\n\n",
+                f"data: {json.dumps({**chunk, 'choices': [finish], 'usage': done['usage']})}"
+                "\n\ndata: [DONE]\n\n",
+            ]
+        first, last = window
+        ahead = self.ahead
+
+        async def stream() -> Any:
+            ahead[0] = first
+            yield events[0].encode()
+            ahead[0] = last
+            yield events[1].encode()
+
+        return httpx.Response(200, content=stream(), headers={"content-type": "text/event-stream"})
+
+
+def _three_turns(monkeypatch, path: str, stream: bool, *, drop_middle: bool) -> list[int]:
+    """Three compressed turns of one tenant's conversation, by the clock: the
+    first at 0, the second arriving at 100 and taking until 180 with its first
+    event at 101, the third at 181. Returns the idle-gap histogram."""
+    ahead = [0.0]
+    provider = SlowProvider(ahead)
+    client = proxy(provider)
+    clock = time.time
+    monkeypatch.setattr(time, "time", lambda: clock() + ahead[0])
+    headers = {**OPENAI, "session_id": "thread-1", "X-Headroom-Tenant-ID": "alpha"}
+    if path == "/v1/responses":
+        body: dict[str, Any] = {
+            "model": "gpt-4o",
+            "input": [
+                {"role": "user", "content": "check the job"},
+                {"type": "function_call", "call_id": "call_1", "name": "logs", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": job_log()},
+            ],
+        }
+    else:
+        call = {"id": "call_1", "type": "function", "function": {"name": "logs", "arguments": "{}"}}
+        body = {
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "check the job"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": job_log()},
+            ],
+        }
+
+    def ask(at: float, streamed: bool = False) -> None:
+        ahead[0] = at
+        response = client.post(path, headers=headers, json={**body, "stream": streamed})
+        assert response.status_code == 200, response.text
+        response.read()
+
+    ask(0.0)
+    provider.window = (101.0, 180.0)
+    with monkeypatch.context() as full:
+        if drop_middle:
+            full.setattr(turn_telemetry, "MAX_PENDING", 0)
+        ask(100.0, stream)
+    ask(181.0)
+    turns = session_event()["turns"]
+    assert (turns["n"], turns["dropped"]) == ((2, 1) if drop_middle else (3, 0)), turns
+    return [hit + miss for hit, miss in zip(turns["gap"]["hits"], turns["gap"]["misses"])]
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "buffered"])
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions"])
+def test_a_dropped_read_moves_the_conversation_as_a_described_turn_would(
+    beacon, monkeypatch, path, stream
+):
+    """A turn the reader drops falls back to the outcome's key and timings.
+    It must move the conversation exactly as the same turn described would:
+    the same conversation, and its idle clock set to when the provider
+    refreshed the cache (the first event of a stream), not to when the
+    response completed. The third turn then sees the same gap either way."""
+    dropped = _three_turns(monkeypatch, path, stream, drop_middle=True)
+    S._aggregator = None
+    T.reset_conversations()
+    described = _three_turns(monkeypatch, path, stream, drop_middle=False)
+
+    # Described, the second turn adds its own gap from the first.
+    second = [0] * len(described)
+    second[T.bucket(T.TURN_GAP_EDGES_S, 100.0)] = 1
+    assert sum(dropped) == 1, dropped
+    assert dropped == [d - s for d, s in zip(described, second)], (dropped, described)
+    if stream:
+        # The provider refreshed the cache at 101, 80 s before the third turn.
+        assert dropped[T.bucket(T.TURN_GAP_EDGES_S, 80.0)] == 1, dropped
+
+
 def test_the_capture_reports_the_cache_lifetime_the_forwarded_request_asks_for(beacon):
     def observed(dialect: str, body: dict[str, Any]) -> Any:
         tags: dict[str, Any] = {}
