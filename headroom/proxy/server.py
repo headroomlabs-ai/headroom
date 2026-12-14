@@ -4490,8 +4490,15 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # upstream unreachable. Errors carry only the exception type:
             # their messages can echo the upstream URL and its credentials.
             failures: list[str] = []
+
+            async def _get_headers_only(target: str, *, timeout: float) -> None:
+                # Status and headers prove reachability; leave the body unread
+                # so a slow or broken body cannot fail the probe.
+                async with client.stream("GET", target, timeout=timeout):
+                    pass
+
             try:
-                for method, probe in (("HEAD", client.head), ("GET", client.get)):
+                for method, probe in (("HEAD", client.head), ("GET", _get_headers_only)):
                     try:
                         # Any HTTP response (even 4xx/5xx) means TLS+TCP worked.
                         await probe(url, timeout=5.0)
