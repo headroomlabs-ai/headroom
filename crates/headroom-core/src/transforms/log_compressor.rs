@@ -44,6 +44,7 @@
 //!   for human-readable summary output. Preserved for parity but
 //!   future code should treat them as equivalent.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -375,8 +376,9 @@ impl LevelClassifier {
     }
 
     fn classify(&self, line: &str) -> LogLevel {
-        let bytes = line.as_bytes();
-        for m in self.automaton.find_iter(line) {
+        let clean = strip_ansi_csi(line);
+        let bytes = clean.as_bytes();
+        for m in self.automaton.find_iter(clean.as_ref()) {
             if is_word_boundary(bytes, m.start(), m.end()) {
                 return self.levels[m.pattern().as_usize()];
             }
@@ -386,62 +388,41 @@ impl LevelClassifier {
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
-    let left_ok = match visible_byte_before(bytes, start) {
-        None => true,
-        Some(b) => !is_word_byte(b),
-    };
-    let right_ok = match visible_byte_after(bytes, end) {
-        None => true,
-        Some(b) => !is_word_byte(b),
-    };
+    let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+    let right_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
     left_ok && right_ok
 }
 
-/// Byte immediately before `start` once any ANSI CSI sequences ending at
-/// `start` are skipped. Adjacent escapes are skipped repeatedly, so in
-/// `request\x1b[32mINFO` the visible byte is `t` (INFO is mid-word), while
-/// in `\x1b[31mERROR` there is no visible byte at all (standalone level).
-fn visible_byte_before(bytes: &[u8], start: usize) -> Option<u8> {
-    let mut end = start;
-    while let Some(csi_start) = ansi_csi_start(&bytes[..end]) {
-        end = csi_start;
+/// Strip ANSI CSI SGR/erase escape sequences (`\x1b[...m` or `\x1b[...K`) so
+/// severity matching and word-boundary checks see the same visible text, even
+/// when an escape splits a keyword (e.g. `WARN\x1b[01;31m\x1b[KING\x1b[m\x1b[K`).
+fn strip_ansi_csi(line: &str) -> Cow<'_, str> {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return Cow::Borrowed(line);
     }
-    if end == 0 {
-        None
-    } else {
-        Some(bytes[end - 1])
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if let Some(len) = ansi_csi_end(&bytes[i..]) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(line.len()));
+                buf.push_str(&line[last..i]);
+                i += len;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
     }
-}
-
-/// Byte immediately after `end` once any ANSI CSI sequences starting at
-/// `end` are skipped. Adjacent escapes are skipped repeatedly, so in
-/// `\x1b[32mINFO\x1b[0mRMATION` the visible byte is `R` (INFO is mid-word),
-/// while in `\x1b[31mERROR\x1b[0m` there is no visible byte (standalone level).
-fn visible_byte_after(bytes: &[u8], end: usize) -> Option<u8> {
-    let mut pos = end;
-    while let Some(csi_end) = ansi_csi_end(&bytes[pos..]) {
-        pos += csi_end;
-    }
-    bytes.get(pos).copied()
-}
-
-/// If `prefix` ends with an ANSI CSI SGR/erase escape sequence
-/// (`\x1b[...m` or `\x1b[...K`), return the index of its ESC byte.
-fn ansi_csi_start(prefix: &[u8]) -> Option<usize> {
-    let (&final_byte, mut rest) = prefix.split_last()?;
-    if !matches!(final_byte, b'm' | b'K') {
-        return None;
-    }
-    while let Some((&b, head)) = rest.split_last() {
-        if matches!(b, b'0'..=b'9' | b';' | b':') {
-            rest = head;
-        } else if b == b'[' && head.ends_with(&[0x1b]) {
-            return Some(head.len() - 1);
-        } else {
-            return None;
+    match out {
+        None => Cow::Borrowed(line),
+        Some(mut buf) => {
+            buf.push_str(&line[last..]);
+            Cow::Owned(buf)
         }
     }
-    None
 }
 
 /// If `suffix` starts with an ANSI CSI SGR/erase escape sequence
@@ -1934,6 +1915,15 @@ mod tests {
                 "\x1b[32mINFO\x1b[0m\x1b[KRMATION ERROR timeout",
                 LogLevel::Error,
             ),
+            (
+                "WARN\x1b[01;31m\x1b[KING\x1b[m\x1b[K retrying",
+                LogLevel::Warn,
+            ),
+            (
+                "FAIL\x1b[01;31m\x1b[KED\x1b[m\x1b[K to start",
+                LogLevel::Fail,
+            ),
+            ("ER\x1b[31mROR\x1b[0m mid-token", LogLevel::Error),
         ];
         for (line, expected) in positive {
             let parsed = c.parse_lines(&[line]);
@@ -2046,6 +2036,42 @@ mod tests {
             res.compressed.contains("ERROR control"),
             "control row retained"
         );
+    }
+
+    #[test]
+    fn compress_retains_split_ansi_warning_and_failure_levels() {
+        let warn_line = "WARN\x1b[01;31m\x1b[KING\x1b[m\x1b[K retrying";
+        let fail_line = "FAIL\x1b[01;31m\x1b[KED\x1b[m\x1b[K to start";
+        let error_line = "ERROR control";
+        let mut raw_lines = Vec::with_capacity(200);
+        for i in 0..200 {
+            if i == 40 {
+                raw_lines.push(warn_line.to_string());
+            } else if i == 80 {
+                raw_lines.push(fail_line.to_string());
+            } else if i == 150 {
+                raw_lines.push(error_line.to_string());
+            } else {
+                raw_lines.push(format!("INFO waiting req_id={i}"));
+            }
+        }
+        let content = raw_lines.join("\n");
+        let mut cfg = LogCompressorConfig::default();
+        cfg.enable_ccr = false;
+        cfg.error_context_lines = 0;
+        let (res, _stats) = LogCompressor::new(cfg).compress(&content, 1.0);
+
+        assert_eq!(res.stats.get("warnings").copied(), Some(1));
+        assert_eq!(res.stats.get("fails").copied(), Some(1));
+        assert_eq!(res.stats.get("errors").copied(), Some(1));
+        assert!(res.compressed.contains(warn_line), "split warning retained");
+        assert!(res.compressed.contains(fail_line), "split failure retained");
+        assert!(res.compressed.contains(error_line), "control row retained");
+
+        let store = InMemoryCcrStore::new();
+        let (ccr_res, _) = cmp().compress_with_store(&content, 1.0, Some(&store));
+        let key = ccr_res.cache_key.expect("CCR key should be emitted");
+        assert_eq!(store.get(&key).as_deref(), Some(content.as_str()));
     }
 
     #[test]
