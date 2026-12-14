@@ -140,6 +140,11 @@ pub struct DiffCompressionResult {
     pub hunks_kept: usize,
     pub hunks_removed: usize,
     pub cache_key: Option<String>,
+    /// True when changed lines were omitted (a collapsed lockfile, files
+    /// past `max_files`, hunks past `max_hunks_per_file`). Such output is
+    /// recoverable only through `cache_key`; context trimming alone does
+    /// not set it.
+    pub changes_dropped: bool,
 }
 
 /// Sidecar stats. Not part of the parity output; surfaced to callers and
@@ -536,9 +541,10 @@ impl DiffCompressor {
         let compressed_line_count = count_split_lines(&compressed_output);
 
         // CCR layer: hash original with MD5[:24], append retrieval marker
-        // *only* if compression met `min_compression_ratio_for_ccr`. Python
-        // hardcodes 0.8 (>20% savings); we expose it as a config knob with
-        // the same default.
+        // if compression met `min_compression_ratio_for_ccr` (Python
+        // hardcodes 0.8, >20% savings) or if any changed lines were
+        // dropped: those are recoverable only through the key, however
+        // little the output saved.
         //
         // CRITICAL: `compressed_line_count` is captured BEFORE the CCR marker
         // is appended, both for the marker's own text ("compressed to N")
@@ -546,10 +552,12 @@ impl DiffCompressor {
         // line than `compressed_line_count` reports, by design — Python
         // does the same. Mismatching this by recounting after the append
         // breaks parity by 1.
+        let changes_dropped =
+            collapsed_any_lockfile || !dropped_file_names.is_empty() || hunks_removed_total > 0;
         let savings_threshold = self.config.min_compression_ratio_for_ccr;
         let mut cache_key: Option<String> = None;
         if self.config.enable_ccr
-            && (collapsed_any_lockfile
+            && (changes_dropped
                 || (compressed_line_count as f64)
                     < (original_line_count as f64) * savings_threshold)
         {
@@ -601,6 +609,7 @@ impl DiffCompressor {
             hunks_kept: hunks_kept_total,
             hunks_removed: hunks_removed_total,
             cache_key,
+            changes_dropped,
         };
 
         (result, emit_span_and_return(stats))
@@ -1676,6 +1685,7 @@ fn pass_through_result(content: &str, line_count: usize) -> DiffCompressionResul
         hunks_kept: 0,
         hunks_removed: 0,
         cache_key: None,
+        changes_dropped: false,
     }
 }
 
@@ -2729,6 +2739,87 @@ From: Alice <a@example.com>\nSubject: [PATCH 2/2] explain compatibility\n\n---\n
             author < subject && subject < first_source,
             "envelope out of place:\n{out}"
         );
+    }
+
+    /// `git format-patch --stdout [--no-signature] -2`: commit 1 edits
+    /// `first` (`first_edits` one-line changes), commit 2 edits `sources`
+    /// source files by one line each, with 2 context lines per side
+    /// (the default `max_context_lines`, so nothing is trimmed).
+    fn patch_series(signature: bool, first: &str, first_edits: usize, sources: usize) -> String {
+        let patch = |n: usize, files: &[(String, usize)]| {
+            let mut p = format!(
+                "From {n}{n}{n}{n}{n}{n}{n}{n}{n}{n} Mon Sep 17 00:00:00 2001\n\
+From: Alice <a@example.com>\nDate: Mon, 14 Dec 2026 10:00:00 +0000\n\
+Subject: [PATCH {n}/2] change {n}\n\n---\n"
+            );
+            for (f, e) in files {
+                p.push_str(&format!(" {f} | {} +-\n", 2 * e));
+            }
+            p.push_str(&format!(" {} files changed\n\n", files.len()));
+            for (f, e) in files {
+                p.push_str(&format!(
+                    "diff --git a/{f} b/{f}\nindex 111..222 100644\n--- a/{f}\n+++ b/{f}\n\
+@@ -1,{0} +1,{0} @@\n ctx1\n ctx2\n",
+                    e + 4
+                ));
+                for i in 0..*e {
+                    p.push_str(&format!("-old {i}\n+new {i}\n"));
+                }
+                p.push_str(" ctx3\n ctx4\n");
+            }
+            p.push_str(if signature { "-- \n2.47.0\n\n" } else { "\n" });
+            p
+        };
+        let srcs: Vec<(String, usize)> = (0..sources).map(|i| (format!("src/m{i:02}.rs"), 1)).collect();
+        patch(1, &[(first.to_string(), first_edits)]) + &patch(2, &srcs)
+    }
+
+    /// Whenever changed lines are dropped, the output must carry a key that
+    /// recovers the original byte-for-byte, on either side of the savings
+    /// cutoff, with or without a signature, whatever kind of file is dropped.
+    #[test]
+    fn dropped_changes_always_carry_a_recoverable_key() {
+        use crate::ccr::InMemoryCcrStore;
+        // (signature, first file, its edits, source files, changes dropped)
+        let cases = [
+            (false, "tests/fixtures/case.txt", 1, 20, true),
+            (true, "tests/fixtures/case.txt", 1, 20, true),
+            (false, "tests/fixtures/case.txt", 60, 20, true),
+            (false, "src/zz.rs", 1, 20, true),
+            (true, "src/zz.rs", 1, 20, true),
+            (false, "Cargo.lock", 40, 20, true),
+            (true, "Cargo.lock", 40, 1, true),
+            (false, "Cargo.lock", 40, 0, true),
+            (false, "src/zz.rs", 1, 19, false),
+            (true, "tests/fixtures/case.txt", 1, 10, false),
+        ];
+        let mut below_cutoff = [false, false];
+        for (sig, first, edits, sources, dropped) in cases {
+            let input = patch_series(sig, first, edits, sources);
+            let label = format!("sig={sig} first={first} edits={edits} sources={sources}");
+            let r = DiffCompressor::default().compress(&input, "");
+            assert_eq!(r.changes_dropped, dropped, "{label}:\n{}", r.compressed);
+            if dropped {
+                below_cutoff[usize::from(
+                    (r.compressed_line_count as f64) < (r.original_line_count as f64) * 0.8,
+                )] = true;
+            }
+            let store = InMemoryCcrStore::new();
+            let (with_store, _) = DiffCompressor::default().compress_with_store(&input, "", Some(&store));
+            assert_eq!(with_store.compressed, r.compressed, "{label}");
+            if !dropped {
+                continue;
+            }
+            let key = r.cache_key.as_deref().unwrap_or_else(|| {
+                panic!("{label}: changes dropped without a key:\n{}", r.compressed)
+            });
+            assert!(
+                r.compressed.ends_with(&format!("Retrieve full diff: hash={key}]")),
+                "{label}"
+            );
+            assert_eq!(store.get(key).as_deref(), Some(input.as_str()), "{label}");
+        }
+        assert_eq!(below_cutoff, [true, true], "table must cover both sides of the cutoff");
     }
 
     #[test]

@@ -112,7 +112,7 @@ use thiserror::Error;
 
 use super::code_compressor::{CodeAwareCompressor, CodeCompressorConfig};
 use super::content_detector::{detect_content_type, ContentType};
-use super::diff_compressor::{DiffCompressionResult, DiffCompressor, DiffCompressorConfig};
+use super::diff_compressor::{DiffCompressor, DiffCompressorConfig};
 #[cfg(feature = "ml")]
 use super::kompress::{CompressOptions, Kompress, KompressConfig};
 use super::log_compressor::{LogCompressor, LogCompressorConfig};
@@ -1769,16 +1769,6 @@ fn maybe_inject_ccr_marker(
     (augmented, Some(hash))
 }
 
-/// True when the diff compressor advertised a retrieval hash although its
-/// line savings missed `min_compression_ratio_for_ccr` — i.e. the hash is
-/// there only because a lockfile was collapsed, and the omitted lines
-/// can be recovered only through retrieval.
-fn diff_needs_retrieval_below_threshold(result: &DiffCompressionResult) -> bool {
-    let threshold = DiffCompressorConfig::default().min_compression_ratio_for_ccr;
-    result.cache_key.is_some()
-        && (result.compressed_line_count as f64) >= (result.original_line_count as f64) * threshold
-}
-
 /// Per-block dispatch result — whether any compressor ran and what
 /// it produced.
 enum DispatchResult {
@@ -2033,13 +2023,11 @@ fn dispatch_lossy(
         }
         ContentType::GitDiff => {
             let result = diff_compressor().compress(text, EMPTY_QUERY);
-            // A collapsed lockfile forces a `Retrieve full diff: hash=…`
-            // marker even when line savings miss the CCR threshold. With
-            // no store nothing persists that hash, so the collapsed lines
-            // would be unrecoverable: keep the original instead.
-            if result.compressed == text
-                || (!ccr_store_wired && diff_needs_retrieval_below_threshold(&result))
-            {
+            // Dropped changes (collapsed lockfile, capped files or hunks)
+            // are recoverable only through the `Retrieve full diff: hash=…`
+            // key. With no store nothing persists that key, so keep the
+            // original instead of shipping an unrecoverable diff.
+            if result.compressed == text || (!ccr_store_wired && result.changes_dropped) {
                 return DispatchResult::NoOp {
                     content_type: content_type.as_str(),
                 };
