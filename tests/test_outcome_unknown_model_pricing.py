@@ -295,7 +295,9 @@ def test_unknown_model_policy_block_refuses_naming_price_guess(no_litellm):
     allowed, remaining = ct.check_budget()
     assert allowed is False
     assert remaining == 0.0
-    assert "unknown-model default guess" in ct.budget_denial_detail()
+    detail = ct.budget_denial_detail()
+    assert "estimated pricing" in detail
+    assert "unknown-model default" not in detail
 
 
 # ── Provenance propagation ───────────────────────────────────────────

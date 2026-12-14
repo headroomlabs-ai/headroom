@@ -139,7 +139,8 @@ def test_block_policy_refuses_on_guessed_price():
     assert allowed is False
     assert remaining == 0.0
     detail = ct.budget_denial_detail()
-    assert "unknown-model default guess" in detail
+    assert "estimated pricing" in detail
+    assert "unknown-model default" not in detail
 
 
 def test_count_policy_enforces_guessed_price_like_before():
@@ -150,7 +151,8 @@ def test_count_policy_enforces_guessed_price_like_before():
     allowed, _ = ct.check_budget()
     assert allowed is False
     detail = ct.budget_denial_detail()
-    assert "unknown-model default guess" in detail
+    assert "estimated pricing" in detail
+    assert "unknown-model default" not in detail
 
 
 def test_unrecognized_price_basis_degrades_to_measured():

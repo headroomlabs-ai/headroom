@@ -1780,9 +1780,10 @@ class CostTracker:
         guess.
 
         A record is non-authoritative when EITHER its input count was estimated
-        (no provider usage breakdown, #2713) OR its price was the
-        unknown-model default guess (#3732) — the two provenance dimensions
-        stay separable in reporting, but the policy treats both as guesses.
+        (no provider usage breakdown, #2713) OR its price came from estimated
+        pricing rather than a configured or catalog rate (#3732) — the two
+        provenance dimensions stay separable in reporting, but the policy
+        treats both as guesses.
         """
         if self.budget_limit_usd is None:
             return True, float("inf")
@@ -1812,8 +1813,11 @@ class CostTracker:
 
         Built here rather than in the handler so the message can name what the
         ledger actually knows — specifically how much of the period's spend was
-        booked from Headroom's own token estimate, and how much was priced at
-        the unknown-model default guess.
+        booked from Headroom's own token estimate, and how much was priced
+        using estimated pricing. The price-estimated aggregate covers every
+        guessed rate (a family-prefix estimate as well as the unknown-model
+        default), so the message describes it as estimated pricing rather
+        than naming one specific fallback the charge may not have used.
         """
         breakdown = self.period_cost_breakdown()
         estimated_usd = breakdown["estimated_usd"]
@@ -1831,7 +1835,8 @@ class CostTracker:
                 )
             if price_estimated_usd > 0:
                 reasons.append(
-                    f"${price_estimated_usd:.4f} was priced at the unknown-model default guess"
+                    f"${price_estimated_usd:.4f} was priced using estimated pricing "
+                    "because no configured or catalog price exists for the model"
                 )
             return (
                 f"Budget enforcement blocked for {self.budget_period} period: "
@@ -1848,7 +1853,10 @@ class CostTracker:
                 "not provider-reported usage"
             )
         if price_estimated_usd > 0:
-            notes.append(f"${price_estimated_usd:.4f} priced at the unknown-model default guess")
+            notes.append(
+                f"${price_estimated_usd:.4f} priced using estimated pricing "
+                "(no configured or catalog price for the model)"
+            )
         if notes:
             detail += f" ({'; '.join(notes)})"
         return detail

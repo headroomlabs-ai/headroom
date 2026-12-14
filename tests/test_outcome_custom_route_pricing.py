@@ -135,6 +135,70 @@ def test_custom_route_unconfigured_model_prefix_guess_is_estimated(monkeypatch):
     )
 
 
+def _emit_custom_unconfigured(tracker):
+    from headroom.providers.openai import OpenAIProvider
+
+    handler = _Handler(tracker, OpenAIProvider())
+    asyncio.run(
+        emit_request_outcome(
+            handler,
+            RequestOutcome(
+                request_id="custom-unconfigured-denial-3825",
+                tokens_saved=0,
+                attempted_input_tokens=100_000,
+                provider="custom",
+                model="gpt-4-local",
+                original_tokens=100_000,
+                optimized_tokens=100_000,
+                provider_input_tokens=100_000,
+                uncached_input_tokens=100_000,
+                cache_read_tokens=0,
+                output_tokens=1_000,
+            ),
+        )
+    )
+
+
+def test_custom_route_block_denial_names_estimated_pricing(monkeypatch):
+    """policy=block: the refusal must not claim the unknown-model default.
+
+    #3825 re-review: ``gpt-4-local`` books $3.06 at the $30/$60 family
+    estimate, but the block refusal said the charge "was priced at the
+    unknown-model default guess" -- a rate that would have booked $0.31.
+    The denial has to describe the charge as estimated pricing, which is
+    what the ledger actually knows.
+    """
+    monkeypatch.delenv("HEADROOM_MODEL_LIMITS", raising=False)
+    tracker = _tracker(budget_limit_usd=100.0, estimated_basis_policy="block")
+    _emit_custom_unconfigured(tracker)
+
+    basis = tracker.stats()["budget_basis"]
+    assert basis["total_usd"] == pytest.approx(3.06)
+    assert tracker.check_budget() == (False, 0.0)
+    detail = tracker.budget_denial_detail()
+    assert "$3.0600" in detail
+    assert "estimated pricing" in detail
+    assert "unknown-model default" not in detail
+
+
+def test_custom_route_count_denial_names_estimated_pricing(monkeypatch):
+    """policy=count: the budget-exceeded detail gets the same wording.
+
+    Both denial paths share the price-estimated aggregate, so both must
+    describe it as estimated pricing rather than naming one specific
+    fallback rate the charge may not have used.
+    """
+    monkeypatch.delenv("HEADROOM_MODEL_LIMITS", raising=False)
+    tracker = _tracker(budget_limit_usd=1.0)  # default policy is count
+    _emit_custom_unconfigured(tracker)
+
+    assert tracker.check_budget() == (False, 0.0)
+    detail = tracker.budget_denial_detail()
+    assert "$3.0600" in detail
+    assert "estimated pricing" in detail
+    assert "unknown-model default" not in detail
+
+
 def test_custom_route_catalog_model_stays_measured():
     """Actual catalog pricing on the custom route stays authoritative.
 
