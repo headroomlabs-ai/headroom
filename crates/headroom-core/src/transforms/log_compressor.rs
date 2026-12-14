@@ -395,8 +395,9 @@ impl LevelClassifier {
         let bytes = line.as_bytes();
         let mut accepted: Option<LogLevel> = None;
         let mut ambiguous_error = false;
-        // A warning level that is not itself a count (`WARN: ...`, not
-        // `2 WARNING entries`) stays a warning beside a zero-count ERROR.
+        // A warning level marker (`WARN: ...`, `[warning]`), not a count
+        // (`2 WARNING entries`) or prose (`its warning threshold`), stays a
+        // warning beside a zero-count ERROR.
         let mut explicit_warn = false;
         for m in self.automaton.find_iter(line) {
             if !is_word_boundary(bytes, m.start(), m.end()) {
@@ -416,7 +417,10 @@ impl LevelClassifier {
                 ambiguous_error = true;
                 continue;
             }
-            if level == LogLevel::Warn && !follows_count(line, m.start()) {
+            if level == LogLevel::Warn
+                && !follows_count(line, m.start())
+                && is_level_marker(line, m.start(), m.end())
+            {
                 explicit_warn = true;
             }
             accepted = Some(match accepted {
@@ -468,6 +472,17 @@ fn follows_count(line: &str, match_start: usize) -> bool {
     let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
     let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
     !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when the level keyword at `start..end` is written as a level marker:
+/// all caps (`WARN`), or set off by `[`/`=` before or `:`/`]` after
+/// (`Warning: ...`, `[warn]`, `level=warn`), unlike prose such as `warning
+/// threshold`.
+fn is_level_marker(line: &str, start: usize, end: usize) -> bool {
+    let keyword = &line[start..end];
+    keyword.bytes().all(|b| b.is_ascii_uppercase())
+        || line[..start].ends_with(['[', '='])
+        || line[end..].starts_with([':', ']'])
 }
 
 /// True when the `0` before `match_start` is a numbered ID (`worker 0 ERROR`,
@@ -617,14 +632,14 @@ fn has_inline_cr(content: &str) -> bool {
         .any(|line| line.trim_end_matches('\r').contains('\r'))
 }
 
-/// For each `\n`-delimited line that contains inline `\r` progress overwrites,
-/// keep the final overwritten segment plus any earlier segment that is not a
-/// progress update of it: one carrying a warning/fail/error level, or one whose
-/// words differ from the final segment's (`ERROR lost\rDownloading 10%\rDownloading
-/// 100%` keeps the error and drops `Downloading 10%`). Each kept segment becomes
-/// its own line, so severity selection and the unclassified fallback see it as a
-/// separate record. The trailing `\r+` terminator run (e.g. `\r\n` and PTY
-/// `\r\r\n`) stays on the final segment.
+/// For each `\n`-delimited line that contains inline `\r` overwrites, drop
+/// only the pure progress redraws: a segment without a warning/fail/error
+/// level that the next segment redraws (same words, other numbers or bar).
+/// `ERROR x\rDownloading 10%\rDownloading 40%\rpermission denied` keeps the
+/// error, `Downloading 40%` and the cause. Blank segments carry nothing and
+/// are dropped too. Kept segments stay on one `\r`-joined line, so the line
+/// count, context windows and record boundaries match the input. The trailing
+/// `\r+` terminator run (CRLF, PTY `\r\r\n`) is kept as is.
 fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
     let mut out = String::with_capacity(content.len());
     for (idx, line) in content.split('\n').enumerate() {
@@ -632,36 +647,47 @@ fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
             out.push('\n');
         }
         let body = line.trim_end_matches('\r');
-        let trailing_crs = &line[body.len()..];
-        if let Some(pos) = body.rfind('\r') {
-            let final_segment = &body[pos + 1..];
-            for segment in body[..pos].split('\r') {
-                let (level, _) = levels.classify_with_confidence(segment);
-                if segment.trim().is_empty() {
-                    continue;
+        let segments: Vec<&str> = body.split('\r').filter(|s| !s.trim().is_empty()).collect();
+        let mut kept = 0usize;
+        for (i, segment) in segments.iter().enumerate() {
+            let redrawn = segments
+                .get(i + 1)
+                .is_some_and(|next| is_progress_update_of(segment, next))
+                && !matches!(
+                    levels.classify_with_confidence(segment).0,
+                    LogLevel::Error | LogLevel::Fail | LogLevel::Warn
+                );
+            if !redrawn {
+                if kept > 0 {
+                    out.push('\r');
                 }
-                if matches!(level, LogLevel::Error | LogLevel::Fail | LogLevel::Warn)
-                    || !is_progress_update_of(segment, final_segment)
-                {
-                    out.push_str(segment);
-                    out.push('\n');
-                }
+                out.push_str(segment);
+                kept += 1;
             }
-            out.push_str(final_segment);
-        } else {
-            out.push_str(body);
         }
-        out.push_str(trailing_crs);
+        out.push_str(&line[body.len()..]);
     }
     out
 }
 
-/// True when `segment` is an earlier frame of the progress line `last`: both
+/// True when `segment` is an earlier frame of the progress line `next`: both
 /// carry the same letters once digits, bars and punctuation are ignored
 /// (`Downloading 10%` vs `Downloading 100%`).
-fn is_progress_update_of(segment: &str, last: &str) -> bool {
+fn is_progress_update_of(segment: &str, next: &str) -> bool {
     let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
-    letters(segment) == letters(last)
+    letters(segment) == letters(next)
+}
+
+/// Levels carried by the `\r`-separated segments of a line, for lines that
+/// still hold more than one segment after `collapse_inline_cr`.
+fn inline_cr_segment_levels(line: &str, levels: &LevelClassifier) -> Vec<LogLevel> {
+    let body = line.trim_end_matches('\r');
+    if !body.contains('\r') {
+        return Vec::new();
+    }
+    body.split('\r')
+        .map(|segment| levels.classify_with_confidence(segment).0)
+        .collect()
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -1448,9 +1474,8 @@ impl LogCompressor {
         ccr_source: &str,
     ) -> (LogCompressionResult, LogCompressorStats) {
         let mut stats = LogCompressorStats::default();
-        // Collapse terminal progress-bar carriage-return overwrites (`foo 10%\rfoo 100%`)
-        // to their final visible segment (plus earlier diagnostic segments) while
-        // preserving CRLF (`\r\n`) endings intact.
+        // Drop terminal progress-bar redraws (`foo 10%\rfoo 100%` keeps `foo 100%`)
+        // in place: no line is added or removed, and CRLF (`\r\n`) endings stay.
         let cleaned_owned: String;
         let effective_content: &str = if has_inline_cr(content) {
             cleaned_owned = collapse_inline_cr(content, &self.levels);
@@ -1704,7 +1729,9 @@ impl LogCompressor {
                 selected.insert(line);
             }
         }
-        for line in self.select_with_first_last(&fails, self.config.max_errors) {
+        let picked_fails = self.select_with_first_last(&fails, self.config.max_errors);
+        let mut spare_fails = self.config.max_errors.saturating_sub(picked_fails.len());
+        for line in picked_fails {
             selected.insert(line);
         }
 
@@ -1715,8 +1742,31 @@ impl LogCompressor {
         } else {
             warnings
         };
+        let mut spare_warnings = self.config.max_warnings.saturating_sub(warnings.len());
         for line in warnings.into_iter().take(self.config.max_warnings) {
             selected.insert(line);
+        }
+
+        // A line ranks by its highest level, but a lower-level `\r` segment on
+        // it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
+        // spare quota, so it never displaces a line kept by its own level.
+        for line in log_lines {
+            if spare_fails == 0 && spare_warnings == 0 {
+                break;
+            }
+            for level in inline_cr_segment_levels(&line.content, &self.levels) {
+                let spare = match level {
+                    LogLevel::Fail if line.level == LogLevel::Error => &mut spare_fails,
+                    LogLevel::Warn if matches!(line.level, LogLevel::Error | LogLevel::Fail) => {
+                        &mut spare_warnings
+                    }
+                    _ => continue,
+                };
+                if *spare > 0 && !selected.contains(line) {
+                    *spare -= 1;
+                    selected.insert(line.clone());
+                }
+            }
         }
 
         let mut collapsed_frame_indices: BTreeSet<usize> = BTreeSet::new();
@@ -3551,6 +3601,129 @@ mod tests {
             "{}",
             res.compressed
         );
+    }
+
+    /// `\r`-joined lines in a 200-line INFO log (default settings, CCR off):
+    /// `(line, segments that must survive, redraw frames that must not)`.
+    /// The PR target keeps the whole physical line whenever it keeps the line,
+    /// so every non-redraw segment must survive here too; only progress frames
+    /// overwritten by the next frame of the same line may go.
+    const INLINE_CR_CASES: &[(&str, &[&str], &[&str])] = &[
+        // Diagnostic first.
+        (
+            "ERROR: download aborted\rDownloading 10%\rDownloading 20%\rDownloading 40%",
+            &["ERROR: download aborted", "Downloading 40%"],
+            &["Downloading 10%", "Downloading 20%"],
+        ),
+        // Diagnostic in the middle of two redraw runs.
+        (
+            "Downloading 10%\rDownloading 20%\rERROR: checksum mismatch\rDownloading 30%\rDownloading 90%",
+            &["Downloading 20%", "ERROR: checksum mismatch", "Downloading 90%"],
+            &["Downloading 10%", "Downloading 30%"],
+        ),
+        // Redraw run ending in an unlabeled cause after an error.
+        (
+            "ERROR: download aborted\rDownloading 10%\rDownloading 20%\rDownloading 30%\rDownloading 40%\rpermission denied: /cache/archive",
+            &["ERROR: download aborted", "Downloading 40%", "permission denied: /cache/archive"],
+            &["Downloading 10%", "Downloading 20%", "Downloading 30%"],
+        ),
+        // Unlabeled cause last, no labeled diagnostic anywhere.
+        (
+            "Downloading 10%\rDownloading 50%\rpermission denied: /cache/archive",
+            &["Downloading 50%", "permission denied: /cache/archive"],
+            &["Downloading 10%"],
+        ),
+        // Several diagnostics of mixed severity.
+        (
+            "WARN: slow mirror\rDownloading 10%\rDownloading 20%\rERROR: download aborted\rFAILED: fetch step",
+            &["WARN: slow mirror", "Downloading 20%", "ERROR: download aborted", "FAILED: fetch step"],
+            &["Downloading 10%"],
+        ),
+        // Only redraws.
+        (
+            "Downloading 10%\rDownloading 50%\rDownloading 100%",
+            &["Downloading 100%"],
+            &["Downloading 10%", "Downloading 50%"],
+        ),
+        // Redraws with trailing text are not redraws of each other.
+        (
+            "Downloading 10%\rDownloading 100% done\rcleanup: removed temp files",
+            &["Downloading 10%", "Downloading 100% done", "cleanup: removed temp files"],
+            &[],
+        ),
+        // CRLF terminator and a blank segment.
+        (
+            "ERROR: download aborted\r \rDownloading 10%\rDownloading 40%\r",
+            &["ERROR: download aborted", "Downloading 40%\r"],
+            &["Downloading 10%"],
+        ),
+        // Labeled frames are never treated as redraws.
+        (
+            "WARN: retry 1 of 3\rWARN: retry 2 of 3\rERROR: giving up",
+            &["WARN: retry 1 of 3", "WARN: retry 2 of 3", "ERROR: giving up"],
+            &[],
+        ),
+    ];
+
+    #[test]
+    fn inline_cr_keeps_every_segment_except_progress_redraws() {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        for (line, keep, drop) in INLINE_CR_CASES {
+            let input = routine_log_with(&[(100, line.to_string())], 200);
+            let (res, _) = compressor.compress(&input, 1.0);
+            let out = &res.compressed;
+            assert_eq!(res.original_line_count, 200, "{line:?}");
+            for segment in *keep {
+                assert!(out.contains(segment), "{line:?} lost {segment:?}:\n{out}");
+            }
+            for frame in *drop {
+                assert!(
+                    !out.contains(&format!("{frame}\r")),
+                    "{line:?} kept {frame:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_count_error_with_prose_warning_uses_spare_error_quota() {
+        let warnings = [
+            "WARN cache miss",
+            "WARN slow mirror",
+            "WARN retrying upload",
+            "WARN disk nearly full",
+            "WARN deprecated flag used",
+        ];
+        let mut special: Vec<(usize, String)> = warnings
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (10 + 20 * i, w.to_string()))
+            .collect();
+        let error = "0 ERROR: disk exceeded its warning threshold";
+        special.push((160, error.to_string()));
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let (res, _) = compressor.compress(&routine_log_with(&special, 220), 1.0);
+        assert!(res.compressed.contains(error), "{}", res.compressed);
+    }
+
+    #[test]
+    fn short_log_with_inline_cr_returned_verbatim() {
+        let mut lines: Vec<String> = (0..48).map(|i| format!("INFO request {i} ok")).collect();
+        lines.push("WARN: slow response\rDownloading 100%".into());
+        let input = lines.join("\n");
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let (res, _) = compressor.compress(&input, 1.0);
+        assert_eq!(res.compressed, input);
+        assert_eq!(res.original_line_count, 49);
     }
 
     #[test]
