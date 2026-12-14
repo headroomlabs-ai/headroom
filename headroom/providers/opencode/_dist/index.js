@@ -19795,6 +19795,7 @@ var BASE_URL_HEADER = "x-headroom-base-url";
 var ORIGINAL_PATH_HEADER = "x-headroom-original-path";
 var PROJECT_HEADER = "x-headroom-project";
 var SESSION_TOKEN_HEADER = "x-headroom-session-token";
+var MODEL_CONTEXT_HEADER = "x-headroom-model-context";
 function projectHeaderValue(project) {
   return encodeURIComponent(project);
 }
@@ -20480,6 +20481,7 @@ function routeModelsThroughProxy(models, proxyUrl, project, excludeHosts, sessio
     if (!modelBaseRoutesThroughProxy(baseURL, proxyUrl, excludeHosts)) continue;
     if (suffix === "/messages" && !anthropicBaseKeepsPath(baseURL)) continue;
     const upstream = new URL(baseURL);
+    const contextWindow = modelInputBudget(model.limit);
     models.update(providerID, modelID, (draft) => {
       draft.settings = { ...draft.settings, baseURL: `${proxyUrl}/v1` };
       draft.headers = {
@@ -20487,10 +20489,21 @@ function routeModelsThroughProxy(models, proxyUrl, project, excludeHosts, sessio
         [BASE_URL_HEADER]: upstream.origin,
         [ORIGINAL_PATH_HEADER]: `${trimTrailingSlashes(upstream.pathname)}${suffix}`,
         [PROJECT_HEADER]: projectHeaderValue(project),
-        ...sessionToken ? { [SESSION_TOKEN_HEADER]: sessionToken } : {}
+        ...sessionToken ? { [SESSION_TOKEN_HEADER]: sessionToken } : {},
+        ...contextWindow ? { [MODEL_CONTEXT_HEADER]: contextWindow } : {}
       };
     });
   }
+}
+function modelInputBudget(limit) {
+  if (!limit || typeof limit !== "object") return void 0;
+  const { input: input2, context } = limit;
+  for (const value of [input2, context]) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
+      return String(value);
+    }
+  }
+  return void 0;
 }
 function modelBaseUrls(models) {
   const urls = /* @__PURE__ */ new Set();

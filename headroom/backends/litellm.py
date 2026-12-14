@@ -675,10 +675,13 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     details = getattr(litellm_usage, "prompt_tokens_details", None)
     if details is not None:
         cache_read = cache_read or int(getattr(details, "cached_tokens", 0) or 0)
-        cache_write = cache_write or int(getattr(details, "cache_creation_tokens", 0) or 0)
-        # OpenAI-compatible providers (e.g. OpenRouter) name the same subset of
-        # prompt_tokens ``cache_write_tokens``.
-        cache_write = cache_write or int(getattr(details, "cache_write_tokens", 0) or 0)
+        # LiteLLM's canonical OpenAI-dialect write field is cache_write_tokens;
+        # cache_creation_tokens is its older alias.
+        cache_write = cache_write or int(
+            getattr(details, "cache_write_tokens", 0)
+            or getattr(details, "cache_creation_tokens", 0)
+            or 0
+        )
     prompt_tokens = int(getattr(litellm_usage, "prompt_tokens", 0) or 0)
     usage: dict[str, Any] = {
         "input_tokens": max(prompt_tokens - cache_read - cache_write, 0),
@@ -766,6 +769,22 @@ def _anthropic_image_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
     else:
         return None
     return {"type": "image_url", "image_url": {"url": url}}
+
+
+# Tier value only Anthropic accepts. OpenAI 400s on it ("Invalid value:
+# 'standard_only'", param service_tier); unset is each vendor's default.
+_ANTHROPIC_ONLY_SERVICE_TIER = "standard_only"
+
+
+def _forwards_service_tier(body: dict[str, Any], litellm_model: str) -> bool:
+    """Whether the body's ``service_tier`` may go to ``litellm_model``."""
+    if "service_tier" not in body:
+        return False
+    # Compare with ==, not a set lookup: an invalid non-string value (e.g. a
+    # list) must reach the upstream and get its 400, not raise TypeError here.
+    return body["service_tier"] != _ANTHROPIC_ONLY_SERVICE_TIER or (
+        _is_anthropic_family_model(litellm_model)
+    )
 
 
 def _is_anthropic_family_model(litellm_model: str) -> bool:
@@ -857,6 +876,30 @@ def _extract_thinking_content_blocks(message: Any) -> list[dict[str, Any]]:
                     }
                 )
     return out
+
+
+def _is_tool_arguments_replay(sent: str, replayed: str, piece: str) -> bool:
+    """True when ``piece`` re-sends tool arguments this block already carried.
+
+    LiteLLM fakes the stream for a model missing from its cost map (no
+    native-streaming flag, e.g. ``gpt-6.1-terra`` under 1.101's packaged map),
+    and before 1.112 its synthetic ``response.output_item.added`` carries the
+    finished arguments while the argument deltas replay them: the tool call's
+    opening chunk holds the whole JSON and the next chunks repeat it, so the
+    client reassembled ``{...}{...}``. Arguments never grow once they form a
+    complete JSON value, so a piece continuing a replay of ``sent`` is dropped.
+    """
+    if not sent.startswith(replayed + piece):
+        return False
+    if replayed:  # ``sent`` was checked complete when the replay began
+        return True
+    if not sent.rstrip().endswith("}"):
+        return False
+    try:
+        json.loads(sent)
+    except json.JSONDecodeError:
+        return False
+    return True
 
 
 def _reasoning_from_stream_delta(delta: Any) -> tuple[str, str | None]:
@@ -1571,8 +1614,9 @@ class LiteLLMBackend(Backend):
                 kwargs["tools"] = [_convert_anthropic_tool(t) for t in tools_in]
             if "tool_choice" in body:
                 kwargs["tool_choice"] = _convert_tool_choice(body["tool_choice"])
-            # Standard provider param — forward it instead of silently dropping.
-            if "service_tier" in body:
+            # Standard provider param — forward it instead of silently dropping,
+            # unless it is a tier only Anthropic knows (see _forwards_service_tier).
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
 
             # System prompt (Anthropic puts it in body, OpenAI in messages)
@@ -1676,7 +1720,7 @@ class LiteLLMBackend(Backend):
                 "stream": True,
             }
 
-            if "service_tier" in body:
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
@@ -1758,6 +1802,10 @@ class LiteLLMBackend(Backend):
             current_block_index = -1
             active_block_type: str | None = None  # "text" or "tool_use"
             tool_block_map: dict[int, int] = {}  # litellm tc.index → SSE block index
+            # Per tc.index: arguments forwarded, and a replay of them being dropped
+            # (see _is_tool_arguments_replay).
+            tool_args_sent: dict[int, str] = {}
+            tool_args_replayed: dict[int, str] = {}
             stop_reason = "end_turn"
             # Populated from the final usage chunk (stream_options.include_usage=True
             # above). The message_start emitted before this loop always carries
@@ -1954,6 +2002,13 @@ class LiteLLMBackend(Backend):
 
                         # Emit argument deltas
                         if tc.function and tc.function.arguments:
+                            piece = tc.function.arguments
+                            sent = tool_args_sent.get(idx, "")
+                            replayed = tool_args_replayed.get(idx, "")
+                            if _is_tool_arguments_replay(sent, replayed, piece):
+                                tool_args_replayed[idx] = replayed + piece
+                                continue
+                            tool_args_sent[idx] = sent + piece
                             block_idx = tool_block_map[idx]
                             yield StreamEvent(
                                 event_type="content_block_delta",

@@ -83,6 +83,8 @@ _PINNED_REVISIONS: dict[str, str] = {
     # exported against this snapshot; a silently updated tokenizer would shift
     # token ids under the shipped weights.
     "answerdotai/ModernBERT-base": "8949b909ec900327062f0ebf497f51aef5e6f0c8",
+    # Torch-path encoder for kompress-v2-large (its config.json names it).
+    "answerdotai/ModernBERT-large": "45bb4654a4d5aaff24dd11d4781fa46d39bf8c13",
     "chopratejas/technique-router-onnx": "27b0b4bfa510a1cff66d888072c0b807082721a8",
     "chopratejas/siglip-image-encoder-onnx": "d0a9fbd66d4bd8c761bff592d44831f7c2ae184e",
     # Third-party repo — pinning matters most here.
