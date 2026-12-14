@@ -6,6 +6,7 @@ effective-value resolution order, and secret masking in the schema/GET views.
 """
 
 import json
+import logging
 import os
 from dataclasses import replace
 
@@ -444,6 +445,37 @@ class TestUpstreamGuardKnobs:
                 settings_store.save({"allowed_base_urls": bad})
             assert "allowed_base_urls" in excinfo.value.field_errors, bad
         assert settings_store.load() == {}
+
+    def test_rejected_allowlist_keeps_the_last_valid_one(self, workspace):
+        settings_store.save({"allowed_base_urls": "https://gateway.example.org:8443"})
+        with pytest.raises(settings_store.SettingsValidationError):
+            settings_store.save({"allowed_base_urls": "https://gateway.example.org:844x"})
+        assert settings_store.load()["allowed_base_urls"] == "https://gateway.example.org:8443"
+
+    def test_allowlist_errors_do_not_echo_the_entry(self, workspace):
+        # The message reaches the 422 body, the dashboard, and the warning the
+        # loader logs for a value dropped on startup, so a credential-bearing
+        # entry must be reported by position alone.
+        with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+            settings_store.save(
+                {
+                    "allowed_base_urls": "https://gw.example.org, https://user:s3kr3t@gw.example.org:844x"
+                }
+            )
+        message = excinfo.value.field_errors["allowed_base_urls"]
+        assert "s3kr3t" not in message and "user:" not in message
+        assert message.startswith("entry 2: ")
+
+    def test_invalid_stored_allowlist_dropped_on_load_without_echoing_it(self, workspace, caplog):
+        # A hand-edited or older settings.json can still carry an entry that no
+        # longer parses; the loader drops it and logs why, without the entry.
+        settings_store.paths.ensure_workspace_dir()
+        settings_store.paths.settings_path().write_text(
+            '{"allowed_base_urls": "https://user:s3kr3t@gw.example.org:844x"}', encoding="utf-8"
+        )
+        with caplog.at_level(logging.WARNING):
+            assert settings_store.load() == {}
+        assert "s3kr3t" not in caplog.text
 
     def test_allowlist_accepts_hosts_and_origins(self, workspace):
         settings_store.save({"allowed_base_urls": " api.freepi.ai , https://gw.example.com:8443 "})

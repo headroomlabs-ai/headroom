@@ -178,7 +178,10 @@
                 fields: [],
                 groups: [],
                 values: {},
-                storedValues: {},
+                // What the form showed when it loaded. Edits are diffed against
+                // this, never against the running value: a saved setting is not
+                // in effect until the restart, so the two differ in between.
+                baselines: {},
                 manifestManaged: false,  // true on supervised installs (locks manifest fields)
                 fieldErrors: {},
                 banner: '',
@@ -189,29 +192,49 @@
                 activeTab: 'basic',  // 'basic' (Settings tab) | 'advanced'
                 clearedKeys: {},  // secret fields explicitly cleared this session (send null on save)
 
+                applySchema(schema) {
+                    this.fields = schema.fields || [];
+                    this.groups = schema.groups || [];
+                    for (const f of this.fields) {
+                        // Show the stored value when there is one: it is what the next
+                        // restart will apply, and the effective value can still be the
+                        // pre-save one. Either way the baseline is what is displayed, so
+                        // an untouched field is never posted back.
+                        const effective = schema.values ? schema.values[f.key] : f.value;
+                        const shown = this.isEmptyValue(f.stored) ? effective : f.stored;
+                        this.values[f.key] = shown;
+                        this.baselines[f.key] = shown;
+                    }
+                    // The server tells us whether this is a supervised install
+                    // (docker/service); there manifest-managed knobs are baked
+                    // into the install manifest and cannot be changed via the GUI.
+                    this.manifestManaged = !!schema.supervised;
+                },
+
+                async fetchSchema() {
+                    const res = await fetch('/settings/schema', { cache: 'no-store' });
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    return res.json();
+                },
+
                 async init() {
                     try {
-                        const res = await fetch('/settings/schema');
-                        if (!res.ok) throw new Error('HTTP ' + res.status);
-                        const schema = await res.json();
-                        this.fields = schema.fields || [];
-                        this.groups = schema.groups || [];
-                        // Seed the editable model from the stored value when there is
-                        // one. The effective value can still be the pre-save value until
-                        // the restart that applies it, and posting it back would silently
-                        // revert the pending edit when the operator saves something else.
-                        for (const f of this.fields) {
-                            const effective = schema.values ? schema.values[f.key] : f.value;
-                            this.values[f.key] = this.isEmptyValue(f.stored) ? effective : f.stored;
-                            this.storedValues[f.key] = f.stored;
-                        }
-                        // The server tells us whether this is a supervised install
-                        // (docker/service); there manifest-managed knobs are baked
-                        // into the install manifest and cannot be changed via the GUI.
-                        this.manifestManaged = !!schema.supervised;
+                        this.applySchema(await this.fetchSchema());
                         this.loaded = true;
                     } catch (e) {
                         this.loadError = 'Failed to load settings: ' + e.message;
+                    }
+                },
+
+                async rebaseline() {
+                    // After a successful save the saved value *is* the baseline. Without
+                    // this, clearing a field that was saved in the same visit sends
+                    // nothing (the form still believes the old value is on disk), so the
+                    // key survives and the restart applies it.
+                    try {
+                        this.applySchema(await this.fetchSchema());
+                    } catch (e) {
+                        // The save already succeeded; the banner stays the answer.
                     }
                 },
 
@@ -235,10 +258,9 @@
                         if (this.isLocked(f)) continue;
                         if (this.clearedKeys[f.key]) { out[f.key] = null; continue; }
                         let v = this.values[f.key];
-                        const stored = this.storedValues[f.key];
-                        const baseline = this.isEmptyValue(stored) ? f.default : stored;
+                        const baseline = this.baselines[f.key];
                         if (this.isEmptyValue(v)) {
-                            if (!this.isEmptyValue(stored)) out[f.key] = null;
+                            if (!this.isEmptyValue(baseline)) out[f.key] = null;
                             continue;
                         }
                         if (this.normalizedComparable(v) === this.normalizedComparable(baseline)) continue;
@@ -262,6 +284,7 @@
                             this.banner = changed.length ? ('Restart required to apply: ' + changed.join(', ')) : 'Saved — no changes to apply.';
                             this.applyMode = ''; this.applyCommand = '';
                             this.clearedKeys = {};
+                            await this.rebaseline();
                         } else if (res.status === 422) {
                             this.fieldErrors = data.field_errors || {};
                             this.status = 'Fix the highlighted fields.';

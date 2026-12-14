@@ -994,10 +994,13 @@ def _coerce(field: SettingField, value: Any) -> Any:
         tokens = value if isinstance(value, list | tuple) else str(value).split(",")
         entries = [str(token).strip() for token in tokens]
         entries = [entry for entry in entries if entry]
-        for entry in entries:
+        for position, entry in enumerate(entries, start=1):
             problem = host_list_entry_problem(entry)
             if problem is not None:
-                raise ValueError(f"{entry!r}: {problem}")
+                # Identify by position, never by content: an entry may carry
+                # credentials, and this message reaches the dashboard, the 422
+                # body, and the log line that records a value dropped on load.
+                raise ValueError(f"entry {position}: {problem}")
         return ",".join(entries) if entries else None
     if field.type == "header-map":
         if isinstance(value, dict):
