@@ -881,6 +881,49 @@ def test_destination_published_during_startup_is_not_overwritten(
     assert _signature(3).structure_hash in reconciled  # the migrated pattern survived
 
 
+def test_foreign_store_published_mid_save_blocks_the_write(tmp_path, caplog, monkeypatch) -> None:
+    """A foreign store claimed between the ownership probes is still preserved.
+
+    The first probe during save observes the destination absent; a store
+    stamped for a different configured path is published before the second
+    probe. That probe sees it, and the save must refuse rather than serialize
+    over another proxy's history.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    _record(other, 5)
+    other.save()
+    claimed = second.read_bytes()
+    second.unlink()
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    assert not second.exists()
+
+    real_present = fs_backend_module._store_present
+    armed = {"save": False, "published": False}
+
+    def present_then_claim(path: Path) -> bool:
+        found = real_present(path)
+        if armed["save"] and not armed["published"] and path == second:
+            armed["published"] = True
+            second.write_bytes(claimed)  # a different configured path's store
+        return found
+
+    monkeypatch.setattr(fs_backend_module, "_store_present", present_then_claim)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(toin, 9)
+        armed["save"] = True
+        toin.save()
+
+    assert second.read_bytes() == claimed
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
+
+
 def test_publication_after_both_ownership_checks_is_refused(tmp_path, caplog, monkeypatch) -> None:
     """The first publish must not replace a store claimed mid-serialization.
 
