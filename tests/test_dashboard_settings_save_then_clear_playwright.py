@@ -60,7 +60,8 @@ class _Store:
         self.allowed = allowed
         self.running_timeout = running_timeout  # what the proxy still runs
         self.timeout = None  # what is stored (None: a pending clear)
-        self.posts: list[dict] = []
+        self.posts: list[dict] = []  # bodies posted to /settings (Save)
+        self.apply_posts: list[dict] = []  # bodies posted to /settings/apply
 
     def schema(self) -> dict:
         fields = [
@@ -92,9 +93,9 @@ class _Store:
             "supervised": False,
         }
 
-    def apply(self, body: dict) -> list[str]:
+    def apply(self, body: dict, *, via_apply_endpoint: bool = False) -> list[str]:
         values = (body or {}).get("values") or {}
-        self.posts.append(values)
+        (self.apply_posts if via_apply_endpoint else self.posts).append(values)
         changed = []
         for key, value in values.items():
             setattr(
@@ -121,6 +122,16 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
                 status=200, content_type="application/json", body=json.dumps(store.schema())
             )
             return
+        if path == "/settings/apply":
+            # A supervised (docker) install: the apply persists, then hands back a
+            # host command to run. The form must treat what it wrote as the baseline.
+            store.apply(json.loads(route.request.post_data or "{}"), via_apply_endpoint=True)
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"mode": "docker", "command": "headroom install restart"}),
+            )
+            return
         if path == "/settings":
             changed = store.apply(json.loads(route.request.post_data or "{}"))
             route.fulfill(
@@ -140,6 +151,19 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
 
 def _input_for(page: Page, label: str):  # type: ignore[no-untyped-def,valid-type]
     return page.locator("label", has_text=label).locator("input")
+
+
+def _wait_idle(page: Page, count: int, expected: int) -> None:  # type: ignore[valid-type]
+    for _ in range(200):
+        if count >= expected and not page.evaluate("() => Alpine.$data(document.body).busy"):
+            break
+        page.wait_for_timeout(50)
+
+
+def _apply(page: Page, store: _Store, expected: int) -> None:  # type: ignore[valid-type]
+    page.get_by_role("button", name="Apply & Restart").click()
+    _wait_idle(page, len(store.apply_posts), expected)
+    assert len(store.apply_posts) >= expected, store.apply_posts
 
 
 def _save(page: Page, store: _Store, expected_posts: int) -> None:  # type: ignore[valid-type]
@@ -205,5 +229,44 @@ def test_re_entering_the_cleared_value_restores_it() -> None:
         _input_for(page, "Timeout Seconds").fill("8")
         _save(page, store, 1)
         assert store.posts[0] == {"upstream_resolve_timeout_s": 8}
+        assert store.timeout == 8
+        browser.close()
+
+
+def test_apply_then_clear_before_the_host_command_sends_a_null() -> None:
+    # Docker install: Apply & Restart writes the file and hands back a command to
+    # run later. Clearing the field before running it must still reach disk.
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        _input_for(page, "Allowed Base Urls").fill("https://gateway.example.org")
+        _apply(page, store, 1)
+        assert store.apply_posts[0] == {"allowed_base_urls": "https://gateway.example.org"}
+        assert store.allowed == "https://gateway.example.org"
+
+        _input_for(page, "Allowed Base Urls").fill("")
+        _save(page, store, 1)
+        assert store.posts[0] == {"allowed_base_urls": None}
+        assert store.allowed is None
+        browser.close()
+
+
+def test_restoring_the_running_value_after_a_clear_persists_it() -> None:
+    # Pending clear on a startup-seeded 8s timeout. Changing it to 5 and back to
+    # 8 must persist, even though 8 is what the process still runs.
+    store = _Store(running_timeout=8.0)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        expect(_input_for(page, "Timeout Seconds")).to_have_value("")
+        _input_for(page, "Timeout Seconds").fill("5")
+        _input_for(page, "Timeout Seconds").fill("8")
+        _apply(page, store, 1)
+        assert store.apply_posts[0] == {"upstream_resolve_timeout_s": 8}
         assert store.timeout == 8
         browser.close()

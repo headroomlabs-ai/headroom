@@ -321,11 +321,17 @@
                         if (res.status === 400) {
                             this.status = data.error || 'Bad request'; return;
                         }
+                        // The apply persisted these values before it answered (or is
+                        // restarting on them), so they are the new baseline. Without
+                        // this, clearing a field afterwards diffs against the pre-apply
+                        // value, posts `{}`, and the key stays on disk.
+                        if (!(data.restarted && data.mode === 'service')) await this.rebaseline();
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {
                             this.banner = 'Restarting…';
                             this.status = 'Waiting for the proxy to come back…';
                             await this.pollHealth();
+                            await this.rebaseline();
                         } else if (data.mode === 'docker') {
                             this.applyCommand = data.command || '';
                             this.banner = 'Saved. To apply, run the command on the host:';
