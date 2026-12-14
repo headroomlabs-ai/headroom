@@ -881,6 +881,56 @@ def test_destination_published_during_startup_is_not_overwritten(
     assert _signature(3).structure_hash in reconciled  # the migrated pattern survived
 
 
+def test_publication_after_both_ownership_checks_is_refused(tmp_path, caplog, monkeypatch) -> None:
+    """The first publish must not replace a store claimed mid-serialization.
+
+    The ownership checks pass while the destination is absent. A second
+    backend configured explicitly at ``toin.v3.json`` claims the path while the
+    first is still serializing to its temporary file. Publishing by rename
+    would erase those bytes, so the first save refuses and a restart
+    reconciles both histories.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    _record(other, 5)
+    other.save()
+    claimed = second.read_bytes()
+    second.unlink()
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    assert not second.exists()
+
+    real_mkstemp = fs_backend_module.tempfile.mkstemp
+    published: list[bool] = []
+
+    def mkstemp_then_claim(*args, **kwargs):
+        created = real_mkstemp(*args, **kwargs)
+        if not published:
+            published.append(True)
+            second.write_bytes(claimed)  # the second backend's own save
+        return created
+
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", mkstemp_then_claim)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(toin, 9)
+        toin.save()
+
+    assert second.read_bytes() == claimed
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    reconciled = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    # The claimed store belongs to another configured path, so this process
+    # keeps reading its own legacy history and leaves that file untouched.
+    assert _signature(5).structure_hash not in reconciled
+    assert second.read_bytes() == claimed
+
+
 def test_transient_read_error_at_startup_still_allows_the_next_save(tmp_path) -> None:
     """One failed ownership probe must not guard the store for the whole process.
 

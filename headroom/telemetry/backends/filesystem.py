@@ -534,6 +534,48 @@ class FileSystemTOINBackend:
                 return hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
         return hashlib.sha256(str(self._owner).encode("utf-8", "surrogatepass")).hexdigest()
 
+    def _publish(self, tmp_path: str) -> None:
+        """Publish the serialized store at the write target without clobbering a claim.
+
+        The ownership checks ran before serialization, so a store another
+        instance publishes in the meantime would be erased by ``os.replace``,
+        which always overwrites. A destination this process never read is
+        published by hard link instead: the kernel fails with
+        ``FileExistsError`` rather than replacing whatever appeared, making the
+        first publication atomic against another backend claiming the path.
+        A destination this process read or wrote is replaced as before, as is a
+        malformed one (it holds no readable history) and the unversioned layout
+        (no other configured path can claim that file).
+        """
+        if self._pre_upgrade_path is None or self._destination_read:
+            Path(tmp_path).replace(self._path)
+            return
+        state = self._destination_state()
+        if state in ("ours", "foreign", "unreadable"):
+            raise ValueError(
+                f"TOIN store {self._path} was published after this process started; "
+                "refusing to overwrite history this process never loaded"
+            )
+        if state == "malformed":
+            Path(tmp_path).replace(self._path)
+            return
+        try:
+            os.link(tmp_path, self._path)
+        except FileExistsError:
+            raise ValueError(
+                f"TOIN store {self._path} was published after this process started; "
+                "refusing to overwrite history this process never loaded"
+            ) from None
+        except OSError:
+            # A filesystem without hard links cannot make the publish atomic;
+            # the ownership checks above remain the only guard.
+            Path(tmp_path).replace(self._path)
+            return
+        try:
+            Path(tmp_path).unlink()
+        except OSError:
+            pass
+
     def _refuse_foreign_store(self) -> None:
         """Refuse to overwrite a store a different configured path owns.
 
@@ -593,7 +635,9 @@ class FileSystemTOINBackend:
         # The guard mirrors the store this load actually read: reading the owned
         # destination reconciles its history, so no write guard is needed.
         self._destination_unread = destination_state == "unreadable"
-        self._destination_read = destination_state == "ours"
+        # Only the versioned layout has a destination another configured path
+        # can claim; elsewhere this process always owns the file.
+        self._destination_read = self._pre_upgrade_path is None or destination_state == "ours"
         read_path = self._read_path(destination_state)
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
@@ -691,7 +735,7 @@ class FileSystemTOINBackend:
                         f"Serialized TOIN data exceeds the configured size limit "
                         f"({self._max_load_bytes} bytes)"
                     )
-                Path(tmp_path).replace(self._path)
+                self._publish(tmp_path)
                 # The destination now holds this process's own store.
                 self._destination_read = True
             except Exception:
