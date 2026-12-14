@@ -6,6 +6,8 @@ described. The path from a request on the wire is in test_turn_telemetry.py.
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from headroom.telemetry import turns as T
@@ -825,3 +827,102 @@ def test_a_long_stream_completing_last_keeps_a_branch_no_newer_turn_extended():
     _fold(10_420.0, history=(11, 99, 55, 66), **same)(stats)
 
     assert stats.cold[rewritten] == before, "C continues the sibling's history"
+
+
+@pytest.mark.parametrize("a_completes", [10_120.0, 10_240.0])
+def test_a_late_completion_does_not_remove_a_newer_shorter_history(a_completes):
+    """A sends (11, 22, 33, 44) at refresh 10110; B sends (11, 22) at refresh
+    10210. B is newer, so whether A completes before or after B, C continuing
+    B's history at 10260 is not a rewrite, and its miss within the TTL is
+    early."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1, "assistant_index": 0}
+    a = _fold(
+        a_completes,
+        {"total_latency_ms": (a_completes - 10_100.0) * 1000, "ttfb_ms": 10_000.0},
+        history=(11, 22, 33, 44),
+        **same,
+    )
+    b = _fold(
+        10_220.0, {"total_latency_ms": 20_000.0, "ttfb_ms": 10_000.0}, history=(11, 22), **same
+    )
+    # Folded in completion order.
+    stats = _sequence(*([a, b] if a_completes < 10_220.0 else [b, a]))
+    rewritten = T.COLD_EVENTS.index("history_rewritten")
+    before = (stats.cold[rewritten], sum(stats.gap_ratio[2]))
+    _fold(10_260.0, history=(11, 22, 55, 66), **same)(stats)
+
+    assert stats.cold[rewritten] == before[0], "C continues B's history"
+    assert sum(stats.gap_ratio[2]) == before[1] + 1, "so its miss is an early eviction"
+
+
+# Turns as (refresh time, history, assistant index), then the next turn's
+# histories with whether each is a rewrite. Only refresh times may decide.
+_HISTORY_SCENARIOS = {
+    "a newer turn extended the older": (
+        [(10_010.0, (11, 22), 0), (10_310.0, (11, 22, 33, 44), 0)],
+        {(11, 22, 55, 66): True, (11, 22, 33, 44, 55): False},
+    ),
+    "only an older turn extended a branch": (
+        [(10_010.0, (11, 22, 33, 44), 0), (10_110.0, (11, 22), 0), (10_210.0, (11, 99, 77, 88), 0)],
+        {(11, 22, 55, 66): False, (11, 99, 77, 88, 1): False, (11, 99, 55): True},
+    ),
+    "a newer turn is shorter than the older": (
+        [(10_110.0, (11, 22, 33, 44), 0), (10_210.0, (11, 22), 0)],
+        {(11, 22, 55, 66): False, (11, 22, 33, 44, 55): False, (11, 55): True},
+    ),
+    "siblings share the key": (
+        [(10_010.0, (11, 99), 0), (10_310.0, (11, 22, 33, 44), 0)],
+        {(11, 99, 55, 66): False, (11, 22, 33, 44, 1): False, (11, 22, 1): True},
+    ),
+    "the same history refreshed twice": (
+        [(10_010.0, (11, 22), 0), (10_110.0, (11, 22), 0), (10_210.0, (11, 22, 33), 0)],
+        {(11, 22, 44): True, (11, 22, 33, 1): False},
+    ),
+    "a chain grown by every turn": (
+        [(10_010.0, (11,), None), (10_110.0, (11, 22), 0), (10_210.0, (11, 22, 33, 44), 0)],
+        {(11, 22, 55): True, (11, 22, 33, 44, 55): False},
+    ),
+    "a prefill and the history it began": (
+        [(10_010.0, (11, 22, 33), 0), (10_110.0, (11, 22, 33), 2), (10_210.0, (11, 77), 0)],
+        {(11, 22, 33, 1): False, (11, 22, 44): False, (11, 77, 1): False, (11, 55): True},
+    ),
+    "two turns refreshed at the same time": (
+        [(10_110.0, (11, 22), 0), (10_110.0, (11, 22, 33, 44), 0), (10_210.0, (11, 66), 0)],
+        {(11, 22, 55): True, (11, 22, 33, 44, 1): False, (11, 66, 1): False},
+    ),
+}
+
+
+def _next_turn_after(turns, order, history):
+    """(rewritten, early eviction) of the turn after `turns`, folded in `order`."""
+    same = {"ttl": "5m", "model": "m", "system_digest": 1}
+    last = max(refreshed for refreshed, _, _ in turns)
+    steps = []
+    for position, index in enumerate(order):
+        refreshed, carried, assistant = turns[index]
+        completes = last + 1.0 + position
+        steps.append(
+            _fold(
+                completes,
+                {"total_latency_ms": (completes - refreshed + 1.0) * 1000, "ttfb_ms": 1_000.0},
+                history=carried,
+                assistant_index=assistant,
+                **same,
+            )
+        )
+    stats = _sequence(*steps)
+    rewritten = T.COLD_EVENTS.index("history_rewritten")
+    before = (stats.cold[rewritten], sum(stats.gap_ratio[2]))
+    _fold(last + 50.0, history=history, assistant_index=0, **same)(stats)
+    return (stats.cold[rewritten] - before[0], sum(stats.gap_ratio[2]) - before[1])
+
+
+@pytest.mark.parametrize("scenario", sorted(_HISTORY_SCENARIOS))
+def test_the_next_turn_does_not_depend_on_the_order_turns_completed_in(scenario):
+    """A late completion may add an older branch, but never removes or
+    overrides one refreshed after it."""
+    turns, probes = _HISTORY_SCENARIOS[scenario]
+    for history, is_rewrite in probes.items():
+        expected = (1, 0) if is_rewrite else (0, 1)
+        for order in itertools.permutations(range(len(turns))):
+            assert _next_turn_after(turns, order, history) == expected, (history, order)
