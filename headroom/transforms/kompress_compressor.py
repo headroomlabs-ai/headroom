@@ -18,6 +18,7 @@ import contextlib
 import gc
 import hashlib
 import itertools
+import json
 import logging
 import os
 import re
@@ -1110,6 +1111,63 @@ def _load_plain_state_dict(model: Any, weights_path: str, model_id: str) -> None
         )
 
 
+# Encoders a Kompress checkpoint may name in ``base_model_name``. Each is pinned
+# in ``_PINNED_REVISIONS``; anything else in checkpoint metadata is refused.
+_KOMPRESS_ENCODERS = frozenset({_MODERNBERT_TOKENIZER_REPO, "answerdotai/ModernBERT-large"})
+
+
+def _weights_cached(model_id: str) -> bool:
+    for filename in ("merged.pt", "model.safetensors"):
+        try:
+            _hf_artifact(model_id, filename, allow_network=False)
+            return True
+        except _NOT_CACHED_ERRORS:
+            continue
+    return False
+
+
+def _encoder_name(model_id: str, *, allow_download: bool) -> str:
+    """The ModernBERT encoder a Kompress repo was fine-tuned from.
+
+    Read from the repo's ``config.json`` (``base_model_name``), so
+    ``kompress-v2-large`` gets ModernBERT-large: building the base-size encoder
+    and loading large's 1024-wide weights into it fails. When the config is
+    unavailable (absent from the repo, not cached on a cache-only load, refused
+    under ``HEADROOM_OFFLINE``, or unfetchable while the weights are already
+    cached, e.g. a private repo answering 401) or lacks the field,
+    ModernBERT-base is used, as before; a large checkpoint then fails its
+    state-dict check loudly. A name outside ``_KOMPRESS_ENCODERS`` is refused.
+    """
+    try:
+        config_path = _hf_artifact(model_id, "config.json", allow_network=allow_download)
+    except KompressModelNotCached:
+        return _MODERNBERT_TOKENIZER_REPO
+    except _NOT_CACHED_ERRORS as exc:
+        if (
+            allow_download
+            and not isinstance(exc, EntryNotFoundError)
+            and not _weights_cached(model_id)
+        ):
+            raise
+        logger.info(
+            "Kompress: no encoder config for %s (%s); using %s",
+            model_id,
+            type(exc).__name__,
+            _MODERNBERT_TOKENIZER_REPO,
+        )
+        return _MODERNBERT_TOKENIZER_REPO
+    with open(config_path, encoding="utf-8") as fh:
+        name = json.load(fh).get("base_model_name")
+    if name is None or name == "":
+        return _MODERNBERT_TOKENIZER_REPO
+    if not isinstance(name, str) or name not in _KOMPRESS_ENCODERS:
+        raise RuntimeError(
+            f"{model_id} config.json names encoder {name!r}, which Kompress does not "
+            f"support; expected one of {sorted(_KOMPRESS_ENCODERS)}."
+        )
+    return name
+
+
 def _load_pytorch_weights(model: Any, model_id: str, *, allow_download: bool) -> None:
     """Load PyTorch weights into ``model``, preferring the merged v2 checkpoint.
 
@@ -1172,12 +1230,13 @@ def _load_kompress_pytorch(
         logger.info("Downloading Kompress PyTorch model from %s ...", model_id)
 
         HeadroomCompressorModel = _get_model_class()
+        encoder = _encoder_name(model_id, allow_download=allow_download)
         try:
-            model = HeadroomCompressorModel(allow_download=allow_download)
+            model = HeadroomCompressorModel(encoder, allow_download=allow_download)
         except _NOT_CACHED_ERRORS as exc:
             if allow_download:
                 raise
-            raise KompressModelNotCached(_MODERNBERT_TOKENIZER_REPO) from exc
+            raise KompressModelNotCached(encoder) from exc
 
         _load_pytorch_weights(model, model_id, allow_download=allow_download)
 
@@ -1662,13 +1721,41 @@ class KompressResult:
 _payload_encoder: Any = None
 
 
-def payload_tokens(text: str) -> int:
-    """Token count of a complete payload, in one consistent unit.
+def _payload_encoding() -> Any:
+    """The cl100k_base encoder, or None while it cannot load.
+
+    A refused or timed-out vocabulary load is not remembered here: the
+    bounded loader fails fast while it cannot load and returns the vocabulary
+    once it is cached, so the BPE unit comes back without a restart. Only a
+    missing or broken tiktoken disables the encoder for the process.
+    """
+    global _payload_encoder
+    if _payload_encoder is None:
+        try:
+            from headroom.tokenizers.tiktoken_counter import TiktokenLoadError, load_encoding
+
+            try:
+                # The bounded, offline-aware loader: a bare tiktoken.get_encoding
+                # downloads a cold vocab with no timeout, even under HEADROOM_OFFLINE.
+                _payload_encoder = load_encoding("cl100k_base")
+            except TiktokenLoadError:
+                return None
+        except Exception:
+            _payload_encoder = False
+    return _payload_encoder or None
+
+
+def payload_token_counts(*texts: str) -> tuple[int, ...]:
+    """Token counts of complete payloads, all in one unit.
 
     The unit is cl100k_base (tiktoken, a hard dependency), used as a fixed
     estimate. Actual model tokenizers, including those of other OpenAI
     models, can differ. Without an encoder, the fallback compares character
     counts; that heuristic is not a bound on provider token counts.
+
+    The unit is resolved once for all ``texts``, so counts that are compared
+    with each other never mix characters and BPE tokens, even when the
+    vocabulary becomes available between two of them.
 
     The CCR gate measures the whole original and the whole candidate-plus-
     marker with this, never a marker-only cost against a word count: the
@@ -1678,20 +1765,22 @@ def payload_tokens(text: str) -> int:
     of the two complete texts in one unit establishes that the shipped
     payload is smaller.
     """
-    global _payload_encoder
-    if _payload_encoder is None:
+    encoder = _payload_encoding()
+    if encoder is not None:
         try:
-            import tiktoken
-
-            _payload_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            _payload_encoder = False
-    if _payload_encoder:
-        try:
-            return len(_payload_encoder.encode(text, disallowed_special=()))
+            return tuple(len(encoder.encode(text, disallowed_special=())) for text in texts)
         except Exception:
             pass
-    return len(text)
+    return tuple(len(text) for text in texts)
+
+
+def payload_tokens(text: str) -> int:
+    """Token count of one payload, in :func:`payload_token_counts`' unit.
+
+    Two calls can resolve different units; compare counts from a single
+    :func:`payload_token_counts` call instead.
+    """
+    return payload_token_counts(text)[0]
 
 
 def ccr_retrieval_marker(
@@ -2204,7 +2293,7 @@ class KompressCompressor(Transform):
 
             # CCR marker: anything the lossy pass shrank must stay retrievable,
             # and the complete marked payload must be smaller than the
-            # original. Both are measured whole, in one unit (payload_tokens);
+            # original. Both are measured whole, in one unit (payload_token_counts);
             # a candidate that is not is passed through. The accounting then
             # reports that same measurement, so ``tokens_saved`` describes
             # the shipped payload rather than a word count.
@@ -2220,8 +2309,7 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         return self._passthrough(content, n_words)
                     compressed = marked
@@ -2663,8 +2751,7 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         results[text_idx] = self._passthrough(content, n_words)
                         continue
@@ -2755,6 +2842,7 @@ class KompressCompressor(Transform):
             original_tokens=n_words,
             compressed_tokens=n_words,
             compression_ratio=1.0,
+            model_used=self.config.model_id,
         )
 
     def apply(
