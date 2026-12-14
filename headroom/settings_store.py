@@ -838,6 +838,35 @@ SETTINGS: tuple[SettingField, ...] = (
         help="JSON object of extra headers merged into (and overriding) forwarded OpenAI requests.",
         tier="advanced",
     ),
+    SettingField(
+        "HEADROOM_ALLOWED_BASE_URLS",
+        "allowed_base_urls",
+        "Allowed base URL hosts",
+        "Endpoints",
+        "csv-list",
+        default=None,
+        help=(
+            "Comma-separated hosts or URLs admitted for a client-supplied x-headroom-base-url. "
+            "Setting it switches the SSRF guard to allow-only mode, so every host reached this way "
+            "must be listed, and listed destinations skip the resolve-and-pin check."
+        ),
+        tier="advanced",
+    ),
+    SettingField(
+        "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S",
+        "upstream_resolve_timeout_s",
+        "Upstream resolve timeout (s)",
+        "Endpoints",
+        "float",
+        default=None,
+        minimum=0.1,
+        maximum=60.0,
+        help=(
+            "Bound on the DNS lookup that vets a client-supplied x-headroom-base-url. The guard "
+            "fails closed, so a slower lookup rejects the request with 400. Default: 3."
+        ),
+        tier="advanced",
+    ),
 )
 
 _BY_KEY: dict[str, SettingField] = {f.key: f for f in SETTINGS}

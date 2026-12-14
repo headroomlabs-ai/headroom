@@ -395,6 +395,41 @@ class TestSecretMasking:
         assert stored.get("openai_base_url") == "https://custom.openai.example.com/v1"
 
 
+class TestUpstreamGuardKnobs:
+    """The SSRF guard's two operator knobs, reachable from the settings GUI.
+
+    Both are read by ``headroom.proxy.upstream_guard`` straight from the
+    environment, so a stored value only has to reach ``os.environ`` at startup.
+    """
+
+    def test_registry_fields_match_the_guard_env(self):
+        by_key = {f.key: f for f in settings_store.SETTINGS}
+        allowed = by_key["allowed_base_urls"]
+        assert allowed.env == "HEADROOM_ALLOWED_BASE_URLS"
+        assert (allowed.group, allowed.type, allowed.tier) == ("Endpoints", "csv-list", "advanced")
+        timeout = by_key["upstream_resolve_timeout_s"]
+        assert timeout.env == "HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"
+        assert (timeout.group, timeout.type, timeout.tier) == ("Endpoints", "float", "advanced")
+        assert timeout.minimum is not None and timeout.minimum > 0
+
+    def test_saved_values_reach_the_guard_env(self, workspace, monkeypatch):
+        _clear_env(monkeypatch)
+        settings_store.save(
+            {
+                "allowed_base_urls": " api.freepi.ai, https://gw.example.com ",
+                "upstream_resolve_timeout_s": 8,
+            }
+        )
+        settings_store.apply_to_environ(settings_store.load())
+        assert os.environ["HEADROOM_ALLOWED_BASE_URLS"] == "api.freepi.ai,https://gw.example.com"
+        assert os.environ["HEADROOM_UPSTREAM_RESOLVE_TIMEOUT_S"] == "8.0"
+
+    def test_resolve_timeout_out_of_range_rejected(self, workspace):
+        with pytest.raises(settings_store.SettingsValidationError) as excinfo:
+            settings_store.save({"upstream_resolve_timeout_s": 0})
+        assert "upstream_resolve_timeout_s" in excinfo.value.field_errors
+
+
 class TestRegistryDriftAgainstClick:
     """Guards against the registry silently falling behind the real CLI surface.
 

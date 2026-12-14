@@ -112,6 +112,13 @@
                                                :disabled="isLocked(field)"
                                                x-model.number="values[field.key]">
                                     </template>
+                                    <!-- csv-list -->
+                                    <template x-if="field.type === 'csv-list'">
+                                        <input type="text" class="rounded px-2 py-1 text-sm w-56"
+                                               placeholder="comma,separated"
+                                               :disabled="isLocked(field)"
+                                               x-model="values[field.key]">
+                                    </template>
                                     <!-- str / secret / header-map -->
                                     <template x-if="field.type === 'str' || field.type === 'header-map'">
                                         <input :type="field.secret ? 'password' : 'text'"

@@ -116,8 +116,12 @@ class TestEndpointsGroup:
             "openai_base_url",
             "anthropic_extra_headers",
             "openai_extra_headers",
+            "allowed_base_urls",
+            "upstream_resolve_timeout_s",
         ):
             assert key in by_key, f"missing field {key}"
+        assert by_key["allowed_base_urls"]["type"] == "csv-list"
+        assert by_key["upstream_resolve_timeout_s"]["type"] == "float"
         assert by_key["anthropic_extra_headers"]["secret"] is True
         assert by_key["openai_extra_headers"]["secret"] is True
         assert by_key["anthropic_base_url"]["secret"] is False
