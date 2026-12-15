@@ -608,6 +608,13 @@ def _websocket_proxy_for_url(url: str) -> str | None:
         return None
 
 
+_WEBSOCKET_PINNED_STAGGER_SECONDS = 0.25
+
+
+class _WebSocketPinExpired(RuntimeError):
+    """Raised when the upstream guard pin expires before a WebSocket dial."""
+
+
 def _interleave_websocket_addresses(addresses: tuple[str, ...]) -> tuple[str, ...]:
     """Try IPv4 first, then alternate families while preserving per-family order."""
     ipv4 = [address for address in addresses if ":" not in address]
@@ -8617,11 +8624,134 @@ class OpenAIHandlerMixin:
                 provider="openai",
             )
 
-            for ws_attempt in range(ws_connect_attempts):
-                attempt_kwargs: dict[str, Any] = {}
-                attempt_open_timeout = ws_base_open_timeout
-                if ws_pin is not None:
-                    if ws_pin.is_expired():
+            ws_subprotocols = (
+                [websockets.Subprotocol(p) for p in client_subprotocols]
+                if client_subprotocols and hasattr(websockets, "Subprotocol")
+                else client_subprotocols or None
+            )
+
+            async def _dial_ws(address: str | None, open_timeout: float) -> Any:
+                attempt_kwargs = {"host": address} if address is not None else {}
+                return await ws_connect(
+                    upstream_url,
+                    additional_headers=upstream_headers,
+                    subprotocols=ws_subprotocols,
+                    ssl=use_ssl,
+                    open_timeout=open_timeout,
+                    close_timeout=10,
+                    ping_interval=20,
+                    # Image-generation turns go silent for 20-60s while the
+                    # model renders (a single ``image_generation_call`` event,
+                    # then a long quiet gap with no data frames). A 20s pong
+                    # deadline false-kills the still-healthy upstream
+                    # mid-render with ``upstream_error`` before the image
+                    # lands. Keep ``ping_interval`` for NAT keepalive but do
+                    # not tear the session down on a missing pong.
+                    ping_timeout=None,
+                    # The finished image arrives inline as a single base64
+                    # frame that exceeds the websockets default 1 MiB cap,
+                    # raising ``PayloadTooBig`` exactly as the image lands.
+                    # The relay must accept frames as large as the endpoints
+                    # do, so do not cap the upstream payload size.
+                    max_size=None,
+                    **attempt_kwargs,
+                )
+
+            if ws_pinned_addresses and ws_pin is not None:
+                planned_addresses = [
+                    (
+                        ws_pinned_addresses[i % len(ws_pinned_addresses)],
+                        max(1, len(ws_pinned_addresses) - (i % len(ws_pinned_addresses))),
+                    )
+                    for i in range(ws_connect_attempts)
+                ]
+                active: dict[asyncio.Task[Any], str] = {}
+                next_index = 0
+                stagger_task: asyncio.Task[Any] | None = None
+
+                async def _dial_pinned(address: str, addresses_left: int) -> Any:
+                    remaining = ws_pin.expires_at - time.monotonic()
+                    if remaining <= 0:
+                        raise _WebSocketPinExpired()
+                    return await _dial_ws(
+                        address,
+                        min(ws_base_open_timeout, remaining / addresses_left),
+                    )
+
+                def _launch_next_pinned() -> bool:
+                    nonlocal next_index
+                    while next_index < len(planned_addresses):
+                        address, addresses_left = planned_addresses[next_index]
+                        next_index += 1
+                        if address in active.values():
+                            continue
+                        active[asyncio.create_task(_dial_pinned(address, addresses_left))] = address
+                        return True
+                    return False
+
+                async def _cancel_losing(tasks: set[asyncio.Task[Any]]) -> None:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    if not tasks:
+                        return
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    for result in results:
+                        if result is not None and not isinstance(result, BaseException):
+                            with contextlib.suppress(Exception):
+                                await result.close()
+
+                pin_expired = False
+                if _launch_next_pinned():
+                    stagger_task = asyncio.create_task(
+                        asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
+                    )
+                while active:
+                    wait_set: set[asyncio.Task[Any]] = set(active)
+                    if stagger_task is not None:
+                        wait_set.add(stagger_task)
+                    done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                    stagger_elapsed = stagger_task is not None and stagger_task in done
+                    if stagger_elapsed:
+                        stagger_task = None
+                    dial_done = [task for task in done if task in active]
+                    failed_any = False
+                    for task in dial_done:
+                        active.pop(task, None)
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is not None:
+                            failed_any = True
+                            if isinstance(exc, _WebSocketPinExpired):
+                                pin_expired = True
+                            else:
+                                ws_last_err = exc
+                            continue
+                        result = task.result()
+                        if upstream is None:
+                            upstream = result
+                            ws_connected = True
+                        else:
+                            with contextlib.suppress(Exception):
+                                await result.close()
+                    if ws_connected:
+                        if stagger_task is not None:
+                            stagger_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await stagger_task
+                            stagger_task = None
+                        await _cancel_losing(set(active))
+                        active.clear()
+                        break
+                    if pin_expired:
+                        if stagger_task is not None:
+                            stagger_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await stagger_task
+                            stagger_task = None
+                        await _cancel_losing(set(active))
+                        active.clear()
                         logger.warning(
                             "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
                             request_id,
@@ -8629,86 +8759,82 @@ class OpenAIHandlerMixin:
                         )
                         await websocket.close(code=1008, reason="upstream pin expired")
                         return
-                    if ws_pinned_addresses:
-                        address_index = ws_attempt % len(ws_pinned_addresses)
-                        attempt_kwargs["host"] = ws_pinned_addresses[address_index]
-                        addresses_left = len(ws_pinned_addresses) - address_index
-                        remaining_pin = ws_pin.expires_at - time.monotonic()
-                        if remaining_pin <= 0:
-                            logger.warning(
-                                "event=websocket_upstream_pin_expired "
-                                "request_id=%s session_id=%s",
-                                request_id,
-                                session_id,
+                    if stagger_elapsed or failed_any:
+                        if stagger_task is not None:
+                            stagger_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await stagger_task
+                            stagger_task = None
+                        if _launch_next_pinned():
+                            stagger_task = asyncio.create_task(
+                                asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
                             )
-                            await websocket.close(code=1008, reason="upstream pin expired")
-                            return
-                        attempt_open_timeout = min(
-                            ws_base_open_timeout,
-                            remaining_pin / addresses_left,
-                        )
-                try:
-                    upstream = await ws_connect(
-                        upstream_url,
-                        additional_headers=upstream_headers,
-                        subprotocols=(
-                            [websockets.Subprotocol(p) for p in client_subprotocols]
-                            if client_subprotocols and hasattr(websockets, "Subprotocol")
-                            else client_subprotocols or None
-                        ),
-                        ssl=use_ssl,
-                        open_timeout=attempt_open_timeout,
-                        close_timeout=10,
-                        ping_interval=20,
-                        # Image-generation turns go silent for 20-60s while the
-                        # model renders (a single ``image_generation_call`` event,
-                        # then a long quiet gap with no data frames). A 20s pong
-                        # deadline false-kills the still-healthy upstream
-                        # mid-render with ``upstream_error`` before the image
-                        # lands. Keep ``ping_interval`` for NAT keepalive but do
-                        # not tear the session down on a missing pong.
-                        ping_timeout=None,
-                        # The finished image arrives inline as a single base64
-                        # frame that exceeds the websockets default 1 MiB cap,
-                        # raising ``PayloadTooBig`` exactly as the image lands.
-                        # The relay must accept frames as large as the endpoints
-                        # do, so do not cap the upstream payload size.
-                        max_size=None,
-                        **attempt_kwargs,
+                if stagger_task is not None:
+                    stagger_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stagger_task
+                    stagger_task = None
+                if ws_connected:
+                    stage_timer.record(
+                        "upstream_connect",
+                        (time.perf_counter() - _upstream_connect_started) * 1000.0,
                     )
-                    ws_connected = True
-                    if not _upstream_connect_recorded:
-                        stage_timer.record(
-                            "upstream_connect",
-                            (time.perf_counter() - _upstream_connect_started) * 1000.0,
-                        )
-                        _upstream_connect_recorded = True
-                        _upstream_first_event_started = time.perf_counter()
-                    break
-                except Exception as ws_err:
-                    ws_last_err = ws_err
-                    if ws_attempt >= ws_connect_attempts - 1:
-                        break
-                    delay_with_jitter = jitter_delay_ms(
-                        self.config.retry_base_delay_ms,
-                        self.config.retry_max_delay_ms,
-                        ws_attempt,
-                    )
-                    retry_delay_seconds = delay_with_jitter / 1000
-                    if ws_pin is not None and ws_pinned_addresses:
-                        attempts_left = ws_connect_attempts - ws_attempt - 1
-                        remaining_pin = ws_pin.expires_at - time.monotonic()
-                        if attempts_left > 0 and remaining_pin > 0:
-                            retry_delay_seconds = min(
-                                retry_delay_seconds,
-                                remaining_pin / (2 * attempts_left + 1),
-                            )
+                    _upstream_connect_recorded = True
+                    _upstream_first_event_started = time.perf_counter()
+                elif ws_pin.is_expired():
                     logger.warning(
-                        f"[{request_id}] WS upstream connect failed "
-                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
-                        f"retrying in {retry_delay_seconds * 1000:.0f}ms"
+                        "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                        request_id,
+                        session_id,
                     )
-                    await asyncio.sleep(retry_delay_seconds)
+                    await websocket.close(code=1008, reason="upstream pin expired")
+                    return
+            else:
+                for ws_attempt in range(ws_connect_attempts):
+                    attempt_open_timeout = ws_base_open_timeout
+                    if ws_pin is not None and ws_pin.is_expired():
+                        logger.warning(
+                            "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="upstream pin expired")
+                        return
+                    try:
+                        upstream = await _dial_ws(None, attempt_open_timeout)
+                        ws_connected = True
+                        if not _upstream_connect_recorded:
+                            stage_timer.record(
+                                "upstream_connect",
+                                (time.perf_counter() - _upstream_connect_started) * 1000.0,
+                            )
+                            _upstream_connect_recorded = True
+                            _upstream_first_event_started = time.perf_counter()
+                        break
+                    except Exception as ws_err:
+                        ws_last_err = ws_err
+                        if ws_attempt >= ws_connect_attempts - 1:
+                            break
+                        delay_with_jitter = jitter_delay_ms(
+                            self.config.retry_base_delay_ms,
+                            self.config.retry_max_delay_ms,
+                            ws_attempt,
+                        )
+                        retry_delay_seconds = delay_with_jitter / 1000
+                        if ws_pin is not None:
+                            remaining_pin = ws_pin.expires_at - time.monotonic()
+                            attempts_left = ws_connect_attempts - ws_attempt - 1
+                            if attempts_left > 0 and remaining_pin > 0:
+                                retry_delay_seconds = min(
+                                    retry_delay_seconds,
+                                    remaining_pin / (2 * attempts_left + 1),
+                                )
+                        logger.warning(
+                            f"[{request_id}] WS upstream connect failed "
+                            f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
+                            f"retrying in {retry_delay_seconds * 1000:.0f}ms"
+                        )
+                        await asyncio.sleep(retry_delay_seconds)
 
             # Preserve any upstream x-codex-* handshake headers for internal
             # rate-limit state, and forward them onto the client-facing 101 only

@@ -514,6 +514,9 @@ def _make_fake_websockets_module(
     connect_classes: list[type] | None = None,
     connect_error: Exception | None = None,
     connect_error_by_host: dict[str, Exception] | None = None,
+    stall_hosts: set[str] | None = None,
+    success_latency_by_host: dict[str, float] | None = None,
+    cancelled_hosts: list[str] | None = None,
     fake_clock=None,
 ):
     """Build a fake ``websockets`` module.
@@ -538,12 +541,22 @@ def _make_fake_websockets_module(
                 if connect_calls is not None:
                     connect_calls.append((self.args, dict(self.kwargs)))
                 host = self.kwargs.get("host")
+                if stall_hosts is not None and host in stall_hosts:
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        if cancelled_hosts is not None:
+                            cancelled_hosts.append(host)
+                        raise
                 if connect_error_by_host is not None and host in connect_error_by_host:
-                    if fake_clock is not None:
+                    error = connect_error_by_host[host]
+                    if fake_clock is not None and isinstance(error, TimeoutError):
                         fake_clock.advance(float(self.kwargs.get("open_timeout", 0) or 0))
-                    raise connect_error_by_host[host]
+                    raise error
                 if connect_error is not None:
                     raise connect_error
+                if success_latency_by_host is not None and fake_clock is not None:
+                    fake_clock.advance(success_latency_by_host.get(host, 0.0))
                 return upstream
 
             return _resolve().__await__()
@@ -2079,9 +2092,9 @@ async def test_api_key_ws_prefers_validated_ipv4_over_ipv6_timeouts(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_api_key_ws_retries_three_a_records_within_pin_lifetime(monkeypatch):
-    working = "93.184.216.36"
     stalled_one = "93.184.216.34"
     stalled_two = "93.184.216.35"
+    working = "93.184.216.36"
     _patch_public_dns(monkeypatch, addresses=(stalled_one, stalled_two, working))
     clock = _FakeClock()
     _patch_fake_clock(monkeypatch, clock)
@@ -2092,13 +2105,13 @@ async def test_api_key_ws_retries_three_a_records_within_pin_lifetime(monkeypatc
         ]
     )
     connect_calls: list[tuple[tuple, dict]] = []
+    cancelled: list[str] = []
     fake_ws_mod = _make_fake_websockets_module(
         upstream,
         connect_calls=connect_calls,
-        connect_error_by_host={
-            stalled_one: TimeoutError("stalled"),
-            stalled_two: TimeoutError("stalled"),
-        },
+        stall_hosts={stalled_one, stalled_two},
+        success_latency_by_host={working: 0.1},
+        cancelled_hosts=cancelled,
         fake_clock=clock,
     )
     client_ws = _FakeWebSocket(
@@ -2122,7 +2135,8 @@ async def test_api_key_ws_retries_three_a_records_within_pin_lifetime(monkeypatc
         working,
     ]
     assert client_ws.accepted_event.is_set()
-    assert clock.now < 1060.0
+    assert clock.now < 1010.0
+    assert set(cancelled) == {stalled_one, stalled_two}
     assert len(upstream.sent) == 1
 
 
@@ -2141,13 +2155,13 @@ async def test_api_key_ws_interleaves_reachable_ipv6_between_ipv4_timeouts(monke
         ]
     )
     connect_calls: list[tuple[tuple, dict]] = []
+    cancelled: list[str] = []
     fake_ws_mod = _make_fake_websockets_module(
         upstream,
         connect_calls=connect_calls,
-        connect_error_by_host={
-            ipv4_one: TimeoutError("stalled"),
-            ipv4_two: TimeoutError("stalled"),
-        },
+        stall_hosts={ipv4_one, ipv4_two},
+        success_latency_by_host={ipv6_working: 0.1},
+        cancelled_hosts=cancelled,
         fake_clock=clock,
     )
     client_ws = _FakeWebSocket(
@@ -2167,7 +2181,59 @@ async def test_api_key_ws_interleaves_reachable_ipv6_between_ipv4_timeouts(monke
 
     assert [call[1].get("host") for call in connect_calls] == [ipv4_one, ipv6_working]
     assert client_ws.accepted_event.is_set()
-    assert clock.now < 1060.0
+    assert clock.now < 1010.0
+    assert cancelled == [ipv4_one]
+    assert len(upstream.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_ws_stalled_ipv6_does_not_block_working_ipv4(monkeypatch):
+    ipv4_one = "93.184.216.34"
+    ipv4_two = "93.184.216.35"
+    ipv6_stalled = "2606:2800:220:1:248:1893:25c8:1946"
+    _patch_public_dns(monkeypatch, addresses=(ipv4_one, ipv4_two, ipv6_stalled))
+    clock = _FakeClock()
+    _patch_fake_clock(monkeypatch, clock)
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+        ]
+    )
+    connect_calls: list[tuple[tuple, dict]] = []
+    cancelled: list[str] = []
+    fake_ws_mod = _make_fake_websockets_module(
+        upstream,
+        connect_calls=connect_calls,
+        connect_error_by_host={ipv4_one: ConnectionRefusedError("refused")},
+        stall_hosts={ipv6_stalled},
+        success_latency_by_host={ipv4_two: 0.1},
+        cancelled_hosts=cancelled,
+        fake_clock=clock,
+    )
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.retry_base_delay_ms = 5000
+    handler.config.retry_max_delay_ms = 5000
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert [call[1].get("host") for call in connect_calls] == [
+        ipv4_one,
+        ipv6_stalled,
+        ipv4_two,
+    ]
+    assert client_ws.accepted_event.is_set()
+    assert clock.now < 1010.0
+    assert cancelled == [ipv6_stalled]
     assert len(upstream.sent) == 1
 
 
