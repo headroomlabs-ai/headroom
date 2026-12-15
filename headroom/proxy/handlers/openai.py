@@ -609,10 +609,15 @@ def _websocket_proxy_for_url(url: str) -> str | None:
 
 
 _WEBSOCKET_PINNED_STAGGER_SECONDS = 0.25
+_WEBSOCKET_PIN_RACE_FRACTION = 0.75
 
 
 class _WebSocketPinExpired(RuntimeError):
     """Raised when the upstream guard pin expires before a WebSocket dial."""
+
+
+class _WebSocketRaceBudgetExhausted(RuntimeError):
+    """Raised when the pinned dial race budget ends before a dial starts."""
 
 
 def _interleave_websocket_addresses(addresses: tuple[str, ...]) -> tuple[str, ...]:
@@ -8659,11 +8664,21 @@ class OpenAIHandlerMixin:
                 )
 
             if ws_pinned_addresses and ws_pin is not None:
-                pending_attempts = [
-                    (
-                        ws_pinned_addresses[i % len(ws_pinned_addresses)],
-                        max(1, len(ws_pinned_addresses) - (i % len(ws_pinned_addresses))),
+                race_started = time.monotonic()
+                remaining_pin_at_start = ws_pin.expires_at - race_started
+                if remaining_pin_at_start <= 0:
+                    logger.warning(
+                        "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                        request_id,
+                        session_id,
                     )
+                    await websocket.close(code=1008, reason="upstream pin expired")
+                    return
+                race_deadline = race_started + remaining_pin_at_start * (
+                    _WEBSOCKET_PIN_RACE_FRACTION
+                )
+                pending_attempts = [
+                    ws_pinned_addresses[i % len(ws_pinned_addresses)]
                     for i in range(ws_connect_attempts)
                 ]
                 active: dict[asyncio.Task[Any], str] = {}
@@ -8671,24 +8686,34 @@ class OpenAIHandlerMixin:
                 loser_connections: list[Any] = []
                 pin_expired = False
 
-                async def _dial_pinned(address: str, addresses_left: int) -> Any:
-                    remaining = ws_pin.expires_at - time.monotonic()
-                    if remaining <= 0:
+                async def _dial_pinned(address: str, attempts_left: int) -> Any:
+                    now = time.monotonic()
+                    remaining_pin = ws_pin.expires_at - now
+                    if remaining_pin <= 0:
                         raise _WebSocketPinExpired()
+                    remaining_race = race_deadline - now
+                    if remaining_race <= 0:
+                        raise _WebSocketRaceBudgetExhausted()
                     return await _dial_ws(
                         address,
-                        min(ws_base_open_timeout, remaining / addresses_left),
+                        min(
+                            ws_base_open_timeout,
+                            remaining_pin,
+                            remaining_race / max(1, attempts_left),
+                        ),
                     )
 
                 def _launch_next_pinned() -> bool:
+                    if time.monotonic() >= race_deadline:
+                        return False
                     active_addresses = set(active.values())
                     for _ in range(len(pending_attempts)):
-                        attempt = pending_attempts.pop(0)
-                        address, addresses_left = attempt
+                        address = pending_attempts.pop(0)
                         if address in active_addresses:
-                            pending_attempts.append(attempt)
+                            pending_attempts.append(address)
                             continue
-                        active[asyncio.create_task(_dial_pinned(address, addresses_left))] = address
+                        attempts_left = len(pending_attempts) + len(active) + 1
+                        active[asyncio.create_task(_dial_pinned(address, attempts_left))] = address
                         return True
                     return False
 

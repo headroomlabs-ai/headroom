@@ -2445,6 +2445,58 @@ async def test_api_key_ws_slow_loser_close_does_not_block_acceptance(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_api_key_ws_three_stalled_attempts_fall_back_before_pin_expiry(monkeypatch):
+    ipv4 = "93.184.216.34"
+    _patch_public_dns(monkeypatch, addresses=(ipv4,))
+    clock = _FakeClock()
+    _patch_fake_clock(monkeypatch, clock)
+    connect_calls: list[tuple[tuple, dict]] = []
+    fake_ws_mod = _make_fake_websockets_module(
+        None,
+        connect_calls=connect_calls,
+        connect_error_by_host={ipv4: TimeoutError("stalled")},
+        fake_clock=clock,
+    )
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.retry_max_attempts = 3
+    captured: dict[str, str | None] = {}
+
+    async def _fallback(
+        websocket,
+        body,
+        first_msg_raw,
+        upstream_headers,
+        request_id,
+        *,
+        http_url_override=None,
+    ):
+        captured["url"] = http_url_override
+        captured["authorization"] = upstream_headers.get("authorization") or upstream_headers.get(
+            "Authorization"
+        )
+        return (0, 0, 0, 0, 0, True)
+
+    handler._ws_http_fallback = _fallback  # type: ignore[assignment]
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert len(connect_calls) == 3
+    assert captured["url"] == "https://opencode.ai/inference/go/openai/v1/responses"
+    assert captured["authorization"] == "Bearer st-test"
+    assert client_ws.accepted_event.is_set()
+    assert clock.now < 1060.0
+
+
+@pytest.mark.asyncio
 async def test_api_key_ws_expired_upstream_pin_fails_closed(monkeypatch):
     from headroom.proxy.upstream_guard import UpstreamPin
 
