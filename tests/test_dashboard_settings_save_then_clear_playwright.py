@@ -29,7 +29,14 @@ sync_playwright = playwright.sync_playwright
 
 
 def _field(
-    key: str, label: str, type_: str, default, value, stored, pending_clear: bool = False
+    key: str,
+    label: str,
+    type_: str,
+    default,
+    value,
+    stored,
+    pending_clear: bool = False,
+    secret: bool = False,
 ) -> dict:
     return {
         "key": key,
@@ -40,7 +47,6 @@ def _field(
         "choices": [],
         "default": default,
         "help": "",
-        "secret": False,
         "manifest_managed": False,
         "minimum": None,
         "maximum": None,
@@ -50,6 +56,7 @@ def _field(
         "value": value,
         "stored": stored,
         "pending_clear": pending_clear,
+        "secret": secret,
     }
 
 
@@ -65,6 +72,7 @@ class _Store:
         self.apply_status: int = 200  # a failed apply must not write anything
         self.schema_status: int = 200  # a schema GET can fail after a good write
         self.apply_mode: str = "docker"  # "service" restarts and polls /health
+        self.extra_headers: str | None = "Authorization: Bearer sk-test"  # a stored secret
 
     def schema(self) -> dict:
         fields = [
@@ -87,6 +95,15 @@ class _Store:
                 # still runs a value: the proxy has not restarted yet.
                 pending_clear=self.timeout is None,
             ),
+            _field(
+                "openai_extra_headers",
+                "OpenAI Extra Headers",
+                "header-map",
+                None,
+                "••••••••" if self.extra_headers else None,
+                "••••••••" if self.extra_headers else None,
+                secret=True,
+            ),
         ]
         return {
             "groups": ["Endpoints"],
@@ -103,7 +120,11 @@ class _Store:
         for key, value in values.items():
             setattr(
                 self,
-                {"allowed_base_urls": "allowed", "upstream_resolve_timeout_s": "timeout"}[key],
+                {
+                    "allowed_base_urls": "allowed",
+                    "upstream_resolve_timeout_s": "timeout",
+                    "openai_extra_headers": "extra_headers",
+                }[key],
                 value,
             )
             changed.append(key)
@@ -461,4 +482,64 @@ def test_controls_stay_locked_through_a_service_restart_poll() -> None:
         allowlist.fill("https://gateway.example.org")
         _save(page, store, 1)
         assert store.posts[0] == {"allowed_base_urls": "https://gateway.example.org"}
+        browser.close()
+
+
+def _clear_button(page: Page):  # type: ignore[no-untyped-def,valid-type]
+    return page.get_by_role("button", name="Clear stored value")
+
+
+def test_clear_stored_value_is_locked_through_the_write_and_refresh() -> None:
+    # Clicking Clear during the write, or during the refresh after it, is invisible
+    # to the form: the mask comes back with the schema and the clear either never
+    # happens or is applied by an unrelated later Save.
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(_GATE_JS)
+        _open_settings(page, store)
+
+        timeout = _input_for(page, "Timeout Seconds")
+        headers = _input_for(page, "OpenAI Extra Headers")
+        expect(headers).to_have_value("••••••••")
+
+        timeout.fill("8")
+        page.evaluate("() => window._installGate('/settings')")
+        page.get_by_role("button", name="Save", exact=True).click()
+        expect(_clear_button(page)).to_be_disabled()
+
+        store.schema_status = 503
+        page.evaluate("() => window._releaseGates()")
+        _wait_idle(page, len(store.posts), 1)
+        expect(_clear_button(page)).to_be_enabled()
+        # Nothing about the headers was sent, and the mask is intact.
+        assert store.posts[0] == {"upstream_resolve_timeout_s": 8}
+        assert store.extra_headers == "Authorization: Bearer sk-test"
+        browser.close()
+
+
+def test_clear_stored_value_is_locked_during_the_refresh() -> None:
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(_GATE_JS)
+        _open_settings(page, store)
+
+        timeout = _input_for(page, "Timeout Seconds")
+        timeout.fill("8")
+        page.evaluate("() => window._installGate('/settings/schema')")
+        page.get_by_role("button", name="Save", exact=True).click()
+        expect(_clear_button(page)).to_be_disabled()
+
+        page.evaluate("() => window._releaseGates()")
+        _wait_idle(page, len(store.posts), 1)
+        expect(_clear_button(page)).to_be_enabled()
+
+        # The next unrelated Save must not carry a headers clear.
+        timeout.fill("5")
+        _save(page, store, 2)
+        assert store.posts[1] == {"upstream_resolve_timeout_s": 5}
+        assert store.extra_headers == "Authorization: Bearer sk-test"
         browser.close()

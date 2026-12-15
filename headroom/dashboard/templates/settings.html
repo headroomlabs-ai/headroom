@@ -133,6 +133,7 @@
                                 </label>
                                 <template x-if="field.secret && !isLocked(field)">
                                     <button type="button" @click="values[field.key] = ''; clearedKeys[field.key] = true"
+                                            :disabled="busy"
                                             class="text-xs text-red-500/80 hover:underline mt-1">
                                         Clear stored value
                                     </button>
