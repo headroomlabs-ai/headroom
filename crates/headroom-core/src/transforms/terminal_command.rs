@@ -98,7 +98,21 @@ pub fn command_lists_files(command: &str) -> bool {
     !command.contains("&>")
         && unquote(command)
             .and_then(|c| split_commands(&c))
-            .is_some_and(|c| every_command(&c, lists_files, row_filter))
+            .is_some_and(|c| {
+                c.iter().flatten().all(|stage| plain_start(stage))
+                    && every_command(&c, lists_files, row_filter)
+            })
+}
+
+/// False when the words up to the program of `stage` set a variable, which
+/// can change what runs (`PATH=. find .`), or name a program in the project,
+/// which may be a script (`./find .`).
+fn plain_start(stage: &str) -> bool {
+    let words: Vec<&str> = stage.split_whitespace().collect();
+    let args = program(&words).map_or(0, |(_, args)| args.len());
+    words[..words.len() - args]
+        .iter()
+        .all(|w| !is_assignment(w) && (w.starts_with('/') || !w.contains('/')))
 }
 
 fn lists_files(program: &str, args: &[&str]) -> bool {
@@ -462,6 +476,7 @@ mod tests {
             "find . -name 'a&b' 2>&1",
             "rg --files",
             "rg --files --hidden -g '!*.lock' .",
+            "timeout 5 /usr/bin/find .",
         ] {
             assert!(command_lists_files(command), "{command}");
         }
@@ -482,6 +497,14 @@ mod tests {
             "find . -print0",
             "find . $ACTION",
             "find . | xargs cat",
+            "xargs --arg-file=actions.txt find .",
+            "PATH=. find .",
+            "./find .",
+            "timeout 5 tools/rg --files",
+            "grep --reg -l steps.sh",
+            "find . -ex* cat steps.sh ';'",
+            "find . | sort -t *",
+            "find . | ./head -5",
             "find . | head -5 steps.sh",
             "find . | sort steps.sh",
             "find . | grep -o x",

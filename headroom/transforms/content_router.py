@@ -966,9 +966,9 @@ def _command_segments(command: str) -> list[str]:
     return [command[begin:end].strip() for begin, end in segments if masked[begin:end].strip()]
 
 
-# A `$` before one of these is plain text to every shell (`"[$]"`, `"a$|b$"`), except
-# Bash's `$[1]`, which only makes a number. Before anything else it may be a variable.
-_AFTER_PLAIN_DOLLAR = r"\s|)\[\]}/.,;:%&<>"
+# A `$` before one of these is plain text to every shell (`"[$]"`, `"a$|b$"`). Before
+# anything else it may expand, as a variable or Bash's `$[100 -LINENO]` does.
+_AFTER_PLAIN_DOLLAR = r"\s|)\]}/.,;:%&<>"
 _EXPANDS_IN_QUOTES_RE = re.compile(rf"`|\$\(|\$(?![{_AFTER_PLAIN_DOLLAR}'\\\"])")
 
 
@@ -1298,7 +1298,7 @@ def _bash_command_is_search(command: str, search_commands: frozenset[str]) -> bo
 
 # Options that take a value, so what follows them is not a flag: every short one,
 # and the long ones whose value may start with "-" (a pattern, glob, file name,
-# separator or command; a number, enum or type name cannot).
+# separator, name or command; a number or enum cannot).
 _VALUE_FLAGS = {
     "rg": (
         "ABCEMdefgjmrtT",
@@ -1315,6 +1315,10 @@ _VALUE_FLAGS = {
             "--field-context-separator",
             "--field-match-separator",
             "--path-separator",
+            "--type-add",
+            "--type-clear",
+            "--hostname-bin",
+            "--hyperlink-format",
         },
     ),
     "grep": (
@@ -1410,13 +1414,37 @@ _PLAIN_REDIRECT_RE = re.compile(
 # `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`), Bash's brace list
 # (`{-exec,cat}`, but `src/{a,b}` makes paths) and PowerShell's and zsh's `(...)`, but not
 # a list of strings (`-Exclude @('a', 'b')`).
-_OTHER_SYNTAX_RE = re.compile(r"""[&<>]|(?<![*./])\{|\((?!(?<=@\()['"_,\s]*\))""")
+_OTHER_SYNTAX_RE = re.compile(r"""[&<>]|(?<![./])\{|\((?!(?<=@\()['"_,\s]*\))""")
 # A `$` that may expand, to nothing (`-e$X --files`) or to an option (`$ACTION`). Not the
 # one of PowerShell's `-Descending:$false`, nor one that ends a word (`fd .py$`).
 _VARIABLE_RE = re.compile(rf"\$(?!(?<=:\$)(?:true|false)\b|[{_AFTER_PLAIN_DOLLAR}]|$)", re.I)
 # A command substitution, whose own errors are printed too, and Bash's `$'...'`, which has
 # other escapes than `'...'`.
 _SUBSTITUTION_RE = re.compile(r"`|\$['(]")
+# What PowerShell splits or drops, when it runs a program, where the other shells see a
+# word: text right after a quoted word (`'x'-e`), a quote right after a "." and the like, a
+# "]", `@x`, `--%` and a list with quotes (`'a', 'b'`). And `\( ./show.sh \)`, which runs it.
+_POWERSHELL_SPLITS_RE = re.compile(
+    r"""(?<!\S)(?:(['"])_*\1(?![\s|]|$)|(?:[^\w\s'"]|-[^\s.'"]*\.)['"]|[\]@]|--%)"""
+    r"""|,\s*[^\s|,]*['"]|['"][^\s|'"]*\s*,|\((?!\s*(?:!\s*)?(?:-[a-z]|/\())""",
+    re.I,
+)
+# PowerShell reads these as a quote, a line break or, in a list, as part of a word.
+_POWERSHELL_CHARACTER_RE = re.compile("[^\\S \n]|[\u2018-\u201e]")
+# An option that PowerShell ends before a ".": `-n5./a.txt` is `-n5 ./a.txt`.
+_POWERSHELL_OPTION_RE = re.compile(r"\A(-[^-:.][^:.]*)(?=\.)")
+# What may stand before the program: a wrapper that only runs it, its options and numbers,
+# and a locale. Not xargs or `env -S`, which add arguments, nor another variable (`PATH=.`).
+_PLAIN_PREFIX_RE = re.compile(
+    r"(?:/usr/bin/)?(?:rtk|sudo|env|time|nice|ionice|nohup|stdbuf|command|timeout)"
+    r"|-(?!\w*S|-s)[\w=-]+|[\d.]+|(?:LC_\w+|LANG)=[\w.@-]*"
+)
+# A program in the project, which may be a script of that name: `./find`, `.\find`.
+_LOCAL_PROGRAM_RE = re.compile(r"(?![~/]|[a-z]:).*(?:/|\\(?!.*\.exe$))", re.I)
+# Stands for an unquoted `*`, `?` or `[` in _shell_words. The shell may put file names
+# there, and one of them may be named like an option.
+_GLOB = "\1"
+_GLOB_OPTION_RE = re.compile(rf"(?:-[^=]*)?{_GLOB}")
 # The space after a pipe, line breaks included.
 _AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
 
@@ -1431,24 +1459,35 @@ def _shell_words(text: str) -> list[list[str]]:
     """``text`` split into words as Bash splits it, with "\\" an escape, and as
     PowerShell does, with "\\" a character. A reading that leaves a quote open is left
     out: that shell runs nothing."""
-    # Bash keeps a backslash that ends the script as it is; shlex wants it escaped.
-    bash = text + "\\" * ((len(text) - len(text.rstrip("\\"))) % 2)
+    # Bash removes a line continuation, and zsh a backslash that ends the text.
+    bash = text.replace("\\\n", "")
+    if (len(bash) - len(bash.rstrip("\\"))) % 2:
+        bash = bash[:-1]
     readings = []
     for source, escape in ((bash, "\\"), (text, "")):
+        masked = _mask_quoted(source if escape else source.replace("\\", "/"))
+        source = "".join(_GLOB if m in "*?[" else char for char, m in zip(source, masked))
         lexer = shlex.shlex(source, posix=True)
         lexer.whitespace_split, lexer.escape, lexer.commenters = True, escape, ""
         try:
-            readings.append(list(lexer))
+            words = list(lexer)
         except ValueError:
-            pass
+            continue
+        if not escape:
+            words = [
+                w for word in words for w in _POWERSHELL_OPTION_RE.sub("\\1\0", word).split("\0")
+            ]
+        readings.append(words)
     return readings
 
 
-# An argument that makes `find` or `fd` print something else than its paths: `-exec cat`,
-# `-ls`, `-printf`.
+# An argument that makes `find` or `fd` print something else than its paths (`-exec cat`,
+# `-ls`, `-printf`), or a glob that may be one: `-ex*`, `*`, but no find action fits `*.py`.
 _OTHER_OUTPUT_RE = {
-    "find": re.compile(r"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)"),
-    "fd": re.compile(r"--exec|-[A-Za-z]*[xX]"),
+    "find": re.compile(
+        rf"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)|(?:-\w*)?{_GLOB}(?:[^.]*$|.*\])", re.S
+    ),
+    "fd": re.compile(rf"--exec|--format|-[A-Za-z]*[xX]|{_GLOB_OPTION_RE.pattern}"),
 }
 _OTHER_OUTPUT_RE["fdfind"] = _OTHER_OUTPUT_RE["fd"]
 # The text after the name of a shell that runs a script given with -c: options, not a
@@ -1472,6 +1511,8 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         command = re.sub("`[&|; ]", "__", command)
     # Both checks cover the `cd` prefix too, which is gone after this.
     both = [_mask_quoted(text) for text in (command, command.replace("\\", "/"))]
+    if _POWERSHELL_CHARACTER_RE.search(command):
+        return False
     if any(_SUBSTITUTION_RE.search(text) for text in both):
         return False
     if len({re.sub("[^|&;]", "_", text) for text in both}) > 1:
@@ -1501,7 +1542,19 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
     starts = [0] + [i + 1 for i in ends[:-1]]
     stages = [segment[start:end] for start, end in zip(starts, ends)]
     prog, rest = _bash_program(stages[0])
+    if not prog:
+        return False
+    words = stages[0].split()
+    *prefix, path = words[: len(words) - len(rest)]
+    if not all(map(_PLAIN_PREFIX_RE.fullmatch, prefix)) or _LOCAL_PROGRAM_RE.match(path):
+        return False
+    # The arguments as written: rejoining the words would drop the line breaks.
+    written = stages[0].split(None, len(prefix) + 1)[-1] if rest else ""
     prog = prog.rsplit("\\", 1)[-1].removesuffix(".exe")  # .\rg.exe -> rg
+    # PowerShell's own commands take a list as one value (`-Exclude @('a', 'b')`).
+    cmdlet = prog in {"get-childitem", "gci", "resolve-path"}
+    if _POWERSHELL_SPLITS_RE.search(as_character[ends[0] if cmdlet else 0 :]):
+        return False
     # Each later stage in the words of each shell (`sort -t ' ' -k 2`), judged by its
     # own first word: `| xargs head` runs head on the files.
     filters = []
@@ -1518,22 +1571,28 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         name = name.lower()
         if name == "resolve-path":
             relative = any(arg.lower() == "-relative" for arg in args)
-        elif not _passes_rows(name, args, powershell):
+        elif _GLOB in "".join(args) or not _passes_rows(name, args, powershell):
             return False
     if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"} and rest:
-        # The script is the text after -c as written: rejoining its words would drop
-        # its line breaks (`bash -c 'rg --files<newline>cat rules.txt'`).
-        before = len(stages[0].split()) - len(rest)
-        script = _SHELL_SCRIPT_RE.match(stages[0].split(None, before)[-1])
-        return script is not None and _bash_command_lists_files(
-            script[1].strip().strip("'\""), prog in {"pwsh", "powershell"}
-        )
+        # The script is the text after -c (`bash -c 'rg --files<newline>cat rules.txt'`):
+        # one quoted word without escapes, or for PowerShell, which joins all words after
+        # -Command, words without quotes.
+        powershell = prog in {"pwsh", "powershell"}
+        script = _SHELL_SCRIPT_RE.match(written)
+        text = script[1].strip() if script else ""
+        if re.fullmatch(r"""(['"])[^'"]*\1""", _mask_quoted(text)):
+            if text[0] == '"' and re.search(r"""\\[\\"$`\n]""", text):
+                return False
+            text = text[1:-1]
+        elif not powershell or re.search("['\"]", text):
+            return False
+        return _bash_command_lists_files(text, powershell)
     if prog in {"get-childitem", "gci"}:
         return relative or any(arg.lower() == "-name" for arg in rest)
     if prog == "resolve-path":
         return any(arg.lower() == "-relative" for arg in rest)
     if prog in _OTHER_OUTPUT_RE:
-        readings = _shell_words(" ".join(rest))
+        readings = _shell_words(written)
         return bool(readings) and not any(
             _OTHER_OUTPUT_RE[prog].match(arg) for args in readings for arg in args
         )
@@ -1542,7 +1601,7 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         # Bash's `rg foo\ -l`. A Windows path may end in "\": `rg --files .\`.
         names = {"--files-with-matches", "--files-without-match"}
         flags = ("grep", "lL", names) if prog == "grep" else ("rg", "l", names | {"--files"})
-        readings = _shell_words(" ".join(rest))
+        readings = _shell_words(written)
         return bool(readings) and all(_has_flag(args, *flags) for args in readings)
     return False
 
@@ -1587,16 +1646,20 @@ def _has_flag(args: list[str], tool: str, letters: str, names: set[str]) -> bool
     short_values, long_values = _VALUE_FLAGS[tool]
     skip = False
     for arg in args:
+        if _GLOB_OPTION_RE.match(arg) or arg == "--":
+            return False
         if skip:
             skip = False
             continue
-        if arg == "--":
-            return False
         if arg in names:
             return True
         if arg in long_values:
             skip = True
-        elif arg.startswith("-") and not arg.startswith("--"):
+        elif arg.startswith("--"):
+            # grep takes a shortened name: `--reg -l` searches for "-l".
+            if any(name.startswith(arg) for name in long_values):
+                return False
+        elif arg.startswith("-"):
             for pos, char in enumerate(arg[1:], 1):
                 if char in letters:
                     return True

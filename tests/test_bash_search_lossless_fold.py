@@ -818,11 +818,16 @@ _LISTING_COMMANDS = [
     'rg "a$|b$" -l src',
     'rg -l "[$]" .',
     "rg -l [$] .",
-    'rg -l "\\$[a-z]" src',  # PowerShell: a path-like "\" and a plain "$"
     "bash -lc \"rg -l 'foo$' .\"",
-    "rg -l foo -g *.{ts,tsx}",  # brace lists that can't make an option
+    "rg -l foo -g *.{ts,tsx}",  # brace lists and globs that can't make an option
+    "find . -name *.py -o -path src/*",
+    "grep -rl foo --include=*.py *",
+    "LC_ALL=C timeout 30 /usr/bin/find . -type f",
+    "grep --color=never --exclude-dir x -l foo .",
     "find src/{a,b} -name '*.py'",
     "Get-ChildItem -Recurse -Name -Exclude @('a', \"b\")",
+    "gci -Recurse -Name -Include '*.py', '*.rs' | select -First 50",
+    "find . \\( ! -name '*.py' -o \\( -name a \\) \\)",
     'cd "$HOME/repo" && rg --files',
     "fdfind -H rs crates",
     "cd repo && rg --files",
@@ -927,6 +932,59 @@ _OTHER_COMMANDS = [
     'rg -e "$EMPTY" --files steps.sh',
     "rg --files $'\\'' & cat steps.sh #'",
     'find . "$ACTION" steps.sh',
+    "grep -h -m $[100 -LINENO] '^\\./' steps.sh",  # Bash's arithmetic
+    'grep -h -m "$[100]" -l steps.sh',
+    # xargs and `env -S` add arguments, a variable can change the program or how it reads
+    # its options, and a program in the project may be a script.
+    "xargs --arg-file=actions.txt find .",
+    "/usr/bin/xargs -a actions.txt find .",
+    "env -Scat find steps.sh",
+    "env --split-string=cat find steps.sh",
+    "env --s=cat find steps.sh",
+    "PATH=. find .",
+    "POSIXLY_CORRECT=1 grep -h step -l steps.sh",
+    "./find .",
+    "tools/rg --files",
+    ".\\find .",
+    # grep takes a shortened option name, so "-l" is the pattern.
+    "grep --reg -l steps.sh",
+    "grep --regexp -l steps.sh",
+    "grep --lab -l step steps.sh",
+    "rg --hostname-bin -l step steps.sh",
+    # A glob may match a file named like an option, or add files to read.
+    "find . -ex* cat steps.sh ';'",
+    "find . -exe[c] cat steps.sh ';'",
+    "find *",
+    "find . [-.]exec cat steps.sh ';'",
+    "find . *{c,x} cat steps.sh ';'",
+    "fd *.sh",
+    "grep -h * -l steps.sh",
+    "grep -m * -l steps.sh",
+    "rg -* -l steps.sh",
+    "rg --files | sort -t *",
+    "rg --files | head -n 5 *",
+    "fd --format ./step-{}",
+    "find . -fls\\",  # zsh drops the last "\"
+    "find . \\' \\\n'-exec' cat steps.sh '{}' +",  # Bash joins the lines
+    "find . \\' -ex\\\nec' cat steps.sh '{}' +",
+    # PowerShell makes other words out of these.
+    "find . @('-name', 'steps.sh', '-exec', 'cat', '{}', '+')",
+    "rg --files | head -n @('5', 'steps.sh')",
+    "Get-ChildItem -Name -Exclude @(./show.sh)",
+    "find 'a -exec cat steps.sh ; ',b",
+    "find b,'a -exec cat steps.sh ; '",
+    "rg 'x'-e -l steps.sh",
+    "find .'-exec' cat steps.sh ';'",
+    "find . -name.'-exec' cat steps.sh ';'",
+    "find . ]-exec cat steps.sh ';'",
+    "rg -e @x --files steps.sh",
+    "rg -e --% --files steps.sh",
+    "grep -h.l steps.sh",
+    "rg --files | head -n5./steps.sh",
+    "find . \\( ./show.sh \\)",
+    "find . \u201c-exec\u201d cat steps.sh ';'",
+    "rg x\u00a0-e -l steps.sh",
+    "rg --files\rcat steps.sh",
     # Bash reads "\'" as a character, PowerShell as a path and a quote.
     "find . \\' $ACTION \\'",
     "find . \\' ' $ACTION ' \\'",
@@ -1023,6 +1081,9 @@ _OTHER_COMMANDS = [
     'bash -lc "cat rules.txt"',
     "bash list_files.sh",
     "bash show.sh -c 'rg --files'",  # the arguments of show.sh
+    "bash -c 'grep -h step steps.sh' 'x -l'",  # the script is one word
+    "bash -c grep -l steps.sh",
+    'bash -c "find . \\"-exec\\" cat steps.sh"',
     "Get-ChildItem -Recurse",
     "Get-ChildItem | Resolve-Path",
     "Get-Content rules.txt | Resolve-Path -Relative",
@@ -1145,6 +1206,13 @@ def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, token
         "find . -name steps.sh -exec cat {} +",
         "find . -name steps.sh -exec>&1 cat {} +",
         "find . -name steps.sh -exec >&1 cat {} +",
+        "find . @('-name', 'steps.sh', '-exec', 'cat', '{}', '+')",
+        "find . -ex* cat steps.sh ';'",
+        "xargs --arg-file=actions.txt find .",
+        "grep --reg -l steps.sh",
+        "grep --regexp -l steps.sh",
+        "grep -h -m $[100 -LINENO] '^\\./' steps.sh",
+        "rg --files | sort -t *",
         "cd .\ncat steps.sh && find . -name '*.py'",
         "find . -name '*.py' 2>&1 & cat steps.sh",
     ):
@@ -1152,6 +1220,7 @@ def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, token
         assert out == rows
         assert not any("lossless_paths" in t for t in transforms)
     for command in (
+        f"find {root} -type f",
         f"find {root} -name '*.sh'",
         f"rg --files {root}",
         f"cd . && find {root} -name '*.sh' 2>&1",
