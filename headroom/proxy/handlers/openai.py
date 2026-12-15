@@ -8531,6 +8531,7 @@ class OpenAIHandlerMixin:
         )
         accept_subprotocol = client_subprotocols[0] if client_subprotocols else None
         accepted_client_ws = False
+        ws_race_cleanup_tasks: list[asyncio.Task[Any]] = []
 
         def _register_accepted_session() -> None:
             nonlocal session_handle
@@ -8658,7 +8659,7 @@ class OpenAIHandlerMixin:
                 )
 
             if ws_pinned_addresses and ws_pin is not None:
-                planned_addresses = [
+                pending_attempts = [
                     (
                         ws_pinned_addresses[i % len(ws_pinned_addresses)],
                         max(1, len(ws_pinned_addresses) - (i % len(ws_pinned_addresses))),
@@ -8666,8 +8667,9 @@ class OpenAIHandlerMixin:
                     for i in range(ws_connect_attempts)
                 ]
                 active: dict[asyncio.Task[Any], str] = {}
-                next_index = 0
                 stagger_task: asyncio.Task[Any] | None = None
+                loser_connections: list[Any] = []
+                pin_expired = False
 
                 async def _dial_pinned(address: str, addresses_left: int) -> Any:
                     remaining = ws_pin.expires_at - time.monotonic()
@@ -8679,79 +8681,117 @@ class OpenAIHandlerMixin:
                     )
 
                 def _launch_next_pinned() -> bool:
-                    nonlocal next_index
-                    while next_index < len(planned_addresses):
-                        address, addresses_left = planned_addresses[next_index]
-                        next_index += 1
-                        if address in active.values():
+                    active_addresses = set(active.values())
+                    for _ in range(len(pending_attempts)):
+                        attempt = pending_attempts.pop(0)
+                        address, addresses_left = attempt
+                        if address in active_addresses:
+                            pending_attempts.append(attempt)
                             continue
                         active[asyncio.create_task(_dial_pinned(address, addresses_left))] = address
                         return True
                     return False
 
-                async def _cancel_losing(tasks: set[asyncio.Task[Any]]) -> None:
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    if not tasks:
-                        return
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    for result in results:
-                        if result is not None and not isinstance(result, BaseException):
-                            with contextlib.suppress(Exception):
-                                await result.close()
+                async def _cleanup_race_losers(
+                    timer_task: asyncio.Task[Any] | None,
+                    tasks: set[asyncio.Task[Any]],
+                    connections: list[Any],
+                ) -> None:
+                    if timer_task is not None:
+                        if not timer_task.done():
+                            timer_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await timer_task
+                    if tasks:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        results = await asyncio.gather(*tasks, return_exceptions=True)
+                        for result in results:
+                            if result is not None and not isinstance(result, BaseException):
+                                with contextlib.suppress(Exception):
+                                    await result.close()
+                    for connection in connections:
+                        with contextlib.suppress(Exception):
+                            await connection.close()
 
-                pin_expired = False
                 if _launch_next_pinned():
                     stagger_task = asyncio.create_task(
                         asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
                     )
-                while active:
-                    wait_set: set[asyncio.Task[Any]] = set(active)
-                    if stagger_task is not None:
-                        wait_set.add(stagger_task)
-                    done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
-                    stagger_elapsed = stagger_task is not None and stagger_task in done
-                    if stagger_elapsed:
-                        stagger_task = None
-                    dial_done = [task for task in done if task in active]
-                    failed_any = False
-                    for task in dial_done:
-                        active.pop(task, None)
-                        if task.cancelled():
-                            continue
-                        exc = task.exception()
-                        if exc is not None:
-                            failed_any = True
-                            if isinstance(exc, _WebSocketPinExpired):
-                                pin_expired = True
+                try:
+                    while active:
+                        wait_set: set[asyncio.Task[Any]] = set(active)
+                        if stagger_task is not None:
+                            wait_set.add(stagger_task)
+                        done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                        stagger_elapsed = stagger_task is not None and stagger_task in done
+                        if stagger_elapsed:
+                            stagger_task = None
+                        dial_done = [task for task in done if task in active]
+                        failed_any = False
+                        for task in dial_done:
+                            active.pop(task, None)
+                            if task.cancelled():
+                                continue
+                            exc = task.exception()
+                            if exc is not None:
+                                failed_any = True
+                                if isinstance(exc, _WebSocketPinExpired):
+                                    pin_expired = True
+                                else:
+                                    ws_last_err = exc
+                                continue
+                            result = task.result()
+                            if upstream is None:
+                                upstream = result
+                                ws_connected = True
                             else:
-                                ws_last_err = exc
-                            continue
-                        result = task.result()
-                        if upstream is None:
-                            upstream = result
-                            ws_connected = True
-                        else:
-                            with contextlib.suppress(Exception):
-                                await result.close()
+                                loser_connections.append(result)
+                        if ws_connected:
+                            cleanup_timer = stagger_task
+                            if cleanup_timer is not None:
+                                cleanup_timer.cancel()
+                            cleanup_tasks = set(active)
+                            ws_race_cleanup_tasks.append(
+                                asyncio.create_task(
+                                    _cleanup_race_losers(
+                                        cleanup_timer,
+                                        cleanup_tasks,
+                                        list(loser_connections),
+                                    )
+                                )
+                            )
+                            active.clear()
+                            stagger_task = None
+                            loser_connections.clear()
+                            break
+                        if pin_expired:
+                            logger.warning(
+                                "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                                request_id,
+                                session_id,
+                            )
+                            await websocket.close(code=1008, reason="upstream pin expired")
+                            return
+                        if stagger_elapsed or failed_any:
+                            if stagger_task is not None:
+                                stagger_task.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await stagger_task
+                                stagger_task = None
+                            if _launch_next_pinned():
+                                stagger_task = asyncio.create_task(
+                                    asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
+                                )
                     if ws_connected:
-                        if stagger_task is not None:
-                            stagger_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await stagger_task
-                            stagger_task = None
-                        await _cancel_losing(set(active))
-                        active.clear()
-                        break
-                    if pin_expired:
-                        if stagger_task is not None:
-                            stagger_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await stagger_task
-                            stagger_task = None
-                        await _cancel_losing(set(active))
-                        active.clear()
+                        stage_timer.record(
+                            "upstream_connect",
+                            (time.perf_counter() - _upstream_connect_started) * 1000.0,
+                        )
+                        _upstream_connect_recorded = True
+                        _upstream_first_event_started = time.perf_counter()
+                    elif ws_pin.is_expired():
                         logger.warning(
                             "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
                             request_id,
@@ -8759,36 +8799,19 @@ class OpenAIHandlerMixin:
                         )
                         await websocket.close(code=1008, reason="upstream pin expired")
                         return
-                    if stagger_elapsed or failed_any:
-                        if stagger_task is not None:
-                            stagger_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await stagger_task
-                            stagger_task = None
-                        if _launch_next_pinned():
-                            stagger_task = asyncio.create_task(
-                                asyncio.sleep(_WEBSOCKET_PINNED_STAGGER_SECONDS)
-                            )
-                if stagger_task is not None:
-                    stagger_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await stagger_task
+                finally:
+                    leftover_timer = stagger_task
+                    leftover_tasks = set(active)
+                    leftover_connections = list(loser_connections)
                     stagger_task = None
-                if ws_connected:
-                    stage_timer.record(
-                        "upstream_connect",
-                        (time.perf_counter() - _upstream_connect_started) * 1000.0,
-                    )
-                    _upstream_connect_recorded = True
-                    _upstream_first_event_started = time.perf_counter()
-                elif ws_pin.is_expired():
-                    logger.warning(
-                        "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
-                        request_id,
-                        session_id,
-                    )
-                    await websocket.close(code=1008, reason="upstream pin expired")
-                    return
+                    active.clear()
+                    loser_connections.clear()
+                    if leftover_timer is not None or leftover_tasks or leftover_connections:
+                        await _cleanup_race_losers(
+                            leftover_timer,
+                            leftover_tasks,
+                            leftover_connections,
+                        )
             else:
                 for ws_attempt in range(ws_connect_attempts):
                     attempt_open_timeout = ws_base_open_timeout
@@ -11401,6 +11424,12 @@ class OpenAIHandlerMixin:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1011, reason=str(e)[:120])
         finally:
+            # Drain any background loser-dial cleanup started by the pinned
+            # address race. Cancellation fallback is handled in the race's own
+            # finally, so this is the winner path's teardown.
+            for _cleanup_task in ws_race_cleanup_tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await _cleanup_task
             # Unit 2: emit structured per-session stage timings.
             stage_timer.record(
                 "total_session",

@@ -2238,6 +2238,213 @@ async def test_api_key_ws_stalled_ipv6_does_not_block_working_ipv4(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_api_key_ws_defers_retry_for_active_address(monkeypatch):
+    ipv4 = "93.184.216.34"
+    _patch_public_dns(monkeypatch, addresses=(ipv4,))
+    clock = _FakeClock()
+    _patch_fake_clock(monkeypatch, clock)
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+        ]
+    )
+    connect_calls: list[tuple[tuple, dict]] = []
+    started = asyncio.Event()
+    fail_first = asyncio.Event()
+    attempts = 0
+    fake_ws_mod = MagicMock()
+
+    class _FakeConnect:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __await__(self):
+            return self._run().__await__()
+
+        async def _run(self):
+            nonlocal attempts
+            attempts += 1
+            connect_calls.append((self.args, dict(self.kwargs)))
+            if attempts == 1:
+                started.set()
+                await fail_first.wait()
+                raise OSError("upgrade reset")
+            return upstream
+
+        def process_redirect(self, exc):
+            return exc
+
+    fake_ws_mod.connect = _FakeConnect
+    fake_ws_mod.Subprotocol = str
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.retry_max_attempts = 3
+
+    async def _release_first():
+        await started.wait()
+        await asyncio.sleep(0.01)
+        fail_first.set()
+
+    releaser = asyncio.create_task(_release_first())
+    try:
+        with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+            await handler.handle_openai_responses_ws(client_ws)
+    finally:
+        releaser.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await releaser
+
+    assert len(connect_calls) == 2
+    assert [call[1].get("host") for call in connect_calls] == [ipv4, ipv4]
+    assert client_ws.accepted_event.is_set()
+    assert len(upstream.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_api_key_ws_cancellation_drains_pinned_dial(monkeypatch):
+    ipv4 = "93.184.216.34"
+    _patch_public_dns(monkeypatch, addresses=(ipv4,))
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = False
+    connections_returned = 0
+    fake_ws_mod = MagicMock()
+
+    class _FakeConnect:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __await__(self):
+            return self._run().__await__()
+
+        async def _run(self):
+            nonlocal cancelled, connections_returned
+            started.set()
+            try:
+                await release.wait()
+                connections_returned += 1
+                return _FakeUpstream([])
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        def process_redirect(self, exc):
+            return exc
+
+    fake_ws_mod.connect = _FakeConnect
+    fake_ws_mod.Subprotocol = str
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        task = asyncio.create_task(handler.handle_openai_responses_ws(client_ws))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.sleep(0)
+
+    assert cancelled is True
+    assert connections_returned == 0
+
+
+@pytest.mark.asyncio
+async def test_api_key_ws_slow_loser_close_does_not_block_acceptance(monkeypatch):
+    ipv4_one = "93.184.216.34"
+    ipv4_two = "93.184.216.35"
+    _patch_public_dns(monkeypatch, addresses=(ipv4_one, ipv4_two))
+    clock = _FakeClock()
+    _patch_fake_clock(monkeypatch, clock)
+    second_started = asyncio.Event()
+    close_release = asyncio.Event()
+
+    class _SlowCloseUpstream(_FakeUpstream):
+        def __init__(self) -> None:
+            super().__init__(
+                [
+                    json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+                    json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+                ]
+            )
+            self.closed = False
+
+        async def close(self) -> None:
+            await close_release.wait()
+            self.closed = True
+
+    first_connection = _SlowCloseUpstream()
+    second_connection = _SlowCloseUpstream()
+    connect_calls: list[tuple[tuple, dict]] = []
+    fake_ws_mod = MagicMock()
+
+    class _FakeConnect:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __await__(self):
+            return self._run().__await__()
+
+        async def _run(self):
+            host = self.kwargs.get("host")
+            connect_calls.append((self.args, dict(self.kwargs)))
+            if host == ipv4_one:
+                await second_started.wait()
+                return first_connection
+            if host == ipv4_two:
+                second_started.set()
+                return second_connection
+            raise AssertionError(f"unexpected host {host}")
+
+        def process_redirect(self, exc):
+            return exc
+
+    fake_ws_mod.connect = _FakeConnect
+    fake_ws_mod.Subprotocol = str
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        task = asyncio.create_task(handler.handle_openai_responses_ws(client_ws))
+        await asyncio.wait_for(client_ws.accepted_event.wait(), timeout=1.0)
+        assert not close_release.is_set()
+        assert not first_connection.closed
+        assert not second_connection.closed
+        close_release.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+    assert first_connection.closed is True
+    assert second_connection.closed is True
+    assert len(first_connection.sent) + len(second_connection.sent) == 1
+    assert clock.now < 1010.0
+
+
+@pytest.mark.asyncio
 async def test_api_key_ws_expired_upstream_pin_fails_closed(monkeypatch):
     from headroom.proxy.upstream_guard import UpstreamPin
 
