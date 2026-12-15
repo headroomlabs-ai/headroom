@@ -282,6 +282,11 @@ class FileSystemTOINBackend:
         # (``toin.v3.json``) absent: a ``toin.json`` backend derives the same
         # path, so the first publication must not replace a store it claims.
         self._publish_exclusive = False
+        # Identity of the malformed destination load() found, if any. A
+        # malformed file holds no history, so recovery may overwrite it — but
+        # only while it is still the same file: another instance can publish a
+        # valid store over it in the meantime.
+        self._malformed_stamp: tuple[int, int, int] | None = None
         if store_version:
             self.configure_version(store_version)
 
@@ -500,6 +505,14 @@ class FileSystemTOINBackend:
             return "ours"
         return "foreign"
 
+    def _path_stamp(self) -> tuple[int, int, int] | None:
+        """Identity of the destination file: ``(size, mtime_ns, inode)``."""
+        try:
+            stat = self._path.stat()
+        except OSError:
+            return None
+        return stat.st_size, stat.st_mtime_ns, stat.st_ino
+
     def _destination_claimed(self) -> bool:
         """True when the write target may hold history this backend must not replace."""
         return self._destination_state() in ("foreign", "unreadable")
@@ -557,6 +570,7 @@ class FileSystemTOINBackend:
         self._path = self._path.with_name(f"{self._path.name}.v{major}")
         self._destination_read = False
         self._publish_exclusive = False
+        self._malformed_stamp = None
         # What was just read is now the rollback view, so the redaction pass
         # that keeps raw legacy query text off disk applies to this file too.
         self._loaded_pre_upgrade = True
@@ -589,10 +603,16 @@ class FileSystemTOINBackend:
         history) and the unversioned layout (no other configured path can
         claim that file).
         """
+        # Recovery from a malformed store may overwrite it, but not a store that
+        # replaced it since load(): that one is a complete snapshot from another
+        # writer, and erasing it would lose their history.
+        if self._malformed_stamp is not None and self._malformed_stamp != self._path_stamp():
+            raise self._publication_conflict() from None
         if not self._publish_exclusive and (
             self._pre_upgrade_path is None or self._destination_read
         ):
             Path(tmp_path).replace(self._path)
+            self._malformed_stamp = None
             return
         if self._pre_upgrade_path is not None:
             state = self._destination_state()
@@ -600,6 +620,7 @@ class FileSystemTOINBackend:
                 raise self._publication_conflict() from None
             if state == "malformed":
                 Path(tmp_path).replace(self._path)
+                self._malformed_stamp = None
                 return
         try:
             os.link(tmp_path, self._path)
@@ -615,6 +636,7 @@ class FileSystemTOINBackend:
             Path(tmp_path).unlink()
         except OSError:
             pass
+        self._malformed_stamp = None
 
     def _refuse_foreign_store(self) -> None:
         """Refuse to overwrite a store a different configured path owns.
@@ -683,6 +705,17 @@ class FileSystemTOINBackend:
             and self._store_version is not None
             and not _store_present(self._path)
         )
+        if self._pre_upgrade_path is None:
+            # No sibling can claim this file, so classification reports "absent"
+            # even when it is present. A file that does not parse as a store of
+            # this layout holds no history, so recovery may overwrite it.
+            self._malformed_stamp = (
+                self._path_stamp()
+                if _store_present(self._path) and not self._owner_matches(self._path)
+                else None
+            )
+        else:
+            self._malformed_stamp = self._path_stamp() if destination_state == "malformed" else None
         read_path = self._read_path(destination_state)
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path

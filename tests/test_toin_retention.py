@@ -1240,17 +1240,19 @@ def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save
 ) -> None:
     """The reverse order: the explicitly configured backend publishes second.
 
-    Both backends load while ``toin.v3.json`` is absent. The ``toin.json``
-    backend publishes while the explicit backend is serializing; the explicit
-    save must refuse rather than rename over that store.
+    ``toin.v3.json`` holds a truncated store, which both backends find
+    writable (no readable history). The ``toin.json`` backend recovers first and
+    publishes a valid snapshot while the explicit backend is serializing; the
+    explicit save must refuse rather than overwrite that recovery.
     """
     legacy = tmp_path / "toin.json"
     explicit = tmp_path / "toin.v3.json"
     _legacy_v2_store(legacy, range(0, 2))
+    explicit.write_bytes(b"{")
 
     toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(explicit), auto_save_interval=0))
     other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(legacy), auto_save_interval=0))
-    assert not explicit.exists()
+    assert explicit.exists()
 
     real_mkstemp = fs_backend_module.tempfile.mkstemp
     published: list[bytes] = []
