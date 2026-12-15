@@ -11,6 +11,7 @@ providers therefore keep the counter they resolved first.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -85,6 +86,21 @@ def test_anthropic_provider_counter_survives_a_vocab_arriving(vocab: _Vocab) -> 
     vocab.seed()
     assert provider.get_token_counter("claude-haiku-4-5") is first
     assert provider.get_token_counter("claude-haiku-4-5").count_messages(MESSAGES) == before
+
+
+def test_offline_fallback_counts_all_text_at_one_ratio(vocab: _Vocab) -> None:
+    """Without a vocab, gpt-4o falls back to estimation on both the registry and
+    the provider path. That estimate must not depend on whether the text parses
+    as JSON, or a JSON array and its compressed form are counted at different
+    ratios."""
+    from headroom.providers.openai import OpenAIProvider
+
+    rows = json.dumps([{"id": i, "status": "ok", "region": "eu"} for i in range(200)])
+    registry_counter = TokenizerRegistry.get("gpt-4o")
+    provider_counter = OpenAIProvider().get_token_counter("gpt-4o")
+    for counter in (registry_counter, provider_counter):
+        assert counter.count_text(rows + " (truncated)") >= counter.count_text(rows)
+    assert registry_counter.count_text(rows) == provider_counter.count_text(rows)
 
 
 def test_sdk_request_totals_use_one_unit_when_the_vocab_arrives(
