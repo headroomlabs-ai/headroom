@@ -2161,6 +2161,83 @@ def test_routing_survives_a_sibling_read_that_only_now_succeeds(tmp_path, monkey
     assert len(again._patterns) == 3
 
 
+def test_first_save_creates_the_absent_configured_store_next_to_a_foreign_sibling(
+    tmp_path, monkeypatch
+) -> None:
+    """A foreign sibling must not block the very first save at an absent path.
+
+    The sibling is denied at startup, so writes are routed there to protect a
+    possible migration. It turns out to be another configured path's store and
+    the configured name is confirmed absent: nothing waits anywhere, so the
+    configured store is created exclusively and the neighbour is untouched.
+    """
+    path = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 11)
+    neighbour.save()
+    neighbour_bytes = sibling.read_bytes()
+    assert not path.exists()
+
+    _deny_sibling_opens(monkeypatch, sibling, 2)
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert toin._patterns == {}  # nothing to read anywhere
+
+    _record(toin, 99)
+    toin.save()
+    toin.save()  # the second save must replace the store it created
+
+    assert toin._dirty is False
+    assert path.exists()
+    assert sibling.read_bytes() == neighbour_bytes
+    assert _signature(99).structure_hash in path.read_text(encoding="utf-8")
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(restarted._patterns) == 1
+
+
+def test_oversized_foreign_sibling_leaves_the_configured_name_writable(tmp_path) -> None:
+    """A header naming another owner is a verdict, not an unverifiable migration.
+
+    Above the load limit the sibling's body cannot be parsed, but its header
+    still identifies the owner. With a confirmed foreign owner and an absent
+    configured store, the configured name stays writable and its first
+    publication is an exclusive create.
+    """
+    sibling = tmp_path / "toin.v3.json.v3"
+    configured = tmp_path / "toin.v3.json"
+    padding = "x" * (5117 - len('{"version":"3.0","owner":"another-path","patterns":{}}'))
+    sibling.write_text(
+        json.dumps({"version": "3.0", "owner": "another-path", "patterns": {}, "pad": padding}),
+        encoding="utf-8",
+        newline="\n",
+    )
+    size = sibling.stat().st_size
+    neighbour_bytes = sibling.read_bytes()
+
+    for cap in (size, size - 1):
+        backend = FileSystemTOINBackend(str(configured), max_load_bytes=cap, store_version="3.0")
+        assert backend.load() == {}
+        backend.save({"version": "3.0", "patterns": {"unknown|unknown|aaaa": {"count": 1}}})
+        assert configured.exists(), f"cap={cap} left the configured store absent"
+        assert sibling.read_bytes() == neighbour_bytes
+        reloaded = FileSystemTOINBackend(str(configured), max_load_bytes=cap, store_version="3.0")
+        assert reloaded.load()["patterns"], f"cap={cap} did not read the configured store back"
+        configured.unlink()
+
+
+def test_non_object_store_is_treated_as_malformed(tmp_path, caplog) -> None:
+    """Valid JSON that is not an object holds no history, not an attribute error."""
+    path = tmp_path / "toin.v3.json"
+    path.write_text("[]", encoding="utf-8", newline="\n")
+
+    backend = FileSystemTOINBackend(str(path), store_version="3.0")
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.backends.filesystem"):
+        assert backend.load() == {}
+    assert backend.loaded_pre_upgrade is False
+
+
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
     """A lowered load limit must not reroute writes away from the migrated store.
 

@@ -412,7 +412,17 @@ class FileSystemTOINBackend:
         if self._oversized(sibling):
             version, owner = self._store_header(sibling)
             header_is_ours = version == self._store_version and owner == self._owner_token()
-            if header_is_ours or not self._path.exists():
+            if header_is_ours:
+                self._pre_upgrade_path = self._path
+                self._path = sibling
+                return
+            if isinstance(owner, str) and owner and not header_is_ours:
+                # The header names another configured path: this sibling is
+                # confirmed foreign, not an unverifiable migration. The
+                # configured name stays the write target and its exclusive
+                # creation leaves this store alone.
+                return
+            if not self._path.exists():
                 self._pre_upgrade_path = self._path
                 self._path = sibling
                 return
@@ -572,9 +582,22 @@ class FileSystemTOINBackend:
         if self._migrated_store_exists(self._path):
             self._sibling_routed_unreadable = False  # ours after all
             return
-        if self._migrated_store_unreadable or not self._history_loaded:
-            # Still unreadable, or this path's history was never loaded: the
-            # writes must not land on a store whose contents are unknown.
+        if self._migrated_store_unreadable:
+            # The sibling's ownership is unknown, so nothing here is settled:
+            # the writes wait rather than landing on a store that may hold
+            # this path's migrated history.
+            return
+        configured = self._pre_upgrade_path
+        if not _store_present(configured):
+            # A confirmed foreign sibling plus a confirmed-absent configured
+            # store: no history waits anywhere, so the write target returns
+            # and creates the store exclusively, leaving a concurrent
+            # publisher's file (and the neighbour) untouched.
+            self._return_to_configured_store(exclusive=True)
+            return
+        if not self._history_loaded:
+            # This path's history was never loaded: the writes must not land
+            # on a store whose contents are unknown.
             return
         if not self._configured_store_accepts_writes():
             # A configured store that still needs migrating (a pre-upgrade
@@ -593,13 +616,18 @@ class FileSystemTOINBackend:
             configured
         )
 
-    def _return_to_configured_store(self) -> None:
-        """Write to the configured store again, whose history load() imported."""
+    def _return_to_configured_store(self, *, exclusive: bool = False) -> None:
+        """Write to the configured store again.
+
+        ``exclusive`` is for a configured path confirmed absent: the first
+        publication then creates it without replacing anything a concurrent
+        writer may have put there.
+        """
         assert self._pre_upgrade_path is not None
         self._path, self._pre_upgrade_path = self._pre_upgrade_path, None
-        self._destination_read = True
+        self._destination_read = not exclusive
         self._destination_unread = False
-        self._publish_exclusive = False
+        self._publish_exclusive = exclusive
         self._malformed_stamp = None
         self._migrated_store_unreadable = False
         self._sibling_routed_unreadable = False
@@ -932,7 +960,10 @@ class FileSystemTOINBackend:
                 return {}
             with open(read_path) as f:
                 data: dict[str, Any] = json.load(f)
-                owner = data.get("owner") if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    logger.warning("Failed to load TOIN data from %s: not a JSON object", read_path)
+                    return {}
+                owner = data.get("owner")
                 if isinstance(owner, str) and owner and owner != self._owner_token():
                     if read_path == self._path:
                         raise ValueError(
