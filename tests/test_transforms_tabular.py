@@ -361,6 +361,7 @@ def test_whole_markdown_table_needs_a_piped_header_then_a_separator() -> None:
 def test_markdown_table_needs_multiple_columns() -> None:
     # Valid separator below, but the header is a single column -> not a table.
     assert _try_detect_markdown_table(["x|", "---|---", "y|"]) is None
+    assert not _is_md_separator("| --- || --- |")
 
 
 def test_delimited_needs_three_rows() -> None:
@@ -506,6 +507,20 @@ def test_markdown_table_inline_code_pipes_keep_detection_and_rag_guard_consisten
     escaped_single_col_header = "A \\| B\n---|---\nx|y\na|b"
     assert detect_content_type(escaped_single_col_header).content_type is not ContentType.TABULAR
     assert parse_tabular(escaped_single_col_header) is None
+
+    # Separator row with an empty internal cell (| --- || --- |) is not a valid table.
+    empty_sep_cell = "| Key \\| Alias | Status | Notes |\n| --- || --- |\n| a | ready | ok |\n| b | active | fine |"
+    assert detect_content_type(empty_sep_cell).metadata.get("format") != "markdown"
+    assert parse_tabular(empty_sep_cell) is None
+
+    # Valid pipe-delimited CSV export with empty first field before a dash row must still parse.
+    pipe_export = "name|status\n|unknown\n---|---\nAlice|ready\nBob|pending"
+    parsed_export = parse_tabular(pipe_export)
+    assert parsed_export == (
+        ["name", "status"],
+        [["", "unknown"], ["---", "---"], ["Alice", "ready"], ["Bob", "pending"]],
+        "csv",
+    )
 
     # Valid uniform table with inline-code and escaped pipes compresses as markdown.
     valid = "| Field | Type | Notes |\n| --- | --- | --- |\n" + "\n".join(

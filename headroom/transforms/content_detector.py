@@ -771,16 +771,28 @@ def _md_cell_count(row: str) -> int:
 
 def _is_md_separator(row: str) -> bool:
     """True if `row` is a markdown table separator (e.g. ``| --- | :--: |``)."""
-    cells = [c.strip() for c in row.strip().strip("|").split("|")]
-    cells = [c for c in cells if c != ""]
+    cells = _split_markdown_row(row, unescape=False)
     if len(cells) < 2:
         return False
     return all(_MD_SEP_CELL.match(c) for c in cells)
 
 
+def _has_collapsed_markdown_header(row: str) -> bool:
+    """True when escapes or inline code hide pipes so a piped header collapses to <2 cells."""
+    if _md_cell_count(row) >= 2:
+        return False
+    raw_cells = [c.strip() for c in row.strip().strip("|").split("|") if c.strip()]
+    return len(raw_cells) >= 2
+
+
 def _has_markdown_table_shape(lines: list[str]) -> bool:
-    """True when ``lines`` contains a piped header row followed by a separator."""
-    return any("|" in lines[i] and _is_md_separator(lines[i + 1]) for i in range(len(lines) - 1))
+    """True when ``lines`` contains a collapsed markdown header followed by a separator."""
+    return any(
+        "|" in lines[i]
+        and _has_collapsed_markdown_header(lines[i])
+        and _is_md_separator(lines[i + 1])
+        for i in range(len(lines) - 1)
+    )
 
 
 def _try_detect_markdown_table(lines: list[str]) -> DetectionResult | None:
