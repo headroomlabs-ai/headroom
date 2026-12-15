@@ -1180,9 +1180,7 @@ def test_first_and_later_publications_keep_owner_only_permissions(tmp_path) -> N
     store = tmp_path / "toin.v3.json"
     previous_umask = os.umask(0o002)
     try:
-        toin = ToolIntelligenceNetwork(
-            TOINConfig(storage_path=str(store), auto_save_interval=0, store_version="3.0")
-        )
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(store), auto_save_interval=0))
         _record(toin, 5)
         toin.save()
         first_mode = stat.S_IMODE(store.stat().st_mode)
