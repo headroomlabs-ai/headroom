@@ -302,7 +302,8 @@ def _legacy_routing_removal_confirmed(base_url: str, settings_path: Path) -> boo
 
     Such an install did write a loopback URL, but the scope's shared runtime
     port may have moved since (another agent's init updates it), so the URL
-    cannot be matched safely. Only an interactive user can confirm it.
+    cannot be matched safely. Only an interactive user can confirm it, and
+    only for the bare ``http://127.0.0.1:<port>`` that init writes.
     """
     if not sys.stdin or not sys.stdin.isatty():
         return False
@@ -362,7 +363,11 @@ def _claude_owned_routing(
         return _ClaudeRoutingOwnership()
     env = _json_file(settings_path).get("env")
     current = env.get("ANTHROPIC_BASE_URL") if isinstance(env, dict) else None
-    if not current or loopback_port(str(current)) is None:
+    port = loopback_port(str(current)) if current else None
+    if port is None or str(current) != _claude_proxy_url(port):
+        # Init only ever wrote the bare ``http://127.0.0.1:<port>``. A path,
+        # query or userinfo means another tool wrote it (e.g. the
+        # `wrap vscode-claude` project route): keep it, never offer it.
         return _ClaudeRoutingOwnership()
     current = str(current)
     if pending is not None and current != pending:

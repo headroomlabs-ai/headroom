@@ -322,6 +322,44 @@ def test_legacy_routing_after_a_codex_port_change_is_offered_by_its_url(
     assert "ANTHROPIC_BASE_URL" not in env
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:18788/p/my-project",  # `headroom wrap vscode-claude` project route
+        "http://127.0.0.1:18788/?project=my-project",
+        "http://team:s3cr3t-pw@127.0.0.1:18788",
+    ],
+)
+def test_legacy_noncanonical_loopback_url_is_kept_without_a_prompt(
+    init_env, monkeypatch, url
+) -> None:
+    """Init only ever wrote ``http://127.0.0.1:<port>``; anything else is not its own (review on #5186)."""
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert runner.invoke(fake_main, ["init", "--port", "18788", "claude"]).exit_code == 0
+    _make_legacy(init_cli)
+    payload = json.loads(settings.read_text(encoding="utf-8"))
+    payload["env"]["ANTHROPIC_BASE_URL"] = url
+    settings.write_text(json.dumps(payload), encoding="utf-8")
+    asked: list[str] = []
+    monkeypatch.setattr(
+        init_cli,
+        "_legacy_routing_removal_confirmed",
+        lambda current, path: asked.append(current) or True,
+    )
+
+    result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    assert asked == [], "a URL init did not write must not be offered for removal"
+    env = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env["ANTHROPIC_BASE_URL"] == url
+    assert f"Kept ANTHROPIC_BASE_URL in {settings}" in result.output
+    for part in ("my-project", "s3cr3t-pw", "team:"):
+        assert part not in result.output
+
+
 def test_hook_only_profile_stop_keeps_the_users_settings(init_env, monkeypatch) -> None:
     from headroom.install.providers import revert_mutations
 
