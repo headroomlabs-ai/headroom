@@ -2044,6 +2044,87 @@ def test_blocked_migration_keeps_the_legacy_rollback_file(tmp_path, monkeypatch)
     assert sibling.read_bytes() == neighbour_bytes
 
 
+def test_save_waits_when_the_configured_history_could_not_be_loaded(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Denying both files must not let a save replace the unread history.
+
+    The sibling is blocked, so the configured store is the fallback read; when
+    that read is denied too, this path's history is unknown. The write guard
+    must hold until a load actually reads it, whatever the sibling turns out
+    to be.
+    """
+    path = tmp_path / "toin.v3.json"
+    path.write_text(json.dumps(_saved_store(path, 2)), encoding="utf-8", newline="\n")
+    configured_bytes = path.read_bytes()
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 11)
+    neighbour.save()
+    neighbour_bytes = sibling.read_bytes()
+
+    real_open = open
+    denied = {path, sibling}
+
+    def denied_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file) in denied:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as inner:
+        inner.setattr("builtins.open", denied_open)
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+
+    _record(toin, 99)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin.save()
+
+    assert toin._dirty is True
+    assert path.read_bytes() == configured_bytes  # the two patterns survive
+    assert sibling.read_bytes() == neighbour_bytes
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(restarted._patterns) == 2
+
+
+def test_save_waits_when_the_legacy_store_could_not_be_loaded(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A denied pre-upgrade read must not be replaced by a fresh sibling store.
+
+    With no sibling, the legacy file is the only history. Saving after a denied
+    read would create the versioned store with the new observation alone and
+    hide both legacy patterns on the next start.
+    """
+    path = tmp_path / "toin.json"
+    _legacy_v2_store(path, range(2))
+    legacy_bytes = path.read_bytes()
+
+    real_open = open
+
+    def denied_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file) == path:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as inner:
+        inner.setattr("builtins.open", denied_open)
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+
+    _record(toin, 99)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin.save()
+
+    assert toin._dirty is True
+    assert not _current_store_path(path).exists()  # no fresh store created
+    assert path.read_bytes() == legacy_bytes
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(restarted._patterns) == 2
+
+
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
     """A lowered load limit must not reroute writes away from the migrated store.
 

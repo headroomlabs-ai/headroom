@@ -339,6 +339,10 @@ class FileSystemTOINBackend:
         # rerouted to the configured name: that forks the store and loses what
         # was learned here.
         self._migrated_store_unreadable = False
+        # True once a load actually parsed this path's history. Returning the
+        # writes to the configured store without it would replace history this
+        # process never saw.
+        self._history_loaded = False
         if store_version:
             self.configure_version(store_version)
 
@@ -520,6 +524,28 @@ class FileSystemTOINBackend:
             and existing.get("owner") == self._owner_token()
         )
 
+    def _fallback_owner_state(self, path: Path) -> str:
+        """Classify a fallback file: ``ours``, ``foreign`` or ``unreadable``.
+
+        A read error is not an ownership verdict: it says nothing about who
+        owns the history, only that it is not available to this process.
+        """
+        if not _store_present(path):
+            return "ours"  # nothing to read, so nothing to misattribute
+        try:
+            if self._oversized(path):
+                return "unreadable"
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            return "unreadable"
+        if not isinstance(existing, dict):
+            return "unreadable"
+        owner = existing.get("owner")
+        if isinstance(owner, str) and owner and owner != self._owner_token():
+            return "foreign"
+        return "ours"
+
     def _recheck_sibling_ownership(self) -> None:
         """Re-decide the write target once the migrated sibling can be read.
 
@@ -536,7 +562,9 @@ class FileSystemTOINBackend:
         if self._migrated_store_exists(self._path):
             self._migrated_store_unreadable = False
             return
-        if self._migrated_store_unreadable:
+        if self._migrated_store_unreadable or not self._history_loaded:
+            # Still unreadable, or this path's history was never loaded: the
+            # writes must not land on a store whose contents are unknown.
             return
         if not self._configured_store_accepts_writes():
             # A configured store that still needs migrating (a pre-upgrade
@@ -851,6 +879,7 @@ class FileSystemTOINBackend:
     def _read_store(self) -> dict[str, Any]:
         """Read the active store; OSError propagates to load()."""
         self._recheck_sibling_ownership()
+        self._history_loaded = False
         destination_state = self._destination_state()
         # The guard mirrors the store this load actually read: reading the owned
         # destination reconciles its history, so no write guard is needed.
@@ -875,11 +904,11 @@ class FileSystemTOINBackend:
         else:
             self._malformed_stamp = self._path_stamp() if destination_state == "malformed" else None
         read_path = self._read_path(destination_state)
-        if read_path != self._path and not self._owner_matches(read_path):
-            # The fallback is reached because the destination could not be read.
-            # A pre-upgrade file that names another configured path is that
-            # path's store: importing it would attribute its history here, so
-            # nothing is read and the write guard stays.
+        if read_path != self._path and self._fallback_owner_state(read_path) == "foreign":
+            # A pre-upgrade file naming another configured path is that path's
+            # store: importing it would attribute its history here. A read
+            # error is not an ownership verdict, so it falls through to the
+            # read below and load() records the store as unread.
             return {}
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
@@ -898,6 +927,7 @@ class FileSystemTOINBackend:
                 return {}
             with open(read_path) as f:
                 data: dict[str, Any] = json.load(f)
+                self._history_loaded = True
                 if read_path == self._path and isinstance(data, dict):
                     owner = data.get("owner")
                     if isinstance(owner, str) and owner and owner != self._owner_token():
