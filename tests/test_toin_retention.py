@@ -1036,8 +1036,18 @@ def test_claim_after_the_final_absence_check_is_not_replaced(tmp_path, caplog, m
         if armed["done"]:
             return
         armed["done"] = True
+        # Another process finished publishing after the absence check; it does
+        # not share this process's lock, so its snapshot appears mid-publication.
         _record(other, 5)
-        other.save()  # publishes the complete store after the absence check
+        second.write_bytes(
+            json.dumps(
+                {
+                    "version": "3.0",
+                    "owner": "another-path",
+                    "patterns": {"unknown|unknown|aaaa": {"count": 1}},
+                }
+            ).encode()
+        )
         published.append(second.read_bytes())
 
     real_link = fs_backend_module.os.link
@@ -1279,6 +1289,64 @@ def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save
     assert toin._dirty
     [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
     assert "published after this process started" in failure.error
+
+
+@pytest.mark.parametrize("paused", ["explicit", "neighbor"])
+def test_recovery_replacement_is_not_raced_by_the_other_writer(
+    tmp_path, caplog, monkeypatch, paused
+) -> None:
+    """A writer paused just before its replacement still cannot be overwritten.
+
+    Both backends recover a truncated store. One is paused after validating it
+    and before replacing it; the other runs its own recovery in that window.
+    Exactly one save may succeed, the surviving file must be that save's
+    complete snapshot, and the other must stay dirty instead of erasing it.
+    """
+    legacy = tmp_path / "toin.json"
+    target = tmp_path / "toin.v3.json"
+    _legacy_v2_store(legacy, range(0, 2))
+    target.write_bytes(b"{")
+
+    networks = {
+        "explicit": ToolIntelligenceNetwork(
+            TOINConfig(storage_path=str(target), auto_save_interval=0)
+        ),
+        "neighbor": ToolIntelligenceNetwork(
+            TOINConfig(storage_path=str(legacy), auto_save_interval=0)
+        ),
+    }
+    winner = networks[paused]
+    loser = networks["neighbor" if paused == "explicit" else "explicit"]
+    monkeypatch.setattr(fs_backend_module, "_PUBLICATION_LOCK_TIMEOUT", 0.2)
+
+    real_replace = Path.replace
+    resumed: list[bytes] = []
+
+    def replace_paused(self_path, destination, *args, **kwargs):
+        if not resumed and Path(destination) == target:
+            resumed.append(b"")
+            with monkeypatch.context() as inner:
+                inner.setattr(Path, "replace", real_replace)
+                _record(loser, 5)
+                loser.save()  # the other writer's recovery, mid-replacement
+        return real_replace(self_path, destination, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "replace", replace_paused)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(winner, 9)
+        winner.save()
+
+    published = json.loads(target.read_text(encoding="utf-8"))
+    assert _signature(9).structure_hash in json.dumps(published)  # the paused writer won
+    assert winner._dirty is False
+    assert loser._dirty is True  # its snapshot was not erased, so it keeps work
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        loser.save()  # revalidated against the finished store
+
+    assert json.loads(target.read_text(encoding="utf-8")) == published
+    assert loser._dirty is True
 
 
 def test_explicit_v3_backend_keeps_saving_after_its_first_publication(tmp_path) -> None:

@@ -15,11 +15,14 @@ carries the version is written in place, so ``toin.json`` and
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,49 @@ _case_insensitive_volumes: dict[str, bool] = {}
 # limit. ``version`` and ``owner`` are written first, so this bounded prefix
 # answers without parsing (or holding) the store.
 _HEADER_PROBE_BYTES = 4096
+
+# How long a publication waits for another writer's publication to finish.
+# Publication only validates and renames, so a short wait is enough; running
+# out means another process is stuck mid-publication, which is not evidence
+# that the store is free.
+_PUBLICATION_LOCK_TIMEOUT = 5.0
+_PUBLICATION_LOCK_POLL = 0.02
+
+# fcntl is Unix-only; Windows uses msvcrt.locking instead.
+_fcntl: Any = None
+if os.name != "nt":
+    import fcntl as _fcntl
+
+
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive advisory lock on ``fd`` without waiting."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _release_lock(fd: int) -> None:
+    """Drop the advisory lock on ``fd``; the kernel does it if the process dies."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+    except OSError:
+        pass
 
 
 def _header_field(prefix: str, key: str) -> str | None:
@@ -582,7 +628,46 @@ class FileSystemTOINBackend:
             "refusing to overwrite history this process never loaded"
         )
 
+    @contextlib.contextmanager
+    def _publication_lock(self) -> Iterator[None]:
+        """Serialize publication against other TOIN writers of the same store.
+
+        Validating the destination and replacing it are two steps, and another
+        writer's recovery can land in between, so the loser would erase a
+        complete snapshot it never validated. Holding an exclusive advisory
+        lock across both makes the pair atomic among cooperating writers: the
+        one that wins publishes, the other revalidates the finished store and
+        refuses. A directory that cannot hold the lock file keeps the identity
+        check alone rather than failing the save.
+        """
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            yield
+            return
+        try:
+            deadline = time.monotonic() + _PUBLICATION_LOCK_TIMEOUT
+            while not _try_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        f"TOIN store {self._path} is being published by another "
+                        "process; refusing to write without having validated it"
+                    ) from None
+                time.sleep(_PUBLICATION_LOCK_POLL)
+            try:
+                yield
+            finally:
+                _release_lock(fd)
+        finally:
+            os.close(fd)
+
     def _publish(self, tmp_path: str) -> None:
+        """Publish under the store lock, so validation and replacement cannot race."""
+        with self._publication_lock():
+            self._publish_validated(tmp_path)
+
+    def _publish_validated(self, tmp_path: str) -> None:
         """Publish the serialized store at the write target without clobbering a claim.
 
         The ownership checks ran before serialization, so a store another
