@@ -36,10 +36,6 @@ _case_insensitive_volumes: dict[str, bool] = {}
 # answers without parsing (or holding) the store.
 _HEADER_PROBE_BYTES = 4096
 
-# Bytes per write when publishing the serialized temp file through an
-# exclusive create (streamed, so a large store is not held twice in memory).
-_COPY_CHUNK = 1 << 20
-
 
 def _header_field(prefix: str, key: str) -> str | None:
     """Value of a JSON string field in a store's leading bytes, else None.
@@ -561,6 +557,9 @@ class FileSystemTOINBackend:
         self._path = self._path.with_name(f"{self._path.name}.v{major}")
         self._destination_read = False
         self._publish_exclusive = False
+        # What was just read is now the rollback view, so the redaction pass
+        # that keeps raw legacy query text off disk applies to this file too.
+        self._loaded_pre_upgrade = True
 
     def _publication_conflict(self) -> ValueError:
         """Error for a write target another instance claimed after this process loaded."""
@@ -575,12 +574,14 @@ class FileSystemTOINBackend:
         The ownership checks ran before serialization, so a store another
         instance publishes in the meantime would be erased by ``os.replace``,
         which always overwrites. A destination this process never read is
-        published by an exclusive create instead: the kernel fails with
+        published by hard link instead: the kernel fails with
         ``FileExistsError`` rather than replacing whatever appeared, making the
-        first publication atomic against another backend claiming the path.
-        ``os.replace`` cannot do this and ``os.link`` is missing on some
-        filesystems, while ``O_CREAT | O_EXCL`` is the portable no-replace
-        primitive.
+        first publication atomic against another backend claiming the path, and
+        the linked file is the complete snapshot (the temp file's own 0600
+        mode included) — never an empty placeholder another backend would read
+        as malformed and replace. ``os.replace`` cannot do this, and a
+        create-then-fill fallback would expose a half-written store, so a
+        filesystem without hard links refuses the publication instead.
         The same holds for a versioned file configured in place
         (``toin.v3.json``) that was absent at load, since a ``toin.json``
         backend derives that path. A destination this process read or wrote is
@@ -601,20 +602,15 @@ class FileSystemTOINBackend:
                 Path(tmp_path).replace(self._path)
                 return
         try:
-            fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            os.link(tmp_path, self._path)
         except FileExistsError:
             raise self._publication_conflict() from None
-        try:
-            with os.fdopen(fd, "wb") as out, open(tmp_path, "rb") as src:
-                while chunk := src.read(_COPY_CHUNK):
-                    out.write(chunk)
-        except BaseException:
-            # Never leave a half-written store behind as someone's history.
-            try:
-                self._path.unlink()
-            except OSError:
-                pass
-            raise
+        except OSError:
+            raise ValueError(
+                f"TOIN store {self._path} cannot be published atomically on this "
+                "filesystem; refusing to write a store another process could "
+                "observe half-written"
+            ) from None
         try:
             Path(tmp_path).unlink()
         except OSError:

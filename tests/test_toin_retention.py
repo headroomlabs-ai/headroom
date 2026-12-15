@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1018,47 +1019,51 @@ def test_explicit_v3_backend_saves_after_reading_a_published_store(tmp_path, mon
 def test_claim_after_the_final_absence_check_is_not_replaced(tmp_path, caplog, monkeypatch) -> None:
     """A claim landing immediately before publication still wins.
 
-    ``toin.json`` finishes saving after the explicit backend's last absence
-    check. Publication must fail instead of renaming over that snapshot, even
-    where hard links are unavailable, so the exclusive create is the guard.
+    Another writer publishes the same path after this backend's last absence
+    check. Publication must fail instead of replacing that complete snapshot,
+    and must never expose a half-written store of its own.
     """
-    first = tmp_path / "toin.json"
     second = tmp_path / "toin.v3.json"
-    _legacy_v2_store(first, range(0, 2))
 
-    from_first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
     explicit = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
     assert not second.exists()
 
-    def no_hard_links(*args, **kwargs):
-        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
-
-    monkeypatch.setattr(fs_backend_module.os, "link", no_hard_links)
-
-    real_os_open = fs_backend_module.os.open
     published: list[bytes] = []
     armed = {"done": False}
 
-    def open_then_publish(path, flags, *args, **kwargs):
-        if (
-            not armed["done"]
-            and isinstance(path, (str, os.PathLike))
-            and Path(path) == second
-            and flags & os.O_EXCL
-        ):
-            armed["done"] = True
-            _record(from_first, 5)
-            from_first.save()  # completes after the final absence check
-            published.append(second.read_bytes())
-        return real_os_open(path, flags, *args, **kwargs)
+    def claim_once() -> None:
+        if armed["done"]:
+            return
+        armed["done"] = True
+        _record(other, 5)
+        other.save()  # publishes the complete store after the absence check
+        published.append(second.read_bytes())
 
-    monkeypatch.setattr(fs_backend_module.os, "open", open_then_publish)
+    real_link = fs_backend_module.os.link
+
+    def link_then_claim(src, dst, *args, **kwargs):
+        if Path(dst) == second:
+            claim_once()
+        return real_link(src, dst, *args, **kwargs)
+
+    real_fdopen = fs_backend_module.os.fdopen
+
+    def fdopen_then_claim(fd, *args, **kwargs):
+        # A create-then-fill publication would expose an empty store here,
+        # which the other backend reads as malformed and replaces.
+        claim_once()
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(fs_backend_module.os, "link", link_then_claim)
+    monkeypatch.setattr(fs_backend_module.os, "fdopen", fdopen_then_claim)
 
     with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
         _record(explicit, 7)
         explicit.save()
 
     assert published
+    assert json.loads(published[0].decode("utf-8"))["patterns"]  # complete snapshot
     assert second.read_bytes() == published[0]
     [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
     assert "published after this process started" in failure.error
@@ -1138,52 +1143,98 @@ def test_case_variant_appearing_after_the_listing_is_not_folded(tmp_path, monkey
     assert fs_backend_module._volume_is_case_insensitive(tmp_path) is False
 
 
-def test_publication_without_hard_links_refuses_a_concurrent_claim(
-    tmp_path, caplog, monkeypatch
-) -> None:
-    """A filesystem without hard links must not rename over a claim either.
+def test_publication_without_hard_links_is_refused(tmp_path, caplog, monkeypatch) -> None:
+    """Without a no-replace atomic primitive the save is refused, not renamed.
 
-    ``toin.json`` publishes while the explicit backend is serializing, and
-    ``os.link`` reports ``EOPNOTSUPP``. The explicit save rechecks the target
-    and refuses instead of replacing the first snapshot.
+    A create-then-fill fallback would expose an empty store that another
+    backend reads as malformed and replaces, losing this snapshot.
     """
     first = tmp_path / "toin.json"
-    second = tmp_path / "toin.v3.json"
     _legacy_v2_store(first, range(0, 2))
+    before = first.read_bytes()
 
     from_first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
-    explicit = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
-    assert not second.exists()
 
     def no_hard_links(*args, **kwargs):
         raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
     monkeypatch.setattr(fs_backend_module.os, "link", no_hard_links)
 
-    real_mkstemp = fs_backend_module.tempfile.mkstemp
-    published: list[bytes] = []
-    armed = {"done": False}
-
-    def mkstemp_then_publish(*args, **kwargs):
-        created = real_mkstemp(*args, **kwargs)
-        if not armed["done"]:
-            armed["done"] = True
-            _record(from_first, 5)
-            from_first.save()  # the toin.json backend publishes first
-            published.append(second.read_bytes())
-        return created
-
-    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", mkstemp_then_publish)
-    _record(from_first, 9)
-
     with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
-        _record(explicit, 7)
-        explicit.save()
+        _record(from_first, 5)
+        from_first.save()
 
-    assert published
-    assert second.read_bytes() == published[0]
+    assert first.read_bytes() == before  # the rollback view is untouched
     [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
-    assert "published after this process started" in failure.error
+    assert "cannot be published atomically" in failure.error
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_first_and_later_publications_keep_owner_only_permissions(tmp_path) -> None:
+    """A fresh store is 0600 on creation, like every rewrite of it.
+
+    An exclusive create under umask 002 would land at 0664 for the first save
+    and 0600 for the next one, publishing the store more widely than mkstemp
+    ever does.
+    """
+    store = tmp_path / "toin.v3.json"
+    previous_umask = os.umask(0o002)
+    try:
+        toin = ToolIntelligenceNetwork(
+            TOINConfig(storage_path=str(store), auto_save_interval=0, store_version="3.0")
+        )
+        _record(toin, 5)
+        toin.save()
+        first_mode = stat.S_IMODE(store.stat().st_mode)
+        _record(toin, 6)
+        toin.save()
+        second_mode = stat.S_IMODE(store.stat().st_mode)
+    finally:
+        os.umask(previous_umask)
+
+    assert first_mode == 0o600
+    assert second_mode == 0o600
+
+
+def test_legacy_raw_query_text_is_redacted_in_the_rollback_file(tmp_path, monkeypatch) -> None:
+    """A legacy store first read during load is pre-upgrade, so it is redacted.
+
+    The constructor's version probe is denied, so the configured
+    ``toin.v3.json`` looks current; the read still finds v2 and turns that file
+    into the rollback view. Its raw query keys must be redacted there too, not
+    only in the sibling that takes over the writes.
+    """
+    configured = tmp_path / "toin.v3.json"
+    _legacy_v2_store(configured, range(0, 2))
+    payload = json.loads(configured.read_text(encoding="utf-8"))
+    key = next(iter(payload["patterns"]))
+    payload["patterns"][key]["query_pattern_frequency"] = {
+        "1a2b3c4d:1a2b3c4d 5e6f7a8b:5e6f7a8b": 2,
+        "GET /status?token=SECRET-QUERY 0123456789abcdef:0123456789abcdef": 1,
+    }
+    configured.write_text(json.dumps(payload), encoding="utf-8")
+
+    real_open = open
+    denied = {"count": 0}
+
+    def deny_first_open(file, *args, **kwargs):
+        if (
+            isinstance(file, (str, os.PathLike))
+            and Path(file) == configured
+            and denied["count"] == 0
+        ):
+            denied["count"] += 1
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_first_open)
+
+    ToolIntelligenceNetwork(TOINConfig(storage_path=str(configured), auto_save_interval=0))
+    sibling = tmp_path / "toin.v3.json.v3"
+    assert sibling.exists()  # writes moved to the versioned sibling
+
+    assert "SECRET-QUERY" not in sibling.read_text(encoding="utf-8")
+    assert "SECRET-QUERY" not in configured.read_text(encoding="utf-8")
 
 
 def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save(
