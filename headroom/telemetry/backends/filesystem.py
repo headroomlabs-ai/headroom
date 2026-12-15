@@ -520,6 +520,36 @@ class FileSystemTOINBackend:
             and existing.get("owner") == self._owner_token()
         )
 
+    def _recheck_sibling_ownership(self) -> None:
+        """Re-decide the write target once the migrated sibling can be read.
+
+        Startup routed writes to the sibling only because it was unreadable
+        then. When access returns, a sibling that is not this path's own
+        migration is a neighbour's store: the healthy configured store keeps
+        the writes, and the sibling is left untouched. Still unreadable, or
+        too large to settle, keeps the guard and the pending writes.
+        """
+        if not self._migrated_store_unreadable or self._pre_upgrade_path is None:
+            return
+        if self._oversized(self._path):
+            return
+        if self._migrated_store_exists(self._path):
+            self._migrated_store_unreadable = False
+            return
+        if self._migrated_store_unreadable:
+            return
+        self._return_to_configured_store()
+
+    def _return_to_configured_store(self) -> None:
+        """Write to the configured store again, whose history load() imported."""
+        assert self._pre_upgrade_path is not None
+        self._path, self._pre_upgrade_path = self._pre_upgrade_path, None
+        self._destination_read = True
+        self._destination_unread = False
+        self._publish_exclusive = False
+        self._malformed_stamp = None
+        self._migrated_store_unreadable = False
+
     def _destination_state(self) -> str:
         """Classify the write target, retrying once when a read error is transient.
 
@@ -805,6 +835,7 @@ class FileSystemTOINBackend:
 
     def _read_store(self) -> dict[str, Any]:
         """Read the active store; OSError propagates to load()."""
+        self._recheck_sibling_ownership()
         destination_state = self._destination_state()
         # The guard mirrors the store this load actually read: reading the owned
         # destination reconciles its history, so no write guard is needed.
@@ -887,6 +918,8 @@ class FileSystemTOINBackend:
             ValueError: The existing file or serialized data exceeds the size limit.
             OSError: If persistence fails, so the caller can retain pending changes.
         """
+        # Access to the sibling can return between load() and this save.
+        self._recheck_sibling_ownership()
         try:
             # A file skipped by load() must not be replaced with partial state.
             if (

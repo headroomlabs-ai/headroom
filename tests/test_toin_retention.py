@@ -1862,6 +1862,7 @@ def _deny_sibling_opens(monkeypatch, migrated: Path, remaining: int) -> None:
         return real_open(file, *args, **kwargs)
 
     monkeypatch.setattr("builtins.open", guarded_open)
+    return real_open  # the undo value: ``open`` here already resolves to the guard
 
 
 def test_archive_restart_retries_a_transient_denial_on_the_migrated_store(
@@ -1932,6 +1933,44 @@ def test_archive_restart_with_a_persistent_denial_keeps_the_writes_pending(
     assert "refusing to overwrite" in refusal.error or "could not be read at load" in refusal.error
     assert second._dirty is True
     assert not path.exists()
+
+
+def test_archive_restart_returns_writes_to_the_configured_store_when_the_sibling_is_foreign(
+    tmp_path, monkeypatch
+) -> None:
+    """A sibling that is not ours must not keep the writes after a denial.
+
+    Startup cannot read the sibling and routes writes there to keep a migrated
+    history safe. When access returns and the sibling turns out to belong to
+    another configured path, the healthy configured store must keep saving and
+    the neighbour must stay untouched, instead of every save being refused.
+    """
+    path = tmp_path / "toin.v3.json"
+    path.write_text(json.dumps(_saved_store(path, 2)), encoding="utf-8", newline="\n")
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 7)
+    neighbour.save()
+    neighbour_bytes = sibling.read_bytes()
+
+    restore_open = _deny_sibling_opens(monkeypatch, sibling, 10)
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert restarted._backend.path == sibling  # guarded while unreadable
+
+    monkeypatch.setattr("builtins.open", restore_open)  # access returns
+    _record(restarted, 99)
+    restarted.save()
+
+    assert restarted._dirty is False
+    assert sibling.read_bytes() == neighbour_bytes  # the neighbour is untouched
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert _signature(99).structure_hash in json.dumps(saved)
+    assert len(saved["patterns"]) == 3
+
+    again = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(again._patterns) == 3
 
 
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
