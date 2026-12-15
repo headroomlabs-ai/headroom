@@ -1423,28 +1423,29 @@ _VARIABLE_RE = re.compile(rf"\$(?!(?<=:\$)(?:true|false)\b|[{_AFTER_PLAIN_DOLLAR
 _SUBSTITUTION_RE = re.compile(r"`|\$['(]")
 # What PowerShell splits or drops, when it runs a program, where the other shells see a
 # word: text right after a quoted word (`'x'-e`), a quote right after a "." and the like, a
-# "]", `@x`, `--%` and a list with quotes (`'a', 'b'`). And `\( ./show.sh \)`, which runs it.
+# "]", `@x`, `--%` and a list with quotes or tabs (`'a', 'b'`). And `\( ./show.sh \)`, which
+# runs show.sh.
 _POWERSHELL_SPLITS_RE = re.compile(
     r"""(?<!\S)(?:(['"])_*\1(?![\s|]|$)|(?:[^\w\s'"]|-[^\s.'"]*\.)['"]|[\]@]|--%)"""
-    r"""|,\s*[^\s|,]*['"]|['"][^\s|'"]*\s*,|\((?!\s*(?:!\s*)?(?:-[a-z]|/\())""",
+    r"""|,\s*[^\s|,]*['"]|['"][^\s|'"]*\s*,|\t *,|, *\t|\((?!\s*(?:!\s*)?(?:-[a-z]|/\())""",
     re.I,
 )
-# PowerShell reads these as a quote, a line break or, in a list, as part of a word.
-_POWERSHELL_CHARACTER_RE = re.compile("[^\\S \n]|[\u2018-\u201e]")
+# Only PowerShell reads these as a quote, a space or a line break.
+_POWERSHELL_CHARACTER_RE = re.compile("[^\\S \t\n]|[\u2018-\u201e]")
 # An option that PowerShell ends before a ".": `-n5./a.txt` is `-n5 ./a.txt`.
-_POWERSHELL_OPTION_RE = re.compile(r"\A(-[^-:.][^:.]*)(?=\.)")
+_POWERSHELL_OPTION_RE = re.compile(r"""(?<!\S)-[^-:.\s'"][^:.\s'"]*(?=\.)""")
 # What may stand before the program: a wrapper that only runs it, its options and numbers,
 # and a locale. Not xargs or `env -S`, which add arguments, nor another variable (`PATH=.`).
 _PLAIN_PREFIX_RE = re.compile(
-    r"(?:/usr/bin/)?(?:rtk|sudo|env|time|nice|ionice|nohup|stdbuf|command|timeout)"
+    r"(?:/(?:usr/)?bin/)?(?:rtk|sudo|env|time|nice|ionice|nohup|stdbuf|command|timeout)"
     r"|-(?!\w*S|-s)[\w=-]+|[\d.]+|(?:LC_\w+|LANG)=[\w.@-]*"
 )
 # A program in the project, which may be a script of that name: `./find`, `.\find`.
 _LOCAL_PROGRAM_RE = re.compile(r"(?![~/]|[a-z]:).*(?:/|\\(?!.*\.exe$))", re.I)
 # Stands for an unquoted `*`, `?` or `[` in _shell_words. The shell may put file names
-# there, and one of them may be named like an option.
+# there, and one of them may be named like an option. PowerShell drops the "./" of `./*`.
 _GLOB = "\1"
-_GLOB_OPTION_RE = re.compile(rf"(?:-[^=]*)?{_GLOB}")
+_GLOB_OPTION_RE = re.compile(rf"(?:-[^=]*|(?:\.[\\/]+)*){_GLOB}")
 # The space after a pipe, line breaks included.
 _AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
 
@@ -1466,18 +1467,17 @@ def _shell_words(text: str) -> list[list[str]]:
     readings = []
     for source, escape in ((bash, "\\"), (text, "")):
         masked = _mask_quoted(source if escape else source.replace("\\", "/"))
-        source = "".join(_GLOB if m in "*?[" else char for char, m in zip(source, masked))
+        cuts = set() if escape else {m.end() for m in _POWERSHELL_OPTION_RE.finditer(masked)}
+        source = "".join(
+            (" " if i in cuts else "") + (_GLOB if m in "*?[" else char)
+            for i, (char, m) in enumerate(zip(source, masked))
+        )
         lexer = shlex.shlex(source, posix=True)
         lexer.whitespace_split, lexer.escape, lexer.commenters = True, escape, ""
         try:
-            words = list(lexer)
+            readings.append(list(lexer))
         except ValueError:
-            continue
-        if not escape:
-            words = [
-                w for word in words for w in _POWERSHELL_OPTION_RE.sub("\\1\0", word).split("\0")
-            ]
-        readings.append(words)
+            pass
     return readings
 
 
@@ -1485,7 +1485,8 @@ def _shell_words(text: str) -> list[list[str]]:
 # `-ls`, `-printf`), or a glob that may be one: `-ex*`, `*`, but no find action fits `*.py`.
 _OTHER_OUTPUT_RE = {
     "find": re.compile(
-        rf"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)|(?:-\w*)?{_GLOB}(?:[^.]*$|.*\])", re.S
+        rf"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)|(?:-\w*|(?:\.[\\/]+)*){_GLOB}(?:[^.]*$|.*\])",
+        re.S,
     ),
     "fd": re.compile(rf"--exec|--format|-[A-Za-z]*[xX]|{_GLOB_OPTION_RE.pattern}"),
 }
