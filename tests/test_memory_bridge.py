@@ -381,6 +381,59 @@ class TestGenericParser:
         assert generic_parsed.sections[0].facts == ["- ```\n  - not a fact\n  ```"]
         assert generic_parsed.sections[1].facts == ["Done"]
 
+    def test_non_one_ordered_marker_only_opens_fence_when_not_interrupting_paragraph(self):
+        paragraph_cont = (
+            "## Notes\n"
+            "- Keep first\n\n"
+            "The next step requires a shell.\n"
+            "2. ```sh\n"
+            "   - Keep second\n"
+        )
+        assert parse_claude_code_memory(paragraph_cont).sections[0].facts == [
+            "Keep first",
+            "Keep second",
+        ]
+        assert parse_generic_markdown(paragraph_cont).sections[0].facts == [
+            "Keep first",
+            "The next step requires a shell.",
+            "2. ```sh",
+            "Keep second",
+        ]
+
+        ordered_after_blank = (
+            "## Notes\n"
+            "- Keep first\n\n"
+            "The next step requires a shell.\n\n"
+            "2. ```sh\n"
+            "   - not a fact\n"
+            "   ```\n"
+            "- Keep second\n"
+        )
+        assert parse_claude_code_memory(ordered_after_blank).sections[0].facts == [
+            "Keep first",
+            "Keep second",
+        ]
+        assert parse_generic_markdown(ordered_after_blank).sections[0].facts == [
+            "Keep first",
+            "The next step requires a shell.",
+            "2. ```sh\n   - not a fact\n   ```",
+            "Keep second",
+        ]
+
+    def test_nested_list_marker_opening_fence_keeps_inner_bullets_out_of_facts_in_both_modes(self):
+        content = "## Notes\n- Outer\n  - ```\n    - example only\n    ```\n    - Keep this\n"
+        claude_parsed = parse_claude_code_memory(content)
+        assert [s.heading for s in claude_parsed.sections] == ["Notes"]
+        assert claude_parsed.sections[0].facts == ["Outer", "Keep this"]
+
+        generic_parsed = parse_generic_markdown(content)
+        assert [s.heading for s in generic_parsed.sections] == ["Notes"]
+        assert generic_parsed.sections[0].facts == [
+            "Outer",
+            "  - ```\n    - example only\n    ```",
+            "Keep this",
+        ]
+
 
 class TestFormatDetection:
     def test_detect_claude_code(self):

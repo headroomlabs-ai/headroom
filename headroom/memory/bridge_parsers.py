@@ -222,12 +222,19 @@ _LIST_ITEM_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])(?:([ \t]+)(.*))?$")
 
 
 @dataclass
+class _ListLevel:
+    content_indent: int
+    marker_kind: str
+
+
+@dataclass
 class _BlockState:
     fence: tuple[str, int] | None = None
     fence_indent: int = 0
     in_pre: bool = False
     pre_indent: int = 0
-    list_indent: int | None = None
+    list_stack: list[_ListLevel] = field(default_factory=list)
+    in_paragraph: bool = False
     block_id: int = 0
 
 
@@ -295,6 +302,19 @@ def _reindent_for_matching(line: str, strip_cols: int) -> str:
     return (" " * residual) + content
 
 
+def _can_interrupt_paragraph(
+    marker: str,
+    sep: str | None,
+    rest: str | None,
+) -> bool:
+    """Return True if a list marker can interrupt an active CommonMark paragraph."""
+    if not sep or not rest or not rest.strip():
+        return False
+    if marker[-1] in {".", ")"}:
+        return int(marker[:-1]) == 1
+    return True
+
+
 def _advance_block_state(
     line: str,
     state: _BlockState,
@@ -308,10 +328,10 @@ def _advance_block_state(
 
     if state.fence is not None:
         if stripped and leading < state.fence_indent:
-            # Dedented non-blank line closes the enclosing list item and its fence.
+            # Dedented non-blank line closes the fence and any tighter enclosing lists.
             state.fence = None
             state.fence_indent = 0
-            state.list_indent = None
+            state.in_paragraph = False
         else:
             next_fence, _ = _next_fence_state(
                 _reindent_for_matching(line, state.fence_indent),
@@ -320,55 +340,71 @@ def _advance_block_state(
             if next_fence is None:
                 state.fence = None
                 state.fence_indent = 0
+            state.in_paragraph = False
             return True, None
 
     if state.in_pre:
         if stripped and leading < state.pre_indent:
-            # Dedented non-blank line closes the enclosing list item and its <pre> block.
+            # Dedented non-blank line closes the <pre> block and any tighter enclosing lists.
             state.in_pre = False
             state.pre_indent = 0
-            state.list_indent = None
+            state.in_paragraph = False
         else:
             if _PRE_CLOSE_RE.search(line):
                 state.in_pre = False
                 state.pre_indent = 0
+            state.in_paragraph = False
             return True, None
 
-    if state.list_indent is not None and stripped and leading < state.list_indent:
-        state.list_indent = None
+    if not stripped:
+        state.in_paragraph = False
+        return False, None
 
-    marker_inner_line: str | None = None
-    if state.list_indent is None and not _THEMATIC_BREAK_RE.match(line):
-        list_match = _LIST_ITEM_RE.match(line)
-        if list_match:
-            lead, marker, sep, rest = (
-                list_match.group(1),
-                list_match.group(2),
-                list_match.group(3),
-                list_match.group(4),
-            )
-            state.list_indent = _list_content_indent(lead, marker, sep, rest)
-            if sep and rest:
-                sep_end = len(lead) + len(marker)
-                for ch in sep:
-                    sep_end += 4 - (sep_end % 4) if ch == "\t" else 1
-                marker_inner_line = (" " * max(0, sep_end - state.list_indent)) + rest
+    popped_kind: str | None = None
+    while state.list_stack and leading < state.list_stack[-1].content_indent:
+        popped_kind = state.list_stack.pop().marker_kind
 
-    if marker_inner_line is not None:
-        container_indent = state.list_indent or 0
-        inner_line = marker_inner_line
-    else:
-        container_indent = (
-            state.list_indent
-            if (state.list_indent is not None and leading >= state.list_indent)
-            else 0
+    container_indent = state.list_stack[-1].content_indent if state.list_stack else 0
+    inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
+
+    while True:
+        if _THEMATIC_BREAK_RE.match(inner_line):
+            state.in_paragraph = False
+            return False, None
+        list_match = _LIST_ITEM_RE.match(inner_line)
+        if not list_match:
+            break
+        lead, marker, sep, rest = (
+            list_match.group(1),
+            list_match.group(2),
+            list_match.group(3),
+            list_match.group(4),
         )
-        inner_line = _reindent_for_matching(line, container_indent) if container_indent else line
+        kind = marker[-1]
+        is_same_list_continuation = popped_kind is not None and kind == popped_kind
+        if (
+            state.in_paragraph
+            and not is_same_list_continuation
+            and not _can_interrupt_paragraph(marker, sep, rest)
+        ):
+            break
+        popped_kind = None
+        state.in_paragraph = False
+        rel_content_indent = _list_content_indent(lead, marker, sep, rest)
+        container_indent += rel_content_indent
+        state.list_stack.append(_ListLevel(container_indent, kind))
+        if not sep or not rest:
+            return False, None
+        sep_end = len(lead) + len(marker)
+        for ch in sep:
+            sep_end += 4 - (sep_end % 4) if ch == "\t" else 1
+        inner_line = (" " * max(0, sep_end - rel_content_indent)) + rest
 
     if _PRE_OPEN_RE.match(inner_line):
         state.block_id += 1
         state.in_pre = not bool(_PRE_CLOSE_RE.search(inner_line))
         state.pre_indent = container_indent if state.in_pre else 0
+        state.in_paragraph = False
         return True, None
 
     next_fence, in_fence = _next_fence_state(inner_line, None)
@@ -376,10 +412,16 @@ def _advance_block_state(
         state.block_id += 1
         state.fence = next_fence
         state.fence_indent = container_indent
+        state.in_paragraph = False
         return True, None
 
-    header_match = _ATX_HEADING_RE.match(line) if state.list_indent is None else None
-    return False, header_match
+    header_match = _ATX_HEADING_RE.match(inner_line)
+    if header_match:
+        state.in_paragraph = False
+        return False, header_match if not state.list_stack else None
+
+    state.in_paragraph = True
+    return False, None
 
 
 def detect_format(content: str) -> str:
