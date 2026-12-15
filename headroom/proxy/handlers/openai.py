@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -65,9 +66,12 @@ from headroom.proxy.tool_schema_savings_policy import (
 )
 from headroom.proxy.turn_hooks import conversation_from, run_responses_create_hooks
 from headroom.proxy.upstream_guard import (
+    bind_upstream_client,
     guarded_pin,
     is_safe_upstream_url,
     is_safe_upstream_url_async,
+    proxied_destination_listed,
+    upstream_client_key,
 )
 from headroom.proxy.ws_headers import WS_HOP_BY_HOP_HEADERS
 from headroom.proxy.ws_session_registry import (
@@ -590,6 +594,41 @@ def _upstream_pin_lapsed(url: str) -> bool:
     """True when this request pinned ``url``'s host and that pin has expired."""
     pin = guarded_pin(urlparse(url).hostname or "")
     return pin is not None and pin.is_expired()
+
+
+def _websocket_proxy_for_url(url: str) -> str | None:
+    """Return the system WebSocket proxy websockets would use for ``url``, if any."""
+    try:
+        from websockets.asyncio.client import get_proxy
+        from websockets.uri import parse_uri
+    except ImportError:
+        return None
+    try:
+        return get_proxy(parse_uri(url))
+    except (ValueError, TypeError):
+        return None
+
+
+def _websocket_no_redirect_connection(websockets_module: Any) -> type[Any] | None:
+    """Return a ClientConnection that refuses redirects for client-chosen upstreams."""
+    ClientConnection = getattr(websockets_module, "ClientConnection", None)
+    if not isinstance(ClientConnection, type):
+        try:
+            from websockets.asyncio.client import ClientConnection
+        except ImportError:
+            return None
+    connect = getattr(websockets_module, "connect", None)
+    try:
+        if "create_connection" not in inspect.signature(connect).parameters:
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    class _NoRedirectClientConnection(ClientConnection):
+        def process_redirect(self, exc: Exception) -> Exception:
+            return exc
+
+    return _NoRedirectClientConnection
 
 
 def _resolve_openai_chat_handler_path(base_url: str, model: str | None) -> str:
@@ -8106,6 +8145,45 @@ class OpenAIHandlerMixin:
             await websocket.close(code=1008, reason="origin not allowed")
             return
 
+        client_info = getattr(websocket, "client", None)
+        client_host = getattr(client_info, "host", None)
+        if client_host:
+            bind_upstream_client(upstream_client_key(str(client_host)))
+
+        raw_upstream_override = _header_get(ws_headers, _OPENAI_BASE_URL_HEADER)
+        has_upstream_override = bool(raw_upstream_override and raw_upstream_override.strip())
+        try:
+            from fastapi import HTTPException
+
+            custom_upstream_base_url = await _resolve_openai_upstream_base_async(ws_headers)
+        except ValueError:
+            logger.warning(
+                "event=websocket_invalid_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="invalid upstream base URL")
+            return
+        except HTTPException:
+            logger.warning(
+                "event=websocket_unsafe_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="unsafe upstream base URL")
+            return
+        if has_upstream_override and custom_upstream_base_url is None:
+            logger.warning(
+                "event=websocket_invalid_base_url request_id=%s session_id=%s path=%s",
+                request_id,
+                session_id,
+                _ws_path,
+            )
+            await websocket.close(code=1008, reason="invalid upstream base URL")
+            return
+
         # Budget check
         cost_tracker = self.cost_tracker
         if cost_tracker:
@@ -8244,10 +8322,45 @@ class OpenAIHandlerMixin:
                 f"[{request_id}] WS: ChatGPT session auth detected, routing to chatgpt.com"
             )
         else:
-            # API key auth → route to configured OpenAI API URL
-            base = self.OPENAI_API_URL
-            ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-            upstream_url = build_copilot_upstream_url(ws_base, "/v1/responses")
+            # API key auth → route to the OpenAI API, a client-selected
+            # compatible upstream (x-headroom-base-url), or a configured gateway.
+            if custom_upstream_base_url is not None:
+                base = custom_upstream_base_url
+                handler_path = _resolve_openai_handler_path(
+                    ws_headers, handler_path=_OPENAI_RESPONSES_PATH
+                )
+            else:
+                base = self.OPENAI_API_URL
+                handler_path = "/v1/responses"
+            ws_base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+            upstream_url = build_copilot_upstream_url(ws_base, handler_path)
+            ws_query = getattr(_ws_url_obj, "query", "") if _ws_url_obj is not None else ""
+            if ws_query:
+                upstream_url = _append_request_query(upstream_url, ws_query)
+
+        ws_connect_kwargs: dict[str, Any] = {}
+        ws_pin = None
+        ws_pinned_addresses: tuple[str, ...] = ()
+        if custom_upstream_base_url is not None and not is_chatgpt_auth:
+            no_redirect_connection = _websocket_no_redirect_connection(websockets)
+            if no_redirect_connection is not None:
+                ws_connect_kwargs["create_connection"] = no_redirect_connection
+            ws_hostname = urlparse(upstream_url).hostname or ""
+            ws_pin = guarded_pin(ws_hostname)
+            if ws_pin is not None:
+                proxy_url = _websocket_proxy_for_url(upstream_url)
+                if proxy_url is not None:
+                    if not proxied_destination_listed(custom_upstream_base_url):
+                        logger.warning(
+                            "event=websocket_proxied_custom_upstream_refused "
+                            "request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="cannot pin proxied upstream")
+                        return
+                elif ws_pin.addresses:
+                    ws_pinned_addresses = ws_pin.addresses
 
         # Resolve Copilot auth for this upstream FIRST, before any generic
         # OpenAI-key fallback below -- ensures a real client-supplied Copilot
@@ -8283,14 +8396,21 @@ class OpenAIHandlerMixin:
         # real client-supplied Copilot credential is never mistaken for, or
         # clobbered by, this unrelated OpenAI-key fallback.
         if not any(k.lower() == "authorization" for k in upstream_headers):
-            api_key = os.environ.get("OPENAI_API_KEY")
-            if api_key:
-                upstream_headers["Authorization"] = f"Bearer {api_key}"
-                logger.debug(f"[{request_id}] WS: injected Authorization from OPENAI_API_KEY env")
+            if custom_upstream_base_url is None:
+                api_key = os.environ.get("OPENAI_API_KEY")
+                if api_key:
+                    upstream_headers["Authorization"] = f"Bearer {api_key}"
+                    logger.debug(
+                        f"[{request_id}] WS: injected Authorization from OPENAI_API_KEY env"
+                    )
+                else:
+                    logger.warning(
+                        f"[{request_id}] WS: no Authorization header from client and "
+                        f"OPENAI_API_KEY not set — upstream will likely reject"
+                    )
             else:
                 logger.warning(
-                    f"[{request_id}] WS: no Authorization header from client and "
-                    f"OPENAI_API_KEY not set — upstream will likely reject"
+                    f"[{request_id}] WS: no Authorization header from client for custom upstream"
                 )
 
         # Ensure the required beta header is present — OpenAI returns 500 without it.
@@ -8440,6 +8560,8 @@ class OpenAIHandlerMixin:
 
             ws_connected = False
             ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            if ws_pinned_addresses:
+                ws_connect_attempts = max(ws_connect_attempts, len(ws_pinned_addresses))
             ws_last_err: Exception | None = None
             _upstream_connect_started = time.perf_counter()
             _upstream_connect_recorded = False
@@ -8447,16 +8569,33 @@ class OpenAIHandlerMixin:
             upstream: Any = None
             from headroom.proxy.helpers import merge_extra_headers
 
-            # The WS upstream is derived from config (chatgpt.com backend or
-            # OPENAI_API_URL), never from a request header.
+            # The WS upstream comes from the ChatGPT backend, the request's
+            # x-headroom-base-url override, or OPENAI_API_URL.
             upstream_headers = merge_extra_headers(
                 upstream_headers,
-                self.config.openai_extra_headers,
-                upstream_url=None,
+                self._openai_extra_headers_for_upstream(
+                    custom_upstream_base_url or self.OPENAI_API_URL
+                ),
+                upstream_url=custom_upstream_base_url,
                 config=self.config,
+                provider="openai",
             )
 
             for ws_attempt in range(ws_connect_attempts):
+                attempt_kwargs = dict(ws_connect_kwargs)
+                if ws_pin is not None:
+                    if ws_pin.is_expired():
+                        logger.warning(
+                            "event=websocket_upstream_pin_expired request_id=%s session_id=%s",
+                            request_id,
+                            session_id,
+                        )
+                        await websocket.close(code=1008, reason="upstream pin expired")
+                        return
+                    if ws_pinned_addresses:
+                        attempt_kwargs["host"] = ws_pinned_addresses[
+                            ws_attempt % len(ws_pinned_addresses)
+                        ]
                 try:
                     upstream = await websockets.connect(
                         upstream_url,
@@ -8484,6 +8623,7 @@ class OpenAIHandlerMixin:
                         # The relay must accept frames as large as the endpoints
                         # do, so do not cap the upstream payload size.
                         max_size=None,
+                        **attempt_kwargs,
                     )
                     ws_connected = True
                     if not _upstream_connect_recorded:
@@ -10863,6 +11003,11 @@ class OpenAIHandlerMixin:
                 from headroom.proxy.tls_diagnostics import describe_upstream_failure_async
 
                 await describe_upstream_failure_async(ws_err, upstream_url)
+                fallback_kwargs: dict[str, Any] = {}
+                if custom_upstream_base_url is not None:
+                    fallback_kwargs["http_url_override"] = upstream_url.replace(
+                        "wss://", "https://", 1
+                    ).replace("ws://", "http://", 1)
                 (
                     fb_input_tokens,
                     fb_output_tokens,
@@ -10871,7 +11016,12 @@ class OpenAIHandlerMixin:
                     fb_uncached_tokens,
                     ws_cache_inferred,
                 ) = await self._ws_http_fallback(
-                    websocket, body, first_msg_raw, upstream_headers, request_id
+                    websocket,
+                    body,
+                    first_msg_raw,
+                    upstream_headers,
+                    request_id,
+                    **fallback_kwargs,
                 )
                 # Fold the fallback's provider usage into the session totals so
                 # the WS session-end outcome records the authoritative wire-token
@@ -11160,6 +11310,8 @@ class OpenAIHandlerMixin:
         first_msg_raw: str,
         upstream_headers: dict[str, str],
         request_id: str,
+        *,
+        http_url_override: str | None = None,
     ) -> tuple[int, int, int, int, int, bool]:
         """Fall back to HTTP POST streaming when upstream WS fails.
 
@@ -11193,6 +11345,8 @@ class OpenAIHandlerMixin:
         is_chatgpt_fallback = has_chatgpt_account_header(upstream_headers)
         if is_chatgpt_fallback:
             http_url = codex_responses_http_url()
+        elif http_url_override is not None:
+            http_url = http_url_override
         else:
             http_url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/responses")
 
