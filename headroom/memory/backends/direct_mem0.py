@@ -954,6 +954,7 @@ class DirectMem0Adapter:
         new_content: str,
         reason: str | None = None,
         user_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> Memory:
         """Update an existing memory with new content.
 
@@ -963,6 +964,7 @@ class DirectMem0Adapter:
             reason: Reason for the update.
             user_id: When given, only a memory owned by this user is updated;
                 any other id is treated as not found.
+            metadata: Overlaid onto the stored payload's metadata by mem0.
 
         Returns:
             Updated Memory object.
@@ -975,14 +977,18 @@ class DirectMem0Adapter:
         if user_id is not None and not await self._is_owned_by(memory_id, user_id):
             raise ValueError(f"Memory {memory_id} not found")
 
+        update_kwargs: dict[str, Any] = {"memory_id": memory_id, "data": new_content}
+        if metadata:
+            update_kwargs["metadata"] = metadata
+
         try:
-            await asyncio.to_thread(
-                self._mem0_client.update,
-                memory_id=memory_id,
-                data=new_content,
-            )
+            await asyncio.to_thread(self._mem0_client.update, **update_kwargs)
         except Exception as e:
             raise ValueError(f"Failed to update memory: {e}") from e
+
+        stored_metadata: dict[str, Any] = {"update_reason": reason} if reason else {}
+        if metadata:
+            stored_metadata.update(metadata)
 
         return Memory(
             id=memory_id,
@@ -991,7 +997,7 @@ class DirectMem0Adapter:
             importance=0.5,
             created_at=_utcnow(),
             valid_from=_utcnow(),
-            metadata={"update_reason": reason} if reason else {},
+            metadata=stored_metadata,
         )
 
     async def delete_memory(

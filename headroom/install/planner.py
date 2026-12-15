@@ -23,7 +23,7 @@ from .models import (
     SupervisorKind,
     ToolTarget,
 )
-from .paths import validate_profile_name
+from .paths import validate_new_profile_name
 
 SUPPORTED_TARGETS = [
     ToolTarget.CLAUDE,
@@ -162,7 +162,7 @@ def build_manifest(
 ) -> DeploymentManifest:
     """Create a normalized deployment manifest."""
 
-    normalized_profile = validate_profile_name(profile)
+    normalized_profile = validate_new_profile_name(profile)
 
     # A Windows service must implement the Service Control Manager protocol.
     # The Python runner is an ordinary console process, so registering it with
