@@ -245,6 +245,60 @@ def _hamming_distance(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
+def _count_unique_fingerprints(fingerprints: Sequence[int], threshold: int) -> int:
+    """Count distinct 64-bit fingerprints under greedy Hamming clustering.
+
+    Uses pigeonhole multi-index banding for ``1 <= threshold < 16`` on larger
+    inputs: partitioning 64 bits into ``threshold + 1`` disjoint slices
+    guarantees any two fingerprints within ``threshold`` bits share at least
+    one identical slice, yielding the exact same result as a linear scan.
+    """
+    if not fingerprints:
+        return 0
+    if threshold < 0:
+        return len(fingerprints)
+    if threshold >= 64:
+        return 1
+    if threshold == 0:
+        return len(set(fingerprints))
+
+    if len(fingerprints) <= 32 or threshold >= 16:
+        clusters: list[int] = []
+        for fp in fingerprints:
+            if not any(_hamming_distance(fp, rep) <= threshold for rep in clusters):
+                clusters.append(fp)
+        return len(clusters)
+
+    bands = threshold + 1
+    band_specs: list[tuple[int, int]] = []
+    for b in range(bands):
+        start = (b * 64) // bands
+        end = ((b + 1) * 64) // bands
+        band_specs.append((start, (1 << (end - start)) - 1))
+
+    band_index: list[dict[int, list[int]]] = [{} for _ in range(bands)]
+    unique_count = 0
+
+    for fp in fingerprints:
+        matched = False
+        for b, (shift, mask) in enumerate(band_specs):
+            bucket = band_index[b].get((fp >> shift) & mask)
+            if bucket is not None and any((fp ^ rep).bit_count() <= threshold for rep in bucket):
+                matched = True
+                break
+        if not matched:
+            unique_count += 1
+            for b, (shift, mask) in enumerate(band_specs):
+                key = (fp >> shift) & mask
+                bucket = band_index[b].get(key)
+                if bucket is None:
+                    band_index[b][key] = [fp]
+                else:
+                    bucket.append(fp)
+
+    return unique_count
+
+
 def count_unique_simhash(items: Sequence[str], threshold: int = 3) -> int:
     """Count items with distinct content using SimHash.
 
@@ -260,22 +314,11 @@ def count_unique_simhash(items: Sequence[str], threshold: int = 3) -> int:
     """
     if not items:
         return 0
+    if threshold >= 64:
+        return 1
 
-    # Compute fingerprints
     fingerprints = [_simhash(item) for item in items]
-
-    # Greedy clustering: assign each item to the first matching cluster
-    clusters: list[int] = []  # Representative fingerprint per cluster
-    for fp in fingerprints:
-        matched = False
-        for rep in clusters:
-            if _hamming_distance(fp, rep) <= threshold:
-                matched = True
-                break
-        if not matched:
-            clusters.append(fp)
-
-    return len(clusters)
+    return _count_unique_fingerprints(fingerprints, threshold)
 
 
 def _validate_with_zlib(

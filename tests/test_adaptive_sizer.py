@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 
 from headroom.transforms.adaptive_sizer import (
+    _count_unique_fingerprints,
+    _hamming_distance,
     compute_optimal_k,
     compute_unique_bigram_curve,
+    count_unique_simhash,
 )
 
 
@@ -220,3 +223,41 @@ class TestBiasAndCaps:
         items = [json.dumps({"x": 1})] * 20
         k = compute_optimal_k(items, min_k=3)
         assert k >= 3
+
+
+def _linear_count_unique_fingerprints(fingerprints: list[int], threshold: int) -> int:
+    clusters: list[int] = []
+    for fp in fingerprints:
+        if not any(_hamming_distance(fp, rep) <= threshold for rep in clusters):
+            clusters.append(fp)
+    return len(clusters)
+
+
+class TestSimhashBandedDedup:
+    def test_banded_matches_linear_across_thresholds_and_band_boundaries(self):
+        """Banded dedup must match the linear scan identically across thresholds."""
+        base = 0xA5A5_5A5A_F00F_0FF0
+        fps: list[int] = []
+        for i in range(64):
+            fps.append(base ^ (1 << i))
+            fps.append(base ^ (1 << i) ^ (1 << ((i + 16) % 64)))
+            fps.append(base ^ (1 << i) ^ (1 << ((i + 1) % 64)) ^ (1 << ((i + 32) % 64)))
+        state = 0x9E37_79B9_7F4A_7C15
+        mask64 = (1 << 64) - 1
+        for _ in range(150):
+            state = (state ^ ((state << 13) & mask64)) & mask64
+            state = (state ^ (state >> 7)) & mask64
+            state = (state ^ ((state << 17) & mask64)) & mask64
+            fps.append(state)
+
+        for threshold in (0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 31, 63, 64):
+            assert _count_unique_fingerprints(fps, threshold) == _linear_count_unique_fingerprints(
+                fps, threshold
+            )
+
+    def test_count_unique_simhash_handles_large_and_threshold_edges(self):
+        assert count_unique_simhash([], threshold=3) == 0
+        items = _make_unique_items(60)
+        assert count_unique_simhash(items, threshold=64) == 1
+        assert count_unique_simhash(items, threshold=0) == 60
+        assert count_unique_simhash(items, threshold=3) >= 40
