@@ -1015,6 +1015,129 @@ def test_explicit_v3_backend_saves_after_reading_a_published_store(tmp_path, mon
     assert {_signature(5).structure_hash, _signature(9).structure_hash} <= saved
 
 
+def test_claim_after_the_final_absence_check_is_not_replaced(tmp_path, caplog, monkeypatch) -> None:
+    """A claim landing immediately before publication still wins.
+
+    ``toin.json`` finishes saving after the explicit backend's last absence
+    check. Publication must fail instead of renaming over that snapshot, even
+    where hard links are unavailable, so the exclusive create is the guard.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+
+    from_first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    explicit = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    assert not second.exists()
+
+    def no_hard_links(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(fs_backend_module.os, "link", no_hard_links)
+
+    real_os_open = fs_backend_module.os.open
+    published: list[bytes] = []
+    armed = {"done": False}
+
+    def open_then_publish(path, flags, *args, **kwargs):
+        if (
+            not armed["done"]
+            and isinstance(path, (str, os.PathLike))
+            and Path(path) == second
+            and flags & os.O_EXCL
+        ):
+            armed["done"] = True
+            _record(from_first, 5)
+            from_first.save()  # completes after the final absence check
+            published.append(second.read_bytes())
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(fs_backend_module.os, "open", open_then_publish)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(explicit, 7)
+        explicit.save()
+
+    assert published
+    assert second.read_bytes() == published[0]
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
+
+
+def test_legacy_store_read_after_a_denied_version_probe_keeps_the_rollback(
+    tmp_path, monkeypatch
+) -> None:
+    """A legacy layout only detected on read is not rewritten in place.
+
+    The constructor's version probe is denied, so the configured
+    ``toin.v3.json`` is treated as current. Load then reads v2 from it: the
+    file stays the rollback view and writes move to the versioned sibling.
+    """
+    configured = tmp_path / "toin.v3.json"
+    own_hashes = _legacy_v2_store(configured, range(0, 2))
+    configured_before = configured.read_bytes()
+
+    real_open = open
+    denied = {"count": 0}
+
+    def deny_first_read(file, *args, **kwargs):
+        if (
+            isinstance(file, (str, os.PathLike))
+            and Path(file) == configured
+            and denied["count"] == 0
+        ):
+            denied["count"] += 1
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_first_read)
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(configured), auto_save_interval=0))
+    loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+    assert loaded == own_hashes  # read on load despite the denied probe
+
+    _record(toin, 9)
+    toin.save()
+
+    assert configured.read_bytes() == configured_before  # v2 kept as rollback
+    sibling = tmp_path / "toin.v3.json.v3"
+    assert sibling.exists()  # writes moved to the versioned sibling
+    written = json.loads(sibling.read_text(encoding="utf-8"))
+    assert written["version"] == "3.0"
+    assert _signature(9).structure_hash in json.dumps(written)
+
+
+def test_case_variant_appearing_after_the_listing_is_not_folded(tmp_path, monkeypatch) -> None:
+    """A second entry created after the listing must not read as case folding.
+
+    Folding here would change this proxy's owner stamp, so its own store would
+    look foreign on the next load. The lookup re-lists before believing the
+    match and otherwise lets the exclusive write probe decide.
+    """
+    live = {"Toin.v3.json"}
+    listings = {"count": 0}
+
+    def fake_iterdir(self):
+        assert self == tmp_path
+        snapshot = sorted(live)
+        listings["count"] += 1
+        if listings["count"] == 1:
+            live.add("toin.v3.json")  # the variant lands after this listing
+        return iter([tmp_path / name for name in snapshot])
+
+    def fake_lexists(path):
+        name = Path(path).name
+        if name.startswith(".headroom_case_probe_"):
+            return False  # a case-sensitive volume: no folded probe spelling
+        return name in live
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    monkeypatch.setattr(fs_backend_module.os.path, "lexists", fake_lexists)
+    fs_backend_module._case_insensitive_volumes.pop(str(tmp_path), None)
+
+    assert fs_backend_module._volume_is_case_insensitive(tmp_path) is False
+
+
 def test_publication_without_hard_links_refuses_a_concurrent_claim(
     tmp_path, caplog, monkeypatch
 ) -> None:

@@ -36,6 +36,10 @@ _case_insensitive_volumes: dict[str, bool] = {}
 # answers without parsing (or holding) the store.
 _HEADER_PROBE_BYTES = 4096
 
+# Bytes per write when publishing the serialized temp file through an
+# exclusive create (streamed, so a large store is not held twice in memory).
+_COPY_CHUNK = 1 << 20
+
 
 def _header_field(prefix: str, key: str) -> str | None:
     """Value of a JSON string field in a store's leading bytes, else None.
@@ -125,6 +129,18 @@ def _volume_is_case_insensitive(parent: Path) -> bool | None:
                 # One spelling listed. It is the same entry on an insensitive
                 # volume exactly when the other spelling resolves.
                 if os.path.lexists(parent / variant_name):
+                    # It resolved -- which means one entry on an insensitive
+                    # volume only if the directory did not gain that spelling
+                    # meanwhile. An entry created between the listing and this
+                    # lookup is a second entry, and caching "insensitive" here
+                    # would fold this proxy's own owner stamp and disown its
+                    # store. Re-list to corroborate, else let the write probe
+                    # decide.
+                    try:
+                        if {child.name for child in parent.iterdir()} != names:
+                            break
+                    except OSError:
+                        return None
                     _case_insensitive_volumes[key] = True
                     return True
                 # It did not resolve. One stale observation must not be cached:
@@ -538,6 +554,14 @@ class FileSystemTOINBackend:
                 return hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
         return hashlib.sha256(str(self._owner).encode("utf-8", "surrogatepass")).hexdigest()
 
+    def _redirect_to_sibling(self) -> None:
+        """Write the versioned sibling, keeping the configured file as rollback."""
+        major = (self._store_version or "").split(".", 1)[0]
+        self._pre_upgrade_path = self._path
+        self._path = self._path.with_name(f"{self._path.name}.v{major}")
+        self._destination_read = False
+        self._publish_exclusive = False
+
     def _publication_conflict(self) -> ValueError:
         """Error for a write target another instance claimed after this process loaded."""
         return ValueError(
@@ -551,9 +575,12 @@ class FileSystemTOINBackend:
         The ownership checks ran before serialization, so a store another
         instance publishes in the meantime would be erased by ``os.replace``,
         which always overwrites. A destination this process never read is
-        published by hard link instead: the kernel fails with
+        published by an exclusive create instead: the kernel fails with
         ``FileExistsError`` rather than replacing whatever appeared, making the
         first publication atomic against another backend claiming the path.
+        ``os.replace`` cannot do this and ``os.link`` is missing on some
+        filesystems, while ``O_CREAT | O_EXCL`` is the portable no-replace
+        primitive.
         The same holds for a versioned file configured in place
         (``toin.v3.json``) that was absent at load, since a ``toin.json``
         backend derives that path. A destination this process read or wrote is
@@ -574,17 +601,20 @@ class FileSystemTOINBackend:
                 Path(tmp_path).replace(self._path)
                 return
         try:
-            os.link(tmp_path, self._path)
+            fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         except FileExistsError:
             raise self._publication_conflict() from None
-        except OSError:
-            # No hard links on this filesystem, so the create-if-absent publish
-            # is not available. Recheck for a claim made meanwhile rather than
-            # replacing it blindly; only an absent target is renamed over.
-            if _store_present(self._path):
-                raise self._publication_conflict() from None
-            Path(tmp_path).replace(self._path)
-            return
+        try:
+            with os.fdopen(fd, "wb") as out, open(tmp_path, "rb") as src:
+                while chunk := src.read(_COPY_CHUNK):
+                    out.write(chunk)
+        except BaseException:
+            # Never leave a half-written store behind as someone's history.
+            try:
+                self._path.unlink()
+            except OSError:
+                pass
+            raise
         try:
             Path(tmp_path).unlink()
         except OSError:
@@ -681,6 +711,19 @@ class FileSystemTOINBackend:
                         raise ValueError(
                             f"TOIN store {read_path} belongs to another configured path"
                         )
+                    version = data.get("version", "1.0")
+                    if (
+                        self._pre_upgrade_path is None
+                        and self._store_version is not None
+                        and isinstance(version, str)
+                        and version != self._store_version
+                    ):
+                        # The constructor's version probe could not read this
+                        # file, so the legacy layout is only visible now. Keep
+                        # it as the rollback view and write the versioned
+                        # sibling instead of rewriting it in the new layout.
+                        self._redirect_to_sibling()
+                        return data
                     # The store appeared and was read: this process now holds
                     # its history, so the next save may replace it.
                     self._destination_read = True
