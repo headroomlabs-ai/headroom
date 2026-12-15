@@ -1291,6 +1291,37 @@ def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save
     assert "published after this process started" in failure.error
 
 
+def test_recovery_is_refused_when_the_publication_lock_is_unavailable(tmp_path, caplog) -> None:
+    """A lock that cannot be opened refuses the write instead of racing.
+
+    An obstructed ``.lock`` path would leave validation and replacement
+    uncoordinated, so recovery fails closed: the work stays pending and lands
+    once the obstruction is gone.
+    """
+    legacy = tmp_path / "toin.json"
+    target = tmp_path / "toin.v3.json"
+    _legacy_v2_store(legacy, range(0, 2))
+    target.write_bytes(b"{")
+    (tmp_path / "toin.v3.json.lock").mkdir()
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(target), auto_save_interval=0))
+    _record(toin, 9)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin.save()
+
+    assert toin._dirty  # the recovery is kept, not dropped
+    assert target.read_bytes() == b"{"
+
+    (tmp_path / "toin.v3.json.lock").rmdir()
+
+    toin.save()
+
+    assert toin._dirty is False
+    published = json.loads(target.read_text(encoding="utf-8"))
+    assert _signature(9).structure_hash in json.dumps(published)
+
+
 @pytest.mark.parametrize("paused", ["explicit", "neighbor"])
 def test_recovery_replacement_is_not_raced_by_the_other_writer(
     tmp_path, caplog, monkeypatch, paused

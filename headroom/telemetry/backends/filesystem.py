@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -48,14 +49,14 @@ _PUBLICATION_LOCK_POLL = 0.02
 
 # fcntl is Unix-only; Windows uses msvcrt.locking instead.
 _fcntl: Any = None
-if os.name != "nt":
+if sys.platform != "win32":
     import fcntl as _fcntl
 
 
 def _try_lock(fd: int) -> bool:
     """Take an exclusive advisory lock on ``fd`` without waiting."""
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             os.lseek(fd, 0, os.SEEK_SET)
@@ -71,7 +72,7 @@ def _try_lock(fd: int) -> bool:
 def _release_lock(fd: int) -> None:
     """Drop the advisory lock on ``fd``; the kernel does it if the process dies."""
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             os.lseek(fd, 0, os.SEEK_SET)
@@ -637,15 +638,19 @@ class FileSystemTOINBackend:
         complete snapshot it never validated. Holding an exclusive advisory
         lock across both makes the pair atomic among cooperating writers: the
         one that wins publishes, the other revalidates the finished store and
-        refuses. A directory that cannot hold the lock file keeps the identity
-        check alone rather than failing the save.
+        refuses. A lock that cannot be opened at all also refuses: without it
+        the validation and the replacement are racy again, which is exactly
+        what the lock exists to prevent.
         """
         lock_path = self._path.with_name(self._path.name + ".lock")
         try:
             fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        except OSError:
-            yield
-            return
+        except OSError as e:
+            raise ValueError(
+                f"TOIN store {self._path} cannot take its publication lock "
+                f"({lock_path}): refusing to write without validating against "
+                "other writers"
+            ) from e
         try:
             deadline = time.monotonic() + _PUBLICATION_LOCK_TIMEOUT
             while not _try_lock(fd):
