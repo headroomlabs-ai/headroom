@@ -339,6 +339,11 @@ class FileSystemTOINBackend:
         # rerouted to the configured name: that forks the store and loses what
         # was learned here.
         self._migrated_store_unreadable = False
+        # Set when startup routed writes to the sibling because it could not be
+        # read. The decision outlives the first successful read of that sibling:
+        # it is only settled once this path's own history has been loaded and
+        # verified, so a later save does not resume against the wrong store.
+        self._sibling_routed_unreadable = False
         # True once a load actually parsed this path's history. Returning the
         # writes to the configured store without it would replace history this
         # process never saw.
@@ -378,12 +383,17 @@ class FileSystemTOINBackend:
         # migrated store on restart, not open a fresh store at the configured
         # name.
         sibling = self._path.with_name(self._path.name + f".v{store_version.split('.', 1)[0]}")
-        if self._migrated_store_exists(sibling) or self._migrated_store_unreadable:
+        if self._migrated_store_exists(sibling):
+            self._pre_upgrade_path = self._path
+            self._path = sibling
+            return
+        if self._migrated_store_unreadable:
             # Unreadable is not absent: the sibling still holds this path's
             # migrated history, so the write target stays there and save() is
             # guarded by the destination state until a read succeeds.
             self._pre_upgrade_path = self._path
             self._path = sibling
+            self._sibling_routed_unreadable = True
             return
         # An oversized sibling cannot be parsed under the load limit, but its
         # header is readable from a bounded prefix. Redirecting away from a
@@ -555,12 +565,12 @@ class FileSystemTOINBackend:
         the writes, and the sibling is left untouched. Still unreadable, or
         too large to settle, keeps the guard and the pending writes.
         """
-        if not self._migrated_store_unreadable or self._pre_upgrade_path is None:
+        if not self._sibling_routed_unreadable or self._pre_upgrade_path is None:
             return
         if self._oversized(self._path):
             return
         if self._migrated_store_exists(self._path):
-            self._migrated_store_unreadable = False
+            self._sibling_routed_unreadable = False  # ours after all
             return
         if self._migrated_store_unreadable or not self._history_loaded:
             # Still unreadable, or this path's history was never loaded: the
@@ -592,6 +602,7 @@ class FileSystemTOINBackend:
         self._publish_exclusive = False
         self._malformed_stamp = None
         self._migrated_store_unreadable = False
+        self._sibling_routed_unreadable = False
 
     def _destination_state(self) -> str:
         """Classify the write target, retrying once when a read error is transient.
@@ -904,12 +915,6 @@ class FileSystemTOINBackend:
         else:
             self._malformed_stamp = self._path_stamp() if destination_state == "malformed" else None
         read_path = self._read_path(destination_state)
-        if read_path != self._path and self._fallback_owner_state(read_path) == "foreign":
-            # A pre-upgrade file naming another configured path is that path's
-            # store: importing it would attribute its history here. A read
-            # error is not an ownership verdict, so it falls through to the
-            # read below and load() records the store as unread.
-            return {}
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
         )
@@ -927,13 +932,19 @@ class FileSystemTOINBackend:
                 return {}
             with open(read_path) as f:
                 data: dict[str, Any] = json.load(f)
-                self._history_loaded = True
-                if read_path == self._path and isinstance(data, dict):
-                    owner = data.get("owner")
-                    if isinstance(owner, str) and owner and owner != self._owner_token():
+                owner = data.get("owner") if isinstance(data, dict) else None
+                if isinstance(owner, str) and owner and owner != self._owner_token():
+                    if read_path == self._path:
                         raise ValueError(
                             f"TOIN store {read_path} belongs to another configured path"
                         )
+                    # A pre-upgrade fallback that names another configured path
+                    # is that path's store: importing it would attribute its
+                    # history here. The verdict comes from the parsed data, so
+                    # a probe that raced with the denial cannot pass it through.
+                    return {}
+                self._history_loaded = True
+                if read_path == self._path:
                     version = data.get("version", "1.0")
                     if (
                         self._pre_upgrade_path is None

@@ -1994,6 +1994,7 @@ def test_fallback_read_does_not_import_another_paths_store(tmp_path, monkeypatch
     neighbour.save()
 
     _deny_sibling_opens(monkeypatch, sibling, 10)
+    _deny_sibling_opens(monkeypatch, configured, 1)  # the ownership probe is denied
 
     explicit = ToolIntelligenceNetwork(
         TOINConfig(storage_path=str(configured), auto_save_interval=0)
@@ -2123,6 +2124,41 @@ def test_save_waits_when_the_legacy_store_could_not_be_loaded(
 
     restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
     assert len(restarted._patterns) == 2
+
+
+def test_routing_survives_a_sibling_read_that_only_now_succeeds(tmp_path, monkeypatch) -> None:
+    """Two denied opens must not leave the writer stuck on a foreign sibling.
+
+    Startup denies both sibling opens briefly, then access returns during the
+    load. The pending routing decision has to hold until the configured history
+    is loaded and its owner verified, and then resume saving there: clearing it
+    as soon as the sibling parses refuses every later save.
+    """
+    path = tmp_path / "toin.v3.json"
+    path.write_text(json.dumps(_saved_store(path, 2)), encoding="utf-8", newline="\n")
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 11)
+    neighbour.save()
+    neighbour_bytes = sibling.read_bytes()
+
+    _deny_sibling_opens(monkeypatch, sibling, 2)
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(restarted._patterns) == 2  # the configured history loaded
+
+    _record(restarted, 99)
+    restarted.save()
+
+    assert restarted._dirty is False
+    assert sibling.read_bytes() == neighbour_bytes
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert len(saved["patterns"]) == 3
+    assert _signature(99).structure_hash in json.dumps(saved)
+
+    again = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert len(again._patterns) == 3
 
 
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
