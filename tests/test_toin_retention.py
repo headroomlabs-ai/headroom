@@ -1850,6 +1850,90 @@ def test_archiving_the_rollback_copy_keeps_the_migrated_store(tmp_path) -> None:
     assert not path.exists()
 
 
+def _deny_sibling_opens(monkeypatch, migrated: Path, remaining: int) -> None:
+    """Make the first ``remaining`` opens of ``migrated`` fail with EACCES."""
+    real_open = open
+    state = {"left": remaining}
+
+    def guarded_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file) == migrated and state["left"] > 0:
+            state["left"] -= 1
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+
+
+def test_archive_restart_retries_a_transient_denial_on_the_migrated_store(
+    tmp_path, monkeypatch
+) -> None:
+    """A denial that clears on retry still finds the migrated history.
+
+    The archived rollback copy leaves the versioned sibling as the only store.
+    Refusing to read it once must not be mistaken for its absence: that would
+    write a fresh store at the configured name and orphan what was learned.
+    """
+    path = tmp_path / "toin.v3.json"
+    data = _saved_store(path, 2)
+    data["version"] = "2.0"
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+
+    first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    first.save()
+    migrated = first._backend.path
+    assert migrated != path
+    path.rename(tmp_path / f"{path.name}.archived")
+
+    _deny_sibling_opens(monkeypatch, migrated, 1)
+
+    second = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert second._backend.path == migrated
+    assert len(second._patterns) == 2
+
+    _record(second, 99)
+    second.save()
+
+    assert second._dirty is False
+    assert len(json.loads(migrated.read_text(encoding="utf-8"))["patterns"]) == 3
+    assert not path.exists()  # no fresh store at the configured name
+
+
+def test_archive_restart_with_a_persistent_denial_keeps_the_writes_pending(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Persistent denial leaves the writes pending, not rerouted to a new store.
+
+    The sibling still holds the migrated history, so an unreadable sibling is
+    not an absent one: save() stays guarded and the configured name is never
+    recreated with the history it could not read.
+    """
+    path = tmp_path / "toin.v3.json"
+    data = _saved_store(path, 2)
+    data["version"] = "2.0"
+    path.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+
+    first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    first.save()
+    migrated = first._backend.path
+    path.rename(tmp_path / f"{path.name}.archived")
+
+    _deny_sibling_opens(monkeypatch, migrated, 10)
+
+    second = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert second._backend.path == migrated
+    _record(second, 99)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        second.save()
+
+    [refusal] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    # An unreadable sibling counts as another instance's history: either guard
+    # (destination unread at load, or claimed by an unreadable store) refuses.
+    assert "refusing to overwrite" in refusal.error or "could not be read at load" in refusal.error
+    assert second._dirty is True
+    assert not path.exists()
+
+
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
     """A lowered load limit must not reroute writes away from the migrated store.
 

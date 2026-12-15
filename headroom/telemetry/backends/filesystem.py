@@ -334,6 +334,11 @@ class FileSystemTOINBackend:
         # only while it is still the same file: another instance can publish a
         # valid store over it in the meantime.
         self._malformed_stamp: tuple[int, int, int] | None = None
+        # Set when the migrated sibling could not be read at startup, not even
+        # on retry. Its history is unknown but present, so writes must not be
+        # rerouted to the configured name: that forks the store and loses what
+        # was learned here.
+        self._migrated_store_unreadable = False
         if store_version:
             self.configure_version(store_version)
 
@@ -369,7 +374,10 @@ class FileSystemTOINBackend:
         # migrated store on restart, not open a fresh store at the configured
         # name.
         sibling = self._path.with_name(self._path.name + f".v{store_version.split('.', 1)[0]}")
-        if self._migrated_store_exists(sibling):
+        if self._migrated_store_exists(sibling) or self._migrated_store_unreadable:
+            # Unreadable is not absent: the sibling still holds this path's
+            # migrated history, so the write target stays there and save() is
+            # guarded by the destination state until a read succeeds.
             self._pre_upgrade_path = self._path
             self._path = sibling
             return
@@ -485,12 +493,26 @@ class FileSystemTOINBackend:
         ownerless sibling is a legacy store from a differently configured
         proxy and must be left alone, not adopted and rewritten.
         """
-        try:
-            if self._oversized(path):
+        for attempt in range(2):
+            try:
+                if self._oversized(path):
+                    return False
+                with open(path, encoding="utf-8") as f:
+                    existing = json.load(f)
+            except FileNotFoundError:
                 return False
-            with open(path, encoding="utf-8") as f:
-                existing = json.load(f)
-        except (OSError, ValueError, AttributeError):
+            except OSError:
+                # A single failed open is not proof of absence: an atomic
+                # republish by another process clears on retry. Only a second
+                # failure marks the sibling unreadable for the caller.
+                if attempt:
+                    self._migrated_store_unreadable = True
+                continue
+            except (ValueError, AttributeError):
+                return False
+            self._migrated_store_unreadable = False
+            break
+        else:
             return False
         return (
             isinstance(existing, dict)
