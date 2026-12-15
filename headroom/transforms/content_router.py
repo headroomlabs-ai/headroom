@@ -966,7 +966,10 @@ def _command_segments(command: str) -> list[str]:
     return [command[begin:end].strip() for begin, end in segments if masked[begin:end].strip()]
 
 
-_EXPANDS_IN_QUOTES_RE = re.compile(r"`|\$\(|\$(?![\s|)/.,\\\"])")
+# A `$` before one of these is plain text to every shell (`"[$]"`, `"a$|b$"`), except
+# Bash's `$[1]`, which only makes a number. Before anything else it may be a variable.
+_AFTER_PLAIN_DOLLAR = r"\s|)\[\]}/.,;:%&<>"
+_EXPANDS_IN_QUOTES_RE = re.compile(rf"`|\$\(|\$(?![{_AFTER_PLAIN_DOLLAR}'\\\"])")
 
 
 def _mask_quoted(command: str) -> str:
@@ -1405,11 +1408,12 @@ _PLAIN_REDIRECT_RE = re.compile(
 )
 # What else in a masked command splits its words or starts another command: a background
 # `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`), Bash's brace list
-# (`{-exec,cat}`) and PowerShell's and zsh's `(...)`.
-_OTHER_SYNTAX_RE = re.compile(r"[&<>{(]")
+# (`{-exec,cat}`, but `src/{a,b}` makes paths) and PowerShell's and zsh's `(...)`, but not
+# a list of strings (`-Exclude @('a', 'b')`).
+_OTHER_SYNTAX_RE = re.compile(r"""[&<>]|(?<![*./])\{|\((?!(?<=@\()['"_,\s]*\))""")
 # A `$` that may expand, to nothing (`-e$X --files`) or to an option (`$ACTION`). Not the
 # one of PowerShell's `-Descending:$false`, nor one that ends a word (`fd .py$`).
-_VARIABLE_RE = re.compile(r"\$(?!(?<=:\$)(?:true|false)\b|[\s|]|$)", re.I)
+_VARIABLE_RE = re.compile(rf"\$(?!(?<=:\$)(?:true|false)\b|[{_AFTER_PLAIN_DOLLAR}]|$)", re.I)
 # A command substitution, whose own errors are printed too, and Bash's `$'...'`, which has
 # other escapes than `'...'`.
 _SUBSTITUTION_RE = re.compile(r"`|\$['(]")

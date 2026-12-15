@@ -816,6 +816,13 @@ _LISTING_COMMANDS = [
     "fd .py$",
     'fd "\\.(py|rs)$"',
     'rg "a$|b$" -l src',
+    'rg -l "[$]" .',
+    "rg -l [$] .",
+    'rg -l "\\$[a-z]" src',  # PowerShell: a path-like "\" and a plain "$"
+    "bash -lc \"rg -l 'foo$' .\"",
+    "rg -l foo -g *.{ts,tsx}",  # brace lists that can't make an option
+    "find src/{a,b} -name '*.py'",
+    "Get-ChildItem -Recurse -Name -Exclude @('a', \"b\")",
     'cd "$HOME/repo" && rg --files',
     "fdfind -H rs crates",
     "cd repo && rg --files",
@@ -908,6 +915,9 @@ _OTHER_COMMANDS = [
     "find . &>/dev/stdout cat steps.sh",  # dash: "&", then a redirect of cat
     # Bash's other ways to make an option, or a quote, out of something else.
     "find . {-exec,cat} steps.sh ';'",
+    "find . -ex{ec,} cat steps.sh ';'",
+    "rg --files (Write-Host x)",
+    "rg --files @(e:'cat steps.sh':)",
     "find . $'-exec' cat steps.sh ';'",
     "find . $\"-exec\" cat steps.sh ';'",
     "find . -ex$@ec cat steps.sh ';'",  # "$@" is empty
