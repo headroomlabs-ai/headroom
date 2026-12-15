@@ -1503,6 +1503,11 @@ def init(
             "global_scope": global_scope,
             "port": port,
             "port_flag_given": ctx.get_parameter_source("port") is not ParameterSource.DEFAULT,
+            "runtime_flags_given": frozenset(
+                name
+                for name in _RUNTIME_OPTIONS
+                if ctx.get_parameter_source(name) is not ParameterSource.DEFAULT
+            ),
             "backend": backend,
             "anyllm_provider": anyllm_provider,
             "region": region,
@@ -1529,6 +1534,43 @@ def init(
 
 def _ctx_value(ctx: click.Context, key: str) -> Any:
     return (ctx.obj or {}).get(key)
+
+
+# Runtime options of the `init` group, by parameter name, and the manifest
+# field each one is saved in.
+_RUNTIME_OPTIONS = {
+    "backend": "backend",
+    "anyllm_provider": "anyllm_provider",
+    "region": "region",
+    "memory": "memory_enabled",
+}
+
+
+def _init_runtime_options(
+    ctx: click.Context, *, keep_saved: bool, global_scope: bool
+) -> dict[str, Any]:
+    """``backend``, ``anyllm_provider``, ``region`` and ``memory`` for this init.
+
+    With ``keep_saved`` (``--no-routing``), an option not given on the command
+    line keeps the value the scope's runtime was set up with, instead of the
+    option's default: undoing routing must not switch the shared proxy's
+    backend, drop its region or turn memory off for the other agents using it.
+    An option that is given still wins.
+    """
+    options: dict[str, Any] = {
+        "backend": str(_ctx_value(ctx, "backend") or "anthropic"),
+        "anyllm_provider": _ctx_value(ctx, "anyllm_provider"),
+        "region": _ctx_value(ctx, "region"),
+        "memory": bool(_ctx_value(ctx, "memory")),
+    }
+    previous = _load_manifest_quietly(_runtime_profile(global_scope)) if keep_saved else None
+    if previous is None:
+        return options
+    given = _ctx_value(ctx, "runtime_flags_given") or frozenset()
+    for name, field in _RUNTIME_OPTIONS.items():
+        if name not in given:
+            options[name] = getattr(previous, field)
+    return options
 
 
 def _claude_init_port(port: int, *, flag_given: bool, no_routing: bool, global_scope: bool) -> int:
@@ -1576,10 +1618,7 @@ def init_claude(ctx: click.Context, no_routing: bool) -> None:
         targets=["claude"],
         global_scope=global_scope,
         port=port,
-        backend=str(_ctx_value(ctx, "backend") or "anthropic"),
-        anyllm_provider=_ctx_value(ctx, "anyllm_provider"),
-        region=_ctx_value(ctx, "region"),
-        memory=bool(_ctx_value(ctx, "memory")),
+        **_init_runtime_options(ctx, keep_saved=no_routing, global_scope=global_scope),
     )
 
 

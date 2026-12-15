@@ -473,6 +473,126 @@ def test_explicit_port_on_no_routing_rerun_wins(init_env, monkeypatch) -> None:
     assert _manifest(init_cli).port == 18790
 
 
+def test_printed_no_routing_command_keeps_the_runtime_options(init_env, monkeypatch) -> None:
+    """Following the warning's command must not reset the shared runtime (review on #5186)."""
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    routed = runner.invoke(
+        fake_main,
+        [
+            "init",
+            "--port",
+            "18787",
+            "--backend",
+            "bedrock",
+            "--region",
+            "us-west-2",
+            "--memory",
+            "claude",
+        ],
+    )
+    assert routed.exit_code == 0, routed.output
+    assert "headroom init --port 18787 claude --no-routing" in routed.output
+    stopped: list[object] = []
+    monkeypatch.setattr(init_cli, "stop_runtime", lambda manifest: stopped.append(manifest))
+
+    result = runner.invoke(fake_main, ["init", "--port", "18787", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    manifest = _manifest(init_cli)
+    assert (manifest.port, manifest.backend, manifest.region, manifest.memory_enabled) == (
+        18787,
+        "bedrock",
+        "us-west-2",
+        True,
+    )
+    assert stopped == [], "nothing changed, so the running proxy must not be stopped"
+    env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    assert "ANTHROPIC_BASE_URL" not in env
+
+
+def test_no_routing_keeps_memory_and_anyllm_provider(init_env, monkeypatch) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            fake_main,
+            ["init", "--backend", "anyllm", "--anyllm-provider", "openai", "--memory", "claude"],
+        ).exit_code
+        == 0
+    )
+
+    result = runner.invoke(fake_main, ["init", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    manifest = _manifest(init_cli)
+    assert (manifest.backend, manifest.anyllm_provider, manifest.memory_enabled) == (
+        "anyllm",
+        "openai",
+        True,
+    )
+
+
+def test_explicit_runtime_options_on_no_routing_still_win(init_env, monkeypatch) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            fake_main, ["init", "--backend", "bedrock", "--region", "us-west-2", "claude"]
+        ).exit_code
+        == 0
+    )
+
+    result = runner.invoke(
+        fake_main,
+        [
+            "init",
+            "--backend",
+            "vertex",
+            "--region",
+            "europe-west4",
+            "--memory",
+            "claude",
+            "--no-routing",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    manifest = _manifest(init_cli)
+    assert (manifest.backend, manifest.region, manifest.memory_enabled) == (
+        "vertex",
+        "europe-west4",
+        True,
+    )
+
+
+def test_explicit_backend_alone_keeps_the_saved_region(init_env, monkeypatch) -> None:
+    """Each option falls back on its own; one override does not reset the others."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            fake_main,
+            ["init", "--backend", "bedrock", "--region", "us-west-2", "--memory", "claude"],
+        ).exit_code
+        == 0
+    )
+
+    result = runner.invoke(fake_main, ["init", "--backend", "anthropic", "claude", "--no-routing"])
+
+    assert result.exit_code == 0, result.output
+    manifest = _manifest(init_cli)
+    assert (manifest.backend, manifest.region, manifest.memory_enabled) == (
+        "anthropic",
+        "us-west-2",
+        True,
+    )
+
+
 def test_cancelled_legacy_prompt_leaves_runtime_and_settings_unchanged(
     init_env, monkeypatch
 ) -> None:
