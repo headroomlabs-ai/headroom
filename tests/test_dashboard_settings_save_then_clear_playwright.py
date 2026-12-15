@@ -162,6 +162,29 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
     page.wait_for_load_state("networkidle")
 
 
+_GATE_JS = """
+window.__gated = {};  // path substring -> promise the response waits on
+(() => {
+  const orig = window.fetch;
+  window.fetch = async (url, opts) => {
+    const response = orig(url, opts);
+    for (const [path, gate] of Object.entries(window.__gated)) {
+      if (String(url).includes(path)) await gate;
+    }
+    return response;
+  };
+})();
+
+window._installGate = (path) => {
+  window.__gated[path] = new Promise(r => { window.__release = r; });
+};
+window._releaseGates = () => {
+  window.__release();
+  window.__gated = {};
+};
+"""
+
+
 def _input_for(page: Page, label: str):  # type: ignore[no-untyped-def,valid-type]
     return page.locator("label", has_text=label).locator("input")
 
@@ -326,3 +349,72 @@ def test_a_failing_schema_refresh_after_apply_keeps_the_write_as_baseline() -> N
         assert store.posts[0] == {"upstream_resolve_timeout_s": None}
         assert store.timeout is None
         browser.close()
+
+
+def test_edits_are_blocked_while_the_post_write_refresh_is_in_flight() -> None:
+    # Slow schema GET after a good docker apply. The refresh repaints the inputs
+    # from the file, so anything typed while it is in flight would be replaced --
+    # and then look unchanged to the next Save. The form locks instead.
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(_GATE_JS)
+        _open_settings(page, store)
+
+        timeout = _input_for(page, "Timeout Seconds")
+        timeout.fill("8")
+        page.evaluate("() => window._installGate('/settings/schema')")
+        page.get_by_role("button", name="Apply & Restart").click()
+        expect(timeout).to_be_disabled()
+
+        page.evaluate("() => window._releaseGates()")
+        _wait_idle(page, len(store.apply_posts), 1)
+        expect(timeout).to_be_enabled()
+        expect(timeout).to_have_value("8")
+
+        timeout.fill("")
+        _save(page, store, 1)
+        assert store.posts[0] == {"upstream_resolve_timeout_s": None}
+        assert store.timeout is None
+        browser.close()
+
+
+def _delayed_write_case(*, refresh_status: int) -> None:
+    """Type 5 while the 8-second POST is pending, then land the refresh."""
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(_GATE_JS)
+        _open_settings(page, store)
+
+        timeout = _input_for(page, "Timeout Seconds")
+        timeout.fill("8")
+        page.evaluate("() => window._installGate('/settings')")
+        page.get_by_role("button", name="Save", exact=True).click()
+        # The write owns the form until it comes back, so the 8 that was sent is
+        # still there and the baseline records 8 -- not whatever the box might
+        # have been moved to mid-flight.
+        expect(timeout).to_be_disabled()
+        expect(timeout).to_have_value("8")
+
+        store.schema_status = refresh_status
+        page.evaluate("() => window._releaseGates()")
+        _wait_idle(page, len(store.posts), 1)
+        expect(timeout).to_be_enabled()
+        expect(timeout).to_have_value("8")
+        assert store.timeout == 8
+
+        timeout.fill("5")
+        _save(page, store, 2)
+        assert store.posts[1] == {"upstream_resolve_timeout_s": 5}
+        browser.close()
+
+
+def test_an_edit_during_the_pending_write_survives_a_failed_refresh() -> None:
+    _delayed_write_case(refresh_status=503)
+
+
+def test_an_edit_during_the_pending_write_survives_a_good_refresh() -> None:
+    _delayed_write_case(refresh_status=200)

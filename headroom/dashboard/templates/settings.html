@@ -85,16 +85,19 @@
                             <div class="mb-4 last:mb-0">
                                 <label class="flex items-center justify-between gap-4">
                                     <span class="text-sm font-medium" x-text="field.label"></span>
+                                    <!-- Busy locks the inputs too: the refresh that
+                                         follows a write repaints them, so an edit typed
+                                         in that window would be silently replaced. -->
                                     <!-- bool -->
                                     <template x-if="field.type === 'bool'">
                                         <input type="checkbox" class="h-5 w-5 accent-cyan-400"
-                                               :disabled="isLocked(field)"
+                                               :disabled="isLocked(field) || busy"
                                                x-model="values[field.key]">
                                     </template>
                                     <!-- enum -->
                                     <template x-if="field.type === 'enum'">
                                         <select class="rounded px-2 py-1 text-sm w-56"
-                                                :disabled="isLocked(field)"
+                                                :disabled="isLocked(field) || busy"
                                                 x-model="values[field.key]">
                                             <!-- :selected, not just x-model: these options render after
                                                  x-model sets the value, so the browser would show the first. -->
@@ -109,21 +112,21 @@
                                         <input type="number" class="rounded px-2 py-1 text-sm w-56"
                                                :step="field.type === 'float' ? 'any' : '1'"
                                                :min="field.minimum" :max="field.maximum"
-                                               :disabled="isLocked(field)"
+                                               :disabled="isLocked(field) || busy"
                                                x-model.number="values[field.key]">
                                     </template>
                                     <!-- csv-list / host-list -->
                                     <template x-if="field.type === 'csv-list' || field.type === 'host-list'">
                                         <input type="text" class="rounded px-2 py-1 text-sm w-56"
                                                placeholder="comma,separated"
-                                               :disabled="isLocked(field)"
+                                               :disabled="isLocked(field) || busy"
                                                x-model="values[field.key]">
                                     </template>
                                     <!-- str / secret / header-map -->
                                     <template x-if="field.type === 'str' || field.type === 'header-map'">
                                         <input :type="field.secret ? 'password' : 'text'"
                                                class="rounded px-2 py-1 text-sm w-56"
-                                               :disabled="isLocked(field)"
+                                               :disabled="isLocked(field) || busy"
                                                x-model="values[field.key]"
                                                @input="delete clearedKeys[field.key]">
                                     </template>
@@ -233,12 +236,14 @@
                     }
                 },
 
-                markBaseline() {
-                    // The write succeeded, so what was sent is what is on disk now.
-                    // The refresh below can still fail (a 503, a restart); keeping the
-                    // baseline from the write means a clear made in between still
-                    // diffs as a real edit instead of posting `{}`.
-                    this.baselines = JSON.parse(JSON.stringify(this.values));
+                markBaseline(submitted) {
+                    // The write succeeded, so the snapshot taken before the request
+                    // is what is on disk now. Snapshotted, not read from the form:
+                    // by the time the response lands the form may have moved on. The
+                    // refresh below can also fail (a 503, a restart), and this keeps
+                    // a clear made afterwards diffing as a real edit instead of
+                    // posting `{}`.
+                    this.baselines = JSON.parse(JSON.stringify(submitted));
                 },
 
                 async rebaseline() {
@@ -286,6 +291,7 @@
 
                 async save() {
                     this.busy = true; this.status = 'Saving…'; this.fieldErrors = {};
+                    const submitted = JSON.parse(JSON.stringify(this.values));
                     try {
                         const res = await fetch('/settings', {
                             method: 'POST',
@@ -299,7 +305,7 @@
                             this.banner = changed.length ? ('Restart required to apply: ' + changed.join(', ')) : 'Saved — no changes to apply.';
                             this.applyMode = ''; this.applyCommand = '';
                             this.clearedKeys = {};
-                            this.markBaseline();
+                            this.markBaseline(submitted);
                             await this.rebaseline();
                         } else if (res.status === 422) {
                             this.fieldErrors = data.field_errors || {};
@@ -316,6 +322,7 @@
 
                 async applyAndRestart() {
                     this.busy = true; this.status = 'Applying…'; this.fieldErrors = {};
+                    const submitted = JSON.parse(JSON.stringify(this.values));
                     try {
                         const res = await fetch('/settings/apply', {
                             method: 'POST',
@@ -333,7 +340,7 @@
                         // restarting on them), so they are the new baseline. Without
                         // this, clearing a field afterwards diffs against the pre-apply
                         // value, posts `{}`, and the key stays on disk.
-                        this.markBaseline();
+                        this.markBaseline(submitted);
                         if (!(data.restarted && data.mode === 'service')) await this.rebaseline();
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {
