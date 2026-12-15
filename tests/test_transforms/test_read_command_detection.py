@@ -75,6 +75,8 @@ def test_simple_reads_are_detected(command: str) -> None:
         "cd\ncat foo.py; pytest -q",
         # A line continued before the connector does not end it.
         "cd /repo \\\n  && cat foo.py",
+        # Nor does a connector in its quoted path.
+        "cd 'a && b' && cat foo.py",
         # A read in the first segment survives a non-read tail.
         "cat foo.py && pytest -q",
         # Trailing and doubled separators produce empty segments, which are skipped.

@@ -885,10 +885,11 @@ def _strip_cd_prefix(command: str) -> str:
         return ""
     c = command.strip()
     while True:
-        m = re.match(r"^cd[^\S\n]+[^&;|\n]+(?:\\\n\s*)?(?:&&|;)\s*(.*)$", c, re.S)
-        if not m:
+        m = re.match(r"^cd[^\S\n]+[^&;|\n]+(?:\\\n\s*)?(&&|;)\s*(.*)$", c, re.S)
+        # A quoted connector is part of the path: `cd 'a && b'; cat a.py`.
+        if not m or _mask_quoted(c)[m.start(1)] == "_":
             break
-        c = m.group(1).strip()
+        c = m.group(2).strip()
     return c
 
 
@@ -965,6 +966,9 @@ def _command_segments(command: str) -> list[str]:
     return [command[begin:end].strip() for begin, end in segments if masked[begin:end].strip()]
 
 
+_EXPANDS_IN_QUOTES_RE = re.compile(r"`|\$\(|\$(?![\s|)/.,\\\"])")
+
+
 def _mask_quoted(command: str) -> str:
     """Mask quoted and escaped characters with underscores and comments with spaces.
 
@@ -972,8 +976,8 @@ def _mask_quoted(command: str) -> str:
     Shell operators inside quotes (``sed -n '/x >/p' foo.py``), after a backslash, or
     inside a comment are not shell syntax, and a search over the masked string does
     not mistake them for a redirect, pipe or command separator. The quote characters
-    themselves are kept, and so are ``$``, ``(`` and the backtick in double quotes,
-    where the shell still expands them.
+    themselves are kept, and so is what the shell still expands in double quotes: a
+    backtick, ``$(`` and the ``$`` of a variable, not that of a regex (``"a$|b$"``).
 
     Two shell rules keep word boundaries intact: a backslash-newline is a line
     continuation, so both characters become spaces (``cat a.py \\<newline>> b.py``
@@ -1003,7 +1007,9 @@ def _mask_quoted(command: str) -> str:
         if quote:
             if char == quote:
                 quote = ""
-            elif quote == "'" or char not in "$(`":
+            elif quote == '"' and (kept := _EXPANDS_IN_QUOTES_RE.match(command, i)):
+                i += len(kept[0]) - 1
+            else:
                 out[i] = "_"
         elif char in {"'", '"'}:
             quote = char
@@ -1398,9 +1404,12 @@ _PLAIN_REDIRECT_RE = re.compile(
     r"(?<!\S)(?:\d?>\s*(?:&\d|/dev/null|\$null)|<\s*/dev/null)(?=[\s|]|$)"
 )
 # What else in a masked command splits its words or starts another command: a background
-# `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`) and Bash's brace list
-# (`{-exec,cat}`).
-_OTHER_SYNTAX_RE = re.compile(r"[&<>{]")
+# `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`), Bash's brace list
+# (`{-exec,cat}`) and PowerShell's and zsh's `(...)`.
+_OTHER_SYNTAX_RE = re.compile(r"[&<>{(]")
+# A `$` that may expand, to nothing (`-e$X --files`) or to an option (`$ACTION`). Not the
+# one of PowerShell's `-Descending:$false`, nor one that ends a word (`fd .py$`).
+_VARIABLE_RE = re.compile(r"\$(?!(?<=:\$)(?:true|false)\b|[\s|]|$)", re.I)
 # A command substitution, whose own errors are printed too, and Bash's `$'...'`, which has
 # other escapes than `'...'`.
 _SUBSTITUTION_RE = re.compile(r"`|\$['(]")
@@ -1457,10 +1466,11 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
     if powershell:
         # PowerShell's escape: the "&" of `.\R`&D` is a character.
         command = re.sub("`[&|; ]", "__", command)
-    if any(
-        _SUBSTITUTION_RE.search(_mask_quoted(reading))
-        for reading in (command, command.replace("\\", "/"))
-    ):
+    # Both checks cover the `cd` prefix too, which is gone after this.
+    both = [_mask_quoted(text) for text in (command, command.replace("\\", "/"))]
+    if any(_SUBSTITUTION_RE.search(text) for text in both):
+        return False
+    if len({re.sub("[^|&;]", "_", text) for text in both}) > 1:
         return False
     segments = _command_segments(_strip_cd_prefix(command))
     if len(segments) != 1:
@@ -1481,7 +1491,7 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
             text[:start] + " " * (end - start) + text[end:]
             for text in (segment, masked, as_character)
         )
-    if _OTHER_SYNTAX_RE.search(masked):
+    if _OTHER_SYNTAX_RE.search(masked) or _VARIABLE_RE.search(f"{masked} {as_character}"):
         return False
     ends = [i for i, char in enumerate(masked) if char == "|"] + [len(masked)]
     starts = [0] + [i + 1 for i in ends[:-1]]
@@ -1520,8 +1530,6 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         return any(arg.lower() == "-relative" for arg in rest)
     if prog in _OTHER_OUTPUT_RE:
         readings = _shell_words(" ".join(rest))
-        if re.search(r"\$\w", masked + as_character):  # `find . $ACTION`
-            return False
         return bool(readings) and not any(
             _OTHER_OUTPUT_RE[prog].match(arg) for args in readings for arg in args
         )

@@ -813,6 +813,10 @@ _LISTING_COMMANDS = [
     "fd",
     "fd -e py",
     "fd '\\.py$' 2>$null",
+    "fd .py$",
+    'fd "\\.(py|rs)$"',
+    'rg "a$|b$" -l src',
+    'cd "$HOME/repo" && rg --files',
     "fdfind -H rs crates",
     "cd repo && rg --files",
     "sudo rg --files",
@@ -905,6 +909,12 @@ _OTHER_COMMANDS = [
     # Bash's other ways to make an option, or a quote, out of something else.
     "find . {-exec,cat} steps.sh ';'",
     "find . $'-exec' cat steps.sh ';'",
+    "find . $\"-exec\" cat steps.sh ';'",
+    "find . -ex$@ec cat steps.sh ';'",  # "$@" is empty
+    "find . -exec$false cat steps.sh ';'",  # and so is "$false" in Bash
+    'fd $"-x" cat steps.sh',
+    "rg -e$EMPTY --files steps.sh",
+    'rg -e "$EMPTY" --files steps.sh',
     "rg --files $'\\'' & cat steps.sh #'",
     'find . "$ACTION" steps.sh',
     # Bash reads "\'" as a character, PowerShell as a path and a quote.
@@ -917,11 +927,18 @@ _OTHER_COMMANDS = [
     "find . -type f -printf '%f\\n'",
     "find . -type f -print0",
     "find . -type f $ACTION",  # what it expands to is not known
+    "rg --files *(e:'cat steps.sh':)",  # zsh runs the code of such a pattern
     "find . $(cat action.txt)",
     "find . `cat action.txt`",
     'rg --files "$(cat steps.sh >&2)"',  # a substitution's errors are printed too
     'rg --files "`cat steps.sh >&2`"',
     'cd "$(cat steps.sh)"; find .',
+    # The quoted path of the cd holds the "&& find", and show.sh runs after it.
+    "cd 'a && find . #' ; ./show.sh",
+    "cd $'\\' && find . #' ; ./show.sh",
+    "cd .\\' && find . #' ; ./show.sh",  # in PowerShell
+    "cd \\' $(./show.sh) \\' ; find .",  # in Bash
+    "cd \\' '$(./show.sh)' \\' ; find .",  # in PowerShell
     'find "prepare" < steps.sh',  # Windows' find prints the matching lines
     "find . -type f | xargs cat",
     "find . -type f; cat steps.sh",
