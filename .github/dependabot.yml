@@ -91,7 +91,7 @@ updates:
           - "minor"
           - "patch"
 
-  # TEMPORARY, remove or reassess by 2026-12-15: tar 8 breaks OpenClaw's
+  # TEMPORARY, remove or reassess by 2027-03-07: tar 8 breaks OpenClaw's
   # tar.list stream reader in the wrap E2E harness. Tar 7.5.22 stays pinned in
   # that directory only, under the time-boxed tooling_tar audit exception in
   # its npm-audit-exceptions.json. The ignore also blocks security-update PRs,
