@@ -416,7 +416,7 @@ class FileSystemTOINBackend:
                 self._pre_upgrade_path = self._path
                 self._path = sibling
                 return
-            if isinstance(owner, str) and owner and not header_is_ours:
+            if isinstance(owner, str) and owner and owner != self._owner_token():
                 # The header names another configured path: this sibling is
                 # confirmed foreign, not an unverifiable migration. The
                 # configured name stays the write target and its exclusive

@@ -2238,6 +2238,42 @@ def test_non_object_store_is_treated_as_malformed(tmp_path, caplog) -> None:
     assert backend.loaded_pre_upgrade is False
 
 
+def test_oversized_own_migration_survives_an_archived_rollback_copy(tmp_path) -> None:
+    """An oversized sibling that is ours keeps the writes, whatever the fields say.
+
+    The header is read from a bounded prefix, so ``version`` and ``owner`` may
+    land in either order. Only an owner naming another configured path is a
+    foreign verdict; our own owner with a version outside the prefix is still
+    this path's migration, so the writes must not move to the configured name
+    and fork the history.
+    """
+    configured = tmp_path / "toin.v3.json"
+    configured.write_text(
+        json.dumps({"version": "2.0", "patterns": {"seed": {"count": 1}}}),
+        encoding="utf-8",
+        newline="\n",
+    )
+    payload = {"patterns": {"old": {"padding": "x" * 5000}}, "version": "3.0"}
+    FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10000).save(payload)
+
+    sibling = configured.with_name(configured.name + ".v3")
+    configured.rename(tmp_path / "archived.json")
+    size = sibling.stat().st_size
+
+    capped = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=size - 1)
+    assert capped.load() == {}
+    # Routing must stay on the oversized migration, where the size limit
+    # refuses the write instead of forking the history at the configured name.
+    with pytest.raises(ValueError, match="exceeds the configured size limit"):
+        capped.save({"version": "3.0", "patterns": {"new": {"count": 1}}})
+    assert not configured.exists()
+
+    restored = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=size)
+    data = restored.load()
+    assert "old" in json.dumps(data)  # the migrated history is intact
+    assert "new" not in json.dumps(data)
+
+
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
     """A lowered load limit must not reroute writes away from the migrated store.
 
