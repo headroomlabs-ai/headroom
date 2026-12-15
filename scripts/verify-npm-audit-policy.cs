@@ -45,26 +45,24 @@ if (args.Length == 3)
 if (args.Length > 1) throw new ArgumentException("Expected interpreter alone, or interpreter/directory/report");
 var scenarios = new[]
 {
+    // Defaults are the valid private E2E inputs; main's checker approves no OpenCode scope (#5217).
     new Scenario("existing bundled exception", true, Tooling: false, Node: "node_modules/npm/node_modules/glob", Bundled: true, VulnName: "glob"),
-    new Scenario("approved OpenCode dev entry", true),
-    new Scenario("any tar advisory on the OpenCode dev entry", true, Advisory: "GHSA-future-tar-advisory"),
-    new Scenario("approved private E2E entry", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Expires: "2027-03-07"),
-    new Scenario("approved private E2E bundled npm tar", true, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Node: "node_modules/npm/node_modules/tar", Bundled: true, Expires: "2027-03-07"),
-    new Scenario("OpenCode production entry denied", false, Dev: false),
-    new Scenario("OpenCode bundled npm tar path denied", false, Node: "node_modules/npm/node_modules/tar", Bundled: true),
+    new Scenario("approved private E2E entry", true),
+    new Scenario("any tar advisory on the private E2E entry", true, Advisory: "GHSA-future-tar-advisory"),
+    new Scenario("approved private E2E bundled npm tar", true, Node: "node_modules/npm/node_modules/tar", Bundled: true),
+    new Scenario("OpenCode dev entry denied", false, Directory: "plugins/opencode", Dev: true, Private: false, Package: "fixture", Expires: "2026-12-15"),
+    new Scenario("OpenCode production entry denied", false, Directory: "plugins/opencode", Private: false, Package: "fixture", Expires: "2026-12-15"),
     new Scenario("another directory denied", false, Directory: "docs"),
     new Scenario("missing directory denied", false, Directory: ""),
-    new Scenario("non-private E2E denied", false, Directory: "e2e/wrap/tools", Package: "headroom-wrap-e2e-tools"),
-    new Scenario("another private package denied", false, Directory: "e2e/wrap/tools", Private: true),
+    new Scenario("non-private E2E denied", false, Private: false),
+    new Scenario("another private package denied", false, Package: "fixture"),
     new Scenario("another lock path denied", false, Node: "node_modules/other/node_modules/tar"),
     new Scenario("another version denied", false, Version: "7.5.23"),
     new Scenario("another pinned version denied", false, Version: "7.5.23", Pin: "7.5.23"),
     new Scenario("another package denied", false, VulnName: "minimatch"),
     new Scenario("non-bundled listed advisory denied", false, Tooling: false),
     new Scenario("expired policy denied", false, Expires: "2000-01-01"),
-    new Scenario("extended OpenCode cutoff denied", false, Expires: "2026-12-16"),
-    new Scenario("OpenCode at the E2E cutoff denied", false, Expires: "2027-03-07"),
-    new Scenario("extended E2E cutoff denied", false, Directory: "e2e/wrap/tools", Dev: false, Private: true, Package: "headroom-wrap-e2e-tools", Expires: "2027-03-08"),
+    new Scenario("extended E2E cutoff denied", false, Expires: "2027-03-08"),
     new Scenario("unlisted bundled finding denied", false, Tooling: false, Bundled: true, Unlisted: true),
     new Scenario("stale tooling exception denied", false, Empty: true),
     new Scenario("stale bundled exception denied", false, Tooling: false, Bundled: true, Empty: true),
@@ -152,8 +150,8 @@ foreach (var scenario in scenarios)
 Console.WriteLine($"PASS all {scenarios.Length} CI policy cases");
 return 0;
 
-record Scenario(string Name, bool Allowed, string Directory = "plugins/opencode", bool Dev = true,
-    bool Private = false, string Package = "fixture", string Node = "node_modules/tar", bool Bundled = false,
+record Scenario(string Name, bool Allowed, string Directory = "e2e/wrap/tools", bool Dev = false,
+    bool Private = true, string Package = "headroom-wrap-e2e-tools", string Node = "node_modules/tar", bool Bundled = false,
     string Version = "7.5.22", string Pin = "7.5.22", string Advisory = "GHSA-25mm-r35j-6hgm",
-    string Expires = "2026-12-15", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
+    string Expires = "2027-03-07", bool Unlisted = false, bool Empty = false, bool InheritedMissing = false,
     bool Tooling = true, string VulnName = "tar");

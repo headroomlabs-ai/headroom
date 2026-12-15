@@ -73,11 +73,11 @@ contained packages are patched.
 
 PR #5117 additionally records the maintainer's explicit, temporary approval for
 GHSA-25mm-r35j-6hgm at exactly tar 7.5.22: this private harness's
-`node_modules/tar`, and the development-only copy at that path in
-`plugins/opencode`. The CI checker hard-caps the OpenCode scope at 2026-12-15
-and this harness's scope at 2027-03-07 (the CEO's 2026-12-07 extension is
-E2E-only), checks the OpenCode entry's development flag, and requires this
-harness's exact private package identity. It does not allow other versions,
+`node_modules/tar`. (The development-only OpenCode copy it once covered moved to
+tar 8.0.2 in #5217, and the CI checker now rejects any OpenCode tar scope.) The
+checker hard-caps this harness's scope at 2027-03-07 (the CEO's 2026-12-07
+extension is E2E-only) and requires this harness's exact private package
+identity. It does not allow other versions,
 paths, advisories, product dependencies, or an expiry extension. Tar 8 breaks
 the consumers' archive stream APIs; tar 7.5.21 reproduces the bug despite auditing
 clean. The inspected consumers use asynchronous extraction, outside the
@@ -90,16 +90,14 @@ all tar advisories published that day are fixed only in tar 8 (one also in
 OpenClaw `tar.list` stream test and pacote extraction. The `tooling_tar` entry
 in `npm-audit-exceptions.json` therefore accepts any advisory on the package
 named tar, but only at exactly 7.5.22, only at this harness's `node_modules/tar`
-and npm's bundled `node_modules/npm/node_modules/tar` (and OpenCode's dev-only
-`node_modules/tar`), and only until each directory's hard cutoff. Dependabot
-ignores tar 8 only for `/plugins/opencode` and `/e2e/wrap/tools`, so security
-updates cannot open PRs that break those consumers. Every other npm directory
-stays eligible for tar 8+. Remove or reassess the ignore by 2026-12-15 for
-OpenCode and 2027-03-07 for this harness;
+and npm's bundled `node_modules/npm/node_modules/tar`, and only until the hard
+2027-03-07 cutoff. Dependabot ignores tar 8 only for `/e2e/wrap/tools`, so
+security updates cannot open PRs that break OpenClaw. Every other npm directory
+stays eligible for tar 8+. Remove or reassess the ignore by 2027-03-07;
 `scripts/tests/test_dependabot_config.py` fails if it spreads to other
-directories or outlives the matching `tooling_tar` exceptions.
+directories or outlives this harness's `tooling_tar` exception.
 
-From the repository root, run the existing CI checker against its 24 boundary
+From the repository root, run the existing CI checker against its 21 boundary
 fixtures with .NET 10 and Python (no NuGet packages):
 
 ```sh
