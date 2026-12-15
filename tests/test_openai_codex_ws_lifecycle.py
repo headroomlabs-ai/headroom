@@ -510,34 +510,44 @@ def _make_fake_websockets_module(
     *,
     call_log: list[str] | None = None,
     connect_calls: list[tuple[tuple, dict]] | None = None,
+    connect_classes: list[type] | None = None,
     connect_error: Exception | None = None,
+    connect_error_by_host: dict[str, Exception] | None = None,
 ):
     """Build a fake ``websockets`` module.
 
-    Production now does ``upstream = await websockets.connect(...)`` (then
-    ``async with upstream``), so ``connect`` must return an awaitable that
-    resolves to the connection. ``connect_error`` makes the await raise to
-    simulate an upstream handshake failure.
+    Production does ``upstream = await websockets.connect(...)``, so
+    ``connect`` is an awaitable class mirroring websockets' connect class
+    (including ``process_redirect``).
     """
     module = MagicMock()
 
-    class _FakeClientConnection:
+    class _FakeConnect:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __await__(self):
+            async def _resolve():
+                if call_log is not None:
+                    call_log.append("connect")
+                if connect_classes is not None:
+                    connect_classes.append(type(self))
+                if connect_calls is not None:
+                    connect_calls.append((self.args, dict(self.kwargs)))
+                host = self.kwargs.get("host")
+                if connect_error_by_host is not None and host in connect_error_by_host:
+                    raise connect_error_by_host[host]
+                if connect_error is not None:
+                    raise connect_error
+                return upstream
+
+            return _resolve().__await__()
+
         def process_redirect(self, exc):
             return "redirect-followed"
 
-    async def _connect(*args, create_connection=None, **kwargs):
-        if call_log is not None:
-            call_log.append("connect")
-        if create_connection is not None:
-            kwargs["create_connection"] = create_connection
-        if connect_calls is not None:
-            connect_calls.append((args, dict(kwargs)))
-        if connect_error is not None:
-            raise connect_error
-        return upstream
-
-    module.connect = _connect
-    module.ClientConnection = _FakeClientConnection
+    module.connect = _FakeConnect
     module.Subprotocol = str
     return module
 
@@ -1892,7 +1902,6 @@ async def test_api_key_ws_honors_custom_base_url_and_original_path(monkeypatch):
     assert len(connect_calls) == 1
     assert connect_calls[0][0][0] == "wss://opencode.ai/inference/go/openai/v1/responses?foo=1"
     assert connect_calls[0][1]["host"] == "93.184.216.34"
-    assert connect_calls[0][1]["create_connection"] is not None
     sent_headers = {
         key.lower(): value for key, value in dict(connect_calls[0][1]["additional_headers"]).items()
     }
@@ -1933,7 +1942,10 @@ async def test_api_key_ws_custom_base_url_does_not_inject_operator_openai_key(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base_url", ["https://opencode.ai:bad", "gateway.example"])
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://opencode.ai:bad", "gateway.example", "", "   "],
+)
 async def test_api_key_ws_rejects_malformed_custom_base_url(base_url):
     upstream = _FakeUpstream([])
     connect_calls: list[tuple[tuple, dict]] = []
@@ -1968,16 +1980,11 @@ async def test_api_key_ws_tries_next_pinned_address_after_connect_failure(monkey
         ]
     )
     connect_calls: list[tuple[tuple, dict]] = []
-    fake_ws_mod = MagicMock()
-
-    async def _connect(*args, **kwargs):
-        connect_calls.append((args, dict(kwargs)))
-        if kwargs.get("host") == ipv4:
-            raise OSError("network unreachable")
-        return upstream
-
-    fake_ws_mod.connect = _connect
-    fake_ws_mod.Subprotocol = str
+    fake_ws_mod = _make_fake_websockets_module(
+        upstream,
+        connect_calls=connect_calls,
+        connect_error_by_host={ipv4: OSError("network unreachable")},
+    )
     client_ws = _FakeWebSocket(
         frames=[_first_frame()],
         headers={
@@ -2037,6 +2044,91 @@ async def test_api_key_ws_custom_upstream_refuses_redirects(monkeypatch):
         ]
     )
     connect_calls: list[tuple[tuple, dict]] = []
+    connect_classes: list[type] = []
+    fake_ws_mod = _make_fake_websockets_module(
+        upstream,
+        connect_calls=connect_calls,
+        connect_classes=connect_classes,
+    )
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert len(connect_classes) == 1
+    assert issubclass(connect_classes[0], fake_ws_mod.connect)
+    sentinel = RuntimeError("redirect")
+    assert connect_classes[0].process_redirect(None, sentinel) is sentinel
+
+
+@pytest.mark.asyncio
+async def test_websocket_no_redirect_connect_refuses_real_redirect():
+    import websockets
+    import websockets.exceptions
+
+    connect_cls = openai_module._websocket_no_redirect_connect(websockets)
+    invalid_status = getattr(websockets.exceptions, "InvalidStatus", None)
+    if connect_cls is None or invalid_status is None:
+        pytest.skip("websockets connect class does not expose process_redirect")
+    second_contacted = asyncio.Event()
+    target_port_holder: list[int] = []
+
+    async def target_handler(reader, writer):
+        second_contacted.set()
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async def redirect_handler(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        location = f"ws://127.0.0.1:{target_port_holder[0]}/target"
+        writer.write(
+            (
+                "HTTP/1.1 302 Found\r\n"
+                f"Location: {location}\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    target_server = await asyncio.start_server(target_handler, "127.0.0.1", 0)
+    target_port_holder.append(target_server.sockets[0].getsockname()[1])
+    redirect_server = await asyncio.start_server(redirect_handler, "127.0.0.1", 0)
+    redirect_port = redirect_server.sockets[0].getsockname()[1]
+    async with target_server, redirect_server:
+        with pytest.raises(invalid_status):
+            await connect_cls(
+                f"ws://127.0.0.1:{redirect_port}/start",
+                open_timeout=2,
+            )
+    assert not second_contacted.is_set()
+
+
+@pytest.mark.asyncio
+async def test_api_key_ws_custom_upstream_fails_closed_without_redirect_support(
+    monkeypatch,
+):
+    _patch_public_dns(monkeypatch)
+    monkeypatch.setattr(
+        openai_module,
+        "_websocket_no_redirect_connect",
+        lambda websockets_module: None,
+    )
+    upstream = _FakeUpstream([])
+    connect_calls: list[tuple[tuple, dict]] = []
     fake_ws_mod = _make_fake_websockets_module(upstream, connect_calls=connect_calls)
     client_ws = _FakeWebSocket(
         frames=[_first_frame()],
@@ -2051,9 +2143,10 @@ async def test_api_key_ws_custom_upstream_refuses_redirects(monkeypatch):
     with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
         await handler.handle_openai_responses_ws(client_ws)
 
-    connection_cls = connect_calls[0][1]["create_connection"]
-    sentinel = RuntimeError("redirect")
-    assert connection_cls.process_redirect(None, sentinel) is sentinel
+    assert connect_calls == []
+    assert client_ws.closed is True
+    assert client_ws.close_code == 1008
+    assert client_ws.close_reason == "cannot enforce websocket redirect policy"
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,6 @@ import contextlib
 import contextvars
 import copy
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -609,26 +608,17 @@ def _websocket_proxy_for_url(url: str) -> str | None:
         return None
 
 
-def _websocket_no_redirect_connection(websockets_module: Any) -> type[Any] | None:
-    """Return a ClientConnection that refuses redirects for client-chosen upstreams."""
-    ClientConnection = getattr(websockets_module, "ClientConnection", None)
-    if not isinstance(ClientConnection, type):
-        try:
-            from websockets.asyncio.client import ClientConnection
-        except ImportError:
-            return None
+def _websocket_no_redirect_connect(websockets_module: Any) -> type[Any] | None:
+    """Return a connect class that refuses redirects for client-chosen upstreams."""
     connect = getattr(websockets_module, "connect", None)
-    try:
-        if "create_connection" not in inspect.signature(connect).parameters:
-            return None
-    except (TypeError, ValueError):
+    if not isinstance(connect, type) or not hasattr(connect, "process_redirect"):
         return None
 
-    class _NoRedirectClientConnection(ClientConnection):
+    class _NoRedirectConnect(connect):
         def process_redirect(self, exc: Exception) -> Exception:
             return exc
 
-    return _NoRedirectClientConnection
+    return _NoRedirectConnect
 
 
 def _resolve_openai_chat_handler_path(base_url: str, model: str | None) -> str:
@@ -8151,7 +8141,7 @@ class OpenAIHandlerMixin:
             bind_upstream_client(upstream_client_key(str(client_host)))
 
         raw_upstream_override = _header_get(ws_headers, _OPENAI_BASE_URL_HEADER)
-        has_upstream_override = bool(raw_upstream_override and raw_upstream_override.strip())
+        has_upstream_override = raw_upstream_override is not None
         try:
             from fastapi import HTTPException
 
@@ -8338,13 +8328,23 @@ class OpenAIHandlerMixin:
             if ws_query:
                 upstream_url = _append_request_query(upstream_url, ws_query)
 
-        ws_connect_kwargs: dict[str, Any] = {}
+        ws_connect: Any = websockets.connect
         ws_pin = None
         ws_pinned_addresses: tuple[str, ...] = ()
         if custom_upstream_base_url is not None and not is_chatgpt_auth:
-            no_redirect_connection = _websocket_no_redirect_connection(websockets)
-            if no_redirect_connection is not None:
-                ws_connect_kwargs["create_connection"] = no_redirect_connection
+            no_redirect_connect = _websocket_no_redirect_connect(websockets)
+            if no_redirect_connect is None:
+                logger.warning(
+                    "event=websocket_redirect_protection_unavailable request_id=%s session_id=%s",
+                    request_id,
+                    session_id,
+                )
+                await websocket.close(
+                    code=1008,
+                    reason="cannot enforce websocket redirect policy",
+                )
+                return
+            ws_connect = no_redirect_connect
             ws_hostname = urlparse(upstream_url).hostname or ""
             ws_pin = guarded_pin(ws_hostname)
             if ws_pin is not None:
@@ -8582,7 +8582,7 @@ class OpenAIHandlerMixin:
             )
 
             for ws_attempt in range(ws_connect_attempts):
-                attempt_kwargs = dict(ws_connect_kwargs)
+                attempt_kwargs: dict[str, Any] = {}
                 if ws_pin is not None:
                     if ws_pin.is_expired():
                         logger.warning(
@@ -8597,7 +8597,7 @@ class OpenAIHandlerMixin:
                             ws_attempt % len(ws_pinned_addresses)
                         ]
                 try:
-                    upstream = await websockets.connect(
+                    upstream = await ws_connect(
                         upstream_url,
                         additional_headers=upstream_headers,
                         subprotocols=(
