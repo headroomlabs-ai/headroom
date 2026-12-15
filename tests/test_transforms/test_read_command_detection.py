@@ -70,6 +70,9 @@ def test_simple_reads_are_detected(command: str) -> None:
         "echo start; cat foo.py",
         # Bare `sed` is a stream edit, but the `cat` segment is still a read.
         "sed 's/a/b/' foo.py && cat -n bar.py",
+        # A newline ends the `cd`, so the read after it is a segment of its own.
+        "cd /repo\ncat foo.py && pytest -q",
+        "cd\ncat foo.py; pytest -q",
         # A read in the first segment survives a non-read tail.
         "cat foo.py && pytest -q",
         # Trailing and doubled separators produce empty segments, which are skipped.

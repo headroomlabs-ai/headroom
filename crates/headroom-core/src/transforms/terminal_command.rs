@@ -456,6 +456,7 @@ mod tests {
             "find . -type f -name '*.py' -not -path \"./.git/*\"",
             "cd repo && find .. -maxdepth 2 | sort | head -n 50",
             "timeout 5 find src tests -newer a.txt 2>/dev/null | tail -20",
+            "find . -name 'a&b' 2>&1",
             "rg --files",
             "rg --files --hidden -g '!*.lock' .",
         ] {
@@ -483,6 +484,9 @@ mod tests {
             "find . | grep -o x",
             "find . ; cat steps.sh",
             "find .\ncat steps.sh",
+            "cd .\ncat steps.sh && find . -name '*.py'",
+            "find . -name '*.py' 2>&1 & cat steps.sh",
+            "find .&cat steps.sh",
             "find . # don't\ncat steps.sh # don't",
             "find . 'open",
             "find prepare < steps.sh",

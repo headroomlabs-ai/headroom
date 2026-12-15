@@ -769,6 +769,11 @@ _LISTING_COMMANDS = [
     "find .. -maxdepth 2 -mtime -7 2>/dev/null",
     "cd repo && find src tests -newer setup.py",
     "bash -lc 'find . -type f'",
+    "cd . && find . -name '*.py'",
+    "cd a; cd b &&\nfind .",  # a line break after "&&" continues the command
+    "find . -name 'a&b'",  # a quoted "&" ends no command
+    "find . -name '*.py' 2>&1 | sort",  # nor does one in a redirect
+    "find . -type f &>out.txt",
     "rg --files",
     "rg --files src tests",
     "rg -l HashMap crates",
@@ -877,6 +882,16 @@ _OTHER_COMMANDS = [
     'find "prepare" < steps.sh',  # Windows' find prints the matching lines
     "find . -type f | xargs cat",
     "find . -type f; cat steps.sh",
+    # The line break ends the cd, so cat runs too.
+    "cd .\ncat steps.sh && find . -name '*.py'",
+    "cd\ncat steps.sh && find . -name '*.py'",
+    "cd . && cd sub\ncat steps.sh; find . -name '*.py'",
+    # A single "&" ends the command and runs it in the background.
+    "find . -name '*.py' 2>&1 & cat steps.sh",
+    "find . -type f > inventory.txt & cat steps.sh",
+    "find . -type f&cat steps.sh",
+    "rg --files & cat steps.sh",
+    "bash -c 'find . -type f & cat steps.sh'",
     "fd -x cat",
     "fd --exec-batch cat",
     "fd -HX cat",
@@ -1046,11 +1061,21 @@ def test_posix_listing_takes_the_lossless_paths_fold(send, tokenizer) -> None:
 def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, tokenizer) -> None:
     # The same rows, once as a file's text and once as a listing's output.
     rows = "".join(f"{root}step-{i:03}.sh\n" for i in range(200))
-    for command in ("cat steps.sh", "find . -name steps.sh -exec cat {} +"):
+    for command in (
+        "cat steps.sh",
+        "find . -name steps.sh -exec cat {} +",
+        "cd .\ncat steps.sh && find . -name '*.py'",
+        "find . -name '*.py' 2>&1 & cat steps.sh",
+    ):
         out, transforms = send(command, rows, tokenizer)
         assert out == rows
         assert not any("lossless_paths" in t for t in transforms)
-    for command in (f"find {root} -name '*.sh'", f"rg --files {root}"):
+    for command in (
+        f"find {root} -name '*.sh'",
+        f"rg --files {root}",
+        f"cd . && find {root} -name '*.sh' 2>&1",
+        f"find {root} -not -name 'a&b'",
+    ):
         out, transforms = send(command, rows, tokenizer)
         assert "router:bash:lossless_paths" in transforms
         assert out == root + "\n" + rows.replace(root, "")

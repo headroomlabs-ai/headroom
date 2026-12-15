@@ -876,14 +876,14 @@ def _strip_cd_prefix(command: str) -> str:
     protection and the lossless search-fold (observed: 100% of ``cd … && rg``
     output went uncompacted). Provider/harness-agnostic: operates on the plain
     shell string that every client ultimately produces. Only ``&&`` and ``;``
-    connectors are peeled (a mis-parse is harmless — the caller falls through to
-    the normal path, guarded by downstream reversibility checks).
+    connectors are peeled, and only on the line of the ``cd``: a newline ends the
+    command, so ``cd repo<newline>cat a.py && make`` keeps its ``cat``.
     """
     if not command or not isinstance(command, str):
         return ""
     c = command.strip()
     while True:
-        m = re.match(r"^cd\s+[^&;|]+(?:&&|;)\s*(.*)$", c, re.S)
+        m = re.match(r"^cd[^\S\n]+[^&;|\n]+(?:&&|;)\s*(.*)$", c, re.S)
         if not m:
             break
         c = m.group(1).strip()
@@ -1388,6 +1388,9 @@ _POWERSHELL_COMMANDS = {
 }
 # Everything in a masked command but the characters that split it into commands.
 _NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
+# A `&` that runs the command before it in the background, so another one can follow:
+# not part of a redirect (`2>&1`, `&>out.txt`).
+_BACKGROUND_RE = re.compile(r"(?<!>)&(?!>)")
 # The space after a pipe, line breaks included.
 _AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
 
@@ -1432,7 +1435,7 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
     if len(segments) != 1:
         return False
     masked = _mask_pipeline(segments[0])
-    if "\n" in masked:
+    if "\n" in masked or _BACKGROUND_RE.search(masked):
         return False
     # The shell is not known. Bash reads "\" as an escape (`\"`, `\|`, a line
     # continuation) and PowerShell as a character, so judge the command only where
