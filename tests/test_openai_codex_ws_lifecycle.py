@@ -2003,6 +2003,44 @@ async def test_api_key_ws_tries_next_pinned_address_after_connect_failure(monkey
 
 
 @pytest.mark.asyncio
+async def test_api_key_ws_prefers_validated_ipv4_over_ipv6_timeouts(monkeypatch):
+    ipv6_one = "2606:2800:220:1:248:1893:25c8:1946"
+    ipv6_two = "2001:4860:4860::8888"
+    ipv4 = "93.184.216.34"
+    _patch_public_dns(monkeypatch, addresses=(ipv6_one, ipv6_two, ipv4))
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+        ]
+    )
+    connect_calls: list[tuple[tuple, dict]] = []
+    fake_ws_mod = _make_fake_websockets_module(
+        upstream,
+        connect_calls=connect_calls,
+        connect_error_by_host={
+            ipv6_one: TimeoutError("ipv6 timeout"),
+            ipv6_two: TimeoutError("ipv6 timeout"),
+        },
+    )
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert [call[1].get("host") for call in connect_calls] == [ipv4]
+    assert len(upstream.sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_api_key_ws_expired_upstream_pin_fails_closed(monkeypatch):
     from headroom.proxy.upstream_guard import UpstreamPin
 
@@ -2147,6 +2185,57 @@ async def test_api_key_ws_custom_upstream_fails_closed_without_redirect_support(
     assert client_ws.closed is True
     assert client_ws.close_code == 1008
     assert client_ws.close_reason == "cannot enforce websocket redirect policy"
+
+
+def test_websocket_no_redirect_connect_falls_back_to_asyncio_connector(monkeypatch):
+    import types
+
+    class _LegacyConnect:
+        pass
+
+    class _AsyncioConnect:
+        pass
+
+    fake_ws = types.ModuleType("websockets")
+    fake_ws.connect = _LegacyConnect
+    fake_asyncio = types.ModuleType("websockets.asyncio")
+    fake_client = types.ModuleType("websockets.asyncio.client")
+    fake_client.connect = _AsyncioConnect
+    fake_asyncio.client = fake_client
+    fake_ws.asyncio = fake_asyncio
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio", fake_asyncio)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio.client", fake_client)
+
+    assert openai_module._websocket_no_redirect_connect(fake_ws) is _AsyncioConnect
+
+
+def test_websocket_no_redirect_connect_overrides_asyncio_connector_hook(monkeypatch):
+    import types
+
+    class _LegacyConnect:
+        pass
+
+    class _AsyncioConnect:
+        def process_redirect(self, exc):
+            return "redirect-followed"
+
+    fake_ws = types.ModuleType("websockets")
+    fake_ws.connect = _LegacyConnect
+    fake_asyncio = types.ModuleType("websockets.asyncio")
+    fake_client = types.ModuleType("websockets.asyncio.client")
+    fake_client.connect = _AsyncioConnect
+    fake_asyncio.client = fake_client
+    fake_ws.asyncio = fake_asyncio
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio", fake_asyncio)
+    monkeypatch.setitem(sys.modules, "websockets.asyncio.client", fake_client)
+
+    result = openai_module._websocket_no_redirect_connect(fake_ws)
+    assert result is not None
+    assert issubclass(result, _AsyncioConnect)
+    sentinel = RuntimeError("redirect")
+    assert result.process_redirect(None, sentinel) is sentinel
 
 
 @pytest.mark.asyncio

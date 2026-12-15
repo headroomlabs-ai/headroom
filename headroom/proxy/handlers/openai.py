@@ -611,10 +611,23 @@ def _websocket_proxy_for_url(url: str) -> str | None:
 def _websocket_no_redirect_connect(websockets_module: Any) -> type[Any] | None:
     """Return a connect class that refuses redirects for client-chosen upstreams."""
     connect = getattr(websockets_module, "connect", None)
-    if not isinstance(connect, type) or not hasattr(connect, "process_redirect"):
-        return None
+    if isinstance(connect, type) and callable(getattr(connect, "process_redirect", None)):
+        base = connect
+    else:
+        # websockets 13.x aliases top-level ``connect`` to the legacy connector,
+        # which doesn't expose process_redirect. Use the asyncio connector
+        # explicitly; 13.0 doesn't follow redirects and 13.1+ exposes the hook.
+        try:
+            from websockets.asyncio.client import connect as asyncio_connect
+        except ImportError:
+            return None
+        if not isinstance(asyncio_connect, type):
+            return None
+        base = asyncio_connect
+        if not callable(getattr(base, "process_redirect", None)):
+            return base
 
-    class _NoRedirectConnect(connect):
+    class _NoRedirectConnect(base):
         def process_redirect(self, exc: Exception) -> Exception:
             return exc
 
@@ -8360,7 +8373,9 @@ class OpenAIHandlerMixin:
                         await websocket.close(code=1008, reason="cannot pin proxied upstream")
                         return
                 elif ws_pin.addresses:
-                    ws_pinned_addresses = ws_pin.addresses
+                    ws_pinned_addresses = tuple(
+                        sorted(ws_pin.addresses, key=lambda address: ":" in address)
+                    )
 
         # Resolve Copilot auth for this upstream FIRST, before any generic
         # OpenAI-key fallback below -- ensures a real client-supplied Copilot
