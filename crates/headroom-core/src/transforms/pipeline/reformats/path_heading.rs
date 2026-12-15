@@ -22,6 +22,7 @@
 //! `path_unheading` (`_PATH_ROW_RE`, hand-written here: an optional `/`,
 //! `./` or `../` root, one or more directory segments that each hold a
 //! word character, then a basename; no whitespace, `:`, `<`, `>` or `;`).
+//! Under a `./` or `../` root the segments may be absent (`./setup.py`).
 
 use super::text_lines::{join_lines, split_lines};
 use crate::transforms::pipeline::traits::{ReformatOutput, ReformatTransform, TransformError};
@@ -86,10 +87,14 @@ fn path_row(line: &str) -> Option<(&str, &str)> {
                 .split('/')
                 .all(|s| !s.is_empty() && s.chars().all(segment_char) && s.chars().any(word_char))
     };
+    // `./setup.py` (top-level `find .` output) is a row under its root alone.
     let roots = ["../", "./", "/", ""];
     roots
         .iter()
-        .any(|root| dir.strip_prefix(root).is_some_and(segments_ok))
+        .any(|root| {
+            dir.strip_prefix(root)
+                .is_some_and(|body| (body.is_empty() && root.starts_with('.')) || segments_ok(body))
+        })
         .then_some((dir, base))
 }
 
@@ -173,6 +178,17 @@ mod tests {
         // Python's `_PATH_ROW_RE` gives `..` no word character.
         assert_eq!(path_row("../../x/y"), None);
         assert_eq!(path_row("../x/y"), Some(("../x/", "y")));
+    }
+
+    #[test]
+    fn a_row_under_a_dot_root_alone_is_a_row() {
+        assert_eq!(path_row("./setup.py"), Some(("./", "setup.py")));
+        assert_eq!(path_row("../setup.py"), Some(("../", "setup.py")));
+        assert_eq!(path_row("/vmlinuz"), None);
+        assert_eq!(path_row("setup.py"), None);
+        let text = "./setup.py\n./src/a.py\n./src/b.py\n./tox.ini\n";
+        let folded = PathHeading.fold(text).unwrap();
+        assert_eq!(folded, "./\nsetup.py\n./src/\na.py\nb.py\n./\ntox.ini\n");
     }
 
     #[test]

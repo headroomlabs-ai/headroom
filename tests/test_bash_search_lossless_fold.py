@@ -373,6 +373,62 @@ def test_path_fold_safe_passthrough_on_non_path_shapes():
     assert _cl("./only/one.py", "paths") == "./only/one.py"
 
 
+# `find .` prints a top-level file as `./setup.py`: a row under its root alone.
+# One such row anywhere in a listing used to stop the whole listing folding.
+_FIND_DOT = (
+    "./README.md\n"
+    "./headroom/cli/main.py\n"
+    "./headroom/cli/wrap.py\n"
+    "./headroom/cli/proxy.py\n"
+    "./pyproject.toml\n"
+    "./tests/test_cli/test_wrap.py\n"
+    "./tests/test_cli/test_proxy.py\n"
+)
+
+
+def test_path_fold_takes_a_row_under_a_dot_root_alone():
+    folded = _cl(_FIND_DOT, "paths")
+    assert folded == (
+        "./\nREADME.md\n./headroom/cli/\nmain.py\nwrap.py\nproxy.py\n"
+        "./\npyproject.toml\n./tests/test_cli/\ntest_wrap.py\ntest_proxy.py\n"
+    )
+    assert _puh(folded) == _FIND_DOT
+
+
+@pytest.mark.parametrize("root", [".", ".."])
+@pytest.mark.parametrize("sep", ["/", chr(92)], ids=["slash", "backslash"])
+def test_path_fold_takes_dot_root_rows_with_either_separator(root, sep):
+    # On Windows, `rg --files .` prints `.\README.md`, and `rg --files ..` `..\README.md`.
+    text = _FIND_DOT.replace("./", root + "/").replace("/", sep)
+    folded = _cl(text, "paths", listing=True)
+    assert len(folded) < len(text)
+    assert folded.split("\n")[0] == root + sep
+    assert _puh(folded, backslash=sep != "/") == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/vmlinuz\n/usr/lib/a.so\n/usr/lib/b.so\n",  # "/" alone is no root for a row
+        "README.md\n./src/a.py\n./src/b.py\n",  # a bare name is not a row
+        "./configure\nmake\n",
+        "./\n./src/a.py\n./src/b.py\n",  # "./" alone has no basename
+    ],
+)
+def test_path_fold_keeps_text_with_rows_that_are_still_not_paths(text):
+    assert _cl(text, "paths") == text
+    assert _cl(text, "paths", listing=True) == text
+
+
+def test_router_folds_a_find_listing_with_top_level_files(tokenizer):
+    listing = "".join(f"./src/app/mod_{i}.py\n" for i in range(60))
+    listing += "./setup.py\n" + "".join(f"./tests/unit/test_{i}.py\n" for i in range(60))
+    out, transforms = _anthropic("find . -name '*.py'", listing, tokenizer)
+    assert "router:tool_result:lossless_paths" in transforms
+    assert len(out) < len(listing)
+    assert _puh(out) == listing
+
+
 def test_path_fold_mixed_content_roundtrips_or_passes_through():
     # a non-path no-slash line among paths must never corrupt: compact_lossless
     # verifies and returns original if the fold isn't exactly reversible.

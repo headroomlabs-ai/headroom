@@ -544,15 +544,19 @@ def diff_strip_index(text: str) -> str:
 # not a path either: no '<', '>' or ';' (``</body>``, ``&lt;/body&gt;``), and
 # every directory segment holds a letter, digit or '_', so a template closer
 # such as ``{{/if}}`` is not dir ``{{`` + base ``if}}``. Folded, those still
-# round-trip, but the model reads broken markup and writes it back.
+# round-trip, but the model reads broken markup and writes it back. Under a
+# ``./`` or ``../`` root the directory segments may be absent: ``find .`` prints
+# top-level files as ``./setup.py``, and one such row used to stop the fold.
 _PATH_ROW_RE = re.compile(
-    r"^(?P<dir>(?:\.{0,2}/)?(?:(?=[^/]*\w)[^/\s:<>;]+/)+)(?P<base>[^/\s:<>;]+)$"
+    r"^(?P<dir>\.{1,2}/(?:(?=[^/]*\w)[^/\s:<>;]+/)*|/?(?:(?=[^/]*\w)[^/\s:<>;]+/)+)"
+    r"(?P<base>[^/\s:<>;]+)$"
 )
 # The same with ``\`` also a separator, for the paths Windows tools print
 # (ripgrep, PowerShell). Only for text known to be a listing: row by row a list of
 # regexes (``id\d``, ``foo\tday.txt``) looks the same.
 _PATH_ROW_BACKSLASH_RE = re.compile(
-    r"^(?P<dir>(?:\.{0,2}/|\.{1,2}\\)?(?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])+)"
+    r"^(?P<dir>\.{1,2}[/\\](?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])*"
+    r"|/?(?:(?=[^/\\]*\w)[^/\\\s:<>;]+[/\\])+)"
     r"(?P<base>[^/\\\s:<>;]+)$"
 )
 
