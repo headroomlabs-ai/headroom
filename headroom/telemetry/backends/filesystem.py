@@ -538,7 +538,22 @@ class FileSystemTOINBackend:
             return
         if self._migrated_store_unreadable:
             return
+        if not self._configured_store_accepts_writes():
+            # A configured store that still needs migrating (a pre-upgrade
+            # layout) or that belongs to another configured path keeps the
+            # blocked state: the migration is not settled, so both files stay
+            # as they are and the pending writes wait for it.
+            return
         self._return_to_configured_store()
+
+    def _configured_store_accepts_writes(self) -> bool:
+        """True when the configured store is this path's current-layout store."""
+        configured = self._pre_upgrade_path
+        if configured is None or self._oversized(configured):
+            return False
+        return self._probe_version(configured) == self._store_version and self._owner_matches(
+            configured
+        )
 
     def _return_to_configured_store(self) -> None:
         """Write to the configured store again, whose history load() imported."""
@@ -860,6 +875,12 @@ class FileSystemTOINBackend:
         else:
             self._malformed_stamp = self._path_stamp() if destination_state == "malformed" else None
         read_path = self._read_path(destination_state)
+        if read_path != self._path and not self._owner_matches(read_path):
+            # The fallback is reached because the destination could not be read.
+            # A pre-upgrade file that names another configured path is that
+            # path's store: importing it would attribute its history here, so
+            # nothing is read and the write guard stays.
+            return {}
         self._loaded_pre_upgrade = (
             self._pre_upgrade_path is not None and read_path == self._pre_upgrade_path
         )

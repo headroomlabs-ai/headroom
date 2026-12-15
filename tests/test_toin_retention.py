@@ -1973,6 +1973,77 @@ def test_archive_restart_returns_writes_to_the_configured_store_when_the_sibling
     assert len(again._patterns) == 3
 
 
+def test_fallback_read_does_not_import_another_paths_store(tmp_path, monkeypatch, caplog) -> None:
+    """An unreadable sibling must not make a neighbour's store look like ours.
+
+    The fallback read exists for a pre-upgrade file this path migrated. One
+    that names another configured path is that path's history, so with the
+    sibling blocked nothing is imported rather than attributed here.
+    """
+    owner_path = tmp_path / "toin.json"
+    configured = tmp_path / "toin.v3.json"
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(owner_path), auto_save_interval=0))
+    _record(other, 7)
+    other.save()
+    assert configured.exists()  # toin.json migrates to toin.v3.json
+    owned_bytes = configured.read_bytes()
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 11)
+    neighbour.save()
+
+    _deny_sibling_opens(monkeypatch, sibling, 10)
+
+    explicit = ToolIntelligenceNetwork(
+        TOINConfig(storage_path=str(configured), auto_save_interval=0)
+    )
+
+    assert explicit._patterns == {}  # nothing imported from the neighbour store
+    assert explicit._backend.path == sibling
+    _record(explicit, 99)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        explicit.save()
+
+    assert explicit._dirty is True  # writes stay pending while blocked
+    assert configured.read_bytes() == owned_bytes
+
+
+def test_blocked_migration_keeps_the_legacy_rollback_file(tmp_path, monkeypatch) -> None:
+    """A pre-upgrade configured store is not rewritten by a returned writer.
+
+    With the sibling unreadable the writes were routed there, so the
+    configured file is still the rollback view. Once access returns and the
+    sibling turns out foreign, the writer must not fall back to rewriting that
+    pre-upgrade file in the new layout: both files stay as they are.
+    """
+    path = tmp_path / "toin.v3.json"
+    legacy_hashes = _legacy_v2_store(path, range(2))
+    legacy_bytes = path.read_bytes()
+
+    sibling = tmp_path / "toin.v3.json.v3"
+    neighbour = ToolIntelligenceNetwork(TOINConfig(storage_path=str(sibling), auto_save_interval=0))
+    _record(neighbour, 11)
+    neighbour.save()
+    neighbour_bytes = sibling.read_bytes()
+
+    restore_open = _deny_sibling_opens(monkeypatch, sibling, 10)
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    assert toin._backend.path == sibling
+    assert {pattern.tool_signature_hash for pattern in toin._patterns.values()} == legacy_hashes
+
+    monkeypatch.setattr("builtins.open", restore_open)
+    _record(toin, 99)
+
+    toin.save()
+
+    assert toin._dirty is True
+    assert path.read_bytes() == legacy_bytes  # rollback view untouched
+    assert sibling.read_bytes() == neighbour_bytes
+
+
 def test_archive_restart_with_a_lowered_cap_keeps_the_migrated_store(tmp_path) -> None:
     """A lowered load limit must not reroute writes away from the migrated store.
 
