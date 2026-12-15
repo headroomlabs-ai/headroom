@@ -9244,6 +9244,8 @@ class OpenAIHandlerMixin:
             ws_image_running: dict[str | None, str] = {}
             # Response id -> its lane, for events that omit stream_id.
             ws_image_lane_of: dict[str, str | None] = {}
+            # Key -> create order, to find the oldest create across lanes.
+            ws_image_order: dict[str, int] = {}
 
             def _ws_lane(frame: Any) -> str | None:
                 """The stream_id a create or server event names, None for the
@@ -9268,6 +9270,7 @@ class OpenAIHandlerMixin:
                 if key is None:
                     key = f"{request_id}:turn{ws_response_create_frames}"
                 ws_image_queued.setdefault(_ws_lane(frame), deque()).append(key)
+                ws_image_order.setdefault(key, len(ws_image_order))
                 create = frame.get("response", frame) if isinstance(frame, dict) else None
                 if staged and isinstance(create, dict):
                     record_images(create.get("input"), key)
@@ -9303,6 +9306,20 @@ class OpenAIHandlerMixin:
                 """An error on a lane with no running response rejected that
                 lane's oldest create: it gets no response, so drop its images."""
                 lane = _ws_lane(event)
+                error = event.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if lane is None and code == "invalid_stream_id":
+                    # Upstream cannot name the lane it refused, and the default
+                    # lane is never invalid: the rejected create is the oldest
+                    # one waiting on a named lane with nothing running there.
+                    waiting = [
+                        name
+                        for name, queue in ws_image_queued.items()
+                        if name is not None and queue and name not in ws_image_running
+                    ]
+                    if not waiting:
+                        return
+                    lane = min(waiting, key=lambda name: ws_image_order[ws_image_queued[name][0]])
                 if lane not in ws_image_running and ws_image_queued.get(lane):
                     settle_image_turn(ws_image_queued[lane].popleft(), None)
 

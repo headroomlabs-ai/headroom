@@ -387,13 +387,15 @@ def _ws_create(content: Any, lane: str | None) -> str:
     return json.dumps({"type": "response.create", "response": frame})
 
 
-def _ws_event(kind: str, rid: str | None, lane: str | None) -> str:
+def _ws_event(
+    kind: str, rid: str | None, lane: str | None, code: str = "previous_response_not_found"
+) -> str:
     """A server event; named lanes carry their stream_id, the default lane none."""
     event: dict[str, Any] = {"type": kind}
     if lane is not None:
         event["stream_id"] = lane
     if kind == "error":
-        event["error"] = {"code": "previous_response_not_found"}
+        event["error"] = {"code": code}
     else:
         response: dict[str, Any] = {"id": rid} if rid else {}
         if kind == "response.completed":
@@ -404,6 +406,8 @@ def _ws_event(kind: str, rid: str | None, lane: str | None) -> str:
 
 # Turns: (has image, lane). Script: (turn index, event kind); `-` on a lane
 # drops it from the event (a terminal that names only its response id).
+# `invalid` is upstream refusing a create's stream_id: an `invalid_stream_id`
+# error that, as documented, names no stream_id.
 _LANE_CASES = {
     # The reviewer's case: text on one named stream, image on another; the
     # image completes, then the text fails.
@@ -452,6 +456,29 @@ _LANE_CASES = {
         [(0, "created"), (1, "created"), (1, "completed-"), (0, "failed-")],
         (1, 1),
     ),
+    # The reviewer's case: an image create on the default lane is still
+    # waiting when a create on an invalid lane is refused; the default turn
+    # then completes and keeps its image.
+    "invalid-lane-refused-default-image-completes": (
+        [(True, None), (False, "invalid lane")],
+        [(1, "invalid"), (0, "created"), (0, "completed")],
+        (1, 1),
+    ),
+    "invalid-lane-image-refused-default-text-completes": (
+        [(False, None), (True, "invalid lane")],
+        [(1, "invalid"), (0, "created"), (0, "completed")],
+        (0, 0),
+    ),
+    "oldest-waiting-named-lane-is-the-refused-one": (
+        [(True, "bad"), (False, "planner"), (True, None)],
+        [(2, "created"), (1, "created"), (0, "invalid"), (2, "completed"), (1, "completed")],
+        (1, 1),
+    ),
+    "default-lane-rejection-still-drops-its-images": (
+        [(True, None), (False, "research")],
+        [(1, "created"), (0, "error"), (1, "completed")],
+        (0, 0),
+    ),
     "two-image-lanes-one-fails": (
         [(True, "planner"), (True, "research")],
         [(0, "created"), (1, "created"), (0, "failed"), (1, "completed")],
@@ -475,6 +502,9 @@ async def test_websocket_image_tallies_settle_per_stream(monkeypatch, turns, ste
         lane = turns[turn][1]
         if kind.endswith("-"):
             kind, lane = kind[:-1], None
+        if kind == "invalid":
+            events.append(_ws_event("error", None, None, code="invalid_stream_id"))
+            continue
         if kind != "error":
             kind = f"response.{kind}"
         events.append(_ws_event(kind, f"r_{turn}" if kind != "error" else None, lane))
