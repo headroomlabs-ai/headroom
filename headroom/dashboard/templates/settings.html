@@ -233,6 +233,14 @@
                     }
                 },
 
+                markBaseline() {
+                    // The write succeeded, so what was sent is what is on disk now.
+                    // The refresh below can still fail (a 503, a restart); keeping the
+                    // baseline from the write means a clear made in between still
+                    // diffs as a real edit instead of posting `{}`.
+                    this.baselines = JSON.parse(JSON.stringify(this.values));
+                },
+
                 async rebaseline() {
                     // After a successful save the saved value *is* the baseline. Without
                     // this, clearing a field that was saved in the same visit sends
@@ -291,6 +299,7 @@
                             this.banner = changed.length ? ('Restart required to apply: ' + changed.join(', ')) : 'Saved — no changes to apply.';
                             this.applyMode = ''; this.applyCommand = '';
                             this.clearedKeys = {};
+                            this.markBaseline();
                             await this.rebaseline();
                         } else if (res.status === 422) {
                             this.fieldErrors = data.field_errors || {};
@@ -314,17 +323,17 @@
                             body: JSON.stringify({ values: this.editableValues() }),
                         });
                         const data = await res.json();
-                        if (res.status === 422) {
+                        if (!res.ok) {
+                            // Nothing was written: keep the edits so they can be retried.
                             this.fieldErrors = data.field_errors || {};
-                            this.status = 'Fix the highlighted fields.'; return;
-                        }
-                        if (res.status === 400) {
-                            this.status = data.error || 'Bad request'; return;
+                            this.status = data.error || ('Apply failed (' + res.status + ')');
+                            return;
                         }
                         // The apply persisted these values before it answered (or is
                         // restarting on them), so they are the new baseline. Without
                         // this, clearing a field afterwards diffs against the pre-apply
                         // value, posts `{}`, and the key stays on disk.
+                        this.markBaseline();
                         if (!(data.restarted && data.mode === 'service')) await this.rebaseline();
                         this.applyMode = data.mode || '';
                         if (data.restarted && data.mode === 'service') {

@@ -62,6 +62,8 @@ class _Store:
         self.timeout = None  # what is stored (None: a pending clear)
         self.posts: list[dict] = []  # bodies posted to /settings (Save)
         self.apply_posts: list[dict] = []  # bodies posted to /settings/apply
+        self.apply_status: int = 200  # a failed apply must not write anything
+        self.schema_status: int = 200  # a schema GET can fail after a good write
 
     def schema(self) -> dict:
         fields = [
@@ -118,11 +120,22 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
         if _fulfill_static_asset(route, path):
             return
         if path == "/settings/schema":
+            if store.schema_status != 200:
+                route.fulfill(status=store.schema_status, body="")
+                return
             route.fulfill(
                 status=200, content_type="application/json", body=json.dumps(store.schema())
             )
             return
         if path == "/settings/apply":
+            if store.apply_status != 200:
+                # Nothing is written: the edit has to survive so it can be retried.
+                route.fulfill(
+                    status=store.apply_status,
+                    content_type="application/json",
+                    body=json.dumps({"error": "settings store unavailable"}),
+                )
+                return
             # A supervised (docker) install: the apply persists, then hands back a
             # host command to run. The form must treat what it wrote as the baseline.
             store.apply(json.loads(route.request.post_data or "{}"), via_apply_endpoint=True)
@@ -269,4 +282,47 @@ def test_restoring_the_running_value_after_a_clear_persists_it() -> None:
         _apply(page, store, 1)
         assert store.apply_posts[0] == {"upstream_resolve_timeout_s": 8}
         assert store.timeout == 8
+        browser.close()
+
+
+def test_a_failed_apply_keeps_the_edit_for_a_retry() -> None:
+    # A 500 means nothing was written, so the refresh must not run: it would
+    # repaint the box with the stored value and the typed value would be gone.
+    store = _Store()
+    store.apply_status = 500
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        _input_for(page, "Timeout Seconds").fill("8")
+        _apply(page, store, 0)
+        expect(page.get_by_text("settings store unavailable")).to_be_visible()
+        expect(_input_for(page, "Timeout Seconds")).to_have_value("8")
+        assert store.timeout is None
+
+        store.apply_status = 200
+        _apply(page, store, 1)
+        assert store.apply_posts[0] == {"upstream_resolve_timeout_s": 8}
+        browser.close()
+
+
+def test_a_failing_schema_refresh_after_apply_keeps_the_write_as_baseline() -> None:
+    # The apply wrote 8; the refresh 503s. Clearing the field must still send null,
+    # otherwise 8 stays on disk and the restart applies it.
+    store = _Store()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+
+        _input_for(page, "Timeout Seconds").fill("8")
+        store.schema_status = 503  # the refresh after the write fails
+        _apply(page, store, 1)
+        assert store.timeout == 8
+
+        _input_for(page, "Timeout Seconds").fill("")
+        _save(page, store, 1)
+        assert store.posts[0] == {"upstream_resolve_timeout_s": None}
+        assert store.timeout is None
         browser.close()

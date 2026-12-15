@@ -1308,9 +1308,7 @@ def to_schema(
         # UI needs this because the running value otherwise looks like a setting
         # that is still stored -- re-entering it would match the displayed
         # baseline and never be written, so the restart would apply the clear.
-        pending_clear = (
-            field.key not in stored and seeded_env is not None and env_raw == seeded_env
-        )
+        pending_clear = field.key not in stored and seeded_env is not None and env_raw == seeded_env
         fields.append(
             {
                 "key": field.key,
