@@ -538,6 +538,13 @@ class FileSystemTOINBackend:
                 return hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()
         return hashlib.sha256(str(self._owner).encode("utf-8", "surrogatepass")).hexdigest()
 
+    def _publication_conflict(self) -> ValueError:
+        """Error for a write target another instance claimed after this process loaded."""
+        return ValueError(
+            f"TOIN store {self._path} was published after this process started; "
+            "refusing to overwrite history this process never loaded"
+        )
+
     def _publish(self, tmp_path: str) -> None:
         """Publish the serialized store at the write target without clobbering a claim.
 
@@ -562,23 +569,20 @@ class FileSystemTOINBackend:
         if self._pre_upgrade_path is not None:
             state = self._destination_state()
             if state in ("ours", "foreign", "unreadable"):
-                raise ValueError(
-                    f"TOIN store {self._path} was published after this process started; "
-                    "refusing to overwrite history this process never loaded"
-                )
+                raise self._publication_conflict() from None
             if state == "malformed":
                 Path(tmp_path).replace(self._path)
                 return
         try:
             os.link(tmp_path, self._path)
         except FileExistsError:
-            raise ValueError(
-                f"TOIN store {self._path} was published after this process started; "
-                "refusing to overwrite history this process never loaded"
-            ) from None
+            raise self._publication_conflict() from None
         except OSError:
-            # A filesystem without hard links cannot make the publish atomic;
-            # the ownership checks above remain the only guard.
+            # No hard links on this filesystem, so the create-if-absent publish
+            # is not available. Recheck for a claim made meanwhile rather than
+            # replacing it blindly; only an absent target is renamed over.
+            if _store_present(self._path):
+                raise self._publication_conflict() from None
             Path(tmp_path).replace(self._path)
             return
         try:
@@ -677,6 +681,10 @@ class FileSystemTOINBackend:
                         raise ValueError(
                             f"TOIN store {read_path} belongs to another configured path"
                         )
+                    # The store appeared and was read: this process now holds
+                    # its history, so the next save may replace it.
+                    self._destination_read = True
+                    self._publish_exclusive = False
                 return data
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             logger.warning("Failed to load TOIN data from %s: %s", read_path, e)

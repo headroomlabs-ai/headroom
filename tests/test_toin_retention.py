@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -972,6 +973,94 @@ def test_publication_after_both_ownership_checks_is_refused(tmp_path, caplog, mo
     # keeps reading its own legacy history and leaves that file untouched.
     assert _signature(5).structure_hash not in reconciled
     assert second.read_bytes() == claimed
+
+
+def test_explicit_v3_backend_saves_after_reading_a_published_store(tmp_path, monkeypatch) -> None:
+    """A store that appears between the probes is read, so it may be written.
+
+    Both backends are configured at ``toin.v3.json``. One publishes after the
+    other's first presence probe reported absence but before the store is read,
+    so the reader loads the published snapshot. Having reconciled that history,
+    its next save must not be refused as an unclaimed publication.
+    """
+    second = tmp_path / "toin.v3.json"
+    other = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    _record(other, 5)
+    other.save()
+    snapshot = second.read_bytes()
+    second.unlink()
+
+    real_present = fs_backend_module._store_present
+    published: list[bool] = []
+
+    def present_then_publish(path: Path) -> bool:
+        found = real_present(path)
+        if path == second and not published:
+            published.append(True)
+            second.write_bytes(snapshot)  # the first startup probe saw it absent
+        return found
+
+    monkeypatch.setattr(fs_backend_module, "_store_present", present_then_publish)
+
+    toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    loaded = {pattern.tool_signature_hash for pattern in toin._patterns.values()}
+    assert _signature(5).structure_hash in loaded  # the published snapshot was read
+
+    _record(toin, 9)
+    toin.save()
+
+    assert not toin._dirty
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    saved = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert {_signature(5).structure_hash, _signature(9).structure_hash} <= saved
+
+
+def test_publication_without_hard_links_refuses_a_concurrent_claim(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    """A filesystem without hard links must not rename over a claim either.
+
+    ``toin.json`` publishes while the explicit backend is serializing, and
+    ``os.link`` reports ``EOPNOTSUPP``. The explicit save rechecks the target
+    and refuses instead of replacing the first snapshot.
+    """
+    first = tmp_path / "toin.json"
+    second = tmp_path / "toin.v3.json"
+    _legacy_v2_store(first, range(0, 2))
+
+    from_first = ToolIntelligenceNetwork(TOINConfig(storage_path=str(first), auto_save_interval=0))
+    explicit = ToolIntelligenceNetwork(TOINConfig(storage_path=str(second), auto_save_interval=0))
+    assert not second.exists()
+
+    def no_hard_links(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(fs_backend_module.os, "link", no_hard_links)
+
+    real_mkstemp = fs_backend_module.tempfile.mkstemp
+    published: list[bytes] = []
+    armed = {"done": False}
+
+    def mkstemp_then_publish(*args, **kwargs):
+        created = real_mkstemp(*args, **kwargs)
+        if not armed["done"]:
+            armed["done"] = True
+            _record(from_first, 5)
+            from_first.save()  # the toin.json backend publishes first
+            published.append(second.read_bytes())
+        return created
+
+    monkeypatch.setattr(fs_backend_module.tempfile, "mkstemp", mkstemp_then_publish)
+    _record(from_first, 9)
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        _record(explicit, 7)
+        explicit.save()
+
+    assert published
+    assert second.read_bytes() == published[0]
+    [failure] = [r for r in caplog.records if getattr(r, "event", None) == "toin_save_failed"]
+    assert "published after this process started" in failure.error
 
 
 def test_explicit_v3_first_publication_does_not_replace_a_store_claimed_mid_save(
