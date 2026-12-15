@@ -280,6 +280,55 @@ def test_legacy_rewrite_failure_keeps_sanitized_import(tmp_path, monkeypatch, ca
     )
 
 
+def test_legacy_rollback_lock_refusal_keeps_the_sanitized_import(tmp_path, caplog) -> None:
+    """An unavailable rollback lock must not swallow the sanitized import.
+
+    The rollback rewrite is refused before it touches the file, so the
+    sanitizer's error path has to cover the refusal as well as an I/O error:
+    otherwise the whole load aborts, nothing is imported, and the next save
+    persists only what was learned after it.
+    """
+    path = tmp_path / "toin.json"
+    payload = {
+        "version": "2.0",
+        "patterns": {
+            "unknown|unknown|abc": {
+                "tool_signature_hash": "abc",
+                "query_pattern_frequency": {
+                    "raw prompt containing secret source code": 4,
+                    "1a2b3c4d:* 5e6f7a8b:*": 2,
+                },
+                "common_query_patterns": ["raw prompt containing secret source code"],
+            }
+        },
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    before = path.read_bytes()
+    (tmp_path / "toin.json.lock").mkdir()  # the rollback rewrite cannot take its lock
+
+    with caplog.at_level(logging.WARNING, logger="headroom.telemetry.toin"):
+        toin = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+
+    assert toin._patterns  # the sanitized history was imported, not dropped
+    [refusal] = [
+        r for r in caplog.records if getattr(r, "event", None) == "toin_rollback_rewrite_failed"
+    ]
+    assert "cannot take its publication lock" in refusal.error
+    assert path.read_bytes() == before  # rollback file untouched
+
+    _record(toin, 9)
+
+    (tmp_path / "toin.json.lock").rmdir()
+    toin.save()
+
+    restarted = ToolIntelligenceNetwork(TOINConfig(storage_path=str(path), auto_save_interval=0))
+    hashes = {pattern.tool_signature_hash for pattern in restarted._patterns.values()}
+    assert hashes == {"abc", _signature(9).structure_hash}
+    assert "raw prompt containing secret source code" not in _current_store_path(path).read_text(
+        encoding="utf-8"
+    )
+
+
 def _record(toin: ToolIntelligenceNetwork, index: int) -> None:
     toin.record_compression(
         tool_signature=_signature(index),

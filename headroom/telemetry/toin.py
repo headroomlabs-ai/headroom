@@ -1880,7 +1880,11 @@ class ToolIntelligenceNetwork:
                 from .backends import FileSystemTOINBackend
 
                 FileSystemTOINBackend(str(pre_upgrade_path)).save(data)
-            except OSError as e:
+            except (OSError, ValueError) as e:
+                # ValueError covers a save refused before it touched the file:
+                # a publication lock that cannot be taken (an obstruction on
+                # ``<store>.lock``), or an owner mismatch. The rollback file is
+                # untouched either way, so the sanitized import still lands.
                 logger.warning(
                     "TOIN rollback file could not be rewritten; sanitized "
                     "patterns are still imported, but %s still holds raw "
