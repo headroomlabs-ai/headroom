@@ -374,7 +374,6 @@ def test_path_fold_safe_passthrough_on_non_path_shapes():
 
 
 # `find .` prints a top-level file as `./setup.py`: a row under its root alone.
-# One such row anywhere in a listing used to stop the whole listing folding.
 _FIND_DOT = (
     "./README.md\n"
     "./headroom/cli/main.py\n"
@@ -386,24 +385,25 @@ _FIND_DOT = (
 )
 
 
-def test_path_fold_takes_a_row_under_a_dot_root_alone():
-    folded = _cl(_FIND_DOT, "paths")
+def test_path_fold_takes_a_row_under_a_dot_root_alone_in_a_known_listing():
+    folded = _cl(_FIND_DOT, "paths", listing=True)
     assert folded == (
         "./\nREADME.md\n./headroom/cli/\nmain.py\nwrap.py\nproxy.py\n"
         "./\npyproject.toml\n./tests/test_cli/\ntest_wrap.py\ntest_proxy.py\n"
     )
     assert _puh(folded) == _FIND_DOT
+    assert _cl(_FIND_DOT, "paths") == _FIND_DOT
 
 
-@pytest.mark.parametrize("root", [".", ".."])
-@pytest.mark.parametrize("sep", ["/", chr(92)], ids=["slash", "backslash"])
-def test_path_fold_takes_dot_root_rows_with_either_separator(root, sep):
-    # On Windows, `rg --files .` prints `.\README.md`, and `rg --files ..` `..\README.md`.
-    text = _FIND_DOT.replace("./", root + "/").replace("/", sep)
-    folded = _cl(text, "paths", listing=True)
-    assert len(folded) < len(text)
-    assert folded.split("\n")[0] == root + sep
-    assert _puh(folded, backslash=sep != "/") == text
+@pytest.mark.parametrize("root", ["./", "../", "." + chr(92), ".." + chr(92)])
+def test_dot_root_rows_fold_only_when_known_to_be_a_listing(root):
+    # As plain text these may be commands to run. Folded, `prepare` alone is a
+    # different command: the one on PATH.
+    rows = f"{root}prepare\n{root}compile\n{root}check\n"
+    assert _cl(rows, "paths") == rows
+    folded = _cl(rows, "paths", listing=True)
+    assert folded == f"{root}\nprepare\ncompile\ncheck\n"
+    assert _puh(folded, backslash=True) == rows
 
 
 @pytest.mark.parametrize(
@@ -418,15 +418,6 @@ def test_path_fold_takes_dot_root_rows_with_either_separator(root, sep):
 def test_path_fold_keeps_text_with_rows_that_are_still_not_paths(text):
     assert _cl(text, "paths") == text
     assert _cl(text, "paths", listing=True) == text
-
-
-def test_router_folds_a_find_listing_with_top_level_files(tokenizer):
-    listing = "".join(f"./src/app/mod_{i}.py\n" for i in range(60))
-    listing += "./setup.py\n" + "".join(f"./tests/unit/test_{i}.py\n" for i in range(60))
-    out, transforms = _anthropic("find . -name '*.py'", listing, tokenizer)
-    assert "router:tool_result:lossless_paths" in transforms
-    assert len(out) < len(listing)
-    assert _puh(out) == listing
 
 
 def test_path_fold_mixed_content_roundtrips_or_passes_through():
@@ -772,6 +763,12 @@ def test_paths_fold_bounds_its_verification(monkeypatch) -> None:
 
 
 _LISTING_COMMANDS = [
+    "find .",
+    "find . -type f -name '*.py' -not -path './.git/*'",
+    "find . \\( -name '*.py' -o -name '*.rs' \\) -print | sort | head -n 50",
+    "find .. -maxdepth 2 -mtime -7 2>/dev/null",
+    "cd repo && find src tests -newer setup.py",
+    "bash -lc 'find . -type f'",
     "rg --files",
     "rg --files src tests",
     "rg -l HashMap crates",
@@ -865,6 +862,21 @@ _OTHER_COMMANDS = [
     "grep -h foo rules.txt",
     "grep -e -l rules.txt",
     "grep -f l rules.txt",
+    # find's actions that run a command or print something else than the path.
+    "find . -name steps.sh -exec cat {} +",
+    "find . -name steps.sh -execdir cat {} ';'",
+    "find . -name steps.sh -ok cat {} ';'",
+    "find . -name steps.sh -okdir cat {} ';'",
+    "find . '-exec' cat steps.sh +",
+    "find . -type f -ls",
+    "find . -type f -printf '%f\\n'",
+    "find . -type f -print0",
+    "find . -type f $ACTION",  # what it expands to is not known
+    "find . $(cat action.txt)",
+    "find . `cat action.txt`",
+    'find "prepare" < steps.sh',  # Windows' find prints the matching lines
+    "find . -type f | xargs cat",
+    "find . -type f; cat steps.sh",
     "fd -x cat",
     "fd --exec-batch cat",
     "fd -HX cat",
@@ -1021,9 +1033,34 @@ def test_windows_listing_that_does_not_fold_takes_the_general_path(tokenizer) ->
     assert "router:bash:lossless_paths" not in transforms
 
 
-def test_posix_listing_is_left_to_the_general_path(tokenizer) -> None:
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+def test_posix_listing_takes_the_lossless_paths_fold(send, tokenizer) -> None:
     posix = "".join(f"crates/core/src/module_{i:03}.rs\n" for i in range(120))
-    out, transforms = _anthropic("rg --files crates", posix, tokenizer)
-    assert "router:bash:lossless_paths" not in transforms
-    assert "router:tool_result:lossless_paths" in transforms
+    out, transforms = send("rg --files crates", posix, tokenizer)
+    assert "router:bash:lossless_paths" in transforms
     assert _puh(out) == posix
+
+
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+@pytest.mark.parametrize("root", ["./", "../"])
+def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, tokenizer) -> None:
+    # The same rows, once as a file's text and once as a listing's output.
+    rows = "".join(f"{root}step-{i:03}.sh\n" for i in range(200))
+    for command in ("cat steps.sh", "find . -name steps.sh -exec cat {} +"):
+        out, transforms = send(command, rows, tokenizer)
+        assert out == rows
+        assert not any("lossless_paths" in t for t in transforms)
+    for command in (f"find {root} -name '*.sh'", f"rg --files {root}"):
+        out, transforms = send(command, rows, tokenizer)
+        assert "router:bash:lossless_paths" in transforms
+        assert out == root + "\n" + rows.replace(root, "")
+        assert _puh(out) == rows
+
+
+def test_router_folds_a_find_listing_with_top_level_files(tokenizer) -> None:
+    listing = "".join(f"./src/app/mod_{i}.py\n" for i in range(60))
+    listing += "./setup.py\n" + "".join(f"./tests/unit/test_{i}.py\n" for i in range(60))
+    out, transforms = _anthropic("find . -name '*.py'", listing, tokenizer)
+    assert "router:bash:lossless_paths" in transforms
+    assert len(out) < len(listing)
+    assert _puh(out) == listing

@@ -13,7 +13,9 @@ use headroom_core::ccr::CcrStore;
 use headroom_core::transforms::live_zone::{
     compress_anthropic_live_zone_with_ccr, AuthMode, BlockAction, LiveZoneOutcome, DEFAULT_MODEL,
 };
-use headroom_core::transforms::pipeline::reformats::{lossless_pass, LOSSLESS_STRATEGIES};
+use headroom_core::transforms::pipeline::reformats::{
+    lossless_pass, path_heading::path_unheading, LOSSLESS_STRATEGIES,
+};
 use headroom_core::transforms::{detect_content_type, ContentType};
 use serde_json::{json, Value};
 
@@ -276,6 +278,45 @@ fn lossless_reformats_ship_without_a_marker_and_honour_the_kill_switch() {
         .chain((1..=6).map(|n| format!("{n}:x\n")))
         .collect();
     assert_eq!(grep_out.as_deref(), Some(heading.as_str()));
+
+    //    Rows directly under `./` or `../` are files when a listing command
+    //    printed them and may be commands to run anywhere else: the same rows
+    //    fold only for the listing, below and above the byte threshold.
+    for root in ["./", "../"] {
+        for rows in [3, 400] {
+            let names: String = (0..rows).map(|i| format!("prepare-{i}.sh\n")).collect();
+            let steps: String = names.lines().map(|n| format!("{root}{n}\n")).collect();
+            for command in [
+                "cat steps.sh",
+                "find . -name steps.sh -exec cat {} +",
+                "rg --no-filename prepare steps.sh",
+            ] {
+                let (out, _) = run_command(command, &steps);
+                assert_eq!(out.as_deref().unwrap_or(&steps), steps, "{command}");
+            }
+            let (out, _) = run(&steps, &InMemoryCcrStore::new());
+            assert_eq!(out.as_deref().unwrap_or(&steps), steps, "no command");
+            for command in [
+                format!("find {root} -name '*.sh'"),
+                format!("rg --files {root}"),
+            ] {
+                let (out, action) = run_command(&command, &steps);
+                assert!(
+                    matches!(
+                        action,
+                        BlockAction::Compressed {
+                            strategy: "path_heading",
+                            ..
+                        }
+                    ),
+                    "{command}: {action:?}"
+                );
+                let out = out.expect("folded");
+                assert_eq!(out, format!("{root}\n{names}"), "{command}");
+                assert_eq!(path_unheading(&out), steps, "{command}");
+            }
+        }
+    }
 
     // 6. A short JSON array above the byte threshold, below SmartCrusher's
     //    row minimum, still gets the verified csv-schema table.

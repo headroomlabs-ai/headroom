@@ -22,7 +22,11 @@
 //! `path_unheading` (`_PATH_ROW_RE`, hand-written here: an optional `/`,
 //! `./` or `../` root, one or more directory segments that each hold a
 //! word character, then a basename; no whitespace, `:`, `<`, `>` or `;`).
-//! Under a `./` or `../` root the segments may be absent (`./setup.py`).
+//!
+//! Text known to be a listing ([`PathHeading::fold_listing`]) may also hold
+//! rows with no directory under a `./` or `../` root: `find .` prints a
+//! top-level file as `./setup.py`. In other text such a row can be a command
+//! to run (`./configure`), so [`PathHeading::fold`] does not take it.
 
 use super::text_lines::{join_lines, split_lines};
 use crate::transforms::pipeline::traits::{ReformatOutput, ReformatTransform, TransformError};
@@ -38,9 +42,18 @@ impl PathHeading {
     /// The folded listing, or `None` when `text` is not a pure listing,
     /// the fold does not decode back exactly, or it is not shorter.
     pub fn fold(&self, text: &str) -> Option<String> {
-        let folded = path_heading(text);
-        (folded.len() < text.len() && path_unheading(&folded) == text).then_some(folded)
+        fold_exact(text, false)
     }
+
+    /// [`fold`](Self::fold) for the output of a command that lists files.
+    pub fn fold_listing(&self, text: &str) -> Option<String> {
+        fold_exact(text, true)
+    }
+}
+
+fn fold_exact(text: &str, listing: bool) -> Option<String> {
+    let folded = path_heading(text, listing);
+    (folded.len() < text.len() && path_unheading(&folded) == text).then_some(folded)
 }
 
 impl ReformatTransform for PathHeading {
@@ -73,8 +86,9 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// `(dir ending in '/', basename)` when `line` is a path row.
-fn path_row(line: &str) -> Option<(&str, &str)> {
+/// `(dir ending in '/', basename)` when `line` is a path row. In a known
+/// `listing`, the directory may be a `./` or `../` root alone.
+fn path_row(line: &str, listing: bool) -> Option<(&str, &str)> {
     let cut = line.rfind('/')? + 1;
     let (dir, base) = line.split_at(cut);
     if base.is_empty() || !base.chars().all(segment_char) {
@@ -87,23 +101,21 @@ fn path_row(line: &str) -> Option<(&str, &str)> {
                 .split('/')
                 .all(|s| !s.is_empty() && s.chars().all(segment_char) && s.chars().any(word_char))
     };
-    // `./setup.py` (top-level `find .` output) is a row under its root alone.
     let roots = ["../", "./", "/", ""];
-    roots
-        .iter()
-        .any(|root| {
-            dir.strip_prefix(root)
-                .is_some_and(|body| (body.is_empty() && root.starts_with('.')) || segments_ok(body))
-        })
-        .then_some((dir, base))
+    let bare_root = listing && matches!(dir, "./" | "../");
+    (bare_root
+        || roots
+            .iter()
+            .any(|root| dir.strip_prefix(root).is_some_and(segments_ok)))
+    .then_some((dir, base))
 }
 
 /// The raw fold; `text` unchanged when it is not a pure listing of ≥ 2 rows.
-pub fn path_heading(text: &str) -> String {
+pub fn path_heading(text: &str, listing: bool) -> String {
     let (lines, trailing) = split_lines(text);
     let mut rows = Vec::with_capacity(lines.len());
     for line in &lines {
-        let row = path_row(line);
+        let row = path_row(line, listing);
         if !line.is_empty() && row.is_none() {
             return text.to_string();
         }
@@ -176,19 +188,22 @@ mod tests {
     #[test]
     fn parent_relative_paths_are_not_rows() {
         // Python's `_PATH_ROW_RE` gives `..` no word character.
-        assert_eq!(path_row("../../x/y"), None);
-        assert_eq!(path_row("../x/y"), Some(("../x/", "y")));
+        assert_eq!(path_row("../../x/y", true), None);
+        assert_eq!(path_row("../x/y", false), Some(("../x/", "y")));
     }
 
     #[test]
-    fn a_row_under_a_dot_root_alone_is_a_row() {
-        assert_eq!(path_row("./setup.py"), Some(("./", "setup.py")));
-        assert_eq!(path_row("../setup.py"), Some(("../", "setup.py")));
-        assert_eq!(path_row("/vmlinuz"), None);
-        assert_eq!(path_row("setup.py"), None);
-        let text = "./setup.py\n./src/a.py\n./src/b.py\n./tox.ini\n";
-        let folded = PathHeading.fold(text).unwrap();
-        assert_eq!(folded, "./\nsetup.py\n./src/\na.py\nb.py\n./\ntox.ini\n");
+    fn rows_under_a_dot_root_alone_fold_only_in_a_known_listing() {
+        for root in ["./", "../"] {
+            let text = format!("{root}prepare\n{root}compile\n{root}check\n");
+            assert_eq!(PathHeading.fold(&text), None);
+            let folded = PathHeading.fold_listing(&text).unwrap();
+            assert_eq!(folded, format!("{root}\nprepare\ncompile\ncheck\n"));
+            assert_eq!(path_unheading(&folded), text);
+        }
+        for row in ["/vmlinuz", "setup.py", "./", "../../x"] {
+            assert_eq!(path_row(row, true), None, "{row}");
+        }
     }
 
     #[test]

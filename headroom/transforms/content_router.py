@@ -1415,8 +1415,13 @@ def _shell_words(text: str) -> list[list[str]]:
     return readings
 
 
+# An argument that makes `find` print something else than its paths (`-exec cat`, `-ls`,
+# `-printf`), or may: an expansion, or the `<` input of Windows' find, a text search.
+_FIND_OTHER_OUTPUT_RE = re.compile(r"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)|.*[$`<]", re.S)
+
+
 def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
-    """True when ``command`` prints file paths, one per row: ``rg --files``,
+    """True when ``command`` prints file paths, one per row: ``find``, ``rg --files``,
     ``rg -l``/``grep -l``, ``fd``, PowerShell's ``Get-ChildItem -Name`` or
     ``Resolve-Path -Relative`` (on its own or after a pipe). One command, piped at
     most through stages that only pick or order rows, so what it prints is the
@@ -1471,6 +1476,11 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         return relative or any(arg.lower() == "-name" for arg in rest)
     if prog == "resolve-path":
         return any(arg.lower() == "-relative" for arg in rest)
+    if prog == "find":
+        readings = _shell_words(" ".join(rest))
+        return bool(readings) and not any(
+            _FIND_OTHER_OUTPUT_RE.match(arg) for args in readings for arg in args
+        )
     if prog in {"fd", "fdfind"}:
         return not any(re.match(r"--exec|-[A-Za-z]*[xX]", arg) for arg in rest)
     if prog in {"rg", "ripgrep", "grep"}:
@@ -8328,8 +8338,9 @@ class ContentRouter(Transform):
         gated command (``grep -l`` path-lists, ``grep -c`` counts) simply falls
         through to the normal path with no accuracy risk.
 
-        A file listing with Windows paths is folded here too, because only the
-        command tells it from other text with backslashes (a list of regexes).
+        A file listing is folded here too, because only the command tells some of
+        its rows from other text: Windows paths from a list of regexes, and
+        ``./setup.py`` from a command to run.
 
         Returns the folded text (smaller, recoverable) and the kind of fold, or
         ``None`` to fall through.
@@ -8348,7 +8359,7 @@ class ContentRouter(Transform):
                 folded = compact_lossless(content, "search")
                 if len(folded) < len(content):
                     return folded, "search"
-            if "\\" in content and _bash_command_lists_files(command):
+            if _bash_command_lists_files(command):
                 folded = compact_lossless(content, "paths", listing=True)
                 if len(folded) < len(content):
                     return folded, "paths"
