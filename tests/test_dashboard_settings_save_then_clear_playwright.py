@@ -64,6 +64,7 @@ class _Store:
         self.apply_posts: list[dict] = []  # bodies posted to /settings/apply
         self.apply_status: int = 200  # a failed apply must not write anything
         self.schema_status: int = 200  # a schema GET can fail after a good write
+        self.apply_mode: str = "docker"  # "service" restarts and polls /health
 
     def schema(self) -> dict:
         fields = [
@@ -139,11 +140,21 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
             # A supervised (docker) install: the apply persists, then hands back a
             # host command to run. The form must treat what it wrote as the baseline.
             store.apply(json.loads(route.request.post_data or "{}"), via_apply_endpoint=True)
+            if store.apply_mode == "service":
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"mode": "service", "restarted": True, "ok": True}),
+                )
+                return
             route.fulfill(
                 status=200,
                 content_type="application/json",
                 body=json.dumps({"mode": "docker", "command": "headroom install restart"}),
             )
+            return
+        if path == "/health":
+            route.fulfill(status=200, content_type="application/json", body='{"ok": true}')
             return
         if path == "/settings":
             changed = store.apply(json.loads(route.request.post_data or "{}"))
@@ -418,3 +429,36 @@ def test_an_edit_during_the_pending_write_survives_a_failed_refresh() -> None:
 
 def test_an_edit_during_the_pending_write_survives_a_good_refresh() -> None:
     _delayed_write_case(refresh_status=200)
+
+
+def test_controls_stay_locked_through_a_service_restart_poll() -> None:
+    # A supervised restart answers 200 and then the proxy is gone: the form polls
+    # /health, which is the longest window in the whole flow. It must stay locked
+    # for all of it, or an entry typed during the poll is repainted away by the
+    # refresh that follows and the next Save never carries it.
+    store = _Store()
+    store.apply_mode = "service"
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.add_init_script(_GATE_JS)
+        _open_settings(page, store)
+
+        timeout = _input_for(page, "Timeout Seconds")
+        allowlist = _input_for(page, "Allowed Base Urls")
+        timeout.fill("8")
+        page.evaluate("() => window._installGate('/health')")
+        _apply(page, store, 1)
+
+        expect(allowlist).to_be_disabled()
+        expect(timeout).to_be_disabled()
+
+        # A second field cannot be edited while the proxy is still coming back.
+        page.evaluate("() => window._releaseGates()")
+        _wait_idle(page, len(store.apply_posts), 1)
+        expect(allowlist).to_be_enabled()
+
+        allowlist.fill("https://gateway.example.org")
+        _save(page, store, 1)
+        assert store.posts[0] == {"allowed_base_urls": "https://gateway.example.org"}
+        browser.close()
