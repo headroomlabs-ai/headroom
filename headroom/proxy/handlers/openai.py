@@ -608,6 +608,28 @@ def _websocket_proxy_for_url(url: str) -> str | None:
         return None
 
 
+def _interleave_websocket_addresses(addresses: tuple[str, ...]) -> tuple[str, ...]:
+    """Try IPv4 first, then alternate families while preserving per-family order."""
+    ipv4 = [address for address in addresses if ":" not in address]
+    ipv6 = [address for address in addresses if ":" in address]
+    ordered: list[str] = []
+    v4_iter = iter(ipv4)
+    v6_iter = iter(ipv6)
+    while True:
+        progressed = False
+        next_v4 = next(v4_iter, None)
+        if next_v4 is not None:
+            ordered.append(next_v4)
+            progressed = True
+        next_v6 = next(v6_iter, None)
+        if next_v6 is not None:
+            ordered.append(next_v6)
+            progressed = True
+        if not progressed:
+            break
+    return tuple(ordered)
+
+
 def _websocket_no_redirect_connect(websockets_module: Any) -> type[Any] | None:
     """Return a connect class that refuses redirects for client-chosen upstreams."""
     connect = getattr(websockets_module, "connect", None)
@@ -8373,9 +8395,7 @@ class OpenAIHandlerMixin:
                         await websocket.close(code=1008, reason="cannot pin proxied upstream")
                         return
                 elif ws_pin.addresses:
-                    ws_pinned_addresses = tuple(
-                        sorted(ws_pin.addresses, key=lambda address: ":" in address)
-                    )
+                    ws_pinned_addresses = _interleave_websocket_addresses(ws_pin.addresses)
 
         # Resolve Copilot auth for this upstream FIRST, before any generic
         # OpenAI-key fallback below -- ensures a real client-supplied Copilot
@@ -8577,6 +8597,7 @@ class OpenAIHandlerMixin:
             ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
             if ws_pinned_addresses:
                 ws_connect_attempts = max(ws_connect_attempts, len(ws_pinned_addresses))
+            ws_base_open_timeout = max(30, self.config.connect_timeout_seconds * 3)
             ws_last_err: Exception | None = None
             _upstream_connect_started = time.perf_counter()
             _upstream_connect_recorded = False
@@ -8598,6 +8619,7 @@ class OpenAIHandlerMixin:
 
             for ws_attempt in range(ws_connect_attempts):
                 attempt_kwargs: dict[str, Any] = {}
+                attempt_open_timeout = ws_base_open_timeout
                 if ws_pin is not None:
                     if ws_pin.is_expired():
                         logger.warning(
@@ -8608,9 +8630,23 @@ class OpenAIHandlerMixin:
                         await websocket.close(code=1008, reason="upstream pin expired")
                         return
                     if ws_pinned_addresses:
-                        attempt_kwargs["host"] = ws_pinned_addresses[
-                            ws_attempt % len(ws_pinned_addresses)
-                        ]
+                        address_index = ws_attempt % len(ws_pinned_addresses)
+                        attempt_kwargs["host"] = ws_pinned_addresses[address_index]
+                        addresses_left = len(ws_pinned_addresses) - address_index
+                        remaining_pin = ws_pin.expires_at - time.monotonic()
+                        if remaining_pin <= 0:
+                            logger.warning(
+                                "event=websocket_upstream_pin_expired "
+                                "request_id=%s session_id=%s",
+                                request_id,
+                                session_id,
+                            )
+                            await websocket.close(code=1008, reason="upstream pin expired")
+                            return
+                        attempt_open_timeout = min(
+                            ws_base_open_timeout,
+                            remaining_pin / addresses_left,
+                        )
                 try:
                     upstream = await ws_connect(
                         upstream_url,
@@ -8621,7 +8657,7 @@ class OpenAIHandlerMixin:
                             else client_subprotocols or None
                         ),
                         ssl=use_ssl,
-                        open_timeout=max(30, self.config.connect_timeout_seconds * 3),
+                        open_timeout=attempt_open_timeout,
                         close_timeout=10,
                         ping_interval=20,
                         # Image-generation turns go silent for 20-60s while the
@@ -8658,12 +8694,21 @@ class OpenAIHandlerMixin:
                         self.config.retry_max_delay_ms,
                         ws_attempt,
                     )
+                    retry_delay_seconds = delay_with_jitter / 1000
+                    if ws_pin is not None and ws_pinned_addresses:
+                        attempts_left = ws_connect_attempts - ws_attempt - 1
+                        remaining_pin = ws_pin.expires_at - time.monotonic()
+                        if attempts_left > 0 and remaining_pin > 0:
+                            retry_delay_seconds = min(
+                                retry_delay_seconds,
+                                remaining_pin / (2 * attempts_left + 1),
+                            )
                     logger.warning(
                         f"[{request_id}] WS upstream connect failed "
                         f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
-                        f"retrying in {delay_with_jitter:.0f}ms"
+                        f"retrying in {retry_delay_seconds * 1000:.0f}ms"
                     )
-                    await asyncio.sleep(delay_with_jitter / 1000)
+                    await asyncio.sleep(retry_delay_seconds)
 
             # Preserve any upstream x-codex-* handshake headers for internal
             # rate-limit state, and forward them onto the client-facing 101 only
