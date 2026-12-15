@@ -93,9 +93,12 @@ pub fn command_lists_files(command: &str) -> bool {
         "sort" => args.is_empty(),
         _ => false,
     };
-    unquote(command)
-        .and_then(|c| split_commands(&c))
-        .is_some_and(|c| every_command(&c, lists_files, row_filter))
+    // `&>` is one redirect to Bash. To dash its `&` ends the command, and
+    // another can follow.
+    !command.contains("&>")
+        && unquote(command)
+            .and_then(|c| split_commands(&c))
+            .is_some_and(|c| every_command(&c, lists_files, row_filter))
 }
 
 fn lists_files(program: &str, args: &[&str]) -> bool {
@@ -471,8 +474,8 @@ mod tests {
             "find . -name steps.sh -exec cat {} +",
             "find . -name steps.sh -execdir cat {} +",
             "find . -name steps.sh -ok cat {} +",
-            "find . '-exec' cat steps.sh +",
-            "find . -ex\"ec\" cat steps.sh +",
+            "find . '-exec' cat steps.sh ';'",
+            "find . -ex\"ec\" cat steps.sh ';'",
             "find . -type f -ls",
             "find . -printf '%f\\n'",
             "find . -printf %f",
@@ -488,6 +491,13 @@ mod tests {
             "find . -name '*.py' 2>&1 & cat steps.sh",
             "find .&cat steps.sh",
             "find . # don't\ncat steps.sh # don't",
+            "find . &>/dev/stdout cat steps.sh",
+            // A redirect ends the word before it.
+            "find . -name steps.sh -exec>&1 cat steps.sh ';'",
+            "find . -name steps.sh -exec >&1 cat steps.sh ';'",
+            "rg -e>&1 --files steps.sh",
+            "rg -e 2>/dev/null --files steps.sh",
+            "find . | sort>&1 steps.sh",
             "find . 'open",
             "find prepare < steps.sh",
             "rg -e --files steps.sh",

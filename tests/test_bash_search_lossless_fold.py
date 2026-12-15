@@ -57,6 +57,7 @@ def tokenizer():
         "/usr/bin/grep -rn foo .",  # absolute path
         'bash -lc "grep -rn foo ."',  # Codex-style shell -c
         "nice -n 5 ack pattern",  # wrapper with option arg
+        "cd repo \\\n  && rg -n TODO",  # a line continued before "&&"
     ],
 )
 def test_detects_search_commands(command):
@@ -773,7 +774,13 @@ _LISTING_COMMANDS = [
     "cd a; cd b &&\nfind .",  # a line break after "&&" continues the command
     "find . -name 'a&b'",  # a quoted "&" ends no command
     "find . -name '*.py' 2>&1 | sort",  # nor does one in a redirect
-    "find . -type f &>out.txt",
+    "find . -type f 2>&1",
+    "find . -type f 2>&1|sort 2>/dev/null",
+    "find . -type f </dev/null",
+    "find . -regex '.*\\.py$'",  # a quoted "$" or brace list expands to nothing
+    "find . -name '{-exec,cat}'",
+    'cd "$(git rev-parse --show-toplevel)" && rg --files',
+    "cd repo \\\n  && rg --files",  # a line continued before "&&"
     "rg --files",
     "rg --files src tests",
     "rg -l HashMap crates",
@@ -805,6 +812,7 @@ _LISTING_COMMANDS = [
     "grep -r --files-with-matches foo .",
     "fd",
     "fd -e py",
+    "fd '\\.py$' 2>$null",
     "fdfind -H rs crates",
     "cd repo && rg --files",
     "sudo rg --files",
@@ -836,6 +844,8 @@ _LISTING_COMMANDS = [
     'bash -lc "rg --files | head -20"',
     "bash -c 'rg --files' | sort",
     "pwsh -Command 'rg --files'",
+    "pwsh -NoProfile -ExecutionPolicy Bypass -c 'rg --files'",
+    "pwsh -c 'rg --files .\\R`&D'",  # PowerShell's escape: "&" is a character
     "powershell.exe -c 'Get-ChildItem -Recurse -Name'",
     "Get-ChildItem -Recurse -File -Name headroom",
     "gci -r -name",
@@ -872,13 +882,46 @@ _OTHER_COMMANDS = [
     "find . -name steps.sh -execdir cat {} ';'",
     "find . -name steps.sh -ok cat {} ';'",
     "find . -name steps.sh -okdir cat {} ';'",
-    "find . '-exec' cat steps.sh +",
+    "find . -exec cat steps.sh ';'",
+    "find . -execdir cat steps.sh ';'",
+    "find . -ok cat steps.sh ';'",
+    "find . -okdir cat steps.sh ';'",
+    "find . '-exec' cat steps.sh ';'",
+    "find . -ex\\ec cat steps.sh ';'",
+    # Bash ends a word at a redirect, so these run cat or take "--files" as a pattern.
+    "find . -name steps.sh -exec>&1 cat {} +",
+    "find . -name steps.sh -exec >&1 cat {} +",
+    "find . -exec>&1 cat steps.sh ';'",
+    "find . -exec >&1 cat steps.sh ';'",
+    "find . -exec 2>/dev/null cat steps.sh ';'",
+    "find . -exec>/dev/stderr cat steps.sh ';'",
+    "find . -print0>&1",  # the 0 is the option's
+    "rg --no-filename foo 2>/dev/null--files",  # and this is one file name
+    "rg -e>&1 --files steps.sh",
+    "rg -e 2>/dev/null --files steps.sh",
+    "rg --files | sort>&1 steps.sh",
+    "rg --files | sort < steps.sh",
+    "find . &>/dev/stdout cat steps.sh",  # dash: "&", then a redirect of cat
+    # Bash's other ways to make an option, or a quote, out of something else.
+    "find . {-exec,cat} steps.sh ';'",
+    "find . $'-exec' cat steps.sh ';'",
+    "rg --files $'\\'' & cat steps.sh #'",
+    'find . "$ACTION" steps.sh',
+    # Bash reads "\'" as a character, PowerShell as a path and a quote.
+    "find . \\' $ACTION \\'",
+    "find . \\' ' $ACTION ' \\'",
+    "find . \\' ' -exec>/dev/stderr cat \"{}\" + ' \\'",
+    "rg --files \\' $(./show.sh) \\'",
+    "rg --files \\' '$(./show.sh)' \\'",
     "find . -type f -ls",
     "find . -type f -printf '%f\\n'",
     "find . -type f -print0",
     "find . -type f $ACTION",  # what it expands to is not known
     "find . $(cat action.txt)",
     "find . `cat action.txt`",
+    'rg --files "$(cat steps.sh >&2)"',  # a substitution's errors are printed too
+    'rg --files "`cat steps.sh >&2`"',
+    'cd "$(cat steps.sh)"; find .',
     'find "prepare" < steps.sh',  # Windows' find prints the matching lines
     "find . -type f | xargs cat",
     "find . -type f; cat steps.sh",
@@ -892,7 +935,15 @@ _OTHER_COMMANDS = [
     "find . -type f&cat steps.sh",
     "rg --files & cat steps.sh",
     "bash -c 'find . -type f & cat steps.sh'",
+    # So does one after PowerShell's escaped "`", or whose "`" the outer shell takes.
+    "pwsh -c 'rg --files . ``& cat steps.sh'",
+    'pwsh -c "rg --files . `& cat steps.sh"',
+    "pwsh -c 'rg --files a`\" & cat steps.sh #\"'",
+    "cd .\\\ncat steps.sh && find .",  # PowerShell: the "\" is part of the path
     "fd -x cat",
+    "fd '-x' cat",
+    "fd -\\x cat",
+    "fd $ACTION",
     "fd --exec-batch cat",
     "fd -HX cat",
     "rg --files | xargs cat",
@@ -944,6 +995,7 @@ _OTHER_COMMANDS = [
     "cat files.txt | xargs rg -l x",
     'bash -lc "cat rules.txt"',
     "bash list_files.sh",
+    "bash show.sh -c 'rg --files'",  # the arguments of show.sh
     "Get-ChildItem -Recurse",
     "Get-ChildItem | Resolve-Path",
     "Get-Content rules.txt | Resolve-Path -Relative",
@@ -1064,6 +1116,8 @@ def test_router_folds_dot_root_rows_only_for_a_listing_command(root, send, token
     for command in (
         "cat steps.sh",
         "find . -name steps.sh -exec cat {} +",
+        "find . -name steps.sh -exec>&1 cat {} +",
+        "find . -name steps.sh -exec >&1 cat {} +",
         "cd .\ncat steps.sh && find . -name '*.py'",
         "find . -name '*.py' 2>&1 & cat steps.sh",
     ):

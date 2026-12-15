@@ -877,13 +877,15 @@ def _strip_cd_prefix(command: str) -> str:
     output went uncompacted). Provider/harness-agnostic: operates on the plain
     shell string that every client ultimately produces. Only ``&&`` and ``;``
     connectors are peeled, and only on the line of the ``cd``: a newline ends the
-    command, so ``cd repo<newline>cat a.py && make`` keeps its ``cat``.
+    command, so ``cd repo<newline>cat a.py && make`` keeps its ``cat``. A line
+    continued right before the connector (``cd repo \\<newline>&& cat a.py``) goes on:
+    further back, PowerShell reads the ``\\`` as a path and the line as ended.
     """
     if not command or not isinstance(command, str):
         return ""
     c = command.strip()
     while True:
-        m = re.match(r"^cd[^\S\n]+[^&;|\n]+(?:&&|;)\s*(.*)$", c, re.S)
+        m = re.match(r"^cd[^\S\n]+[^&;|\n]+(?:\\\n\s*)?(?:&&|;)\s*(.*)$", c, re.S)
         if not m:
             break
         c = m.group(1).strip()
@@ -970,7 +972,8 @@ def _mask_quoted(command: str) -> str:
     Shell operators inside quotes (``sed -n '/x >/p' foo.py``), after a backslash, or
     inside a comment are not shell syntax, and a search over the masked string does
     not mistake them for a redirect, pipe or command separator. The quote characters
-    themselves are kept.
+    themselves are kept, and so are ``$``, ``(`` and the backtick in double quotes,
+    where the shell still expands them.
 
     Two shell rules keep word boundaries intact: a backslash-newline is a line
     continuation, so both characters become spaces (``cat a.py \\<newline>> b.py``
@@ -1000,7 +1003,7 @@ def _mask_quoted(command: str) -> str:
         if quote:
             if char == quote:
                 quote = ""
-            else:
+            elif quote == "'" or char not in "$(`":
                 out[i] = "_"
         elif char in {"'", '"'}:
             quote = char
@@ -1386,11 +1389,21 @@ _POWERSHELL_COMMANDS = {
     "select-object",
     "select",
 }
-# Everything in a masked command but the characters that split it into commands.
-_NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;\n]")
-# A `&` that runs the command before it in the background, so another one can follow:
-# not part of a redirect (`2>&1`, `&>out.txt`).
-_BACKGROUND_RE = re.compile(r"(?<!>)&(?!>)")
+# Everything in a masked command but the characters that split it into commands, and the
+# redirects.
+_NOT_SHELL_SYNTAX_RE = re.compile(r"[^|&;<>\n]")
+# A redirect that is no part of the command's words and reads no file, spelled as every
+# shell reads it.
+_PLAIN_REDIRECT_RE = re.compile(
+    r"(?<!\S)(?:\d?>\s*(?:&\d|/dev/null|\$null)|<\s*/dev/null)(?=[\s|]|$)"
+)
+# What else in a masked command splits its words or starts another command: a background
+# `&`, any other redirect (Bash ends a word there: `-exec>&1 cat`) and Bash's brace list
+# (`{-exec,cat}`).
+_OTHER_SYNTAX_RE = re.compile(r"[&<>{]")
+# A command substitution, whose own errors are printed too, and Bash's `$'...'`, which has
+# other escapes than `'...'`.
+_SUBSTITUTION_RE = re.compile(r"`|\$['(]")
 # The space after a pipe, line breaks included.
 _AFTER_PIPE_RE = re.compile(r"(?<=\|)\s+")
 
@@ -1418,9 +1431,18 @@ def _shell_words(text: str) -> list[list[str]]:
     return readings
 
 
-# An argument that makes `find` print something else than its paths (`-exec cat`, `-ls`,
-# `-printf`), or may: an expansion, or the `<` input of Windows' find, a text search.
-_FIND_OTHER_OUTPUT_RE = re.compile(r"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)|.*[$`<]", re.S)
+# An argument that makes `find` or `fd` print something else than its paths: `-exec cat`,
+# `-ls`, `-printf`.
+_OTHER_OUTPUT_RE = {
+    "find": re.compile(r"-(?:exec|ok)(?:dir)?$|-f?(?:ls$|print.)"),
+    "fd": re.compile(r"--exec|-[A-Za-z]*[xX]"),
+}
+_OTHER_OUTPUT_RE["fdfind"] = _OTHER_OUTPUT_RE["fd"]
+# The text after the name of a shell that runs a script given with -c: options, not a
+# script file (`bash run.sh -c 'rg --files'` prints what run.sh prints).
+_SHELL_SCRIPT_RE = re.compile(
+    r"(?:-\S+\s+(?:(?:pipefail|bypass)\s+)?)*?-(?:c|lc|lic|ic|command)\s+(.+)", re.I | re.S
+)
 
 
 def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
@@ -1430,21 +1452,37 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
     most through stages that only pick or order rows, so what it prints is the
     listing. ``powershell`` when PowerShell runs it (``pwsh -c``).
     """
-    command = _strip_cd_prefix(command)
-    segments = _command_segments(command)
+    # The one substitution agents write often, and it prints nothing.
+    command = command.replace("$(git rev-parse --show-toplevel)", ".")
+    if powershell:
+        # PowerShell's escape: the "&" of `.\R`&D` is a character.
+        command = re.sub("`[&|; ]", "__", command)
+    if any(
+        _SUBSTITUTION_RE.search(_mask_quoted(reading))
+        for reading in (command, command.replace("\\", "/"))
+    ):
+        return False
+    segments = _command_segments(_strip_cd_prefix(command))
     if len(segments) != 1:
         return False
     masked = _mask_pipeline(segments[0])
-    if "\n" in masked or _BACKGROUND_RE.search(masked):
-        return False
     # The shell is not known. Bash reads "\" as an escape (`\"`, `\|`, a line
     # continuation) and PowerShell as a character, so judge the command only where
     # both readings find the same pipes, separators and line breaks.
     as_character = _mask_pipeline(segments[0].replace("\\", "/"))
     if _NOT_SHELL_SYNTAX_RE.sub("_", masked) != _NOT_SHELL_SYNTAX_RE.sub("_", as_character):
         return False
-    # A comment is no argument: `rg foo # -l` is not a listing.
+    # A comment is no argument: `rg foo # -l` is not a listing. Nor is a redirect:
+    # `rg -e 2>/dev/null --files a.txt` searches a.txt for "--files".
     segment = _strip_shell_comment(segments[0])
+    for redirect in _PLAIN_REDIRECT_RE.finditer(masked):
+        start, end = redirect.span()
+        segment, masked, as_character = (
+            text[:start] + " " * (end - start) + text[end:]
+            for text in (segment, masked, as_character)
+        )
+    if _OTHER_SYNTAX_RE.search(masked):
+        return False
     ends = [i for i, char in enumerate(masked) if char == "|"] + [len(masked)]
     starts = [0] + [i + 1 for i in ends[:-1]]
     stages = [segment[start:end] for start, end in zip(starts, ends)]
@@ -1468,10 +1506,11 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
             relative = any(arg.lower() == "-relative" for arg in args)
         elif not _passes_rows(name, args, powershell):
             return False
-    if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"}:
+    if prog in {"sh", "bash", "zsh", "dash", "pwsh", "powershell"} and rest:
         # The script is the text after -c as written: rejoining its words would drop
         # its line breaks (`bash -c 'rg --files<newline>cat rules.txt'`).
-        script = re.search(r"(?<!\S)-(?:c|lc|lic|ic|command)\s+(.+)", stages[0], re.I | re.S)
+        before = len(stages[0].split()) - len(rest)
+        script = _SHELL_SCRIPT_RE.match(stages[0].split(None, before)[-1])
         return script is not None and _bash_command_lists_files(
             script[1].strip().strip("'\""), prog in {"pwsh", "powershell"}
         )
@@ -1479,13 +1518,13 @@ def _bash_command_lists_files(command: str, powershell: bool = False) -> bool:
         return relative or any(arg.lower() == "-name" for arg in rest)
     if prog == "resolve-path":
         return any(arg.lower() == "-relative" for arg in rest)
-    if prog == "find":
+    if prog in _OTHER_OUTPUT_RE:
         readings = _shell_words(" ".join(rest))
+        if re.search(r"\$\w", masked + as_character):  # `find . $ACTION`
+            return False
         return bool(readings) and not any(
-            _FIND_OTHER_OUTPUT_RE.match(arg) for args in readings for arg in args
+            _OTHER_OUTPUT_RE[prog].match(arg) for args in readings for arg in args
         )
-    if prog in {"fd", "fdfind"}:
-        return not any(re.match(r"--exec|-[A-Za-z]*[xX]", arg) for arg in rest)
     if prog in {"rg", "ripgrep", "grep"}:
         # _bash_program keeps shell quotes: `rg 'a -l b'` is one pattern, and so is
         # Bash's `rg foo\ -l`. A Windows path may end in "\": `rg --files .\`.
