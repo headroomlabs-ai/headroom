@@ -2497,6 +2497,75 @@ async def test_api_key_ws_three_stalled_attempts_fall_back_before_pin_expiry(mon
 
 
 @pytest.mark.asyncio
+async def test_api_key_ws_six_overlapping_dials_keep_full_handshake_budget(monkeypatch):
+    addresses = [f"93.184.216.{index}" for index in range(30, 36)]
+    working = addresses[-1]
+    _patch_public_dns(monkeypatch, addresses=tuple(addresses))
+    clock = _FakeClock()
+    _patch_fake_clock(monkeypatch, clock)
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+        ]
+    )
+    connect_calls: list[tuple[tuple, dict]] = []
+    cancelled: list[str] = []
+    open_timeouts: dict[str, float] = {}
+    fake_ws_mod = MagicMock()
+
+    class _FakeConnect:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __await__(self):
+            return self._run().__await__()
+
+        async def _run(self):
+            host = self.kwargs.get("host")
+            timeout = float(self.kwargs.get("open_timeout", 0) or 0)
+            connect_calls.append((self.args, dict(self.kwargs)))
+            open_timeouts[str(host)] = timeout
+            if host != working:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.append(str(host))
+                    raise
+            if timeout < 8.0:
+                clock.advance(timeout)
+                raise TimeoutError("handshake budget too short")
+            clock.advance(8.0)
+            return upstream
+
+        def process_redirect(self, exc):
+            return exc
+
+    fake_ws_mod.connect = _FakeConnect
+    fake_ws_mod.Subprotocol = str
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer st-test",
+            "x-headroom-base-url": "https://opencode.ai",
+            "x-headroom-original-path": "/inference/go/openai/v1/responses",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert [call[1].get("host") for call in connect_calls] == addresses
+    assert open_timeouts[working] >= 8.0
+    assert client_ws.accepted_event.is_set()
+    assert clock.now < 1010.0
+    assert set(cancelled) == set(addresses[:-1])
+    assert len(upstream.sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_api_key_ws_expired_upstream_pin_fails_closed(monkeypatch):
     from headroom.proxy.upstream_guard import UpstreamPin
 

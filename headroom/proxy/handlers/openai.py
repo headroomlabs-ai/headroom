@@ -8686,7 +8686,7 @@ class OpenAIHandlerMixin:
                 loser_connections: list[Any] = []
                 pin_expired = False
 
-                async def _dial_pinned(address: str, attempts_left: int) -> Any:
+                async def _dial_pinned(address: str, serial_attempts_left: int) -> Any:
                     now = time.monotonic()
                     remaining_pin = ws_pin.expires_at - now
                     if remaining_pin <= 0:
@@ -8699,7 +8699,7 @@ class OpenAIHandlerMixin:
                         min(
                             ws_base_open_timeout,
                             remaining_pin,
-                            remaining_race / max(1, attempts_left),
+                            remaining_race / max(1, serial_attempts_left),
                         ),
                     )
 
@@ -8712,8 +8712,12 @@ class OpenAIHandlerMixin:
                         if address in active_addresses:
                             pending_attempts.append(address)
                             continue
-                        attempts_left = len(pending_attempts) + len(active) + 1
-                        active[asyncio.create_task(_dial_pinned(address, attempts_left))] = address
+                        # Only retries for the same address run serially; overlapping
+                        # dials to distinct addresses share the race budget in parallel.
+                        serial_attempts_left = 1 + pending_attempts.count(address)
+                        active[asyncio.create_task(_dial_pinned(address, serial_attempts_left))] = (
+                            address
+                        )
                         return True
                     return False
 
