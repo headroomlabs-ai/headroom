@@ -234,8 +234,7 @@ class TestClaudeCodeWriter:
         writer = ClaudeCodeMemoryWriter(project_path=Path(r"C:\Users\john.doe\work"))
 
         rendered = str(writer.default_path())
-        assert "-C-Users-john.doe-work" in rendered
-        assert "john-doe" not in rendered
+        assert "C--Users-john-doe-work" in rendered
         assert rendered.endswith("MEMORY.md")
 
 

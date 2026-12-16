@@ -447,14 +447,17 @@ class TestClaudeCodeAdapter:
         assert body == "Just plain content."
 
     def test_encode_claude_project_path_windows_user_with_dot(self):
-        assert encode_claude_project_path(r"C:\Users\john.doe\work") == "-C-Users-john.doe-work"
+        assert encode_claude_project_path(r"C:\Users\john.doe\work") == "C--Users-john-doe-work"
+
+    def test_encode_claude_project_path_replaces_non_alphanumerics(self):
+        assert encode_claude_project_path("/home/me/my_app.v2") == "-home-me-my-app-v2"
+        assert encode_claude_project_path("/Users/me/My Project") == "-Users-me-My-Project"
 
     def test_get_claude_memory_dir_uses_windows_safe_project_encoding(self):
         memory_dir = get_claude_memory_dir(Path(r"C:\Users\john.doe\work"))
 
         rendered = str(memory_dir)
-        assert "-C-Users-john.doe-work" in rendered
-        assert "john-doe" not in rendered
+        assert "C--Users-john-doe-work" in rendered
         assert rendered.endswith("memory")
 
     def test_get_claude_memory_dir_honors_claude_config_dir(self, tmp_path, monkeypatch):

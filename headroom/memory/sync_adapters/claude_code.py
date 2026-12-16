@@ -42,16 +42,11 @@ def _sanitize_for_filename(text: str) -> str:
 def encode_claude_project_path(project_path: Path | str) -> str:
     """Encode a project path the way Claude Code names project directories.
 
-    POSIX absolute paths naturally become ``-Users-me-repo``. Windows drive
-    paths should become ``-C-Users-me-repo`` rather than ``C:-Users-me-repo``.
+    Claude Code replaces every character that is not an ASCII letter or digit
+    with ``-``, so ``C:\\Users\\me\\repo`` becomes ``C--Users-me-repo`` and
+    ``/home/me/my_app.v2`` becomes ``-home-me-my-app-v2``.
     """
-    rendered = str(project_path)
-    drive_match = re.match(r"^([A-Za-z]):[\\/](.*)$", rendered)
-    if drive_match:
-        drive, rest = drive_match.groups()
-        rest = rest.replace("\\", "-").replace("/", "-")
-        return f"-{drive.upper()}-{rest}" if rest else f"-{drive.upper()}"
-    return rendered.replace("/", "-").replace("\\", "-")
+    return re.sub(r"[^a-zA-Z0-9]", "-", str(project_path))
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
