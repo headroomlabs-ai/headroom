@@ -101,6 +101,10 @@ _monotonic = time.monotonic
 DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN = 3.0 / 1_000_000
 # Blended output price used only when litellm cannot price the model.
 DEFAULT_FALLBACK_OUTPUT_COST_PER_TOKEN = 15.0 / 1_000_000
+# Cumulative billed read dollars keep extra decimals so sub-microdollar
+# per-request charges (one read token at $0.20/M is $0.0000002) are not rounded
+# to zero before bucket aggregation. History buckets still round to 6.
+CUMULATIVE_READ_COST_DECIMALS = 12
 
 #: Basis label for a total that has not priced a single request yet. Not one of
 #: ``counterfactual``'s BASIS_* values on purpose: those all describe how a real
@@ -303,6 +307,13 @@ def _empty_cache_delta() -> dict[str, Any]:
         "cache_savings_usd_delta": 0.0,
         "cache_read_cost_usd_delta": 0.0,
     }
+
+
+def _round_bucket_read_cost(target: dict[str, Any]) -> None:
+    """Round an aggregated bucket's read spend to the API's 6-decimal money."""
+    cost = target.get("cache_read_cost_usd_delta")
+    if cost is not None:
+        target["cache_read_cost_usd_delta"] = round(cost, 6)
 
 
 def _normalize_model(value: Any) -> str:
@@ -878,7 +889,9 @@ def _normalize_history_entry(entry: Any) -> dict[str, Any] | None:
         "cache_read_tokens": cache_read_tokens,
         "cache_savings_usd": round(cache_savings_usd, 6),
         "cache_read_cost_usd": (
-            None if cache_read_cost_usd is None else round(cache_read_cost_usd, 6)
+            None
+            if cache_read_cost_usd is None
+            else round(cache_read_cost_usd, CUMULATIVE_READ_COST_DECIMALS)
         ),
         "total_input_tokens": total_input_tokens,
         "total_input_cost_usd": round(total_input_cost_usd, 6),
@@ -1470,7 +1483,10 @@ class SavingsTracker:
             lifetime["cache_read_cost_usd"] = (
                 None
                 if previous_read_cost is None
-                else round(_coerce_float(previous_read_cost) + delta_cache_read_cost_usd, 6)
+                else round(
+                    _coerce_float(previous_read_cost) + delta_cache_read_cost_usd,
+                    CUMULATIVE_READ_COST_DECIMALS,
+                )
             )
             lifetime["total_input_tokens"] = next_total_input_tokens
             lifetime["total_input_cost_usd"] = next_total_input_cost_usd
@@ -2274,7 +2290,11 @@ class SavingsTracker:
                 "tool_schema_savings_usd": round(lifetime_tool_savings_usd, 6),
                 "cache_read_tokens": lifetime_cache_read_tokens,
                 "cache_savings_usd": round(lifetime_cache_savings_usd, 6),
-                "cache_read_cost_usd": (None if read_cost_usd is None else round(read_cost_usd, 6)),
+                "cache_read_cost_usd": (
+                    None
+                    if read_cost_usd is None
+                    else round(read_cost_usd, CUMULATIVE_READ_COST_DECIMALS)
+                ),
                 "total_input_tokens": lifetime_input_tokens,
                 "total_input_cost_usd": round(lifetime_input_cost_usd, 6),
                 "output_tokens_saved": lifetime_output_tokens_saved,
@@ -2581,6 +2601,7 @@ class SavingsTracker:
         prev_cache_read_tokens = 0
         prev_cache_savings_usd = 0.0
         prev_cache_read_cost_usd = 0.0
+        seen_point = False
         # Per (model, tier): the per-token read cost at that tier, priced the
         # way the request was. The tier comes from the CHECKPOINT's own
         # chargeable tokens, not from the probe size: a fixed one-token probe
@@ -2625,9 +2646,10 @@ class SavingsTracker:
             if cost is None or target["cache_read_cost_usd_delta"] is None:
                 target["cache_read_cost_usd_delta"] = None
             else:
-                target["cache_read_cost_usd_delta"] = round(
-                    target["cache_read_cost_usd_delta"] + cost, 6
-                )
+                # Keep full precision until the bucket is aggregated: rounding
+                # each checkpoint to microdollars drops a one-token read at
+                # $0.20/M ($0.0000002) before ten of them add up to $0.000002.
+                target["cache_read_cost_usd_delta"] += cost
 
         for point in history:
             timestamp = _parse_timestamp(point["timestamp"])
@@ -2693,12 +2715,14 @@ class SavingsTracker:
                 own_cost = _read_cost(model, own_reads, chargeable)
                 older_reads = delta_cache_read_tokens - own_reads
                 # When the lifetime read dollars are known to be incomplete,
-                # older reads absorbed here are exactly the ones that could not
-                # be priced: report unknown instead of pricing them at this
-                # checkpoint's model rate.
+                # only the FIRST retained checkpoint's absorbed reads are an
+                # unknown prefix (reads pruned before the window, which its
+                # model cannot vouch for). Later checkpoints have a retained
+                # predecessor, so their delta is attributable to this
+                # checkpoint's own model and must still be priced.
                 older_cost = (
                     _read_cost(model, older_reads, None)
-                    if read_cost_coverage_known or older_reads <= 0
+                    if read_cost_coverage_known or older_reads <= 0 or seen_point
                     else None
                 )
                 delta_cache_read_cost_usd = (
@@ -2875,5 +2899,11 @@ class SavingsTracker:
                     mod["total_input_cost_usd_delta"] + delta_input_cost_usd,
                     6,
                 )
+            seen_point = True
 
+        for target in aggregated.values():
+            _round_bucket_read_cost(target)
+            for group in ("by_provider", "by_agent", "by_model"):
+                for sub in target[group].values():
+                    _round_bucket_read_cost(sub)
         return list(aggregated.values())

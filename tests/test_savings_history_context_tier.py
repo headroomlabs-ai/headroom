@@ -714,3 +714,101 @@ def test_upgrade_with_unpriceable_legacy_reads_keeps_read_dollars_unknown(
         reads, _spend, read_cost = _read_spend(tracker, tracker._state["history"])
         assert reads == 250_000
         assert read_cost is None
+
+
+def test_mixed_legacy_hourly_series_prices_the_attributable_delta(
+    catalog_pricing, tmp_path
+) -> None:
+    """A model-less legacy checkpoint blanks only its own bucket, not later ones.
+
+    Two legacy checkpoints an hour apart, neither carrying per-request counters
+    or cumulative read dollars: the first has 200,000 cumulative reads and no
+    model, the second 250,000 cumulative reads and a known model priced at
+    $0.20/M. The first bucket's reads are unpriceable (None), but the second
+    bucket's 50,000-read delta has a retained predecessor, so it belongs to the
+    known model and reports $0.01.
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    catalog_pricing(_READ_HISTORY_CATALOG)
+    hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    first_ts = (hour - timedelta(hours=2)).isoformat()
+    second_ts = (hour - timedelta(hours=1)).isoformat()
+    path = tmp_path / "savings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": st.SCHEMA_VERSION,
+                "lifetime": {
+                    "requests": 2,
+                    "tokens_saved": 0,
+                    "compression_savings_usd": 0.0,
+                    "compression_savings_list_usd": 0.0,
+                    "cache_read_tokens": 250_000,
+                    "total_input_tokens": 250_000,
+                    "total_input_cost_usd": 0.05,
+                },
+                "history": [
+                    {
+                        "timestamp": first_ts,
+                        "provider": "anthropic",
+                        "total_tokens_saved": 0,
+                        "compression_savings_usd": 0.0,
+                        "cache_read_tokens": 200_000,
+                        "total_input_tokens": 200_000,
+                        "total_input_cost_usd": 0.04,
+                    },
+                    {
+                        "timestamp": second_ts,
+                        "provider": "anthropic",
+                        "model": "reader",
+                        "total_tokens_saved": 0,
+                        "compression_savings_usd": 0.0,
+                        "cache_read_tokens": 250_000,
+                        "total_input_tokens": 250_000,
+                        "total_input_cost_usd": 0.05,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tracker = SavingsTracker(path=path, save_flush_every=1)
+    hourly = tracker.history_response()["series"]["hourly"]
+
+    assert [b["cache_read_tokens_delta"] for b in hourly] == [200_000, 50_000]
+    assert hourly[0]["cache_read_cost_usd_delta"] is None
+    assert hourly[1]["cache_read_cost_usd_delta"] == pytest.approx(0.01)
+
+
+def test_sub_microdollar_read_charges_survive_retention_and_reload(
+    catalog_pricing, tmp_path
+) -> None:
+    """Ten one-token reads at $0.20/M report $0.000002 after retention and reload.
+
+    Each request bills $0.0000002, below 6-decimal cumulative rounding: every
+    request rounded the running total back to 0, and a history trimmed to the
+    newest checkpoint then reported $0 of reads instead of $0.000002.
+    """
+    catalog_pricing(_READ_HISTORY_CATALOG)
+    path = tmp_path / "savings.json"
+    tracker = SavingsTracker(path=path, max_history_points=1, save_flush_every=1)
+    for _ in range(10):
+        tracker.record_request(
+            model="reader",
+            input_tokens=1,
+            tokens_saved=0,
+            cache_read_tokens=1,
+            uncached_input_tokens=0,
+            output_tokens=0,
+        )
+    tracker.flush()
+
+    reopened = SavingsTracker(path=path, max_history_points=1, save_flush_every=1)
+    assert len(reopened._state["history"]) == 1
+    assert reopened._state["lifetime"]["cache_read_cost_usd"] == pytest.approx(0.000002)
+    hourly = reopened.history_response()["series"]["hourly"]
+    assert sum(b["cache_read_tokens_delta"] for b in hourly) == 10
+    assert sum(b["cache_read_cost_usd_delta"] for b in hourly) == pytest.approx(0.000002)
