@@ -104,18 +104,32 @@ def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
     return paths, unreadable
 
 
-# Start of the block the memory writer manages in MEMORY.md (headroom.memory.writers.base).
+# Lines only Headroom writes into MEMORY.md, each on a line of its own: the start of the block
+# the memory writer manages (headroom.memory.writers.base) and the heading of the index this
+# adapter keeps (_update_memory_md_index).
 _WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
+_ADAPTER_INDEX_HEADING = "## Headroom Shared Memory"
 
 
-def _is_headroom_export(text: str) -> bool:
+def _is_headroom_export(path: Path, text: str) -> bool:
     """Whether a memory file was written by Headroom: a note synced by this adapter (it
-    carries a ``headroom_id``), a writer topic file (``name: headroom-<category>``), or a
-    ``MEMORY.md`` holding the writer's managed block. Claude's own notes are none of these."""
-    if _WRITER_BLOCK_START in text:
-        return True
+    carries a ``headroom_id``), a writer topic file (``headroom_<category>.md`` whose
+    frontmatter the writer generated), or a ``MEMORY.md`` holding the writer's block or this
+    adapter's index on lines of their own. A Claude note that merely mentions these strings,
+    or is named like a topic, is not."""
     fields, _ = _parse_frontmatter(text)
-    return bool(fields.get("headroom_id")) or fields.get("name", "").startswith("headroom-")
+    if fields.get("headroom_id"):
+        return True
+    name = path.name.lower()
+    if name == "memory.md":
+        lines = {line.strip() for line in text.splitlines()}
+        return _WRITER_BLOCK_START in lines or _ADAPTER_INDEX_HEADING in lines
+    if name.startswith("headroom_") and name.endswith(".md"):
+        category = path.name[len("headroom_") : -len(".md")]
+        return fields.get("name") == f"headroom-{category}" and fields.get(
+            "description", ""
+        ).startswith("Headroom-learned ")
+    return False
 
 
 def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str | None:
@@ -157,7 +171,7 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
                 return (
                     f"cannot read {note} ({exc.strerror or exc}), so the folder's owner is unknown"
                 )
-            if _is_headroom_export(text):
+            if _is_headroom_export(note, text):
                 return (
                     f"{memory_dir} holds notes exported by an earlier Headroom but records no owning "
                     f"project; if they belong to {project_path}, write that path and a newline to {marker}"
@@ -443,7 +457,7 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         """Append new entries to MEMORY.md under a Headroom section."""
         memory_md = self._memory_dir / "MEMORY.md"
 
-        section_marker = "## Headroom Shared Memory"
+        section_marker = _ADAPTER_INDEX_HEADING
         new_section = f"\n{section_marker}\n" + "\n".join(new_entries) + "\n"
 
         if memory_md.exists():

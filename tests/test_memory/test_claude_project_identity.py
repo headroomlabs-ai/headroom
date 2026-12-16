@@ -551,3 +551,50 @@ class TestUnmarkedWriterExports:
         from headroom.memory.writers.base import MARKER_START
 
         assert claude_code._WRITER_BLOCK_START == MARKER_START
+
+    @pytest.mark.asyncio
+    async def test_adapter_index_left_without_its_note_is_not_claimed(self, tmp_path, siblings):
+        dash, underscore = siblings
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
+        release = {"category": "project", "headroom_id": "mem_0001", "source_agent": "headroom"}
+        assert (
+            await ClaudeCodeAdapter(memory_dir).write_memories(
+                [{"content": "Release\nmy-app deploys with make ship", **release}]
+            )
+            == 1
+        )
+        for note in memory_dir.glob("*.md"):
+            if note.name != "MEMORY.md":
+                note.unlink()
+        _session(project_dir, underscore)
+        index = (memory_dir / "MEMORY.md").read_bytes()
+
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        build = {"category": "build", "headroom_id": "mem_0002", "source_agent": "headroom"}
+        assert (
+            await adapter.write_memories([{"content": "Build\nmy_app builds with tox", **build}])
+            == 0
+        )
+        assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()
+        assert sorted(p.name for p in memory_dir.iterdir()) == ["MEMORY.md"]
+        assert (memory_dir / "MEMORY.md").read_bytes() == index
+
+    @pytest.mark.asyncio
+    async def test_native_notes_resembling_exports_still_import(self, tmp_path, siblings):
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        memory_dir = project_dir / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / "build_notes.md").write_text(
+            "---\nname: headroom-build\ndescription: build notes\ntype: project\n---\n\n"
+            "my_app builds with tox\n",
+            encoding="utf-8",
+        )
+        _note(memory_dir, "markers", "Headroom wraps its block in <!-- headroom:memory:start -->")
+        _session(project_dir, underscore)
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert sorted(m.content for m in await adapter.read_memories()) == [
+            "Headroom wraps its block in <!-- headroom:memory:start -->",
+            "my_app builds with tox",
+        ]
