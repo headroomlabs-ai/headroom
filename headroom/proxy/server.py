@@ -994,11 +994,22 @@ def _apply_state_none(config: ProxyConfig) -> None:
     settings that exist only to keep it. The per-session tracker, compression
     caches and router result cache consult ``paths.retains_content()`` directly.
     """
-    if config.log_full_messages:
-        raise ConfigurationError(
-            "--log-messages / HEADROOM_LOG_MESSAGES keeps request and response bodies, which "
-            "HEADROOM_STATE=none forbids; unset one of them."
-        )
+    from headroom.proxy.helpers import codex_wire_debug_enabled
+    from headroom.proxy.probe_recorder import RECORD_DIR_ENV
+
+    ccr_backend = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    keepers = {
+        "--log-messages / HEADROOM_LOG_MESSAGES": config.log_full_messages,
+        "--codex-wire-debug / HEADROOM_CODEX_WIRE_DEBUG": codex_wire_debug_enabled(),
+        RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
+        f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
+    }
+    for setting, enabled in keepers.items():
+        if enabled:
+            raise ConfigurationError(
+                f"{setting} keeps request content outside the request, which "
+                "HEADROOM_STATE=none forbids; unset one of them."
+            )
     config.stateless = True
     config.cache_enabled = False
     logger.info(

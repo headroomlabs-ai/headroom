@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from headroom import paths
 from headroom.exceptions import ConfigurationError
+from headroom.proxy import tool_schema_compaction
 from headroom.proxy.server import ProxyConfig, create_app
 
 CANARY = "CANARY-7f3a91-do-not-retain"
@@ -26,9 +27,17 @@ CANARY = "CANARY-7f3a91-do-not-retain"
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "ws"))
-    for name in ("HEADROOM_STATE", "HEADROOM_STATELESS", "HEADROOM_COMPRESS_SESSION_STORE"):
+    for name in (
+        "HEADROOM_STATE",
+        "HEADROOM_STATELESS",
+        "HEADROOM_COMPRESS_SESSION_STORE",
+        "HEADROOM_CODEX_WIRE_DEBUG",
+        "HEADROOM_PROBE_RECORD_DIR",
+        "HEADROOM_CCR_BACKEND",
+    ):
         monkeypatch.delenv(name, raising=False)
     paths.set_process_stateless(False)
+    tool_schema_compaction._compaction_cache.clear()
     yield
     paths.set_process_stateless(False)
 
@@ -69,6 +78,18 @@ def _turns() -> list[list[dict]]:
     return [first, second]
 
 
+_TOOL = {
+    "name": "Bash",
+    "description": f"Run a command. {CANARY}",
+    "input_schema": {
+        "type": "object",
+        "properties": {"command": {"type": "string", "description": "the command", "title": "Cmd"}},
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+}
+
+
 def _drive_two_turns():
     client = TestClient(create_app(_config()))
     with client:
@@ -98,7 +119,12 @@ def _drive_two_turns():
             response = client.post(
                 "/v1/messages",
                 headers={"x-api-key": "sk-test", "x-headroom-session-id": "s1"},
-                json={"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": messages},
+                json={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 16,
+                    "messages": messages,
+                    "tools": [_TOOL],
+                },
             )
             assert response.status_code == 200, response.text
             assert response.json()["content"][0]["text"] == "ok"
@@ -113,6 +139,7 @@ def _retained_content(proxy) -> str:
     ]
     held += [store._lineages, list(store._lineage_history.values())]
     held.append(list(proxy._compression_caches.values()))
+    held.append(dict(tool_schema_compaction._compaction_cache))
     if proxy.cache is not None:
         held.append(proxy.cache._cache)
     for transform in proxy.anthropic_pipeline.transforms:
@@ -130,6 +157,9 @@ def test_state_none_keeps_no_prompt_content_between_requests(monkeypatch):
     assert proxy.cache is None
     assert proxy._compression_caches == {}
     assert CANARY not in _retained_content(proxy)
+    # The Responses unit cache sits above the router; it must not keep units either.
+    proxy._store_openai_responses_cached_unit("unit", CANARY)
+    assert proxy._get_openai_responses_cached_unit("unit") is None
 
 
 def test_state_full_keeps_session_memory():
@@ -143,6 +173,22 @@ def test_state_none_refuses_the_shared_session_store(monkeypatch):
     monkeypatch.setenv("HEADROOM_COMPRESS_SESSION_STORE", "redis://127.0.0.1:1/0")
 
     with pytest.raises(ConfigurationError, match="HEADROOM_COMPRESS_SESSION_STORE"):
+        create_app(_config())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("HEADROOM_CODEX_WIRE_DEBUG", "1"),
+        ("HEADROOM_PROBE_RECORD_DIR", "/tmp/probe"),
+        ("HEADROOM_CCR_BACKEND", "redis"),
+    ],
+)
+def test_state_none_refuses_settings_that_keep_content(monkeypatch, name, value):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ConfigurationError, match=name):
         create_app(_config())
 
 

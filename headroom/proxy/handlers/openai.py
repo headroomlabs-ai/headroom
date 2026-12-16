@@ -2339,6 +2339,10 @@ class OpenAIHandlerMixin:
         return _openai_responses_result_with_cache_hit(result)
 
     def _store_openai_responses_cached_unit(self, key: str, result: Any) -> None:
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            return  # HEADROOM_STATE=none: the result holds the unit's text
         lock, cache = self._openai_responses_unit_cache()
         with lock:
             cache[key] = result
