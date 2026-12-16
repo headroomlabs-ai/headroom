@@ -2231,6 +2231,9 @@ class _WsFrame:
     rows: list[dict[str, Any]] = field(default_factory=list)
     tool_tags: dict[str, int] = field(default_factory=dict)
     conversation: tuple[str | None, int] | None = None
+    # A record's baseline total, when it is not ``conversation``'s: that of its
+    # conversation's newest-sent frame whose response has ended.
+    baseline: int | None = None
     seq: int = 0
     response_id: str | None = None
     failed: bool = False
@@ -2273,6 +2276,13 @@ class _WsTurnMeasures:
     of the newest rewritten frame that has ended; never of one still awaiting
     its response, and a keyed record never takes a pair of another key.
 
+    A keyed record's cap is its own running total, or a carried same-conversation
+    bucket's if higher; its baseline (``_WsFrame.baseline``) is the total of the
+    conversation's newest-sent frame that has ended, so a response ending after
+    a newer, shorter one books all its removals and leaves that baseline.
+    Overflow past ``_MAX_DEFERRED_CONVERSATIONS`` waits with the rewritten-
+    unkeyed savings, for a record with no key (no cap) or the residual.
+
     A failed frame stays listed, so its late terminal event still matches,
     but only the newest ``_MAX_FAILED_FRAMES`` do: a socket that fails
     responses without ever sending their terminal events keeps bounded state.
@@ -2303,10 +2313,15 @@ class _WsTurnMeasures:
         if frame.conversation is not None and frame.seq >= bucket.seq:
             bucket.conversation, bucket.seq = frame.conversation, frame.seq
         bucket.absorb(frame)
-        if len(self._deferred) > self._MAX_DEFERRED_CONVERSATIONS:
-            # Bound the state: the oldest conversation's savings ride unkeyed.
-            oldest = next(k for k in self._deferred if k not in (None, _REWRITTEN_UNKEYED))
-            self._deferred.setdefault(None, _WsFrame()).absorb(self._deferred.pop(oldest))
+        keyed = [k for k in self._deferred if k not in (None, _REWRITTEN_UNKEYED)]
+        if len(keyed) > self._MAX_DEFERRED_CONVERSATIONS:
+            # Bound the state: the oldest conversation's savings wait with the
+            # rewritten-unkeyed ones, which only a record that can book them
+            # (no key, so no cap) or the residual takes. Unkeyed buckets are
+            # not counted against the bound.
+            self._deferred.setdefault(_REWRITTEN_UNKEYED, _WsFrame()).absorb(
+                self._deferred.pop(keyed[0])
+            )
 
     def _end(self, frame: _WsFrame) -> None:
         key = frame.conversation[0] if frame.conversation else None
@@ -2395,10 +2410,19 @@ class _WsTurnMeasures:
                 if bucket is None:
                     continue
                 frame.absorb(bucket)
+                if own_key is not None and key == own_key and bucket.conversation:
+                    # What the record books is capped at its running total, so
+                    # the cap covers the same-conversation savings it carries.
+                    frame.conversation = (
+                        frame.conversation[0],
+                        max(frame.conversation[1], bucket.conversation[1]),
+                    )
             if own_key is not None and own_key in self._latest:
-                # The newest-sent frame of this conversation that has ended:
-                # this frame's own unless a newer one ended first.
-                frame.conversation = self._latest[own_key].conversation
+                # The baseline is the total of the newest-sent frame of this
+                # conversation that has ended, which is not the booking cap
+                # when a newer one ended first.
+                newest = self._latest[own_key].conversation
+                frame.baseline = newest[1] if newest else None
         return frame
 
     def close(self) -> _WsFrame:
@@ -10721,6 +10745,9 @@ class OpenAIHandlerMixin:
                                     tags=turn_tags,
                                     conversation_key=booking_key,
                                     conversation_tokens_saved=booking_total,
+                                    conversation_baseline_tokens_saved=(
+                                        booking.baseline if booking else None
+                                    ),
                                     client=client,
                                     project=ws_turn_project_key,
                                 )

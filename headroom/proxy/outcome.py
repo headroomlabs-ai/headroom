@@ -205,6 +205,11 @@ class RequestOutcome:
     #     path, where the outcome carries a per-turn delta.
     conversation_key: str | None = None
     conversation_tokens_saved: int | None = None
+    # conversation_baseline_tokens_saved: the total the conversation's baseline
+    #     is left at, when it is not ``conversation_tokens_saved`` (a response
+    #     that ends after a newer transcript's: it books against its own total
+    #     and leaves the newer baseline). ``None``: the running total.
+    conversation_baseline_tokens_saved: int | None = None
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
@@ -350,6 +355,7 @@ class RequestOutcome:
         original_messages: list[dict] | None = None,
         conversation_key: str | None = None,
         conversation_tokens_saved: int | None = None,
+        conversation_baseline_tokens_saved: int | None = None,
         provider_input_tokens: int = 0,
         savings_measure: ItemMeasure | None = None,
     ) -> RequestOutcome:
@@ -427,6 +433,7 @@ class RequestOutcome:
             tokens_saved=tokens_saved,
             conversation_key=conversation_key,
             conversation_tokens_saved=conversation_tokens_saved,
+            conversation_baseline_tokens_saved=conversation_baseline_tokens_saved,
             savings_measure=savings_measure,
             attempted_input_tokens=optimized_tokens + tokens_saved,
             status_code=status_code,
@@ -634,7 +641,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
     # that do not distinguish. See ``conversation_savings``.
     novel_tokens_saved = get_conversation_savings().novel(
-        outcome.conversation_key, outcome.conversation_tokens_saved
+        outcome.conversation_key,
+        outcome.conversation_tokens_saved,
+        outcome.conversation_baseline_tokens_saved,
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved

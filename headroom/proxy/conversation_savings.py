@@ -159,7 +159,12 @@ class ConversationSavings:
         self._seen: OrderedDict[str, int] = OrderedDict()
         self._lock = threading.Lock()
 
-    def novel(self, conversation_key: str | None, cumulative: int | None) -> int | None:
+    def novel(
+        self,
+        conversation_key: str | None,
+        cumulative: int | None,
+        baseline: int | None = None,
+    ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
         ``cumulative`` is the conversation's running removed-token total as of
@@ -167,6 +172,11 @@ class ConversationSavings:
         conversation key and a total, which means "this path does not
         distinguish" -- the funnel then falls back to ``tokens_saved``, which
         is already novel-only on providers that freeze their cached prefix.
+
+        ``baseline`` is the total the conversation is left at, when that is not
+        ``cumulative``: a response that ends out of send order counts its own
+        removals against the old baseline but must not move it away from a
+        newer transcript's total.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -174,7 +184,7 @@ class ConversationSavings:
         total = max(0, int(cumulative))
         with self._lock:
             previous = self._seen.get(conversation_key, 0)
-            self._seen[conversation_key] = total
+            self._seen[conversation_key] = total if baseline is None else max(0, int(baseline))
             self._seen.move_to_end(conversation_key)
             while len(self._seen) > self._max:
                 self._seen.popitem(last=False)

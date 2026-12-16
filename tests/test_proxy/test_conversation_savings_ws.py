@@ -944,7 +944,7 @@ _A, _B = 200, 50
 # Which conversations the two frames belong to. ``a-incremental`` and
 # ``b-incremental``: that frame has a ``previous_response_id``, so compression
 # rewrote it but it names no conversation key (``(None, total)``).
-_MIXES = ["same", "other", "a-incremental", "b-incremental"]
+_MIXES = ["same", "same-shorter", "other", "a-incremental", "b-incremental"]
 _ENDS = ["completed", "failed", "rejected", "no-usage", "error-late"]
 # Without response.created responses end in send order, and a rejected frame's
 # error arrives before a later frame is bound, so neither is reversed.
@@ -993,6 +993,7 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
             saved=_B,
             conversation={
                 "same": ("ca", _A + _B),
+                "same-shorter": ("ca", _B),  # a newer, shorter transcript
                 "other": ("cb", _B),
                 "a-incremental": ("cb", _B),
                 "b-incremental": (None, _B),
@@ -1010,7 +1011,7 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
     records: dict[str, Any] = {}
     waiting: list[str] = []  # ended without a record, in the order they ended
     ended: list[str] = []
-    expected: dict[str, tuple[int, tuple[str | None, int]]] = {}
+    expected: dict[str, tuple[int, tuple[str | None, int], int | None]] = {}
     baseline: dict[str, int] = {}  # key -> total of its newest-sent ended frame
 
     def take(name: str) -> None:
@@ -1021,15 +1022,17 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
         # one has no total to cap them, so it books every one's.
         same = [w for w in waiting if key is None or pair[w][0] == key]
         if key is None:
-            conversation = pair[name]
+            conversation, base = pair[name], None
         else:
             newest = max((f for f in ended if pair[f][0] == key), key=lambda f: "AB".index(f))
-            conversation = pair[newest]
-            baseline[key] = pair[newest][1]
-        expected[name] = (saved[name] + sum(saved[w] for w in same), conversation)
+            # The cap covers the savings the record carries; the baseline is
+            # the newest-sent ended frame's total, not the cap.
+            conversation = (key, max(pair[f][1] for f in [name, *same]))
+            base = baseline[key] = pair[newest][1]
+        expected[name] = (saved[name] + sum(saved[w] for w in same), conversation, base)
         waiting[:] = [w for w in waiting if w not in same]
         if booking.conversation is not None:
-            ledger.novel(*booking.conversation)
+            ledger.novel(*booking.conversation, booking.baseline)
 
     def end(name: str) -> None:
         ended.append(name)
@@ -1070,12 +1073,12 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
     if probe.saved == 0 and probe.conversation is not None:
         assert ledger.novel(*probe.conversation) in (0, None)
     elif probe.conversation is not None:
-        ledger.novel(*probe.conversation)
+        ledger.novel(*probe.conversation, probe.baseline)
         if (probe_key := probe.conversation[0]) is not None:  # it took waiting savings
             newest = max((f for f in ended if pair[f][0] == probe_key), key=lambda f: "AB".index(f))
             baseline[probe_key] = pair[newest][1]
     for name, booking in records.items():
-        assert (booking.saved, booking.conversation) == expected[name], name
+        assert (booking.saved, booking.conversation, booking.baseline) == expected[name], name
     for key, total in baseline.items():
         assert ledger._seen[key] == total, key
         assert ledger.novel(key, total) == 0, key
@@ -1114,6 +1117,36 @@ async def test_a_same_conversation_reverse_completion_keeps_the_newest_baseline(
 
 
 @pytest.mark.asyncio
+async def test_a_shorter_newer_reverse_completion_books_both_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A (2,048 removed) and a shorter B (1,024) of one conversation go out
+    back to back and B completes first. A's record books against its own
+    2,048 (1,024 fresh, 1,024 replayed), not B's 1,024, and leaves the
+    baseline at B's total: replaying B afterwards is entirely replayed.
+    Both records used to book 1,024, 2,048 of the 3,072 removed."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    a = _create([_message("user", _BIG), _message("user", _BIG)], thread_id="tX")
+    b = _create([_message("user", _BIG)], thread_id="tX")
+    replay = _create([_message("user", _BIG)], thread_id="tX")
+
+    await _run_ws_session(
+        handler,
+        [a, b, replay],
+        [
+            [_created(1)],
+            [_created(2), _completed(2, 0, 1_000), _completed(1, 0, 2_000)],
+            [_created(3), _completed(3, 1_000, 100)],
+        ],
+        pipelined=frozenset({1}),
+    )
+
+    rows = [_row(e)[:2] for e in _rows(ledger)]
+    assert rows == [(1_024, 0), (2_048, 1_024), (1_024, 1_024)]
+    assert handler.metrics.tokens_saved_total == sum(r[0] for r in rows)
+
+
+@pytest.mark.asyncio
 async def test_a_late_failure_after_an_error_books_nothing_for_the_next_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
 ) -> None:
@@ -1142,3 +1175,79 @@ async def test_a_late_failure_after_an_error_books_nothing_for_the_next_turn(
     assert rows[-1].get("saved", 0) == 0
     assert handler.metrics.tokens_saved_total == sum(e.get("saved", 0) for e in rows)
     assert handler.metrics.new_input_saved_tokens_total == handler.metrics.tokens_saved_total
+
+
+def test_deferred_overflow_stays_available_to_a_record_that_can_book_it() -> None:
+    """17 conversations each defer 100 tokens (the bound is 16). An unrelated
+    keyed frame saving 50 completes, then an incremental frame with usage
+    that removed nothing. A keyed record is capped at its running total, so it
+    must not take the oldest conversation's overflow (it lost 100 of it); the
+    record with no key books every conversation's, all 1,700."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    turns = _WsTurnMeasures()
+    for n in range(17):
+        turns.sent(_WsFrame(saved=100, conversation=(f"c{n}", 100)))
+        turns.errored(None)
+    turns.sent(_WsFrame(saved=50, conversation=("other", 50)))
+    turns.created("r1")
+    turns.ended("r1", completed=True)
+    keyed = turns.take_completed()
+    assert keyed is not None and keyed.saved == 50
+    turns.sent(_WsFrame(conversation=(None, 0)))  # previous_response_id, nothing removed
+    turns.created("r2")
+    turns.ended("r2", completed=True)
+    incremental = turns.take_completed()
+    assert incremental is not None and incremental.saved == 1_700
+    assert incremental.conversation is not None and incremental.conversation[0] is None
+    assert turns.close().saved == 0
+
+
+def test_unkeyed_buckets_stay_outside_the_keyed_capacity() -> None:
+    """Savings no conversation owns (frames compression did not rewrite, and
+    rewritten frames with no key) do not count against the 16 conversations a
+    socket keeps deferred, so they never push a keyed bucket out."""
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    turns = _WsTurnMeasures()
+    turns.sent(_WsFrame(saved=7))  # not rewritten
+    turns.errored(None)
+    turns.sent(_WsFrame(saved=9, conversation=(None, 9)))  # rewritten, no key
+    turns.errored(None)
+    for n in range(16):
+        turns.sent(_WsFrame(saved=100, conversation=(f"c{n}", 100)))
+        turns.errored(None)
+    keyed = [k for k in turns._deferred if isinstance(k, str) and k.startswith("c")]
+    assert len(keyed) == 16
+    assert turns.close().saved == 7 + 9 + 1_600
+
+
+@pytest.mark.parametrize("totals", list(itertools.permutations([1_024, 2_048, 3_072])))
+@pytest.mark.parametrize("completion", list(itertools.permutations("012")))
+def test_three_frames_of_one_conversation_book_in_any_completion_order(
+    totals: tuple[int, ...], completion: tuple[str, ...]
+) -> None:
+    """Three frames of one conversation, sent back to back with any
+    transcript lengths, complete in any order. As the funnel books a record
+    (novel tokens at its own total, replayed ones up to it), every frame books
+    all of its removals, and the conversation's baseline ends at the total of
+    the newest-sent frame, so replaying it books nothing novel."""
+    from headroom.proxy.conversation_savings import ConversationSavings
+    from headroom.proxy.handlers.openai import _WsFrame, _WsTurnMeasures
+
+    turns, ledger = _WsTurnMeasures(), ConversationSavings()
+    for total in totals:
+        turns.sent(_WsFrame(saved=total, conversation=("c", total)))
+    for n in range(3):
+        turns.created(f"r{n}")
+    for n in completion:
+        turns.ended(f"r{n}", completed=True)
+        booking = turns.take_completed()
+        assert booking is not None and booking.conversation is not None
+        key, cap = booking.conversation
+        novel = ledger.novel(key, cap, booking.baseline)
+        assert novel is not None
+        booked = novel + max(0, min(booking.saved, cap) - novel)
+        assert booked == totals[int(n)], (n, totals, completion)
+    assert ledger._seen["c"] == totals[-1]
+    assert turns.close().saved == 0
