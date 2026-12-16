@@ -184,8 +184,14 @@ class FileRetrieval:
         except OSError as exc:
             logger.warning("CCR session renewal failed (%s)", type(exc).__name__)
 
-    def _sweep(self, replacing: Path | None = None, incoming: int = 0) -> None:
-        """Expire idle sessions, then prune expired and oldest unpinned files."""
+    def _sweep(
+        self, replacing: Path | None = None, incoming: int = 0, *, dry_run: bool = False
+    ) -> None:
+        """Expire idle sessions, then prune expired and oldest unpinned files.
+
+        Raises ValueError when ``incoming`` cannot fit beside pinned files.
+        ``dry_run`` makes the same decision without removing anything.
+        """
         size = incoming
         candidates: list[tuple[int, Path, int]] = []
         now = time.time()
@@ -197,7 +203,8 @@ class FileRetrieval:
             if not stat.S_ISREG(meta.st_mode):
                 continue
             if now - meta.st_mtime >= self.session_idle:
-                manifest.unlink()
+                if not dry_run:
+                    manifest.unlink()
             else:
                 size += meta.st_size
                 with manifest.open("rb") as stream:
@@ -213,7 +220,8 @@ class FileRetrieval:
                     continue
                 if path.name.encode() not in pinned:
                     if now - meta.st_mtime >= self.ttl:
-                        path.unlink()
+                        if not dry_run:
+                            path.unlink()
                         continue
                     candidates.append((meta.st_mtime_ns, path, meta.st_size))
                 size += meta.st_size
@@ -224,6 +232,8 @@ class FileRetrieval:
         # Avoid deleting useful files for an incoming entry that cannot fit.
         if incoming and size - sum(item[2] for item in candidates) > self.max_bytes:
             raise ValueError("CCR directory quota reserved by active sessions")
+        if dry_run:
+            return
         for _, victim, length in sorted(candidates):
             victim.unlink()
             size -= length
@@ -294,41 +304,31 @@ class FileRetrieval:
         if original == compressed or not _MARKER.search(compressed) or _MARKER.search(original):
             return compressed
         try:
-            _, reference = self._reference(original)
+            # Storage and the hint can use different names (gateway handles).
+            name, reference = self._reference(original)
         except (ValueError, RecursionError):
             return original
         path = self.agent_root / reference
-        # A prospective link must account for the session manifest too.
-        # This deliberately errs on the safe side when quota is tight. The
-        # final publish still performs the authoritative eviction check.
+        # Make the eviction decision publication would make, counting other
+        # sessions' pinned files and this session's manifest line. Publication
+        # stays authoritative; the router rolls back admissions it refuses.
         session = _session.get()
         if session and session[0] == self.root:
-            manifest = self.root / session[1]
-            try:
-                existing = manifest.read_bytes()
-            except FileNotFoundError:
-                existing = b""
-            line = path.name.encode() + b"\n"
-            reserve = 0 if line in existing else len(line)
+            line = name.encode("ascii") + b"\n"
             try:
                 with self._locked():
-                    used = sum(
-                        p.stat(follow_symlinks=False).st_size
-                        for p in self.root.iterdir()
-                        if p.is_file()
-                    )
-                    # Existing content can be reused without charging bytes.
-                    target = self.root / path.name
-                    target_size = target.stat(follow_symlinks=False).st_size
-                    addition = (
-                        0 if target_size == len(original.encode()) else len(original.encode())
-                    )
-                    if used + addition + reserve > self.max_bytes:
-                        return original
+                    try:
+                        listed = line in (self.root / session[1]).read_bytes()
+                    except FileNotFoundError:
+                        listed = False
+                    incoming = len(original.encode()) + (0 if listed else len(line))
+                    self._sweep(self.root / name, incoming, dry_run=True)
             except FileNotFoundError:
-                if len(original.encode()) + reserve > self.max_bytes:
+                # No directory yet: only this file and its manifest line count.
+                if len(original.encode()) + len(line) > self.max_bytes:
                     return original
-            except OSError:
+            except (OSError, ValueError):
+                # Unreadable storage, or pinned files leave no room for this one.
                 return original
         rendered = _MARKER.sub(lambda _: self._hint(path), compressed)
         return rendered if len(rendered) < len(original) else original

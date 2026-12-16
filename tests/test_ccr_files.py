@@ -359,6 +359,39 @@ async def test_active_session_across_workers(tmp_path: Path) -> None:
     assert not a.exists() and c.exists()
 
 
+async def test_preview_matches_publication_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from headroom.ccr_files import bind_file_session
+
+    files = FileRetrieval(tmp_path, tmp_path, max_bytes=2200)
+    proxy = SimpleNamespace(file_retrieval=files)
+    await bind_file_session(proxy, "a")
+    pinned = files._publish("a" * 1000)
+    await bind_file_session(proxy, "b")
+    # Session A's pin leaves no room for a new 1500-byte file.
+    assert files.preview("x" * 1500, MARKER) == "x" * 1500
+    assert files.render("x" * 1500, MARKER) == "x" * 1500
+    # An unpinned file is evictable, so it does not block the preview.
+    await bind_file_session(proxy, None)
+    files._publish("u" * 1000)
+    await bind_file_session(proxy, "b")
+    assert files.preview("y" * 1000, MARKER) != "y" * 1000
+    assert pinned.exists()
+    # A manifest the proxy cannot read keeps the tool output verbatim.
+    read_bytes = Path.read_bytes
+
+    def deny(path: Path) -> bytes:
+        if path.name.startswith(".ccr-session-"):
+            raise PermissionError(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    assert files.preview("z" * 1100, MARKER) == "z" * 1100
+
+
 def test_cleanup_lifespan_and_gateway_pin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 

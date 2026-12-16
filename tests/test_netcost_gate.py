@@ -430,11 +430,24 @@ class TestNetCostBatchReclaim:
         assert self._compressed(result, original, 2)  # rode free
         assert "router:netcost_batch_admit" in result.transforms_applied
 
-    def test_quota_is_reserved_only_for_admitted_edits(self, router, tokenizer, monkeypatch, tmp_path):
+    @staticmethod
+    def _in_session(files, session_id, call):
+        """Run ``call`` in the task that bound the session, as the proxy does."""
         import asyncio
         from types import SimpleNamespace
 
-        from headroom.ccr_files import FileRetrieval, bind_file_session
+        from headroom.ccr_files import bind_file_session
+
+        async def run():
+            await bind_file_session(SimpleNamespace(file_retrieval=files), session_id)
+            return call()
+
+        return asyncio.run(run())
+
+    def test_quota_is_reserved_only_for_admitted_edits(
+        self, router, tokenizer, monkeypatch, tmp_path
+    ):
+        from headroom.ccr_files import FileRetrieval
         from tests.test_ccr_files import output
 
         monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
@@ -443,18 +456,56 @@ class TestNetCostBatchReclaim:
         second = output()
         files = FileRetrieval(tmp_path, tmp_path, max_bytes=62597)
         router.config.file_retrieval = files
-        asyncio.run(bind_file_session(SimpleNamespace(file_retrieval=files), "quota-session"))
         messages = self._convo(first, second, filler_words=5)
-        try:
-            for _ in range(2):
-                result = router.apply([dict(m) for m in messages], tokenizer, frozen_message_count=3)
-                assert result.messages[1]["content"] == first
-                text = result.messages[2]["content"]
-                match = re.search(r"Read full output: (.*?\.json)", text)
-                assert match and Path(match[1]).read_text() == second
-                assert "router:netcost_batch_admit" not in result.transforms_applied
-        finally:
-            asyncio.run(bind_file_session(SimpleNamespace(file_retrieval=files), None))
+        for _ in range(2):
+            result = self._in_session(
+                files,
+                "quota-session",
+                lambda: router.apply(
+                    [dict(m) for m in messages], tokenizer, frozen_message_count=3
+                ),
+            )
+            assert result.messages[1]["content"] == first
+            text = result.messages[2]["content"]
+            match = re.search(r"Read full output: (.*?\.json)", text)
+            assert match and Path(match[1]).read_text() == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+
+    @pytest.mark.parametrize("session_id", ["session-b", None])
+    def test_failed_publish_in_second_session_does_not_discount_next_edit(
+        self, router, tokenizer, monkeypatch, tmp_path, session_id
+    ):
+        # Session A pins a file, leaving no room for slot 1. With a session the
+        # preview sees that; an anonymous turn finds out only on publication.
+        # Either way slot 1 stays inline, and slot 2, blocked on its own suffix,
+        # must not ride slot 1's floor on the fresh pass or the cache-hit pass.
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first, second = json.dumps(json.loads(output()) * 4), output()
+        pinned = "pinned " * 8000
+        files = FileRetrieval(
+            tmp_path, tmp_path, max_bytes=len(first.encode()) + len(pinned.encode()) - 1
+        )
+        self._in_session(files, "session-a", lambda: files.render(pinned, "<<ccr:0123456789ab>>"))
+        assert len(list(tmp_path.glob("*.txt"))) == 1
+        router.config.file_retrieval = files
+        messages = self._convo(first, second, filler_words=4000)
+        for _ in range(2):
+            result = self._in_session(
+                files,
+                session_id,
+                lambda: router.apply(
+                    [dict(m) for m in messages], tokenizer, frozen_message_count=3
+                ),
+            )
+            assert result.messages[1]["content"] == first
+            assert result.messages[2]["content"] == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+            assert "router:netcost_frozen_unlock" not in result.transforms_applied
+
     def test_no_prior_admit_keeps_block(self, router, tokenizer, monkeypatch):
         # Neither candidate beats its own S (both modest shaves under a huge
         # suffix), so the floor is never opened and no slot rides free. Guards
