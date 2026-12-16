@@ -117,6 +117,7 @@ def test_learn_exits_cleanly_when_model_detection_fails(
     [
         (["learn"], {"HEADROOM_LEARN_CLI": "agy"}),
         (["learn", "--model", "agy-cli"], {}),
+        (["learn", "--model", "agy-cli:some-model"], {}),
     ],
 )
 def test_learn_agy_without_unsafe_opt_in_exits_cleanly(
@@ -1129,3 +1130,43 @@ def test_activate_output_shaper_uses_resolved_proxy_port(
 
     assert _activate_output_shaper() == ("live", 8788, {})
     assert requested_urls == ["http://127.0.0.1:8788/admin/runtime-env"]
+
+
+@pytest.mark.parametrize(
+    ("env", "judge_model"),
+    [
+        ({"HEADROOM_LEARN_MODEL": "gpt-5.5"}, "gpt-5.5"),
+        ({"HEADROOM_LEARN_MODEL": "claude-cli:claude-opus-5-5"}, None),
+        ({}, None),
+    ],
+)
+def test_verbosity_llm_judge_uses_the_users_model_choice(
+    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+    tmp_path: Path,
+    env: dict[str, str],
+    judge_model: str | None,
+) -> None:
+    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "HEADROOM_LEARN_CLI"):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    monkeypatch.setattr("headroom.learn.analyzer.shutil.which", lambda _name: None)
+    project = SimpleNamespace(
+        name="p", project_path=tmp_path / "src", data_path=tmp_path, extra_data_paths=[]
+    )
+    plugin = FakePlugin("claude", "Claude Code", [project])
+    monkeypatch.setattr("headroom.learn.registry.get_plugin", lambda name: plugin)
+    judged: list[str] = []
+    monkeypatch.setattr("headroom.cli.learn._make_llm_judge", judged.append)
+
+    result = runner.invoke(
+        main,
+        ["learn", "--agent", "claude", "--verbosity", "--llm-judge", "--all"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    # An API model judges; a CLI backend or no model at all keeps the heuristic, and says so.
+    assert judged == ([judge_model] if judge_model else [])
+    assert ("needs an API model" in result.output) is (judge_model is None)
