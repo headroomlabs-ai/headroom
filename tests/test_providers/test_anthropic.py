@@ -82,6 +82,34 @@ class TestAnthropicModelSanitization:
         assert sanitize_anthropic_model_id("claude-opus-4-8[1m]") == "claude-opus-4-8"
         assert sanitize_anthropic_model_id("glm-5.2[1m]") == "glm-5.2"
 
+    def test_sanitize_model_id_strips_only_trailing_style_markers(self):
+        from headroom.providers.anthropic import sanitize_anthropic_model_id
+
+        assert sanitize_anthropic_model_id("claude-opus-4-8[0;1m][2m]") == "claude-opus-4-8"
+        assert sanitize_anthropic_model_id("a[1m]b[1m]") == "a[1m]b"
+        assert sanitize_anthropic_model_id("model[beta]") == "model[beta]"
+        assert sanitize_anthropic_model_id("model[x[1m]") == "model[x"
+        assert sanitize_anthropic_model_id("[1m]") == ""
+
+    def test_hostile_model_id_is_sanitized_in_linear_time(self):
+        """A client-supplied id of repeated markers must not stall the event loop.
+
+        The old ``(?:\\[[0-9;]*m\\])+$`` and ``(?:\\[1m\\])+$`` patterns took
+        seconds on ids this size (CodeQL py/polynomial-redos).
+        """
+        import time
+
+        from headroom.providers.anthropic import (
+            has_context_1m_suffix,
+            sanitize_anthropic_model_id,
+        )
+
+        started = time.perf_counter()
+        assert sanitize_anthropic_model_id("[m]" * 50_000 + "x").endswith("x")
+        assert sanitize_anthropic_model_id("[" + "m][" * 50_000) == "[" + "m][" * 50_000
+        assert not has_context_1m_suffix("[1m]" * 50_000 + "x")
+        assert time.perf_counter() - started < 1.0
+
     def test_sanitize_model_metadata_cleans_nested_model_ids(self):
         from headroom.providers.anthropic import sanitize_anthropic_model_metadata
 
