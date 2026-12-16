@@ -17,7 +17,8 @@ def test_since_start_is_lifetime_minus_the_startup_snapshot():
         "tokens_saved": 250,
         "tool_tokens_saved": 150,
     }
-    now.update(compression_savings_usd=1.0, tool_schema_savings_usd=0.25)
+    # tool_schema_savings_usd is a share of compression_savings_usd, not extra.
+    now.update(compression_savings_usd=1.25, tool_schema_savings_usd=0.25)
 
     window = savings_window(now, start)
 

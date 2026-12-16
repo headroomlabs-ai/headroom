@@ -509,7 +509,7 @@ curl "http://localhost:8787/stats-history?format=csv&series=weekly"
 
 ### `GET /stats/savings`
 
-What Headroom saved, in two windows: `since_start` (this process) and `lifetime` (persisted in the savings file above, so it survives restarts; `lifetime_persisted` is `false` in stateless mode). Each window has `requests`, `input_tokens_before`, `input_tokens_after`, `tokens_saved` (compression plus tool definitions kept out of the context, the `/stats` headline), `savings_percent` and `estimated_usd_saved` (each request priced at its model's list input price; an estimate). Same access rules as `/stats`: from another host it needs `HEADROOM_PROXY_TOKEN`.
+What Headroom saved, in two windows: `since_start` (this process) and `lifetime` (persisted in the savings file above, so it survives restarts; `lifetime_persisted` is `false` in stateless mode). Each window has `requests`, `input_tokens_before`, `input_tokens_after`, `tokens_saved` (compression plus tool definitions kept out of the context, the `/stats` headline), `savings_percent` and `estimated_usd_saved` (each request priced by its model's input price, cache-aware, tool definitions included; an estimate). Same access rules as `/stats`: from another host it needs `HEADROOM_PROXY_TOKEN`.
 
 ```bash
 curl http://localhost:8787/stats/savings

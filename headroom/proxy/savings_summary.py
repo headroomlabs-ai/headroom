@@ -6,7 +6,7 @@ ledger (:class:`~headroom.proxy.savings_tracker.SavingsTracker`, the same
 store behind ``/stats-lifetime``) and reports two windows: lifetime, as
 persisted in the workspace, and since this process started, as lifetime minus
 the snapshot taken at startup. Dollars are the ledger's own, priced per request
-by its model at list price; they are an estimate, and named so.
+by its model (cache-aware); they are an estimate, and named so.
 """
 
 from __future__ import annotations
@@ -20,12 +20,10 @@ def _int(totals: dict[str, Any], key: str) -> int:
 
 
 def _usd(totals: dict[str, Any]) -> float:
-    value = 0.0
-    for key in ("compression_savings_usd", "tool_schema_savings_usd"):
-        raw = totals.get(key)
-        if isinstance(raw, (int, float)):
-            value += float(raw)
-    return value
+    # Already includes the tool-definition dollars; `tool_schema_savings_usd`
+    # is the same money shown on its own, so adding it would count it twice.
+    raw = totals.get("compression_savings_usd")
+    return float(raw) if isinstance(raw, (int, float)) else 0.0
 
 
 def savings_window(
