@@ -112,7 +112,7 @@ class RoutedCompressionUnit:
 
 
 _CCR_MARKER_RE = re.compile(
-    r"(?m)^.*(?:Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>).*$"
+    r"(?m)^.*(?:Read full output: |Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>).*$"
 )
 
 _LOSSY_UNMARKED_STRATEGIES = {
@@ -340,6 +340,15 @@ def compress_unit_with_router(
         if target_ratio is not None:
             router._runtime_target_ratio = prior_target_ratio
     replacement = router_result.compressed
+    config = getattr(router, "config", None)
+    files = getattr(config, "file_retrieval", None)
+    if (
+        config is not None
+        and files is not None
+        and config.ccr_inject_marker
+        and unit.role == "tool"
+    ):
+        replacement = files.render(unit.text, replacement)
     strategy = router_result.strategy_used.value
     if replacement == unit.text:
         return _with_reason(

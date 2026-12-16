@@ -1228,7 +1228,18 @@ class HeadroomProxy(
         # normalize their request shapes into messages or CompressionUnits, and
         # the router chooses SmartCrusher, log/search/diff/code, or Kompress.
         profile_kwargs = proxy_pipeline_kwargs(config)
+        from headroom.ccr_files import FileRetrieval
+
+        files = (
+            FileRetrieval.from_env() if config.ccr_inject_marker and not config.lossless else None
+        )
+        self.file_retrieval = files
+        if files is not None:
+            config.ccr_inject_tool = False
+            config.ccr_inject_system_instructions = False
+            config.ccr_handle_responses = False
         router_config = ContentRouterConfig(
+            file_retrieval=files,
             enable_code_aware=config.code_aware_enabled,
             prefer_code_aware_for_code=_get_env_bool("HEADROOM_PREFER_CODE_AWARE_FOR_CODE", True),
             tool_profiles=config.tool_profiles,
@@ -3880,6 +3891,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             app.state.started_at = time.time()
             app.state.ready = False
             app.state.startup_error = None
+            app.state.ccr_cleanup_task = None
             app.state.periodic_toin_stats_task = None
             app.state.periodic_malloc_trim_task = None
             app.state.orphan_watchdog_task = None
@@ -3892,6 +3904,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 previous_handler = _install_loop_exception_handler()
                 # Startup
                 await proxy.startup()
+                if proxy.file_retrieval is not None:
+                    await asyncio.to_thread(proxy.file_retrieval.cleanup)
+                    app.state.ccr_cleanup_task = asyncio.create_task(
+                        proxy.file_retrieval.cleanup_periodically()
+                    )
                 if config.periodic_toin_stats_enabled:
                     app.state.periodic_toin_stats_task = asyncio.create_task(
                         _log_toin_stats_periodically()
@@ -3963,6 +3980,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     )
 
             stop_loop_watchdog()
+
+            if app.state.ccr_cleanup_task is not None:
+                app.state.ccr_cleanup_task.cancel()
+                await asyncio.gather(app.state.ccr_cleanup_task, return_exceptions=True)
+                app.state.ccr_cleanup_task = None
 
             periodic_toin_stats_task = app.state.periodic_toin_stats_task
             if periodic_toin_stats_task is not None:

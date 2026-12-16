@@ -55,6 +55,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from headroom.ccr_files import FileRetrieval
+
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
     DEFAULT_EXCLUDE_TOOLS,
@@ -140,6 +142,7 @@ _PROVIDER_KIND_FALLBACK = "provider"
 _ALREADY_COMPRESSED_MARKERS = (
     "Retrieve more: hash=",
     "Retrieve original: hash=",
+    "Read full output: ",
     "<<ccr:",
 )
 
@@ -3069,6 +3072,7 @@ class ContentRouterConfig:
 
     # CCR (Compress-Cache-Retrieve) settings for SmartCrusher
     ccr_enabled: bool = True  # Enable CCR marker injection for reversible compression
+    file_retrieval: FileRetrieval | None = None
     ccr_inject_marker: bool = True  # Add retrieval markers to compressed content
     smart_crusher_max_items_after_crush: int | None = None
     smart_crusher_with_compaction: bool = True
@@ -6983,6 +6987,8 @@ class ContentRouter(Transform):
             )
         )
 
+        originals = messages
+        files = self.config.file_retrieval if self.config.ccr_inject_marker else None
         # Pre-process: Read lifecycle management (stale/superseded detection).
         # Lossless mode keeps every Read: a stale notice drops the bytes.
         if self.config.read_lifecycle.enabled and not self.config.lossless:
@@ -8093,6 +8099,11 @@ class ContentRouter(Transform):
                     if freeze_decision and model_ready:
                         self._record_frozen_verdict(content_key, False)
 
+        if files is not None:
+            for index, slot in enumerate(result_slots):
+                if slot is not None and index >= frozen_message_count:
+                    result_slots[index] = files.message(originals[index], slot)
+
         # Build final message list from slots
         transformed_messages = [m for m in result_slots if m is not None]
 
@@ -8231,7 +8242,7 @@ class ContentRouter(Transform):
             tokens_before=tokens_before,
             tokens_after=tokens_after,
             transforms_applied=all_transforms if all_transforms else ["router:noop"],
-            markers_inserted=lifecycle_ccr_hashes,
+            markers_inserted=[] if files is not None else lifecycle_ccr_hashes,
             warnings=warnings,
             timing=compressor_timing,
             message_decisions=message_decisions,

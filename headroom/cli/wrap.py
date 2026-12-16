@@ -67,6 +67,7 @@ from headroom._version import normalize_release_version as _normalize_release_ve
 from headroom.agent_savings import (
     apply_agent_savings_env_defaults,
 )
+from headroom.ccr_files import file_retrieval_requested
 from headroom.cli.port_discovery import proxy_port_option, warn_codex_provider_port_change
 from headroom.cli.proxy import ensure_proxy_dependencies
 from headroom.copilot_auth import (
@@ -6803,12 +6804,12 @@ def claude(
         port_holder[0] = actual_port
         _push_runtime_env(actual_port, no_proxy)
 
-        if not no_mcp:
+        if not no_mcp and not file_retrieval_requested():
             from headroom.mcp_registry import ClaudeRegistrar
 
             _setup_headroom_mcp(ClaudeRegistrar(), actual_port, verbose=verbose)
         elif verbose:
-            click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+            click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
         # Coding-task compressor: Serena (retires any legacy tokensave entry).
         # Registered per project by default so a Serena that cannot start takes
@@ -7824,7 +7825,7 @@ def _prepare_codex_wrap_state(
 
     # Register headroom MCP server in Codex config.toml so Codex can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import CodexRegistrar
 
         # Codex starts a long-lived local MCP subprocess from config.toml.
@@ -7832,7 +7833,7 @@ def _prepare_codex_wrap_state(
         # at the wrong proxy while model traffic uses the right one.
         _setup_headroom_mcp(CodexRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     # Coding-task compressor: Serena (retires any legacy tokensave entry). Codex
     # starts long-lived MCP subprocesses from config.toml, so force re-registration.
@@ -8366,12 +8367,12 @@ def grok(
         headroom wrap grok --code-memory serena    # Also register the Serena code-memory MCP
         headroom wrap grok --port 9999             # Custom proxy port
     """
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import GrokRegistrar
 
         _setup_headroom_mcp(GrokRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     from headroom.mcp_registry import GrokRegistrar
 
@@ -9295,12 +9296,12 @@ def opencode(
 
     # Register headroom MCP server in OpenCode config so OpenCode can
     # call headroom_retrieve on compression markers from the proxy.
-    if not no_mcp:
+    if not no_mcp and not file_retrieval_requested():
         from headroom.mcp_registry import OpencodeRegistrar
 
         _setup_headroom_mcp(OpencodeRegistrar(), port, verbose=verbose, force=True)
     elif verbose:
-        click.echo("  Skipping MCP retrieve tool (--no-mcp)")
+        click.echo("  Skipping MCP retrieve tool (--no-mcp or file retrieval)")
 
     from headroom.mcp_registry import OpencodeRegistrar
 
@@ -9374,7 +9375,7 @@ def opencode(
         if actual_port != port:
             _unregister_proxy_client(port)
             _register_proxy_client(actual_port, session_token=_session_token)
-            if not no_mcp:
+            if not no_mcp and not file_retrieval_requested():
                 from headroom.mcp_registry import OpencodeRegistrar
 
                 _setup_headroom_mcp(OpencodeRegistrar(), actual_port, verbose=verbose, force=True)
@@ -9386,7 +9387,7 @@ def opencode(
             actual_port,
             launch_environ,
             project=_project_name_from_cwd(),
-            include_mcp=not no_mcp,
+            include_mcp=not no_mcp and not file_retrieval_requested(),
             extra_models=extra_models,
             session_token=_session_token,
         )

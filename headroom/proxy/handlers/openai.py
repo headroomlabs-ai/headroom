@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.ccr_files import bind_file_session
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
@@ -3082,7 +3083,10 @@ class OpenAIHandlerMixin:
             routed: RoutedCompressionUnit,
         ) -> tuple[int, str, tuple[object, Any, float]]:
             slot, result, elapsed_ms = _compress_routed_unit(routed)
-            self._store_openai_responses_cached_unit(cache_key, result)
+            # File pointers expire independently of the Responses cache.
+            # Re-render on later turns so a live tool output renews its file.
+            if not getattr(getattr(router, "config", None), "file_retrieval", None):
+                self._store_openai_responses_cached_unit(cache_key, result)
             return unit_idx, cache_key, (slot, result, elapsed_ms)
 
         def _record_routed_result(
@@ -4464,6 +4468,7 @@ class OpenAIHandlerMixin:
         openai_session_id = self.session_tracker_store.compute_session_id(
             request, model, original_client_messages
         )
+        await bind_file_session(self, openai_session_id)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
             openai_session_id, "openai", messages=original_client_messages
         )
@@ -6974,6 +6979,7 @@ class OpenAIHandlerMixin:
         _responses_session_id = self.session_tracker_store.compute_session_id(
             request, model, messages
         )
+        await bind_file_session(self, _responses_session_id)
         from headroom.proxy.helpers import (
             get_session_beta_tracker as _get_session_beta_tracker_resp,
         )
@@ -9453,6 +9459,7 @@ class OpenAIHandlerMixin:
                         _compression_started = time.perf_counter()
                         _frame_savings: dict[str, Any] = {}
                         try:
+                            await bind_file_session(self, f"ws:{session_id}")
                             (
                                 _new_inner,
                                 _modified,
@@ -9873,6 +9880,7 @@ class OpenAIHandlerMixin:
                             _compression_started = time.perf_counter()
                             frame_savings: dict[str, Any] = {}
                             try:
+                                await bind_file_session(self, f"ws:{session_id}")
                                 (
                                     new_inner,
                                     modified,
@@ -12071,6 +12079,7 @@ class OpenAIHandlerMixin:
                     _session_key, _tracker_provider
                 )
 
+            await bind_file_session(self, _session_key if session_id else None)
             # A claimed turn prepares its executor-side work here (tokenizer,
             # hooks, scope binding) — CPU-bound parts run inside the closures
             # below with the rest of the turn.
