@@ -151,21 +151,23 @@ def test_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         FileRetrieval.from_env()
 
 
-def test_responses(tmp_path: Path) -> None:
+@pytest.mark.parametrize("old_hint", ["", "Read full output: /work/old.txt\n"])
+@pytest.mark.parametrize("can_publish", [True, False])
+def test_responses(tmp_path: Path, old_hint: str, can_publish: bool) -> None:
     from headroom.transforms.compression_units import CompressionUnit, compress_unit_with_router
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
     class Tokenizer:
         count_text = staticmethod(len)
 
-    files = FileRetrieval(tmp_path, tmp_path, 60)
+    files = FileRetrieval(tmp_path, tmp_path, 60, max_bytes=100000 if can_publish else 1)
     router = ContentRouter(
         ContentRouterConfig(file_retrieval=files, smart_crusher_with_compaction=False)
     )
     original = output()
     result = compress_unit_with_router(
         CompressionUnit(
-            text=original,
+            text=old_hint + original,
             provider="openai",
             endpoint="responses",
             role="tool",
@@ -174,8 +176,17 @@ def test_responses(tmp_path: Path) -> None:
         router=router,
         tokenizer=Tokenizer(),
     )
-    assert result.modified and "Read full output: " in result.compressed
-    assert next(tmp_path.iterdir()).read_text() == original
+    assert result.compressed.startswith(old_hint)
+    assert "<<ccr:" not in result.compressed
+    if can_publish:
+        assert result.modified
+        match = re.search(
+            r"Read full output: (.*?\.json)", result.compressed.removeprefix(old_hint)
+        )
+        assert match and Path(match[1]).read_text() == original
+    else:
+        assert not result.modified
+        assert result.compressed == old_hint + original
 
 
 def test_wrap_skips_registration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

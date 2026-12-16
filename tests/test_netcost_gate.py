@@ -9,6 +9,8 @@ P_alive). Flag off (default) preserves exact current behavior.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -286,6 +288,28 @@ class TestNetCostFrozenUnlock:
         result = router.apply([dict(m) for m in messages], tokenizer, frozen_message_count=2)
         assert _tool_slot_compressed(result, messages)
         assert "router:netcost_frozen_unlock" in result.transforms_applied
+
+    @pytest.mark.parametrize("can_publish", [True, False])
+    def test_unlocked_file_retrieval(self, router, tokenizer, monkeypatch, tmp_path, can_publish):
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        original = output()
+        router.config.file_retrieval = FileRetrieval(
+            tmp_path, tmp_path, max_bytes=len(original) if can_publish else 1
+        )
+
+        router.config.smart_crusher_with_compaction = False
+        result = router.apply(_frozen_messages(original, 5), tokenizer, frozen_message_count=2)
+        assert "router:netcost_frozen_unlock" in result.transforms_applied
+        text = result.messages[1]["content"]
+        assert "<<ccr:" not in text
+        if can_publish:
+            match = re.search(r"Read full output: (.*?\.json)", text)
+            assert match and Path(match[1]).read_text() == original
+        else:
+            assert text == original
 
     def test_flag_on_keeps_frozen_when_suffix_dominates(self, router, tokenizer, monkeypatch):
         # Modest shave, big cached suffix -> gate runs on the unlocked slot
