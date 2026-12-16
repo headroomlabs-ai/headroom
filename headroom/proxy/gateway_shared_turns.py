@@ -8,11 +8,14 @@ compact record of what booking the outcome needs to the shared session store
 (``HEADROOM_COMPRESS_SESSION_STORE``), under ``<prefix>:turn:{turn_id}``.
 
 Whoever books the outcome first takes the record, atomically leaving a
-``taken`` marker in its place for :data:`TOMBSTONE_SECONDS`: the replica that
-receives the relay, or the owner when its local copy expires. A replica that
-finds the marker knows another one booked the turn, so a turn is booked once;
-one that finds nothing (the record expired before anyone took it, as when the
-owner's sweep runs late) books it from its local copy. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
+``taken`` marker in its place that lives until :data:`TOMBSTONE_SECONDS` after
+the record itself would have expired: the replica that receives the relay, or
+the owner when its local copy expires. A replica that finds the marker knows
+another one booked the turn, so a turn is booked once. The owner books a
+record that is simply gone (it expired before anyone took it, as when the
+owner's sweep runs late) from its local copy, but only while a marker would
+still be there (:func:`claim_window_open`); past that it cannot tell the two
+apart and drops the turn with a WARNING rather than risk booking it twice. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
 the owner then books from its local copy, as without the store.
 
 A turn booked on expiry (without usage) leaves a tombstone,
@@ -44,11 +47,16 @@ UNAVAILABLE = object()
 #: Returned by :meth:`SharedTurns.take` when another replica took the record.
 TAKEN = object()
 _TAKEN_VALUE = "__taken__"
-# GET, and when there was a record, replace it with the taken marker: atomic,
-# so two replicas can never both read the record.
+# GET, and when there was a record, replace it with the taken marker for the
+# record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
+# both read the record, and the marker outlives the record's own window.
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
-if v then redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) end
+if v then
+  local left = redis.call('PTTL', KEYS[1])
+  if left < 0 then left = 0 end
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', left + tonumber(ARGV[2]))
+end
 return v
 """
 
@@ -144,6 +152,13 @@ class SharedTurns:
         except (TypeError, ValueError) as exc:
             logger.warning("gateway turns: unreadable record %s (%s)", key, exc)
             return None
+
+
+def claim_window_open(created_at: float, ttl_seconds: float, now: float) -> bool:
+    """Whether a missing record for a turn registered at ``created_at`` with
+    ``ttl_seconds`` still means "never taken": a taken marker for it lives
+    until the record's own expiry plus :data:`TOMBSTONE_SECONDS`."""
+    return now < created_at + ttl_seconds + GRACE_SECONDS + TOMBSTONE_SECONDS
 
 
 def _text(raw: Any) -> str:

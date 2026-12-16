@@ -17,6 +17,8 @@ import copy
 import json
 import logging
 
+import pytest
+
 from headroom.proxy.gateway_responses import (
     VIEW_MARKER,
     apply_view,
@@ -578,14 +580,27 @@ class _CondenseFromTurnTwo:
         ctx.messages = out
 
 
-def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(make_headroom_client):
+class _CondenseInPlaceFromTurnTwo(_CondenseFromTurnTwo):
+    """The same rewrite, replacing the slot in the list it was handed."""
+
+    def on_request(self, ctx) -> None:
+        self.turns += 1
+        if self.turns == 1:
+            return
+        for i, item in enumerate(ctx.messages):
+            if item.get("role") in ("developer", "system") and "skills" in json.dumps(item):
+                ctx.messages[i] = {**item, "content": "skills: short"}
+
+
+@pytest.mark.parametrize("hook", [_CondenseFromTurnTwo, _CondenseInPlaceFromTurnTwo])
+def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(make_headroom_client, hook):
     """Codex via LiteLLM: on turn 2 a hook rewrote turn 1's developer message
     (the skill listing), so OpenAI's prompt cache missed from item 1 on in 16
     of 20 bench trials. On a session turn, every item the caller already sent
     must go out byte-identical, and prompt_cache_key is kept."""
     from headroom.proxy.turn_hooks import register_turn_hook
 
-    register_turn_hook(_CondenseFromTurnTwo())
+    register_turn_hook(hook())
     client = make_headroom_client(optimize=False)
     listing = {
         "type": "message",

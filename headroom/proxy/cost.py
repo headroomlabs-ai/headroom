@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -930,6 +931,9 @@ class CostTracker:
         estimated_basis_policy: str = DEFAULT_POLICY,
     ):
         self.budget_limit_usd = budget_limit_usd
+        #: Names this ledger, so a late gateway relay settles an estimate only
+        #: on the replica (ledger) that booked it.
+        self.ledger_id = uuid.uuid4().hex
         self.budget_period = budget_period
         # What estimated-basis spend does to enforcement. Normalized here so a
         # bad value degrades to the default instead of quietly disabling the

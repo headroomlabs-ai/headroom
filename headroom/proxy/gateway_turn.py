@@ -69,10 +69,11 @@ from headroom.proxy.gateway_shared_turns import (
     TAKEN,
     TOMBSTONE_SECONDS,
     UNAVAILABLE,
+    claim_window_open,
     decode_outcome,
     encode_outcome,
 )
-from headroom.proxy.outcome import LATE_RELAY_SUFFIX, RequestOutcome
+from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
     hook_tool_counts,
@@ -954,6 +955,9 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
         # What the expiry booked as the prompt (an estimate: no usage yet).
         # A late relay books only the provider's input beyond it.
         "booked_input_tokens": draft.provider_input_tokens or draft.optimized_tokens,
+        # The budget ledger that booked the estimate: only a relay landing on
+        # this replica can replace it (each replica has its own budget).
+        "ledger": getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None),
     }
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None and shared.bury(turn.turn_id, tombstone):
@@ -989,7 +993,7 @@ async def book_late_relay(
 
     if usage is not None:
         correction = RequestOutcome(
-            request_id=f"{tombstone.get('request_id') or turn_id}{LATE_RELAY_SUFFIX}",
+            request_id=f"{tombstone.get('request_id') or turn_id}:late",
             provider=str(tombstone.get("provider") or ""),
             model=str(tombstone.get("model") or ""),
             original_tokens=0,
@@ -1003,8 +1007,14 @@ async def book_late_relay(
         )
         completed = complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
         booked = int(tombstone.get("booked_input_tokens") or 0)
+        ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
+        here = ledger is not None and tombstone.get("ledger") == ledger
         await proxy._record_request_outcome(
-            dataclasses.replace(completed, expiry_booked_input_tokens=booked)
+            dataclasses.replace(
+                completed,
+                expiry_booked_input_tokens=booked,
+                expiry_estimate_ref=str(tombstone.get("request_id")) if here else None,
+            )
         )
     logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
     return JSONResponse(
@@ -1338,7 +1348,8 @@ class RequestTransformer:
         self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
         """``sent``: see :meth:`headroom.proxy.compress_turn.CompressTurn.transform`."""
-        before_hooks = messages
+        # A copy of the entries: a hook may replace a slot of the list in place.
+        before_hooks = list(messages) if sent is not None else messages
         transforms: list[str] = []
         headers: dict[str, str] = {}
         messages_rewritten = False
@@ -1475,7 +1486,7 @@ class RequestTransformer:
         # ``headers`` object; the gateway sets them on the provider call.
         headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
 
-        if sent is not None and messages is not before_hooks:
+        if sent is not None:
             # A hook must not rewrite what the session already sent (that
             # busts the provider's cache from there on). Restored BEFORE the
             # repair below, so a reference the repair drops stays dropped.
@@ -2000,6 +2011,13 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
                 turn.turn_id,
             )
         return True
+    if record is None and not claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
+        logger.warning(
+            "gateway turn %s: its shared record and any taken marker have expired; "
+            "not booking it, as another replica may already have",
+            turn.turn_id,
+        )
+        return False
     return record is not TAKEN
 
 
@@ -2099,7 +2117,12 @@ async def apply_session_usage(
                 )
                 newer = shared.fetch(store, turn.session_key, tracker)
                 if newer is not None:
-                    store.install(turn.session_key, newer)
+                    # Installed only over a local tracker (a key already
+                    # present): a replica that never compressed this session
+                    # applies and publishes without keeping a copy, so relays
+                    # cannot grow its store past the tracker cap.
+                    if tracker is not None:
+                        store.install(turn.session_key, newer)
                     tracker = newer
             if tracker is None:
                 return None  # expired everywhere

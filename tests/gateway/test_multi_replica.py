@@ -236,8 +236,10 @@ def test_gw101_usage_relay_on_another_replica_is_booked(replicas, outcome_spy):
     outcomes = [o for spy in spies for o in spy]
     assert [o.output_tokens for o in outcomes] == [7]  # booked once, with the relayed usage
     # B held no tracker for the session: it fetches the shared one to apply the
-    # provider's cache counts, rather than dropping them.
+    # provider's cache counts, rather than dropping them, and keeps no copy
+    # (relays alone must not grow its store past the tracker cap).
     assert resp.json()["usage_applied"] is True
+    assert b.app.state.proxy.session_tracker_store.peek("compress\x00conv-101") is None
 
 
 def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
@@ -448,6 +450,62 @@ def test_gw101_a_turn_whose_shared_record_expired_is_booked_by_its_owner(
     a.portal.call(a.app.state.proxy.gateway_turns.sweep)
     a.portal.call(_yield_loop)
     assert len([o for spy in spies for o in spy]) == 1
+
+
+def test_gw101_a_long_turn_ttl_does_not_outlive_the_taken_marker(
+    replicas, outcome_spy, monkeypatch
+):
+    """B books an on-time relay after a minute; A's local copy lives two hours.
+    A's sweep must still find the taken marker and not book the turn again."""
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    monkeypatch.setattr(a.app.state.proxy.gateway_turns, "ttl_seconds", 7200.0)
+    turn = compress(a, _chat(big_tool_history(), "conv-101f")).json()
+    clock.advance(60)
+    assert _relay(b, turn["turn_id"]).status_code == 200
+    clock.advance(7200)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+def test_gw101_past_the_marker_window_an_owner_does_not_guess(replicas, outcome_spy, monkeypatch):
+    """Swept only after a taken marker would also have expired, the owner
+    cannot tell "never taken" from "taken": it drops the turn, as a missing
+    row is safer than a double booking."""
+    from headroom.proxy.gateway_shared_turns import GRACE_SECONDS, TOMBSTONE_SECONDS
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    compress(a, _chat(big_tool_history(), "conv-101g"))
+    ttl = a.app.state.proxy.gateway_turns.ttl_seconds
+    clock.advance(ttl + GRACE_SECONDS + TOMBSTONE_SECONDS + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o for spy in spies for o in spy] == []
+
+
+def test_gw103_a_late_relay_on_another_replica_books_only_beyond_the_estimate(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """Each replica has its own budget, so B cannot replace A's estimate: it
+    books the bill beyond it, never the whole bill on top of it."""
+    a, b = (make_headroom_client(cost_tracking_enabled=True) for _ in range(2))
+    clock = FakeClock(monkeypatch, [a, b])
+    turn_id = compress(a, _chat(big_tool_history(), "conv-103h")).json()["turn_id"]
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    a_cost = a.app.state.proxy.cost_tracker
+    b_cost = b.app.state.proxy.cost_tracker
+    estimate = a_cost.get_period_cost()
+    assert _relay(b, turn_id).json()["status"] == "late"
+    assert a_cost.get_period_cost() == pytest.approx(estimate)
+    # The 900-token prompt is below A's estimate: B adds only the 7 output tokens.
+    only_output = b_cost.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
+    assert b_cost.get_period_cost() == pytest.approx(only_output or 0.0)
 
 
 def test_gw103_a_late_correction_is_not_another_request(

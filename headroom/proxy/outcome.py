@@ -41,9 +41,6 @@ from headroom.proxy.tool_schema_savings_policy import (
     tool_schema_saved_from_tags,
 )
 
-#: Ends a late usage relay's request id; the rest is the expired turn's id.
-LATE_RELAY_SUFFIX = ":late"
-
 logger = logging.getLogger("headroom.proxy")
 
 
@@ -242,6 +239,9 @@ class RequestOutcome:
     # For a usage correction: the prompt tokens its turn's expiry already
     # booked as an estimate, so the correction counts only the rest.
     expiry_booked_input_tokens: int = 0
+    # For a usage correction on the replica whose budget booked the expiry's
+    # estimate: that request id, so the estimate is replaced by the bill.
+    expiry_estimate_ref: str | None = None
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -571,10 +571,12 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
             output_tokens=outcome.output_tokens,
             provider_reported=billed > 0,
             count_request=False,
-            book_cost=False,
+            # Another replica's budget holds the estimate: book only the rest.
+            book_cost=relayed.expiry_estimate_ref is None,
         )
+    if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
         cost_tracker.settle_estimate(
-            relayed.request_id.removesuffix(LATE_RELAY_SUFFIX),
+            relayed.expiry_estimate_ref,
             relayed.model,
             relayed.provider_input_tokens,
             cache_read_tokens=relayed.cache_read_tokens,
