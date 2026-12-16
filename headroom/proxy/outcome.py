@@ -242,6 +242,7 @@ class RequestOutcome:
     tags: dict[str, Any] = field(default_factory=dict)
     client: str | None = None
     project: str | None = field(default_factory=_default_project)
+
     def __post_init__(self) -> None:
         """Promote a project tagged by the request when no field was set.
 
@@ -249,8 +250,13 @@ class RequestOutcome:
         context, so the tags dict is the only channel that survives.
         """
         if self.project is None:
-            tagged = (self.tags or {}).get("project")
-            if isinstance(tagged, str) and tagged:
+            # Sanitize (trim, strip control characters, cap length) but never
+            # decode: handlers replace the raw header tag with the project
+            # they already decoded once, so decoding here would do it twice.
+            from headroom.proxy.project_name_policy import sanitize_project_name
+
+            tagged = sanitize_project_name((self.tags or {}).get("project"))
+            if tagged:
                 object.__setattr__(self, "project", tagged)
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─

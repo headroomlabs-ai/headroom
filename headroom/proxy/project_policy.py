@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
+from headroom.proxy.project_name_policy import decode_project_name
 from headroom.proxy.savings_tracker import sanitize_project_name
 
 PROJECT_HEADER = "x-headroom-project"
@@ -18,7 +19,7 @@ def classify_project(headers: Mapping[str, Any] | Any) -> str | None:
     if get is None:
         return None
     value = get(PROJECT_HEADER) or get("X-Headroom-Project")
-    return sanitize_project_name(value)
+    return decode_project_name(value)
 
 
 def split_project_path(path: str) -> tuple[str | None, str]:
@@ -27,7 +28,7 @@ def split_project_path(path: str) -> tuple[str | None, str]:
         return None, path
     remainder = path[len(PROJECT_PATH_PREFIX) :]
     segment, sep, rest = remainder.partition("/")
-    project = sanitize_project_name(unquote(segment)) if segment else None
+    project = decode_project_name(segment) if segment else None
     if project is None:
         return None, path
     return project, ("/" + rest) if sep else "/"
