@@ -204,6 +204,16 @@ BLOCK_TEMPLATE = (
     "{% for part in m.content %}{% if part.type == 'text' %}{{ part.text }} {% endif %}{% endfor %}"
     "bravo {% endfor %}"
 )
+# Block consumers that are not a plain ``for part in m.content`` loop.
+GET_TEMPLATE = BLOCK_TEMPLATE.replace("m.content", "m.get('content', [])")
+MAP_TEMPLATE = (
+    "{% for m in messages %}alpha "
+    "{{ m.content | map(attribute='text') | join(' ') }} bravo {% endfor %}"
+)
+GENERATION_STRING_TEMPLATE = (
+    "{% for m in messages %}alpha "
+    "{% generation %}{{ m['content'] }}{% endgeneration %} bravo {% endfor %}"
+)
 AS_STRING = [{"role": "user", "content": "charlie delta\ncharlie"}]
 AS_BLOCKS = [
     {
@@ -249,22 +259,24 @@ def _ordinary_counter(
     return counter
 
 
+@pytest.mark.parametrize("template", [STRING_TEMPLATE, GENERATION_STRING_TEMPLATE])
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
 def test_string_template_counts_text_blocks_like_the_same_text(
-    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
 ) -> None:
     """A string-only template must not render a list of text blocks verbatim."""
-    counter = make_counter(monkeypatch, tmp_path, STRING_TEMPLATE)
+    counter = make_counter(monkeypatch, tmp_path, template)
     assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
     assert counter.count_message(AS_BLOCKS[0]) == 5
 
 
+@pytest.mark.parametrize("template", [BLOCK_TEMPLATE, GET_TEMPLATE, MAP_TEMPLATE])
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
 def test_block_aware_template_keeps_structured_parts(
-    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
 ) -> None:
-    """A template that loops over content parts must receive the parts, not a string."""
-    counter = make_counter(monkeypatch, tmp_path, BLOCK_TEMPLATE)
+    """A template that consumes content parts must receive the parts, not a string."""
+    counter = make_counter(monkeypatch, tmp_path, template)
     assert counter.count_messages(AS_BLOCKS) == 5
     assert counter.count_message(AS_BLOCKS[0]) == 5
 
@@ -278,3 +290,4 @@ def test_named_templates_are_probed_on_the_default_one(
         monkeypatch, tmp_path, {"default": STRING_TEMPLATE, "tool_use": BLOCK_TEMPLATE}
     )
     assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
+    assert counter.count_message(AS_BLOCKS[0]) == 5
