@@ -1035,47 +1035,42 @@ class CostTracker:
         self._fixed_pricing_by_model: dict[str, tuple[float, float]] = {}
         self._input_spend_by_model: dict[str, float] = {}
         self._output_spend_by_model: dict[str, float] = {}
-        # Cache-aware counterfactual buckets for compressed-away message tokens,
-        # the same treatment the deferred tool schemas get below. Floats: shares
-        # of a request's removed tokens, not whole tokens. Keyed by
-        # ``(model, long_context)`` so a >200k-context turn is priced at the tier
-        # the provider actually billed it at rather than the base rate.
-        # Write shares are kept APART BY TTL: a 1h write bills at 2.00x the base
-        # input rate against a 5m write's 1.25x, so one combined bucket charged
-        # every 1h write the 5m rate. The proxy already counted the 5m/1h split
-        # and displayed it; it simply never priced it.
-        self._saved_write_5m_by_tier: dict[tuple[str, bool], float] = {}
-        # Compression replayed from an earlier turn that this request read
-        # from cache (see ``replayed_saved`` on ``record_tokens``).
-        self._saved_read_by_tier: dict[tuple[str, bool], float] = {}
-        self._saved_write_1h_by_tier: dict[tuple[str, bool], float] = {}
-        self._saved_list_by_tier: dict[tuple[str, bool], float] = {}
-        # Forwarded tokens of requests that compression kept under the model's
-        # long-context threshold (their uncompressed prompt would have crossed
-        # it), as [read, write 5m, write 1h, uncached, output]. The provider
-        # re-prices the whole request above the threshold, so these tokens
-        # avoided the long card's premium; stats() prices that premium into
-        # the cache-aware savings.
-        self._tier_crossing_by_model: dict[str, list[float]] = {}
+        # Compression savings dollars booked AT RECORD TIME, per request, at
+        # that request's selected rates -- the same treatment spend capture
+        # above and the folded path below already use. Pricing accumulated
+        # saved tokens at stats() read time repriced every earlier request
+        # whenever a later request overwrote the model's stored fixed price
+        # (#3825: two requests at $100/M then $10/M reported $2 of savings
+        # instead of $11; reversed, $20). Two bases, mirroring the figures
+        # stats() reports: flat list price, and cache-aware (the removed
+        # tokens priced at the cache buckets they would have billed in, at
+        # the savings context tier).
+        self._savings_usd_by_model: dict[str, float] = {}
+        self._cache_aware_savings_usd_by_model: dict[str, float] = {}
+        # The long card's premium that tier-crossing requests' forwarded
+        # tokens avoided, booked per request at that request's selected
+        # rates for the same reason: a later override must not reprice (or
+        # erase) an earlier request's premium.
+        self._tier_crossing_premium_usd = 0.0
         # Tool-schema deferral per model, DISJOINT from _tokens_saved_by_model
         # (deferred schemas are never in the message counts). Tracked separately
         # so the compression-only figure stays available; `stats()` reports both
         # the split and the sum.
         self._tool_saved_by_model: dict[str, int] = {}
-        # Cache-aware counterfactual buckets for the deferred schemas. Had the
-        # schemas been sent, they would have ridden the SAME prefix as the rest
-        # of the request — cold-written at the provider's cache-write rate,
-        # read at its cache-read rate on warm turns, re-written when the TTL
-        # expired. The observed request's own cache mix is the best available
-        # estimate of that rhythm (a TTL expiry shows up as a write-heavy mix
-        # on the real request, so the counterfactual re-write is captured per
-        # request, not modelled). Priced in stats() via _get_cache_prices —
-        # LiteLLM's per-model catalog — so the rates stay provider-agnostic.
-        # Floats: shares of a request's schema tokens, not whole tokens.
-        self._tool_saved_read_by_model: dict[str, float] = {}
-        self._tool_saved_write_5m_by_model: dict[str, float] = {}
-        self._tool_saved_write_1h_by_model: dict[str, float] = {}
-        self._tool_saved_list_by_model: dict[str, float] = {}
+        # Deferred-schema savings dollars, booked at record time like the
+        # compression dollars above: had the schemas shipped they would have
+        # ridden the SAME prefix as the rest of the request — cold-written at
+        # the provider's cache-write rate, read at its cache-read rate on warm
+        # turns, re-written when the TTL expired. Each request's schema tokens
+        # are bucketed against that request's observed mix, READ-FIRST: the
+        # schemas sit ahead of every cache breakpoint, so a warm turn's are
+        # entirely a cache read rather than a pro-rata slice that would hand
+        # them a write premium they never paid. Expiry cycles still come from
+        # real traffic (an expired window is a write-heavy request) instead of
+        # being modelled. The bucket shares are priced at booking time with
+        # the request's selected rates, so a later price change cannot
+        # reprice them.
+        self._tool_savings_usd_by_model: dict[str, float] = {}
         self._tokens_sent_by_model: dict[str, int] = {}
         # Of _tokens_sent_by_model: the part that is the provider's own billed
         # count (the rest is Headroom's tokenizer estimate), and how many
@@ -1120,16 +1115,11 @@ class CostTracker:
         self._fixed_pricing_by_model.clear()
         self._input_spend_by_model.clear()
         self._output_spend_by_model.clear()
-        self._saved_write_5m_by_tier.clear()
-        self._saved_read_by_tier.clear()
-        self._saved_write_1h_by_tier.clear()
-        self._saved_list_by_tier.clear()
-        self._tier_crossing_by_model.clear()
+        self._savings_usd_by_model.clear()
+        self._cache_aware_savings_usd_by_model.clear()
+        self._tier_crossing_premium_usd = 0.0
         self._tool_saved_by_model.clear()
-        self._tool_saved_read_by_model.clear()
-        self._tool_saved_write_5m_by_model.clear()
-        self._tool_saved_write_1h_by_model.clear()
-        self._tool_saved_list_by_model.clear()
+        self._tool_savings_usd_by_model.clear()
         self._tokens_sent_by_model.clear()
         self._provider_tokens_sent_by_model.clear()
         self._provider_requests_by_model.clear()
@@ -1325,21 +1315,29 @@ class CostTracker:
         long_context = forwarded_prompt > threshold
         # Compression that kept the prompt under the threshold: the removed
         # tokens would have billed at the long card, and so would everything
-        # forwarded (see `_tier_crossing_by_model`).
+        # forwarded. The forwarded tokens are captured here and priced into
+        # the avoided premium once this request's selected rates are known
+        # (see the savings booking below).
         crossed = not long_context and forwarded_prompt + tokens_saved > threshold
+        crossing_tokens = [0.0] * 5
         if crossed:
             w1h = min(write_1h_eff, write_eff)
-            row = self._tier_crossing_by_model.setdefault(key, [0.0] * 5)
             if billed_prompt > 0:
-                row[0] += max(0, cache_read_tokens)
-                row[1] += write_eff - w1h
-                row[2] += w1h
-                row[3] += max(0, uncached_tokens)
+                crossing_tokens[0] += max(0, cache_read_tokens)
+                crossing_tokens[1] += write_eff - w1h
+                crossing_tokens[2] += w1h
+                crossing_tokens[3] += max(0, uncached_tokens)
             else:
-                row[3] += max(0, tokens_sent)
-            row[4] += max(0, output_tokens)
+                crossing_tokens[3] += max(0, tokens_sent)
+            crossing_tokens[4] += max(0, output_tokens)
         replayed_saved = min(max(0, replayed_saved), max(0, tokens_saved))
         fresh_saved = tokens_saved - replayed_saved
+        # Cache-bucket shares of this request's removed tokens, priced into
+        # dollars below once the selected rates are resolved. Write shares
+        # are kept APART BY TTL: a 1h write bills at 2.00x the base input
+        # rate against a 5m write's 1.25x, so one combined bucket would
+        # charge every 1h write the 5m rate.
+        fresh_w5m = fresh_w1h = fresh_list = 0.0
         if fresh_saved > 0:
             # Message compression works the LIVE ZONE only: handlers freeze the
             # cached prefix (system + prior turns) byte-for-byte for prefix-cache
@@ -1352,7 +1350,7 @@ class CostTracker:
             # live-zone mix (write + uncached) instead; tool-schema deferral
             # below keeps the full-request mix, because deferred schemas do sit
             # in the cached prefix.
-            _read, c_w5m, c_w1h, c_list = _bucket_by_cache_mix(
+            _read, fresh_w5m, fresh_w1h, fresh_list = _bucket_by_cache_mix(
                 fresh_saved,
                 cache_read_tokens=0,
                 cache_write_tokens=write_eff,
@@ -1361,12 +1359,9 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="live_zone",
             )
-            wkey = (key, long_context or crossed)
-            self._saved_write_5m_by_tier[wkey] = self._saved_write_5m_by_tier.get(wkey, 0.0) + c_w5m
-            self._saved_write_1h_by_tier[wkey] = self._saved_write_1h_by_tier.get(wkey, 0.0) + c_w1h
-            self._saved_list_by_tier[wkey] = self._saved_list_by_tier.get(wkey, 0.0) + c_list
+        replayed_read = replayed_w5m = replayed_w1h = replayed_list = 0.0
         if replayed_saved > 0 and billed_prompt > 0:
-            r_read, r_w5m, r_w1h, r_list = _bucket_by_cache_mix(
+            replayed_read, replayed_w5m, replayed_w1h, replayed_list = _bucket_by_cache_mix(
                 replayed_saved,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=write_eff,
@@ -1375,21 +1370,14 @@ class CostTracker:
                 uncached_tokens=uncached_tokens,
                 region="history",
             )
-            rkey = (key, long_context or crossed)
-            for bucket, part in (
-                (self._saved_read_by_tier, r_read),
-                (self._saved_write_5m_by_tier, r_w5m),
-                (self._saved_write_1h_by_tier, r_w1h),
-                (self._saved_list_by_tier, r_list),
-            ):
-                bucket[rkey] = bucket.get(rkey, 0.0) + part
+        tool_read = tool_w5m = tool_w1h = tool_list = 0.0
         if tool_schema_saved > 0:
             # Deferred schemas sit in the cached PREFIX, ahead of every cache
             # breakpoint, so on a warm turn they are entirely a cache read --
             # not a pro-rata slice of the request's mix. The region argument is
             # what encodes that; splitting proportionally (as this did) handed
             # them a share of the write bucket they never would have occupied.
-            read_part, w5m_part, w1h_part, list_part = _bucket_by_cache_mix(
+            tool_read, tool_w5m, tool_w1h, tool_list = _bucket_by_cache_mix(
                 tool_schema_saved,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=write_eff,
@@ -1397,18 +1385,6 @@ class CostTracker:
                 cache_write_1h_tokens=write_1h_eff,
                 uncached_tokens=uncached_tokens,
                 region="prefix",
-            )
-            self._tool_saved_read_by_model[key] = (
-                self._tool_saved_read_by_model.get(key, 0.0) + read_part
-            )
-            self._tool_saved_write_5m_by_model[key] = (
-                self._tool_saved_write_5m_by_model.get(key, 0.0) + w5m_part
-            )
-            self._tool_saved_write_1h_by_model[key] = (
-                self._tool_saved_write_1h_by_model.get(key, 0.0) + w1h_part
-            )
-            self._tool_saved_list_by_model[key] = (
-                self._tool_saved_list_by_model.get(key, 0.0) + list_part
             )
         self._tokens_sent_by_model[key] = self._tokens_sent_by_model.get(key, 0) + tokens_sent
         if provider_reported:
@@ -1620,6 +1596,81 @@ class CostTracker:
                 self._output_spend_by_model[key] = (
                     self._output_spend_by_model.get(key, 0.0) + max(0, output_tokens) * output_price
                 )
+
+            # Book this request's compression savings dollars NOW, at its
+            # selected rates -- the mirror of the spend capture above and of
+            # ``_book_folded_usd`` for folded labels. stats() used to price
+            # the accumulated saved tokens at read time through
+            # ``_get_cache_prices``, which consults ``_fixed_pricing_by_model``
+            # -- the map each request overwrites -- so a later request's rate
+            # repriced every earlier request's savings (#3825: rates 100 then
+            # 10 reported $2 of savings instead of $11; reversed, $20). The
+            # literal name ``other`` books here too, at its selected rate,
+            # without that rate entering the shared overflow label's map
+            # entry: it previously resolved no stored rate at read time and
+            # reported $0 of savings on $10 of spend. ``passthrough:`` models
+            # stay unbooked, matching stats()'s exclusion of them.
+            if not model.startswith("passthrough:"):
+                if fixed_pricing is not None:
+                    selected_input_price = fixed_pricing[0] / 1_000_000
+                    flat_prices = (
+                        0.5 * selected_input_price,
+                        selected_input_price,
+                        selected_input_price,
+                        selected_input_price,
+                    )
+                    cache_aware_prices = flat_prices
+                    tool_prices = flat_prices
+                else:
+                    flat_prices = self._get_cache_prices(model)
+                    cache_aware_prices = self._get_cache_prices(
+                        model, long_context=long_context or crossed, for_billing=False
+                    )
+                    tool_prices = self._get_cache_prices(model, for_billing=False)
+                if flat_prices is not None:
+                    self._savings_usd_by_model[key] = (
+                        self._savings_usd_by_model.get(key, 0.0)
+                        + (fresh_saved + replayed_saved) * flat_prices[3]
+                    )
+                if cache_aware_prices is not None:
+                    self._cache_aware_savings_usd_by_model[key] = (
+                        self._cache_aware_savings_usd_by_model.get(key, 0.0)
+                        + fresh_w5m * cache_aware_prices[1]
+                        + fresh_w1h * cache_aware_prices[2]
+                        + fresh_list * cache_aware_prices[3]
+                        + replayed_read * cache_aware_prices[0]
+                        + replayed_w5m * cache_aware_prices[1]
+                        + replayed_w1h * cache_aware_prices[2]
+                        + replayed_list * cache_aware_prices[3]
+                    )
+                if tool_prices is not None and tool_schema_saved > 0:
+                    self._tool_savings_usd_by_model[key] = (
+                        self._tool_savings_usd_by_model.get(key, 0.0)
+                        + tool_read * tool_prices[0]
+                        + tool_w5m * tool_prices[1]
+                        + tool_w1h * tool_prices[2]
+                        + tool_list * tool_prices[3]
+                    )
+                if crossed and fixed_pricing is None:
+                    # The long card's premium the forwarded tokens avoided.
+                    # A fixed selected price has no long tier (the convention
+                    # rates are tier-invariant), so its premium is zero by
+                    # construction; catalog premiums book at this request's
+                    # catalog rates so a later override cannot erase them.
+                    long_prices = self._get_cache_prices(model, long_context=True)
+                    base_prices = self._get_cache_prices(model)
+                    if long_prices is not None and base_prices is not None:
+                        premium = sum(
+                            tokens * max(0.0, hi - lo)
+                            for tokens, hi, lo in zip(
+                                crossing_tokens[:4], long_prices, base_prices, strict=True
+                            )
+                        )
+                        long_out = self._get_output_price(model, long_context=True)
+                        base_out = self._get_output_price(model)
+                        if long_out and base_out:
+                            premium += crossing_tokens[4] * max(0.0, long_out - base_out)
+                        self._tier_crossing_premium_usd += premium
 
     def _period_cutoff(self, now: datetime | None = None) -> datetime:
         """Start of the current budget period."""
@@ -2230,22 +2281,15 @@ class CostTracker:
                 total_billed_input_tokens += billed_tokens
 
         cost_with_headroom += self._folded_input_usd
-        # Compression savings: price saved tokens at the model's list input price.
-        # This is simple, monotonic, and transparent — each saved token is valued
-        # at the published $/token rate for its model. Not affected by cache mix.
-        # Budget enforcement reads this figure, so it stays as-is; the
-        # cache-aware valuation below is reported alongside it.
-        savings_usd = self._folded_savings_usd
-        for model in self._tokens_saved_by_model:
-            if model.startswith("passthrough:"):
-                continue
-            saved = self._tokens_saved_by_model[model]
-            if saved <= 0:
-                continue
-            prices = self._get_cache_prices(model)
-            if prices:
-                _cr_price, _cw5_price, _cw1h_price, uncached_price = prices
-                savings_usd += saved * uncached_price
+        # Compression savings: each request's saved tokens were valued at
+        # record time at that request's selected list input price and booked
+        # into ``_savings_usd_by_model`` (folded labels into
+        # ``_folded_savings_usd``). Simple, monotonic, and transparent — and
+        # immune to later price changes, which read-time pricing was not:
+        # it repriced all accumulated savings at the latest stored rate
+        # (#3825). Budget enforcement reads this figure, so it stays as-is;
+        # the cache-aware valuation below is reported alongside it.
+        savings_usd = self._folded_savings_usd + sum(self._savings_usd_by_model.values())
 
         # Completion spend. The input-only figure above is what a budget and the
         # per-model table want; a card that says "$X spent" has to include the
@@ -2269,42 +2313,14 @@ class CostTracker:
         # the rest, at the context tier the request was billed in. Flat list
         # pricing (``savings_usd``) ignores both. Reported separately so budget
         # enforcement keeps its monotonic list-priced basis; the dashboard's
-        # cost card prefers this one.
-        cache_aware_savings_usd = self._folded_cache_aware_savings_usd
-        for key in (
-            set(self._saved_write_5m_by_tier)
-            | set(self._saved_read_by_tier)
-            | set(self._saved_write_1h_by_tier)
-            | set(self._saved_list_by_tier)
-        ):
-            model, long_context = key
-            prices = self._get_cache_prices(model, long_context=long_context, for_billing=False)
-            if not prices:
-                continue
-            cr_price, cw5_price, cw1h_price, uncached_price = prices
-            cache_aware_savings_usd += (
-                self._saved_read_by_tier.get(key, 0.0) * cr_price
-                + self._saved_write_5m_by_tier.get(key, 0.0) * cw5_price
-                + self._saved_write_1h_by_tier.get(key, 0.0) * cw1h_price
-                + self._saved_list_by_tier.get(key, 0.0) * uncached_price
-            )
-
-        # The long card's premium that tier-crossing requests' forwarded
-        # tokens avoided (see `_tier_crossing_by_model`).
-        for model, crossing in self._tier_crossing_by_model.items():
-            long_prices = self._get_cache_prices(model, long_context=True)
-            base_prices = self._get_cache_prices(model)
-            if not long_prices or not base_prices:
-                continue
-            premium = sum(
-                tokens * max(0.0, hi - lo)
-                for tokens, hi, lo in zip(crossing[:4], long_prices, base_prices, strict=True)
-            )
-            long_out = self._get_output_price(model, long_context=True)
-            base_out = self._get_output_price(model)
-            if long_out and base_out:
-                premium += crossing[4] * max(0.0, long_out - base_out)
-            cache_aware_savings_usd += premium
+        # cost card prefers this one. Booked per request at record time (see
+        # ``_cache_aware_savings_usd_by_model``), plus the tier-crossing
+        # premium booked the same way.
+        cache_aware_savings_usd = (
+            self._folded_cache_aware_savings_usd
+            + sum(self._cache_aware_savings_usd_by_model.values())
+            + self._tier_crossing_premium_usd
+        )
 
         # Tool-schema deferral, priced CACHE-AWARE rather than flat at list:
         # had the schemas shipped they would have been part of the same prefix
@@ -2316,32 +2332,15 @@ class CostTracker:
         # entirely a cache read rather than a pro-rata slice that would hand
         # them a write premium they never paid. Expiry cycles still come from
         # real traffic (an expired window is a write-heavy request) instead of
-        # being modelled.
-        # Rates come from _get_cache_prices (LiteLLM per-model catalog, with
-        # writes split 5m/1h, and the list rate when a provider publishes no
-        # cache pricing) — the same
-        # provider-agnostic source the real cost math uses, never a hardcoded
-        # multiplier. Reported as its OWN key rather than widening
+        # being modelled. The bucket shares are priced at booking time with
+        # the request's selected rates (``_tool_savings_usd_by_model``), the
+        # same record-time treatment as compression savings.
+        # Reported as its OWN key rather than widening
         # ``savings_usd``: that figure feeds budget enforcement, and the
         # session summary widens the cost card from this key instead.
-        tool_savings_usd = self._folded_tool_savings_usd
-        tool_models = (
-            set(self._tool_saved_read_by_model)
-            | set(self._tool_saved_write_5m_by_model)
-            | set(self._tool_saved_write_1h_by_model)
-            | set(self._tool_saved_list_by_model)
+        tool_savings_usd = self._folded_tool_savings_usd + sum(
+            self._tool_savings_usd_by_model.values()
         )
-        for model in tool_models:
-            prices = self._get_cache_prices(model, for_billing=False)
-            if not prices:
-                continue
-            cr_price, cw5_price, cw1h_price, uncached_price = prices
-            tool_savings_usd += (
-                self._tool_saved_read_by_model.get(model, 0.0) * cr_price
-                + self._tool_saved_write_5m_by_model.get(model, 0.0) * cw5_price
-                + self._tool_saved_write_1h_by_model.get(model, 0.0) * cw1h_price
-                + self._tool_saved_list_by_model.get(model, 0.0) * uncached_price
-            )
 
         return {
             # Sum of the per-model rows above, so the payload reconciles with

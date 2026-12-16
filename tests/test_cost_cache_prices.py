@@ -17,6 +17,7 @@ import pytest
 from headroom.log_safety import WarnOnce
 from headroom.pricing.counterfactual import resolve_rates
 from headroom.proxy.cost import CostTracker
+from headroom.proxy.persistent_metrics import MAX_TRACKED_MODELS
 
 
 @pytest.fixture(autouse=True)
@@ -436,3 +437,79 @@ def test_pricing_error_never_logs_its_text_at_any_level(monkeypatch: pytest.Monk
     rendered = [formatter.format(r) for r in capture.records if r.levelno >= logging.DEBUG]
     assert any("Failed to get pricing for model 'gpt-4o'" in line for line in rendered)
     assert all("sk-canary" not in line for line in rendered), rendered
+
+
+class TestSavingsRecordTimeBooking:
+    """Compression savings keep each request's selected rate (#3825).
+
+    stats() used to price accumulated saved tokens at read time through
+    the stored fixed price, which every request overwrites: two requests
+    at $100/M then $10/M reported $2 of savings instead of $11 (reversed,
+    $20), and a model literally named ``other`` reported $0. Savings
+    dollars are now booked per request at record time, at that request's
+    selected rates.
+    """
+
+    @staticmethod
+    def _record(tracker: CostTracker, model: str, rate: float) -> None:
+        tracker.record_tokens(
+            model,
+            100000,
+            100000,
+            uncached_tokens=100000,
+            pricing=(rate, 200),
+            pricing_override=True,
+        )
+
+    @pytest.mark.parametrize("rates", [(100, 10), (10, 100)])
+    def test_savings_keep_each_requests_rate(
+        self, monkeypatch: pytest.MonkeyPatch, rates: tuple[float, float]
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        for rate in rates:
+            self._record(tracker, "private-chat", rate)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)
+
+    @pytest.mark.parametrize("rates", [(100, 10), (10, 100)])
+    def test_savings_keep_each_requests_rate_when_folded(
+        self, monkeypatch: pytest.MonkeyPatch, rates: tuple[float, float]
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        for i in range(MAX_TRACKED_MODELS):
+            tracker.record_tokens(f"model-{i}", 0, 0)
+        for rate in rates:
+            self._record(tracker, "private-chat", rate)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)
+
+    def test_literal_other_books_savings_at_its_selected_rate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        self._record(tracker, "other", 100)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(10.0)
+        assert stats["savings_usd"] == pytest.approx(10.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(10.0)
+
+    def test_literal_other_then_folded_request_accumulates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_litellm(monkeypatch, {})
+        tracker = CostTracker()
+        self._record(tracker, "other", 100)
+        for i in range(MAX_TRACKED_MODELS):
+            tracker.record_tokens(f"model-{i}", 0, 0)
+        self._record(tracker, "private-chat", 10)
+        stats = tracker.stats()
+        assert stats["total_cost_usd"] == pytest.approx(11.0)
+        assert stats["savings_usd"] == pytest.approx(11.0)
+        assert stats["cache_aware_savings_usd"] == pytest.approx(11.0)
