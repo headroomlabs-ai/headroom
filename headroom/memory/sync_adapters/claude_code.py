@@ -98,8 +98,10 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     marker = memory_dir / PROJECT_IDENTITY_FILE
     try:
         raw: bytes | None = marker.read_bytes()
-    except OSError:
+    except FileNotFoundError:
         raw = None
+    except OSError as exc:
+        return f"cannot read the owner record {marker} ({exc.strerror or exc})"
     if raw is not None:
         # The record is only ever published whole (see acquire_claude_project) and ends with a
         # newline; anything else was not written by it. Only that newline is dropped: a path may
@@ -130,9 +132,9 @@ def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | 
     ``os.link``, which fails when the record already exists: of two checkouts
     claiming an empty folder at once only one wins, and an interrupted claim
     leaves no partial record behind. The check runs again after the attempt,
-    so the loser sees the winner's record and must not write. On a volume
-    without hard links nothing is published; the folder is then written only
-    when Claude Code's own sessions already name this project as its owner.
+    so the loser sees the winner's record and must not write. Every automatic
+    write needs that durable record: on a volume without hard links nothing
+    can be published, so the folder is skipped.
     """
     conflict = claude_project_conflict(project_path, memory_dir)
     if conflict:
@@ -149,8 +151,7 @@ def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | 
             except FileExistsError:
                 pass
             except OSError as exc:
-                if not _session_project_paths(memory_dir.parent):
-                    return f"cannot record ownership of {memory_dir} on this volume ({exc.strerror or exc})"
+                return f"cannot record ownership of {memory_dir} on this volume ({exc.strerror or exc})"
         finally:
             tmp.unlink(missing_ok=True)
     return claude_project_conflict(project_path, memory_dir)

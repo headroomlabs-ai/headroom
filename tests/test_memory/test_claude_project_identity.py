@@ -283,22 +283,29 @@ class TestReadRacesAndVolumes:
         assert rival_wrote == [True]
         assert await store.get_user_memories("u") == []
 
-    def test_without_hard_links_an_unowned_folder_is_not_claimed(
+    def test_without_hard_links_nothing_is_written_even_after_session_turnover(
         self, tmp_path, siblings, monkeypatch
     ):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         dash, underscore = siblings
-        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
 
         def no_links(src, dst):
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
         monkeypatch.setattr(claude_code.os, "link", no_links)
-        assert acquire_claude_project(underscore, memory_dir) is not None
-        assert sorted(p.name for p in memory_dir.iterdir()) == []
-        # Claude Code's own session already names the owner: that project may write, the sibling may not.
-        _session(memory_dir.parent, dash)
-        assert acquire_claude_project(dash, memory_dir) is None
-        assert acquire_claude_project(underscore, memory_dir) is not None
+        _session(project_dir, dash)
+        store = FakeBackend()
+        store.add_memory("my-app release note", user_id="u")
+        assert (
+            asyncio.run(sync_export(store, ClaudeCodeAdapter(memory_dir, project_path=dash), "u"))
+            == 0
+        )
+        writer = ClaudeCodeMemoryWriter(project_path=dash)
+        assert writer.export(_entries("my-app"), dry_run=False).files_written == []
+        assert writer.export_topics(_entries("my-app"), dry_run=False) == {}
+        assert not memory_dir.exists() or not list(memory_dir.iterdir())
 
     def test_interrupted_claim_leaves_no_record_and_a_retry_succeeds(self, tmp_path, siblings):
         dash, underscore = siblings
@@ -330,3 +337,27 @@ class TestReadRacesAndVolumes:
         assert acquire_claude_project(spaced, memory_dir) is None
         assert claude_project_conflict(spaced, memory_dir) is None
         assert claude_project_conflict(tmp_path / "proj", memory_dir) is not None
+
+    def test_unreadable_record_is_a_conflict(self, tmp_path, siblings, monkeypatch):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        assert acquire_claude_project(dash, memory_dir) is None
+        _note(memory_dir, "release", "my-app release note")
+        _session(memory_dir.parent, underscore)
+        marker = memory_dir / PROJECT_IDENTITY_FILE
+        real_read_bytes = Path.read_bytes
+
+        def unreadable(self):
+            if self == marker:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable)
+        assert "cannot read the owner record" in (
+            claude_project_conflict(underscore, memory_dir) or ""
+        )
+        store = FakeBackend()
+        store.add_memory("my_app note", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert asyncio.run(sync_import(store, adapter, "u")) == 0
+        assert asyncio.run(sync_export(store, adapter, "u")) == 0
