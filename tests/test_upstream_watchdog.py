@@ -525,7 +525,7 @@ def test_hung_upstream_returns_504_in_the_anthropic_error_shape(monkeypatch):
     assert proxy._upstream_generation.number == 1
 
 
-def test_readyz_is_not_ready_within_its_bound_while_upstream_hangs(monkeypatch):
+def test_readyz_answers_within_its_bound_while_upstream_hangs(monkeypatch):
     monkeypatch.delenv("HEADROOM_SKIP_UPSTREAM_CHECK", raising=False)
     monkeypatch.setattr(server_module, "READYZ_UPSTREAM_CHECK_DEADLINE_SECONDS", 0.5)
     app = create_app(
@@ -556,8 +556,9 @@ def test_readyz_is_not_ready_within_its_bound_while_upstream_hangs(monkeypatch):
 
     assert len(results) == 2
     for status, elapsed, data in results:
-        assert status == 503
+        # A hung upstream degrades the upstream check; it does not gate readiness.
+        assert status == 200
         assert elapsed < 3.0
-        assert data["ready"] is False
-        assert data["checks"]["upstream"]["ready"] is False
+        assert data["ready"] is True
+        assert data["checks"]["upstream"]["status"] == "degraded"
         assert "did not finish" in data["checks"]["upstream"]["error"]
