@@ -11845,6 +11845,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.gateway_native import native_count, view_count, view_recent, view_shape
         from headroom.proxy.gateway_responses import build_view as build_responses_view
         from headroom.proxy.gateway_responses import is_responses_body
+        from headroom.proxy.gateway_responses import lift_additional_tools as lift_responses_tools
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
         from headroom.proxy.gateway_turn import provider_for_body
         from headroom.proxy.helpers import RequestBodyTooLarge, _read_request_json
@@ -11918,6 +11919,7 @@ class OpenAIHandlerMixin:
         # Gemini `contents` and Bedrock Converse get the same kind of view;
         # see `gateway_native`.
         if is_responses_body(body):
+            lift_responses_tools(body)
             body["messages"] = build_responses_view(body).messages
             mark_responses_view(body)
         elif isinstance(body, dict):

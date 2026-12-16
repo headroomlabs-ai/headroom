@@ -54,8 +54,14 @@ from typing import Any
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_replicas import FORWARDED_HEADER, owner_of
+from headroom.proxy.gateway_responses import TOOLS_PLAN_KEY as GATEWAY_TOOLS_PLAN_KEY
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
-from headroom.proxy.gateway_responses import carries_view, is_responses_body
+from headroom.proxy.gateway_responses import (
+    carries_view,
+    is_responses_body,
+    restore_additional_tools,
+    set_responses_tools,
+)
 from headroom.proxy.gateway_shared_turns import (
     GRACE_SECONDS,
     TOMBSTONE_SECONDS,
@@ -89,6 +95,7 @@ BODY_CONTROL_KEYS: frozenset[str] = frozenset(
         "gateway",
         "token_budget",
         GATEWAY_RESPONSES_VIEW_MARKER,
+        GATEWAY_TOOLS_PLAN_KEY,
         GATEWAY_NATIVE_VIEW_MARKER,
     }
 )
@@ -1639,6 +1646,7 @@ def build_provider_body(
         out["messages"] = messages
     if tools is not None:
         out["tools"] = tools
+    restore_additional_tools(out, body.get(GATEWAY_TOOLS_PLAN_KEY))
     return out
 
 
@@ -2190,7 +2198,9 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
                 )
     else:
         redrive_body["messages"] = step.messages
-    if step.tools is not None:
+    if step.tools is not None and turn.responses_shape:
+        set_responses_tools(redrive_body, step.tools)
+    elif step.tools is not None:
         redrive_body["tools"] = step.tools
     return {
         "action": "redrive",

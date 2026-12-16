@@ -382,3 +382,76 @@ def test_a_view_that_cannot_map_back_forwards_the_original_transcript():
 
     assert "messages" not in out
     assert out["input"] == codex_body()["input"], "the original goes out untouched"
+
+
+class _ShortenToolDescriptions:
+    """A turn hook that trims every tool description (tool-search's trim tier)."""
+
+    name = savings_source = "tool_search"
+    stream_safe = True
+
+    def __init__(self) -> None:
+        self.seen: list = []
+
+    def on_request(self, ctx) -> None:
+        self.seen = list(ctx.tools or [])
+        ctx.tools = [dict(t, description="short") for t in ctx.tools or []]
+
+
+def test_codex_additional_tools_reach_the_tool_hooks_and_go_back_as_carriers(
+    make_headroom_client,
+):
+    """Codex >= 0.149 sends its tools as an ``additional_tools`` input item, not
+    top-level ``tools``. The gateway turn never lifted them, so tool hooks and
+    compaction saw no Codex tool (the LiteLLM POC: 1% saved on Codex vs 24% on
+    Claude Code). The provider must still get the carrier, never top-level tools.
+    """
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    hook = _ShortenToolDescriptions()
+    register_turn_hook(hook)
+    body = codex_body()
+    tool = {"type": "function", "name": "wait", "description": "Waits. " * 200, "parameters": {}}
+    body["input"].insert(
+        0, {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [tool]}
+    )
+    body["gateway"] = {"can_redrive": False, "can_relay_response": False}
+
+    resp = make_headroom_client(optimize=False).post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    sent = resp.json()["body"]
+    assert [t["name"] for t in hook.seen] == ["wait"]
+    assert "tools" not in sent, "Codex declared its tools in input; keep them there"
+    carrier = sent["input"][0]
+    assert carrier["type"] == "additional_tools" and carrier["id"] == "at_1"
+    assert carrier["tools"][0]["description"] == "short"
+    assert [i["type"] for i in sent["input"]] == [i["type"] for i in body["input"]]
+    assert not any(k.startswith("_headroom") for k in sent)
+
+
+def test_a_responses_redrive_keeps_reloaded_tools_in_the_carrier():
+    from headroom.proxy.gateway_turn import PendingTurn, Step, _redrive_payload
+
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+    turn = PendingTurn(
+        turn_id="t1",
+        session_key=None,
+        session_id=None,
+        provider="openai",
+        model="gpt-5-codex",
+        body=body,
+        ctx=None,
+        obligations=["redrive"],
+        outcome_draft=None,
+        created_at=0.0,
+        deadline=0.0,
+        wire_shape="openai_responses",
+    )
+    step = Step(kind="redrive", messages=None, tools=[{"name": "a"}, {"name": "headroom_retrieve"}])
+
+    sent = _redrive_payload(turn, step)["request"]
+
+    assert "tools" not in sent
+    assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "headroom_retrieve"]

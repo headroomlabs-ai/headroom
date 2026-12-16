@@ -145,6 +145,57 @@ def carries_view(body: Any) -> bool:
     return isinstance(body, dict) and body.get(VIEW_MARKER) is True
 
 
+#: Where :func:`lift_additional_tools` keeps the plan that puts Codex's tool
+#: carriers back. A Headroom control key: stripped before a provider sees it.
+TOOLS_PLAN_KEY = "_headroom_additional_tools_plan"
+
+
+def lift_additional_tools(body: dict[str, Any]) -> int:
+    """Move Codex's ``additional_tools`` input items into top-level ``tools``.
+
+    Codex >= 0.149 sends its tool definitions as ``input`` items (25 KB, about
+    40% of a Codex request) and no top-level ``tools``. Every tools consumer on
+    the gateway turn -- schema compaction, the tool-search hooks, tools token
+    accounting -- reads ``tools``, so on this path none of them saw a Codex
+    tool. The proxy path has lifted them since #3185; this is the same lift.
+    The carriers hold no text slot, so the view is the same either way.
+    :func:`restore_additional_tools` puts them back before the body leaves.
+    Returns the number of definitions lifted.
+    """
+    from headroom.proxy.handlers.openai import _lift_codex_additional_tools
+
+    plan: list[dict[str, Any]] = []
+    lifted = _lift_codex_additional_tools(body, restore_plan=plan)
+    if lifted:
+        body[TOOLS_PLAN_KEY] = plan
+    return lifted
+
+
+def restore_additional_tools(out: dict[str, Any], plan: Any) -> None:
+    """Write top-level ``tools`` back into the carriers *plan* recorded.
+
+    The provider must get the shape Codex sent: a stateful Codex session that
+    gets its tools as a request parameter instead of transcript items loses
+    them after the first turn (#3186).
+    """
+    from headroom.proxy.handlers.openai import _restore_codex_additional_tools
+
+    if isinstance(plan, list) and plan:
+        _restore_codex_additional_tools(out, plan)
+
+
+def set_responses_tools(body: dict[str, Any], tools: Any) -> None:
+    """Set *tools* on a Responses provider body, inside its carriers when
+    the client sent them that way (a re-drive's reloaded tools)."""
+    plan: list[dict[str, Any]] = []
+    if not body.get("tools"):
+        from headroom.proxy.handlers.openai import _lift_codex_additional_tools
+
+        _lift_codex_additional_tools(body, restore_plan=plan)
+    body["tools"] = tools
+    restore_additional_tools(body, plan)
+
+
 def _part_text(part: Any) -> str | None:
     if not isinstance(part, dict):
         return None
