@@ -359,6 +359,20 @@ def test_retrieval_refresh_discards_invalid_timeout(tmp_path: Path) -> None:
     assert "timeout" not in json.loads(path.read_text())["mcp"]["headroom"]
 
 
+@pytest.mark.parametrize("port", [8787, 9999])
+def test_retrieval_refresh_keeps_disabled_state(tmp_path: Path, port: int) -> None:
+    from headroom.cli.wrap import _setup_headroom_mcp
+
+    registrar = _registrar(tmp_path)
+    _setup_headroom_mcp(registrar, 8787, force=True)
+    path = tmp_path / "opencode.json"
+    data = json.loads(path.read_text())
+    data["mcp"]["headroom"]["enabled"] = False
+    _write_json(path, data)
+    _setup_headroom_mcp(registrar, port, force=True)
+    assert json.loads(path.read_text())["mcp"]["headroom"]["enabled"] is False
+
+
 def test_unregister_removes_mcp_key_when_empty(tmp_path: Path) -> None:
     """unregister_server removes the top-level 'mcp' key when it becomes empty."""
     registrar = _registrar(tmp_path)

@@ -239,7 +239,10 @@ class OpencodeRegistrar(MCPRegistrar):
                     if key == "timeout" and not _valid_timeout(existing.extra[key]):
                         continue
                     extra.setdefault(key, existing.extra[key])
-        return replace(spec, extra=extra)
+        enabled = spec.enabled
+        if existing is not None and not existing.enabled:
+            enabled = False
+        return replace(spec, extra=extra, enabled=enabled)
 
     def unregister_server(self, server_name: str) -> bool:
         data = _read_json(self._config_path)
