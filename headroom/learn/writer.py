@@ -133,26 +133,17 @@ def _body_lines(body: str, annotated: bool) -> list[str]:
     return [*lines, closed]
 
 
-def _render_without(source: str, row: int, kind: str) -> str | None:
-    """HTML of *source* without its top-level *kind* block on line *row*; None if absent.
-
-    Link references resolve over the whole *source*, the dropped block included.
-    """
-    env: dict[str, object] = {}
-    tokens = _MARKDOWN.parse(source, env)
-    index = next(
-        (
-            i
-            for i, t in enumerate(tokens)
-            if t.type == kind and t.level == 0 and t.map is not None and t.map[0] == row
-        ),
-        None,
-    )
-    if index is None:
-        return None
-    del tokens[index : index + (3 if kind == "heading_open" else 1)]  # open, inline, close
-    html: str = _MARKDOWN.renderer.render(tokens, _MARKDOWN.options, env)
+def _render_body(body: str, annotated: bool) -> str:
+    """HTML of *body* written under a heading, as ``_build_section`` writes it."""
+    html: str = _MARKDOWN.render("\n".join(["### x", *_body_lines(body, annotated), ""]))
     return html
+
+
+def _defines_reference(body: str) -> bool:
+    """True if *body* holds a link reference definition (fenced code aside)."""
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(sanitize_block_text(body) + "\n", env)
+    return bool(env.get("references"))
 
 
 def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
@@ -160,33 +151,25 @@ def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
 
     The joined body must render, below the heading and the savings line when
     ``annotated``, as *first* below them followed by *second* below a heading of its
-    own, both in one document (link reference definitions reach across headings):
-    no list, paragraph or HTML block runs from one into the other. *first* has its
-    open code fence closed. When a blank line alone is not enough (two lists would
+    own: no list, paragraph or HTML block runs from one into the other. *first* has
+    its open code fence closed. When a blank line alone is not enough (two lists would
     become one, an ordered list would renumber), an empty HTML block goes between
     them. Returns None when neither keeps both bodies as they are (raw HTML such as
     ``<pre>`` left open): they then stay apart.
+
+    A body that defines a link reference is never joined: the first definition of a
+    label wins across the whole file, and the merged section's new place in the
+    savings order could change which one that is for links in other sections.
     """
-    above = "\n".join(["### x", *_body_lines(first, annotated), "", ""])
-    expected = _render_without(
-        above + "\n".join(["### x", *_body_lines(second, False), ""]),
-        len(_LINE.findall(above)),
-        "heading_open",
-    )
-    if expected is None:  # the first body swallows the next heading
+    if _defines_reference(first) or _defines_reference(second):
         return None
+    above = _render_body(first, annotated)
+    below = _render_body(second, False)[len(_MARKDOWN.render("### x\n")) :]
     safe = sanitize_block_text(first)
     closing = _close_open_fence(safe, _after_paragraph(safe, annotated))[len(safe) :]
-    for separator in (None, _BODY_SEPARATOR):
-        gap = "\n\n" if separator is None else f"\n\n{separator}\n\n"
+    for gap, between in (("\n\n", ""), (f"\n\n{_BODY_SEPARATOR}\n\n", f"{_BODY_SEPARATOR}\n")):
         joined = f"{first}{closing}{gap}{second}"
-        source = "\n".join(["### x", *_body_lines(joined, annotated), ""])
-        if separator is None:
-            rendered: str | None = _MARKDOWN.render(source)
-        else:
-            # the separator sits where the second heading did
-            rendered = _render_without(source, len(_LINE.findall(above)), "html_block")
-        if rendered == expected:
+        if _render_body(joined, annotated) == above + between + below:
             return joined
     return None
 

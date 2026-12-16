@@ -405,8 +405,8 @@ class TestClaudeCodeWriter:
         assert '<a href="docs/recovery.md">the runbook</a>' in html
         assert '<ol start="2">' in html and '<ol start="7">' in html
 
-    def test_a_link_defined_by_the_other_rule_keeps_one_heading(self, tmp_path):
-        """Reference definitions are document-wide, so they do not keep merged rules apart."""
+    def test_a_link_defined_by_the_other_rule_keeps_both_links_resolved(self, tmp_path):
+        """A rule that defines a link reference is never merged; its link still resolves."""
         content = self._write_parsed(
             _project(tmp_path),
             "",
@@ -419,9 +419,28 @@ class TestClaudeCodeWriter:
             ],
         )
 
-        assert content.count("### Recovery\n") == 1
+        assert content.count("### Recovery\n") == 2
         html = MarkdownIt("commonmark").render(content)
         assert '<a href="docs/recovery.md">the runbook</a>' in html
+
+    def test_a_merge_does_not_redirect_another_sections_link(self, tmp_path):
+        """Merged savings reorder sections; the first definition of a label must not change."""
+
+        def rule(section: str, content: str, tokens: int) -> dict:
+            return {"section": section, "content": content, "estimated_tokens_saved": tokens}
+
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                rule("Deployment", "Deploy using [runbook]\n\n[runbook]: docs/deploy.md", 100),
+                rule("Recovery", "Review [runbook] before restoring", 60),
+                rule("Recovery", "Verify replication\n\n[runbook]: docs/recovery.md", 60),
+            ],
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert 'Deploy using <a href="docs/deploy.md">runbook</a>' in html
 
     def test_an_escaped_comment_does_not_split_a_merged_heading(self, tmp_path):
         """The writer escapes comment delimiters, so an open comment hides nothing."""
