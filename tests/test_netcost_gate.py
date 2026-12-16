@@ -506,6 +506,26 @@ class TestNetCostBatchReclaim:
             assert "router:netcost_batch_admit" not in result.transforms_applied
             assert "router:netcost_frozen_unlock" not in result.transforms_applied
 
+    def test_admitted_cache_hit_publishes_original(self, router, tokenizer, monkeypatch, tmp_path):
+        # A long suffix blocks the first request, but its compression is cached.
+        # A shorter suffix then admits the cached edit, which must write the
+        # file its hint names.
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        tool = output()
+        router.config.file_retrieval = FileRetrieval(tmp_path, tmp_path)
+        blocked = _messages(tool, suffix_filler_words=40000)
+        result = router.apply([dict(m) for m in blocked], tokenizer, frozen_message_count=2)
+        assert result.messages[1]["content"] == tool
+        assert not list(tmp_path.iterdir())
+        admitted = _messages(tool, suffix_filler_words=5)
+        result = router.apply([dict(m) for m in admitted], tokenizer, frozen_message_count=2)
+        match = re.search(r"Read full output: (.*?\.json)", result.messages[1]["content"])
+        assert match and Path(match[1]).read_text() == tool
+
     def test_no_prior_admit_keeps_block(self, router, tokenizer, monkeypatch):
         # Neither candidate beats its own S (both modest shaves under a huge
         # suffix), so the floor is never opened and no slot rides free. Guards
