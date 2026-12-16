@@ -7824,6 +7824,14 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[i] = "passthrough:netcost_blocked"
                     else:
+                        if files is not None and message.get("role") == "tool":
+                            source = originals[i].get("content")
+                            if isinstance(source, str):
+                                published = files.render(source, cached[0])
+                                if published == source:
+                                    result_slots[i] = message
+                                    continue
+                                cached_compressed = published
                         result_slots[i] = {**message, "content": cached_compressed}
                         transforms_applied.append(f"router:{cached_strategy}:{cached_ratio:.2f}")
                         compressed_details.append(f"{cached_strategy}:{cached_ratio:.2f}")
