@@ -429,7 +429,7 @@ headroom proxy --learn --min-evidence 3
 | `HEADROOM_BUDGET` | Daily budget limit in USD | -- |
 | `HEADROOM_TELEMETRY` | Set to `on` for **local-only** usage stats (powers your own `/stats` and dashboard; nothing is sent externally) | `off` |
 | `HEADROOM_STATELESS` | Set to `true` to disable filesystem writes | `false` |
-| `HEADROOM_MODEL_LIMITS` | Custom model config (JSON string or file path) | -- |
+| `HEADROOM_MODEL_LIMITS` | Custom model config (JSON string or file path), including local tokenizer files (see [Local tokenizer files](#local-tokenizer-files-for-self-hosted-models)) | -- |
 | `HEADROOM_LOSSLESS_COMPACTION` | Set to `0` to disable the byte-reversible lossless folds (grep heading, log run-collapse, diff/config folds) while leaving the rest of the compression pipeline active. Read per request, so the proxy's `/admin/runtime-env` hot-sync applies without a restart. | `1` |
 | `HEADROOM_BASE_URL` | Base URL of the Headroom proxy (TypeScript SDK) | `http://localhost:8787` |
 | `HEADROOM_API_KEY` | Optional API key for authenticated Headroom endpoints (TypeScript SDK) | -- |
@@ -589,6 +589,43 @@ and is not needed.
 To stay on the previously-cached bytes instead, set `HEADROOM_HF_PIN=off` on that host: it
 moves both the download and the cache lookup back to `main`, which is the deliberate escape
 hatch for running an unpinned snapshot.
+
+### Local tokenizer files for self-hosted models
+
+If you serve open models under your own names (`prima/qwen3-coder`, deployment aliases),
+Headroom cannot tell which vocabulary they use and counts them with a fallback, so the
+savings it reports (original minus compressed tokens) are off. Point it at the tokenizer
+your serving engine already loads. Add a top-level `tokenizers` object to
+`HEADROOM_MODEL_LIMITS` or `models.json`:
+
+```json
+{
+  "tokenizers": {
+    "prima/qwen3-coder": "/models/qwen3-coder",
+    "llama-4-": "/models/llama4/tokenizer.json"
+  }
+}
+```
+
+- A key is a model name (case-insensitive) or a prefix; an exact name wins, then the longest
+  matching prefix.
+- A value is a `tokenizer.json` file or a model directory. A directory is loaded from disk with
+  its `tokenizer_config.json`, so its chat template counts toward message tokens.
+- Files are read once per process (again after `TokenizerRegistry.clear_cache()`), never fetched:
+  this works with `HEADROOM_OFFLINE=1`. Repository code is never run.
+- A missing or unreadable file logs one warning and the model keeps its built-in tokenizer.
+- Paths come only from this configuration. A request's `model` only chooses among the entries
+  you configured, so a client cannot make Headroom read another file.
+- A configured tokenizer wins over the built-in mapping and over `openai.encodings`.
+
+With NVIDIA Dynamo (or vLLM, SGLang), use the same model directory the frontend serves, so
+Headroom counts with the exact tokenizer your engine bills on:
+
+```bash
+# Dynamo serves /models/Qwen3-Coder-30B-A3B-Instruct as "prima/qwen3-coder"
+export HEADROOM_MODEL_LIMITS='{"tokenizers": {"prima/qwen3-coder": "/models/Qwen3-Coder-30B-A3B-Instruct"}}'
+headroom proxy
+```
 
 ### Cold-prefix hook & reasoning compaction
 
