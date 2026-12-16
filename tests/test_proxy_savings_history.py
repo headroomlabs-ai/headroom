@@ -19,6 +19,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 import headroom.proxy.savings_tracker as savings_tracker_module
+from headroom.proxy.persistent_metrics import MAX_TRACKED_MODELS, OTHER_MODEL
 from headroom.proxy.savings_tracker import HEADROOM_SAVINGS_PATH_ENV_VAR, SavingsTracker
 from headroom.proxy.server import ProxyConfig, create_app
 
@@ -1333,9 +1334,10 @@ def test_rollup_after_trim_within_one_day_keeps_the_whole_day(tmp_path):
         assert [b["tokens_saved"] for b in series["hourly"]] == [500, 20, 20]
 
 
-def test_legacy_history_at_the_cap_is_not_diffed_from_zero(tmp_path):
-    # Written before trimming kept a baseline. The first checkpoint's 4,500
-    # includes 4,000 saved by requests that were trimmed away.
+def test_truncated_legacy_history_is_not_diffed_from_zero(tmp_path):
+    # Written before trimming kept a baseline. Five requests but three
+    # checkpoints: the first checkpoint's 4,500 includes 4,000 saved by
+    # requests that were trimmed away.
     path = tmp_path / "proxy_savings.json"
     checkpoints = [("2026-12-03T12:00:00Z", 4500), ("2026-12-04T12:00:00Z", 4520)]
     checkpoints.append(("2026-12-05T12:00:00Z", 4540))
@@ -1361,6 +1363,113 @@ def test_legacy_history_at_the_cap_is_not_diffed_from_zero(tmp_path):
         ("2026-12-04", 20),
         ("2026-12-05", 20),
     ]
+
+
+@pytest.mark.parametrize("cap", [3, 2])
+def test_complete_legacy_history_keeps_its_first_request(tmp_path, cap):
+    # Three same-day requests, saved by a version without a trim baseline.
+    path = tmp_path / "proxy_savings.json"
+    writer = SavingsTracker(path=str(path), max_history_points=3, max_history_age_days=0)
+    start = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    for hour, saved in enumerate([500, 20, 20]):
+        writer.record_request(
+            model="m",
+            input_tokens=8000,
+            tokens_saved=saved,
+            timestamp=start + timedelta(hours=hour),
+        )
+    writer.flush()
+    state = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("history_baseline", "history_carry"):
+        state.pop(key, None)
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    # As many requests as checkpoints: nothing was trimmed, so the first one
+    # counts in full, also once a lower cap or the next request trims it.
+    tracker = SavingsTracker(path=str(path), max_history_points=cap, max_history_age_days=0)
+    assert [day["tokens_saved"] for day in tracker.history_response()["series"]["daily"]] == [540]
+    tracker.record_request(
+        model="m", input_tokens=8000, tokens_saved=20, timestamp=start + timedelta(hours=3)
+    )
+    tracker.flush()
+
+    for current in (tracker, SavingsTracker(path=str(path), max_history_points=cap)):
+        (day,) = current.history_response()["series"]["daily"]
+        assert day["tokens_saved"] == 560
+        assert day["by_model"]["m"]["tokens_saved"] == 560
+
+
+def test_carried_agent_and_model_names_are_capped(tmp_path):
+    path = tmp_path / "proxy_savings.json"
+    tracker = SavingsTracker(path=str(path), max_history_points=3, max_history_age_days=0)
+    start = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    requests = MAX_TRACKED_MODELS + 103
+    for second in range(requests):
+        tracker.record_request(
+            model=f"model-{second}",
+            agent=f"agent-{second}",
+            input_tokens=10,
+            tokens_saved=1,
+            timestamp=start + timedelta(seconds=second),
+        )
+    tracker.flush()
+
+    # Three checkpoints are kept; the other requests live in the carry.
+    carried_requests = requests - 3
+    for current in (tracker, SavingsTracker(path=str(path), max_history_points=3)):
+        for carried in current.snapshot()["history_carry"].values():
+            for names in (carried["by_agent"], carried["by_model"]):
+                assert len(names) == MAX_TRACKED_MODELS + 1
+                overflow = names[OTHER_MODEL]["tokens_saved"]
+                assert overflow == carried_requests - MAX_TRACKED_MODELS
+                assert sum(share["tokens_saved"] for share in names.values()) == carried_requests
+        for series in ("hourly", "daily", "weekly", "monthly"):
+            (bucket,) = current.history_response()["series"][series]
+            assert bucket["tokens_saved"] == requests
+            for names in (bucket["by_agent"], bucket["by_model"]):
+                assert len(names) == MAX_TRACKED_MODELS + 1
+                assert sum(share["tokens_saved"] for share in names.values()) == requests
+
+
+@pytest.mark.parametrize("dimension", ["by_agent", "by_model"])
+def test_oversized_history_carry_is_capped_on_load(tmp_path, dimension):
+    # A carry with more names than the cap, e.g. written before the cap applied.
+    path = tmp_path / "proxy_savings.json"
+    names = MAX_TRACKED_MODELS + 50
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "lifetime": {"requests": names + 1, "tokens_saved": 2 * names + 1},
+                "history": [
+                    {"timestamp": "2026-12-05T12:00:00Z", "total_tokens_saved": 2 * names + 1}
+                ],
+                "history_baseline": {
+                    "timestamp": "2026-12-05T11:00:00Z",
+                    "total_tokens_saved": 2 * names,
+                },
+                "history_carry": {
+                    "month": {
+                        "timestamp": "2026-12-01T00:00:00Z",
+                        "tokens_saved": 2 * names,
+                        "cache_read_tokens_delta": names,
+                        dimension: {
+                            f"name-{i}": {"tokens_saved": 2, "cache_read_tokens_delta": 1}
+                            for i in range(names)
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    carried = SavingsTracker(path=str(path)).snapshot()["history_carry"]["month"][dimension]
+
+    assert len(carried) == MAX_TRACKED_MODELS + 1
+    assert carried[OTHER_MODEL]["tokens_saved"] == 2 * (names - MAX_TRACKED_MODELS)
+    assert carried[OTHER_MODEL]["cache_read_tokens_delta"] == names - MAX_TRACKED_MODELS
+    assert sum(share["tokens_saved"] for share in carried.values()) == 2 * names
 
 
 def test_malformed_history_carry_is_dropped_on_load(tmp_path):

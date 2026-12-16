@@ -361,6 +361,17 @@ def _coerce_rollup_numbers(target: dict[str, Any], raw: Mapping[str, Any]) -> di
     return target
 
 
+def _merge_rollup_breakdown(target: dict[str, Any], share: dict[str, Any]) -> None:
+    """Add one normalized rollup breakdown into another."""
+    for key, value in share.items():
+        if key == "cache_read_cost_usd_delta" and (value is None or target[key] is None):
+            target[key] = None
+        elif isinstance(value, float):
+            target[key] = round(target[key] + value, 6)
+        else:
+            target[key] += value
+
+
 def _normalize_rollup_bucket(raw: Any) -> dict[str, Any] | None:
     """Rebuild a persisted rollup bucket in the shape ``_build_rollup`` makes."""
     if not isinstance(raw, dict):
@@ -371,12 +382,19 @@ def _normalize_rollup_bucket(raw: Any) -> dict[str, Any] | None:
     bucket = _coerce_rollup_numbers(_empty_rollup_bucket(_to_utc_iso(timestamp)), raw)
     for dimension in ("by_provider", "by_agent", "by_model"):
         shares = raw.get(dimension)
-        if isinstance(shares, dict):
-            bucket[dimension] = {
-                name: _coerce_rollup_numbers(_empty_rollup_breakdown(), share)
-                for name, share in shares.items()
-                if isinstance(name, str) and isinstance(share, dict)
-            }
+        if not isinstance(shares, dict):
+            continue
+        normalized = bucket[dimension]
+        for name, share in shares.items():
+            if not isinstance(name, str) or not isinstance(share, dict):
+                continue
+            # Same cap on agent and model names as ``_build_rollup``; overflow is summed.
+            key = bounded_model_key(name, normalized) if dimension != "by_provider" else name
+            values = _coerce_rollup_numbers(_empty_rollup_breakdown(), share)
+            if key in normalized:
+                _merge_rollup_breakdown(normalized[key], values)
+            else:
+                normalized[key] = values
     return bucket
 
 
@@ -2224,11 +2242,13 @@ class SavingsTracker:
             "history_baseline" not in raw
             and self._max_history_points > 0
             and len(normalized_history) >= self._max_history_points
+            and lifetime_requests != len(normalized_history)
         ):
-            # Written before trimming kept a baseline, and at the point cap, so
-            # it has almost certainly been trimmed: the first checkpoint's totals
-            # include requests that are gone. Diff from that checkpoint instead
-            # of zero; only its own request drops out of the rollups.
+            # Written before trimming kept a baseline, and at the point cap.
+            # Each request adds at most one checkpoint, so with more requests
+            # than checkpoints some may have been trimmed, and the first
+            # checkpoint's totals would include them. Diff from that checkpoint
+            # instead of zero; only its own request drops out of the rollups.
             state["history_baseline"] = normalized_history[0]
         raw_lifetime_metrics = raw.get("lifetime_metrics")
         if isinstance(raw_lifetime_metrics, dict):
@@ -2717,8 +2737,14 @@ class SavingsTracker:
                 # OpenCode both hit anthropic; Codex vs OpenCode both hit
                 # openai), so dashboards need this dimension for honest
                 # per-connector rows.
+                # Agent names can come from the X-Client header and model
+                # names from request bodies, so both get the lifetime map's
+                # cap. Without it a carried bucket (see ``_fold_trimmed_locked``)
+                # would gain a key for every new name and never drop one.
                 agent = _normalize_agent(point.get("agent"))
-                agent_entry = entry["by_agent"].setdefault(agent, _empty_rollup_breakdown())
+                agent_entry = entry["by_agent"].setdefault(
+                    bounded_model_key(agent, entry["by_agent"]), _empty_rollup_breakdown()
+                )
                 _add_cache(
                     agent_entry,
                     delta_cache_read_tokens,
@@ -2736,7 +2762,9 @@ class SavingsTracker:
                     6,
                 )
 
-                mod = entry["by_model"].setdefault(model, _empty_rollup_breakdown())
+                mod = entry["by_model"].setdefault(
+                    bounded_model_key(model, entry["by_model"]), _empty_rollup_breakdown()
+                )
                 _add_cache(
                     mod, delta_cache_read_tokens, delta_cache_savings_usd, delta_cache_read_cost_usd
                 )
