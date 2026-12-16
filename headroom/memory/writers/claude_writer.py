@@ -61,10 +61,21 @@ class ClaudeCodeMemoryWriter(AgentWriter):
         output_path: Path | None = None,
         dry_run: bool = True,
     ) -> ExportResult:
-        """Export to MEMORY.md, skipping a project folder that is not this project's."""
-        if output_path is None and memories and self._shared_folder_conflict(dry_run):
+        """Export to MEMORY.md, skipping a project folder that is not this project's.
+
+        The folder is claimed only once ranking, deduplication and the token
+        budget leave something to write: an export that writes nothing must
+        not record ownership of a folder a sibling may still use.
+        """
+        if output_path is not None or not memories:
+            return super().export(memories, output_path=output_path, dry_run=dry_run)
+        preview = super().export(memories, dry_run=True)
+        if not preview.files_written:
+            preview.dry_run = dry_run
+            return preview
+        if self._shared_folder_conflict(dry_run):
             return ExportResult(dry_run=dry_run)
-        return super().export(memories, output_path=output_path, dry_run=dry_run)
+        return super().export(memories, dry_run=dry_run)
 
     def format_memories(self, memories: list[MemoryEntry]) -> str:
         """Format as Claude Code MEMORY.md section."""
@@ -118,8 +129,6 @@ class ClaudeCodeMemoryWriter(AgentWriter):
             Dict of filename → content for topic files written.
         """
         topic_files: dict[str, str] = {}
-        if memories and self._shared_folder_conflict(dry_run):
-            return topic_files
 
         # Group by category
         grouped: dict[str, list[MemoryEntry]] = defaultdict(list)
@@ -148,11 +157,13 @@ class ClaudeCodeMemoryWriter(AgentWriter):
                 lines.append(f"- {entry.content}")
             lines.append("")
 
-            content = "\n".join(lines)
-            topic_files[filename] = content
+            topic_files[filename] = "\n".join(lines)
 
-            if not dry_run:
-                memory_dir.mkdir(parents=True, exist_ok=True)
+        # Claim the folder only when there is a topic file to write (see export).
+        if not topic_files or self._shared_folder_conflict(dry_run):
+            return {}
+        if not dry_run:
+            memory_dir.mkdir(parents=True, exist_ok=True)
+            for filename, content in topic_files.items():
                 (memory_dir / filename).write_text(content, encoding="utf-8", newline="\n")
-
         return topic_files

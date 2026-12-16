@@ -598,3 +598,30 @@ class TestUnmarkedWriterExports:
             "Headroom wraps its block in <!-- headroom:memory:start -->",
             "my_app builds with tox",
         ]
+
+
+class TestExportThatWritesNothing:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("how", ["topics_below_threshold", "index_over_budget"])
+    async def test_does_not_claim_the_folder(self, tmp_path, siblings, monkeypatch, how):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        entry = [
+            MemoryEntry(content="my-app builds with make", category="build", created_at=time.time())
+        ]
+        if how == "topics_below_threshold":
+            assert (
+                ClaudeCodeMemoryWriter(project_path=dash).export_topics(entry, dry_run=False) == {}
+            )
+        else:
+            result = ClaudeCodeMemoryWriter(project_path=dash, token_budget=1).export(
+                entry, dry_run=False
+            )
+            assert result.files_written == []
+        assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()
+
+        _session(memory_dir.parent, underscore)
+        _note(memory_dir, "release", "my_app releases from main")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert [m.content for m in await adapter.read_memories()] == ["my_app releases from main"]
