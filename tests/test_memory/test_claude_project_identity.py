@@ -448,3 +448,62 @@ class TestSessionEvidenceAndRetries:
         assert (await sync(store, adapter, "u", state_path=state)).exported == 0
         marker.write_text(str(dash) + "\n")
         assert (await sync(store, adapter, "u", state_path=state)).exported == 1
+
+
+class TestUnmarkedEvidence:
+    @pytest.mark.asyncio
+    async def test_unmarked_headroom_export_is_ambiguous_despite_a_matching_session(
+        self, tmp_path, siblings
+    ):
+        dash, underscore = siblings
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
+        release = {"category": "project", "headroom_id": "mem_0001", "source_agent": "headroom"}
+        # Written by an earlier Headroom for my-app: no owner record.
+        assert (
+            await ClaudeCodeAdapter(memory_dir).write_memories(
+                [{"content": "Release\nold", **release}]
+            )
+            == 1
+        )
+        _session(project_dir, underscore)
+        before = {p.name: p.read_bytes() for p in memory_dir.iterdir()}
+
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await adapter.read_memories() == []
+        assert await adapter.write_memories([{"content": "Release\nnew", **release}]) == 0
+        assert {p.name: p.read_bytes() for p in memory_dir.iterdir()} == before
+        assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()
+
+    @pytest.mark.asyncio
+    async def test_native_claude_notes_still_import_with_a_matching_session(
+        self, tmp_path, siblings
+    ):
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        _note(project_dir / "memory", "release", "my_app releases from main")
+        _session(project_dir, underscore)
+        adapter = ClaudeCodeAdapter(project_dir / "memory", project_path=underscore)
+        assert [m.content for m in await adapter.read_memories()] == ["my_app releases from main"]
+
+    @pytest.mark.asyncio
+    async def test_mixed_case_transcript_is_ownership_evidence(self, tmp_path, siblings):
+        dash, underscore = siblings
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
+        _note(memory_dir, "release", "my-app release note")
+        (project_dir / "a.JSONL").write_text(json.dumps({"cwd": str(dash)}) + "\n")
+        (project_dir / "b.jsonl").write_text(json.dumps({"cwd": str(underscore)}) + "\n")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await adapter.read_memories() == []
+        assert await adapter.write_memories([{"content": "my_app note"}]) == 0
+        assert sorted(p.name for p in memory_dir.iterdir()) == ["release.md"]
+
+    def test_upper_case_note_counts_as_an_unowned_memory_file(self, tmp_path, siblings):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / "Release.MD").write_text("---\nname: release\n---\n\nmy-app release\n")
+        assert claude_project_conflict(underscore, memory_dir) is not None
+        assert acquire_claude_project(underscore, memory_dir) is not None
+        assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()

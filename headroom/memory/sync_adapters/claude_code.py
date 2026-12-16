@@ -62,14 +62,18 @@ def _normalize_project_path(path: Path | str) -> str:
 
 
 def _list_files(directory: Path, suffix: str) -> list[Path]:
-    """Files in ``directory`` whose name ends in ``suffix``; none if it does not exist.
+    """Files in ``directory`` whose name ends in ``suffix`` in any letter case; none if it
+    does not exist.
 
-    Unlike ``Path.glob``, a directory that exists but cannot be listed raises
-    ``OSError``: its contents, and so its owner, are unknown.
+    The case-insensitive match covers every file a ``glob`` could return on any platform
+    (Windows matches ``Release.MD`` for ``*.md``), so the ownership evidence is never
+    narrower than what the reader imports. Unlike ``Path.glob``, a directory that exists
+    but cannot be listed raises ``OSError``: its contents, and so its owner, are unknown.
     """
+    suffix = suffix.lower()
     try:
         with os.scandir(directory) as entries:
-            return sorted(Path(e.path) for e in entries if e.name.endswith(suffix))
+            return sorted(Path(e.path) for e in entries if e.name.lower().endswith(suffix))
     except FileNotFoundError:
         return []
 
@@ -126,7 +130,25 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
         raw = None
     except OSError as exc:
         return f"cannot read the owner record {marker} ({exc.strerror or exc})"
-    if raw is not None:
+    if raw is None:
+        # Notes an earlier Headroom exported carry a headroom_id but say nothing about the
+        # project they were exported for, and a session naming this project does not show
+        # they came from it: the sibling that exported them may never have opened Claude.
+        for note in memory_files:
+            try:
+                fields, _ = _parse_frontmatter(note.read_text(encoding="utf-8", errors="replace"))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return (
+                    f"cannot read {note} ({exc.strerror or exc}), so the folder's owner is unknown"
+                )
+            if fields.get("headroom_id"):
+                return (
+                    f"{memory_dir} holds notes exported by an earlier Headroom but records no owning "
+                    f"project; if they belong to {project_path}, write that path and a newline to {marker}"
+                )
+    else:
         # The record is only ever published whole (see acquire_claude_project) and ends with a
         # newline; anything else was not written by it. Only that newline is dropped: a path may
         # end in spaces.
