@@ -9409,9 +9409,11 @@ def opencode(
                 fsutil.read_text(_opencode_config_file), _opencode_config_file
             )
             providers = saved.get("provider")
-            entry = providers.get("headroom") if isinstance(providers, dict) else None
-            options = entry.get("options") if isinstance(entry, dict) else None
-            if isinstance(options, dict) and options.keys() - {"baseURL"}:
+            stored_provider = providers.get("headroom") if isinstance(providers, dict) else None
+            stored_options = (
+                stored_provider.get("options") if isinstance(stored_provider, dict) else None
+            )
+            if isinstance(stored_options, dict) and stored_options.keys() - {"baseURL"}:
                 raise click.ClickException(
                     "OpenCode has saved Headroom provider options. Specify --openai-api-url "
                     "for their intended upstream or remove those options before using a "
