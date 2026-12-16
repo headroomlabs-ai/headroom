@@ -137,6 +137,19 @@ async def test_litellm_callback(gateway, caplog):
             data=data,
             call_type="acompletion",
         )
+        first_text = data["messages"][0]["content"]
+        first_match = re.search(
+            r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", first_text
+        )
+        assert first_match
+        owner = {**AUTH, "x-headroom-user-id": "auth0|alice"}
+        assert (await client.get(first_match[1], headers=owner)).content == output().encode()
+        await callback.async_pre_call_hook(
+            user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
+            data=data,
+            call_type="acompletion",
+        )
+        assert data["messages"][0]["content"] == first_text
         log = next(record for record in caplog.records if "Headroom Sidecar" in record.message)
         _, before, after, saved, percent, _ = log.args
         assert saved == before - after

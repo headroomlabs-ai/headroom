@@ -53,6 +53,7 @@ from headroom.proxy.provider_usage import (
     usage_int,
 )
 from headroom.proxy.rate_limit_identity import rate_limit_identity
+from headroom.proxy.readiness import WARMING_LABEL as READINESS_WARMING_LABEL
 from headroom.proxy.savings import ItemMeasure, get_item_ledger, prefix_key, responses_items
 from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
@@ -11846,6 +11847,12 @@ class OpenAIHandlerMixin:
         start_time = time.time()
         headers = dict(request.headers)
         tags = extract_tags(headers)
+        # Served before the readiness sequence finished (Kompress loading,
+        # primes running): answered as usual, labelled so it shows in the log.
+        _readiness = getattr(self, "readiness", None)
+        _warming = bool(_readiness is not None and _readiness.warming)
+        if _warming:
+            tags[READINESS_WARMING_LABEL] = "1"
         client = classify_client(headers)
         # Initialized before the try so the TimeoutError handler can branch on
         # it even if the failure happened before session parsing.
@@ -12300,6 +12307,8 @@ class OpenAIHandlerMixin:
                 _hook_tool_saved = int(getattr(_turn, "hook_tool_saved_tokens", 0) or 0)
             latency_ms = (time.time() - start_time) * 1000
             _transforms_applied = list(result.transforms_applied or ())
+            if _warming:
+                _transforms_applied.append(READINESS_WARMING_LABEL)
             # The claimed turn adds its labels and response fields BEFORE the
             # outcome is built, so the outcome's transforms carry them.
             _finished = None

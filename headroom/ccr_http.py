@@ -99,7 +99,9 @@ class GatewayRetrieval(FileRetrieval):
         return self._filename(owner, handle), handle
 
     def _hint(self, path: Path) -> str:
-        return f"GET {self.base_url}/v1/ccr/{path.name} with gateway authentication"
+        return (
+            f"Read full output: GET {self.base_url}/v1/ccr/{path.name} with gateway authentication"
+        )
 
     def read(self, owner: str, handle: str, offset: int, limit: int | None) -> bytes | None:
         if not _HANDLE.fullmatch(handle):

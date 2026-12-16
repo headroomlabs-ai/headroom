@@ -430,6 +430,31 @@ class TestNetCostBatchReclaim:
         assert self._compressed(result, original, 2)  # rode free
         assert "router:netcost_batch_admit" in result.transforms_applied
 
+    def test_quota_is_reserved_only_for_admitted_edits(self, router, tokenizer, monkeypatch, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from headroom.ccr_files import FileRetrieval, bind_file_session
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first = output().replace("Result", "Output")
+        second = output()
+        files = FileRetrieval(tmp_path, tmp_path, max_bytes=62597)
+        router.config.file_retrieval = files
+        asyncio.run(bind_file_session(SimpleNamespace(file_retrieval=files), "quota-session"))
+        messages = self._convo(first, second, filler_words=5)
+        try:
+            for _ in range(2):
+                result = router.apply([dict(m) for m in messages], tokenizer, frozen_message_count=3)
+                assert result.messages[1]["content"] == first
+                text = result.messages[2]["content"]
+                match = re.search(r"Read full output: (.*?\.json)", text)
+                assert match and Path(match[1]).read_text() == second
+                assert "router:netcost_batch_admit" not in result.transforms_applied
+        finally:
+            asyncio.run(bind_file_session(SimpleNamespace(file_retrieval=files), None))
     def test_no_prior_admit_keeps_block(self, router, tokenizer, monkeypatch):
         # Neither candidate beats its own S (both modest shaves under a huge
         # suffix), so the floor is never opened and no slot rides free. Guards
