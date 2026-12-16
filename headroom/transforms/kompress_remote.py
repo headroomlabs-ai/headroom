@@ -202,8 +202,9 @@ class RemoteKompressBatch:
                 group.results.set_result(self._send(client, group, ratio))
             except BaseException as exc:
                 # OfflineEgressBlocked inherits BaseException. Wake every waiter
-                # and re-raise the policy refusal via Future.result().
+                # via Future.result() and propagate directly on the leader.
                 group.results.set_exception(exc)
+                raise
         left = None if deadline is None else max(0.0, deadline - time.monotonic())
         return group.results.result(timeout=left)[index]
 
