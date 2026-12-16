@@ -13,9 +13,9 @@ In gateway mode (``HEADROOM_COMPRESS_ALLOW_REMOTE`` set, or
 
 1. the background Kompress warm-up has loaded the model and a self-test
    compress actually dropped words (skipped when Kompress is disabled, remote,
-   or not warmed in the background; a warm-up that fails, or outlives
-   ``KOMPRESS_WAIT_SECONDS``, makes the proxy ready without it, with a
-   WARNING), and
+   or not warmed in the background; a warm-up or self-test that fails, or that
+   together outlive ``KOMPRESS_WAIT_SECONDS``, makes the proxy ready without
+   it, with a WARNING), and
 2. every registered prime callback has returned, or
    ``HEADROOM_READY_PRIME_TIMEOUT_SECONDS`` (default 120) has passed, which
    makes the proxy ready anyway with a WARNING.
@@ -24,7 +24,9 @@ Only readiness is gated: the port binds and requests are served throughout. A
 ``/v1/compress`` that arrives first is answered without waiting and labelled
 ``kompress_warming`` (transforms and tags), so it is visible in the request log
 and ``/stats``. Outside gateway mode ``/readyz`` is unchanged; primes still run
-once, in the background.
+once, in the background. ``HEADROOM_READY_REQUIRES_KOMPRESS`` set to an off
+value (``0``, ``false``) is the kill switch: it wins over
+``HEADROOM_COMPRESS_ALLOW_REMOTE``.
 
 Extensions register a prime from their ``install(app, config)``::
 
@@ -85,8 +87,11 @@ def _env_on(name: str) -> bool:
 
 
 def gateway_mode() -> bool:
-    """True when ``/readyz`` waits for Kompress and the primes."""
-    return _env_on(GATEWAY_ENV) or _env_on(REQUIRES_KOMPRESS_ENV)
+    """True when ``/readyz`` waits for Kompress and the primes. An explicit
+    ``HEADROOM_READY_REQUIRES_KOMPRESS`` decides; unset, gateway mode does."""
+    if os.environ.get(REQUIRES_KOMPRESS_ENV, "").strip():
+        return _env_on(REQUIRES_KOMPRESS_ENV)
+    return _env_on(GATEWAY_ENV)
 
 
 def prime_timeout_seconds() -> float:
@@ -156,7 +161,9 @@ class ReadinessGate:
 
         ``wait_kompress`` blocks until the Kompress warm-up has finished and
         returns whether the model loaded; ``self_test`` runs a tiny compress.
-        Both are ``None`` when there is no local warm-up to wait for.
+        Both are ``None`` when there is no local warm-up to wait for. Each runs
+        on its own worker within what is left of ``KOMPRESS_WAIT_SECONDS``: a
+        native call that never returns cannot hold readiness.
         """
         if self.state != "starting" or self._thread is not None:
             return
@@ -179,9 +186,10 @@ class ReadinessGate:
         kompress_note = "Kompress not waited for"
         if wait_kompress is not None:
             self.state = "loading_kompress"
-            loaded = _call(wait_kompress, "Kompress warm-up")
+            deadline = time.monotonic() + KOMPRESS_WAIT_SECONDS
+            loaded = _call_within(wait_kompress, "Kompress warm-up", deadline)
             if loaded and self_test is not None:
-                loaded = _call(self_test, "Kompress self-test")
+                loaded = _call_within(self_test, "Kompress self-test", deadline)
             self.kompress_seconds = time.monotonic() - self._started
             self.kompress_loaded = loaded
             if loaded:
@@ -252,12 +260,28 @@ def _run_prime(name: str, prime: PrimeFn, timeout_seconds: float) -> None:
     log.info("prime hook %r finished in %.1f s", name, time.monotonic() - started)
 
 
-def _call(fn: Callable[[], bool], what: str) -> bool:
-    try:
-        return bool(fn())
-    except Exception:  # noqa: BLE001 - a failed step means "not loaded", never a crash
-        log.warning("%s failed", what, exc_info=True)
+def _call_within(fn: Callable[[], bool], what: str, deadline: float) -> bool:
+    """``fn()`` on a daemon thread, waited for until ``deadline`` (monotonic);
+    False when it raised or was still running then (it is left to finish)."""
+    result: list[bool] = []
+
+    def target() -> None:
+        try:
+            result.append(bool(fn()))
+        except Exception:  # noqa: BLE001 - a failed step means "not loaded", never a crash
+            log.warning("%s failed", what, exc_info=True)
+
+    thread = threading.Thread(target=target, name="headroom-readiness-step", daemon=True)
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if thread.is_alive():
+        log.warning(
+            "%s still running after KOMPRESS_WAIT_SECONDS=%.0f s; readiness goes on without it",
+            what,
+            KOMPRESS_WAIT_SECONDS,
+        )
         return False
+    return bool(result and result[0])
 
 
 def _rounded(value: float | None) -> float | None:

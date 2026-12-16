@@ -200,13 +200,53 @@ def test_a_warm_up_that_never_ends_does_not_hold_readiness(
     monkeypatch: pytest.MonkeyPatch, kompress_loading: SimpleNamespace
 ) -> None:
     monkeypatch.setenv(readiness.GATEWAY_ENV, "1")
-    monkeypatch.setattr("headroom.proxy.server.KOMPRESS_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(readiness, "KOMPRESS_WAIT_SECONDS", 0.2)
     with _client() as client:  # the warm-up is never released
         check = _wait_ready(client)["checks"]["readiness"]
     kompress_loading.release.set()
 
     assert check["kompress_loaded"] is False
     assert not _FakeKompress.calls
+
+
+def test_a_self_test_stuck_in_inference_does_not_hold_readiness(
+    monkeypatch: pytest.MonkeyPatch, kompress_loading: SimpleNamespace
+) -> None:
+    """The model loaded, then its first inference never returned (a native call
+    cannot be interrupted): primes still run and /readyz turns 200 while the
+    self-test is still blocked."""
+    monkeypatch.setenv(readiness.GATEWAY_ENV, "1")
+    monkeypatch.setattr(readiness, "KOMPRESS_WAIT_SECONDS", 0.3)
+    blocked, primed = threading.Event(), threading.Event()
+    monkeypatch.setattr(_FakeKompress, "compress", lambda self, *a, **k: blocked.wait(10))
+    readiness.register_prime("marker", lambda _t: primed.set())
+    try:
+        with _client() as client:
+            kompress_loading.release.set()
+            check = _wait_ready(client)["checks"]["readiness"]
+            assert not blocked.is_set()  # inference is still stuck
+    finally:
+        blocked.set()
+
+    assert primed.is_set()
+    assert check["kompress_loaded"] is False
+
+
+def test_requires_kompress_off_wins_over_gateway_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``HEADROOM_READY_REQUIRES_KOMPRESS=0`` is the documented kill switch,
+    also when ``HEADROOM_COMPRESS_ALLOW_REMOTE`` turns gateway mode on."""
+    monkeypatch.setenv(readiness.GATEWAY_ENV, "1")
+    monkeypatch.setenv(readiness.REQUIRES_KOMPRESS_ENV, "0")
+    release = threading.Event()
+    readiness.register_prime("held", lambda _t: release.wait(10))
+    try:
+        with _client() as client:
+            response = client.get("/readyz")
+    finally:
+        release.set()
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["checks"]["readiness"]["status"] == "disabled"
 
 
 @pytest.mark.parametrize("raw", ["inf", "nan", "1e300", "soon"])

@@ -208,7 +208,7 @@ from headroom.proxy.query_log_policy import (
     redact_query_string_for_log,
 )
 from headroom.proxy.rate_limiter import TokenBucketRateLimiter
-from headroom.proxy.readiness import KOMPRESS_WAIT_SECONDS, ReadinessGate, gateway_mode
+from headroom.proxy.readiness import ReadinessGate, gateway_mode
 from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
 from headroom.proxy.savings_tracker import LITELLM_AVAILABLE
@@ -2358,13 +2358,8 @@ class HeadroomProxy(
         slot = self.warmup.kompress
 
         def wait_kompress() -> bool:
-            thread.join(KOMPRESS_WAIT_SECONDS)
-            if thread.is_alive():
-                logger.warning(
-                    "Kompress warm-up still running after %.0f s; readiness goes on without it",
-                    KOMPRESS_WAIT_SECONDS,
-                )
-                return False
+            # The gate bounds this wait (KOMPRESS_WAIT_SECONDS).
+            thread.join()
             return slot.status == "loaded"
 
         def self_test() -> bool:
