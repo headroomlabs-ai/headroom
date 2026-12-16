@@ -7396,6 +7396,16 @@ class ContentRouter(Transform):
         # only, and the per-block cache_control contract in
         # _process_content_blocks is not net-cost aware, so opening them here
         # would mutate cached blocks ungated.
+        # The gate discounts later edits only when a shallower edit actually
+        # survives publication. Keep the shared cache's raw markers intact.
+        def render_candidate(index: int, candidate: str) -> str:
+            original = originals[index]
+            if netcost_enabled and files is not None and original.get("role") == "tool":
+                source = original.get("content")
+                if isinstance(source, str):
+                    return files.render(source, candidate)
+            return candidate
+
         frozen_unlock_slots: set[int] = set()
         for i, message in enumerate(messages):
             if i < frozen_message_count:
@@ -7796,6 +7806,7 @@ class ContentRouter(Transform):
                 # Re-check ratio against the active threshold (shifts with
                 # context pressure unless pinned by a frozen verdict).
                 if cached_ratio < accept_threshold:
+                    cached_compressed = render_candidate(i, cached_compressed)
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=i,
                         original_tokens=tokenizer.count_text(content),
@@ -8056,10 +8067,11 @@ class ContentRouter(Transform):
                     # re-applies a tighter min_ratio to this block.
                     if freeze_decision:
                         self._record_frozen_verdict(content_key, True)
+                    candidate = render_candidate(slot_idx, result.compressed)
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=slot_idx,
                         original_tokens=tokenizer.count_text(task_content),
-                        compressed_tokens=tokenizer.count_text(result.compressed),
+                        compressed_tokens=tokenizer.count_text(candidate),
                         suffix_tokens=netcost_suffix_tokens,
                         route_counts=route_counts,
                         transforms_applied=transforms_applied,
@@ -8071,7 +8083,7 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[slot_idx] = "passthrough:netcost_blocked"
                         continue
-                    result_slots[slot_idx] = {**message, "content": result.compressed}
+                    result_slots[slot_idx] = {**message, "content": candidate}
                     transforms_applied.append(
                         f"router:{result.strategy_used.value}:{accept_ratio:.2f}"
                     )
