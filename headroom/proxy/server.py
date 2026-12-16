@@ -987,6 +987,27 @@ def _is_refused_browser_request(request: Request) -> bool:
     return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
+def _apply_state_none(config: ProxyConfig) -> None:
+    """``HEADROOM_STATE=none``: keep no customer content beyond one request.
+
+    Turns off what would keep it (disk writes, the semantic cache) and refuses
+    settings that exist only to keep it. The per-session tracker, compression
+    caches and router result cache consult ``paths.retains_content()`` directly.
+    """
+    if config.log_full_messages:
+        raise ConfigurationError(
+            "--log-messages / HEADROOM_LOG_MESSAGES keeps request and response bodies, which "
+            "HEADROOM_STATE=none forbids; unset one of them."
+        )
+    config.stateless = True
+    config.cache_enabled = False
+    logger.info(
+        "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "
+        "snapshots and compression caches request-scoped, router result and "
+        "thinking caches off"
+    )
+
+
 def _apply_stateless_persistence(config: ProxyConfig) -> None:
     """When the proxy runs stateless, force global persisters to in-memory so no
     files are written to the workspace.
@@ -1190,6 +1211,8 @@ class HeadroomProxy(
         # (output-savings recorder, etc.) can skip workspace writes.
         from headroom import paths as _hr_paths
 
+        if _hr_paths.state_level() == "none":
+            _apply_state_none(config)
         _hr_paths.set_process_stateless(config.stateless)
         # Stateless: keep TOIN learning in-memory; never touch toin.json.
         _apply_stateless_persistence(self.config)
@@ -1555,6 +1578,11 @@ class HeadroomProxy(
         self._background_compression_enabled: bool = os.environ.get(
             "HEADROOM_BACKGROUND_COMPRESSION", ""
         ).strip().lower() in ("1", "true", "yes", "on")
+        if self._background_compression_enabled and not _hr_paths.retains_content():
+            raise ConfigurationError(
+                "HEADROOM_BACKGROUND_COMPRESSION stores results for the next turn, "
+                "which HEADROOM_STATE=none forbids; unset one of them."
+            )
         try:
             self._background_compression_min_tokens: int = int(
                 os.environ.get("HEADROOM_BACKGROUND_COMPRESSION_MIN_TOKENS", "50000")
@@ -2117,13 +2145,17 @@ class HeadroomProxy(
         gone quiet. Losing one costs at most a single cache-write turn
         upstream; it never fails a request.
         """
+        from headroom.cache.compression_cache import CompressionCache
+        from headroom.paths import retains_content
+
+        if not retains_content():
+            # HEADROOM_STATE=none: the cache lives only as long as the request.
+            return CompressionCache(max_entries=COMPRESSION_CACHE_MAX_ENTRIES)
         with self._compression_caches_lock:
             now = time.time()
             self._maybe_cleanup_compression_caches(now)
             cache = self._compression_caches.get(session_id)
             if cache is None:
-                from headroom.cache.compression_cache import CompressionCache
-
                 # Evict the least-recently-used quarter at capacity. The
                 # OrderedDict is maintained in access order, so the front is
                 # always the idlest session — never a busy long-lived one.

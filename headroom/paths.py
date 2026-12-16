@@ -113,14 +113,49 @@ def set_process_stateless(value: bool) -> None:
     _PROCESS_STATELESS = bool(value)
 
 
+# Ordered from most to least retained; the strictest level is last.
+STATE_LEVELS = ("full", "none")
+
+
+def state_level() -> str:
+    """How much customer content the process may keep: ``HEADROOM_STATE``.
+
+    ``full`` (default) keeps session and cache memory between requests.
+    ``none`` keeps no prompt, compressed text or response beyond the request
+    that carried it, and implies stateless (no workspace writes).
+    """
+
+    from headroom.exceptions import ConfigurationError
+
+    level = _env("HEADROOM_STATE").lower() or "full"
+    if level not in STATE_LEVELS:
+        raise ConfigurationError(
+            f"HEADROOM_STATE={level!r} is not a state level; use one of {', '.join(STATE_LEVELS)}."
+        )
+    return level
+
+
+def retains_content() -> bool:
+    """Whether customer content may outlive the request that carried it.
+
+    Every in-memory or shared store that keeps prompt text, compressed text or
+    responses across requests consults this; ``False`` in ``HEADROOM_STATE=none``.
+    """
+
+    # Never raises on the hot path: anything but full (or unset) keeps nothing,
+    # so a typo fails closed. ``state_level()`` reports bad values at startup.
+    return _env("HEADROOM_STATE").lower() in ("", "full")
+
+
 def process_is_stateless() -> bool:
     """True when the process must not write to the workspace.
 
-    True if ``set_process_stateless(True)`` was called OR the ``HEADROOM_STATELESS``
-    environment variable is set, so non-proxy entrypoints honor it too.
+    True if ``set_process_stateless(True)`` was called, the ``HEADROOM_STATELESS``
+    environment variable is set, or ``HEADROOM_STATE=none``, so non-proxy
+    entrypoints honor it too.
     """
 
-    if _PROCESS_STATELESS:
+    if _PROCESS_STATELESS or not retains_content():
         return True
     return _env("HEADROOM_STATELESS").lower() in ("1", "true", "yes", "on")
 

@@ -1560,13 +1560,9 @@ def proxy(
         mode or os.environ.get("HEADROOM_MODE") or PROXY_MODE_CACHE
     )
 
-    # Stateless mode: CLI flag or env var
-    is_stateless = stateless or os.environ.get("HEADROOM_STATELESS", "").lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
-    )
+    # Stateless mode: CLI flag or env var. HEADROOM_STATE=none implies it.
+    _paths.state_level()  # reject an unknown HEADROOM_STATE before starting
+    is_stateless = stateless or _paths.process_is_stateless()
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
     # forces it off. If both are passed, the explicit opt-out wins (fail-closed).
@@ -1627,7 +1623,7 @@ def proxy(
         omlx_target_api_url=resolve_omlx_target_api_url(omlx_api_url, os.environ),
         mode=effective_mode,
         optimize=not no_optimize,
-        cache_enabled=not no_cache,
+        cache_enabled=not no_cache and _paths.retains_content(),
         rate_limit_enabled=not no_rate_limit,
         rate_limit_requests_per_minute=rpm if rpm is not None else 60,
         rate_limit_tokens_per_minute=tpm,

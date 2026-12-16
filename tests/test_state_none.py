@@ -1,0 +1,164 @@
+"""HEADROOM_STATE=none: no prompt content outlives the request that carried it.
+
+Two turns of one conversation go through the real Anthropic handler against a
+stub upstream. Afterwards every per-session and process-wide store that keeps
+content between requests is searched for a canary planted in the prompt. The
+control runs the same turns under ``full`` and finds the canary, so the search
+is known to reach the stores.
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient
+
+from headroom import paths
+from headroom.exceptions import ConfigurationError
+from headroom.proxy.server import ProxyConfig, create_app
+
+CANARY = "CANARY-7f3a91-do-not-retain"
+
+
+@pytest.fixture(autouse=True)
+def _isolate(monkeypatch, tmp_path):
+    monkeypatch.setenv("HEADROOM_WORKSPACE_DIR", str(tmp_path / "ws"))
+    for name in ("HEADROOM_STATE", "HEADROOM_STATELESS", "HEADROOM_COMPRESS_SESSION_STORE"):
+        monkeypatch.delenv(name, raising=False)
+    paths.set_process_stateless(False)
+    yield
+    paths.set_process_stateless(False)
+
+
+def _config() -> ProxyConfig:
+    return ProxyConfig(
+        mode="token",
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        ccr_inject_tool=False,
+        image_optimize=False,
+    )
+
+
+def _turns() -> list[list[dict]]:
+    log = "\n".join(
+        f"2026-12-16 10:00:{i % 60:02d} INFO worker-{i % 4} processed batch {i} ok {CANARY}"
+        for i in range(1500)
+    )
+    first = [
+        {"role": "user", "content": f"Look at this. {CANARY}"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat log"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": log}],
+        },
+    ]
+    second = first + [
+        {"role": "assistant", "content": "Read it."},
+        {"role": "user", "content": f"And now? {CANARY}"},
+    ]
+    return [first, second]
+
+
+def _drive_two_turns():
+    client = TestClient(create_app(_config()))
+    with client:
+        proxy = client.app.state.proxy
+
+        async def upstream(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001, ANN003
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 50,
+                        "output_tokens": 2,
+                        "cache_read_input_tokens": 4000,
+                        "cache_creation_input_tokens": 1000,
+                    },
+                },
+            )
+
+        proxy._retry_request = upstream
+        for messages in _turns():
+            response = client.post(
+                "/v1/messages",
+                headers={"x-api-key": "sk-test", "x-headroom-session-id": "s1"},
+                json={"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": messages},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["content"][0]["text"] == "ok"
+        return proxy
+
+
+def _retained_content(proxy) -> str:
+    store = proxy.session_tracker_store
+    held = [
+        [t._last_original_messages, t._last_forwarded_messages, t._turn_states]
+        for t in store._trackers.values()
+    ]
+    held += [store._lineages, list(store._lineage_history.values())]
+    held.append(list(proxy._compression_caches.values()))
+    if proxy.cache is not None:
+        held.append(proxy.cache._cache)
+    for transform in proxy.anthropic_pipeline.transforms:
+        cache = getattr(transform, "_cache", None)
+        if cache is not None and hasattr(cache, "_results"):
+            held.append(list(cache._results.values()))
+    return repr(held)
+
+
+def test_state_none_keeps_no_prompt_content_between_requests(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    proxy = _drive_two_turns()
+
+    assert proxy.config.stateless is True
+    assert proxy.cache is None
+    assert proxy._compression_caches == {}
+    assert CANARY not in _retained_content(proxy)
+
+
+def test_state_full_keeps_session_memory():
+    proxy = _drive_two_turns()
+
+    assert CANARY in _retained_content(proxy)
+
+
+def test_state_none_refuses_the_shared_session_store(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    monkeypatch.setenv("HEADROOM_COMPRESS_SESSION_STORE", "redis://127.0.0.1:1/0")
+
+    with pytest.raises(ConfigurationError, match="HEADROOM_COMPRESS_SESSION_STORE"):
+        create_app(_config())
+
+
+def test_state_none_refuses_logging_messages(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    config = _config()
+    config.log_full_messages = True
+
+    with pytest.raises(ConfigurationError, match="HEADROOM_LOG_MESSAGES"):
+        create_app(config)
+
+
+@pytest.mark.parametrize("value", ["content_free", "partial"])
+def test_unknown_state_level_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("HEADROOM_STATE", value)
+
+    with pytest.raises(ConfigurationError, match="full, none"):
+        create_app(_config())
+    assert paths.retains_content() is False  # a typo fails closed
