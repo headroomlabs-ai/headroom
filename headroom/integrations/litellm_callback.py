@@ -178,7 +178,9 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
                     result["tokens_before"],
                     result["tokens_after"],
                     result["tokens_saved"],
-                    result.get("compression_ratio", 0) * 100,
+                    100 * result["tokens_saved"] / result["tokens_before"]
+                    if result["tokens_before"]
+                    else 0,
                     self._total_saved,
                 )
 

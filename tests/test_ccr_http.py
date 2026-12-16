@@ -107,7 +107,8 @@ def test_configuration(gateway, monkeypatch):
         app()
 
 
-async def test_litellm_callback(gateway):
+async def test_litellm_callback(gateway, caplog):
+    import logging
     from types import SimpleNamespace
 
     import httpx
@@ -119,6 +120,7 @@ async def test_litellm_callback(gateway):
     )
     transport = httpx.ASGITransport(app=app())
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        caplog.set_level(logging.INFO, logger=HeadroomCallback.__module__)
         callback._client = client
         data = {
             "model": "gpt-4o",
@@ -135,6 +137,10 @@ async def test_litellm_callback(gateway):
             data=data,
             call_type="acompletion",
         )
+        log = next(record for record in caplog.records if "Headroom Sidecar" in record.message)
+        _, before, after, saved, percent, _ = log.args
+        assert saved == before - after
+        assert percent == pytest.approx(saved / before * 100)
         text = data["messages"][0]["content"]
         match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
         assert match, text[-200:]
