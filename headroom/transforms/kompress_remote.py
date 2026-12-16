@@ -66,6 +66,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -148,6 +149,23 @@ class RemoteKompressBatch:
         self._pending: dict[tuple[RemoteKompressCompressor, float | None], _Group] = {}
         # ONNX servers can shed overlapping calls even when the client has spare workers.
         self._inference = threading.Lock()
+        self._active = 0
+        self._unbilled_since = 0.0
+
+    def start_timer(self) -> None:
+        with self._lock:
+            if not self._active:
+                self._unbilled_since = time.monotonic()
+            self._active += 1
+
+    def stop_timer(self) -> float:
+        """Charge the union of active intervals, excluding gaps between waves."""
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._unbilled_since
+            self._unbilled_since = now
+            self._active -= 1
+            return elapsed
 
     def task_done(self) -> None:
         """Release a partial wave once no more workers could join it."""
@@ -256,11 +274,15 @@ class RemoteKompressCompressor:
             self._url = endpoint.rstrip("/") + suffix
         else:
             self._url = endpoint
-        # Always append to the configured origin. urljoin could redirect credentials
-        # and content to a different host for an absolute or //-prefixed path.
-        self._batch_url = (
-            endpoint.rstrip("/") + "/" + batch_path.lstrip("/") if batch_path else None
-        )
+        # An empty single-item path means endpoint names the prediction
+        # route itself. Resolve the batch route from that origin, excluding
+        # prediction-specific query parameters. Never accept a new authority.
+        self._batch_url: str | None = None
+        if batch_path:
+            parts = urlsplit(endpoint)
+            prefix = parts.path.rstrip("/") if path else ""
+            route = prefix + "/" + batch_path.lstrip("/")
+            self._batch_url = urlunsplit((parts.scheme, parts.netloc, route, "", ""))
         self._headers = {"content-type": "application/json"}
         if token:
             self._headers["authorization"] = f"Bearer {token}"

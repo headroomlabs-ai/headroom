@@ -6003,6 +6003,9 @@ class ContentRouter(Transform):
                             self, "_kompress_remote", None
                         ):
                             compress_kwargs["_batch"] = _ml_state.remote_batch
+                        batch = compress_kwargs.get("_batch")
+                        if batch is not None:
+                            batch.start_timer()
                         _ml_started = time.monotonic()
                         try:
                             result = compressor.compress(text_to_compress, **compress_kwargs)
@@ -6012,7 +6015,12 @@ class ContentRouter(Transform):
                             # same non-preemptible wall clock as a passing one,
                             # and not charging for it let a request retry its
                             # way past the ceiling.
-                            self._charge_ml_time(time.monotonic() - _ml_started, text_to_compress)
+                            elapsed = (
+                                batch.stop_timer()
+                                if batch is not None
+                                else time.monotonic() - _ml_started
+                            )
+                            self._charge_ml_time(elapsed, text_to_compress)
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
                         if _yield_governor is not None and _yield_governor.enabled:

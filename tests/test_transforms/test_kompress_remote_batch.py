@@ -130,3 +130,33 @@ def test_distinct_ratios_use_single_contract():
 def test_spent_budget_skips_network():
     results = paired(lambda request: pytest.fail("unexpected POST"), cap=0.001)
     assert [r.compressed for r in results] == [sample(0), sample(1)]
+
+
+@pytest.mark.parametrize(
+    "endpoint,path,expected",
+    [
+        ("https://example.test/predict?version=1", "", "https://example.test/compress_batch"),
+        ("https://example.test/tenant", "/compress", "https://example.test/tenant/compress_batch"),
+    ],
+)
+def test_batch_route(endpoint, path, expected):
+    client = RemoteKompressCompressor(endpoint, path=path, batch_path="/compress_batch")
+    try:
+        assert client._target({"contents": []}) == expected
+        assert client._target({"content": ""}) == endpoint + path
+    finally:
+        client.close()
+
+
+def test_batch_wall_time_excludes_overlaps_and_idle_gaps(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = iter([1.0, 4.0, 5.0, 20.0, 22.0])
+    monkeypatch.setattr(kompress_remote, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    batch = RemoteKompressBatch(2, 3)
+    batch.start_timer()
+    batch.start_timer()
+    assert batch.stop_timer() == 3
+    assert batch.stop_timer() == 1
+    batch.start_timer()
+    assert batch.stop_timer() == 2
