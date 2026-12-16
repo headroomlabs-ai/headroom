@@ -558,6 +558,38 @@ def test_gw103_a_late_relay_on_another_replica_books_only_beyond_the_estimate(
     # The 900-token prompt is below A's estimate: B adds only the 7 output tokens.
     only_output = b_cost.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
     assert b_cost.get_period_cost() == pytest.approx(only_output or 0.0)
+    # Provider-reported, so measured: a `block` budget policy stays open on B.
+    assert b_cost.period_cost_breakdown()["estimated_usd"] == 0
+
+
+def test_a_late_relay_elsewhere_books_the_cache_write_premium():
+    """The expiry priced its estimate as uncached input. When the provider
+    reports the same tokens as cache writes, the budget gets the write premium
+    beyond the estimate."""
+    from headroom.proxy.cost import CostTracker
+
+    tracker = CostTracker()
+    model = "claude-sonnet-4-5"
+    tracker.book_beyond_estimate(model, 10_000, 10_000, cache_write_tokens=10_000)
+    billed = tracker.estimate_cost(
+        model=model, input_tokens=10_000, output_tokens=0, cache_write_tokens=10_000
+    )
+    estimate = tracker.estimate_cost(model=model, input_tokens=10_000, output_tokens=0)
+    assert billed and estimate and billed > estimate
+    assert tracker.get_period_cost() == pytest.approx(billed - estimate)
+    assert tracker.period_cost_breakdown()["estimated_usd"] == 0
+
+
+def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
+    from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
+
+    turns = SharedTurns(shared_redis)
+    assert turns.put("r1.abc", {"outcome": {}}, 10)
+    assert isinstance(turns.take("r1.abc"), dict)
+    key = next(k for k in shared_redis.keys("*turn:r1.abc"))
+    first = shared_redis.pttl(key)
+    assert turns.take("r1.abc") is TAKEN
+    assert shared_redis.pttl(key) <= first
 
 
 def test_gw103_a_late_correction_is_not_another_request(

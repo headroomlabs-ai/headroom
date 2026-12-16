@@ -1444,6 +1444,43 @@ class CostTracker:
         self._record_budget_cost(entry)
         self._prune_old_costs()
 
+    def book_beyond_estimate(
+        self,
+        model: str,
+        estimated_input_tokens: int,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        uncached_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_inferred: bool = False,
+    ) -> None:
+        """Book a late relay's spend where another ledger (or none) holds the
+        expiry's estimate of ``estimated_input_tokens``, which was priced as
+        uncached input: the provider-reported prompt's cost beyond that
+        estimate (never below zero), plus the output. Provider-reported, so
+        measured, even when only the output is left to add."""
+        write = 0 if cache_inferred else max(0, cache_write_tokens)
+        prompt = self._cost_entry(
+            model,
+            tokens_sent,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=write,
+            uncached_tokens=uncached_tokens,
+            output_tokens=0,
+            ref=None,
+            measured=bool(uncached_tokens or cache_read_tokens or cache_write_tokens),
+        )
+        estimate = self.estimate_cost(
+            model=model, input_tokens=max(0, estimated_input_tokens), output_tokens=0
+        )
+        output = self.estimate_cost(model=model, input_tokens=0, output_tokens=output_tokens)
+        beyond = max(0.0, (prompt.cost_usd if prompt else 0.0) - (estimate or 0.0))
+        amount = beyond + (output or 0.0)
+        if amount > 0:
+            self._book_cost(CostEntry(datetime.now(), amount, COST_BASIS_MEASURED))
+
     def settle_estimate(
         self,
         ref: str,

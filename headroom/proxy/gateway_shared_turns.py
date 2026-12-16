@@ -52,7 +52,7 @@ _TAKEN_VALUE = "__taken__"
 # both read the record, and the marker outlives the record's own window.
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
-if v then
+if v and v ~= ARGV[1] then
   local left = redis.call('PTTL', KEYS[1])
   if left < 0 then left = 0 end
   redis.call('SET', KEYS[1], ARGV[1], 'PX', left + tonumber(ARGV[2]))

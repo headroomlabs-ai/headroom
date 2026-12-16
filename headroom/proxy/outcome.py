@@ -571,8 +571,20 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
             output_tokens=outcome.output_tokens,
             provider_reported=billed > 0,
             count_request=False,
-            # Another replica's budget holds the estimate: book only the rest.
-            book_cost=relayed.expiry_estimate_ref is None,
+            book_cost=False,  # the budget is booked below, from the full usage
+        )
+    if cost_tracker is not None and relayed.expiry_estimate_ref is None:
+        # The estimate is in another replica's budget (or was kept): add only
+        # the spend beyond it.
+        cost_tracker.book_beyond_estimate(
+            relayed.model,
+            relayed.expiry_booked_input_tokens,
+            relayed.provider_input_tokens,
+            cache_read_tokens=relayed.cache_read_tokens,
+            cache_write_tokens=relayed.cache_write_tokens,
+            uncached_tokens=relayed.uncached_input_tokens,
+            output_tokens=relayed.output_tokens,
+            cache_inferred=relayed.cache_inferred,
         )
     if cost_tracker is not None and relayed.expiry_estimate_ref is not None:
         cost_tracker.settle_estimate(
