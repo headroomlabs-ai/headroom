@@ -26,6 +26,7 @@ actually reports.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -39,6 +40,9 @@ from headroom.proxy.tool_schema_savings_policy import (
     headline_tokens_saved,
     tool_schema_saved_from_tags,
 )
+
+#: Ends a late usage relay's request id; the rest is the expired turn's id.
+LATE_RELAY_SUFFIX = ":late"
 
 logger = logging.getLogger("headroom.proxy")
 
@@ -235,6 +239,9 @@ class RequestOutcome:
     # its turn expired): adds tokens and cost, never a request, failure or
     # saving. See ``_book_usage_correction``.
     usage_correction: bool = False
+    # For a usage correction: the prompt tokens its turn's expiry already
+    # booked as an estimate, so the correction counts only the rest.
+    expiry_booked_input_tokens: int = 0
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -486,15 +493,51 @@ def _warn_estimated_input(provider: str, model: str) -> None:
     )
 
 
-async def _book_usage_correction(handler: Any, outcome: RequestOutcome) -> None:
+def net_of_booked_input(outcome: RequestOutcome, booked: int) -> RequestOutcome:
+    """``outcome``'s prompt tokens less ``booked``, the estimate its expiry
+    already counted, so the turn's prompt is counted once. The estimate was
+    priced as uncached input, so it is taken from the uncached share first,
+    then from cache writes, then from cache reads; the priced spend can still
+    run slightly high when the real prompt was cached. Output tokens are untouched
+    (the expiry booked none). Never negative: an estimate above the provider's
+    count stays as booked."""
+    left = max(0, booked)
+
+    def take(have: int) -> int:
+        nonlocal left
+        taken = min(have, left)
+        left -= taken
+        return have - taken
+
+    uncached = take(outcome.uncached_input_tokens)
+    writes = take(outcome.cache_write_tokens)
+    reads = take(outcome.cache_read_tokens)
+    # The 5m/1h split is a breakdown of cache_write_tokens: shrink it to match.
+    writes_taken = outcome.cache_write_tokens - writes
+    writes_5m = max(0, outcome.cache_write_5m_tokens - writes_taken)
+    writes_taken -= outcome.cache_write_5m_tokens - writes_5m
+    return dataclasses.replace(
+        outcome,
+        uncached_input_tokens=uncached,
+        cache_write_tokens=writes,
+        cache_read_tokens=reads,
+        cache_write_5m_tokens=writes_5m,
+        cache_write_1h_tokens=max(0, outcome.cache_write_1h_tokens - writes_taken),
+        provider_input_tokens=max(0, outcome.provider_input_tokens - max(0, booked)),
+    )
+
+
+async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
     """Add a late usage relay's tokens to the totals and the cost tracker. The
     request itself was booked when its turn expired, so no request, failure,
     beacon, request-log or savings counter moves; a failed late call adds
-    nothing (the provider billed nothing)."""
+    nothing (the provider billed nothing). The prompt the expiry estimated is
+    counted once, and in the budget the estimate is replaced by the bill."""
     from headroom.proxy.project_context import get_current_project
 
-    if outcome.status_code >= 400:
+    if relayed.status_code >= 400:
         return
+    outcome = net_of_booked_input(relayed, relayed.expiry_booked_input_tokens)
     billed = outcome.provider_input_tokens
     record = getattr(handler.metrics, "record_usage_correction", None)
     if record is not None:
@@ -528,6 +571,17 @@ async def _book_usage_correction(handler: Any, outcome: RequestOutcome) -> None:
             output_tokens=outcome.output_tokens,
             provider_reported=billed > 0,
             count_request=False,
+            book_cost=False,
+        )
+        cost_tracker.settle_estimate(
+            relayed.request_id.removesuffix(LATE_RELAY_SUFFIX),
+            relayed.model,
+            relayed.provider_input_tokens,
+            cache_read_tokens=relayed.cache_read_tokens,
+            cache_write_tokens=relayed.cache_write_tokens,
+            uncached_tokens=relayed.uncached_input_tokens,
+            output_tokens=relayed.output_tokens,
+            cache_inferred=relayed.cache_inferred,
         )
     logger.info(
         "event=usage_correction request_id=%s provider=%s model=%s in=%d out=%d",
@@ -863,6 +917,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # The savings tier follows the local count too, as it does for
             # metrics.record_request; spend stays on the billed count above.
             local_tokens=outcome.optimized_tokens,
+            budget_ref=outcome.request_id,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is

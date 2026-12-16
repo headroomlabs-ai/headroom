@@ -124,6 +124,8 @@ class CostEntry(NamedTuple):
     timestamp: datetime
     cost_usd: float
     basis: str
+    #: The request the cost belongs to, so a late usage relay can settle it.
+    ref: str | None = None
 
 
 # Provider-specific cache discount multipliers (what fraction of input price).
@@ -1135,11 +1137,16 @@ class CostTracker:
         replayed_saved: int = 0,
         local_tokens: int = 0,
         count_request: bool = True,
+        budget_ref: str | None = None,
+        book_cost: bool = True,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
 
         ``count_request=False`` books tokens that belong to a request already
         counted (a late gateway usage relay): cost, no extra request.
+        ``budget_ref`` labels the request's budget entry (its request id) for
+        :meth:`settle_estimate`; ``book_cost=False`` books tokens only, leaving
+        the budget to a :meth:`settle_estimate` call.
 
         Args:
             model: Model name.
@@ -1381,25 +1388,96 @@ class CostTracker:
         # ``uncached_tokens``. Adding it to the total would double-count the
         # prompt, and charging it at the write premium would invent a cost OpenAI
         # does not have — so it is excluded from both.
-        effective_cache_write = write_eff
+        if not book_cost:
+            return
+        entry = self._cost_entry(
+            model,
+            tokens_sent,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=write_eff,
+            uncached_tokens=uncached_tokens,
+            output_tokens=output_tokens,
+            ref=budget_ref,
+            measured=bool(uncached_tokens or cache_read_tokens or cache_write_tokens),
+        )
+        if entry is not None:
+            if entry.basis == COST_BASIS_ESTIMATED:
+                _warn_estimated_basis_once(key)
+            self._book_cost(entry)
+
+    def _cost_entry(
+        self,
+        model: str,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int,
+        cache_write_tokens: int,
+        uncached_tokens: int,
+        output_tokens: int,
+        ref: str | None,
+        measured: bool,
+    ) -> CostEntry | None:
+        """The budget entry for one request; ``cache_write_tokens`` must
+        already exclude an inferred write (see :meth:`record_tokens`).
+        ``measured``: the provider reported a usage breakdown; without one,
+        ``tokens_sent`` stands in for the prompt and the entry is estimated."""
         basis = COST_BASIS_MEASURED
-        input_tokens = uncached_tokens + cache_read_tokens + effective_cache_write
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
+        input_tokens = uncached_tokens + cache_read_tokens + cache_write_tokens
+        if not measured:
             input_tokens = tokens_sent
             basis = COST_BASIS_ESTIMATED
-            _warn_estimated_basis_once(key)
         cost = self.estimate_cost(
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=effective_cache_write,
+            cache_write_tokens=cache_write_tokens,
         )
-        if cost is not None:
-            entry = CostEntry(datetime.now(), cost, basis)
-            self._costs.append(entry)
-            self._record_budget_cost(entry)
-            self._prune_old_costs()
+        return None if cost is None else CostEntry(datetime.now(), cost, basis, ref)
+
+    def _book_cost(self, entry: CostEntry) -> None:
+        self._costs.append(entry)
+        self._record_budget_cost(entry)
+        self._prune_old_costs()
+
+    def settle_estimate(
+        self,
+        ref: str,
+        model: str,
+        tokens_sent: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        uncached_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_inferred: bool = False,
+    ) -> None:
+        """Replace the estimated cost booked for request ``ref`` (a gateway turn
+        that expired before its usage arrived) with the cost of the usage the
+        provider reported, so the budget holds the bill, not the estimate."""
+        self._costs = deque(
+            (e for e in self._costs if not (e.ref == ref and e.basis == COST_BASIS_ESTIMATED)),
+            maxlen=self._costs.maxlen,
+        )
+        kept: deque[CostEntry] = deque()
+        for entry in self._budget_costs:
+            if entry.ref == ref and entry.basis == COST_BASIS_ESTIMATED:
+                self._subtract_budget_cost(entry)
+            else:
+                kept.append(entry)
+        self._budget_costs = kept
+        settled = self._cost_entry(
+            model,
+            tokens_sent,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=0 if cache_inferred else max(0, cache_write_tokens),
+            uncached_tokens=uncached_tokens,
+            output_tokens=output_tokens,
+            ref=ref,
+            measured=bool(uncached_tokens or cache_read_tokens or cache_write_tokens),
+        )
+        if settled is not None:
+            self._book_cost(settled)
 
     def _period_cutoff(self, now: datetime | None = None) -> datetime:
         """Start of the current budget period."""

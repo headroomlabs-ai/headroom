@@ -66,13 +66,13 @@ from headroom.proxy.gateway_responses import (
 )
 from headroom.proxy.gateway_shared_turns import (
     GRACE_SECONDS,
-    TOMBSTONE_SECONDS,
     TAKEN,
+    TOMBSTONE_SECONDS,
     UNAVAILABLE,
     decode_outcome,
     encode_outcome,
 )
-from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.outcome import LATE_RELAY_SUFFIX, RequestOutcome
 from headroom.proxy.tool_schema_savings_policy import (
     billed_tools,
     hook_tool_counts,
@@ -963,40 +963,6 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
         registry.bury(turn.turn_id, tombstone, TOMBSTONE_SECONDS)
 
 
-def net_of_booked_input(outcome: RequestOutcome, booked: int) -> RequestOutcome:
-    """``outcome``'s prompt tokens less ``booked``, the estimate its expiry
-    already counted, so the turn's prompt is counted once. The estimate was
-    priced as uncached input, so it is taken from the uncached share first,
-    then from cache writes, then from cache reads; the priced spend can still
-    run slightly high when the real prompt was cached. Output tokens are untouched
-    (the expiry booked none). Never negative: an estimate above the provider's
-    count stays as booked."""
-    left = max(0, booked)
-
-    def take(have: int) -> int:
-        nonlocal left
-        taken = min(have, left)
-        left -= taken
-        return have - taken
-
-    uncached = take(outcome.uncached_input_tokens)
-    writes = take(outcome.cache_write_tokens)
-    reads = take(outcome.cache_read_tokens)
-    # The 5m/1h split is a breakdown of cache_write_tokens: shrink it to match.
-    writes_taken = outcome.cache_write_tokens - writes
-    writes_5m = max(0, outcome.cache_write_5m_tokens - writes_taken)
-    writes_taken -= outcome.cache_write_5m_tokens - writes_5m
-    return dataclasses.replace(
-        outcome,
-        uncached_input_tokens=uncached,
-        cache_write_tokens=writes,
-        cache_read_tokens=reads,
-        cache_write_5m_tokens=writes_5m,
-        cache_write_1h_tokens=max(0, outcome.cache_write_1h_tokens - writes_taken),
-        provider_input_tokens=max(0, outcome.provider_input_tokens - max(0, booked)),
-    )
-
-
 def dig_up_turn(proxy: Any, turn_id: str) -> dict[str, Any] | None:
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None:
@@ -1023,7 +989,7 @@ async def book_late_relay(
 
     if usage is not None:
         correction = RequestOutcome(
-            request_id=f"{tombstone.get('request_id') or turn_id}:late",
+            request_id=f"{tombstone.get('request_id') or turn_id}{LATE_RELAY_SUFFIX}",
             provider=str(tombstone.get("provider") or ""),
             model=str(tombstone.get("model") or ""),
             original_tokens=0,
@@ -1037,7 +1003,9 @@ async def book_late_relay(
         )
         completed = complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
         booked = int(tombstone.get("booked_input_tokens") or 0)
-        await proxy._record_request_outcome(net_of_booked_input(completed, booked))
+        await proxy._record_request_outcome(
+            dataclasses.replace(completed, expiry_booked_input_tokens=booked)
+        )
     logger.info("gateway turn %s: late relay booked as a usage correction", turn_id)
     return JSONResponse(
         {

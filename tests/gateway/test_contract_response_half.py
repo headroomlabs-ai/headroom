@@ -453,10 +453,9 @@ def test_expiry_records_draft_and_a_late_relay_books_usage_only(
     assert len(outcomes) == 2
     assert outcomes[0].output_tokens == 0
     assert outcomes[0].original_tokens == turn["tokens_before"]
-    # The expiry already counted the (estimated) prompt, which is larger than
-    # the 1 token relayed, so the correction adds no input on top of it.
-    assert outcomes[1].provider_input_tokens == 0 and outcomes[1].tokens_saved == 0
-    assert outcomes[1].usage_correction
+    assert outcomes[1].provider_input_tokens == 1 and outcomes[1].tokens_saved == 0
+    # The expiry's estimated prompt travels with it, to be counted once.
+    assert outcomes[1].usage_correction and outcomes[1].expiry_booked_input_tokens > 0
 
 
 def test_ttl_env_is_honoured(make_headroom_client, monkeypatch, outcome_spy) -> None:

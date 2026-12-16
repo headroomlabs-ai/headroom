@@ -372,14 +372,14 @@ def test_gw103_a_relay_after_expiry_books_a_usage_correction_once(
     assert expired.output_tokens == 0 and expired.tokens_saved > 0
     assert correction.output_tokens == 7 and correction.tokens_saved == 0
     assert correction.original_tokens == 0 and not correction.transforms_applied
-    # The expiry counted an estimated prompt; the correction adds only the rest.
+    # The expiry counted an estimated prompt; the correction says how much, so
+    # its booking adds only the rest.
     booked = expired.provider_input_tokens or expired.optimized_tokens
-    assert correction.provider_input_tokens == max(0, 900 - booked)
+    assert correction.expiry_booked_input_tokens == booked > 0
 
 
 def test_a_late_correction_nets_out_the_prompt_its_expiry_estimated():
-    from headroom.proxy.gateway_turn import net_of_booked_input
-    from headroom.proxy.outcome import RequestOutcome
+    from headroom.proxy.outcome import RequestOutcome, net_of_booked_input
 
     relayed = RequestOutcome(
         request_id="r:late",
@@ -492,6 +492,31 @@ def test_gw103_a_late_correction_is_not_another_request(
     )
     assert late.json()["status"] == "late"
     assert (counts(), metrics.tokens_output_total) == (before, output)  # a late 5xx adds nothing
+
+
+def test_gw103_a_late_relay_leaves_the_budget_holding_the_bill(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """The expiry books an estimated prompt (priced as uncached). Once the
+    provider's usage arrives late, the budget must hold what an on-time relay
+    would have booked, not that estimate as well."""
+    on_time = make_headroom_client(cost_tracking_enabled=True)
+    turn_id = compress(on_time, _chat(big_tool_history(), "conv-103f")).json()["turn_id"]
+    assert _relay(on_time, turn_id).status_code == 200
+    billed = on_time.app.state.proxy.cost_tracker.get_period_cost()
+
+    late = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [late])
+    proxy = late.app.state.proxy
+    turn_id = compress(late, _chat(big_tool_history(), "conv-103g")).json()["turn_id"]
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    late.portal.call(proxy.gateway_turns.sweep)
+    late.portal.call(_yield_loop)
+    estimated = proxy.cost_tracker.get_period_cost()
+    assert _relay(late, turn_id).json()["status"] == "late"
+
+    assert billed > 0 and estimated > billed  # the estimate ignored the cache
+    assert proxy.cost_tracker.get_period_cost() == pytest.approx(billed)
 
 
 async def _yield_loop() -> None:
