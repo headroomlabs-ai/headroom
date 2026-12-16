@@ -91,6 +91,15 @@ class GatewayRetrieval(FileRetrieval):
         # Re-derive the storage key on every GET, even for a known valid URL.
         return hashlib.sha256((owner + handle).encode()).hexdigest() + Path(handle).suffix
 
+    # Preview, publication and the session manifest use the owner-scoped
+    # storage key; the hint carries the handle a GET re-derives it from.
+    def _reference(self, text: str) -> tuple[str, str]:
+        suffix = Path(super()._file_name(text)).suffix
+        return self._names(text.encode(), suffix)
+
+    def _file_name(self, text: str) -> str:
+        return self._reference(text)[0]
+
     def _names(self, data: bytes, suffix: str) -> tuple[str, str]:
         owner = _owner.get()
         if owner is None:

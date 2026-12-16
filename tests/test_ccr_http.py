@@ -178,3 +178,32 @@ def test_usage_uses_authenticated_session_owner(gateway):
         body = {"session_id": "relay", "usage": {"cache_read_input_tokens": 100}}
         for headers, status in [({}, 401), (AUTH, 403), (BOB, 404), (ALICE, 200)]:
             assert client.post("/v1/usage", headers=headers, json=body).status_code == status
+
+
+async def test_preview_and_publication_use_gateway_names(tmp_path: Path):
+    # The hint must carry the handle a GET resolves, the manifest the disk key
+    # that pins it, and a replayed turn must yield the same working URL.
+    from types import SimpleNamespace
+
+    from headroom.ccr_files import bind_file_session
+    from headroom.ccr_http import GatewayRetrieval
+    from tests.test_ccr_files import MARKER
+
+    root = tmp_path / "private"
+    files = GatewayRetrieval(
+        root, Path("."), base_url="https://gateway.example", secret=b"s", max_bytes=62597
+    )
+    original = output()
+    await bind_file_session(SimpleNamespace(file_retrieval=files), "chat-1")
+    with files.bind_owner("alice-hash"):
+        hints = [files.render(original, MARKER) for _ in range(2)]
+    assert hints[0] == hints[1]
+    match = re.search(r"GET https://gateway.example/v1/ccr/([0-9a-f]{64}\.json)", hints[0])
+    assert match, hints[0]
+    handle = match[1]
+    assert files.read("alice-hash", handle, 0, None) == original.encode()
+    assert files.read("bob-hash", handle, 0, None) is None
+    (manifest,) = root.glob(".ccr-session-*")
+    disk_key = files._filename("alice-hash", handle)
+    assert manifest.read_text() == disk_key + "\n"
+    assert [p.name for p in root.glob("*.json")] == [disk_key]
