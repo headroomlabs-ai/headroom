@@ -2168,6 +2168,11 @@ def test_file_mode_temporary_port_is_launch_only(
     monkeypatch.chdir(tmp_path)
     _set_test_home(monkeypatch, tmp_path)
     monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"headers": {}, "timeout": 1000}}}})
+    )
     with (
         patch.object(wrap_mod.shutil, "which", return_value="opencode"),
         patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
@@ -2199,8 +2204,9 @@ def test_file_mode_does_not_merge_saved_upstream_credentials(
         patch.object(wrap_mod, "_unregister_proxy_client"),
         patch.object(wrap_mod, "_launch_tool") as launch,
     ):
-        result = runner.invoke(main, ["wrap", "opencode", "--no-serena"])
+        result = runner.invoke(main, ["wrap", "opencode", "--no-serena", "--memory"])
     assert result.exit_code != 0 and "--openai-api-url" in result.output
     assert "test-placeholder" not in result.output
     assert config.read_text() == saved
+    assert not (tmp_path / "AGENTS.md").exists()
     launch.assert_not_called()

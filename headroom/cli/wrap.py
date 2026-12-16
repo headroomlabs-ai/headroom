@@ -9318,8 +9318,8 @@ def opencode(
         force=True,
     )
 
-    # Setup memory MCP server for OpenCode (native tool integration)
-    if memory:
+    # Launch-time memory setup must follow the temporary provider check.
+    def setup_opencode_memory() -> None:
         click.echo("  Setting up memory for OpenCode...")
         mem_dir = Path.cwd() / ".headroom"
         mem_dir.mkdir(parents=True, exist_ok=True)
@@ -9329,6 +9329,8 @@ def opencode(
         _inject_memory_agents_md(agents_md)
 
     if prepare_only:
+        if memory:
+            setup_opencode_memory()
         inject_opencode_provider_config(port, extra_models, keep_user_entries=bool(openai_api_url))
         return
 
@@ -9413,17 +9415,18 @@ def opencode(
             stored_options = (
                 stored_provider.get("options") if isinstance(stored_provider, dict) else None
             )
-            if isinstance(stored_options, dict) and stored_options.keys() - {"baseURL"}:
+            if isinstance(stored_options, dict) and any(
+                value
+                for key, value in stored_options.items()
+                if key not in {"baseURL", "timeout", "chunkTimeout", "includeUsage"}
+            ):
                 raise click.ClickException(
                     "OpenCode has saved Headroom provider options. Specify --openai-api-url "
                     "for their intended upstream or remove those options before using a "
                     "temporary file retrieval proxy."
                 )
         if memory:
-            mem_dir = Path.cwd() / ".headroom"
-            _inject_memory_mcp_config(
-                os.environ.get("USER", os.environ.get("USERNAME", "default")),
-            )
+            setup_opencode_memory()
 
         # OpenCode 2.x otherwise attaches to an already-running background
         # service that never sees this launch's OPENCODE_CONFIG_CONTENT.
