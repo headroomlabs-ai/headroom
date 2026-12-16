@@ -14,6 +14,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from headroom.learn.lookups import detect_repeated_lookups
 from headroom.learn.models import SessionData
 from headroom.learn.plugins.claude import ClaudeCodePlugin
 from headroom.learn.plugins.codex import CodexPlugin
@@ -85,3 +88,36 @@ def test_codex_rollout_keeps_the_directory_it_ran_in(tmp_path: Path) -> None:
 
     assert result is not None
     assert result.cwd is None
+
+
+@pytest.mark.parametrize("cwd", ["", "."])
+def test_codex_rollouts_with_an_empty_or_relative_cwd_name_no_checkout(
+    tmp_path: Path, cwd: str
+) -> None:
+    # Neither "" nor "." says which checkout ran `cat README.md`: no session may count it.
+    sessions = []
+    for n in range(3):
+        jsonl = tmp_path / f"rollout{n}.jsonl"
+        lines = [
+            {"type": "session_meta", "payload": {"id": f"s{n}", "cwd": cwd}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": f"c{n}",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "cat README.md"}),
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "call_id": f"c{n}", "output": "hi"},
+            },
+        ]
+        jsonl.write_text("\n".join(json.dumps(line) for line in lines))
+        session = CodexPlugin()._scan_jsonl_session(jsonl)
+        assert session is not None
+        assert session.cwd is None
+        sessions.append(session)
+
+    assert detect_repeated_lookups(sessions, (Path("/repo"),)) == []

@@ -244,8 +244,6 @@ _UNC = "\\\\server\\share\\repo\\src\\pkg"
         (_UNC, 'cd "..\\..\\.."; cd repo/docs; cat a.md', ["docs/a.md"]),
         (_UNC, "cd ..; cd //server/share/repo/docs; cat a.md", ["docs/a.md"]),
         (_UNC, "cd ..; cd '\\\\other\\share\\repo'; cat a.md", []),
-        ("//server/share/repo/src/pkg", "cd ..; cd '..\\docs'; cat README.md", ["docs/README.md"]),
-        ("//server/share/repo/src", "cd ..; cd ../../repo/docs; cat a.md", ["docs/a.md"]),
     ],
 )
 def test_chained_cds_keep_a_windows_session_anchored(
@@ -269,6 +267,14 @@ def test_chained_cds_keep_a_windows_session_anchored(
 def test_chained_cds_in_a_posix_session_are_unchanged(command: str, expected: list[str]) -> None:
     keys = lookup_keys(_call("Bash", 0, command=command), (ROOT,), "/repo/src")
     assert [target for _, target in keys] == expected
+
+
+def test_a_posix_directory_starting_with_two_slashes_is_not_a_share():
+    # `//repo/src` on Linux is a POSIX path: `cd ..` goes up to `//repo`.
+    keys = lookup_keys(
+        _call("Bash", 0, command="cd ..; cat README.md"), (Path("//repo"),), "//repo/src"
+    )
+    assert keys == [("read", "README.md")]
 
 
 def test_a_codex_call_runs_in_its_own_workdir():

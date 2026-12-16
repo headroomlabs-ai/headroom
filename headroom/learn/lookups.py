@@ -86,8 +86,9 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # A Windows path a read tool may pass: `C:\repo\a.py`, `C:/repo/a.py`, `\\server\share`.
 _WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
-# A Windows directory a cd moves from, including a share written `//server/share`.
-_WINDOWS_DIR = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])")
+# A Windows directory a cd moves from: a drive, or a share written with
+# backslashes. `//repo/src` is a POSIX path, whose `..` is `//repo`.
+_WINDOWS_DIR = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")
 # `/tmp` stays a POSIX path even from a Windows directory (Git Bash).
 _POSIX_ABSOLUTE = re.compile(r"^/(?![\\/])")
 # A shell variable in a pattern (`"$name"`); a regex anchor (`return$`) is not one.
@@ -420,8 +421,8 @@ def _cd(args: list[str], cwd: str | None) -> str | None:
     target = next((a for a in args if not a.startswith("-")), None)
     if target is None or "$" in target or target.startswith("~"):
         return None
-    # Once a session is in a Windows directory (a drive, or a share with either
-    # slash), every later cd resolves with ntpath, which keeps the drive or
+    # Once a session is in a Windows directory (a drive, or a backslash share),
+    # every later cd resolves with ntpath, which keeps the drive or
     # share root (`C:\repo\..\..` is `C:\`; `\docs` is `C:\docs`) for
     # `_project_path` to reject when it is outside the project. Its result
     # keeps backslashes so the next cd still sees a Windows directory.

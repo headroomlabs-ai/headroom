@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .._shared import classify_error, is_error_content, normalize_tool_name
 from ..base import ConversationScanner, LearnPlugin
@@ -223,9 +223,14 @@ class CodexPlugin(LearnPlugin, ConversationScanner):
                         if isinstance(payload, dict):
                             session_id = payload.get("id", session_id)
                             # Every repo's rollouts land in one project: which repo
-                            # this one ran in is only known from here.
-                            if isinstance(payload.get("cwd"), str):
-                                cwd = payload["cwd"]
+                            # this one ran in is only known from here. Only an
+                            # absolute path names a checkout; "" or "." does not.
+                            meta_cwd = payload.get("cwd")
+                            if isinstance(meta_cwd, str) and (
+                                PurePosixPath(meta_cwd).is_absolute()
+                                or PureWindowsPath(meta_cwd).is_absolute()
+                            ):
+                                cwd = meta_cwd
                         continue
 
                     if entry.get("type") != "response_item":
