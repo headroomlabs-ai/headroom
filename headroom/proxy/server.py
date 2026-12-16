@@ -208,7 +208,7 @@ from headroom.proxy.query_log_policy import (
     redact_query_string_for_log,
 )
 from headroom.proxy.rate_limiter import TokenBucketRateLimiter
-from headroom.proxy.readiness import ReadinessGate, gateway_mode
+from headroom.proxy.readiness import KOMPRESS_WAIT_SECONDS, ReadinessGate, gateway_mode
 from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
 from headroom.proxy.savings_tracker import LITELLM_AVAILABLE
@@ -548,9 +548,16 @@ logging.getLogger("httpx").addFilter(_filter_httpx_probe_log)
 # before giving up on its one retry (see _warm).
 _WARM_BUSY_WAIT_SECONDS = 300.0
 # What the readiness gate compresses to prove a freshly loaded Kompress works.
-_KOMPRESS_SELF_TEST_TEXT = (
-    "This short paragraph exists only so the proxy can check, once at startup, "
-    "that the freshly loaded compression model really runs end to end."
+# Long enough to clear Kompress's minimum input size (64 words), and loose
+# enough prose that a working model drops some of it.
+_KOMPRESS_SELF_TEST_TEXT = " ".join(
+    [
+        "This paragraph exists only so that the proxy can check, once at startup,",
+        "that the freshly loaded compression model really does run end to end.",
+        "It is deliberately wordy and repetitive, and it says very little, so",
+        "that a working model has plenty of filler words that it can safely drop.",
+    ]
+    * 3
 )
 
 
@@ -2351,14 +2358,26 @@ class HeadroomProxy(
         slot = self.warmup.kompress
 
         def wait_kompress() -> bool:
-            thread.join()
+            thread.join(KOMPRESS_WAIT_SECONDS)
+            if thread.is_alive():
+                logger.warning(
+                    "Kompress warm-up still running after %.0f s; readiness goes on without it",
+                    KOMPRESS_WAIT_SECONDS,
+                )
+                return False
             return slot.status == "loaded"
 
         def self_test() -> bool:
-            result = compressor.compress(
+            # Kompress passes short or failing input through unchanged, so only
+            # dropped words prove inference ran. A CCR-free copy keeps the
+            # probe out of the store; it shares the loaded model.
+            if getattr(compressor, "_degraded_reason", None) is not None:
+                return False
+            probe = type(compressor)(replace(compressor.config, enable_ccr=False))
+            result = probe.compress(
                 _KOMPRESS_SELF_TEST_TEXT, allow_download=False, record_toin=False
             )
-            return isinstance(getattr(result, "compressed", None), str)
+            return bool(result.compressed_tokens < result.original_tokens)
 
         self.readiness.start(wait_kompress=wait_kompress, self_test=self_test)
 

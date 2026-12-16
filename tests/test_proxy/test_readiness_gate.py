@@ -22,15 +22,24 @@ from fastapi.testclient import TestClient
 
 from headroom.proxy import readiness
 from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app
+from headroom.transforms.kompress_compressor import KompressConfig
 
 
 class _FakeKompress:
-    def __init__(self) -> None:
-        self.compressed: list[str] = []
+    """Stands in for KompressCompressor: built from a config, halves its input."""
+
+    calls: list[tuple[str, bool]] = []
+    drops_words = True
+
+    def __init__(self, config: KompressConfig | None = None) -> None:
+        self.config = config or KompressConfig()
+        self._degraded_reason: str | None = None
 
     def compress(self, content: str, **_: object) -> SimpleNamespace:
-        self.compressed.append(content)
-        return SimpleNamespace(compressed=content[: len(content) // 2])
+        _FakeKompress.calls.append((content, self.config.enable_ccr))
+        n = len(content.split())
+        kept = n // 2 if _FakeKompress.drops_words else n
+        return SimpleNamespace(compressed=content, original_tokens=n, compressed_tokens=kept)
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +48,8 @@ def _env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(readiness.GATEWAY_ENV, raising=False)
     monkeypatch.delenv(readiness.REQUIRES_KOMPRESS_ENV, raising=False)
     readiness.clear_primes()
+    _FakeKompress.calls = []
+    _FakeKompress.drops_words = True
     yield
     readiness.clear_primes()
 
@@ -97,7 +108,9 @@ def test_gateway_readyz_is_503_until_kompress_loads_and_self_tests(
 
     assert check["state"] == "ready"
     assert check["kompress_seconds"] is not None
-    assert kompress_loading.fake.compressed, "the self-test compress never ran"
+    assert check["kompress_loaded"] is True
+    # The probe ran on a CCR-free copy, so it stored nothing.
+    assert _FakeKompress.calls and all(not ccr for _, ccr in _FakeKompress.calls)
 
 
 def test_outside_gateway_mode_readyz_does_not_wait_for_kompress(
@@ -167,3 +180,38 @@ def test_a_prime_past_its_budget_does_not_hold_readiness(
     assert time.monotonic() - started < 2
     assert gate.primes_timed_out == ["stuck"]
     assert "prime hook 'broken' failed" in caplog.text
+
+
+def test_a_self_test_that_drops_nothing_means_kompress_did_not_load(
+    monkeypatch: pytest.MonkeyPatch, kompress_loading: SimpleNamespace
+) -> None:
+    """Kompress passes short or failing input through unchanged: that is not a pass."""
+    monkeypatch.setenv(readiness.GATEWAY_ENV, "1")
+    _FakeKompress.drops_words = False
+    with _client() as client:
+        kompress_loading.release.set()
+        check = _wait_ready(client)["checks"]["readiness"]
+
+    assert _FakeKompress.calls, "the self-test compress never ran"
+    assert check["kompress_loaded"] is False
+
+
+def test_a_warm_up_that_never_ends_does_not_hold_readiness(
+    monkeypatch: pytest.MonkeyPatch, kompress_loading: SimpleNamespace
+) -> None:
+    monkeypatch.setenv(readiness.GATEWAY_ENV, "1")
+    monkeypatch.setattr("headroom.proxy.server.KOMPRESS_WAIT_SECONDS", 0.2)
+    with _client() as client:  # the warm-up is never released
+        check = _wait_ready(client)["checks"]["readiness"]
+    kompress_loading.release.set()
+
+    assert check["kompress_loaded"] is False
+    assert not _FakeKompress.calls
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan", "1e300", "soon"])
+def test_a_prime_timeout_that_cannot_be_waited_on_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv(readiness.PRIME_TIMEOUT_ENV, raw)
+    assert readiness.prime_timeout_seconds() == readiness.DEFAULT_PRIME_TIMEOUT_SECONDS

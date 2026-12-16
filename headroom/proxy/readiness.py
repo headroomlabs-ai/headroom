@@ -11,10 +11,11 @@ on call 2 rewrote the provider's cached prefix.
 In gateway mode (``HEADROOM_COMPRESS_ALLOW_REMOTE`` set, or
 ``HEADROOM_READY_REQUIRES_KOMPRESS=1``) ``/readyz`` therefore answers 503 until:
 
-1. the background Kompress warm-up has loaded the model and a tiny self-test
-   compress succeeded (skipped when Kompress is disabled, remote, or not warmed
-   in the background; a warm-up that fails makes the proxy ready without it,
-   with a WARNING), and
+1. the background Kompress warm-up has loaded the model and a self-test
+   compress actually dropped words (skipped when Kompress is disabled, remote,
+   or not warmed in the background; a warm-up that fails, or outlives
+   ``KOMPRESS_WAIT_SECONDS``, makes the proxy ready without it, with a
+   WARNING), and
 2. every registered prime callback has returned, or
    ``HEADROOM_READY_PRIME_TIMEOUT_SECONDS`` (default 120) has passed, which
    makes the proxy ready anyway with a WARNING.
@@ -39,6 +40,7 @@ raises is logged and counts as done.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -51,6 +53,8 @@ REQUIRES_KOMPRESS_ENV = "HEADROOM_READY_REQUIRES_KOMPRESS"
 GATEWAY_ENV = "HEADROOM_COMPRESS_ALLOW_REMOTE"
 PRIME_TIMEOUT_ENV = "HEADROOM_READY_PRIME_TIMEOUT_SECONDS"
 DEFAULT_PRIME_TIMEOUT_SECONDS = 120.0
+#: How long readiness waits for the Kompress warm-up before going on without it.
+KOMPRESS_WAIT_SECONDS = 600.0
 #: Transform label and tag on a ``/v1/compress`` served before the proxy is ready.
 WARMING_LABEL = "kompress_warming"
 
@@ -87,16 +91,23 @@ def gateway_mode() -> bool:
 
 def prime_timeout_seconds() -> float:
     raw = os.environ.get(PRIME_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PRIME_TIMEOUT_SECONDS
     try:
-        return max(0.0, float(raw)) if raw else DEFAULT_PRIME_TIMEOUT_SECONDS
+        value = float(raw)
     except ValueError:
+        value = math.nan
+    # Thread.join raises OverflowError past TIMEOUT_MAX, which would strand
+    # readiness in "priming"; infinity and NaN are not budgets either.
+    if not math.isfinite(value) or value > threading.TIMEOUT_MAX:
         log.warning(
-            "%s=%r is not a number of seconds; using %.0f",
+            "%s=%r is not a finite number of seconds; using %.0f",
             PRIME_TIMEOUT_ENV,
             raw,
             DEFAULT_PRIME_TIMEOUT_SECONDS,
         )
         return DEFAULT_PRIME_TIMEOUT_SECONDS
+    return max(0.0, value)
 
 
 class ReadinessGate:
@@ -106,6 +117,8 @@ class ReadinessGate:
         self.required = required
         self.state = "starting"
         self.kompress_seconds: float | None = None
+        #: Whether Kompress loaded and passed its self-test; None when not waited for.
+        self.kompress_loaded: bool | None = None
         self.prime_seconds: float | None = None
         self.ready_seconds: float | None = None
         self.primes_timed_out: list[str] = []
@@ -126,6 +139,7 @@ class ReadinessGate:
         return {
             "state": self.state,
             "kompress_seconds": _rounded(self.kompress_seconds),
+            "kompress_loaded": self.kompress_loaded,
             "prime_seconds": _rounded(self.prime_seconds),
             "ready_seconds": _rounded(self.ready_seconds),
             "primes_timed_out": list(self.primes_timed_out),
@@ -169,6 +183,7 @@ class ReadinessGate:
             if loaded and self_test is not None:
                 loaded = _call(self_test, "Kompress self-test")
             self.kompress_seconds = time.monotonic() - self._started
+            self.kompress_loaded = loaded
             if loaded:
                 kompress_note = f"Kompress loaded in {self.kompress_seconds:.1f} s"
                 log.info("Kompress: loaded and self-tested in %.1f s", self.kompress_seconds)
