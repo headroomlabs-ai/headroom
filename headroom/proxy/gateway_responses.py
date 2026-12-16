@@ -364,16 +364,22 @@ def message_text(message: Any) -> str | None:
     return None
 
 
+def view_maps_back(body: dict[str, Any], messages: list[dict[str, Any]]) -> bool:
+    """Do *messages* line up one-to-one with *body*'s text slots?"""
+    return len(messages) == len(build_view(body).slots)
+
+
 def apply_view(
     body: dict[str, Any],
     messages: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], bool]:
     """Write the view's text back into a copy of *body*.
 
-    Returns ``(body, applied)``. ``applied`` is False when the messages do not
-    line up with the slots rebuilt from *body*, in which case the body comes
-    back untouched: a transcript we cannot map confidently is one we must not
-    rewrite.
+    Returns ``(body, applied)``. ``applied`` is False when no text changed,
+    and also when the messages do not line up with the slots rebuilt from
+    *body* (:func:`view_maps_back` tells the two apart), in which case the
+    body comes back untouched: a transcript we cannot map confidently is one
+    we must not rewrite.
     """
     view = build_view(body)
     if len(messages) != len(view.slots):

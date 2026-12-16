@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 
 from headroom.proxy.gateway_responses import (
     VIEW_MARKER,
@@ -511,3 +512,44 @@ def test_a_codex_reread_gets_no_dedup_pointer_into_view_messages(make_headroom_c
 
     assert resp.status_code == 200, resp.text
     assert "same as msg" not in json.dumps(resp.json()["body"])
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def test_a_plain_string_input_goes_through_without_a_map_back_warning(make_headroom_client):
+    """Every short Responses request (`input` a plain string, or a turn with
+    nothing to shorten) logged "view did not map back": `apply_view` reports
+    "nothing changed" and "misaligned" the same way."""
+    client = make_headroom_client()
+    records = _Records()
+    gateway_log = logging.getLogger("headroom.proxy.gateway_turn")
+    gateway_log.addHandler(records)  # after startup: the proxy reconfigures logging
+    try:
+        resp = client.post(
+            "/v1/compress",
+            json={
+                "model": "gpt-5-codex",
+                "input": "Reply with the single word OK.",
+                "gateway": {"can_redrive": False, "can_relay_response": False},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["body"]["input"] == "Reply with the single word OK."
+        assert resp.json()["wire_shape"] == "openai_responses"
+        assert not [m for m in records.messages if "map back" in m]
+
+        # A view that really does not line up still says so.
+        body = codex_body()
+        body["messages"] = build_view(body).messages
+        mark_view(body)
+        build_provider_body(body, body["messages"][:-1], None)
+        assert [m for m in records.messages if "map back" in m]
+    finally:
+        gateway_log.removeHandler(records)

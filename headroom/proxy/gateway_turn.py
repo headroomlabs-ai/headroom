@@ -62,6 +62,7 @@ from headroom.proxy.gateway_responses import (
     is_responses_body,
     restore_additional_tools,
     set_responses_tools,
+    view_maps_back,
 )
 from headroom.proxy.gateway_shared_turns import (
     GRACE_SECONDS,
@@ -1630,10 +1631,12 @@ def build_provider_body(
     if carries_view(body):
         out, applied = apply_responses_view(out, messages)
         out.pop("messages", None)
-        if not applied and messages:
+        if not applied and not view_maps_back(out, messages):
             # The transcript goes out as it arrived while the answer's
             # `tokens_after` says otherwise, so say so once rather than let a
-            # gateway quietly report a saving that was not taken.
+            # gateway quietly report a saving that was not taken. A view that
+            # lines up but had nothing to shorten (a one-line `input` string,
+            # most short turns) is not this and is not worth a warning.
             logger.warning(
                 "gateway turn: Responses view did not map back; forwarding the original input"
             )
@@ -2193,7 +2196,7 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
             from headroom.proxy.gateway_responses import apply_view as apply_responses_view
 
             redrive_body, applied = apply_responses_view(redrive_body, step.messages)
-            if not applied and step.messages:
+            if not applied and not view_maps_back(redrive_body, step.messages):
                 logger.warning(
                     "gateway turn %s: re-drive view did not map back; sending the original input",
                     turn.turn_id,
