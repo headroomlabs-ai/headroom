@@ -11844,6 +11844,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.gateway_native import attach_view as attach_native_view
         from headroom.proxy.gateway_native import native_count, view_count, view_recent, view_shape
         from headroom.proxy.gateway_responses import build_view as build_responses_view
+        from headroom.proxy.gateway_responses import carries_view as carries_responses_view
         from headroom.proxy.gateway_responses import is_responses_body
         from headroom.proxy.gateway_responses import lift_additional_tools as lift_responses_tools
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
@@ -12207,9 +12208,11 @@ class OpenAIHandlerMixin:
                 "model_limit": context_limit,
                 **proxy_pipeline_kwargs(self.config),
             }
-            # A native body's pipeline numbers view messages, so a dedup
-            # pointer would name a message the model does not see.
-            if mode == "lossless" or native:
+            # A native or Responses body's pipeline numbers view messages, so a
+            # dedup pointer would name a message the model does not see: on
+            # Codex, `same as msg 10` pointed at a reasoning item while the
+            # original read was input item 9, and nothing numbers items.
+            if mode == "lossless" or native or carries_responses_view(body):
                 pipeline_kwargs["cross_turn_dedup_recoverable"] = False
             if compress_user_messages:
                 pipeline_kwargs["compress_user_messages"] = True

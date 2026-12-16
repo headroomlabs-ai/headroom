@@ -14,6 +14,7 @@ fidelity is the feature; the token saving is the easy part.
 from __future__ import annotations
 
 import copy
+import json
 
 from headroom.proxy.gateway_responses import (
     VIEW_MARKER,
@@ -468,3 +469,45 @@ def test_a_redrive_with_the_lift_off_adds_hook_tools_to_the_carrier(monkeypatch)
 
     assert "tools" not in body
     assert [t["name"] for t in body["input"][0]["tools"]] == ["a", "headroom_retrieve"]
+
+
+def test_a_codex_reread_gets_no_dedup_pointer_into_view_messages(make_headroom_client, monkeypatch):
+    """`[↑NL same as msg M]` numbers Headroom's view messages. In the LiteLLM
+    POC the second read of a file became `same as msg 10` while input item 10
+    was an empty reasoning item (the read was item 9) and nothing numbers
+    Responses items, so the model could not follow it to the file."""
+    monkeypatch.setenv("HEADROOM_DEDUPE", "1")
+    client = make_headroom_client()
+    source = "\n".join(f"def handler_{i}(value):\n    return value * {i}" for i in range(200))
+    items: list[dict] = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix it."}]}
+    ]
+    for n in (1, 2):
+        items.append(
+            {"type": "reasoning", "id": f"rs_{n}", "summary": [], "encrypted_content": ENCRYPTED}
+        )
+        items.append(
+            {
+                "type": "custom_tool_call",
+                "call_id": f"call_{n}",
+                "name": "exec",
+                "input": 'const r = await tools.exec_command({cmd:"cat app.py"});',
+            }
+        )
+        items.append(
+            {
+                "type": "custom_tool_call_output",
+                "call_id": f"call_{n}",
+                "output": [{"type": "input_text", "text": source}],
+            }
+        )
+    body = {
+        "model": "gpt-5-codex",
+        "input": items,
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+
+    resp = client.post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    assert "same as msg" not in json.dumps(resp.json()["body"])
