@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,11 @@ from headroom.learn._shared import claude_config_dir
 from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
 
 _JSON_FRONTMATTER_MARKER = "# headroom-frontmatter: json-v1"
+
+# Records which working directory Headroom last synced a Claude project folder for.
+PROJECT_IDENTITY_FILE = ".headroom-project"
+
+logger = logging.getLogger("headroom.memory.sync")
 
 
 def _sanitize_for_filename(text: str) -> str:
@@ -47,6 +54,70 @@ def encode_claude_project_path(project_path: Path | str) -> str:
     ``/home/me/my_app.v2`` becomes ``-home-me-my-app-v2``.
     """
     return re.sub(r"[^a-zA-Z0-9]", "-", str(project_path))
+
+
+def _normalize_project_path(path: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(str(path)))))
+
+
+def _session_project_paths(project_dir: Path) -> set[str]:
+    """Working directory each Claude Code session in the folder started in."""
+    paths: set[str] = set()
+    for jsonl_path in sorted(project_dir.glob("*.jsonl")):
+        try:
+            with open(jsonl_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"cwd"' not in line:
+                        continue
+                    try:
+                        cwd = json.loads(line).get("cwd")
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                    if isinstance(cwd, str) and cwd:
+                        paths.add(cwd)
+                        break
+        except OSError:
+            continue
+    return paths
+
+
+def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str | None:
+    """Why ``memory_dir`` may belong to another project, or None when it is safe to use.
+
+    Claude Code folds every non-alphanumeric character to ``-``, so sibling
+    checkouts such as ``my-app`` and ``my_app`` share one project folder. The
+    folder's owners are the directories its sessions started in plus the
+    project Headroom last synced there. Any owner that is neither this project
+    nor a directory inside it means the mapping is shared or ambiguous, and
+    automatic reads and writes must skip it.
+    """
+    mine = _normalize_project_path(project_path)
+    owners = _session_project_paths(memory_dir.parent)
+    marker = memory_dir / PROJECT_IDENTITY_FILE
+    try:
+        recorded = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        recorded = ""
+    if recorded:
+        owners.add(recorded)
+    others = sorted(
+        o
+        for o in owners
+        if (n := _normalize_project_path(o)) != mine and not n.startswith(mine + os.sep)
+    )
+    if not others:
+        return None
+    return f"{memory_dir.parent} is also used by {', '.join(others)}"
+
+
+def claim_claude_project(project_path: Path | str, memory_dir: Path) -> None:
+    """Record ``project_path`` as the project Headroom syncs ``memory_dir`` for."""
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    (memory_dir / PROJECT_IDENTITY_FILE).write_text(
+        str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
@@ -131,12 +202,24 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
     agent_name = "claude"
 
-    def __init__(self, memory_dir: Path | str) -> None:
+    def __init__(self, memory_dir: Path | str, project_path: Path | str | None = None) -> None:
+        """``project_path``: the project this folder is synced for. When given,
+        reads and writes are skipped if the folder also belongs to another
+        project (see ``claude_project_conflict``)."""
         self._memory_dir = Path(memory_dir)
+        self._project_path = project_path
+
+    def _conflict(self) -> str | None:
+        if self._project_path is None:
+            return None
+        conflict = claude_project_conflict(self._project_path, self._memory_dir)
+        if conflict:
+            logger.warning("Skipping Claude memory sync: %s", conflict)
+        return conflict
 
     async def read_memories(self) -> list[AgentMemory]:
         """Read all .md memory files (except MEMORY.md index)."""
-        if not self._memory_dir.exists():
+        if not self._memory_dir.exists() or self._conflict():
             return []
 
         memories: list[AgentMemory] = []
@@ -174,10 +257,12 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
         Also updates MEMORY.md index.
         """
-        if not memories:
+        if not memories or self._conflict():
             return 0
 
         self._memory_dir.mkdir(parents=True, exist_ok=True)
+        if self._project_path is not None:
+            claim_claude_project(self._project_path, self._memory_dir)
 
         written = 0
         new_index_entries: list[str] = []
