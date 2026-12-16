@@ -2320,8 +2320,9 @@ describe("Gemini round trip returns generated conversations as sent", () => {
         if (roll < 0.55) return media();
         if (roll > 0.85) return carried(role);
         if (role === "model") {
-          const call: any = { name: pick(["render", "read"]), args: { n: serial } };
-          if (chance(0.6)) call.id = `call_${serial++}`;
+          // Now and then a name or an id that a carrier of the conversation would get too.
+          const call: any = { name: pick(["render", "read", "carried_1", "carried_2"]), args: { n: serial } };
+          if (chance(0.6)) call.id = chance(0.15) ? `gemini_carried_${pick([1, 2, 3])}` : `call_${serial++}`;
           pending.push(call);
           return signed({ functionCall: call });
         }
@@ -2343,11 +2344,22 @@ describe("Gemini round trip returns generated conversations as sent", () => {
     );
 
   it("puts every part of 2,000 seeded conversations back where it was", () => {
+    let carriers = 0;
     for (let i = 0; i < 2000; i++) {
       const contents = conversation();
-      const back = openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(contents))));
+      const openai: any[] = geminiToOpenAI(contents);
+      const back = openAIToGemini(JSON.parse(JSON.stringify(openai)));
       expect(back, `conversation ${i}: ${JSON.stringify(contents)}`).toEqual(expected(contents));
+      // What the proxy knows a carrier by: it answers no call made before it.
+      const made = new Set<string>();
+      for (const message of openai) {
+        for (const call of message.tool_calls ?? []) made.add(call.id);
+        if (!message._headroomGemini?.carrier) continue;
+        carriers++;
+        expect(made.has(message.tool_call_id), `conversation ${i}: ${JSON.stringify(contents)}`).toBe(false);
+      }
     }
+    expect(carriers).toBeGreaterThan(100);
   });
 
   it("converts every prefix of a conversation to a prefix of its conversion", () => {
@@ -2478,6 +2490,52 @@ describe("Gemini functionResponse attachments travel where the proxy can price t
     expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(odd))))).toEqual(odd);
     const empty = turn({ response: { ok: true }, parts: [] });
     expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(empty))))).toEqual(empty);
+  });
+
+  it("gives a carrier an id that no call made before it has, generated or explicit", () => {
+    // The proxy knows a carrier as a tool message that answers no call. A call without an id
+    // is sent as `gemini_<name>`, so a function named `carried_4` takes the id turn 4's carrier
+    // would have, and a call can state that id outright.
+    const sourceThenChart = (...calls: any[]) => [
+      { role: "user", parts: [{ text: "Chart the handler latency." }] },
+      { role: "model", parts: [{ functionCall: { name: "fetch_source", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name: "fetch_source", response: { source: "def f(): pass" } } }] },
+      { role: "model", parts: calls.map((call) => ({ functionCall: { ...call, args: {} } })) },
+      { role: "user", parts: calls.map((call, k) => ({ functionResponse: { ...call, response: { ok: true }, ...(k === 0 ? { parts: [png] } : {}) } })) },
+      { role: "model", parts: [{ text: "Here is the chart." }] },
+    ];
+    const carrierId = (contents: any[]) => {
+      const openai = geminiToOpenAI(contents);
+      const carrier: any = openai.find((m: any) => m._headroomGemini?.carrier);
+      const callIds = openai.flatMap((m: any) => (m.tool_calls ?? []).map((tc: any) => tc.id));
+      expect(callIds).toContain("gemini_carried_4");
+      expect(callIds).not.toContain(carrier.tool_call_id);
+      expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+      return carrier.tool_call_id;
+    };
+
+    expect(carrierId(sourceThenChart({ name: "carried_4" }))).toBe("gemini_carried_4_1");
+    expect(carrierId(sourceThenChart({ id: "gemini_carried_4", name: "render" }))).toBe("gemini_carried_4_1");
+    expect(carrierId(sourceThenChart({ name: "carried_4" }, { id: "gemini_carried_4_1", name: "render" }))).toBe("gemini_carried_4_2");
+  });
+
+  it("keeps a carrier's id when a later call takes it, so a prefix still converts to a prefix", () => {
+    // Turn 1's carrier is sent before the model makes the call of turn 2, so its id cannot
+    // depend on that call. The proxy lets a call claim only the tool messages after it.
+    const contents = [
+      ...turn({ response: { ok: true }, parts: [png] }),
+      { role: "model", parts: [{ functionCall: { name: "carried_1", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name: "carried_1", response: { ok: true } } }] },
+    ];
+    const whole = geminiToOpenAI(contents);
+    expect(whole.map((m: any) => m.tool_call_id ?? m.tool_calls?.[0].id)).toEqual([
+      "call_1", "gemini_carried_1", "call_1", "gemini_carried_1", "gemini_carried_1",
+    ]);
+    for (let n = 0; n <= contents.length; n++) {
+      const prefix = geminiToOpenAI(contents.slice(0, n));
+      expect(prefix).toEqual(whole.slice(0, prefix.length));
+    }
+    expect(openAIToGemini(JSON.parse(JSON.stringify(whole)))).toEqual(contents);
   });
 });
 

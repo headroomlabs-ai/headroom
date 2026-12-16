@@ -694,32 +694,32 @@ def _attachment_carriers_after(messages: list[dict[str, Any]]) -> tuple[list[int
     """For each message, the number of attachment carriers that come after it, and the total.
 
     A client that cannot put a tool result's media into the result itself sends it
-    in a carrier: a tool message that answers no call of the conversation and holds
+    in a carrier: a tool message that answers no call made before it and holds
     content blocks, none of them text. It is there to be priced. It is not a turn of
     the conversation, so it takes no place when a position is counted from the end.
+    A call made after it cannot claim it: a client that sends a conversation as it
+    grows cannot know the ids still to come.
     """
-    call_ids = {
-        tc.get("id")
-        for msg in messages
-        if isinstance(msg, dict) and msg.get("role") == "assistant"
-        for tc in msg.get("tool_calls") or []
-        if isinstance(tc, dict)
-    }
+    made: set[Any] = set()
+    is_carrier = [False] * len(messages)
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            made.update(tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict))
+        elif msg.get("role") == "tool":
+            content = msg.get("content")
+            is_carrier[i] = (
+                isinstance(content, list)
+                and bool(content)
+                and msg.get("tool_call_id") not in made
+                and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+            )
     after = [0] * len(messages)
     carriers = 0
     for i in range(len(messages) - 1, -1, -1):
         after[i] = carriers
-        msg = messages[i]
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
-            continue
-        content = msg.get("content")
-        if (
-            isinstance(content, list)
-            and content
-            and msg.get("tool_call_id") not in call_ids
-            and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
-        ):
-            carriers += 1
+        carriers += is_carrier[i]
     return after, carriers
 
 

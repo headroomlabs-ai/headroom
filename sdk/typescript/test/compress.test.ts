@@ -432,6 +432,31 @@ describe("compress() restates positional config in proxy messages", () => {
     });
   });
 
+  it("does not count a carrier whose id a later call takes", async () => {
+    // Turn 4's carrier is `gemini_carried_4`. The model then calls a function named
+    // `carried_4` without an id, which is sent under the same id. A tool message answers a
+    // call made before it, so the carrier is still one: the last five turns are six proxy
+    // messages, and the count sent is five.
+    const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
+    const turns = [
+      { role: "user", parts: [{ text: "Chart the handler latency." }] },
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: "fetch_source", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_1", name: "fetch_source", response: { source: "def f(): pass" } } }] },
+      { role: "model", parts: [{ functionCall: { id: "call_2", name: "render_chart", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_2", name: "render_chart", response: { ok: true }, parts: [png] } }] },
+      { role: "model", parts: [{ functionCall: { name: "carried_4", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { name: "carried_4", response: { ok: true } } }] },
+    ];
+    const { client, calls } = capturingClient();
+    await compress(turns, { format: "gemini", client, config: { protectRecent: 5 } });
+
+    const { messages, config } = calls[0];
+    const source = messages.findIndex((m) => m.role === "tool" && m.tool_call_id === "call_1");
+    expect(messages.filter((m: any) => m.tool_call_id === "gemini_carried_4" || m.tool_calls?.[0].id === "gemini_carried_4")).toHaveLength(3);
+    expect(messages.length - source).toBe(6);
+    expect(config.protectRecent).toBe(5);
+  });
+
   it("restates protectRecent as the proxy messages of the last turns", async () => {
     const { client, calls } = capturingClient();
     // The last two turns (model call B, then its response and a note) are three proxy messages.

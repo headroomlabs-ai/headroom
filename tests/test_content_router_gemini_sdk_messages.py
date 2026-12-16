@@ -370,6 +370,70 @@ def test_stated_recent_window_is_counted_the_same_way(
     assert lost.messages[2]["content"] == _STUB
 
 
+def _call_named_like_the_carrier() -> list[dict[str, Any]]:
+    """A model call to a function named ``carried_4`` without an id, and its response.
+
+    The SDK sends a call that has no id as ``gemini_<name>``: here the id of turn 4's carrier.
+    """
+    return [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "gemini_carried_4",
+                    "type": "function",
+                    "function": {"name": "carried_4", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "content": '{"ok":true}',
+            "tool_call_id": "gemini_carried_4",
+            "_headroomGemini": {"call": {"name": "carried_4"}},
+        },
+    ]
+
+
+def test_a_later_call_does_not_claim_a_carrier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool message answers a call made before it, so a carrier stays one.
+
+    The carrier of the chart response is sent before the model makes the later call, under
+    an id that call then takes. The source result is still the fifth turn from the end.
+    """
+    messages = [*_source_then_chart(attachment=True)[:-1], *_call_named_like_the_carrier()]
+    _pin_source_code(monkeypatch, _source())
+    router = _stub_router(monkeypatch)
+
+    kept = router.apply(copy.deepcopy(messages), _get_tokenizer(), protect_recent=5)
+    lost = router.apply(copy.deepcopy(messages), _get_tokenizer(), protect_recent=4)
+
+    assert kept.messages == messages
+    assert lost.messages[2]["content"] == _STUB
+
+
+def test_a_block_message_under_the_id_of_an_earlier_call_takes_a_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The control for the test above, and why the SDK gives a carrier an id no call has.
+
+    A tool message of blocks that answers a call is a tool's result: a turn of the
+    conversation. Here the blocks come after the call whose id they are under, so the source
+    result is the fifth from the end and the default window does not reach it.
+    """
+    question, fetch, source, _chart_call, carrier, _chart_response, reply = _source_then_chart(
+        attachment=True
+    )
+    call, response = _call_named_like_the_carrier()
+    messages = [question, fetch, source, call, carrier, response, reply]
+    _pin_source_code(monkeypatch, _source())
+
+    result = _stub_router(monkeypatch).apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages[2]["content"] == _STUB
+
+
 @pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
 def test_adaptive_read_window_is_no_wider_for_a_carrier(
     monkeypatch: pytest.MonkeyPatch, attachment: bool

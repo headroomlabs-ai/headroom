@@ -35,16 +35,21 @@ function withProxyMessageCounts(
   }
   if (isCount(effective.protectRecent)) {
     // The proxy counts the recent window in turns of the conversation. A carrier takes no
-    // place in it: a tool message that answers no call and holds blocks, none of them text.
-    const callIds = new Set(proxyMessages.flatMap((m) => (m.tool_calls ?? []).map((tc: any) => tc.id)));
-    const isCarrier = (m: any) =>
-      m.role === "tool" &&
-      Array.isArray(m.content) &&
-      m.content.length > 0 &&
-      !callIds.has(m.tool_call_id) &&
-      !m.content.some((block: any) => block?.type === "text");
-    const recent = proxyMessages.slice(convertedBefore(messages.length - effective.protectRecent));
-    restated.protectRecent = recent.filter((m) => !isCarrier(m)).length;
+    // place in it: a tool message that answers no call made before it and holds blocks, none
+    // of them text.
+    const made = new Set<string>();
+    const isTurn = proxyMessages.map((m) => {
+      for (const tc of m.tool_calls ?? []) made.add(tc.id);
+      return !(
+        m.role === "tool" &&
+        Array.isArray(m.content) &&
+        m.content.length > 0 &&
+        !made.has(m.tool_call_id) &&
+        !m.content.some((block: any) => block?.type === "text")
+      );
+    });
+    const recent = isTurn.slice(convertedBefore(messages.length - effective.protectRecent));
+    restated.protectRecent = recent.filter(Boolean).length;
   }
   return Object.keys(restated).length > 0 ? { ...config, ...restated } : config;
 }

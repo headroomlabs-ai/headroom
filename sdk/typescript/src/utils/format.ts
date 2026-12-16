@@ -980,6 +980,8 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
   // When it is missing, pair the response with the call it answers by name, so the two
   // OpenAI ids still match and the turn keeps whatever per-call handling the proxy applies.
   const pendingCallIds = new Map<string, string[]>();
+  // The id of every call sent so far, stated or generated. A carrier's id is none of them.
+  const callIds = new Set<string>();
 
   for (const [turnIndex, msg] of messages.entries()) {
     const role = msg.role === "model" ? "assistant" : "user";
@@ -1037,6 +1039,7 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
       if (asides.length > 0) {
         openaiMsg.tool_calls = asides.map(({ p, position }): ToolCall => {
           const id = p.functionCall.id ?? `gemini_${p.functionCall.name}`;
+          callIds.add(id);
           const pending = pendingCallIds.get(p.functionCall.name) ?? [];
           pending.push(id);
           pendingCallIds.set(p.functionCall.name, pending);
@@ -1103,10 +1106,15 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
     }
     // The carrier goes ahead of the turn's own messages, which so keep their distance from the
     // end of the conversation. It is a tool message, never the latest user message, and holds
-    // blocks only, so there is nothing in it for the proxy to rewrite.
+    // blocks only, so there is nothing in it for the proxy to rewrite. The proxy knows it as
+    // a tool message that answers no call made before it, so its id is one no call so far
+    // has: a function named `carried_4` is sent as `gemini_carried_4`, and a call can state
+    // any id. A later call cannot be known here, and the proxy does not let it claim this.
     if (extra.length > 0) {
+      let id = `gemini_carried_${turnIndex}`;
+      for (let n = 1; callIds.has(id); n++) id = `gemini_carried_${turnIndex}_${n}`;
       result.push(withGeminiExtras(
-        { role: "tool", content: extra, tool_call_id: `gemini_carried_${turnIndex}` },
+        { role: "tool", content: extra, tool_call_id: id },
         { carrier: destinations },
       ));
     }
