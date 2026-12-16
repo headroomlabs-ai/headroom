@@ -12,6 +12,7 @@ from headroom.proxy.output_verbosity_policy import (
     STEERING_SUFFIX as _STEERING_SUFFIX,
 )
 from headroom.proxy.output_verbosity_policy import (
+    VERBOSITY_LEVELS,
     replace_or_append_steering_block,
     steering_text,
 )
@@ -139,7 +140,11 @@ def _apply_openai_chat_steering_block(body: dict[str, Any], text: str) -> bool:
 
 
 def _openai_chat_steering_block(messages: list[Any]) -> str | None:
-    """The steering block the steering target of ``messages`` carries, or None."""
+    """The steering block shaping placed on the steering target of ``messages``, or None.
+
+    Only a block whose text is exactly one this process steers with counts:
+    client-authored text that merely uses the same tags is the client's own.
+    """
     target_index = openai_chat_steering_target_index(messages)
     if target_index is None:
         return None
@@ -150,13 +155,13 @@ def _openai_chat_steering_block(messages: list[Any]) -> str | None:
         texts = [part.get("text") for part in content if isinstance(part, dict)]
     else:
         return None
+    blocks = [steering_text(level) for level in sorted(VERBOSITY_LEVELS)]
     for text in texts:
         if not isinstance(text, str):
             continue
-        start = text.find(_STEERING_SENTINEL)
-        end = text.find(_STEERING_SUFFIX, start) if start >= 0 else -1
-        if end >= 0:
-            return text[start : end + len(_STEERING_SUFFIX)]
+        for block in blocks:
+            if block is not None and block in text:
+                return block
     return None
 
 

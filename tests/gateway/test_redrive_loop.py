@@ -181,6 +181,24 @@ def test_redrive_keeps_the_steering_block_the_first_round_sent(
     assert second.messages[: len(first.messages)] == first.messages
 
 
+def test_redrive_leaves_client_text_in_steering_tags_alone(
+    headroom_client, fake_provider, make_gateway
+) -> None:
+    """L-PROVIDER with output shaping off: a client system prompt that uses the
+    steering tags for its own text reaches round 1 exactly as round 0 sent it."""
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    system = f"{STEERING_SENTINEL}\nClient rules.\n</headroom_output_shaping>\nMore rules."
+    body = _chat_body(messages=[{"role": "system", "content": system}, *big_tool_history()])
+
+    result = make_gateway().turn(body, "loop-client-tags")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert first.messages[0]["content"] == system
+    assert second.messages[: len(first.messages)] == first.messages
+
+
 def test_no_search_call_means_done_with_null_response(
     headroom_client, fake_provider, make_gateway
 ) -> None:
