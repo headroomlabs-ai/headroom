@@ -572,6 +572,7 @@ async def _book_usage_correction(handler: Any, relayed: RequestOutcome) -> None:
             provider_reported=billed > 0,
             count_request=False,
             book_cost=False,  # the budget is booked below, from the full usage
+            tier_prompt_tokens=relayed.provider_input_tokens,
         )
     if cost_tracker is not None and relayed.expiry_estimate_ref is None:
         # The estimate is in another replica's budget (or was kept): add only

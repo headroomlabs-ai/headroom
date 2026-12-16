@@ -598,6 +598,88 @@ def test_a_late_relay_elsewhere_prices_output_at_the_prompts_tier():
     assert tracker.get_period_cost() == pytest.approx(whole - prompt)
 
 
+def _late_correction(**usage: Any) -> Any:
+    from headroom.proxy.outcome import RequestOutcome
+
+    return RequestOutcome(
+        request_id="req-1:late",
+        provider="openai",
+        model=usage.pop("model", "gpt-5.5"),
+        original_tokens=0,
+        optimized_tokens=0,
+        output_tokens=usage.pop("output_tokens", 0),
+        tokens_saved=0,
+        attempted_input_tokens=0,
+        usage_correction=True,
+        **usage,
+    )
+
+
+async def _book(tracker: Any, outcome: Any) -> None:
+    from types import SimpleNamespace
+
+    from headroom.proxy.outcome import _book_usage_correction
+
+    await _book_usage_correction(SimpleNamespace(metrics=object(), cost_tracker=tracker), outcome)
+
+
+def test_a_late_relay_elsewhere_reports_output_at_the_prompts_tier():
+    """/stats output cost follows the provider's whole prompt, as on time,
+    even though only the net token volume is added."""
+    import asyncio
+
+    from headroom.proxy.cost import CostTracker
+
+    on_time, late = CostTracker(), CostTracker()
+    on_time.record_tokens(
+        "gpt-5.5", 0, 300_000, uncached_tokens=300_000, output_tokens=1_000, provider_reported=True
+    )
+    correction = _late_correction(
+        provider_input_tokens=300_000,
+        uncached_input_tokens=300_000,
+        output_tokens=1_000,
+        expiry_booked_input_tokens=300_000,
+    )
+    asyncio.run(_book(late, correction))
+    assert late.stats()["output_cost_usd"] == pytest.approx(on_time.stats()["output_cost_usd"])
+
+
+def test_an_explicit_zero_input_settles_as_measured():
+    import asyncio
+
+    from headroom.proxy.cost import CostTracker
+
+    tracker = CostTracker()
+    model = "claude-sonnet-4-5"
+    tracker.record_tokens(model, 0, 10_000, budget_ref="req-1")  # the expiry's estimate
+    assert tracker.period_cost_breakdown()["estimated_usd"] > 0
+    correction = _late_correction(
+        model=model, output_tokens=7, expiry_booked_input_tokens=10_000, expiry_estimate_ref="req-1"
+    )
+    asyncio.run(_book(tracker, correction))
+    output = tracker.estimate_cost(model=model, input_tokens=0, output_tokens=7)
+    assert tracker.period_cost_breakdown()["estimated_usd"] == 0
+    assert tracker.get_period_cost() == pytest.approx(output)
+
+
+def test_a_relay_with_cache_counts_but_no_prompt_keeps_the_estimate(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    late = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [late])
+    proxy = late.app.state.proxy
+    turn_id = compress(late, _chat(big_tool_history(), "conv-103m")).json()["turn_id"]
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    late.portal.call(proxy.gateway_turns.sweep)
+    late.portal.call(_yield_loop)
+    estimate = proxy.cost_tracker.get_period_cost()
+    usage = {"completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 0}}
+    body = {"turn_id": turn_id, "status": 200, "usage": usage}
+    assert late.post("/v1/compress/response", json=body).json()["status"] == "late"
+    output = proxy.cost_tracker.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
+    assert proxy.cost_tracker.get_period_cost() == pytest.approx(estimate + (output or 0.0))
+
+
 def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
     from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
 
@@ -832,3 +914,19 @@ def test_gw109_cache_confirmation_on_a_is_published_for_other_replicas(replicas,
     ).json()
     assert done["usage_applied"] is True
     assert shared_redis.hget(meta_key, "t") != token, "A did not publish the confirmed state"
+
+
+def test_a_discard_after_a_failed_take_keeps_another_replicas_claim(shared_redis):
+    """The owner's take failed and it falls back to deleting the record: if
+    another replica's taken marker is there, it must stay, and the owner must
+    learn the turn was booked elsewhere."""
+    from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
+
+    turns = SharedTurns(shared_redis)
+    assert turns.put("r1.def", {"outcome": {}}, 10)
+    assert isinstance(turns.take("r1.def"), dict)  # another replica's claim
+    assert turns.discard("r1.def") is TAKEN
+    assert turns.take("r1.def") is TAKEN
+    assert turns.put("r1.ghi", {"outcome": {}}, 10)
+    assert turns.discard("r1.ghi") is True
+    assert turns.take("r1.ghi") is None

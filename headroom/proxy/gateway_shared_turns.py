@@ -50,6 +50,13 @@ _TAKEN_VALUE = "__taken__"
 # GET, and when there was a record, replace it with the taken marker for the
 # record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
 # both read the record, and the marker outlives the record's own window.
+# Delete the record unless another replica's taken marker is there; returns 0
+# when it is (the claim is kept), 1 otherwise.
+_DISCARD = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+return 1
+"""
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
 if v and v ~= ARGV[1] then
@@ -92,6 +99,7 @@ class SharedTurns:
         self._guard = Guard("gateway turns", "gateway_turn")
         self._prefix = f"{key_prefix()}:turn:"
         self._take_script = client.register_script(_TAKE)
+        self._discard_script = client.register_script(_DISCARD)
 
     def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         """Store ``record``; ``False`` when it is not JSON or Redis failed."""
@@ -113,10 +121,17 @@ class SharedTurns:
             return TAKEN
         return self._decode(key, raw)
 
-    def discard(self, turn_id: str) -> bool:
-        """Delete the record; ``False`` when Redis failed."""
+    def discard(self, turn_id: str) -> Any:
+        """Delete the record, atomically keeping another replica's claim:
+        :data:`TAKEN` when one is there, ``True`` when deleted (or absent),
+        ``False`` when Redis failed."""
         key = self._prefix + turn_id
-        return self._guard.call("write", lambda: self._client.delete(key), None) is not None
+        done = self._guard.call(
+            "write", lambda: self._discard_script(keys=[key], args=[_TAKEN_VALUE]), None
+        )
+        if done is None:
+            return False
+        return TAKEN if int(done) == 0 else True
 
     def bury(self, turn_id: str, tombstone: dict[str, Any]) -> bool:
         return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS)

@@ -509,3 +509,51 @@ def test_billed_usage_is_written_in_the_responses_own_shape() -> None:
         "total_tokens": 734,
         "prompt_tokens_details": {"cached_tokens": 300},
     }
+
+
+def test_a_late_round_adds_to_the_usage_relayed_before_expiry(headroom_client, outcome_spy) -> None:
+    """Round 0 relays 100/5 and re-drives; the turn expires before round 1's
+    120/7 arrives. The two bookings must total 220/12, and a relay naming the
+    wrong round is refused without consuming the late correction."""
+    from tests.gateway import redrive_hook_ext
+    from tests.gateway.fake_provider import openai_text_response, openai_tool_call_response
+    from tests.gateway.samples import big_tool_history, openai_tools
+
+    redrive_hook_ext.register()
+    outcomes = outcome_spy(headroom_client)
+    search_call = openai_tool_call_response(
+        "search_tools", {"query": "deferred"}, usage={"prompt_tokens": 100, "completion_tokens": 5}
+    )
+    body = {"model": "gpt-4o", "messages": big_tool_history(), "tools": openai_tools()}
+    compress = headroom_client.post(
+        "/v1/compress",
+        json={**body, "gateway": {"can_redrive": True, "can_relay_response": True}},
+    ).json()
+    turn_id = compress["turn_id"]
+    first = headroom_client.post(
+        "/v1/compress/response",
+        json={
+            "turn_id": turn_id,
+            "round": 0,
+            "usage": search_call["usage"],
+            "response": search_call,
+        },
+    ).json()
+    assert first["action"] == "redrive"
+
+    registry = registry_of(headroom_client)
+    headroom_client.portal.call(lambda: registry.sweep(registry._clock() + 10_000))
+
+    final = openai_text_response("done", usage={"prompt_tokens": 120, "completion_tokens": 7})
+    wrong = headroom_client.post(
+        "/v1/compress/response",
+        json={"turn_id": turn_id, "round": 0, "usage": final["usage"], "response": final},
+    )
+    assert wrong.status_code == 400, wrong.text
+    late = headroom_client.post(
+        "/v1/compress/response",
+        json={"turn_id": turn_id, "round": 1, "usage": final["usage"], "response": final},
+    )
+    assert late.json()["status"] == "late", late.text
+    assert sum(o.provider_input_tokens for o in outcomes) == 220
+    assert sum(o.output_tokens for o in outcomes) == 12

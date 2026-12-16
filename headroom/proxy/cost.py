@@ -1143,6 +1143,7 @@ class CostTracker:
         count_request: bool = True,
         budget_ref: str | None = None,
         book_cost: bool = True,
+        tier_prompt_tokens: int = 0,
     ):
         """Record token counts per model and accumulate request cost for budget enforcement.
 
@@ -1150,7 +1151,10 @@ class CostTracker:
         counted (a late gateway usage relay): cost, no extra request.
         ``budget_ref`` labels the request's budget entry (its request id) for
         :meth:`settle_estimate`; ``book_cost=False`` books tokens only, leaving
-        the budget to a :meth:`settle_estimate` call.
+        the budget to a :meth:`settle_estimate` call. ``tier_prompt_tokens``:
+        the provider's whole prompt when the counts booked here are only part
+        of it (a late relay's net volume), so the long-context tier follows
+        what the provider billed.
 
         Args:
             model: Model name.
@@ -1222,7 +1226,7 @@ class CostTracker:
         billed_prompt = max(0, cache_read_tokens) + write_eff + max(0, uncached_tokens)
         threshold = _long_context_threshold(model)
         # Spend is billed by the provider's tier, set by its own count.
-        billed_forwarded = max(billed_prompt, tokens_sent)
+        billed_forwarded = max(billed_prompt, tokens_sent, tier_prompt_tokens)
         long_context = billed_forwarded > threshold
         # Removed tokens are valued at the larger of that and Headroom's local
         # count, as the savings tracker does, so the session summary and
@@ -1522,7 +1526,9 @@ class CostTracker:
             uncached_tokens=uncached_tokens,
             output_tokens=output_tokens,
             ref=ref,
-            measured=bool(uncached_tokens or cache_read_tokens or cache_write_tokens),
+            # Called only when the relay reported an input count: an explicit
+            # zero is a measurement too.
+            measured=True,
         )
         if settled is not None:
             self._book_cost(settled)
