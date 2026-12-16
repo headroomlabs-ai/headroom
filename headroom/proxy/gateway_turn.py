@@ -38,6 +38,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -799,6 +800,9 @@ class PendingTurnRegistry:
         # Outcome drafts whose expiry ran with no event loop to record them
         # on; flushed by the next expiry that does (see on_turn_expired).
         self.orphaned_outcomes: list[RequestOutcome] = []
+        # turn_id -> the task booking that turn's expiry: a late relay waits
+        # for it, so its settlement never runs before the estimate it settles.
+        self.expiry_bookings: dict[str, asyncio.Task[Any]] = {}
         # Turns booked on expiry, when no shared store holds their tombstone:
         # turn_id -> (expires_at, tombstone). Bounded like the turns.
         self._tombstones: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
@@ -880,6 +884,10 @@ class PendingTurnRegistry:
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries,
             }
+
+
+def _forget_booking(bookings: dict[str, Any], turn_id: str, _task: Any) -> None:
+    bookings.pop(turn_id, None)
 
 
 def _spawn(coro: Any) -> asyncio.Task[Any] | None:
@@ -1008,7 +1016,16 @@ async def book_late_relay(
         completed = complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
         booked = int(tombstone.get("booked_input_tokens") or 0)
         ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
-        here = ledger is not None and tombstone.get("ledger") == ledger
+        # Settle only with an input count to settle to: an output-only relay
+        # leaves the estimate as the prompt's cost (explicit 0 replaces it).
+        input_reported = usage.input_tokens is not None or usage.has_cache_signal
+        here = ledger is not None and tombstone.get("ledger") == ledger and input_reported
+        registry = getattr(proxy, "gateway_turns", None)
+        pending = registry.expiry_bookings.get(turn_id) if registry is not None else None
+        if pending is not None:
+            # The relay can arrive in the same sweep that expired the turn,
+            # before the expiry's booking has run: settle after it.
+            await asyncio.wait({pending})
         await proxy._record_request_outcome(
             dataclasses.replace(
                 completed,
@@ -1064,7 +1081,13 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     if draft is not None:
         to_record.append(draft)
     for outcome in to_record:
-        if _spawn(proxy._record_request_outcome(outcome)) is None:
+        task = _spawn(proxy._record_request_outcome(outcome))
+        if task is not None and outcome is draft and registry is not None:
+            registry.expiry_bookings[turn.turn_id] = task
+            task.add_done_callback(
+                functools.partial(_forget_booking, registry.expiry_bookings, turn.turn_id)
+            )
+        if task is None:
             if orphans is not None:
                 orphans.append(outcome)
             logger.warning(

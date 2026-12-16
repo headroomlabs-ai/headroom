@@ -487,6 +487,58 @@ def test_gw101_past_the_marker_window_an_owner_does_not_guess(replicas, outcome_
     assert [o for spy in spies for o in spy] == []
 
 
+def test_gw103_a_relay_in_the_expiring_sweep_settles_after_the_booking(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """No sweep ran before the late relay: its own lookup expires the turn and
+    schedules the estimate's booking. Settlement must still replace that
+    estimate, not run first and leave it behind."""
+    on_time = make_headroom_client(cost_tracking_enabled=True)
+    turn_id = compress(on_time, _chat(big_tool_history(), "conv-103i")).json()["turn_id"]
+    assert _relay(on_time, turn_id).status_code == 200
+    billed = on_time.app.state.proxy.cost_tracker.get_period_cost()
+
+    late = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [late])
+    proxy = late.app.state.proxy
+    turn_id = compress(late, _chat(big_tool_history(), "conv-103j")).json()["turn_id"]
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    assert _relay(late, turn_id).json()["status"] == "late"
+    late.portal.call(_yield_loop)
+    assert proxy.cost_tracker.get_period_cost() == pytest.approx(billed)
+
+
+def test_gw103_an_output_only_late_relay_keeps_the_prompt_estimate(
+    shared_redis, make_headroom_client, monkeypatch
+):
+    """A relay that reports no input count leaves the expiry's estimate as the
+    prompt's cost and adds the output; an explicit zero input replaces it."""
+    late = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [late])
+    proxy = late.app.state.proxy
+
+    def expire(session: str) -> str:
+        turn_id = compress(late, _chat(big_tool_history(), session)).json()["turn_id"]
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        late.portal.call(proxy.gateway_turns.sweep)
+        late.portal.call(_yield_loop)
+        return turn_id
+
+    def relay(turn_id: str, usage: dict[str, Any]) -> None:
+        body = {"turn_id": turn_id, "status": 200, "usage": usage}
+        assert late.post("/v1/compress/response", json=body).json()["status"] == "late"
+
+    output = proxy.cost_tracker.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
+    before = proxy.cost_tracker.get_period_cost()
+    relay(expire("conv-103k"), {"completion_tokens": 7})
+    estimate = proxy.cost_tracker.get_period_cost() - before - output
+    assert estimate > 0  # the prompt estimate is still there
+
+    before = proxy.cost_tracker.get_period_cost()
+    relay(expire("conv-103l"), {"prompt_tokens": 0, "completion_tokens": 7})
+    assert proxy.cost_tracker.get_period_cost() - before == pytest.approx(output)
+
+
 def test_gw103_a_late_relay_on_another_replica_books_only_beyond_the_estimate(
     shared_redis, make_headroom_client, monkeypatch
 ):
