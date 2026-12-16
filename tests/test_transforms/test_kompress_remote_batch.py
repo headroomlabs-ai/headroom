@@ -1,0 +1,132 @@
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import httpx
+import pytest
+
+from headroom.transforms import kompress_remote
+from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+from headroom.transforms.kompress_compressor import KompressConfig
+from headroom.transforms.kompress_remote import RemoteKompressBatch, RemoteKompressCompressor
+
+
+def sample(i):
+    return " ".join(f"example{i}text{j}" for j in range(200))
+
+
+class Tokenizer:
+    def count_text(self, text):
+        return len(text.split())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_router_real_parallel_misses(monkeypatch, enabled):
+    monkeypatch.setenv("HEADROOM_KOMPRESS_ENDPOINT", "https://example.test")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "2")
+    monkeypatch.setenv(
+        "HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "/compress_batch" if enabled else ""
+    )
+    router = ContentRouter(ContentRouterConfig(ccr_inject_marker=False))
+    calls = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        calls.append((request.url.path, payload["target_ratio"]))
+        if "contents" in payload:
+            return httpx.Response(
+                200, json={"results": [{"compressed": c[:30]} for c in payload["contents"]]}
+            )
+        return httpx.Response(200, json={"compressed": payload["content"][:30]})
+
+    client = router._get_remote_kompress()
+    client._client.close()
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        msgs = [{"role": "tool", "content": sample(i)} for i in range(2)]
+        result = router.apply(
+            msgs, Tokenizer(), force_kompress=True, min_tokens_to_compress=10, target_ratio=0.3
+        )
+        assert [m["content"] for m in result.messages] == [sample(i)[:30] for i in range(2)]
+        assert calls == ([("/compress_batch", 0.3)] if enabled else [("/compress", 0.3)] * 2)
+    finally:
+        client.close()
+
+
+def paired(handler, ratios=(0.25, 0.25), cap=2, enable_ccr=False):
+    client = RemoteKompressCompressor(
+        "https://example.test",
+        token="test",
+        batch_path="/compress_batch",
+        config=KompressConfig(enable_ccr=enable_ccr),
+        transport=httpx.MockTransport(handler),
+    )
+    batch = RemoteKompressBatch(2, 2)
+    ready = threading.Barrier(2)
+
+    def run(i):
+        ready.wait(timeout=2)
+        return client.compress(
+            sample(i),
+            target_ratio=ratios[i],
+            _batch=batch,
+            _time_budget_cap_seconds=cap,
+            ccr_original="original " + sample(i),
+            record_toin=False,
+        )
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            return list(pool.map(run, range(2)))
+    finally:
+        client.close()
+
+
+def test_ccr_per_item_and_malformed_sibling(monkeypatch):
+    writes = []
+
+    def store(source, compressed, count, **kwargs):
+        writes.append((source, compressed, count, kwargs))
+        return "deadbeef"
+
+    monkeypatch.setattr(kompress_remote, "store_kompress_in_ccr", store)
+
+    def handler(request):
+        assert request.headers["authorization"] == "Bearer test"
+        data = json.loads(request.content)
+        assert data["target_ratio"] == 0.25
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"compressed": "short" if c == sample(0) else None} for c in data["contents"]
+                ]
+            },
+        )
+
+    first, second = paired(handler, enable_ccr=True)
+    assert "deadbeef" in first.compressed
+    assert first.compressed_tokens < first.original_tokens
+    assert second.compressed == sample(1)
+    assert writes == [("original " + sample(0), "short", 201, {"record_toin": False})]
+
+
+def test_mismatched_count_fails_open():
+    results = paired(
+        lambda request: httpx.Response(200, json={"results": [{"compressed": "wrong"}]})
+    )
+    assert [r.compressed for r in results] == [sample(0), sample(1)]
+
+
+def test_distinct_ratios_use_single_contract():
+    def handler(request):
+        data = json.loads(request.content)
+        assert request.url.path == "/compress"
+        return httpx.Response(200, json={"compressed": str(data["target_ratio"])})
+
+    assert [r.compressed for r in paired(handler, (0.25, 0.5), cap=None)] == ["0.25", "0.5"]
+
+
+def test_spent_budget_skips_network():
+    results = paired(lambda request: pytest.fail("unexpected POST"), cap=0.001)
+    assert [r.compressed for r in results] == [sample(0), sample(1)]

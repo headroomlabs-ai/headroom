@@ -102,6 +102,7 @@ from .relevance_split import build_relevance_query, plan_relevance_split, segmen
 
 if TYPE_CHECKING:
     from ..cache.result_store import ResultStore
+    from .kompress_remote import RemoteKompressBatch
 
 logger = logging.getLogger(__name__)
 
@@ -3223,6 +3224,7 @@ class _PerRequestRuntimeState:
 
     compression_policy: Any = None
     target_ratio: float | None = None
+    remote_batch: RemoteKompressBatch | None = None
     # Whether an `apply()` call owns this state and the ML budget therefore
     # applies. False on the INSTANCE-SCOPED DEFAULT that direct `compress()`
     # callers read (see `ContentRouter.__init__`): that object is shared by
@@ -3267,6 +3269,7 @@ class _PerRequestRuntimeState:
 # ContextVar (names only matter for repr/debugging; uniqueness avoids any
 # confusion when introspecting multiple router instances in one process).
 _runtime_state_var_ids = itertools.count()
+_remote_client_init_lock = threading.Lock()
 
 
 class ContentRouter(Transform):
@@ -3933,10 +3936,15 @@ class ContentRouter(Transform):
     ) -> tuple[RouterCompressionResult, float]:
         """Compress with wall-clock timing.  Used by parallel executor."""
         t0 = time.perf_counter()
-        result = self.compress(
-            content, context=context, bias=bias, precomputed_detection=precomputed_detection
-        )
-        return result, (time.perf_counter() - t0) * 1000
+        try:
+            result = self.compress(
+                content, context=context, bias=bias, precomputed_detection=precomputed_detection
+            )
+            return result, (time.perf_counter() - t0) * 1000
+        finally:
+            batch = self._runtime_state_var.get().remote_batch
+            if batch is not None:
+                batch.task_done()
 
     def compress(
         self,
@@ -5991,6 +5999,10 @@ class ContentRouter(Transform):
                             or getattr(compressor, "accepts_time_budget_cap", False)
                         ):
                             compress_kwargs["_time_budget_cap_seconds"] = _remaining
+                        if _ml_state.remote_batch is not None and compressor is getattr(
+                            self, "_kompress_remote", None
+                        ):
+                            compress_kwargs["_batch"] = _ml_state.remote_batch
                         _ml_started = time.monotonic()
                         try:
                             result = compressor.compress(text_to_compress, **compress_kwargs)
@@ -6606,16 +6618,21 @@ class ContentRouter(Transform):
             # (Modal) deployments are unaffected: os.environ.get with a default
             # distinguishes "unset" (use /compress) from an explicit empty value
             # (the operator's endpoint is already a complete URL).
-            self._kompress_remote = RemoteKompressCompressor(
-                endpoint=endpoint,
-                token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
-                config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
-                path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
-                headers=parse_endpoint_headers(
-                    os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
-                ),
-            )
-            logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
+            # Cold parallel misses must share the same client and connection pool.
+            with _remote_client_init_lock:
+                if getattr(self, "_kompress_remote", None) is not None:
+                    return self._kompress_remote
+                self._kompress_remote = RemoteKompressCompressor(
+                    endpoint=endpoint,
+                    token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
+                    config=KompressConfig(enable_ccr=self.config.ccr_inject_marker),
+                    path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH),
+                    batch_path=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip(),
+                    headers=parse_endpoint_headers(
+                        os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_HEADERS")
+                    ),
+                )
+                logger.info("Kompress: using remote endpoint %s", self._kompress_remote.url)
         return self._kompress_remote
 
     def _get_image_optimizer(self) -> Any:
@@ -7948,6 +7965,18 @@ class ContentRouter(Transform):
                 # concurrently — it raises `RuntimeError` — so the snapshot
                 # must not be shared/reused across submissions) and run
                 # `_timed_compress` inside it on the worker thread.
+                if (
+                    self.config.enable_kompress
+                    and not self._runtime_skip_kompress
+                    and self._runtime_kompress_model != "disabled"
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "").strip()
+                    and os.environ.get("HEADROOM_KOMPRESS_ENDPOINT", "").strip()
+                ):
+                    from .kompress_remote import RemoteKompressBatch
+
+                    self._runtime_state_var.get().remote_batch = RemoteKompressBatch(
+                        max_workers, len(pending_tasks)
+                    )
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
                     for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
