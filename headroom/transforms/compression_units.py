@@ -183,6 +183,22 @@ def _compress_live_text_with_markers(
     return "".join(parts), transforms, last_router_result
 
 
+def _render_tool_retrieval(
+    unit: CompressionUnit, router: ContentRouter, original: str, replacement: str
+) -> str:
+    """Render only newly compressed text, leaving existing hints untouched."""
+    config = getattr(router, "config", None)
+    files = getattr(config, "file_retrieval", None)
+    if (
+        config is not None
+        and files is not None
+        and config.ccr_inject_marker
+        and unit.role == "tool"
+    ):
+        return files.render(original, replacement)
+    return replacement
+
+
 def _compress_marker_free_text(
     text: str,
     *,
@@ -204,12 +220,13 @@ def _compress_marker_free_text(
         question=unit.question,
         bias=unit.bias,
     )
-    if router_result.compressed == core:
+    replacement = _render_tool_retrieval(unit, router, core, router_result.compressed)
+    if replacement == core:
         return text, [], router_result
 
     strategy = router_result.strategy_used.value
     return (
-        f"{leading}{router_result.compressed}{trailing}",
+        f"{leading}{replacement}{trailing}",
         [
             f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:{strategy}",
             strategy,
@@ -339,16 +356,7 @@ def compress_unit_with_router(
     finally:
         if target_ratio is not None:
             router._runtime_target_ratio = prior_target_ratio
-    replacement = router_result.compressed
-    config = getattr(router, "config", None)
-    files = getattr(config, "file_retrieval", None)
-    if (
-        config is not None
-        and files is not None
-        and config.ccr_inject_marker
-        and unit.role == "tool"
-    ):
-        replacement = files.render(unit.text, replacement)
+    replacement = _render_tool_retrieval(unit, router, unit.text, router_result.compressed)
     strategy = router_result.strategy_used.value
     if replacement == unit.text:
         return _with_reason(

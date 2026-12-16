@@ -8101,7 +8101,9 @@ class ContentRouter(Transform):
 
         if files is not None:
             for index, slot in enumerate(result_slots):
-                if slot is not None and index >= frozen_message_count:
+                if slot is not None and (
+                    index >= frozen_message_count or index in frozen_unlock_slots
+                ):
                     result_slots[index] = files.message(originals[index], slot)
 
         # Build final message list from slots
