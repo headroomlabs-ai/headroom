@@ -7845,6 +7845,8 @@ class ContentRouter(Transform):
                                 if published == source:
                                     netcost_rollback(checkpoint)
                                     result_slots[i] = message
+                                    if collect_diagnostics:
+                                        _diag[i] = "passthrough:file_unpublished"
                                     continue
                                 cached_compressed = published
                         result_slots[i] = {**message, "content": cached_compressed}
@@ -8114,6 +8116,8 @@ class ContentRouter(Transform):
                             if candidate == source:
                                 netcost_rollback(checkpoint)
                                 result_slots[slot_idx] = message
+                                if collect_diagnostics:
+                                    _diag[slot_idx] = "passthrough:file_unpublished"
                                 continue
                     result_slots[slot_idx] = {**message, "content": candidate}
                     transforms_applied.append(
