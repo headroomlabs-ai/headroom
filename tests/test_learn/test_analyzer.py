@@ -390,9 +390,9 @@ class TestLLMResponseParser:
             (RecommendationTarget.MEMORY_FILE, "Environment"),
             (RecommendationTarget.CONTEXT_FILE, "environment"),
         ]
-        # A line that renders nothing keeps the two lists apart, as under two headings.
+        # An empty HTML block keeps the two lists apart, as under two headings.
         assert recs[0].content == (
-            "- Use `.venv/bin/python`\n\n[//]: # (headroom:learn)\n\n- No network: no `uv run`"
+            "- Use `.venv/bin/python`\n\n<div></div>\n\n- No network: no `uv run`"
         )
         assert recs[0].estimated_tokens_saved == 1500
 

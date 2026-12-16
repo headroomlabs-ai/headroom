@@ -308,11 +308,20 @@ class TestClaudeCodeWriter:
         local_content = (proj.project_path / "CLAUDE.local.md").read_text()
         assert "Use uv" in local_content
 
-    def _write_parsed(self, proj, saved: str, rules: list[tuple[str, str] | dict]) -> str:
+    def _write_parsed(
+        self,
+        proj,
+        saved: str,
+        rules: list[tuple[str, str] | dict],
+        before: str = "",
+        after: str = "",
+    ) -> str:
         from headroom.learn.analyzer import _parse_llm_response
 
         local = proj.project_path / "CLAUDE.local.md"
-        local.write_text(f"{_MARKER_START}\n## Headroom Learned Patterns\n\n{saved}{_MARKER_END}\n")
+        local.write_text(
+            f"{before}{_MARKER_START}\n## Headroom Learned Patterns\n\n{saved}{_MARKER_END}\n{after}"
+        )
         recs = _parse_llm_response(
             {
                 "context_file_rules": [
@@ -381,6 +390,39 @@ class TestClaudeCodeWriter:
         assert '<code class="language-sh">make test\n</code>' in html
         assert "<li>Validate the template</li>" in html
 
+    def test_list_separator_leaves_the_files_own_link_references_alone(self, tmp_path):
+        """The line keeping two merged lists apart must not define a reference label."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [("Recovery", "2. Restart the worker"), ("Recovery", "7. Verify replication")],
+            before="Use [the runbook][//] for recovery.\n\n",
+            after="\n[//]: docs/recovery.md\n",
+        )
+
+        html = MarkdownIt("commonmark").render(content)
+        assert content.count("### Recovery\n") == 1
+        assert '<a href="docs/recovery.md">the runbook</a>' in html
+        assert '<ol start="2">' in html and '<ol start="7">' in html
+
+    def test_a_link_defined_by_the_other_rule_keeps_one_heading(self, tmp_path):
+        """Reference definitions are document-wide, so they do not keep merged rules apart."""
+        content = self._write_parsed(
+            _project(tmp_path),
+            "",
+            [
+                ("Recovery", "Use [the runbook] for worker recovery."),
+                (
+                    "Recovery",
+                    "Verify replication after recovery.\n\n[the runbook]: docs/recovery.md",
+                ),
+            ],
+        )
+
+        assert content.count("### Recovery\n") == 1
+        html = MarkdownIt("commonmark").render(content)
+        assert '<a href="docs/recovery.md">the runbook</a>' in html
+
     def test_an_escaped_comment_does_not_split_a_merged_heading(self, tmp_path):
         """The writer escapes comment delimiters, so an open comment hides nothing."""
         content = self._write_parsed(
@@ -428,7 +470,10 @@ class TestClaudeCodeWriter:
             out = MarkdownIt("commonmark").render(
                 self._write_parsed(_project(tmp_path / name), "", rules)
             )
-            return out.replace("<h3>Recovery</h3>\n", "").replace("<h3>Recovery 2</h3>\n", "")
+            # headings aside, only the empty separator block may differ: it shows nothing
+            for hidden in ("<h3>Recovery</h3>\n", "<h3>Recovery 2</h3>\n", "<div></div>\n"):
+                out = out.replace(hidden, "")
+            return out
 
         def rule(section: str, content: str, tokens: int) -> dict:
             return {"section": section, "content": content, "estimated_tokens_saved": tokens}

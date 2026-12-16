@@ -115,21 +115,43 @@ def _after_paragraph(body: str, annotated: bool) -> bool:
     return annotated and not _needs_gap(body)
 
 
-# A link reference definition renders nothing; a blank line, then it, ends any list,
-# paragraph or HTML block a blank line alone would not, so the next body starts afresh.
-_BODY_SEPARATOR = "[//]: # (headroom:learn)"
+# An empty HTML block renders nothing visible and, after a blank line, ends any list or
+# paragraph, so the next body starts afresh. It defines no link reference label, so it
+# cannot redefine one the file already uses, and sanitize_block_text leaves it as is.
+_BODY_SEPARATOR = "<div></div>"
 
 
-def _render_body(body: str, annotated: bool) -> str:
-    """HTML of *body* written under a heading, as ``_build_section`` writes it."""
+def _body_lines(body: str, annotated: bool) -> list[str]:
+    """Lines ``_build_section`` writes below a heading for *body*."""
     safe = sanitize_block_text(body)
     closed = _close_open_fence(safe, _after_paragraph(safe, annotated))
-    lines = ["### x"]
+    lines = []
     if annotated:
         lines.append("*~1 tokens/session saved*")
         if _needs_gap(closed):
             lines.append("")
-    html: str = _MARKDOWN.render("\n".join([*lines, closed, ""]))
+    return [*lines, closed]
+
+
+def _render_without(source: str, row: int, kind: str) -> str | None:
+    """HTML of *source* without its top-level *kind* block on line *row*; None if absent.
+
+    Link references resolve over the whole *source*, the dropped block included.
+    """
+    env: dict[str, object] = {}
+    tokens = _MARKDOWN.parse(source, env)
+    index = next(
+        (
+            i
+            for i, t in enumerate(tokens)
+            if t.type == kind and t.level == 0 and t.map is not None and t.map[0] == row
+        ),
+        None,
+    )
+    if index is None:
+        return None
+    del tokens[index : index + (3 if kind == "heading_open" else 1)]  # open, inline, close
+    html: str = _MARKDOWN.renderer.render(tokens, _MARKDOWN.options, env)
     return html
 
 
@@ -138,19 +160,33 @@ def join_bodies(first: str, second: str, annotated: bool = False) -> str | None:
 
     The joined body must render, below the heading and the savings line when
     ``annotated``, as *first* below them followed by *second* below a heading of its
-    own: no list, paragraph, HTML block or link reference runs from one into the other.
-    *first* has its open code fence closed. When a blank line alone is not enough
-    (two lists would become one, an ordered list would renumber), a separator line
-    that renders nothing goes between them. Returns None when neither keeps both
-    bodies as they are (raw HTML such as ``<pre>`` left open): they then stay apart.
+    own, both in one document (link reference definitions reach across headings):
+    no list, paragraph or HTML block runs from one into the other. *first* has its
+    open code fence closed. When a blank line alone is not enough (two lists would
+    become one, an ordered list would renumber), an empty HTML block goes between
+    them. Returns None when neither keeps both bodies as they are (raw HTML such as
+    ``<pre>`` left open): they then stay apart.
     """
-    heading = _MARKDOWN.render("### x\n")
-    expected = _render_body(first, annotated) + _render_body(second, False)[len(heading) :]
+    above = "\n".join(["### x", *_body_lines(first, annotated), "", ""])
+    expected = _render_without(
+        above + "\n".join(["### x", *_body_lines(second, False), ""]),
+        len(_LINE.findall(above)),
+        "heading_open",
+    )
+    if expected is None:  # the first body swallows the next heading
+        return None
     safe = sanitize_block_text(first)
     closing = _close_open_fence(safe, _after_paragraph(safe, annotated))[len(safe) :]
-    for gap in ("\n\n", f"\n\n{_BODY_SEPARATOR}\n\n"):
+    for separator in (None, _BODY_SEPARATOR):
+        gap = "\n\n" if separator is None else f"\n\n{separator}\n\n"
         joined = f"{first}{closing}{gap}{second}"
-        if _render_body(joined, annotated) == expected:
+        source = "\n".join(["### x", *_body_lines(joined, annotated), ""])
+        if separator is None:
+            rendered: str | None = _MARKDOWN.render(source)
+        else:
+            # the separator sits where the second heading did
+            rendered = _render_without(source, len(_LINE.findall(above)), "html_block")
+        if rendered == expected:
             return joined
     return None
 
