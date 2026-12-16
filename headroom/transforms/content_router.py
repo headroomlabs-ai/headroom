@@ -7406,6 +7406,19 @@ class ContentRouter(Transform):
                     return files.preview(source, candidate)
             return candidate
 
+        # A gate admission is provisional until its file is published. When
+        # publication fails the slot stays verbatim, so it must not open the
+        # batch floor or count as admitted.
+        def netcost_checkpoint() -> tuple[int | None, dict[str, int], int]:
+            return netcost_batch_state.get("floor"), dict(route_counts), len(transforms_applied)
+
+        def netcost_rollback(checkpoint: tuple[int | None, dict[str, int], int]) -> None:
+            floor, counts, applied = checkpoint
+            netcost_batch_state["floor"] = floor
+            route_counts.clear()
+            route_counts.update(counts)
+            del transforms_applied[applied:]
+
         frozen_unlock_slots: set[int] = set()
         for i, message in enumerate(messages):
             if i < frozen_message_count:
@@ -7807,6 +7820,7 @@ class ContentRouter(Transform):
                 # context pressure unless pinned by a frozen verdict).
                 if cached_ratio < accept_threshold:
                     cached_compressed = render_candidate(i, cached_compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=i,
                         original_tokens=tokenizer.count_text(content),
@@ -7824,6 +7838,15 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[i] = "passthrough:netcost_blocked"
                     else:
+                        if files is not None and message.get("role") == "tool":
+                            source = originals[i].get("content")
+                            if isinstance(source, str):
+                                published = files.render(source, cached[0])
+                                if published == source:
+                                    netcost_rollback(checkpoint)
+                                    result_slots[i] = message
+                                    continue
+                                cached_compressed = published
                         result_slots[i] = {**message, "content": cached_compressed}
                         transforms_applied.append(f"router:{cached_strategy}:{cached_ratio:.2f}")
                         compressed_details.append(f"{cached_strategy}:{cached_ratio:.2f}")
@@ -8068,6 +8091,7 @@ class ContentRouter(Transform):
                     if freeze_decision:
                         self._record_frozen_verdict(content_key, True)
                     candidate = render_candidate(slot_idx, result.compressed)
+                    checkpoint = netcost_checkpoint()
                     if netcost_enabled and not self._net_cost_allows(
                         slot_idx=slot_idx,
                         original_tokens=tokenizer.count_text(task_content),
@@ -8086,28 +8110,9 @@ class ContentRouter(Transform):
                     if files is not None and message.get("role") == "tool":
                         source = originals[slot_idx].get("content")
                         if isinstance(source, str):
-                            prior_floor = (
-                                netcost_batch_state.get("floor") if netcost_batch_state else None
-                            )
                             candidate = files.render(source, result.compressed)
                             if candidate == source:
-                                if netcost_batch_state is not None and prior_floor is None:
-                                    netcost_batch_state.pop("floor", None)
-                                route_counts["netcost_allowed"] = max(
-                                    0, route_counts.get("netcost_allowed", 1) - 1
-                                )
-                                route_counts["netcost_frozen_unlocked"] = max(
-                                    0, route_counts.get("netcost_frozen_unlocked", 0) - 1
-                                )
-                                transforms_applied[:] = [
-                                    item
-                                    for item in transforms_applied
-                                    if item
-                                    not in (
-                                        "router:netcost_batch_admit",
-                                        "router:netcost_frozen_unlock",
-                                    )
-                                ]
+                                netcost_rollback(checkpoint)
                                 result_slots[slot_idx] = message
                                 continue
                     result_slots[slot_idx] = {**message, "content": candidate}
