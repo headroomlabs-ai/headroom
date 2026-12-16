@@ -7,15 +7,19 @@ that folder for the project it does not belong to, in both directions.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
 
 import pytest
 
-from headroom.memory.sync import sync_export, sync_import
+import headroom.memory.sync_adapters.claude_code as claude_code
+from headroom.memory.sync import sync, sync_export, sync_import
 from headroom.memory.sync_adapters.claude_code import (
+    PROJECT_IDENTITY_FILE,
     ClaudeCodeAdapter,
+    acquire_claude_project,
     claude_project_conflict,
     encode_claude_project_path,
 )
@@ -136,3 +140,111 @@ class TestWriterSkipsAnotherProjectsFolder:
         _session(memory_dir.parent, dash)
         writer = ClaudeCodeMemoryWriter(project_path=underscore, memory_dir=memory_dir)
         assert writer.export(_entries("my_app"), dry_run=False).files_written
+
+
+class TestFoldersWithoutKnownOwner:
+    @pytest.mark.asyncio
+    async def test_folder_written_before_ownership_was_recorded_is_skipped(
+        self, tmp_path, siblings, monkeypatch
+    ):
+        # An older Headroom exported my-app's notes: files, but no sessions and no owner record.
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        _note(memory_dir, "headroom_build", "my-app builds with make release")
+        (memory_dir / "MEMORY.md").write_text("# Memory\n- my-app note\n", encoding="utf-8")
+        before = {p.name: p.read_text(encoding="utf-8") for p in memory_dir.glob("*.md")}
+
+        store = FakeBackend()
+        store.add_memory("my_app builds with tox", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await sync_import(store, adapter, "u") == 0
+        assert await sync_export(store, adapter, "u") == 0
+        writer = ClaudeCodeMemoryWriter(project_path=underscore)
+        assert writer.export(_entries("my_app"), dry_run=False).files_written == []
+        assert writer.export_topics(_entries("my_app"), dry_run=False) == {}
+
+        assert {p.name: p.read_text(encoding="utf-8") for p in memory_dir.glob("*.md")} == before
+        assert [m.content for m in await store.get_user_memories("u")] == ["my_app builds with tox"]
+
+    def test_empty_folder_is_claimed_on_first_use(self, tmp_path, siblings):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        assert acquire_claude_project(dash, memory_dir) is None
+        assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8").strip() == str(dash)
+        assert acquire_claude_project(underscore, memory_dir) is not None
+
+
+class TestSkippedSyncIsNotCachedAsCurrent:
+    @pytest.mark.asyncio
+    async def test_sync_runs_again_once_ownership_is_corrected(self, tmp_path, siblings):
+        dash, _ = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        _note(memory_dir, "release", "my-app releases from the release branch")
+        (memory_dir / PROJECT_IDENTITY_FILE).write_text(str(tmp_path / "elsewhere") + "\n")
+        state = tmp_path / "state.json"
+        store = FakeBackend()
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=dash)
+
+        assert (await sync(store, adapter, "u", state_path=state)).imported == 0
+        (memory_dir / PROJECT_IDENTITY_FILE).write_text(str(dash) + "\n")
+        assert (await sync(store, adapter, "u", state_path=state)).imported == 1
+
+
+class TestInterleavedFirstUse:
+    def test_losing_checkout_cannot_write_or_read_the_winners_notes(
+        self, tmp_path, siblings, monkeypatch
+    ):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        deploy = [
+            MemoryEntry(
+                content=f"my_app deploy step {i}", category="deploy", created_at=time.time()
+            )
+            for i in range(2)
+        ]
+
+        # my_app passes the ownership check of an empty folder, then pauses before it claims and
+        # writes; meanwhile my-app exports two build entries.
+        real_link = claude_code.os.link
+        paused: list[str] = []
+
+        def pause_my_app(src, dst):
+            if not paused and str(underscore) in Path(src).read_text(encoding="utf-8"):
+                paused.append("my_app")
+                claude_code.os.link = real_link
+                rival = ClaudeCodeMemoryWriter(project_path=dash)
+                assert rival.export(_entries("my-app"), dry_run=False).files_written
+                assert rival.export_topics(_entries("my-app"), dry_run=False)
+            return real_link(src, dst)
+
+        monkeypatch.setattr(claude_code.os, "link", pause_my_app)
+        late = ClaudeCodeMemoryWriter(project_path=underscore)
+        assert late.export_topics(deploy, dry_run=False) == {}
+        assert late.export(deploy, dry_run=False).files_written == []
+        assert paused == ["my_app"]
+
+        assert not (memory_dir / "headroom_deploy.md").exists()
+        assert "my_app" not in (memory_dir / "MEMORY.md").read_text(encoding="utf-8")
+        assert (
+            asyncio.run(ClaudeCodeAdapter(memory_dir, project_path=underscore).read_memories())
+            == []
+        )
+        mine = asyncio.run(ClaudeCodeAdapter(memory_dir, project_path=dash).read_memories())
+        assert {m.source_file for m in mine} == {"headroom_build.md"}
+
+    def test_second_claim_on_a_race_sees_the_winner(self, tmp_path, siblings, monkeypatch):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        real_link = claude_code.os.link
+
+        def rival_claims_first(src, dst):
+            # Both passed the check; the rival's record lands first.
+            Path(dst).write_text(str(dash) + "\n", encoding="utf-8")
+            return real_link(src, dst)
+
+        monkeypatch.setattr(claude_code.os, "link", rival_claims_first)
+        assert acquire_claude_project(underscore, memory_dir) is not None
+        assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8").strip() == str(dash)
+        assert not list(memory_dir.glob(f"{PROJECT_IDENTITY_FILE}.*"))

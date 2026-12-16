@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -87,15 +88,15 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     Claude Code folds every non-alphanumeric character to ``-``, so sibling
     checkouts such as ``my-app`` and ``my_app`` share one project folder. The
     folder's owners are the directories its sessions started in plus the
-    project Headroom last synced there. Any owner that is neither this project
-    nor a directory inside it means the mapping is shared or ambiguous, and
-    automatic reads and writes must skip it.
+    project Headroom recorded there. Any owner that is neither this project
+    nor a directory inside it makes the mapping shared or ambiguous. A folder
+    that already holds memory files but records no owner (written before
+    ownership was recorded) is ambiguous too; an empty folder is free to claim.
     """
     mine = _normalize_project_path(project_path)
     owners = _session_project_paths(memory_dir.parent)
-    marker = memory_dir / PROJECT_IDENTITY_FILE
     try:
-        recorded = marker.read_text(encoding="utf-8").strip()
+        recorded = (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8").strip()
     except OSError:
         recorded = ""
     if recorded:
@@ -105,19 +106,41 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
         for o in owners
         if (n := _normalize_project_path(o)) != mine and not n.startswith(mine + os.sep)
     )
-    if not others:
-        return None
-    return f"{memory_dir.parent} is also used by {', '.join(others)}"
+    if others:
+        return f"{memory_dir.parent} is also used by {', '.join(others)}"
+    if not owners and memory_dir.is_dir() and any(memory_dir.glob("*.md")):
+        return f"{memory_dir} holds memory files but records no owning project"
+    return None
 
 
-def claim_claude_project(project_path: Path | str, memory_dir: Path) -> None:
-    """Record ``project_path`` as the project Headroom syncs ``memory_dir`` for."""
+def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | None:
+    """Claim ``memory_dir`` for ``project_path`` before writing; the conflict if it is not ours.
+
+    The owner record is created with ``os.link``, which fails when the record
+    already exists, so of two checkouts claiming an empty folder at once only
+    one wins. The check runs again after the attempt, so the loser sees the
+    winner's record and must not write.
+    """
+    conflict = claude_project_conflict(project_path, memory_dir)
+    if conflict:
+        return conflict
     memory_dir.mkdir(parents=True, exist_ok=True)
-    (memory_dir / PROJECT_IDENTITY_FILE).write_text(
-        str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    marker = memory_dir / PROJECT_IDENTITY_FILE
+    if not marker.exists():
+        tmp = memory_dir / f"{PROJECT_IDENTITY_FILE}.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            tmp.write_text(
+                str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            try:
+                os.link(tmp, marker)
+            except FileExistsError:
+                pass
+        finally:
+            tmp.unlink(missing_ok=True)
+    return claude_project_conflict(project_path, memory_dir)
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
@@ -257,12 +280,15 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
         Also updates MEMORY.md index.
         """
-        if not memories or self._conflict():
+        if not memories:
             return 0
+        if self._project_path is not None:
+            conflict = acquire_claude_project(self._project_path, self._memory_dir)
+            if conflict:
+                logger.warning("Skipping Claude memory sync: %s", conflict)
+                return 0
 
         self._memory_dir.mkdir(parents=True, exist_ok=True)
-        if self._project_path is not None:
-            claim_claude_project(self._project_path, self._memory_dir)
 
         written = 0
         new_index_entries: list[str] = []
@@ -366,7 +392,15 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         memory_md.write_text(content, encoding="utf-8", newline="\n")
 
     def fingerprint(self) -> str:
-        """Hash of all .md filenames + contents for change detection."""
+        """Hash of all .md filenames + contents for change detection.
+
+        A folder skipped for ownership has its own fingerprint, so a sync that
+        skipped it is not taken as up to date once ownership is resolved.
+        """
+        if self._project_path is not None:
+            conflict = claude_project_conflict(self._project_path, self._memory_dir)
+            if conflict:
+                return "skipped-" + hashlib.sha256(conflict.encode()).hexdigest()[:16]
         if not self._memory_dir.exists():
             return "empty"
 

@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from headroom.memory.sync_adapters.claude_code import (
-    claim_claude_project,
+    acquire_claude_project,
     claude_project_conflict,
     encode_claude_project_path,
     logger,
@@ -36,14 +36,21 @@ class ClaudeCodeMemoryWriter(AgentWriter):
         super().__init__(project_path, token_budget)
         self._memory_dir = memory_dir
 
-    def _shared_folder_conflict(self) -> str | None:
+    def _shared_folder_conflict(self, dry_run: bool) -> str | None:
         """Why the default project folder may belong to another project (None if safe).
 
-        An explicit ``memory_dir`` is the caller's choice and is not checked.
+        A real export claims the folder first (see ``acquire_claude_project``);
+        a dry run only checks. An explicit ``memory_dir`` is the caller's
+        choice and is not checked.
         """
         if self._memory_dir:
             return None
-        conflict = claude_project_conflict(self._project_path, self.default_path().parent)
+        folder = self.default_path().parent
+        conflict = (
+            claude_project_conflict(self._project_path, folder)
+            if dry_run
+            else acquire_claude_project(self._project_path, folder)
+        )
         if conflict:
             logger.warning("Skipping Claude memory export: %s", conflict)
         return conflict
@@ -54,13 +61,10 @@ class ClaudeCodeMemoryWriter(AgentWriter):
         output_path: Path | None = None,
         dry_run: bool = True,
     ) -> ExportResult:
-        """Export to MEMORY.md, skipping a project folder shared with another project."""
-        if output_path is None and self._shared_folder_conflict():
+        """Export to MEMORY.md, skipping a project folder that is not this project's."""
+        if output_path is None and memories and self._shared_folder_conflict(dry_run):
             return ExportResult(dry_run=dry_run)
-        result = super().export(memories, output_path=output_path, dry_run=dry_run)
-        if output_path is None and not dry_run and result.files_written and not self._memory_dir:
-            claim_claude_project(self._project_path, self.default_path().parent)
-        return result
+        return super().export(memories, output_path=output_path, dry_run=dry_run)
 
     def format_memories(self, memories: list[MemoryEntry]) -> str:
         """Format as Claude Code MEMORY.md section."""
@@ -114,7 +118,7 @@ class ClaudeCodeMemoryWriter(AgentWriter):
             Dict of filename → content for topic files written.
         """
         topic_files: dict[str, str] = {}
-        if self._shared_folder_conflict():
+        if memories and self._shared_folder_conflict(dry_run):
             return topic_files
 
         # Group by category
@@ -150,7 +154,5 @@ class ClaudeCodeMemoryWriter(AgentWriter):
             if not dry_run:
                 memory_dir.mkdir(parents=True, exist_ok=True)
                 (memory_dir / filename).write_text(content, encoding="utf-8", newline="\n")
-                if not self._memory_dir:
-                    claim_claude_project(self._project_path, memory_dir)
 
         return topic_files
