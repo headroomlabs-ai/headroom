@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
-from headroom.ccr_files import bind_file_session
+from headroom.ccr_files import bind_file_session, bind_http_file_session
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
@@ -4468,7 +4468,7 @@ class OpenAIHandlerMixin:
         openai_session_id = self.session_tracker_store.compute_session_id(
             request, model, original_client_messages
         )
-        await bind_file_session(self, openai_session_id)
+        await bind_http_file_session(self, request)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
             openai_session_id, "openai", messages=original_client_messages
         )
@@ -6979,7 +6979,7 @@ class OpenAIHandlerMixin:
         _responses_session_id = self.session_tracker_store.compute_session_id(
             request, model, messages
         )
-        await bind_file_session(self, _responses_session_id)
+        await bind_http_file_session(self, request)
         from headroom.proxy.helpers import (
             get_session_beta_tracker as _get_session_beta_tracker_resp,
         )

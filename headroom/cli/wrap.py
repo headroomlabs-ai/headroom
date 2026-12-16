@@ -5346,21 +5346,27 @@ def _ensure_proxy_unlocked(
             "  Warning: --backend/--region/--anyllm-provider have no effect with --no-proxy "
             "(reusing the existing proxy)."
         )
+    # A wrapper that skipped MCP registration cannot redeem hashes from
+    # an older or differently configured proxy. Keep the shared proxy intact.
+    file_mode = file_retrieval_requested()
+    if file_mode and no_proxy:
+        if not (helpers._query_proxy_config(port) or {}).get("ccr_file_retrieval"):
+            raise click.ClickException(
+                "--no-proxy requires a running file retrieval proxy when HEADROOM_CCR_RETRIEVAL=file"
+            )
     if not no_proxy:
         manifest = helpers._find_persistent_manifest(port)
-        isolated_copilot_subscription_proxy = copilot_subscription_seed_requested and (
+        dedicated_proxy = (copilot_subscription_seed_requested or file_mode) and (
             manifest is not None or helpers._check_proxy(port)
         )
-        if isolated_copilot_subscription_proxy:
+        if dedicated_proxy and file_mode:
+            click.echo("  Starting a dedicated file retrieval proxy for this session.")
+        elif dedicated_proxy:
             click.echo(
                 "  Copilot subscription seeds are session-specific; "
                 "starting a dedicated local proxy instance for this wrap session."
             )
-        if (
-            not isolated_copilot_subscription_proxy
-            and manifest is not None
-            and helpers._foreign_listener(port)
-        ):
+        if not dedicated_proxy and manifest is not None and helpers._foreign_listener(port):
             # The manifest's port is held by a non-Headroom service; recovery
             # can never rebind it. Skip the respawn/wait entirely and start a
             # fresh proxy on another port.
@@ -5369,7 +5375,7 @@ def _ensure_proxy_unlocked(
                 "non-Headroom service; starting a fresh proxy on another port."
             )
             manifest = None
-        if not isolated_copilot_subscription_proxy and manifest is not None:
+        if not dedicated_proxy and manifest is not None:
             from headroom.install.runtime import runtime_ready
 
             if runtime_ready(manifest):
@@ -5515,9 +5521,7 @@ def _ensure_proxy_unlocked(
                 )
 
         proxy_listener = (
-            not isolated_copilot_subscription_proxy
-            and not persistent_routing_mismatch
-            and helpers._check_proxy(port)
+            not dedicated_proxy and not persistent_routing_mismatch and helpers._check_proxy(port)
         )
         health_payload = helpers._query_proxy_health(port) if proxy_listener else None
         running_config = helpers._proxy_health_config(health_payload)
@@ -5735,7 +5739,7 @@ def _ensure_proxy_unlocked(
         # Subscription-seeded sessions must not claim the shared port even if
         # it is momentarily free; the persistent install or shared proxy still
         # owns that slot semantically.
-        port_search_start = port + 1 if isolated_copilot_subscription_proxy else port
+        port_search_start = port + 1 if dedicated_proxy else port
         try:
             actual_port = helpers._find_available_port(port_search_start)
         except OSError as e:
@@ -5744,7 +5748,7 @@ def _ensure_proxy_unlocked(
             raise click.ClickException(str(e)) from e
 
         if actual_port != port:
-            if isolated_copilot_subscription_proxy:
+            if dedicated_proxy:
                 click.echo(
                     f"  Port {port} is reserved for the shared proxy; "
                     f"using port {actual_port} for this dedicated session instead."
@@ -5758,9 +5762,7 @@ def _ensure_proxy_unlocked(
         # session's traffic vanishes from the team's dashboard while the local
         # one fills (#3716).
         replaces_running_proxy = (
-            isolated_copilot_subscription_proxy
-            or persistent_routing_mismatch
-            or (proxy_listener and not reuse_running)
+            dedicated_proxy or persistent_routing_mismatch or (proxy_listener and not reuse_running)
         )
         proxy_extensions: list[str] | None = None
         if replaces_running_proxy and "HEADROOM_PROXY_EXTENSIONS" not in os.environ:

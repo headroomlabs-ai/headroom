@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from headroom.ccr_files import bind_file_session
+from headroom.ccr_files import bind_http_file_session
 from headroom.proxy.session_affinity import session_affinity_headers
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
 from headroom.proxy.tool_schema_savings_policy import (
@@ -2187,7 +2187,7 @@ class AnthropicHandlerMixin:
             session_id = self.session_tracker_store.compute_session_id(
                 request, model, session_messages
             )
-            await bind_file_session(self, session_id)
+            await bind_http_file_session(self, request)
             # Prefix trackers must follow the provider's cache key, not just
             # message history.  Anthropic renders tools before system/messages;
             # parallel sub-calls commonly share model+system+history while

@@ -12,7 +12,7 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus
 
-from headroom.ccr_files import bind_file_session
+from headroom.ccr_files import bind_http_file_session
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -107,7 +107,7 @@ class GeminiHandlerMixin:
         ``_stream_response``) so the next turn freezes the forwarded prefix.
         """
         session_id = self.session_tracker_store.compute_session_id(request, model, messages)
-        await bind_file_session(self, session_id)
+        await bind_http_file_session(self, request)
         tracker = self.session_tracker_store.resolve_tracker(
             session_id, "gemini", messages=messages
         )

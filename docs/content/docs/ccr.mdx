@@ -36,7 +36,9 @@ directory is `ccr-files` under `HEADROOM_WORKSPACE_DIR` (normally
 
 Claude, Codex, Grok, and OpenCode wrappers skip Headroom retrieval MCP
 registration in this mode. Existing MCP registrations and unrelated integrations
-stay in place. A running proxy keeps the settings it started with.
+stay in place. A file-mode wrap starts a dedicated proxy if the requested port is occupied.
+With `--no-proxy`, the running proxy must report file retrieval in its health config.
+File mode skips read maturation because that pass emits hash-only references.
 For `POST /v1/compress`, send `"config": {"mode": "ccr"}` to enable retrieval.
 The default endpoint mode stays marker-free.
 
@@ -92,8 +94,8 @@ the proxy stops, cleanup resumes on the next startup.
 Headroom records the filenames used by each session in a hidden manifest named
 with a hash of the session ID. Workers sharing the directory use a common lock
 and should use the same settings. For `/v1/compress`, supply a stable
-`config.session_id` on each turn for protection. Anonymous requests get no
-session protection. A file stays protected while any associated session is
+`config.session_id` on each turn for protection. For HTTP provider requests, send `x-headroom-session-id` to retain files across
+turns. Anonymous requests get no cross-turn session protection. A file stays protected while any associated session is
 active. After the last session goes idle, the original file age applies.
 
 Cleanup removes expired unprotected files first. If space is still tight,

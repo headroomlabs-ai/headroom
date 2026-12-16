@@ -52,6 +52,13 @@ def _positive_int(name: str, default: int) -> int:
     return default
 
 
+async def bind_http_file_session(proxy: Any, request: Any) -> None:
+    # The prefix tracker fallback (model + system prompt) spans unrelated chats.
+    # Only an explicit session can keep files alive across HTTP requests.
+    key = getattr(request, "headers", {}).get("x-headroom-session-id")
+    await bind_file_session(proxy, key if isinstance(key, str) and key.strip() else None)
+
+
 async def bind_file_session(proxy: Any, session_id: str | None) -> None:
     """Renew even on turns where all compressed output is in a frozen prefix."""
     files = getattr(proxy, "file_retrieval", None)
@@ -275,6 +282,24 @@ class FileRetrieval:
         old, new = before.get("content"), after.get("content")
         if after.get("role") == "tool" and isinstance(old, str) and isinstance(new, str):
             return {**after, "content": self.render(old, new)}
+        if (
+            after.get("role") == "tool"
+            and isinstance(old, list)
+            and len(old) > 1
+            and isinstance(new, list)
+            and len(new) == 1
+            and all(
+                isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                for b in [*old, *new]
+            )
+        ):
+            from headroom.transforms.content_router import _join_tool_result_text_blocks
+
+            original = _join_tool_result_text_blocks(old)
+            rendered = self.render(original, new[0]["text"])
+            if rendered == original:
+                return before
+            return {**after, "content": [{**new[0], "text": rendered}]}
         if not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
             return after
         blocks = list(new)

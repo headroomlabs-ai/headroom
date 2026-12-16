@@ -42,10 +42,15 @@ def test_gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HEADROOM_CCR_FILE_DIR", str(root))
     monkeypatch.setenv("HEADROOM_CCR_AGENT_DIR", str(agent))
     config = ProxyConfig(
-        optimize=True, cache_enabled=False, rate_limit_enabled=False, cost_tracking_enabled=False
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        read_maturation=True,
     )
     app = create_app(config)
     assert not config.ccr_inject_tool
+    assert not config.read_maturation
     original = output()
     req = {
         "model": "gpt-4o",
@@ -399,3 +404,62 @@ def test_concurrent_writers_share_budget(tmp_path: Path) -> None:
     survivors = set(tmp_path.iterdir())
     assert len(survivors) == 3 and survivors <= published
     assert all(path.stat().st_size == 1000 for path in survivors)
+
+
+def test_combined_tool_blocks(tmp_path: Path) -> None:
+    files = FileRetrieval(tmp_path, tmp_path)
+
+    def message(*texts: str) -> dict[str, Any]:
+        return {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "abc",
+                    "content": [{"type": "text", "text": t} for t in texts],
+                }
+            ],
+        }
+
+    before = message("a" * 200, "b" * 200 + "\n", "c" * 200)
+    result = files.message(before, message(MARKER))
+    path = next(tmp_path.glob("*.txt"))
+    assert path.read_text() == "a" * 200 + "\n" + "b" * 200 + "\n" + "c" * 200
+    assert str(path) in str(result) and MARKER not in str(result)
+    assert (
+        FileRetrieval(tmp_path, tmp_path, max_bytes=10).message(before, message(MARKER)) == before
+    )
+
+
+async def test_http_only_pins_explicit_sessions(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from headroom.ccr_files import bind_http_file_session
+
+    files = FileRetrieval(tmp_path, tmp_path)
+    proxy = SimpleNamespace(file_retrieval=files)
+    await bind_http_file_session(proxy, SimpleNamespace(headers={}))
+    files._publish("no header")
+    assert not list(tmp_path.glob(".ccr-session-*"))
+    await bind_http_file_session(proxy, SimpleNamespace(headers={"x-headroom-session-id": "abc"}))
+    path = files._publish("with header")
+    assert next(tmp_path.glob(".ccr-session-*")).read_text().strip() == path.name
+
+
+def test_wrap_file_mode_avoids_hash_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import click
+
+    from headroom.cli import wrap
+
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    monkeypatch.setenv("HEADROOM_PROXY_EXTENSIONS", "")
+    monkeypatch.setattr(wrap, "_find_persistent_manifest", lambda port: None)
+    monkeypatch.setattr(wrap, "_check_proxy", lambda port: True)
+    monkeypatch.setattr(wrap, "_query_proxy_config", lambda port: {})
+    monkeypatch.setattr(wrap, "_find_available_port", lambda port: port)
+    monkeypatch.setattr(wrap, "_start_proxy", lambda *args, **kwargs: None)
+    assert wrap._ensure_proxy_unlocked(8787, False, agent_type="codex") == (None, 8788)
+    with pytest.raises(click.ClickException, match="file retrieval"):
+        wrap._ensure_proxy_unlocked(8787, True)
+    monkeypatch.setattr(wrap, "_query_proxy_config", lambda port: {"ccr_file_retrieval": True})
+    assert wrap._ensure_proxy_unlocked(8787, True) == (None, 8787)

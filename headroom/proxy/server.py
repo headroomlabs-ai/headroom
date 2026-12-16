@@ -1238,6 +1238,9 @@ class HeadroomProxy(
             config.ccr_inject_tool = False
             config.ccr_inject_system_instructions = False
             config.ccr_handle_responses = False
+            # Maturation runs after file rendering and produces hash-only
+            # references. Keep the original Read available on this path.
+            config.read_maturation = False
         router_config = ContentRouterConfig(
             file_retrieval=files,
             enable_code_aware=config.code_aware_enabled,
@@ -4429,6 +4432,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "memory": config.memory_enabled,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
+                "ccr_file_retrieval": proxy.file_retrieval is not None,
                 "anthropic_api_url": config.anthropic_api_url,
                 "openai_api_url": config.openai_api_url,
                 "gemini_api_url": config.gemini_api_url,
