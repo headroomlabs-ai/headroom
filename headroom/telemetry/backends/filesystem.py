@@ -401,18 +401,32 @@ class FileSystemTOINBackend:
         # is our own migration: the header must name this configured path's
         # owner stamp. The version may fall outside the bounded prefix (a store
         # written with fields before ``version``), so ownership is the decisive
-        # evidence. Missing evidence (an ownerless ``export_patterns`` dump, an
-        # owner written outside the prefix, an unreadable header, a different
-        # proxy's token) is not ours — the configured store is healthy, so it
-        # stays the write target instead of being displaced behind a limit that
-        # then blocks every load and save. An absent configured path (archived
-        # after a migration) still lands on the sibling by name: only a proxy
-        # configured at ``toin.v3.json.v3`` itself could otherwise occupy it,
+        # evidence. A readable header with missing evidence (an ownerless
+        # ``export_patterns`` dump, an owner written outside the prefix, a
+        # different proxy's token) is not ours — the configured store is
+        # healthy, so it stays the write target instead of being displaced
+        # behind a limit that then blocks every load and save. An unreadable
+        # header is not a verdict: ownership is unknown, so the sibling stays
+        # the write target with writes guarded until its owner can be read.
+        # An absent configured path (archived after a migration) still lands on
+        # the sibling by name: only a proxy configured at
+        # ``toin.v3.json.v3`` itself could otherwise occupy it,
         # and save() refuses to rewrite a file over the limit, so no history is
         # forked or overwritten and the records are readable again once the
         # limit is raised.
         if self._oversized(sibling):
-            version, owner = self._store_header(sibling)
+            header = self._store_header(sibling)
+            if header is None:
+                # The header could not be read, so ownership is unknown rather
+                # than absent. Keep the likely migration as the write target
+                # and guard the writes until load()/save() can read its owner;
+                # treating it as ownerless would let the archive be overwritten
+                # and the sibling's history surface only on the next restart.
+                self._pre_upgrade_path = self._path
+                self._path = sibling
+                self._sibling_routed_unreadable = True
+                return
+            version, owner = header
             if self._header_is_ours(version, owner):
                 self._pre_upgrade_path = self._path
                 self._path = sibling
@@ -485,19 +499,27 @@ class FileSystemTOINBackend:
         except OSError:
             return False
 
-    def _store_header(self, path: Path) -> tuple[str | None, str | None]:
+    def _store_header(self, path: Path) -> tuple[str | None, str | None] | None:
         """Read ``(version, owner)`` from a store's bounded header prefix.
 
         Bounded ownership evidence: at most :data:`_HEADER_PROBE_BYTES` are
         read, so a store too large to load is still identified without the
-        parse the size limit forbids.
+        parse the size limit forbids. ``None`` means the prefix could not be
+        read at all (I/O or decode failure) — ownership is unknown, which is
+        different from a readable header that simply carries no owner. A
+        single failed open is retried once: an atomic republish by another
+        process can clear it, while a persistent failure stays unknown.
         """
-        try:
-            with open(path, encoding="utf-8") as f:
-                prefix = f.read(_HEADER_PROBE_BYTES)
-        except (OSError, UnicodeDecodeError):
-            return None, None
-        return _header_field(prefix, "version"), _header_field(prefix, "owner")
+        for attempt in range(2):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    prefix = f.read(_HEADER_PROBE_BYTES)
+            except (OSError, UnicodeDecodeError):
+                if attempt:
+                    return None
+                continue
+            return _header_field(prefix, "version"), _header_field(prefix, "owner")
+        return None
 
     def _header_is_ours(self, version: str | None, owner: str | None) -> bool:
         """True when a bounded header identifies this configured path's store.
@@ -585,21 +607,31 @@ class FileSystemTOINBackend:
         Startup routed writes to the sibling only because it was unreadable
         then. When access returns, a sibling that is not this path's own
         migration is a neighbour's store: the healthy configured store keeps
-        the writes, and the sibling is left untouched. Still unreadable, or
-        too large to settle, keeps the guard and the pending writes.
+        the writes, and the sibling is left untouched. Still unreadable
+        (including an oversized sibling whose header cannot be read) keeps
+        the guard and the pending writes; an oversized sibling settles from
+        its bounded header once that header becomes readable.
         """
         if not self._sibling_routed_unreadable or self._pre_upgrade_path is None:
             return
         if self._oversized(self._path):
-            return
-        if self._migrated_store_exists(self._path):
-            self._sibling_routed_unreadable = False  # ours after all
-            return
-        if self._migrated_store_unreadable:
-            # The sibling's ownership is unknown, so nothing here is settled:
-            # the writes wait rather than landing on a store that may hold
-            # this path's migrated history.
-            return
+            header = self._store_header(self._path)
+            if header is None:
+                return  # still unreadable: keep the writes guarded
+            if self._header_is_ours(*header):
+                self._sibling_routed_unreadable = False  # ours after all
+                return
+            # A readable header that is not ours settles the oversized sibling
+            # as foreign, falling through to the configured store below.
+        else:
+            if self._migrated_store_exists(self._path):
+                self._sibling_routed_unreadable = False  # ours after all
+                return
+            if self._migrated_store_unreadable:
+                # The sibling's ownership is unknown, so nothing here is settled:
+                # the writes wait rather than landing on a store that may hold
+                # this path's migrated history.
+                return
         configured = self._pre_upgrade_path
         if not _store_present(configured):
             # A confirmed foreign sibling plus a confirmed-absent configured
@@ -679,8 +711,13 @@ class FileSystemTOINBackend:
         if not _store_present(self._path):
             return "absent"
         if self._oversized(self._path):
-            version, owner = self._store_header(self._path)
-            if self._header_is_ours(version, owner):
+            header = self._store_header(self._path)
+            if header is None:
+                # A failed header read is an I/O failure, not proof that the
+                # store is ownerless or foreign: keep the write guard until
+                # the owner can be read.
+                return "unreadable"
+            if self._header_is_ours(*header):
                 return "ours"
             return "foreign"
         try:

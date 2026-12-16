@@ -2953,7 +2953,7 @@ def test_retained_archive_with_intermediate_cap_keeps_the_migrated_store(
     ids=["version_first", "patterns_first_within_prefix", "patterns_first_past_prefix"],
 )
 def test_oversized_owned_migration_stays_active_beside_a_retained_archive(
-    tmp_path, closing_byte
+    tmp_path, closing_byte, monkeypatch
 ) -> None:
     """An owned oversized sibling keeps the writes while its v3 archive remains.
 
@@ -2964,7 +2964,8 @@ def test_oversized_owned_migration_stays_active_beside_a_retained_archive(
     the owner stamp stays readable. Routing must still recognise it as this
     path's migration, and destination classification must agree, instead of
     falling back to the archive and replacing it (losing the sibling's records
-    on the next full-cap start).
+    on the next full-cap start). A single denied header open is retried and
+    must not be mistaken for an ownerless header either.
     """
     configured = tmp_path / "toin.v3.json"
     sibling = tmp_path / "toin.v3.json.v3"
@@ -3008,6 +3009,10 @@ def test_oversized_owned_migration_stays_active_beside_a_retained_archive(
 
     # Reopen one byte below the sibling size: the archive fits, the sibling does
     # not. It must stay the active target and refuse the unsafe write.
+    if closing_byte is None:
+        # The version-first header open is denied once: a failed read is not a
+        # readable ownerless header, and the owned sibling must stay routed.
+        _deny_sibling_opens(monkeypatch, sibling, 1)
     tight = FileSystemTOINBackend(
         str(configured), store_version="3.0", max_load_bytes=len(sibling_bytes) - 1
     )
@@ -3026,6 +3031,69 @@ def test_oversized_owned_migration_stays_active_beside_a_retained_archive(
     data = restored.load()
     assert "pad" in data["patterns"]
     assert "new" not in data["patterns"]
+
+
+@pytest.mark.parametrize("owner_kind", ["ours", "foreign"])
+def test_denied_oversized_header_settles_when_readable(tmp_path, monkeypatch, owner_kind) -> None:
+    """A denied oversized header is retried, never mistaken for ownerless.
+
+    The configured archive fits the cap. The oversized sibling's header open is
+    denied once at startup. When the header names this path, the sibling stays
+    the protected active target; when it names another configured path, the
+    loaded configured store accepts new writes and the neighbour stays intact.
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+
+    FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000).save(
+        {"version": "3.0", "patterns": {"seed": {"padding": "x" * 1400}}}
+    )
+    archive_bytes = configured.read_bytes()
+    our_owner = FileSystemTOINBackend(str(configured), store_version="3.0")._owner_token()
+    if owner_kind == "ours":
+        owner = our_owner
+    else:
+        owner = FileSystemTOINBackend(str(sibling), store_version="3.0")._owner_token()
+        assert owner != our_owner
+
+    sibling.write_text(
+        json.dumps(
+            {
+                "owner": owner,
+                "version": "3.0",
+                "patterns": {"pad": {"padding": "x" * 4200}},
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    sibling_bytes = sibling.read_bytes()
+    cap = len(sibling_bytes) - 1
+    assert len(archive_bytes) < cap
+
+    _deny_sibling_opens(monkeypatch, sibling, 1)
+    toin = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=cap)
+
+    if owner_kind == "ours":
+        assert toin.path == sibling
+        assert toin.load() == {}  # oversized: the archive is not imported
+        with pytest.raises(ValueError, match="exceeds the configured size limit"):
+            toin.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
+        assert configured.read_bytes() == archive_bytes
+        assert sibling.read_bytes() == sibling_bytes
+        restored = FileSystemTOINBackend(
+            str(configured), store_version="3.0", max_load_bytes=10_000
+        )
+        assert restored.path == sibling
+        assert "pad" in restored.load()["patterns"]
+    else:
+        assert toin.path == configured
+        loaded = toin.load()
+        assert "seed" in loaded["patterns"]
+        toin.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
+        assert "new" in json.loads(configured.read_text(encoding="utf-8"))["patterns"]
+        assert sibling.read_bytes() == sibling_bytes
 
 
 def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_path) -> None:
