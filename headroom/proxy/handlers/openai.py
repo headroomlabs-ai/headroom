@@ -35,7 +35,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     _path_for_log,
     extract_tags,
-    gateway_kompress_enabled,
+    gateway_kompress_setting,
     invalid_request_body_message,
     jitter_delay_ms,
     refuse_if_over_budget,
@@ -11550,6 +11550,9 @@ class OpenAIHandlerMixin:
 
         In-request Kompress is off here unless ``HEADROOM_GATEWAY_KOMPRESS=1``
         (or ``gateway_kompress=True``, for a mode whose whole point is Kompress).
+        With the env unset, an explicit Kompress choice (``compressors``
+        naming ``kompress``, or ``force_kompress_all``) keeps it on; an explicit
+        ``HEADROOM_GATEWAY_KOMPRESS=0`` turns it off regardless.
         On the gateway path it cost seconds per call on a CPU sidecar (~10 ms a
         word, up to 14 s on one request) for about 0.3% of the tokens saved;
         tool-description condensing, which also uses the model, runs at startup
@@ -11608,7 +11611,14 @@ class OpenAIHandlerMixin:
         if base is None:  # ponytail: nothing to derive from — use default pipeline
             return self.openai_pipeline
         if gateway_kompress is None:
-            gateway_kompress = gateway_kompress_enabled()
+            gateway_kompress = gateway_kompress_setting()
+        if gateway_kompress is None:
+            # Unset: an operator who chose Kompress by name (`--compressor
+            # kompress`, or forced all text through it) keeps it here too.
+            gateway_kompress = bool(
+                "kompress" in (getattr(self.config, "compressors", None) or ())
+                or getattr(self.config, "force_kompress_all", False)
+            )
         if not gateway_kompress:
             overrides["enable_kompress"] = False
         pipeline = TransformPipeline(

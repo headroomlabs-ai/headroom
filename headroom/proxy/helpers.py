@@ -132,10 +132,13 @@ _CODEX_WIRE_DEBUG_DIR_ENV = "HEADROOM_CODEX_WIRE_DEBUG_DIR"
 GATEWAY_KOMPRESS_ENV = "HEADROOM_GATEWAY_KOMPRESS"
 
 
-def gateway_kompress_enabled() -> bool:
-    """Whether ``/v1/compress`` (gateway) requests may run Kompress in-request (default off)."""
+def gateway_kompress_setting() -> bool | None:
+    """``HEADROOM_GATEWAY_KOMPRESS`` as on (True), off (False) or unset (None)."""
 
-    return os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
 
 
 def codex_wire_debug_enabled() -> bool:

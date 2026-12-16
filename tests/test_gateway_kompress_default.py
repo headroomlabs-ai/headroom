@@ -118,3 +118,19 @@ def test_opt_in_never_overrides_disable_kompress(
     monkeypatch.setenv("HEADROOM_GATEWAY_KOMPRESS", "1")
     _post(proxy={"disable_kompress_openai": True})
     assert kompress_calls == []
+
+
+def test_explicit_kompress_selection_keeps_it_when_unset(
+    kompress_calls: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HEADROOM_GATEWAY_KOMPRESS", raising=False)
+    _post(proxy={"compressors": {"kompress"}})
+    assert kompress_calls
+
+
+def test_explicit_off_wins_over_a_kompress_selection(
+    kompress_calls: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HEADROOM_GATEWAY_KOMPRESS", "0")
+    _post(proxy={"compressors": {"kompress"}})
+    assert kompress_calls == []
