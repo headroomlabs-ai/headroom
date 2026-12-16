@@ -2180,3 +2180,27 @@ def test_file_mode_temporary_port_is_launch_only(
     assert result.exit_code == 0, result.output
     assert "9010" in launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"]
     persist.assert_not_called()
+
+
+def test_file_mode_does_not_merge_saved_upstream_credentials(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    saved = json.dumps({"provider": {"headroom": {"options": {"apiKey": "test-placeholder"}}}})
+    config.write_text(saved)
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
+        patch.object(wrap_mod, "_register_proxy_client"),
+        patch.object(wrap_mod, "_unregister_proxy_client"),
+        patch.object(wrap_mod, "_launch_tool") as launch,
+    ):
+        result = runner.invoke(main, ["wrap", "opencode", "--no-serena"])
+    assert result.exit_code != 0 and "--openai-api-url" in result.output
+    assert "test-placeholder" not in result.output
+    assert config.read_text() == saved
+    launch.assert_not_called()

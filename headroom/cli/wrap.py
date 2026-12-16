@@ -9400,6 +9400,23 @@ def opencode(
             inject_opencode_provider_config(
                 actual_port, extra_models, keep_user_entries=bool(openai_api_url)
             )
+        elif not openai_api_url and _opencode_config_file.exists():
+            # OpenCode merges the launch provider into the saved provider.
+            # Overriding baseURL alone keeps any saved third-party credentials.
+            from headroom.providers.opencode.config import load_user_opencode_config
+
+            saved = load_user_opencode_config(
+                fsutil.read_text(_opencode_config_file), _opencode_config_file
+            )
+            providers = saved.get("provider")
+            entry = providers.get("headroom") if isinstance(providers, dict) else None
+            options = entry.get("options") if isinstance(entry, dict) else None
+            if isinstance(options, dict) and options.keys() - {"baseURL"}:
+                raise click.ClickException(
+                    "OpenCode has saved Headroom provider options. Specify --openai-api-url "
+                    "for their intended upstream or remove those options before using a "
+                    "temporary file retrieval proxy."
+                )
         if memory:
             mem_dir = Path.cwd() / ".headroom"
             _inject_memory_mcp_config(
