@@ -367,6 +367,36 @@ def test_gw103_a_relay_after_expiry_books_a_usage_correction_once(
     assert expired.output_tokens == 0 and expired.tokens_saved > 0
     assert correction.output_tokens == 7 and correction.tokens_saved == 0
     assert correction.original_tokens == 0 and not correction.transforms_applied
+    # The expiry counted an estimated prompt; the correction adds only the rest.
+    booked = expired.provider_input_tokens or expired.optimized_tokens
+    assert correction.provider_input_tokens == max(0, 900 - booked)
+
+
+def test_a_late_correction_nets_out_the_prompt_its_expiry_estimated():
+    from headroom.proxy.gateway_turn import net_of_booked_input
+    from headroom.proxy.outcome import RequestOutcome
+
+    relayed = RequestOutcome(
+        request_id="r:late",
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        original_tokens=0,
+        optimized_tokens=0,
+        output_tokens=200,
+        tokens_saved=0,
+        attempted_input_tokens=0,
+        provider_input_tokens=8_000,
+        uncached_input_tokens=500,
+        cache_write_tokens=1_500,
+        cache_write_5m_tokens=1_500,
+        cache_read_tokens=6_000,
+    )
+    netted = net_of_booked_input(relayed, 7_000)
+    assert netted.provider_input_tokens == 1_000
+    assert (netted.uncached_input_tokens, netted.cache_write_tokens) == (0, 0)
+    assert netted.cache_write_5m_tokens == 0 and netted.cache_read_tokens == 1_000
+    assert netted.output_tokens == 200
+    assert net_of_booked_input(relayed, 9_000).provider_input_tokens == 0
 
 
 def test_gw101_a_rejected_relay_does_not_lose_the_shared_turn(replicas, outcome_spy):
