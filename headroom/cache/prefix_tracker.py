@@ -1283,6 +1283,9 @@ class PrefixCacheTracker:
         # restored or re-created tracker counts its transcript once more
         # rather than aliasing another conversation.
         self.savings_key: str = os.urandom(8).hex()
+        # When a compress session last renewed the CCR entries its transcript
+        # points at (see ``CompressionStore.renew``); per replica, not shared.
+        self.ccr_renewed_at: float = 0.0
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads

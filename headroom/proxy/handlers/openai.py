@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
@@ -374,6 +375,32 @@ def _first_user_message(body: dict[str, Any]) -> Any:
         if isinstance(message, dict) and message.get("role") == "user":
             return message.get("content")
     return None
+
+
+def _renew_session_ccr(tracker: Any, messages: list[dict[str, Any]]) -> None:
+    """Keep the CCR originals behind ``messages``' markers alive as long as the
+    session is. ``ccr_ttl_at_least`` covers entries a turn creates, but a
+    session replays its earlier markers for as long as it stays active, which
+    can be longer than those entries were stored for. Checks at most once per
+    half retention period, so a busy session does not re-read every entry each
+    turn, and so renews for one and a half periods: until the next check, at
+    the latest one period after the throttle lets it run."""
+    retention = tracker.retention_seconds()
+    now = time.time()
+    if now - tracker.ccr_renewed_at < retention / 2:
+        return
+    from headroom.cache.compression_store import get_compression_store
+    from headroom.transforms.content_router import _ccr_marker_hashes
+
+    hashes = _ccr_marker_hashes(json.dumps(messages))
+    if hashes:
+        try:
+            get_compression_store().renew(hashes, retention * 1.5)
+        except StorageError as exc:
+            # The entries keep their old expiry; the next turn tries again.
+            logger.warning("session CCR renewal failed: %s", describe_exception(exc))
+            return
+    tracker.ccr_renewed_at = now
 
 
 def _derived_compress_session_id(
@@ -12512,6 +12539,7 @@ class OpenAIHandlerMixin:
                         # back any message it changed inside what last turn
                         # returned (before its history repair runs).
                         final = _turn.transform(final, sent=prev_returned)
+                    _renew_session_ccr(session_tracker, final)
                     # Savings are reported against the caller's RAW payload,
                     # not the cache-swapped pipeline input: on a warm turn the
                     # swap has already shrunk the input before the pipeline

@@ -8,6 +8,7 @@ fails today for the reason it names and passes once the gap is closed.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -513,6 +514,35 @@ def test_gw104_session_and_ccr_lifetimes_follow_the_cache_ttl(replicas, shared_r
     assert session_ms > 3_600_000
     ccr = [k for k in shared_redis.keys("headroom:ccr:*") if shared_redis.pttl(k) > 0]
     assert ccr and max(shared_redis.pttl(k) for k in ccr) >= session_ms - 5_000
+
+
+def test_gw104_an_active_session_keeps_its_ccr_originals(replicas, monkeypatch):
+    """A session replays its CCR markers every turn, but entries got their TTL
+    once, when stored: an active session outliving them sent markers that no
+    longer resolved. Turns now renew the entries behind them."""
+    from headroom.cache.compression_store import get_compression_store
+    from headroom.transforms.content_router import _ccr_marker_hashes
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    config = {"session_id": "conv-104r", "mode": "ccr"}
+    history = big_tool_history(200)
+    first = compress(a, {**_chat(history, "conv-104r"), "config": config}).json()
+    hashes = _ccr_marker_hashes(json.dumps(first["messages"]))
+    assert hashes, "no CCR marker to keep alive"
+    store = get_compression_store()
+    lifetime = min(store.get_entry_status(h)["ttl_seconds"] for h in hashes)
+    gap = 0.9 * 600  # under the session's 600 s retention, so it stays alive
+
+    for turn in range(int(lifetime // gap) + 2):  # well past the entries' own TTL
+        clock.advance(gap)
+        history = [
+            *history,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": f"next {turn}"},
+        ]
+        assert compress(a, {**_chat(history, "conv-104r"), "config": config}).status_code == 200
+    assert all(store.retrieve(h) is not None for h in hashes)
 
 
 def test_gw105_same_session_turns_on_two_replicas_are_serialized(replicas, monkeypatch):
