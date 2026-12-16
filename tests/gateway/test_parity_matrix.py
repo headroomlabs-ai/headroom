@@ -188,12 +188,21 @@ def run_proxy_door(
 def run_gateway_door(client: TestClient, path: str, session: str | None) -> DoorRun:
     provider = FakeProvider(prefix_cache=True)
     with TestClient(provider.app) as provider_client:
+        # A stateless cell declares no affinity: with it, /v1/compress derives
+        # a session, and the cell would test the session door twice.
         gateway = FakeGateway(
-            client, provider_client, can_redrive=True, can_relay_response=True, provider_path=path
+            client,
+            provider_client,
+            can_redrive=True,
+            can_relay_response=True,
+            session_affinity=session is not None,
+            provider_path=path,
         )
         for body in WORKLOADS[path]():
             result = gateway.turn(body, session, headers=PROXY_HEADERS[path])
             assert result.path == "proxy", (result.path, result.fail_open_reason)
+            if session is None:
+                assert "session" not in result.compress_response, result.compress_response
     run = DoorRun(bodies=[c.body for c in provider.calls])
     assert provider.cache is not None
     run.read_share = [u.read_share for u in provider.cache.log]
@@ -233,7 +242,23 @@ MODES = {"stateless": None, "session": "matrix", "session+hook": "matrix-hook"}
 # The matrix                                                                   #
 # --------------------------------------------------------------------------- #
 
-CELLS = [(p, m) for p in WORKLOADS for m in MODES]
+# Known gap: an Anthropic gateway turn with no session identity (no Claude
+# Code header, no declared affinity, no session id) forwards the marked tail
+# raw and compresses it on the next turn, which busts the prompt cache. The
+# proxy door keys a tracker per conversation without being told; the gateway
+# door needs the gateway to declare affinity or pass the header (GW-201/202).
+_STATELESS_ANTHROPIC_GAP = pytest.mark.xfail(
+    strict=True, reason="stateless Anthropic gateway turns are not cache-stable without identity"
+)
+CELLS = [
+    pytest.param(
+        p,
+        m,
+        marks=_STATELESS_ANTHROPIC_GAP if (p, m) == (ANTHROPIC_MESSAGES_PATH, "stateless") else (),
+    )
+    for p in WORKLOADS
+    for m in MODES
+]
 # Same bytes, different counting: chat runs ~71 tokens apart in every mode
 # (tokenizer scale and tool accounting differ per door; see the 1:1 parity test).
 TOKENS_TOLERANCE_ABS = 96
