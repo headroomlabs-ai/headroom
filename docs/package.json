@@ -30,14 +30,14 @@
 		"tailwind-merge": "^3.7.3"
 	},
 	"devDependencies": {
-		"@ai-sdk/openai": "^4.0.133",
+		"@ai-sdk/openai": "^4.0.134",
 		"@anthropic-ai/sdk": "^1.20.0",
 		"@tailwindcss/postcss": "^4.3.5",
 		"@types/mdx": "^2.0.14",
 		"@types/node": "^26.6.12",
 		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
-		"ai": "7.1.4",
+		"ai": "7.1.5",
 		"openai": "^7.73.0",
 		"postcss": "^8.5.35",
 		"tailwindcss": "^4.2.2",
