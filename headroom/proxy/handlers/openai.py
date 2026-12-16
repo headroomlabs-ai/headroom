@@ -12508,14 +12508,10 @@ class OpenAIHandlerMixin:
                         # record_returned: the turn's output is what the caller
                         # forwards, so it must be what next turn's snapshot
                         # replays. A hook that is not a pure function of its
-                        # input would bust the prefix here, so any message it
-                        # changed inside what last turn returned is put back.
-                        from headroom.proxy.session_engine import restore_hook_prefix
-
-                        before_hooks = list(final)
-                        final = restore_hook_prefix(
-                            before_hooks, _turn.transform(final), prev_returned
-                        )
+                        # input would bust the prefix here, so the turn puts
+                        # back any message it changed inside what last turn
+                        # returned (before its history repair runs).
+                        final = _turn.transform(final, sent=prev_returned)
                     # Savings are reported against the caller's RAW payload,
                     # not the cache-swapped pipeline input: on a warm turn the
                     # swap has already shrunk the input before the pipeline

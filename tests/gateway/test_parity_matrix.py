@@ -388,6 +388,39 @@ def test_gw207_ccr_retrieve_history_is_neutralized(app_client) -> None:
     assert all(b["type"] == "text" for b in blocks), blocks
 
 
+def test_gw207_a_repair_on_a_later_session_turn_is_not_undone(app_client) -> None:
+    """Turn 1 declares headroom_retrieve, so its call in history is valid and
+    goes out as sent. Turn 2's tools drop it: the repair must neutralize the
+    call even though it sits in the prefix the session already sent (the
+    prefix restore used to put the 400-bound block back)."""
+    retrieve = {"name": "headroom_retrieve", "input_schema": {"type": "object"}}
+    turn1 = {
+        **_anthropic_body(),
+        "messages": _ccr_history(),
+        "tools": [*anthropic_tools(), retrieve],
+        "config": {"session_id": "gw207-session"},
+    }
+    first = compress(app_client, turn1).json()["body"]
+    assert any(
+        b.get("type") == "tool_use"
+        for m in first["messages"]
+        if isinstance(m["content"], list)
+        for b in m["content"]
+    )
+    turn2 = {
+        **turn1,
+        "messages": [
+            *_ccr_history(),
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ],
+        "tools": anthropic_tools(),
+    }
+    body = compress(app_client, turn2).json()["body"]
+    blocks = [b for m in body["messages"] if isinstance(m["content"], list) for b in m["content"]]
+    assert all(b["type"] == "text" for b in blocks), blocks
+
+
 def test_gw207_reference_to_a_typed_search_tool_is_dropped(app_client) -> None:
     search = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
     poison = {"type": "tool_reference", "name": "tool_search_tool_regex"}

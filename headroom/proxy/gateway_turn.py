@@ -1328,7 +1328,11 @@ class RequestTransformer:
             or self.hook_tool_saved_tokens > 0
         )
 
-    def run(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def run(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """``sent``: see :meth:`headroom.proxy.compress_turn.CompressTurn.transform`."""
+        before_hooks = messages
         transforms: list[str] = []
         headers: dict[str, str] = {}
         messages_rewritten = False
@@ -1464,6 +1468,18 @@ class RequestTransformer:
         # Provider headers core and the hooks asked for become the contract's
         # ``headers`` object; the gateway sets them on the provider call.
         headers = merge_provider_headers(self.caps.request_headers, ctx.provider_headers)
+
+        if sent is not None and messages is not before_hooks:
+            # A hook must not rewrite what the session already sent (that
+            # busts the provider's cache from there on). Restored BEFORE the
+            # repair below, so a reference the repair drops stays dropped.
+            from headroom.proxy.session_engine import restore_hook_prefix
+
+            restored = restore_hook_prefix(before_hooks, messages, sent)
+            if restored is not messages:
+                messages = restored
+                if ctx is not None:
+                    ctx.messages = messages
 
         # History repair last: nothing past this point may change the tools
         # the references are validated against (CCR injection only adds).

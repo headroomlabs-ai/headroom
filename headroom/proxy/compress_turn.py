@@ -84,8 +84,15 @@ class CompressTurn(Protocol):
     def prepare(self, *, model_name: str, tags: dict[str, Any], config: Any) -> None:
         """Called once before the executor with the resolved model and tags."""
 
-    def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Executor side; see the module docstring for the exact moment."""
+    def transform(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Executor side; see the module docstring for the exact moment.
+
+        ``sent``: on a session turn, the messages last turn returned. A message
+        the turn's hooks changed inside that already-sent prefix is put back
+        (:func:`headroom.proxy.session_engine.restore_hook_prefix`) before any
+        history repair, so a repair is never undone."""
 
     @property
     def folded_messages(self) -> bool:

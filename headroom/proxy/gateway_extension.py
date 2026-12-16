@@ -160,10 +160,12 @@ class GatewayTurn:
         )
 
     # -- executor side -----------------------------------------------------
-    def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def transform(
+        self, messages: list[dict[str, Any]], *, sent: list[dict[str, Any]] | None = None
+    ) -> list[dict[str, Any]]:
         if self._transformer is None:
             return messages
-        return self._transformer.run(messages)
+        return self._transformer.run(messages, sent=sent)
 
     @property
     def folded_messages(self) -> bool:

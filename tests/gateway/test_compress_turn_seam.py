@@ -51,7 +51,7 @@ class EchoTurn:
         self.model_name = model_name
         tags["echo_prepared"] = True
 
-    def transform(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def transform(self, messages: list[dict[str, Any]], **_: Any) -> list[dict[str, Any]]:
         self.transform_calls += 1
         return messages  # pure
 
