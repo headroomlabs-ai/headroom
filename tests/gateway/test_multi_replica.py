@@ -580,6 +580,24 @@ def test_a_late_relay_elsewhere_books_the_cache_write_premium():
     assert tracker.period_cost_breakdown()["estimated_usd"] == 0
 
 
+def test_a_late_relay_elsewhere_prices_output_at_the_prompts_tier():
+    """A long prompt moves some models' output rate up a tier: the output is
+    priced against the provider's full prompt, not an empty one."""
+    from headroom.proxy.cost import CostTracker
+
+    tracker = CostTracker()
+    model = "gpt-5.5"
+    tracker.book_beyond_estimate(
+        model, 300_000, 300_000, uncached_tokens=300_000, output_tokens=1_000
+    )
+    whole = tracker.estimate_cost(model=model, input_tokens=300_000, output_tokens=1_000)
+    prompt = tracker.estimate_cost(model=model, input_tokens=300_000, output_tokens=0)
+    flat = tracker.estimate_cost(model=model, input_tokens=0, output_tokens=1_000)
+    if not (whole and prompt and flat) or whole - prompt <= flat:
+        pytest.skip(f"no long-context output tier for {model} in this pricing data")
+    assert tracker.get_period_cost() == pytest.approx(whole - prompt)
+
+
 def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
     from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
 
