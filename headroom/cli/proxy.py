@@ -243,6 +243,32 @@ def _tcp_port_in_use(host: str, port: int, *, workers: int) -> tuple[OSError, An
 _WILDCARD_PROBE_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+def _client_base_url(host: str, port: int) -> str:
+    """The base URL to tell clients. ``http://0.0.0.0:8787`` is a bind
+    address, not one a client can reach, so a wildcard bind names this host."""
+    if host in _WILDCARD_PROBE_HOSTS:
+        host = socket.gethostname() or "<this-host>"
+    elif ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _banner_usage_lines(host: str, port: int, *, gateway: bool) -> list[str]:
+    """Client recipes for the startup banner; *gateway* adds the
+    ``/v1/compress`` hint for a gateway in front (LiteLLM, Kong)."""
+    base = _client_base_url(host, port)
+    lines = [
+        f"  Claude Code:   ANTHROPIC_BASE_URL={base} claude",
+        f"  Codex / OpenAI: OPENAI_BASE_URL={base}/v1 your-app",
+    ]
+    if gateway:
+        lines.append(
+            f"  Gateway:       api_base={base} (LiteLLM guardrail, Kong plugin;"
+            " send HEADROOM_PROXY_TOKEN)"
+        )
+    return lines
+
+
 def _probe_host_for(address: Any) -> str | None:
     """The numeric address to ask "is this Headroom?", or None when it can't be targeted.
 
@@ -1818,7 +1844,7 @@ IMPORTANT for {provider_config.display_name} users:
   1. Set credentials: {env_vars_str}
   2. Set a dummy Anthropic key: ANTHROPIC_API_KEY="sk-ant-dummy"
      (Headroom ignores this - it uses your {provider_config.display_name} credentials)
-  3. Set base URL: ANTHROPIC_BASE_URL=http://{config.host}:{config.port}"""
+  3. Set base URL: ANTHROPIC_BASE_URL={_client_base_url(config.host, config.port)}"""
         if provider_config.model_format_hint:
             backend_section += f"\n  4. Use model names: {provider_config.model_format_hint}"
         backend_section += "\n"
@@ -1967,9 +1993,10 @@ Memory (Multi-Provider):
     else:
         listen_display = f"http://{config.host}:{config.port}"
         usage_section = "\n".join(
-            (
-                f"  Claude Code:   ANTHROPIC_BASE_URL=http://{config.host}:{config.port} claude",
-                f"  Codex / OpenAI: OPENAI_BASE_URL=http://{config.host}:{config.port}/v1 your-app",
+            _banner_usage_lines(
+                config.host,
+                config.port,
+                gateway=_get_env_bool("HEADROOM_COMPRESS_ALLOW_REMOTE", False),
             )
         )
 
