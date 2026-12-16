@@ -7,10 +7,12 @@ coroutine, which cannot leave its process), the request half also writes a
 compact record of what booking the outcome needs to the shared session store
 (``HEADROOM_COMPRESS_SESSION_STORE``), under ``<prefix>:turn:{turn_id}``.
 
-Whoever books the outcome first takes the record with ``GETDEL``: the replica
-that receives the relay, or the owner when its local copy expires. A replica
-whose ``GETDEL`` finds nothing knows another one booked it, so a turn is booked
-once. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
+Whoever books the outcome first takes the record, atomically leaving a
+``taken`` marker in its place for :data:`TOMBSTONE_SECONDS`: the replica that
+receives the relay, or the owner when its local copy expires. A replica that
+finds the marker knows another one booked the turn, so a turn is booked once;
+one that finds nothing (the record expired before anyone took it, as when the
+owner's sweep runs late) books it from its local copy. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
 the owner then books from its local copy, as without the store.
 
 A turn booked on expiry (without usage) leaves a tombstone,
@@ -39,6 +41,16 @@ GRACE_SECONDS = 600.0
 TOMBSTONE_SECONDS = 3600.0
 #: Returned by :meth:`SharedTurns.take` when Redis could not be asked.
 UNAVAILABLE = object()
+#: Returned by :meth:`SharedTurns.take` when another replica took the record.
+TAKEN = object()
+_TAKEN_VALUE = "__taken__"
+# GET, and when there was a record, replace it with the taken marker: atomic,
+# so two replicas can never both read the record.
+_TAKE = """
+local v = redis.call('GET', KEYS[1])
+if v then redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) end
+return v
+"""
 
 # Transcript copies are left out: the record stays small, and full-message
 # logging (``log_full_messages``) keeps them on the owning replica only.
@@ -71,15 +83,27 @@ class SharedTurns:
         self._client = client
         self._guard = Guard("gateway turns", "gateway_turn")
         self._prefix = f"{key_prefix()}:turn:"
+        self._take_script = client.register_script(_TAKE)
 
     def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         """Store ``record``; ``False`` when it is not JSON or Redis failed."""
         return self._put(self._prefix + turn_id, record, ttl_seconds + GRACE_SECONDS)
 
     def take(self, turn_id: str) -> Any:
-        """The record, removed; ``None`` when absent; :data:`UNAVAILABLE` on a
-        Redis error. An unreadable record is dropped and reported absent."""
-        return self._take(self._prefix + turn_id)
+        """The record, replaced by a taken marker; :data:`TAKEN` when another
+        replica took it; ``None`` when absent (never stored, or expired);
+        :data:`UNAVAILABLE` on a Redis error. An unreadable record is reported
+        absent."""
+        key = self._prefix + turn_id
+        marker_ms = int(TOMBSTONE_SECONDS * 1000)
+        raw = self._guard.call(
+            "read",
+            lambda: self._take_script(keys=[key], args=[_TAKEN_VALUE, marker_ms]),
+            UNAVAILABLE,
+        )
+        if raw is not None and raw is not UNAVAILABLE and _text(raw) == _TAKEN_VALUE:
+            return TAKEN
+        return self._decode(key, raw)
 
     def discard(self, turn_id: str) -> bool:
         """Delete the record; ``False`` when Redis failed."""
@@ -106,6 +130,10 @@ class SharedTurns:
 
     def _take(self, key: str) -> Any:
         raw = self._guard.call("read", lambda: self._client.getdel(key), UNAVAILABLE)
+        return self._decode(key, raw)
+
+    @staticmethod
+    def _decode(key: str, raw: Any) -> Any:
         if raw is None or raw is UNAVAILABLE:
             return raw
         try:
@@ -116,6 +144,10 @@ class SharedTurns:
         except (TypeError, ValueError) as exc:
             logger.warning("gateway turns: unreadable record %s (%s)", key, exc)
             return None
+
+
+def _text(raw: Any) -> str:
+    return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
 
 
 def open_shared_turns(proxy: Any) -> SharedTurns | None:

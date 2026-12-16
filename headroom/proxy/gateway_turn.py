@@ -67,6 +67,7 @@ from headroom.proxy.gateway_responses import (
 from headroom.proxy.gateway_shared_turns import (
     GRACE_SECONDS,
     TOMBSTONE_SECONDS,
+    TAKEN,
     UNAVAILABLE,
     decode_outcome,
     encode_outcome,
@@ -2013,9 +2014,11 @@ def register_pending_turn(
 
 def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
     """Take a shared turn's record before booking it; ``False`` when another
-    replica already took it. Without the store (or with Redis failing) the
-    local copy is the only one that can book, so it may; it then deletes the
-    record if it can, so no other replica books the turn too."""
+    replica already took it. A record that is simply gone (it expired before
+    anyone took it, as when this replica's sweep ran late) is booked here: no
+    one else could have. Without the store (or with Redis failing) the local
+    copy is the only one that can book, so it may; it then deletes the record
+    if it can, so no other replica books the turn too."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if not turn.shared or shared is None:
         return True
@@ -2029,7 +2032,7 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
                 turn.turn_id,
             )
         return True
-    return record is not None
+    return record is not TAKEN
 
 
 def turn_from_shared_store(proxy: Any, turn_id: str) -> PendingTurn | None:

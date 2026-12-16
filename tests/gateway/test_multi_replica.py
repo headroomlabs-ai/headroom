@@ -432,6 +432,24 @@ def test_gw101_redis_down_at_expiry_books_locally_and_drops_the_record(
     assert not shared_redis.exists(f"headroom:turn:{turn['turn_id']}")
 
 
+def test_gw101_a_turn_whose_shared_record_expired_is_booked_by_its_owner(
+    replicas, outcome_spy, monkeypatch
+):
+    """The owner's sweep ran after the shared record's own TTL (turn TTL plus
+    grace): a missing record is not another replica's booking, so the owner
+    books the turn, once."""
+    from headroom.proxy.gateway_shared_turns import GRACE_SECONDS
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    compress(a, _chat(big_tool_history(), "conv-101e"))
+    clock.advance(a.app.state.proxy.gateway_turns.ttl_seconds + GRACE_SECONDS + 1)
+    a.portal.call(a.app.state.proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert len([o for spy in spies for o in spy]) == 1
+
+
 def test_gw103_a_late_correction_is_not_another_request(
     shared_redis, make_headroom_client, monkeypatch
 ):
