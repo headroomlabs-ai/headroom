@@ -446,6 +446,43 @@ def test_gw207_a_repair_on_a_later_session_turn_is_not_undone(app_client) -> Non
     assert all(b["type"] == "text" for b in blocks), blocks
 
 
+def test_gw207_a_reference_to_a_tool_dropped_on_a_later_turn_is_removed(app_client) -> None:
+    """Turn 1 loads ``lookup`` through a client-side tool search; turn 2's
+    tools no longer declare it. The ``tool_reference`` in the already-sent
+    prefix must go, or Anthropic rejects the request."""
+    lookup = {"name": "lookup", "input_schema": {"type": "object"}}
+    search = {"type": "tool_use", "id": "toolu_s", "name": "find_tools", "input": {"q": "x"}}
+    found = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_s",
+        "content": [{"type": "tool_reference", "tool_name": "lookup"}],
+    }
+    history = [
+        {"role": "user", "content": "find a tool"},
+        {"role": "assistant", "content": [search]},
+        {"role": "user", "content": [found]},
+    ]
+    tools = [*anthropic_tools(), {"name": "find_tools", "input_schema": {"type": "object"}}]
+    turn1 = {
+        **_anthropic_body(),
+        "messages": history,
+        "tools": [*tools, lookup],
+        "config": {"session_id": "gw207-ref"},
+    }
+    assert "tool_reference" in json.dumps(compress(app_client, turn1).json()["body"]["messages"])
+    turn2 = {
+        **turn1,
+        "messages": [
+            *history,
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ],
+        "tools": tools,
+    }
+    body = compress(app_client, turn2).json()["body"]
+    assert "tool_reference" not in json.dumps(body["messages"])
+
+
 def test_gw207_reference_to_a_typed_search_tool_is_dropped(app_client) -> None:
     search = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
     poison = {"type": "tool_reference", "name": "tool_search_tool_regex"}
