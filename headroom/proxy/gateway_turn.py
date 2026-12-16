@@ -2090,11 +2090,15 @@ async def apply_session_usage(
     """
     if turn.session_key is None:
         return None, False
-    tracker = proxy.session_tracker_store.peek(turn.session_key)
-    if tracker is None:
+    tracker: Any = proxy.session_tracker_store.peek(turn.session_key)
+    shared = proxy.shared_compress_sessions
+    # A replica that took over a shared turn may hold no tracker for its
+    # session; with a shared store the session's state is fetched below.
+    if tracker is None and shared is None:
         return None, False
     if usage is None or not usage.should_apply:
-        return tracker.get_frozen_message_count(), False
+        frozen = tracker.get_frozen_message_count() if tracker is not None else None
+        return frozen, False
     comp_cache = proxy._peek_compression_cache(turn.session_key)
     cache_read = usage.cache_read or 0
     cache_write = usage.cache_write or 0
@@ -2103,7 +2107,9 @@ async def apply_session_usage(
     from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
 
     store = proxy.session_tracker_store
-    shared = proxy.shared_compress_sessions
+
+    def _frozen_now() -> int | None:
+        return tracker.get_frozen_message_count() if tracker is not None else None
 
     def _apply() -> int | None:
         nonlocal tracker
@@ -2124,6 +2130,8 @@ async def apply_session_usage(
                 if newer is not None:
                     store.install(turn.session_key, newer)
                     tracker = newer
+            if tracker is None:
+                return None  # expired everywhere
             last_returned = tracker.get_last_forwarded_messages()
             if not last_returned:
                 return None
@@ -2154,9 +2162,9 @@ async def apply_session_usage(
             turn.turn_id,
             turn.session_id,
         )
-        return tracker.get_frozen_message_count(), False
+        return _frozen_now(), False
     if frozen is None:
-        return tracker.get_frozen_message_count(), False
+        return _frozen_now(), False
     return frozen, True
 
 

@@ -230,10 +230,14 @@ def test_gw101_usage_relay_on_another_replica_is_booked(replicas, outcome_spy):
     a, b, _ = replicas
     spies = [outcome_spy(r) for r in replicas]
     turn = compress(a, _chat(big_tool_history(), "conv-101")).json()
+    assert b.app.state.proxy.session_tracker_store.peek("compress\x00conv-101") is None
     resp = _relay(b, turn["turn_id"])
     assert resp.status_code == 200, resp.text
     outcomes = [o for spy in spies for o in spy]
     assert [o.output_tokens for o in outcomes] == [7]  # booked once, with the relayed usage
+    # B held no tracker for the session: it fetches the shared one to apply the
+    # provider's cache counts, rather than dropping them.
+    assert resp.json()["usage_applied"] is True
 
 
 def test_gw101_a_turn_booked_on_another_replica_is_not_booked_again(
