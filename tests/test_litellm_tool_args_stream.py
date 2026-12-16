@@ -24,10 +24,10 @@ from headroom.backends.litellm import LiteLLMBackend  # noqa: E402
 ARGS = '{"command":"ls -la /tmp","description":"List files in /tmp"}'
 
 
-def _tool_chunk(arguments: str, *, opening: bool = False):
+def _tool_chunk(arguments: str, *, opening: bool = False, index: int = 0):
     call = SimpleNamespace(
-        index=0,
-        id="call_1" if opening else None,
+        index=index,
+        id=f"call_{index + 1}" if opening else None,
         function=SimpleNamespace(name="Bash" if opening else None, arguments=arguments),
     )
     delta = SimpleNamespace(
@@ -48,12 +48,16 @@ async def _stream(chunks):
         yield chunk
 
 
-async def _tool_input(chunks) -> str:
+async def _events(chunks) -> list[dict]:
     with patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as acomp:
         acomp.return_value = _stream(chunks)
         backend = LiteLLMBackend(provider="openai")
         body = {"model": "gpt-6.1-terra", "messages": [{"role": "user", "content": "ls"}]}
-        events = [ev.data async for ev in backend.stream_message(body, {})]
+        return [ev.data async for ev in backend.stream_message(body, {})]
+
+
+async def _tool_input(chunks) -> str:
+    events = await _events(chunks)
     return "".join(
         e["delta"]["partial_json"]
         for e in events
@@ -86,3 +90,30 @@ async def test_incremental_arguments_pass_through_unchanged() -> None:
     chunks.append(_finish_chunk())
 
     assert await _tool_input(chunks) == ARGS
+
+
+@pytest.mark.asyncio
+async def test_interleaved_tool_calls_each_get_complete_json_inside_their_block() -> None:
+    # Index 0 opens with partial JSON, index 1 opens, then the rest of index 0.
+    chunks = [
+        _tool_chunk('{"command":"ls', opening=True, index=0),
+        _tool_chunk('{"command":"pwd"}', opening=True, index=1),
+        _tool_chunk(' -la"}', index=0),
+        _finish_chunk(),
+    ]
+    events = await _events(chunks)
+
+    open_blocks: dict[int, str] = {}
+    closed: dict[int, str] = {}
+    for e in events:
+        if e.get("type") == "content_block_start" and e["content_block"]["type"] == "tool_use":
+            open_blocks[e["index"]] = e["content_block"]["id"]
+            closed.setdefault(e["index"], "")
+        elif e.get("type") == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+            assert e["index"] in open_blocks, "delta arrived after its block closed"
+            closed[e["index"]] += e["delta"]["partial_json"]
+        elif e.get("type") == "content_block_stop":
+            open_blocks.pop(e["index"], None)
+
+    inputs = [json.loads(arguments) for _, arguments in sorted(closed.items())]
+    assert inputs == [{"command": "ls -la"}, {"command": "pwd"}]
