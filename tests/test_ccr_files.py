@@ -164,7 +164,7 @@ def test_responses(tmp_path: Path, old_hint: str, can_publish: bool) -> None:
     router = ContentRouter(
         ContentRouterConfig(file_retrieval=files, smart_crusher_with_compaction=False)
     )
-    original = output()
+    original = "  " + output() + "\n"
     result = compress_unit_with_router(
         CompressionUnit(
             text=old_hint + original,
@@ -183,7 +183,7 @@ def test_responses(tmp_path: Path, old_hint: str, can_publish: bool) -> None:
         match = re.search(
             r"Read full output: (.*?\.json)", result.compressed.removeprefix(old_hint)
         )
-        assert match and Path(match[1]).read_text() == original
+        assert match and Path(match[1]).read_bytes() == original.encode()
     else:
         assert not result.modified
         assert result.compressed == old_hint + original

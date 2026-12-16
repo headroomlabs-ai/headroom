@@ -302,7 +302,7 @@ class TestNetCostFrozenUnlock:
 
         router.config.smart_crusher_with_compaction = False
         result = router.apply(_frozen_messages(original, 5), tokenizer, frozen_message_count=2)
-        assert "router:netcost_frozen_unlock" in result.transforms_applied
+        assert ("router:netcost_frozen_unlock" in result.transforms_applied) == can_publish
         text = result.messages[1]["content"]
         assert "<<ccr:" not in text
         if can_publish:
@@ -398,6 +398,24 @@ class TestNetCostBatchReclaim:
         markers = [t for t in result.transforms_applied if t == "router:netcost_batch_admit"]
         # Exactly one deeper slot rode the floor for free.
         assert len(markers) == 1
+
+    def test_quota_fallback_does_not_discount_next_edit(
+        self, router, tokenizer, monkeypatch, tmp_path
+    ):
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first, second = json.dumps(json.loads(output()) * 4), _tool_json(300)
+        router.config.file_retrieval = FileRetrieval(tmp_path, tmp_path, max_bytes=len(second))
+        messages = self._convo(first, second, filler_words=4000)
+        for _ in range(2):
+            result = router.apply([dict(m) for m in messages], tokenizer, frozen_message_count=3)
+            assert result.messages[1]["content"] == first
+            assert result.messages[2]["content"] == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+            assert "router:netcost_frozen_unlock" not in result.transforms_applied
 
     def test_batch_admits_otherwise_blocked_edit(self, router, tokenizer, monkeypatch):
         # Slot 2 (modest shave, large suffix after it) would be blocked on its

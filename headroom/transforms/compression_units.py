@@ -13,6 +13,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from headroom.ccr_files import FileRetrieval
+
 from .content_router import (
     CompressionStrategy,
     ContentRouter,
@@ -163,8 +165,12 @@ def _compress_live_text_with_markers(
             )
             parts.append(compressed_prefix)
             transforms.extend(prefix_transforms)
-        parts.append(match.group(0))
+        # The hint owns its line ending. Keep subsequent indentation and
+        # trailing whitespace in the byte-exact payload we publish.
         last_end = match.end()
+        if unit.text.startswith("\n", last_end):
+            last_end += 1
+        parts.append(unit.text[match.start() : last_end])
 
     suffix = unit.text[last_end:]
     if suffix:
@@ -188,7 +194,7 @@ def _render_tool_retrieval(
 ) -> str:
     """Render only newly compressed text, leaving existing hints untouched."""
     config = getattr(router, "config", None)
-    files = getattr(config, "file_retrieval", None)
+    files: FileRetrieval | None = getattr(config, "file_retrieval", None)
     if (
         config is not None
         and files is not None
@@ -220,13 +226,15 @@ def _compress_marker_free_text(
         question=unit.question,
         bias=unit.bias,
     )
-    replacement = _render_tool_retrieval(unit, router, core, router_result.compressed)
-    if replacement == core:
+    replacement = _render_tool_retrieval(
+        unit, router, text, f"{leading}{router_result.compressed}{trailing}"
+    )
+    if replacement == text:
         return text, [], router_result
 
     strategy = router_result.strategy_used.value
     return (
-        f"{leading}{replacement}{trailing}",
+        replacement,
         [
             f"router:{unit.provider}:{unit.endpoint}:{unit.item_type}:{strategy}",
             strategy,
