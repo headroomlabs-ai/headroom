@@ -53,11 +53,17 @@ def savings_window(
 
 
 def savings_summary(
-    totals: dict[str, Any], baseline: dict[str, Any], *, persisted: bool
+    totals: dict[str, Any],
+    baseline: dict[str, Any],
+    *,
+    persisted: bool,
+    condense: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The ``GET /stats/savings`` body."""
+    """The ``GET /stats/savings`` body. ``condense``: how plugin condensing
+    went since start (:mod:`headroom.proxy.condense_outcomes`)."""
     return {
         "since_start": savings_window(totals, baseline),
         "lifetime": savings_window(totals),
         "lifetime_persisted": persisted,
+        "condense_since_start": condense or {},
     }

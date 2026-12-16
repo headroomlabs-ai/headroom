@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from headroom.log_safety import describe_exception, log_token
+from headroom.proxy.condense_outcomes import get_condense_outcomes
 from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -649,6 +650,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         else:
             await handler.metrics.record_failed(provider=outcome.provider)
         return
+
+    # How plugin condensing went (skill listing, tool descriptions): counted
+    # per request and per conversation for /stats and /stats/savings.
+    get_condense_outcomes().record(outcome.conversation_key, outcome.tags)
 
     # Output-shaping savings ledger (counterfactual estimator). The shaper
     # tags each request's (arm, stratum) onto ``transforms_applied``; feed the

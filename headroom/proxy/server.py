@@ -5829,12 +5829,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
 
         # Model-routing section: populated only when an extension registered a
         # routing-stats provider (headroom.proxy.routing_stats); None otherwise.
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
         from headroom.proxy.routing_stats import get_routing_stats
 
         return {
             "summary": summary,
             "agent_usage": agent_usage,
             "routing": get_routing_stats(),
+            # Plugin condensing by outcome (condensed / as_written_pinned),
+            # per request and per conversation.
+            "condense_outcomes": get_condense_outcomes().snapshot(),
             "savings": {
                 "total_tokens": total_tokens_all_layers,
                 "per_project": persistent_savings.get("projects", {}),
@@ -6333,11 +6337,15 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def stats_savings():
         """Requests, input tokens before/after, tokens and estimated dollars
         saved, since this process started and over the persisted lifetime."""
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
         from headroom.proxy.savings_summary import savings_summary
 
         tracker = proxy.metrics.savings_tracker
         return savings_summary(
-            tracker.lifetime_totals(), _savings_at_start, persisted=tracker.persisted
+            tracker.lifetime_totals(),
+            _savings_at_start,
+            persisted=tracker.persisted,
+            condense=get_condense_outcomes().snapshot(),
         )
 
     @app.post(
@@ -6347,6 +6355,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     async def stats_reset():
         """Reset in-memory proxy stats for local test/debug isolation."""
         await proxy.metrics.reset_runtime()
+        from headroom.proxy.condense_outcomes import get_condense_outcomes
+
+        get_condense_outcomes().reset()
         if proxy.cost_tracker:
             proxy.cost_tracker.reset_runtime()
         async with _stats_snapshot_lock:

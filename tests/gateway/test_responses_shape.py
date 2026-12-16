@@ -553,3 +553,92 @@ def test_a_plain_string_input_goes_through_without_a_map_back_warning(make_headr
         assert [m for m in records.messages if "map back" in m]
     finally:
         gateway_log.removeHandler(records)
+
+
+class _CondenseFromTurnTwo:
+    """A hook whose answer changes between turns, as skill-search's listing
+    condense did on a cold model: turn 1 leaves the developer message as
+    written, later turns shorten it."""
+
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def __init__(self) -> None:
+        self.turns = 0
+
+    def on_request(self, ctx) -> None:
+        self.turns += 1
+        if self.turns == 1:
+            return
+        out = []
+        for item in ctx.messages:
+            if item.get("role") in ("developer", "system") and "skills" in json.dumps(item):
+                item = {**item, "content": "skills: short"}
+            out.append(item)
+        ctx.messages = out
+
+
+def test_a_hook_cannot_rewrite_what_a_codex_session_already_sent(make_headroom_client):
+    """Codex via LiteLLM: on turn 2 a hook rewrote turn 1's developer message
+    (the skill listing), so OpenAI's prompt cache missed from item 1 on in 16
+    of 20 bench trials. On a session turn, every item the caller already sent
+    must go out byte-identical, and prompt_cache_key is kept."""
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    register_turn_hook(_CondenseFromTurnTwo())
+    client = make_headroom_client(optimize=False)
+    listing = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "<skills_instructions> " + "skills " * 80}],
+    }
+    turn1 = codex_body()
+    turn1["input"].insert(1, listing)
+    turn1["prompt_cache_key"] = "thread-1"
+    turn1["config"] = {"session_id": "thread-1"}
+    turn1["gateway"] = {"can_redrive": False, "can_relay_response": False}
+
+    first = client.post("/v1/compress", json=turn1)
+    assert first.status_code == 200, first.text
+    sent1 = first.json()["body"]
+
+    turn2 = copy.deepcopy(turn1)
+    turn2["input"].append(
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}
+    )
+    second = client.post("/v1/compress", json=turn2)
+    assert second.status_code == 200, second.text
+    sent2 = second.json()["body"]
+
+    assert sent2["prompt_cache_key"] == "thread-1"
+    assert sent2["input"][: len(sent1["input"])] == sent1["input"]
+
+
+class _TagListing:
+    name = savings_source = "skill_search"
+    stream_safe = True
+
+    def on_request(self, ctx) -> None:
+        ctx.tags["skill_listing"] = "as_written_pinned"
+
+
+def test_stats_count_conversations_pinned_as_written(make_headroom_client):
+    """A conversation whose first request missed the condense wait keeps its
+    text as written; /stats/savings must show how many did."""
+    from headroom.proxy.condense_outcomes import get_condense_outcomes
+    from headroom.proxy.turn_hooks import register_turn_hook
+
+    get_condense_outcomes().reset()
+    register_turn_hook(_TagListing())
+    client = make_headroom_client(optimize=False)
+    body = codex_body()
+    body["config"] = {"session_id": "thread-9"}
+    body["gateway"] = {"can_redrive": False, "can_relay_response": False}
+    for _ in range(2):
+        assert client.post("/v1/compress", json=body).status_code == 200
+
+    counts = client.get("/stats/savings").json()["condense_since_start"]["skill_listing"]
+    assert counts == {
+        "requests": {"as_written_pinned": 2},
+        "conversations": {"as_written_pinned": 1},
+    }
