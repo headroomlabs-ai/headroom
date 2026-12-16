@@ -12591,7 +12591,9 @@ class OpenAIHandlerMixin:
         # session is answered without leaving a footprint, and the session
         # keeps the provider its compress call inferred rather than a default
         # from here.
-        _session_key = f"compress\x00{session_id}"
+        from headroom.ccr_http import session_key
+
+        _session_key = session_key(session_id)
         tracker = self.session_tracker_store.peek(_session_key)
         shared = self.shared_compress_sessions
         if shared is not None:

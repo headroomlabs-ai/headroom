@@ -35,7 +35,7 @@ headroom proxy --host 0.0.0.0 --port 8787
 ```
 
 1. Authenticate the agent at the gateway. Use a stable, unique identity per
-   person. Shared service accounts give everyone using them the same access.
+   person (1–256 visible ASCII characters, excluding commas). Shared service accounts give everyone using them the same access.
 2. For the internal `POST /v1/compress`, set `config.mode` to `ccr` and
    optionally provide `config.session_id`. The compressed tool output includes
    a hint such as `GET https://gateway.example/v1/ccr/<handle>.json with gateway authentication`.
@@ -43,7 +43,8 @@ headroom proxy --host 0.0.0.0 --port 8787
    again and forward to the same Headroom instance. On **both** calls,
    overwrite any client-supplied `X-Headroom-User-Id` with the authenticated
    identity and `X-Headroom-Proxy-Token` with the service token. Strip client
-   credentials before forwarding. Use TLS or an isolated service network.
+   credentials before forwarding. If relaying provider usage to
+   `POST /v1/usage`, send the same service token and user identity there too. Use TLS or an isolated service network.
    Never expose the sidecar directly or forward arbitrary paths to it.
 4. Give the agent an authenticated HTTP client scoped to the gateway. For
    example, with an existing private curl config containing the user's

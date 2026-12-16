@@ -131,12 +131,16 @@ async def test_litellm_callback(gateway):
         await callback.async_pre_call_hook(data=data, call_type="acompletion")
         assert data["messages"][0]["content"] == output()
         await callback.async_pre_call_hook(
-            user_api_key_dict=SimpleNamespace(user_id="alice"), data=data, call_type="acompletion"
+            user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
+            data=data,
+            call_type="acompletion",
         )
         text = data["messages"][0]["content"]
         match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
         assert match, text[-200:]
-        assert (await client.get(match[1], headers=ALICE)).content == output().encode()
+        owner = {**AUTH, "x-headroom-user-id": "auth0|alice"}
+        assert (await client.get(match[1], headers=owner)).content == output().encode()
+        assert (await client.get(match[1], headers=ALICE)).status_code == 404
         assert (await client.get(match[1], headers=BOB)).status_code == 404
 
 
@@ -147,3 +151,11 @@ def test_budget(gateway, monkeypatch):
         other = publish(client, BOB)
         assert client.get(url, headers=ALICE).status_code == 404
         assert client.get(other, headers=BOB).content == output().encode()
+
+
+def test_usage_uses_authenticated_session_owner(gateway):
+    with TestClient(app(), client=("127.0.0.1", 5000)) as client:
+        publish(client, ALICE, session_id="relay")
+        body = {"session_id": "relay", "usage": {"cache_read_input_tokens": 100}}
+        for headers, status in [({}, 401), (AUTH, 403), (BOB, 404), (ALICE, 200)]:
+            assert client.post("/v1/usage", headers=headers, json=body).status_code == status

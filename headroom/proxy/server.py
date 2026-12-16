@@ -4916,7 +4916,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # gateway. Other loopback endpoints retain their usual policy.
             gateway_path = split_project_path(path)[1]
             gateway_auth = proxy.gateway_retrieval is not None and (
-                gateway_path == "/v1/compress" or gateway_path.startswith("/v1/ccr/")
+                gateway_path in ("/v1/compress", "/v1/usage") or gateway_path.startswith("/v1/ccr/")
             )
             if not exempt and (gateway_auth or not is_loopback_host(client_host)):
                 provided = _extract_proxy_token(request.headers)
@@ -7072,7 +7072,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     @app.post("/v1/compress", dependencies=_compress_dependencies)
     async def compress_messages(request: Request):
         if gateway_store is not None:
-            return await gateway_store.compress(proxy, request, _gateway_owner(request))
+            with gateway_store.bind_owner(_gateway_owner(request)):
+                return await proxy.handle_compress(request)
         return await proxy.handle_compress(request)
 
     # Sidecar-mode usage relay: same exposure policy as /v1/compress — the two
@@ -7080,6 +7081,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # provider said about them), so they must be reachable from the same place.
     @app.post("/v1/usage", dependencies=_compress_dependencies)
     async def compress_usage(request: Request):
+        if gateway_store is not None:
+            with gateway_store.bind_owner(_gateway_owner(request)):
+                return await proxy.handle_compress_usage(request)
         return await proxy.handle_compress_usage(request)
 
     # Contracts layered on /v1/compress install through the compress-turn seam

@@ -8,6 +8,8 @@ import os
 import re
 import stat
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +25,9 @@ _HANDLE = re.compile(r"[a-f0-9]{64}\.(?:json|txt)")
 def request_owner(request: Any) -> str | None:
     """Only the authenticated gateway can assert the user. Reject joined headers."""
     values = request.headers.getlist("x-headroom-user-id")
-    if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_.:@+-]{1,256}", values[0]):
+    # Accept opaque visible ASCII identifiers (including Auth0's pipe), but
+    # reject commas because intermediaries can join duplicate headers.
+    if len(values) != 1 or "," in values[0] or not re.fullmatch(r"[!-~]{1,256}", values[0]):
         return None
     return hashlib.sha256(values[0].encode()).hexdigest()
 
@@ -67,10 +71,11 @@ class GatewayRetrieval(FileRetrieval):
             secret=token.encode(),
         )
 
-    async def compress(self, proxy: Any, request: Any, owner: str) -> Any:
+    @contextmanager
+    def bind_owner(self, owner: str) -> Iterator[None]:
         token = _owner.set(owner)
         try:
-            return await proxy.handle_compress(request)
+            yield
         finally:
             _owner.reset(token)
 
