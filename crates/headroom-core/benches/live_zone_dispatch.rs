@@ -16,6 +16,9 @@
 //! - `below_threshold_prose`: a payload under every byte threshold —
 //!   the cost of the gate itself, i.e. the overhead every small block
 //!   pays whether or not compression ever fires.
+//! - `coloured_build_8kb`: coloured `cargo build` output answering a
+//!   `Bash` call, so the command check and terminal cleanup run as they
+//!   do on real command output.
 //!
 //! Deliberately NOT wired into CI — benchmarks in shared CI runners
 //! generate noise, not signal. Run manually:
@@ -63,6 +66,46 @@ fn body_with_tool_result(text: &str) -> Vec<u8> {
         }],
     }))
     .expect("bench body serializes")
+}
+
+/// A `Bash` `tool_use` running `command` and its `tool_result` holding
+/// `text`: the shape whose result may get terminal cleanup.
+fn body_with_bash_result(command: &str, text: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "system": "you are a helpful assistant",
+        "messages": [
+            {"role": "user", "content": "build it"},
+            {"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "toolu_dispatch_bench",
+                "name": "Bash",
+                "input": {"command": command},
+            }]},
+            {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_dispatch_bench",
+                "content": text,
+            }]},
+        ],
+    }))
+    .expect("bench body serializes")
+}
+
+/// `cargo build` output with SGR colour, sized to at least `target_bytes`.
+fn coloured_build_log(target_bytes: usize) -> String {
+    let mut log = String::with_capacity(target_bytes + 128);
+    let mut i = 0usize;
+    while log.len() < target_bytes {
+        log.push_str(&format!(
+            "\x1b[1m\x1b[32m   Compiling\x1b[0m crate_{i} v0.{i}.0\n\
+             \x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m: unused variable: `x{i}`\x1b[0m\n\
+             \x1b[1m\x1b[34m  --> \x1b[0msrc/m{i}.rs:{i}:9\n"
+        ));
+        i += 1;
+    }
+    log
 }
 
 /// Syntactically valid Python that detects as `SourceCode`, sized to at
@@ -162,6 +205,10 @@ fn bench_dispatch(c: &mut Criterion) {
         ),
         ("plain_text_8kb", body_with_tool_result(&prose(8_192))),
         ("below_threshold_prose", body_with_tool_result(&prose(400))),
+        (
+            "coloured_build_8kb",
+            body_with_bash_result("cargo build", &coloured_build_log(8_192)),
+        ),
     ];
 
     // One warm-up dispatch per payload BEFORE any timed group, so
