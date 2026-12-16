@@ -95,11 +95,17 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     """
     mine = _normalize_project_path(project_path)
     owners = _session_project_paths(memory_dir.parent)
+    marker = memory_dir / PROJECT_IDENTITY_FILE
     try:
-        recorded = (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8").strip()
+        raw: str | None = marker.read_text(encoding="utf-8")
     except OSError:
-        recorded = ""
-    if recorded:
+        raw = None
+    if raw is not None:
+        # Only the record's own newline is dropped: a path may end in spaces.
+        recorded = raw[:-1] if raw.endswith("\n") else raw
+        if not recorded:
+            # Created exclusively but not written yet: another checkout is claiming it.
+            return f"{marker} is being claimed by another project"
         owners.add(recorded)
     others = sorted(
         o
@@ -127,20 +133,33 @@ def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | 
     memory_dir.mkdir(parents=True, exist_ok=True)
     marker = memory_dir / PROJECT_IDENTITY_FILE
     if not marker.exists():
+        record = (str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n").encode()
         tmp = memory_dir / f"{PROJECT_IDENTITY_FILE}.{os.getpid()}.{uuid.uuid4().hex}"
         try:
-            tmp.write_text(
-                str(Path(os.path.abspath(os.path.expanduser(str(project_path))))) + "\n",
-                encoding="utf-8",
-                newline="\n",
-            )
+            tmp.write_bytes(record)
             try:
                 os.link(tmp, marker)
             except FileExistsError:
                 pass
+            except OSError:
+                # No hard links on this volume: an exclusive create is still atomic. Readers
+                # treat the record as a rival claim until its content is written.
+                _create_exclusive(marker, record)
         finally:
             tmp.unlink(missing_ok=True)
     return claude_project_conflict(project_path, memory_dir)
+
+
+def _create_exclusive(path: Path, data: bytes) -> None:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:
@@ -273,6 +292,9 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
                 )
             )
 
+        # Another checkout may have claimed the folder while it was being read.
+        if self._conflict():
+            return []
         return memories
 
     async def write_memories(self, memories: list[dict[str, Any]]) -> int:

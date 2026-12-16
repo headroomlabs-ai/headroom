@@ -8,7 +8,10 @@ that folder for the project it does not belong to, in both directions.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import errno
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -248,3 +251,61 @@ class TestInterleavedFirstUse:
         assert acquire_claude_project(underscore, memory_dir) is not None
         assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8").strip() == str(dash)
         assert not list(memory_dir.glob(f"{PROJECT_IDENTITY_FILE}.*"))
+
+
+class TestReadRacesAndVolumes:
+    @pytest.mark.asyncio
+    async def test_notes_written_by_a_rival_during_the_read_are_discarded(
+        self, tmp_path, siblings, monkeypatch
+    ):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        real_glob = Path.glob
+        rival_wrote: list[bool] = []
+
+        def glob_after_rival(self, pattern):
+            # Pause the reader at its Markdown glob, after its initial ownership check passed.
+            in_read = sys._getframe(1).f_code.co_name == "read_memories"
+            if self == memory_dir and in_read and not rival_wrote:
+                rival_wrote.append(True)
+                rival = ClaudeCodeAdapter(memory_dir, project_path=dash)
+                note = {"content": "my-app note", "headroom_id": "1", "content_hash": "h"}
+                # The rival runs in its own thread and event loop, as a second process would.
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    assert pool.submit(asyncio.run, rival.write_memories([note])).result() == 1
+            return real_glob(self, pattern)
+
+        monkeypatch.setattr(Path, "glob", glob_after_rival)
+        store = FakeBackend()
+        reader = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await sync_import(store, reader, "u") == 0
+        assert rival_wrote == [True]
+        assert await store.get_user_memories("u") == []
+
+    def test_claim_is_exclusive_without_hard_links(self, tmp_path, siblings, monkeypatch):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+
+        def no_links(src, dst):
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(claude_code.os, "link", no_links)
+        assert acquire_claude_project(dash, memory_dir) is None
+        assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8") == f"{dash}\n"
+        assert acquire_claude_project(underscore, memory_dir) is not None
+        assert not list(memory_dir.glob(f"{PROJECT_IDENTITY_FILE}.*"))
+
+    def test_record_being_written_counts_as_a_rival_claim(self, tmp_path, siblings):
+        dash, _ = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / PROJECT_IDENTITY_FILE).write_text("")
+        assert claude_project_conflict(dash, memory_dir) is not None
+
+    def test_recorded_path_keeps_trailing_spaces(self, tmp_path):
+        spaced = tmp_path / "proj "
+        memory_dir = tmp_path / "claude" / "memory"
+        assert acquire_claude_project(spaced, memory_dir) is None
+        assert claude_project_conflict(spaced, memory_dir) is None
+        assert claude_project_conflict(tmp_path / "proj", memory_dir) is not None
