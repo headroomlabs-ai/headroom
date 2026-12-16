@@ -1229,10 +1229,16 @@ class HeadroomProxy(
         # the router chooses SmartCrusher, log/search/diff/code, or Kompress.
         profile_kwargs = proxy_pipeline_kwargs(config)
         from headroom.ccr_files import FileRetrieval
+        from headroom.ccr_http import GatewayRetrieval
 
         files = (
             FileRetrieval.from_env() if config.ccr_inject_marker and not config.lossless else None
         )
+        self.gateway_retrieval = GatewayRetrieval.from_env()
+        if self.gateway_retrieval is not None:
+            if not config.ccr_inject_marker or config.lossless:
+                raise ValueError("HTTP retrieval requires CCR markers")
+            files = self.gateway_retrieval
         self.file_retrieval = files
         if files is not None:
             config.ccr_inject_tool = False
@@ -4398,7 +4404,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         }
         # Bridge clients cannot see the loopback-only config. Advertise
         # just this capability, never the volume paths or upstream settings.
-        if proxy.file_retrieval is not None:
+        if proxy.gateway_retrieval is not None:
+            payload["ccr_http_retrieval"] = True
+        elif proxy.file_retrieval is not None:
             payload["ccr_file_retrieval"] = True
         rust_core_error = getattr(app.state, "rust_core_error", None)
         if rust_core_error:
@@ -4904,7 +4912,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             if hello_probe:
                 request.state.headroom_local_hello_probe = True
             exempt = hello_probe or (request.method == "GET" and path in _AUTH_EXEMPT_PATHS)
-            if not exempt and not is_loopback_host(client_host):
+            # Gateway service authentication is mandatory even for a co-located
+            # gateway. Other loopback endpoints retain their usual policy.
+            gateway_path = split_project_path(path)[1]
+            gateway_auth = proxy.gateway_retrieval is not None and (
+                gateway_path == "/v1/compress" or gateway_path.startswith("/v1/ccr/")
+            )
+            if not exempt and (gateway_auth or not is_loopback_host(client_host)):
                 provided = _extract_proxy_token(request.headers)
                 if provided is None or not hmac.compare_digest(
                     provided.encode("utf-8", "replace"), _proxy_token_bytes
@@ -7028,8 +7042,37 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         else [Depends(_require_loopback_or_container_gateway)]
     )
 
+    gateway_store = proxy.gateway_retrieval
+
+    def _gateway_owner(request: Request) -> str:
+        from headroom.ccr_http import request_owner
+
+        owner = request_owner(request)
+        if not getattr(request.state, "proxy_authenticated", False) or owner is None:
+            raise HTTPException(status_code=403, detail="Authenticated gateway user required")
+        return owner
+
+    if gateway_store is not None:
+        from fastapi import Query
+
+        @app.get("/v1/ccr/{handle}", dependencies=_compress_dependencies)
+        async def gateway_read(
+            request: Request,
+            handle: str,
+            offset: int = Query(0, ge=0),
+            limit: int | None = Query(None, ge=1, le=16777216),
+        ):
+            owner = _gateway_owner(request)
+            data = await asyncio.to_thread(gateway_store.read, owner, handle, offset, limit)
+            headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+            if data is None:
+                return Response(status_code=404, headers=headers)
+            return Response(data, media_type="application/octet-stream", headers=headers)
+
     @app.post("/v1/compress", dependencies=_compress_dependencies)
     async def compress_messages(request: Request):
+        if gateway_store is not None:
+            return await gateway_store.compress(proxy, request, _gateway_owner(request))
         return await proxy.handle_compress(request)
 
     # Sidecar-mode usage relay: same exposure policy as /v1/compress — the two

@@ -1,0 +1,149 @@
+"""Gateway retrieval tests with the real compression pipeline."""
+
+import os
+import re
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from headroom.proxy.server import ProxyConfig, create_app
+from tests.test_ccr_files import output
+
+AUTH = {"x-headroom-proxy-token": "test-service-secret"}
+ALICE = {**AUTH, "x-headroom-user-id": "alice"}
+BOB = {**AUTH, "x-headroom-user-id": "bob"}
+
+
+@pytest.fixture
+def gateway(monkeypatch, tmp_path):
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "http")
+    monkeypatch.setenv("HEADROOM_CCR_HTTP_BASE_URL", "https://gateway.example")
+    monkeypatch.setenv("HEADROOM_CCR_HTTP_DIR", str(tmp_path / "private"))
+    monkeypatch.setenv("HEADROOM_PROXY_TOKEN", AUTH["x-headroom-proxy-token"])
+    monkeypatch.setenv("HEADROOM_COMPRESS_ALLOW_REMOTE", "1")
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    return tmp_path / "private"
+
+
+def app():
+    return create_app(
+        ProxyConfig(
+            optimize=True,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+        )
+    )
+
+
+def publish(client, headers, **kwargs):
+    response = client.post(
+        "/v1/compress",
+        headers=headers,
+        json={
+            "model": "gpt-4o",
+            "config": {"mode": "ccr", "protect_recent": 0, **kwargs},
+            "messages": [{"role": "tool", "tool_call_id": "c1", "content": output()}],
+            "gateway": {},
+        },
+    )
+    assert response.status_code == 200, response.text[:300]
+    body = response.json()
+    text = body["messages"][-1]["content"]
+    assert not body["ccr_hashes"] and "headroom_retrieve" not in response.text
+    assert "test-service-secret" not in response.text
+    match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
+    assert match, text[-400:]
+    return match[1]
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.5"])
+def test_gateway_authorization(gateway, ip):
+    with TestClient(app(), client=(ip, 5000)) as client:
+        for headers, status in [
+            ({}, 401),
+            (AUTH, 403),
+            ({**AUTH, "x-headroom-user-id": "a,b"}, 403),
+        ]:
+            assert client.post("/v1/compress", json={}, headers=headers).status_code == status
+        url = publish(client, ALICE, session_id="same")
+        res = client.get(url, headers=ALICE)
+        assert res.content == output().encode()
+        assert "no-store" in res.headers["cache-control"]
+        assert client.get(url + "?offset=8&limit=13", headers=ALICE).content == res.content[8:21]
+        assert client.get(url + "?offset=-1", headers=ALICE).status_code == 422
+        assert client.get(url, headers=BOB).status_code == 404
+        assert client.get(url, headers=AUTH).status_code == 403
+        assert client.get(url, headers={"x-headroom-user-id": "alice"}).status_code == 401
+        assert (
+            client.get(url, headers=[*ALICE.items(), ("x-headroom-user-id", "bob")]).status_code
+            == 403
+        )
+        other = publish(client, BOB, session_id="same")
+        assert url != other
+        assert client.get(other, headers=ALICE).status_code == 404
+        assert client.get(other, headers=BOB).content == res.content
+        assert len(list(gateway.glob(".ccr-session-*"))) == 2
+
+
+def test_expiry_and_symlink(gateway: Path):
+    with TestClient(app()) as client:
+        url = publish(client, ALICE)
+        (path,) = gateway.glob("*.json")
+        os.utime(path, (1, 1))
+        assert client.get(url, headers=ALICE).status_code == 404
+        assert not path.exists()
+        path.symlink_to(__file__)
+        assert client.get(url, headers=ALICE).status_code == 404
+
+
+def test_configuration(gateway, monkeypatch):
+    monkeypatch.delenv("HEADROOM_PROXY_TOKEN")
+    with pytest.raises(ValueError, match="HEADROOM_PROXY_TOKEN"):
+        app()
+    monkeypatch.setenv("HEADROOM_CCR_HTTP_BASE_URL", "https://evil.example/$(cmd)")
+    with pytest.raises(ValueError, match="BASE_URL"):
+        app()
+
+
+async def test_litellm_callback(gateway):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from headroom.integrations.litellm_callback import HeadroomCallback
+
+    callback = HeadroomCallback(
+        sidecar_url="http://127.0.0.1", sidecar_token=AUTH["x-headroom-proxy-token"]
+    )
+    transport = httpx.ASGITransport(app=app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        callback._client = client
+        data = {
+            "model": "gpt-4o",
+            "user": "bob",
+            "messages": [
+                {"role": "tool", "tool_call_id": "c1", "content": output()},
+                {"role": "user", "content": "Please summarize"},
+            ],
+        }
+        await callback.async_pre_call_hook(data=data, call_type="acompletion")
+        assert data["messages"][0]["content"] == output()
+        await callback.async_pre_call_hook(
+            user_api_key_dict=SimpleNamespace(user_id="alice"), data=data, call_type="acompletion"
+        )
+        text = data["messages"][0]["content"]
+        match = re.search(r"GET https://gateway.example(/v1/ccr/[0-9a-f]{64}\.json)", text)
+        assert match, text[-200:]
+        assert (await client.get(match[1], headers=ALICE)).content == output().encode()
+        assert (await client.get(match[1], headers=BOB)).status_code == 404
+
+
+def test_budget(gateway, monkeypatch):
+    monkeypatch.setenv("HEADROOM_CCR_HTTP_MAX_BYTES", str(len(output().encode()) + 100))
+    with TestClient(app()) as client:
+        url = publish(client, ALICE)
+        other = publish(client, BOB)
+        assert client.get(url, headers=ALICE).status_code == 404
+        assert client.get(other, headers=BOB).content == output().encode()

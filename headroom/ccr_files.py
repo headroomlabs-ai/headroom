@@ -104,6 +104,13 @@ class FileRetrieval:
             session_idle=COMPRESSION_CACHE_TTL_SECONDS,
         )
 
+    def _names(self, data: bytes, suffix: str) -> tuple[str, str]:
+        name = hashlib.sha256(data).hexdigest() + suffix
+        return name, name
+
+    def _hint(self, path: Path) -> str:
+        return f"Read full output: {path}"
+
     def _publish(self, text: str) -> Path:
         data = text.encode()
         if len(data) > self.max_bytes:
@@ -115,7 +122,7 @@ class FileRetrieval:
                 suffix = ".json"
             except (ValueError, RecursionError):
                 pass
-        name = hashlib.sha256(data).hexdigest() + suffix
+        name, reference = self._names(data, suffix)
         with self._locked(create=True):
             session = _session.get()
             manifest = self.root / session[1] if session and session[0] == self.root else None
@@ -142,7 +149,7 @@ class FileRetrieval:
             turn = _turn_files.get()
             if turn is not None:
                 turn.add(name.encode())
-        return self.agent_root / name
+        return self.agent_root / reference
 
     @contextmanager
     def _locked(self, *, create: bool = False) -> Iterator[None]:
@@ -273,7 +280,7 @@ class FileRetrieval:
         except (OSError, ValueError) as exc:
             logger.warning("CCR file unavailable (%s), retaining tool output", type(exc).__name__)
             return original
-        rendered = _MARKER.sub(lambda _: f"Read full output: {path}", compressed)
+        rendered = _MARKER.sub(lambda _: self._hint(path), compressed)
         return rendered if len(rendered) < len(original) else original
 
     def message(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

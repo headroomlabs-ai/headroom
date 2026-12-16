@@ -12072,7 +12072,9 @@ class OpenAIHandlerMixin:
                 # into a sidecar session's tracker or replay cache (the same
                 # trick SessionTrackerStore uses for its synthetic lineage
                 # keys). A plain "compress:" string prefix was spoofable.
-                _session_key = f"compress\x00{session_id}"
+                from headroom.ccr_http import session_key
+
+                _session_key = session_key(session_id)
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
                 session_tracker = self.session_tracker_store.get_or_create(

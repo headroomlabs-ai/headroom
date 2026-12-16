@@ -75,8 +75,15 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
         hooks: Any = None,
         api_key: str | None = None,
         api_url: str | None = None,
+        *,
+        sidecar_url: str | None = None,
+        sidecar_token: str | None = None,
     ) -> None:
         super().__init__()
+        if bool(sidecar_url) != bool(sidecar_token):
+            raise ValueError("Set both sidecar_url and sidecar_token for gateway retrieval")
+        self._sidecar_url = sidecar_url.rstrip("/") if sidecar_url else None
+        self._sidecar_token = sidecar_token
         self._min_tokens = min_tokens
         self._total_saved = 0
         self._init_compress_backend(model_limit, hooks, api_key, api_url)
@@ -97,6 +104,23 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
         self._client = None
         if client is not None:
             await client.aclose()
+
+    async def _sidecar_compress(
+        self, messages: list[dict], model: str, owner: str
+    ) -> dict[str, Any]:
+        import httpx
+
+        assert self._sidecar_url and self._sidecar_token
+        guard_egress("Headroom gateway compression", self._sidecar_url)
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=30.0)
+        response = await self._client.post(
+            f"{self._sidecar_url}/v1/compress",
+            headers={"X-Headroom-Proxy-Token": self._sidecar_token, "X-Headroom-User-Id": owner},
+            json={"model": model, "messages": messages, "config": {"mode": "ccr"}},
+        )
+        response.raise_for_status()
+        return dict(response.json())
 
     async def async_pre_call_hook(
         self,
@@ -133,7 +157,14 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
             return data
 
         try:
-            if self._api_key:
+            result: dict[str, Any] | None
+            if self._sidecar_url:
+                # Never take identity from data, metadata, or caller headers.
+                owner = getattr(user_api_key_dict, "user_id", None)
+                if not isinstance(owner, str) or not owner:
+                    return data
+                result = await self._sidecar_compress(messages, model, owner)
+            elif self._api_key:
                 result = await self._cloud_compress(messages, model)
             else:
                 result = self._local_compress(messages, model)
@@ -143,7 +174,7 @@ class HeadroomCallback(CompressBackend, _CustomLogger):
                 self._total_saved += result["tokens_saved"]
                 logger.info(
                     "Headroom%s: %d→%d tokens (saved %d, %.0f%%) [total saved: %d]",
-                    " Cloud" if self._api_key else "",
+                    " Sidecar" if self._sidecar_url else (" Cloud" if self._api_key else ""),
                     result["tokens_before"],
                     result["tokens_after"],
                     result["tokens_saved"],
