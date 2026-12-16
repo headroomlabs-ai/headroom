@@ -163,7 +163,10 @@ class TestContextTrackerBasics:
         stats = tracker.get_stats()
         first_ctx = next(c for c in stats["contexts"] if c["hash"] == "first")
         assert first_ctx["items"] == "6/60"  # Updated values
-        assert first_ctx["turn"] == 3
+        # The turn stays the one it was first tracked on: re-tracking happens
+        # on every request that still carries the marker, and refreshing the
+        # turn made old contexts look new forever (#709).
+        assert first_ctx["turn"] == 1
 
 
 class TestLRUEviction:
