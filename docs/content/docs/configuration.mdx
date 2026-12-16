@@ -617,6 +617,15 @@ your serving engine already loads. Add a top-level `tokenizers` object to
 - Paths come only from this configuration. A request's `model` only chooses among the entries
   you configured, so a client cannot make Headroom read another file.
 - A configured tokenizer wins over the built-in mapping and over `openai.encodings`.
+- Requires `transformers`, which the `proxy` extra installs (`pip install "headroom-ai[proxy]"`).
+  Without it the file cannot be loaded: Headroom warns and estimates.
+- After you replace a file, `TokenizerRegistry.clear_cache()` makes the proxy and new SDK
+  clients read it again. An SDK client created earlier (its `OpenAIProvider`) keeps the
+  tokenizer it already loaded; create a new client or restart.
+- Messages are counted with the model's chat template exactly as the request sends them. If a
+  template only takes string content and a client sends a list of text parts, the count
+  includes the list's punctuation and field names, while vLLM / Dynamo in string-content mode
+  join the parts first, so Headroom counts somewhat high for those requests.
 
 With NVIDIA Dynamo (or vLLM, SGLang), use the same model directory the frontend serves, so
 Headroom counts with the exact tokenizer your engine bills on:
