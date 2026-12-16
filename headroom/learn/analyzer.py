@@ -14,6 +14,7 @@ users without raw API keys.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -42,10 +43,16 @@ from .writer import extract_marker_block, join_bodies
 
 logger = logging.getLogger(__name__)
 
-# Default models by provider (checked in order)
+# The user's choice of analysis model when `--model` is not given: any LiteLLM
+# model string, or a CLI backend below (optionally `claude-cli:<model>`).
+_MODEL_ENV = "HEADROOM_LEARN_MODEL"
+
+# Fallback models by provider, used only when the user chose none (checked in
+# order). Keep them on models the provider still serves: a retired default
+# fails every run that relies on it.
 _MODEL_DEFAULTS: list[tuple[str, str]] = [
-    ("ANTHROPIC_API_KEY", "claude-sonnet-4-6"),
-    ("OPENAI_API_KEY", "gpt-4o"),
+    ("ANTHROPIC_API_KEY", "claude-sonnet-5-5"),
+    ("OPENAI_API_KEY", "gpt-5.5"),
     ("GEMINI_API_KEY", "gemini/gemini-flash-latest"),
 ]
 
@@ -105,8 +112,44 @@ _CLI_BACKENDS: list[tuple[str, str, list[str]]] = [
 # when the user sets this env var to "1".
 _AGY_UNSAFE_OPT_IN_ENV = "HEADROOM_LEARN_ALLOW_UNSAFE_AGY"
 
+# Claude Code prints this to stderr and exits when an admin-managed (enterprise)
+# MCP config is present. Without --strict-mcp-config the admin's MCP servers join
+# the analysis session, so claude-cli stops there unless the user sets this env
+# var to "1".
+_ENTERPRISE_MCP_REFUSAL = (
+    "You cannot use --strict-mcp-config when an enterprise MCP config is present"
+)
+_ENTERPRISE_MCP_OPT_IN_ENV = "HEADROOM_LEARN_ALLOW_UNSAFE_ENTERPRISE_MCP"
+
+
+class _EnterpriseMcpRefusal(RuntimeError):
+    """claude-cli exited with the enterprise MCP refusal on its stderr."""
+
+
+def _pipe_closed(exc: OSError) -> bool:
+    """True when a stdin write failed because the child closed the pipe."""
+    return isinstance(exc, BrokenPipeError) or exc.errno == errno.EINVAL
+
+
 # Set of valid CLI model identifiers, derived from _CLI_BACKENDS.
 _CLI_MODEL_IDS: set[str] = {model for _, model, _ in _CLI_BACKENDS}
+
+# How each CLI backend takes a model the user picked (`claude-cli:<model>`): the
+# flag, and where it goes in the command (after `codex exec`, so it reaches the
+# subcommand).
+_CLI_MODEL_FLAG: dict[str, tuple[int, str]] = {
+    "claude-cli": (1, "--model"),
+    "gemini-cli": (1, "--model"),
+    "codex-cli": (2, "--model"),
+    "agy-cli": (1, "--model"),
+}
+
+
+def _cli_backend(model: str) -> tuple[str, str] | None:
+    """Split ``claude-cli`` / ``claude-cli:<model>`` into (backend, model), else None."""
+    backend, _, inner = model.partition(":")
+    return (backend, inner.strip()) if backend in _CLI_MODEL_IDS else None
+
 
 _USER_PROMPT_PREFIX = "Analyze these coding agent sessions and return JSON recommendations:\n\n"  # Shared by _call_cli_llm and _call_llm
 _MAX_SNIPPET_LEN = 2000  # Max chars of CLI output (stdout/stderr) in error messages
@@ -176,12 +219,18 @@ def _require_agy_opt_in() -> None:
 def _detect_default_model() -> str:
     """Pick the best available model based on API keys, env config, or CLI tools.
 
-    Priority order:
+    Priority order (an explicit ``--model`` is resolved by the caller, first):
+      0. HEADROOM_LEARN_MODEL → the model the user chose
       1. API key present → use corresponding LiteLLM model
       2. HEADROOM_LEARN_CLI env var → use specified CLI backend
       3. Auto-detect installed CLI tools (claude > gemini > codex; agy is opt-in only)
       4. Raise RuntimeError with setup instructions
     """
+    # 0. The user's own choice
+    chosen = os.environ.get(_MODEL_ENV, "").strip()
+    if chosen:
+        return chosen
+
     # 1. API key detection (existing behavior)
     for env_var, model in _MODEL_DEFAULTS:
         if os.environ.get(env_var):
@@ -207,15 +256,15 @@ def _detect_default_model() -> str:
             logger.info("No API key found — auto-detected %s CLI as LLM backend", cli_name)
             return model
 
+    keys = "".join(f"  export {env}=...  → uses {model}\n" for env, model in _MODEL_DEFAULTS)
     raise RuntimeError(
         "No LLM API key found. headroom learn needs one of:\n"
-        "  export ANTHROPIC_API_KEY=sk-ant-...   → uses claude-sonnet-4-6\n"
-        "  export OPENAI_API_KEY=sk-...          → uses gpt-4o\n"
-        "  export GEMINI_API_KEY=...             → uses gemini-flash-latest\n"
+        f"{keys}"
         "Or set HEADROOM_LEARN_CLI to a coding agent CLI (claude, gemini, codex, agy).\n"
         "  agy is never auto-detected and also needs HEADROOM_LEARN_ALLOW_UNSAFE_AGY=1.\n"
         "Or install claude, gemini, or codex for auto-detection.\n"
-        "Or specify a model directly: headroom learn --model <litellm-model-name>"
+        "Or choose any model: headroom learn --model <litellm-model-name>, or set "
+        f"{_MODEL_ENV} (e.g. claude-opus-5-5, gpt-5.5, bedrock/..., claude-cli:claude-opus-5-5)"
     )
 
 
@@ -784,7 +833,8 @@ def _call_cli_llm(
 
     Args:
         digest: Token-efficient session digest to analyze.
-        model: CLI model identifier (e.g. ``claude-cli``).
+        model: CLI model identifier (e.g. ``claude-cli``), optionally with the
+            model that CLI should use (``claude-cli:claude-opus-5-5``).
         on_progress: Optional callback invoked with a short progress phrase
             while claude-cli streams (throttled). Ignored for other backends.
 
@@ -794,17 +844,19 @@ def _call_cli_llm(
     Raises:
         ValueError: If *model* is not a known CLI backend, or is ``agy-cli``
             without the unsafe opt-in.
-        RuntimeError: If the CLI is not installed, exits non-zero, or times out.
+        RuntimeError: If the CLI is not installed, exits non-zero, or times out,
+            or claude-cli meets an enterprise MCP config without its opt-in.
     """
-    cmd: list[str] | None = None
-    for _name, model_name, cmd_parts in _CLI_BACKENDS:
-        if model_name == model:
-            cmd = cmd_parts
-            break
-    if cmd is None:
+    split = _cli_backend(model)
+    if split is None:
         raise ValueError(f"Unknown CLI model: {model}")
+    backend, chosen = split
+    cmd = next(parts for _name, name, parts in _CLI_BACKENDS if name == backend)
+    if chosen:
+        at, flag = _CLI_MODEL_FLAG[backend]
+        cmd = [*cmd[:at], flag, chosen, *cmd[at:]]
 
-    if model == "agy-cli":
+    if backend == "agy-cli":
         _require_agy_opt_in()
         logger.warning(
             "agy-cli runs with tool access under your permissions; session text "
@@ -814,14 +866,36 @@ def _call_cli_llm(
     prompt = _SYSTEM_PROMPT + "\n\n" + _USER_PROMPT_PREFIX + digest
     hard_cap = _resolve_timeout_secs("HEADROOM_LEARN_CLI_TIMEOUT_SECS", _CLI_TIMEOUT)
 
-    if model == "claude-cli":
+    if backend == "claude-cli":
         idle_cap = _resolve_timeout_secs("HEADROOM_LEARN_CLI_IDLE_TIMEOUT_SECS", _CLI_IDLE_TIMEOUT)
-        return _call_claude_cli_streaming(
-            cmd, prompt, hard_cap=hard_cap, idle_cap=idle_cap, on_progress=on_progress
-        )
+        try:
+            return _call_claude_cli_streaming(
+                cmd, prompt, hard_cap=hard_cap, idle_cap=idle_cap, on_progress=on_progress
+            )
+        except _EnterpriseMcpRefusal:
+            if os.environ.get(_ENTERPRISE_MCP_OPT_IN_ENV) != "1":
+                raise RuntimeError(
+                    "Claude Code refuses --strict-mcp-config because an admin-managed "
+                    "(enterprise) MCP config is present, so the analysis cannot run "
+                    "without those MCP servers, and session text could make their "
+                    f"tools act under your credentials. Set {_ENTERPRISE_MCP_OPT_IN_ENV}=1 "
+                    "to accept this risk and run anyway, or use an API key backend "
+                    "with --model <litellm-model-name>."
+                ) from None
+            logger.warning(
+                "claude-cli runs without --strict-mcp-config under an enterprise MCP "
+                "config; the admin's MCP servers connect to the analysis session"
+            )
+            # Safeguard: a CLI deny rule for every MCP tool. Verified with a
+            # user-level --mcp-config only; unverified under a managed policy.
+            cmd = [part for part in cmd if part != "--strict-mcp-config"]
+            cmd += ["--disallowedTools", "mcp__*"]
+            return _call_claude_cli_streaming(
+                cmd, prompt, hard_cap=hard_cap, idle_cap=idle_cap, on_progress=on_progress
+            )
 
     stdin = prompt
-    if model == "agy-cli":
+    if backend == "agy-cli":
         stdin = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
     try:
@@ -863,7 +937,7 @@ def _call_cli_llm(
         logger.debug("CLI stderr (exit 0): %s", result.stderr[:_MAX_SNIPPET_LEN])
 
     output = result.stdout
-    if model == "agy-cli":
+    if backend == "agy-cli":
         output = _agy_result_text(output)
 
     try:
@@ -929,13 +1003,24 @@ def _call_claude_cli_streaming(
             ) from None
 
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    # A CLI can exit before reading its input (the enterprise MCP refusal does),
+    # so the pipe may close mid-write. Like subprocess.communicate(), ignore that
+    # (EPIPE, or EINVAL on Windows): its stderr and exit status below decide,
+    # and a zero exit without the whole prompt is still a failure.
+    input_incomplete = False
     try:
         proc.stdin.write(prompt)
+    except OSError as exc:
+        if not _pipe_closed(exc):
+            raise
+        input_incomplete = True
     finally:
         try:
             proc.stdin.close()
-        except BrokenPipeError:  # pragma: no cover — defensive, claude exits before stdin drain
-            pass
+        except OSError as exc:
+            if not _pipe_closed(exc):
+                raise
+            input_incomplete = True
 
     events: queue.Queue[tuple[str, str | None]] = queue.Queue()
 
@@ -1023,17 +1108,26 @@ def _call_claude_cli_streaming(
 
     proc.wait()
 
+    stderr_blob = "".join(stderr_lines)
     if proc.returncode != 0:
         # `final_result` is preferred over the raw stdout tail: claude emits a
         # final `result` event even when the run fails, and its `result` field is
         # the human-readable reason ("API Error: ...", "Not logged in", usage
         # limits).
         detail = _failure_detail(
-            "".join(stderr_lines), "".join(stdout_lines), result_text=final_result, prompt=prompt
+            stderr_blob, "".join(stdout_lines), result_text=final_result, prompt=prompt
         )
-        raise RuntimeError(f"`{' '.join(cmd)}` failed (exit {proc.returncode}):\n{detail}")
+        # stderr only: stdout and the result text can echo session text.
+        error = _EnterpriseMcpRefusal if _ENTERPRISE_MCP_REFUSAL in stderr_blob else RuntimeError
+        raise error(f"`{' '.join(cmd)}` failed (exit {proc.returncode}):\n{detail}")
 
-    stderr_blob = "".join(stderr_lines)
+    if input_incomplete:
+        # Any result it printed was not produced from the digest.
+        raise RuntimeError(
+            f"`{' '.join(cmd)}` exited 0 but closed its input before reading the whole "
+            "analysis prompt, so its output is not an analysis of these sessions."
+        )
+
     if stderr_blob.strip():
         logger.debug("CLI stderr (exit 0): %s", stderr_blob[:_MAX_SNIPPET_LEN])
 
@@ -1099,6 +1193,37 @@ def _progress_detail(event: dict, elapsed: float) -> str | None:
     return None
 
 
+# The max_tokens learn always sent before it raised the budget for thinking
+# models: what a model whose output limit is unknown still gets.
+_UNLISTED_OUTPUT_LIMIT = 4096
+
+
+def _max_output_tokens(model: str, wanted: int) -> int:
+    """``wanted``, within the model's output limit.
+
+    Older models (gpt-4-turbo: 4096) reject a larger ``max_tokens``. A name
+    LiteLLM does not list (an Azure deployment, a Bedrock profile) may be one
+    of them, so it gets the 4096 every model accepted before. ``provider/name``
+    borrows the entry for ``name`` only when that entry is the same provider's:
+    ``azure/chat-latest`` is a deployment alias, not OpenAI's ``chat-latest``.
+    LiteLLM files some models under a provider subtype (``vertex_ai-language-models``,
+    ``bedrock_converse``); those count as the same provider.
+    """
+    pin_litellm_cost_map_local()
+    import litellm
+
+    known = litellm.model_cost.get(model)
+    provider, _, bare = model.partition("/")
+    if known is None and bare:
+        entry = litellm.model_cost.get(bare)
+        listed = (entry or {}).get("litellm_provider") or ""
+        if listed == provider or listed.startswith((f"{provider}-", f"{provider}_")):
+            known = entry
+    cap = (known or {}).get("max_output_tokens")
+    limit = cap if isinstance(cap, int) and cap > 0 else _UNLISTED_OUTPUT_LIMIT
+    return min(wanted, limit)
+
+
 def _call_llm(
     digest: str, model: str, on_progress: typing.Callable[[str], None] | None = None
 ) -> dict:
@@ -1110,7 +1235,7 @@ def _call_llm(
     """
     from headroom.offline import guard_egress
 
-    if model in _CLI_MODEL_IDS:
+    if _cli_backend(model) is not None:
         # The provider CLI sends the digest to its own API, so refuse before
         # spawning it rather than letting the subprocess reach the network.
         guard_egress(f"{model} provider CLI for headroom learn session analysis")
@@ -1129,18 +1254,26 @@ def _call_llm(
         api_base = "https://api.anthropic.com"
 
     guard_egress(f"{model} API for headroom learn session analysis", api_base)
-    response = litellm.completion(
-        model=model,
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": _USER_PROMPT_PREFIX + digest,
-            },
-        ],
-        max_tokens=4096,
-        api_base=api_base,
-    )
+    try:
+        response = litellm.completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": _USER_PROMPT_PREFIX + digest,
+                },
+            ],
+            # Current models think before answering and count it against this
+            # cap, so 4096 could leave the JSON cut off.
+            max_tokens=_max_output_tokens(model, 16_000),
+            api_base=api_base,
+        )
+    except litellm.NotFoundError as e:
+        raise RuntimeError(
+            f"model {model!r} was not found (retired, misspelled, or not on this endpoint?). "
+            f"Choose another with --model or {_MODEL_ENV}. Provider said: {e}"
+        ) from e
 
     # Extract text from response
     text = response.choices[0].message.content or ""
