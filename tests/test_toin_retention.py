@@ -2947,6 +2947,87 @@ def test_retained_archive_with_intermediate_cap_keeps_the_migrated_store(
     }
 
 
+@pytest.mark.parametrize(
+    "closing_byte",
+    [None, 4096, 4097],
+    ids=["version_first", "patterns_first_within_prefix", "patterns_first_past_prefix"],
+)
+def test_oversized_owned_migration_stays_active_beside_a_retained_archive(
+    tmp_path, closing_byte
+) -> None:
+    """An owned oversized sibling keeps the writes while its v3 archive remains.
+
+    A padded snapshot at ``toin.v3.json`` became the rollback view when a
+    tighter cap redirected writes to ``toin.v3.json.v3``. The sibling later
+    grows past the cap and is written with ``patterns`` before ``version``,
+    which can push the version quote beyond the bounded header prefix while
+    the owner stamp stays readable. Routing must still recognise it as this
+    path's migration, and destination classification must agree, instead of
+    falling back to the archive and replacing it (losing the sibling's records
+    on the next full-cap start).
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+
+    # Seed the archive with a padded current-layout snapshot.
+    FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000).save(
+        {"version": "3.0", "patterns": {"seed": {"padding": "x" * 1400}}}
+    )
+    archive_bytes = configured.read_bytes()
+    assert 500 < len(archive_bytes) < 4096
+
+    # A tighter cap redirected writes to the sibling, where a small store fits.
+    low = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=500)
+    assert low.path == sibling
+    low.save({"version": "3.0", "patterns": {"active": {"count": 1}}})
+
+    # With a generous cap the sibling is active; grow it past the header prefix,
+    # either with ``version`` first or with the padded ``patterns`` before it.
+    wide = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert wide.path == sibling
+    wide.load()
+    owner = wide._owner_token()
+    if closing_byte is None:
+        payload = {"version": "3.0", "patterns": {"pad": {"padding": "x" * 4200}}}
+        serialized = json.dumps({"owner": owner, **payload}, separators=(",", ":"))
+        end = serialized.index('"version":"3.0"') + len('"version":"3.0"')
+        assert end < 4096
+    else:
+        payload = {}
+        for padding in range(3000, 6000):
+            candidate = {"patterns": {"pad": {"padding": "x" * padding}}, "version": "3.0"}
+            serialized = json.dumps({"owner": owner, **candidate}, separators=(",", ":"))
+            end = serialized.index('"version":"3.0"') + len('"version":"3.0"')
+            if end == closing_byte:
+                payload = candidate
+                break
+        assert payload, f"no padding places the version quote at byte {closing_byte}"
+    wide.save(payload)
+    sibling_bytes = sibling.read_bytes()
+    assert len(sibling_bytes) > 4096
+
+    # Reopen one byte below the sibling size: the archive fits, the sibling does
+    # not. It must stay the active target and refuse the unsafe write.
+    tight = FileSystemTOINBackend(
+        str(configured), store_version="3.0", max_load_bytes=len(sibling_bytes) - 1
+    )
+    assert tight.path == sibling
+    assert tight.load() == {}  # oversized: the archive is not imported
+    with pytest.raises(ValueError, match="exceeds the configured size limit"):
+        tight.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
+
+    # Both files are left exactly as they were.
+    assert configured.read_bytes() == archive_bytes
+    assert sibling.read_bytes() == sibling_bytes
+
+    # Raising the cap again reads the active sibling, not the archive.
+    restored = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert restored.path == sibling
+    data = restored.load()
+    assert "pad" in data["patterns"]
+    assert "new" not in data["patterns"]
+
+
 def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_path) -> None:
     """A sibling oversized relative to this proxy's cap must not redirect writes.
 

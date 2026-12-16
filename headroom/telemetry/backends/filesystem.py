@@ -398,21 +398,22 @@ class FileSystemTOINBackend:
         # An oversized sibling cannot be parsed under the load limit, but its
         # header is readable from a bounded prefix. Redirecting away from a
         # readable configured store requires positive evidence that the sibling
-        # is our own migration: the header must name this layout version *and*
-        # this configured path's owner stamp. Missing evidence (an ownerless
-        # ``export_patterns`` dump, an owner written outside the prefix, an
-        # unreadable header, a different proxy's token) is not ours — the
-        # configured store is healthy, so it stays the write target instead of
-        # being displaced behind a limit that then blocks every load and save.
-        # An absent configured path (archived after a migration) still lands on
-        # the sibling by name: only a proxy configured at ``toin.v3.json.v3``
-        # itself could otherwise occupy it, and save() refuses to rewrite a file
-        # over the limit, so no history is forked or overwritten and the records
-        # are readable again once the limit is raised.
+        # is our own migration: the header must name this configured path's
+        # owner stamp. The version may fall outside the bounded prefix (a store
+        # written with fields before ``version``), so ownership is the decisive
+        # evidence. Missing evidence (an ownerless ``export_patterns`` dump, an
+        # owner written outside the prefix, an unreadable header, a different
+        # proxy's token) is not ours — the configured store is healthy, so it
+        # stays the write target instead of being displaced behind a limit that
+        # then blocks every load and save. An absent configured path (archived
+        # after a migration) still lands on the sibling by name: only a proxy
+        # configured at ``toin.v3.json.v3`` itself could otherwise occupy it,
+        # and save() refuses to rewrite a file over the limit, so no history is
+        # forked or overwritten and the records are readable again once the
+        # limit is raised.
         if self._oversized(sibling):
             version, owner = self._store_header(sibling)
-            header_is_ours = version == self._store_version and owner == self._owner_token()
-            if header_is_ours:
+            if self._header_is_ours(version, owner):
                 self._pre_upgrade_path = self._path
                 self._path = sibling
                 return
@@ -497,6 +498,18 @@ class FileSystemTOINBackend:
         except (OSError, UnicodeDecodeError):
             return None, None
         return _header_field(prefix, "version"), _header_field(prefix, "owner")
+
+    def _header_is_ours(self, version: str | None, owner: str | None) -> bool:
+        """True when a bounded header identifies this configured path's store.
+
+        The owner stamp is the decisive evidence: ``version`` may fall outside
+        the bounded prefix when other fields are written before it, while the
+        owner is still readable. A version that is visible and names another
+        layout is not this path's current-layout store.
+        """
+        if owner != self._owner_token():
+            return False
+        return version is None or version == self._store_version
 
     def _probe_version(self, path: Path) -> str | None:
         """Read a store's layout version, or None when unreadable or oversized."""
@@ -667,7 +680,7 @@ class FileSystemTOINBackend:
             return "absent"
         if self._oversized(self._path):
             version, owner = self._store_header(self._path)
-            if version == self._store_version and owner == self._owner_token():
+            if self._header_is_ours(version, owner):
                 return "ours"
             return "foreign"
         try:
