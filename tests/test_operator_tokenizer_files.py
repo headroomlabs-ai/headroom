@@ -210,6 +210,16 @@ MAP_TEMPLATE = (
     "{% for m in messages %}alpha "
     "{{ m.content | map(attribute='text') | join(' ') }} bravo {% endfor %}"
 )
+# Emits a quoted ``type`` field of its own; still a block consumer.
+JSON_BLOCK_TEMPLATE = (
+    "{% for m in messages %}alpha "
+    "{% for part in m.content %}{{ {'type': 'text'} | tojson }} {{ part.text }} {% endfor %}"
+    "bravo {% endfor %}"
+)
+# Escapes the interpolated content; still string-only.
+ESCAPED_STRING_TEMPLATE = (
+    "{% for m in messages %}alpha {{ m['content'] | escape }} bravo {% endfor %}"
+)
 GENERATION_STRING_TEMPLATE = (
     "{% for m in messages %}alpha "
     "{% generation %}{{ m['content'] }}{% endgeneration %} bravo {% endfor %}"
@@ -259,7 +269,9 @@ def _ordinary_counter(
     return counter
 
 
-@pytest.mark.parametrize("template", [STRING_TEMPLATE, GENERATION_STRING_TEMPLATE])
+@pytest.mark.parametrize(
+    "template", [STRING_TEMPLATE, GENERATION_STRING_TEMPLATE, ESCAPED_STRING_TEMPLATE]
+)
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
 def test_string_template_counts_text_blocks_like_the_same_text(
     registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
@@ -270,15 +282,21 @@ def test_string_template_counts_text_blocks_like_the_same_text(
     assert counter.count_message(AS_BLOCKS[0]) == 5
 
 
-@pytest.mark.parametrize("template", [BLOCK_TEMPLATE, GET_TEMPLATE, MAP_TEMPLATE])
+@pytest.mark.parametrize(
+    "template", [BLOCK_TEMPLATE, GET_TEMPLATE, MAP_TEMPLATE, JSON_BLOCK_TEMPLATE]
+)
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
 def test_block_aware_template_keeps_structured_parts(
     registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
 ) -> None:
     """A template that consumes content parts must receive the parts, not a string."""
     counter = make_counter(monkeypatch, tmp_path, template)
-    assert counter.count_messages(AS_BLOCKS) == 5
-    assert counter.count_message(AS_BLOCKS[0]) == 5
+    tok = counter.tokenizer
+    direct = tok.apply_chat_template(AS_BLOCKS, tokenize=False)
+    assert "charlie delta" in direct and "charlie" in direct
+    expected = len(tok.encode(direct, add_special_tokens=False))
+    assert counter.count_messages(AS_BLOCKS) == expected
+    assert counter.count_message(AS_BLOCKS[0]) == expected
 
 
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])

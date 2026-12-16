@@ -528,21 +528,29 @@ def get_tokenizer_name(model: str) -> str:
     return DEFAULT_TOKENIZER
 
 
-# Text no tokenizer splits into a word of its own; see _template_takes_parts.
+# Probe values for _template_takes_parts: plain lowercase alphanumerics, so no
+# filter (escape, tojson, trim) changes them.
 _PROBE_TEXT = "headroomprobe7f3a"
+_PROBE_MARKER = "headroommarker9c1e"
 
 
 def _template_takes_parts(tokenizer: Any) -> bool:
     """Whether the tokenizer's chat template consumes structured content parts.
 
     Rendered, not parsed: render one user message whose content is a single
-    text block and look at the output. A block-aware template (whatever its
-    loop, ``.get('content', [])``, ``map(attribute='text')``, generation tags,
-    named templates) renders the text itself. A string-only template either
-    fails or renders the serialized list (with its ``type`` field). Only then
-    are text parts joined before counting.
+    text block carrying an extra field no template reads (``_PROBE_MARKER``).
+    A block consumer (any loop, ``.get('content', [])``, ``map(attribute=
+    'text')``, generation tags, named templates, even one that emits its own
+    JSON) renders the text and never the marker. A string-only template
+    either fails or interpolates the whole list, marker included, however it
+    escapes or serializes it. Only then are text parts joined before counting.
     """
-    probe = [{"role": "user", "content": [{"type": "text", "text": _PROBE_TEXT}]}]
+    probe = [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": _PROBE_TEXT, "headroom_probe": _PROBE_MARKER}],
+        }
+    ]
     try:
         rendered = tokenizer.apply_chat_template(probe, tokenize=False)
     except Exception:
@@ -550,12 +558,7 @@ def _template_takes_parts(tokenizer: Any) -> bool:
         # (TypeError on str + list, TemplateError, ...). Any of them means it
         # cannot take parts.
         return False
-    return (
-        isinstance(rendered, str)
-        and _PROBE_TEXT in rendered
-        and "'type'" not in rendered
-        and '"type"' not in rendered
-    )
+    return isinstance(rendered, str) and _PROBE_TEXT in rendered and _PROBE_MARKER not in rendered
 
 
 def _flatten_text_parts(message: dict[str, Any]) -> dict[str, Any]:
