@@ -546,7 +546,9 @@ def _template_iterates_content(template: str) -> bool:
         return True
 
     try:
-        tree = jinja2.Environment().parse(template)
+        # Parse only, never render: autoescape does not change the AST and is
+        # set so the environment is safe by default.
+        tree = jinja2.Environment(autoescape=True).parse(template)
     except jinja2.TemplateSyntaxError:
         return True
 
@@ -733,10 +735,12 @@ class HuggingFaceTokenizer(BaseTokenizer):
         """
         if not hasattr(self.tokenizer, "apply_chat_template"):
             return None
-        template = getattr(self.tokenizer, "chat_template", None)
-        if isinstance(template, str) and not _template_iterates_content(template):
-            messages = [_flatten_text_parts(m) for m in messages]
         try:
+            # The template transformers will render: a tokenizer may hold named
+            # templates, and with no tools or name the ``default`` one is used.
+            template = self.tokenizer.get_chat_template()
+            if not _template_iterates_content(template):
+                messages = [_flatten_text_parts(m) for m in messages]
             # ``return_dict=False`` is load-bearing. transformers >= 5 defaults
             # ``apply_chat_template(tokenize=True)`` to ``return_dict=True``,
             # which hands back a BatchEncoding — so ``len(formatted)`` counted

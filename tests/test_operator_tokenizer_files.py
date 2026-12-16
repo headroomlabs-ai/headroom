@@ -213,7 +213,11 @@ AS_BLOCKS = [
 ]
 
 
-def _configured_counter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str):
+def _configured_counter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str | dict[str, str]
+):
+    if isinstance(template, dict):  # named templates, as tokenizer_config.json stores them
+        template = [{"name": name, "template": body} for name, body in template.items()]
     model_dir = tmp_path / "served-model"
     _write_tokenizer(model_dir / "tokenizer.json")
     (model_dir / "tokenizer_config.json").write_text(
@@ -229,7 +233,9 @@ def _configured_counter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, templat
     return get_tokenizer("prima/served")
 
 
-def _ordinary_counter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str):
+def _ordinary_counter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str | dict[str, str]
+):
     """A plain (Hub-resolved) HuggingFaceTokenizer holding the same vocabulary."""
     from transformers import PreTrainedTokenizerFast
 
@@ -261,3 +267,14 @@ def test_block_aware_template_keeps_structured_parts(
     counter = make_counter(monkeypatch, tmp_path, BLOCK_TEMPLATE)
     assert counter.count_messages(AS_BLOCKS) == 5
     assert counter.count_message(AS_BLOCKS[0]) == 5
+
+
+@pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
+def test_named_templates_are_probed_on_the_default_one(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+) -> None:
+    """With named templates, the string-only ``default`` decides, not ``tool_use``."""
+    counter = make_counter(
+        monkeypatch, tmp_path, {"default": STRING_TEMPLATE, "tool_use": BLOCK_TEMPLATE}
+    )
+    assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
