@@ -433,7 +433,7 @@ describe("Gemini withHeadroom keeps text parts apart", () => {
 });
 
 describe("Gemini withHeadroom keeps the frozen prefix and prices attachments", () => {
-  it("restates frozenMessageCount for a split turn and sends a tool attachment as a media block", async () => {
+  it("restates frozenMessageCount for the cached turns and sends a tool attachment in a message of its own", async () => {
     const mockModel = { generateContent: vi.fn().mockResolvedValue({}) };
     mockFetch.mockImplementation(async (_url: string, opts: any) => ({
       ok: true,
@@ -447,8 +447,9 @@ describe("Gemini withHeadroom keeps the frozen prefix and prices attachments", (
         ccr_hashes: [],
       }),
     }));
-    // Five cached turns, then a new question. Turn 2 is two proxy messages, so the five
-    // turns are six proxy messages and the chart response sits at index 5.
+    // Five cached turns, then a new question. Turn 2 is two proxy messages and turn 4 is the
+    // carrier of the chart's attachment plus the chart response, so the five turns are seven
+    // proxy messages: the attachment at index 5, the chart response at index 6.
     const contents = [
       { role: "user", parts: [{ text: "Chart the EU latency." }] },
       { role: "model", parts: [{ functionCall: { id: "call_a", name: "get_metrics", args: { region: "eu" } } }] },
@@ -482,9 +483,10 @@ describe("Gemini withHeadroom keeps the frozen prefix and prices attachments", (
 
     const body = JSON.parse(mockFetch.mock.calls[mockFetch.mock.calls.length - 1][1].body);
     const chart = body.messages.findIndex((m: any) => m.role === "tool" && m.tool_call_id === "call_b");
-    expect(chart).toBe(5);
-    expect(body.config.frozen_message_count).toBe(6);
-    expect(body.messages[chart].content.map((b: any) => b.type)).toEqual(["text", "image_url"]);
+    expect(chart).toBe(6);
+    expect(body.config.frozen_message_count).toBe(7);
+    expect(body.messages[chart].content).toBe('{"ok":true}');
+    expect(body.messages[5].content.map((b: any) => b.type)).toEqual(["image_url"]);
     expect(mockModel.generateContent).toHaveBeenCalledWith({ contents });
   });
 });

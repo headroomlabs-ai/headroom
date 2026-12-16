@@ -374,28 +374,32 @@ describe("compress() restates positional config in proxy messages", () => {
   });
 
   it("keeps a response behind a turn that carries an extra message inside the frozen prefix", async () => {
-    // A part main cannot express (here a server-side toolResponse) needs a message of its
-    // own, so the turns after it sit one slot later than on main. The restated count follows.
-    const { client, calls } = capturingClient();
-    const turns = [
+    // A response's attachment needs a message of its own, so the turns after it sit one slot
+    // later than on main. The restated count follows. A part main cannot express (here a
+    // server-side toolResponse) adds no message, so the count is the one main needs.
+    const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
+    const turns = (answerA: any, ...extra: any[]) => [
       { role: "model", parts: [{ functionCall: { id: "call_a", name: "get_metrics", args: {} } }] },
-      {
-        role: "user",
-        parts: [
-          { functionResponse: { id: "call_a", name: "get_metrics", response: { p99: 310 } } },
-          { toolResponse: { name: "google_search", response: { results: [] } } },
-        ],
-      },
+      { role: "user", parts: [{ functionResponse: { id: "call_a", name: "get_metrics", response: { p99: 310 }, ...answerA } }, ...extra] },
       { role: "model", parts: [{ functionCall: { id: "call_b", name: "get_metrics", args: {} } }] },
       { role: "user", parts: [{ functionResponse: { id: "call_b", name: "get_metrics", response: { p99: 280 } } }] },
       { role: "user", parts: [{ text: "Why?" }] },
     ];
-    await compress(turns, { format: "gemini", client, config: { frozenMessageCount: 4 } });
+    const sent = async (conversation: any[]) => {
+      const { client, calls } = capturingClient();
+      await compress(conversation, { format: "gemini", client, config: { frozenMessageCount: 4 } });
+      const { messages, config } = calls[0];
+      return {
+        frozen: config.frozenMessageCount,
+        responseB: messages.findIndex((m) => m.role === "tool" && m.tool_call_id === "call_b"),
+      };
+    };
 
-    const { messages, config } = calls[0];
-    const responseB = messages.findIndex((m) => m.role === "tool" && m.tool_call_id === "call_b");
-    expect(config.frozenMessageCount).toBe(5);
-    expect(responseB).toBe(4);
+    expect(await sent(turns({ parts: [png] }))).toEqual({ frozen: 5, responseB: 4 });
+    expect(await sent(turns({}, { toolResponse: { name: "google_search", response: { results: [] } } }))).toEqual({
+      frozen: 4,
+      responseB: 3,
+    });
   });
 
   it("restates protectRecent as the proxy messages of the last turns", async () => {

@@ -53,8 +53,10 @@ export interface PassthroughContentPart {
 /**
  * A Gemini part with no OpenAI counterpart — `executableCode`, `codeExecutionResult`,
  * a server-side `toolCall` / `toolResponse`, or a kind added after this was written —
- * carried verbatim through `/v1/compress`, which passes unknown parts through, so the
- * model gets the code it ran and its results back on the next turn.
+ * as a block of a carrier message: an attachment of such a kind, or a part of a user
+ * turn that has nothing else to send. `/v1/compress` passes unknown blocks through.
+ * Beside content the converter translates, such a part rides in the private key
+ * instead, so the messages the proxy reads are not changed by it.
  */
 export interface GeminiPassthroughContentPart {
   type: "gemini_part";
@@ -116,8 +118,9 @@ export interface ToolMessage {
   /**
    * The tool output. A Vercel AI SDK `content` output keeps its member list: the
    * proxy compresses the text members as fragments of one tool result and passes
-   * the rest through. A Gemini `functionResponse` with attachments is its response
-   * body followed by one block per attachment.
+   * the rest through. A Gemini turn's carrier message is a tool message holding
+   * only blocks: the attachments of the turn's function responses, or the parts
+   * of a user turn that has nothing else to send.
    */
   content: string | Array<TextContentPart | ToolResultMediaPart>;
   tool_call_id: string;

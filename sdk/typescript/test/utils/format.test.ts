@@ -2010,21 +2010,44 @@ describe("Gemini parts the converter does not translate survive the round trip",
     expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
   });
 
-  it("sends an untranslated part as a gemini_part block beside the text blocks", () => {
-    // Wire-shape guard: the proxy compresses `text` blocks and passes every other block through,
-    // so the carried part must be its own block, not folded into a text.
+  it("adds no message for an untranslated part: it rides in the private key of the turn's message", () => {
+    // Wire-shape guard: the turn's own message is the string it always was and nothing is
+    // sent beside it, so the proxy reads the conversation exactly as before. The part rides
+    // in the private key with its index among the turn's content parts.
     const openai = geminiToOpenAI([
       { role: "model", parts: [{ text: "Running." }, { executableCode: { language: "PYTHON", code: "1+1" } }] },
     ]);
     expect(openai).toEqual([
       {
         role: "assistant",
-        content: [
-          { type: "text", text: "Running." },
-          { type: "gemini_part", part: { executableCode: { language: "PYTHON", code: "1+1" } } },
-        ],
+        content: "Running.",
+        _headroomGemini: {
+          untranslated: [{ index: 1, part: { executableCode: { language: "PYTHON", code: "1+1" } } }],
+        },
       },
     ]);
+  });
+
+  it("sends a user turn that holds only untranslated parts as a carrier, so the turn is not lost", () => {
+    // main sends nothing for such a turn. There is no message of the turn's own to carry the
+    // parts, so they are the blocks of a carrier: a tool message, never a user message.
+    const contents = [
+      { role: "model", parts: [{ text: "Searching." }] },
+      { role: "user", parts: [{ toolResponse: { name: "google_search", response: { results: [] } } }] },
+      { role: "model", parts: [{ text: "Done." }] },
+    ];
+    const openai = geminiToOpenAI(contents);
+    expect(openai).toEqual([
+      { role: "assistant", content: "Searching." },
+      {
+        role: "tool",
+        content: [{ type: "gemini_part", part: { toolResponse: { name: "google_search", response: { results: [] } } } }],
+        tool_call_id: "gemini_carried_1",
+        _headroomGemini: { carrier: [0] },
+      },
+      { role: "assistant", content: "Done." },
+    ]);
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
   });
 });
 
@@ -2120,11 +2143,10 @@ describe("Gemini turns keep their part order through the round trip", () => {
     expect(openAIToGemini(geminiToOpenAI(contents))).toEqual(contents);
   });
 
-  it("sends a mixed user turn content first, with the part order carried beside it", () => {
-    // Wire-shape guard: the user message comes before the tool message, the order this
-    // converter has always sent, so the proxy sees the turn the way it does today. The tool
-    // message carries where its functionResponse sat (`position`) and that it belongs to
-    // the same turn (`sameTurn`), which is what lets the reverse conversion rebuild it.
+  it("sends a user turn's untranslated part in the private key of the turn's first message", () => {
+    // Wire-shape guard: the functionResponse is the tool message it always was, carrying
+    // where it sat (`position`). The toolResponse, which main drops, rides in that message's
+    // private key, so the proxy is sent the one message main sends.
     const openai = geminiToOpenAI([
       {
         role: "user",
@@ -2135,12 +2157,15 @@ describe("Gemini turns keep their part order through the round trip", () => {
       },
     ]);
     expect(openai).toEqual([
-      { role: "user", content: [{ type: "gemini_part", part: { toolResponse: { name: "b", response: {} } } }] },
       {
         role: "tool",
         content: "{}",
         tool_call_id: "gemini_a",
-        _headroomGemini: { call: { name: "a" }, position: 0, sameTurn: true },
+        _headroomGemini: {
+          call: { name: "a" },
+          position: 0,
+          untranslated: [{ index: 0, part: { toolResponse: { name: "b", response: {} } } }],
+        },
       },
     ]);
   });
@@ -2363,25 +2388,53 @@ describe("Gemini round trip returns generated conversations as sent", () => {
 
 describe("Gemini functionResponse attachments travel where the proxy can price them", () => {
   // `functionResponse.parts` holds a tool's image or file output. Carried in the private bag
-  // it is invisible to the proxy's token estimate; as content blocks after the response body
-  // each attachment is priced as media, like any other image in the conversation.
+  // it is invisible to the proxy's token estimate. Put into the tool message it would turn
+  // that message into a block list, which the proxy routes past its tool-name and recent-code
+  // protections. So the tool message stays the string it always was, and the attachments
+  // travel as the blocks of a carrier message, priced as media like any other image. The
+  // carrier is sent ahead of the turn's own messages, which so keep their distance from the
+  // end of the conversation: the proxy's recent window covers them as it does on main.
   const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "chart.png" } };
   const turn = (answer: any) => [
     { role: "model", parts: [{ functionCall: { id: "call_1", name: "render_chart", args: {} } }] },
     { role: "user", parts: [{ functionResponse: { id: "call_1", name: "render_chart", ...answer } }] },
   ];
 
-  it("sends the response body as a text block and each attachment as a media block", () => {
+  it("leaves the tool message a string and sends each attachment as a block of a carrier", () => {
     const openai = geminiToOpenAI(turn({ response: { ok: true }, parts: [png], willContinue: false }));
-    expect(openai[1]).toEqual({
-      role: "tool",
-      content: [
-        { type: "text", text: '{"ok":true}' },
-        { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", display_name: "chart.png" } },
-      ],
-      tool_call_id: "call_1",
-      _headroomGemini: { call: { id: "call_1", name: "render_chart", willContinue: false } },
-    });
+    expect(openai.slice(1)).toEqual([
+      {
+        role: "tool",
+        content: [
+          {
+            type: "image_url",
+            image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+            _headroomGemini: { media: { displayName: "chart.png" } },
+          },
+        ],
+        tool_call_id: "gemini_carried_1",
+        _headroomGemini: { carrier: [{ response: 0 }] },
+      },
+      {
+        role: "tool",
+        content: '{"ok":true}',
+        tool_call_id: "call_1",
+        _headroomGemini: { call: { id: "call_1", name: "render_chart", willContinue: false }, sameTurn: true },
+      },
+    ]);
+  });
+
+  it("sends the same tool message for a response with attachments as for one without", () => {
+    // The proxy protects a tool's output by the name and shape of its tool message (a
+    // protected tool's string is left alone; a block list is not) and by how far it is from
+    // the end (recent code is left alone). An attachment must not change any of the three:
+    // the response is the last message with and without one.
+    const strip = ({ _headroomGemini, ...message }: any) => message;
+    const bare = geminiToOpenAI(turn({ response: { content: "def f(): pass" } }));
+    const attached = geminiToOpenAI(turn({ response: { content: "def f(): pass" }, parts: [png] }));
+    expect(strip(attached.at(-1))).toEqual(strip(bare.at(-1)));
+    expect(typeof attached.at(-1)!.content).toBe("string");
+    expect(attached).toHaveLength(bare.length + 1);
   });
 
   it("leaves a functionResponse without attachments as the string it always was", () => {
@@ -2398,7 +2451,7 @@ describe("Gemini functionResponse attachments travel where the proxy can price t
   it("restores the attachments after the proxy rewrote the response body", () => {
     const contents = turn({ response: { rows: [1, 2, 3, 4] }, parts: [png, { fileData: { mimeType: "application/pdf", fileUri: "https://example.com/report.pdf" } }] });
     const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
-    openai[1].content[0].text = '{"rows":"[4]{n:int}"}';
+    openai.at(-1).content = '{"rows":"[4]{n:int}"}';
     const back = openAIToGemini(openai);
     expect(back[1].parts[0].functionResponse).toEqual({
       id: "call_1",
@@ -2466,6 +2519,99 @@ describe("Gemini turns reach the proxy in the shape it has always seen", () => {
       { role: "user", content: "first\nsecond" },
       { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_a" },
       { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_b" },
+    ]);
+  });
+
+  it("keeps the text of a part that has other fields in the string the proxy scans", () => {
+    // main ignores `partMetadata` and a false `thought` and sends the text as a string. The
+    // fields ride in the message's private key, not on a block that would make it a list.
+    for (const fields of [{ partMetadata: { source: "ui" } }, { thought: false }]) {
+      const contents = [
+        { role: "model", parts: [{ functionCall: { name: "read_file", args: {} } }] },
+        {
+          role: "user",
+          parts: [
+            { functionResponse: { name: "read_file", response: { source: "def f(): pass" } } },
+            { text: "Review this code.", ...fields },
+          ],
+        },
+      ];
+      const openai = geminiToOpenAI(contents);
+      expect(openai.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["Review this code."]);
+      expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+    }
+  });
+
+  it("sends the same messages with a server toolResponse in the turn as without it", () => {
+    // The proxy looks for analysis intent in the latest user message, and only when its
+    // content is a string. A part the converter does not translate must not turn that
+    // message into a block list, nor add a message: the proxy is sent what main sends.
+    const turns = (extra: any[]) => [
+      { role: "model", parts: [{ functionCall: { name: "read_file", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          { text: "Review this code." },
+          ...extra,
+          { functionResponse: { name: "read_file", response: { source: "def f(): pass" } } },
+        ],
+      },
+    ];
+    const contents = turns([{ toolResponse: { name: "google_search", response: { results: [] } } }]);
+    const openai = geminiToOpenAI(contents);
+    expect(openai.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["Review this code."]);
+    expect(strip(openai)).toEqual(strip(geminiToOpenAI(turns([]))));
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(contents);
+  });
+
+  it("never changes a message main sends: without the carrier and the private key it is main's", () => {
+    // Everything this converter adds is the private key and, for a response's attachments,
+    // one carrier message ahead of the turn. Take both away and what is left are the messages
+    // main sends for the same turns, where it drops the code execution parts, the
+    // toolResponse and the attachment.
+    const png = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=", displayName: "chart.png" } };
+    const openai = geminiToOpenAI([
+      {
+        role: "model",
+        parts: [
+          { text: "I'll compute it." },
+          { executableCode: { language: "PYTHON", code: "print(1)" } },
+          { codeExecutionResult: { outcome: "OUTCOME_OK", output: "1\n" } },
+          { text: "Now the chart.", partMetadata: { step: 2 } },
+          { functionCall: { name: "render", args: {} } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { name: "render", response: { ok: true }, parts: [png] } },
+          { text: "Review this chart." },
+          { toolResponse: { name: "google_search", response: { results: [] } } },
+          png,
+        ],
+      },
+    ]);
+    const own = openai.filter((m: any) => !m._headroomGemini?.carrier);
+    expect(openai.map((m: any) => (m._headroomGemini?.carrier ? "carrier" : m.role))).toEqual([
+      "assistant",
+      "carrier",
+      "user",
+      "tool",
+    ]);
+    expect(strip(own)).toEqual([
+      {
+        role: "assistant",
+        content: "I'll compute it.\nNow the chart.",
+        tool_calls: [{ id: "gemini_render", type: "function", function: { name: "render", arguments: "{}" } }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Review this chart." },
+          { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } },
+        ],
+      },
+      { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_render" },
     ]);
   });
 

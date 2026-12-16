@@ -782,26 +782,18 @@ export function openAIToVercel(messages: OpenAIMessage[]): any[] {
 // private `mime_type` key so the reverse conversion can rebuild the complete
 // { mimeType, fileUri } that @google/generative-ai requires; the proxy passes non-text
 // parts through unchanged, so the key survives /v1/compress.
-function geminiMediaImageUrl(part: any): { url: string; mime_type?: string; display_name?: string } | null {
+function geminiMediaImageUrl(part: any): { url: string; mime_type?: string } | null {
   const blob = part.inlineData;
   if (blob && typeof blob === "object" && blob.mimeType && blob.data) {
-    return withDisplayName({ url: `data:${blob.mimeType};base64,${blob.data}` }, blob);
+    return { url: `data:${blob.mimeType};base64,${blob.data}` };
   }
   const file = part.fileData;
   if (file && typeof file === "object" && typeof file.fileUri === "string") {
-    return withDisplayName(
-      typeof file.mimeType === "string" ? { url: file.fileUri, mime_type: file.mimeType } : { url: file.fileUri },
-      file,
-    );
+    return typeof file.mimeType === "string"
+      ? { url: file.fileUri, mime_type: file.mimeType }
+      : { url: file.fileUri };
   }
   return null;
-}
-
-// A Blob / FileData `displayName` is the name the model refers to the file by. It rides on the
-// private `display_name` key next to `mime_type` and goes back inside the rebuilt media object.
-function withDisplayName<T extends object>(imageUrl: T, media: any): T {
-  if (typeof media.displayName === "string") (imageUrl as any).display_name = media.displayName;
-  return imageUrl;
 }
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -817,33 +809,50 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 // the content block or the tool call, exactly where the part that owned it lands — the proxy
 // copies messages and content blocks with their extra keys and never rewrites tool calls, so
 // the values come back from /v1/compress as they went in. The bag holds:
-//   part      every field of the part beside its data field (`thought`, `thoughtSignature`,
-//             `videoMetadata`, `mediaProcessing`, `partMetadata`, ...)
-//   call      every field of a functionCall / functionResponse the tool call or tool message
-//             cannot hold (`id`, a response's `name`, `willContinue`, `scheduling`, ...)
-//   position  on a tool call or tool message: how many content parts preceded the
-//             functionCall / functionResponse in its turn
-//   sameTurn  on a message: it continues the Gemini turn of the message before it
-//   texts     on a message whose content is several text parts joined into one string: the
-//             length of each part
-// Gemini's own field names live only under `part` and `call`, so they cannot collide with the
-// keys the converter adds.
-// Restoring all of it matters: Gemini 3 answers a function-call turn whose first functionCall
-// lost its `thoughtSignature` with a 400 (issue #4770), and a turn has to come back as one
-// turn with its parts in the order they were sent.
+//   part         every field of a part beside its data field (`thought`, `thoughtSignature`,
+//                `videoMetadata`, `mediaProcessing`, `partMetadata`, ...)
+//   media        every field of an inlineData / fileData object beside the ones its image_url
+//                holds (`displayName`, ...)
+//   call         every field of a functionCall / functionResponse the tool call or tool
+//                message cannot hold (`id`, a response's `name`, `willContinue`, ...)
+//   position     on a tool call or tool message: how many content parts preceded the
+//                functionCall / functionResponse in its turn
+//   sameTurn     on a message: it continues the Gemini turn of the message before it
+//   texts        on a message whose content is text parts joined into one string: for each
+//                part its length, or `{ length, part }` when the part had other fields
+//   untranslated on the first message of a turn: the turn's content parts of a kind the
+//                converter does not translate, each with its index among the content parts
+//   carrier      on a carrier message (below): where each of its blocks belongs in the turn
+// Gemini's own field names live only under `part`, `media`, `call` and the parts in
+// `untranslated`, so they cannot collide with the keys the converter adds. Restoring all of
+// it matters: Gemini 3 answers a function-call turn whose first functionCall lost its
+// `thoughtSignature` with a 400 (issue #4770), and a turn has to come back as one turn with
+// its parts in the order they were sent.
 //
-// The bag is the only thing this converter adds to a turn it could already express. The
-// proxy reads a conversation by message (it scans the latest user message for intent, counts
-// messages for its frozen prefix and recent window, prices each one), so the messages
-// themselves stay exactly the ones it has always been sent: a turn's content as one message,
-// its text parts joined when nothing else is in it, each functionResponse as a tool message
-// after it. What that shape loses, the order and the boundaries of the parts, rides here.
+// The proxy reads a conversation by message: it scans the latest user message for intent,
+// counts messages for its frozen prefix and for its recent windows, protects a tool's output
+// by the name and shape of its tool message, and prices each message. So a message this
+// converter has always sent is never changed, and none is added where it can be avoided. A
+// turn's content is one message, its text parts joined when nothing else is in it, and each
+// functionResponse is a tool message after it holding the JSON string it always held. What
+// that shape loses (the order and boundaries of the parts, the parts of other kinds) rides
+// in the bag. The one thing that needs a message of its own is a functionResponse's
+// attachments, because the proxy has to price them: they travel in a carrier, a tool message
+// of content blocks sent ahead of the turn's own messages, which therefore keep their
+// distance from the end of the conversation. A user turn that would otherwise send nothing
+// (it holds only parts of other kinds) sends a carrier too.
 const GEMINI_EXTRAS_KEY = "_headroomGemini";
 
 // The part kinds the converter translates. A part of any other kind — executableCode,
-// codeExecutionResult, a server-side toolCall / toolResponse, or one added after this was
-// written — rides verbatim on a `gemini_part` block, which the proxy passes through.
+// codeExecutionResult, a server-side toolCall / toolResponse, media it cannot address, or one
+// added after this was written — is carried verbatim as a `gemini_part` block.
 const TRANSLATED_PART_KINDS = new Set(["text", "inlineData", "fileData", "functionCall", "functionResponse"]);
+
+function definedEntries(source: any, keep: (key: string) => boolean): Record<string, any> | undefined {
+  const out: Record<string, any> = {};
+  for (const [key, value] of Object.entries(source)) if (keep(key) && value !== undefined) out[key] = value;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function geminiPartExtras(part: any): Record<string, any> | undefined {
   const rest = definedEntries(part, (key) => !TRANSLATED_PART_KINDS.has(key));
@@ -857,28 +866,25 @@ function geminiCallExtras(call: any, translated: string[]): Record<string, any> 
   return rest ? { call: rest } : undefined;
 }
 
-function definedEntries(source: any, keep: (key: string) => boolean): Record<string, any> | undefined {
-  const out: Record<string, any> = {};
-  for (const [key, value] of Object.entries(source)) if (keep(key) && value !== undefined) out[key] = value;
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 function withGeminiExtras<T extends object>(target: T, extras: Record<string, any> | undefined): T {
   if (extras) (target as any)[GEMINI_EXTRAS_KEY] = extras;
   return target;
 }
 
-// The carried bag, with `part` and `call` always present.
+// The carried bag, with `part`, `media` and `call` always present.
 function geminiExtras(source: any): {
   part: Record<string, any>;
+  media: Record<string, any>;
   call: Record<string, any>;
   position?: number;
   sameTurn?: boolean;
   texts?: unknown;
+  untranslated?: unknown;
+  carrier?: unknown;
 } {
   const record = (value: any) => (value && typeof value === "object" ? value : {});
   const bag = record(source?.[GEMINI_EXTRAS_KEY]);
-  return { ...bag, part: record(bag.part), call: record(bag.call) };
+  return { ...bag, part: record(bag.part), media: record(bag.media), call: record(bag.call) };
 }
 
 // Merge the extra bags of one source part, dropping the entry entirely when empty so plain
@@ -888,47 +894,54 @@ function mergeGeminiExtras(...parts: (Record<string, any> | undefined)[]): Recor
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-// One OpenAI content block per Gemini part, or null for a functionCall / functionResponse
-// (those become a tool call and a tool message).
-function geminiPartToBlock(p: any): any | null {
-  if (p.functionCall || p.functionResponse) return null;
+// One OpenAI content block for a Gemini part that is not a functionCall / functionResponse:
+// a text block, an image_url block, or the part itself on a `gemini_part` block.
+function geminiPartToBlock(p: any): any {
   if (p.text !== undefined) return withGeminiExtras({ type: "text" as const, text: p.text }, geminiPartExtras(p));
   const imageUrl = geminiMediaImageUrl(p);
-  if (imageUrl) return withGeminiExtras({ type: "image_url" as const, image_url: imageUrl }, geminiPartExtras(p));
-  return { type: "gemini_part" as const, part: p };
+  if (!imageUrl) return { type: "gemini_part" as const, part: p };
+  // The image_url holds the media object's MIME type and its data or URI; the rest rides along.
+  const media = definedEntries(
+    imageUrl.url.startsWith("data:") && p.inlineData?.data ? p.inlineData : p.fileData,
+    (key) => key !== "mimeType" && key !== "data" && key !== "fileUri",
+  );
+  return withGeminiExtras(
+    { type: "image_url" as const, image_url: imageUrl },
+    mergeGeminiExtras(geminiPartExtras(p), media ? { media } : undefined),
+  );
 }
 
 const isPlainTextBlock = (b: any) => b.type === "text" && !(GEMINI_EXTRAS_KEY in b);
 
-// Text-only blocks collapse to one joined string, as they always did. A turn with media, a
-// carried part or a block-level extra keeps one block per part: joining would drop them.
-function geminiBlocksToContent(blocks: any[]): string | any[] {
-  return blocks.every(isPlainTextBlock) ? blocks.map((b) => b.text).join("\n") : blocks;
-}
-
-// The bag entry for a joined string: the length of each text part it stands for. Recorded for
-// a turn that also holds function calls or responses, whose parts have to come back as they
-// were. A turn that is nothing but text keeps no private key, as before.
-function joinedTextLengths(blocks: any[]): Record<string, any> | undefined {
-  return blocks.length > 1 && blocks.every(isPlainTextBlock)
-    ? { texts: blocks.map((b) => b.text.length) }
-    : undefined;
+// The `texts` entry for text parts sent as one joined string: the length of each, with the
+// fields a part had beside its text. `mixed` says the turn holds something else too (a
+// function call or response, a carried part) whose place among the text parts has to be
+// restorable. A turn that is nothing but plain text keeps no private key, as before.
+function joinedTextRecord(texts: any[], mixed: boolean): Record<string, any> | undefined {
+  if (texts.every(isPlainTextBlock) && !(mixed && texts.length > 1)) return undefined;
+  return {
+    texts: texts.map((b) =>
+      isPlainTextBlock(b) ? b.text.length : { length: b.text.length, part: geminiExtras(b).part },
+    ),
+  };
 }
 
 // The text parts a joined string stood for. The lengths only fit the string that was sent, so
 // a string the proxy rewrote comes back as the one part it is.
-function splitJoinedText(text: string, lengths: unknown): any[] {
-  if (!Array.isArray(lengths) || lengths.length < 2 || !lengths.every((n) => Number.isInteger(n) && n >= 0)) {
-    return [{ text }];
-  }
+function splitJoinedText(text: string, texts: unknown): any[] {
+  const entries: Array<{ length: number; part?: Record<string, any> }> = Array.isArray(texts)
+    ? texts.map((entry) => (typeof entry === "number" ? { length: entry } : entry))
+    : [];
+  const whole = [{ text, ...(entries.length === 1 ? entries[0]?.part : undefined) }];
+  if (entries.length === 0 || !entries.every((e) => e && Number.isInteger(e.length) && e.length >= 0)) return whole;
   const parts: any[] = [];
   let at = 0;
-  for (const [i, length] of lengths.entries()) {
-    if (i > 0 && text[at++] !== "\n") return [{ text }];
-    parts.push({ text: text.slice(at, at + length) });
-    at += length;
+  for (const [i, entry] of entries.entries()) {
+    if (i > 0 && text[at++] !== "\n") return whole;
+    parts.push({ text: text.slice(at, at + entry.length), ...entry.part });
+    at += entry.length;
   }
-  return at === text.length ? parts : [{ text }];
+  return at === text.length ? parts : whole;
 }
 
 // The OpenAI blocks the reverse conversion rebuilds Gemini parts from.
@@ -940,19 +953,21 @@ function isGeminiBlock(p: ContentPart): boolean {
 // part with its extras.
 function geminiPartFromBlock(block: any): any {
   if (block.type === "gemini_part") return block.part;
-  const part = block.type === "image_url" ? geminiMediaPart(block.image_url) : { text: block.text };
-  return Object.assign(part, geminiExtras(block).part);
+  const extras = geminiExtras(block);
+  if (block.type !== "image_url") return { text: block.text, ...extras.part };
+  const part = geminiMediaPart(block.image_url);
+  Object.assign(part.inlineData ?? part.fileData, extras.media);
+  return Object.assign(part, extras.part);
 }
 
 // OpenAI image_url -> Gemini part. data: URIs become inlineData. Other urls become fileData
 // with the carried MIME type, else one inferred from a common extension, else fileUri only.
-function geminiMediaPart(imageUrl: { url: string; mime_type?: string; display_name?: string }): any {
-  const named = imageUrl.display_name !== undefined ? { displayName: imageUrl.display_name } : {};
+function geminiMediaPart(imageUrl: { url: string; mime_type?: string }): any {
   const m = /^data:([^;,]+);base64,(.*)$/s.exec(imageUrl.url);
-  if (m) return { inlineData: { mimeType: m[1], data: m[2], ...named } };
+  if (m) return { inlineData: { mimeType: m[1], data: m[2] } };
   const ext = /\.([a-z0-9]+)(?:[?#]|$)/i.exec(imageUrl.url)?.[1]?.toLowerCase();
   const mimeType = imageUrl.mime_type ?? (ext ? MIME_BY_EXTENSION[ext] : undefined);
-  return { fileData: mimeType ? { mimeType, fileUri: imageUrl.url, ...named } : { fileUri: imageUrl.url, ...named } };
+  return { fileData: mimeType ? { mimeType, fileUri: imageUrl.url } : { fileUri: imageUrl.url } };
 }
 
 export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
@@ -963,97 +978,59 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
   // OpenAI ids still match and the turn keeps whatever per-call handling the proxy applies.
   const pendingCallIds = new Map<string, string[]>();
 
-  for (const msg of messages) {
+  for (const [turnIndex, msg] of messages.entries()) {
     const role = msg.role === "model" ? "assistant" : "user";
     const parts: any[] = msg.parts ?? [];
+    const first = result.length;
 
-    if (role === "user") {
-      // OpenAI has no single message for this turn: its content parts are one user message
-      // and each functionResponse is a tool message after it, the shape this converter has
-      // always sent. Every message after the turn's first carries `sameTurn`, and a response
-      // that sat before a content part carries its `position`, so the reverse conversion
-      // rebuilds one turn with each part where it was.
-      const first = result.length;
-      const blocks: any[] = [];
-      const responses: Array<{ p: any; position: number }> = [];
-      for (const p of parts) {
-        if (p.functionResponse) {
-          responses.push({ p, position: blocks.length });
-          continue;
-        }
+    // The turn's content parts in order, which of them the converter does not translate, and
+    // its asides (functionCalls in a model turn, functionResponses in a user turn), each with
+    // the number of content parts before it.
+    const content: any[] = [];
+    const carried: number[] = [];
+    const asides: Array<{ p: any; position: number }> = [];
+    for (const p of parts) {
+      if (role === "user" ? p.functionResponse : p.functionCall) {
+        asides.push({ p, position: content.length });
+      } else if (!p.functionCall && !p.functionResponse) {
         const block = geminiPartToBlock(p);
-        if (block) blocks.push(block);
+        if (block.type === "gemini_part") carried.push(content.length);
+        content.push(block);
       }
-      const interleaved = responses.some((r) => r.position < blocks.length);
-      if (blocks.length > 0) {
-        result.push(withGeminiExtras(
-          { role: "user", content: geminiBlocksToContent(blocks) },
-          responses.length > 0 ? joinedTextLengths(blocks) : undefined,
-        ));
-      }
-      for (const { p, position } of responses) {
-        const call = p.functionResponse;
-        // The response may omit its id; fall back to the call of the same name that is
-        // still unanswered, so both sides of the round trip agree on one id.
-        const pending = pendingCallIds.get(call.name);
-        let id = call.id;
-        if (id === undefined) {
-          id = pending?.shift() ?? `gemini_${call.name}`;
-        } else if (pending) {
-          // An explicitly answered call must not be picked later by an id-less response.
-          const index = pending.indexOf(id);
-          if (index >= 0) pending.splice(index, 1);
-        }
-        // A response's attachments (`parts`: a tool's image or file output) go out as content
-        // blocks after the response body. There the proxy's token estimate prices each one
-        // as media; kept in the bag they would count for nothing.
-        const attachments: any[] | null =
-          Array.isArray(call.parts) && call.parts.length > 0 ? call.parts : null;
-        const body = JSON.stringify(call.response);
-        result.push(withGeminiExtras({
-          role: "tool",
-          content: attachments
-            ? [
-                { type: "text" as const, text: body },
-                ...attachments.map((part) => geminiPartToBlock(part) ?? { type: "gemini_part", part }),
-              ]
-            : body,
-          tool_call_id: id,
-        }, mergeGeminiExtras(
-          geminiPartExtras(p),
-          geminiCallExtras(call, attachments ? ["response", "parts"] : ["response"]),
-          interleaved ? { position } : undefined,
-        )));
-      }
-      for (const sibling of result.slice(first + 1)) {
-        withGeminiExtras(sibling, { ...(sibling as any)[GEMINI_EXTRAS_KEY], sameTurn: true });
-      }
-      continue;
     }
+    // OpenAI lists a turn's calls and responses apart from its content. One that sat before a
+    // content part carries its `position` so the reverse conversion puts it back there.
+    const interleaved = asides.some((a) => a.position < content.length);
+
+    // The content message exactly as this converter has always sent it: one block per part
+    // when the turn holds media or a text part that is a thought or signed, else the text
+    // parts joined into a string. The parts it does not translate are not in it.
+    const visible = content.filter((b) => b.type !== "gemini_part");
+    const texts = visible.filter((b) => b.type === "text");
+    const asBlocks =
+      parts.some((p) => p.inlineData || p.fileData) ||
+      parts.some((p) => p.text !== undefined && (p.thought === true || p.thoughtSignature !== undefined));
+    const body: string | any[] | null = asBlocks
+      ? visible
+      : texts.length > 0 ? texts.map((b) => b.text).join("\n") : null;
+    // Blocks that are all plain text only arise beside media the converter could not address;
+    // their count rides along so the reverse conversion does not take them for one text.
+    const record = asBlocks
+      ? (visible.length > 1 && visible.every(isPlainTextBlock) ? { texts: visible.map((b) => b.text.length) } : undefined)
+      : joinedTextRecord(texts, asides.length > 0 || carried.length > 0);
+
+    // The parts the converter does not translate, for the bag of the turn's first message.
+    const untranslated = carried.map((index) => ({ index, part: content[index].part }));
+    const own: OpenAIMessage[] = [];
+    // A carrier's blocks, and where each belongs: a content index, or the response it is an
+    // attachment of.
+    const extra: any[] = [];
+    const destinations: Array<number | { response: number }> = [];
 
     if (role === "assistant") {
-      // Content blocks in source order; each functionCall remembers how many preceded it.
-      const blocks: any[] = [];
-      const funcCalls: Array<{ p: any; position: number }> = [];
-      for (const p of parts) {
-        if (p.functionCall) {
-          funcCalls.push({ p, position: blocks.length });
-          continue;
-        }
-        const block = geminiPartToBlock(p);
-        if (block) blocks.push(block);
-      }
-      // OpenAI lists tool calls after the content. A call that sat before a content part
-      // carries its `position` so the reverse conversion puts it back there.
-      const interleaved = funcCalls.some((c) => c.position < blocks.length);
-      const content: AssistantMessage["content"] = blocks.length === 0 ? null : geminiBlocksToContent(blocks);
-      const openaiMsg: AssistantMessage = withGeminiExtras(
-        { role: "assistant", content },
-        funcCalls.length > 0 ? joinedTextLengths(blocks) : undefined,
-      );
-
-      if (funcCalls.length > 0) {
-        openaiMsg.tool_calls = funcCalls.map(({ p, position }): ToolCall => {
+      const openaiMsg: AssistantMessage = withGeminiExtras({ role: "assistant", content: body }, record);
+      if (asides.length > 0) {
+        openaiMsg.tool_calls = asides.map(({ p, position }): ToolCall => {
           const id = p.functionCall.id ?? `gemini_${p.functionCall.name}`;
           const pending = pendingCallIds.get(p.functionCall.name) ?? [];
           pending.push(id);
@@ -1073,8 +1050,63 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
           ));
         });
       }
-      result.push(openaiMsg);
-      continue;
+      own.push(openaiMsg);
+    } else {
+      if (asBlocks ? visible.length > 0 : texts.length > 0) {
+        own.push(withGeminiExtras({ role: "user", content: body as string | any[] }, record));
+      }
+      asides.forEach(({ p, position }, k) => {
+        const call = p.functionResponse;
+        // The response may omit its id; fall back to the call of the same name that is
+        // still unanswered, so both sides of the round trip agree on one id.
+        const pending = pendingCallIds.get(call.name);
+        let id = call.id;
+        if (id === undefined) {
+          id = pending?.shift() ?? `gemini_${call.name}`;
+        } else if (pending) {
+          // An explicitly answered call must not be picked later by an id-less response.
+          const index = pending.indexOf(id);
+          if (index >= 0) pending.splice(index, 1);
+        }
+        // A response's attachments (`parts`: a tool's image or file output) go to the carrier.
+        const attachments: any[] = Array.isArray(call.parts) ? call.parts : [];
+        for (const part of attachments) {
+          extra.push(geminiPartToBlock(part));
+          destinations.push({ response: k });
+        }
+        own.push(withGeminiExtras({
+          role: "tool",
+          content: JSON.stringify(call.response),
+          tool_call_id: id,
+        }, mergeGeminiExtras(
+          geminiPartExtras(p),
+          geminiCallExtras(call, attachments.length > 0 ? ["response", "parts"] : ["response"]),
+          interleaved ? { position } : undefined,
+        )));
+      });
+    }
+
+    if (own.length > 0 && untranslated.length > 0) {
+      withGeminiExtras(own[0], { ...(own[0] as any)[GEMINI_EXTRAS_KEY], untranslated });
+    } else if (untranslated.length > 0) {
+      // Nothing of the turn's own to hang them on: they are the carrier's blocks.
+      extra.unshift(...carried.map((i) => content[i]));
+      destinations.unshift(...carried);
+    }
+    // The carrier goes ahead of the turn's own messages, which so keep their distance from the
+    // end of the conversation. It is a tool message, never the latest user message, and holds
+    // blocks only, so there is nothing in it for the proxy to rewrite.
+    if (extra.length > 0) {
+      result.push(withGeminiExtras(
+        { role: "tool", content: extra, tool_call_id: `gemini_carried_${turnIndex}` },
+        { carrier: destinations },
+      ));
+    }
+    result.push(...own);
+
+    // Every message after the turn's first continues it.
+    for (const sibling of result.slice(first + 1)) {
+      withGeminiExtras(sibling, { ...(sibling as any)[GEMINI_EXTRAS_KEY], sameTurn: true });
     }
   }
 
@@ -1084,104 +1116,147 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
 export function openAIToGemini(messages: OpenAIMessage[]): any[] {
   const result: any[] = [];
 
-  // A message geminiToOpenAI marked `sameTurn` goes back into the turn before it, at its
-  // `position` among that turn's content parts when it carries one; anything else starts a
-  // new turn.
-  let placed = 0; // responses already put back among the current turn's content parts
-  const pushUserParts = (msg: OpenAIMessage, parts: any[]) => {
-    const { sameTurn, position } = geminiExtras(msg);
-    const last = result[result.length - 1];
-    if (!sameTurn || last?.role !== "user") {
-      result.push({ role: "user", parts });
-      placed = 0;
-    } else if (typeof position === "number") {
-      last.parts.splice(position + placed++, 0, ...parts);
-    } else {
-      last.parts.push(...parts);
+  // The turn being rebuilt. geminiToOpenAI sends one Gemini turn as several messages and marks
+  // every one after the first `sameTurn`. Their parts are collected here and put together
+  // when the turn ends: the content parts, the carried parts at their indexes among them,
+  // then each functionCall / functionResponse at its `position`, or last when it has none.
+  type Turn = {
+    role: "user" | "model";
+    content: any[];
+    carried: Array<{ index: number; part: any }>;
+    asides: Array<{ position?: number; part: any }>;
+    attachments: Array<{ response: number; part: any }>;
+  };
+  let open: Turn | null = null;
+  const close = () => {
+    const turn = open;
+    open = null;
+    if (!turn) return;
+    // A carrier arrives ahead of the responses its attachments belong to.
+    for (const { response, part } of turn.attachments) {
+      const answer = turn.asides[response]?.part.functionResponse;
+      if (answer) (answer.parts ??= []).push(part);
+      else turn.carried.push({ index: Infinity, part });
     }
+    const parts = [...turn.content];
+    for (const { index, part } of turn.carried.sort((a, b) => a.index - b.index)) {
+      parts.splice(Math.min(index, parts.length), 0, part);
+    }
+    let placed = 0;
+    for (const { position, part } of turn.asides) {
+      if (typeof position === "number") parts.splice(Math.min(position + placed++, parts.length), 0, part);
+      else parts.push(part);
+    }
+    result.push({ role: turn.role, parts });
+  };
+  // The turn a message belongs to: the open one when the message continues it, else a new one.
+  // The parts it carries for the turn in its bag are taken along.
+  const turnOf = (role: Turn["role"], msg: OpenAIMessage): Turn => {
+    const { sameTurn, untranslated } = geminiExtras(msg);
+    let turn: Turn | null = open;
+    if (!turn || turn.role !== role || !sameTurn) {
+      close();
+      turn = { role, content: [], carried: [], asides: [], attachments: [] };
+      open = turn;
+    }
+    if (Array.isArray(untranslated)) turn.carried.push(...untranslated);
+    return turn;
+  };
+  // A carrier's blocks go where its `carrier` entries say: a number is the block's index among
+  // the turn's content parts, `{ response }` the functionResponse it is an attachment of.
+  const unload = (turn: Turn, msg: OpenAIMessage): boolean => {
+    const { carrier } = geminiExtras(msg);
+    if (!Array.isArray(carrier) || !Array.isArray(msg.content)) return false;
+    msg.content.forEach((block: any, i: number) => {
+      const part = geminiPartFromBlock(block);
+      const to = carrier[i];
+      if (to && typeof to === "object") turn.attachments.push({ response: to.response, part });
+      else turn.carried.push({ index: typeof to === "number" ? to : Infinity, part });
+    });
+    return true;
   };
 
   for (const msg of messages) {
     if (msg.role === "system") {
       // Gemini system is top-level; if in messages, convert to user
+      close();
       result.push({ role: "user", parts: [{ text: msg.content }] });
       continue;
     }
 
     if (msg.role === "user") {
-      // A message keeps one part per block whenever a block is more than plain text (media, a
-      // carried part, extras such as a `thoughtSignature`), so nothing is merged into its
-      // neighbours. Text-only content is one joined part, or the parts it was joined from
-      // when their lengths were carried.
+      // A message keeps one part per block whenever a block is more than plain text (media,
+      // extras such as a `thoughtSignature`) or the count of its text blocks was carried, so
+      // nothing is merged into its neighbours. Other text-only content is one joined part, or
+      // the parts it was joined from when their lengths were carried.
+      const turn = turnOf("user", msg);
       const blocks = Array.isArray(msg.content) ? msg.content.filter(isGeminiBlock) : [];
-      if (blocks.some((p) => p.type !== "text" || GEMINI_EXTRAS_KEY in p)) {
-        pushUserParts(msg, blocks.map(geminiPartFromBlock));
+      const { texts } = geminiExtras(msg);
+      if (blocks.some((p) => !isPlainTextBlock(p)) || (blocks.length > 0 && Array.isArray(texts))) {
+        turn.content.push(...blocks.map(geminiPartFromBlock));
         continue;
       }
       const text = typeof msg.content === "string"
         ? msg.content
         : blocks.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
-      pushUserParts(msg, splitJoinedText(text, geminiExtras(msg).texts));
+      turn.content.push(...splitJoinedText(text, texts));
       continue;
     }
 
     if (msg.role === "assistant") {
-      const parts: any[] = [];
+      const turn = turnOf("model", msg);
       const positioned = msg.tool_calls?.some((tc) => geminiExtras(tc).position !== undefined) ?? false;
+      const { texts } = geminiExtras(msg);
       if (typeof msg.content === "string") {
-        if (msg.content) parts.push(...splitJoinedText(msg.content, geminiExtras(msg).texts));
+        if (msg.content) turn.content.push(...splitJoinedText(msg.content, texts));
       } else if (Array.isArray(msg.content)) {
         const blocks = msg.content.filter(isGeminiBlock);
-        if (positioned || blocks.some((p) => p.type === "gemini_part" || GEMINI_EXTRAS_KEY in p)) {
-          // Keep each block its own part so a carried part, a `thought` / `thoughtSignature`
-          // on one of them, or a functionCall that sat between them, keeps its neighbours.
-          for (const p of blocks) parts.push(geminiPartFromBlock(p));
+        if (positioned || Array.isArray(texts) || blocks.some((p) => p.type === "gemini_part" || GEMINI_EXTRAS_KEY in p)) {
+          // Keep each block its own part so a `thought` / `thoughtSignature` on one of them,
+          // or a functionCall that sat between them, keeps its neighbours.
+          turn.content.push(...blocks.map(geminiPartFromBlock));
         } else {
           for (const g of groupAssistantParts(msg.content)) {
-            if ("text" in g) parts.push({ text: g.text });
-            else parts.push(geminiMediaPart(g.image_url));
+            if ("text" in g) turn.content.push({ text: g.text });
+            else turn.content.push(geminiMediaPart(g.image_url));
           }
         }
       }
-      if (msg.tool_calls) {
-        // A call that carries `position`, the number of content parts that preceded it, goes
-        // back there; the others go last.
-        let inserted = 0;
-        for (const tc of msg.tool_calls) {
-          // `arguments` may be missing or malformed; a proxy round-trip drops
-          // `undefined`. Keep whatever is there rather than discarding a tool
-          // input, matching the Vercel conversion.
-          let args: any;
-          try { args = JSON.parse(tc.function.arguments ?? "{}"); } catch { args = tc.function.arguments ?? {}; }
-          const extras = geminiExtras(tc);
-          const part = { functionCall: { ...extras.call, name: tc.function.name, args }, ...extras.part };
-          if (typeof extras.position === "number") parts.splice(extras.position + inserted++, 0, part);
-          else parts.push(part);
-        }
+      for (const tc of msg.tool_calls ?? []) {
+        // `arguments` may be missing or malformed; a proxy round-trip drops
+        // `undefined`. Keep whatever is there rather than discarding a tool
+        // input, matching the Vercel conversion.
+        let args: any;
+        try { args = JSON.parse(tc.function.arguments ?? "{}"); } catch { args = tc.function.arguments ?? {}; }
+        const extras = geminiExtras(tc);
+        turn.asides.push({
+          position: extras.position,
+          part: { functionCall: { ...extras.call, name: tc.function.name, args }, ...extras.part },
+        });
       }
-      result.push({ role: "model", parts });
+      // An assistant message completes its turn.
+      close();
       continue;
     }
 
     if (msg.role === "tool") {
-      // A functionResponse with attachments went out as a block list: the response body
-      // first, then one block per `parts` entry. Any other content is the body alone.
-      const blocks: any[] | null =
-        Array.isArray(msg.content) && GEMINI_EXTRAS_KEY in msg ? msg.content : null;
-      const body: unknown = blocks ? blocks[0]?.text : msg.content;
+      const turn = turnOf("user", msg);
+      if (unload(turn, msg)) continue;
       let response: any;
-      const text = typeof body === "string" ? body : JSON.stringify(body);
+      const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
       try { response = JSON.parse(text); } catch { response = { result: text }; }
       const extras = geminiExtras(msg);
       const name = extras.call.name ?? msg.tool_call_id?.replace(/^gemini_/, "") ?? "unknown";
       // The response's id, willContinue and scheduling come back from the carried bag; a
       // signed functionResponse keeps its `thoughtSignature` on the part.
-      const answer: any = { ...extras.call, name, response };
-      if (blocks) answer.parts = blocks.slice(1).map(geminiPartFromBlock);
-      pushUserParts(msg, [{ functionResponse: answer, ...extras.part }]);
+      turn.asides.push({
+        position: extras.position,
+        part: { functionResponse: { ...extras.call, name, response }, ...extras.part },
+      });
       continue;
     }
   }
+  close();
 
   return result;
 }
