@@ -7,6 +7,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import { createHash } from "node:crypto";
 import { compress } from "headroom-ai";
 import { ProxyManager, defaultLogger, type ProxyManagerConfig, type ProxyManagerLogger } from "./proxy-manager.js";
 import { agentToOpenAIIndexed, normalizeAgentMessages, restoreAgentMessages } from "./convert.js";
@@ -33,6 +34,60 @@ export interface HeadroomEngineConfig extends ProxyManagerConfig {
    * Defaults to `defaultCommitLogPath()`. */
   commitLogPath?: string;
   announceCompression?: boolean;
+  /**
+   * Skip applying a compression while the provider's prompt cache for this session is still warm, i.e. the
+   * newest assistant message in the history is younger than this many ms (0 = never skip). Compressing history the
+   * provider already cached makes it re-write that history at the cache-write rate, to save tokens that
+   * would have been billed at the cache-read rate, so on a warm cache it almost never pays. A cold cache
+   * is re-written anyway, so compressing then is free and shrinks the write. The history is still
+   * compressed when it has to shrink to fit `tokenBudget`. Set it to the provider's cache TTL
+   * (Anthropic/Bedrock default: 300000).
+   *
+   * While the cache is warm, a session keeps receiving the compressed messages its last compressing
+   * assembly returned (the provider cached those, not the originals), with any newer messages after them
+   * as they came in. That history, not the originals, is what has to fit `tokenBudget`. Only a cold
+   * assembly, or a warm one whose history does not fit, compresses the newer messages too.
+   */
+  skipCompressionWhenCacheWarmMs?: number;
+}
+
+/**
+ * UTF-8 size of `messages` as JSON: an upper bound on the proxy's token count for them. Its tokenizers spend at
+ * least one byte of text per token, and the JSON also carries each message's framing. (An image is counted at a
+ * fixed estimate, which its base64 data exceeds unless the image is tiny.)
+ */
+function jsonBytes(messages: any[]): number {
+  return Buffer.byteLength(JSON.stringify(messages), "utf8");
+}
+
+/** The proxy's token count for a session's history, so a warm turn can bound it without asking again. */
+interface TokenCount {
+  /** Fingerprints of the messages counted, in order. */
+  keys: string[];
+  /** The model counted for: the proxy picks its tokenizer by model. */
+  model: string;
+  tokens: number;
+}
+
+/** What a compressing assembly returned, so later assemblies can send the same bytes while the cache is warm. */
+interface CompressedView {
+  /** Fingerprints of the original messages the view replaces, in order. */
+  sourceKeys: string[];
+  /** Fingerprints of the view's own messages, for a caller that passes the view back in place of the originals. */
+  viewKeys: string[];
+  messages: any[];
+}
+
+/** Content fingerprint of one message. */
+function messageKey(message: unknown): string {
+  return createHash("sha1")
+    .update(JSON.stringify(message) ?? "")
+    .digest("base64");
+}
+
+/** True when `messages` starts with messages whose fingerprints are `keys`. */
+function startsWithKeys(messages: any[], keys: string[]): boolean {
+  return messages.length >= keys.length && keys.every((key, i) => key === messageKey(messages[i]));
 }
 
 export class HeadroomContextEngine {
@@ -70,6 +125,20 @@ export class HeadroomContextEngine {
   // eviction — no session lifecycle callback exists here to bound it otherwise.
   private announcedSessions = new Set<string>();
   private static readonly MAX_ANNOUNCED_SESSIONS = 1000;
+  /** Per session: the compressed view the provider's prompt cache holds (see `held`). */
+  private compressedViews = new Map<string, CompressedView>();
+  /** Per session: the proxy's last token count for the history (see `fitsBudget`). */
+  private tokenCounts = new Map<string, TokenCount>();
+  /**
+   * How many sessions keep a compressed view and a token count, the least recently used dropped first. This bounds
+   * memory only. A view has to outlive the cache window counted from its session's last assembly: with one assembly
+   * per run, the run's later model calls keep the provider's cache warm without assembling again. Each session's next
+   * assembly tells from its own history whether the cache is still warm (see `isCacheWarm`).
+   */
+  private static readonly MAX_SESSIONS_KEPT = 64;
+  /** Per session with an assembly in progress: the number of the newest one (see `assemble`). */
+  private newestAssemblies = new Map<string, number>();
+  private assemblyCount = 0;
 
   constructor(config: HeadroomEngineConfig = {}, logger?: ProxyManagerLogger) {
     this.config = config;
@@ -130,11 +199,35 @@ export class HeadroomContextEngine {
     estimatedTokens: number;
     systemPromptAddition?: string;
   }> {
+    // OpenClaw runs a session's assemblies one at a time by default, but nothing here depends on it. Assemblies are
+    // numbered, and one that a newer assembly of its session overtook while it waited on the proxy still returns its
+    // own messages, but leaves the session's compressed view and token count to the newer one.
+    const assembly = ++this.assemblyCount;
+    this.newestAssemblies.set(params.sessionId, assembly);
+    try {
+      return await this.assembleAs(assembly, params);
+    } finally {
+      if (this.isNewest(params.sessionId, assembly)) this.newestAssemblies.delete(params.sessionId);
+    }
+  }
+
+  private async assembleAs(
+    assembly: number,
+    params: Parameters<HeadroomContextEngine["assemble"]>[0],
+  ): ReturnType<HeadroomContextEngine["assemble"]> {
+    const warm = this.isCacheWarm(params.messages);
+    const model = params.model ?? "claude-sonnet-4-5";
+    // On a warm cache the provider holds the session's compressed view and the newer messages after it, not the
+    // originals behind the view. So that history is what this assembly budgets and sends to the proxy, and a new
+    // compression replaces it only when it has to shrink to fit the budget.
+    const { messages, replayed } = this.held(params, warm);
+    params = { ...params, messages };
+
     if (!this.proxyUrl || this.config.enabled === false) {
       this.ensureProxyStarted();
       // Fallback: return messages unchanged
       return {
-        messages: normalizeAgentMessages(params.messages),
+        messages: this.unchanged(params, replayed, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -143,7 +236,17 @@ export class HeadroomContextEngine {
     if (this.isCircuitOpen()) {
       this.logger.warn("[headroom] Circuit open — using uncompressed messages");
       return {
-        messages: normalizeAgentMessages(params.messages),
+        messages: this.unchanged(params, replayed, assembly),
+        estimatedTokens: 0,
+        systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
+      };
+    }
+
+    // Warm cache and provably within budget: skip without calling the proxy, so it neither counts savings that
+    // are never applied nor adds its latency. Otherwise ask the proxy and decide on its token count below.
+    if (warm && this.fitsBudget(params, model)) {
+      return {
+        messages: this.unchanged(params, replayed, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
@@ -153,10 +256,13 @@ export class HeadroomContextEngine {
       // Convert AgentMessage → OpenAI format
       const openaiMessages = agentToOpenAIIndexed(params.messages);
       const minContextChars = this.config.minContextChars ?? 800;
-      if (minContextChars > 0 && countContextChars(openaiMessages) < minContextChars) {
+      // The floor skips a history too small to be worth a proxy call. A replay is short because its view is
+      // compressed, not because the history is small, and it gets here only when its size cannot show that it fits
+      // the budget (see above). So the proxy counts it even under the floor.
+      if (minContextChars > 0 && replayed === 0 && countContextChars(openaiMessages) < minContextChars) {
         this.logger.debug("[headroom] Context below compression threshold — using original messages");
         return {
-          messages: normalizeAgentMessages(params.messages),
+          messages: this.unchanged(params, replayed, assembly),
           estimatedTokens: 0,
           systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
         };
@@ -164,7 +270,7 @@ export class HeadroomContextEngine {
 
       // Compress via proxy — pass tokenBudget so RollingWindow enforces it
       const result = await compress(openaiMessages, {
-        model: params.model ?? "claude-sonnet-4-5",
+        model,
         baseUrl: this.proxyUrl,
         // Failures must throw so they reach the catch below and count towards the
         // circuit. With the SDK's default `fallback: true`, a connection error,
@@ -184,12 +290,34 @@ export class HeadroomContextEngine {
       if (result.tokensBefore === 0 && openaiMessages.length > 0) {
         this.tripCircuit(new Error("compress() returned no token count"));
         return {
-          messages: normalizeAgentMessages(params.messages),
+          // Like the catch below: on a warm cache, send what the provider already holds.
+          messages: this.unchanged(params, replayed, assembly),
           estimatedTokens: 0,
           systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
         };
       }
+      this.rememberTokenCount(params, model, result.tokensBefore, assembly);
 
+      if (!result.compressed || result.tokensSaved === 0) {
+        this.resetCircuit();
+        return {
+          messages: this.unchanged(params, replayed, assembly),
+          estimatedTokens: result.tokensBefore,
+          systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
+        };
+      }
+
+      if (warm && !(params.tokenBudget && result.tokensBefore > params.tokenBudget)) {
+        this.resetCircuit();
+        this.logger.debug(`Skipped compression on a warm prompt cache (would have saved ${result.tokensSaved})`);
+        return {
+          messages: this.unchanged(params, replayed, assembly),
+          estimatedTokens: result.tokensBefore,
+          systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
+        };
+      }
+
+      // Only a compression that is applied earns the notice, so this comes after the warm skip.
       const shouldAnnounceCompression =
         (this.hasAnnouncedCompression(params.sessionId) || result.tokensSaved > 100) &&
         this.config.announceCompression !== false;
@@ -197,18 +325,12 @@ export class HeadroomContextEngine {
         this.markCompressionAnnounced(params.sessionId);
       }
 
-      if (!result.compressed || result.tokensSaved === 0) {
-        this.resetCircuit();
-        return {
-          messages: normalizeAgentMessages(params.messages),
-          estimatedTokens: result.tokensBefore,
-          systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
-        };
-      }
-
       // Convert back to AgentMessage format
       const compressedAgentMessages = restoreAgentMessages(params.messages, openaiMessages, result.messages);
       this.resetCircuit();
+      this.remember(params, compressedAgentMessages, assembly);
+      // The provider holds these from now on, so the next warm assembly bounds them by the proxy's count of them.
+      this.rememberTokenCount({ ...params, messages: compressedAgentMessages }, model, result.tokensAfter, assembly);
 
       // Track stats
       this.stats.totalCompressions++;
@@ -229,11 +351,148 @@ export class HeadroomContextEngine {
       this.tripCircuit(error);
       // Graceful fallback: return original messages
       return {
-        messages: normalizeAgentMessages(params.messages),
+        messages: this.unchanged(params, replayed, assembly),
         estimatedTokens: 0,
         systemPromptAddition: this.sessionCompressionNotice(params.sessionId),
       };
     }
+  }
+
+  /**
+   * The history the provider holds for this session.
+   *
+   * While the cache is warm that is the compressed view the session's last compressing assembly returned, for the
+   * messages it covered, followed by the newer messages as they came in. Sending the originals instead would undo
+   * that compression and make the provider re-write everything after the first message it touched. `replayed` is
+   * the number of the view's messages at the start. It is 0, and the history is the one passed, when the cache is
+   * cold, there is no view, or the history changed under the view (e.g. a compaction rewrote it).
+   */
+  private held(params: { sessionId: string; messages: any[] }, warm: boolean): { messages: any[]; replayed: number } {
+    const view = warm ? this.compressedViews.get(params.sessionId) : undefined;
+    if (view) {
+      const covered = startsWithKeys(params.messages, view.sourceKeys)
+        ? view.sourceKeys.length
+        : startsWithKeys(params.messages, view.viewKeys)
+          ? view.viewKeys.length
+          : -1;
+      if (covered >= 0) {
+        this.keep(this.compressedViews, params.sessionId, view);
+        // A copy: OpenClaw keeps the returned list as the turn's working state and appends to it.
+        return {
+          messages: [...structuredClone(view.messages), ...params.messages.slice(covered)],
+          replayed: view.messages.length,
+        };
+      }
+    }
+    return { messages: params.messages, replayed: 0 };
+  }
+
+  /**
+   * The history to send when this assembly applies no new compression: the view it replays, exactly as it went out
+   * before, then the newer messages (see `held`). With no view to replay, the provider cannot be holding the view
+   * any more, so it is dropped. An assembly overtaken by a newer one leaves that to the newer.
+   */
+  private unchanged(params: { sessionId: string; messages: any[] }, replayed: number, assembly: number): any[] {
+    if (replayed > 0) {
+      this.logger.debug(`Kept the compressed view of ${replayed} messages (prompt cache warm)`);
+    } else if (this.isNewest(params.sessionId, assembly)) {
+      this.compressedViews.delete(params.sessionId);
+    }
+    return [...params.messages.slice(0, replayed), ...normalizeAgentMessages(params.messages.slice(replayed))];
+  }
+
+  /** Record what a compressing assembly returned in place of `params.messages`, for `held`. */
+  private remember(params: { sessionId: string; messages: any[] }, assembled: any[], assembly: number): void {
+    if (!(this.cacheWindowMs() > 0) || !this.isNewest(params.sessionId, assembly)) return;
+    try {
+      this.keep(this.compressedViews, params.sessionId, {
+        sourceKeys: this.sourceKeys(params),
+        viewKeys: assembled.map(messageKey),
+        messages: structuredClone(assembled),
+      });
+    } catch (error) {
+      // Not fatal: without a view the next warm assembly sends the originals, which costs one cache re-write.
+      this.compressedViews.delete(params.sessionId);
+      this.logger.warn(`[headroom] Could not keep the compressed view: ${error}`);
+    }
+  }
+
+  /**
+   * Fingerprints of the original messages behind `params.messages`. A caller may pass the previous view back in
+   * place of the originals it covers, but a transcript rebuilt later holds the originals, so a new view has to be
+   * matched against those: the previous view's sources, then the messages after the view.
+   */
+  private sourceKeys(params: { sessionId: string; messages: any[] }): string[] {
+    const keys = params.messages.map(messageKey);
+    const startsWith = (prefix: string[]) => prefix.length <= keys.length && prefix.every((key, i) => key === keys[i]);
+    const previous = this.compressedViews.get(params.sessionId);
+    if (previous && !startsWith(previous.sourceKeys) && startsWith(previous.viewKeys)) {
+      return [...previous.sourceKeys, ...keys.slice(previous.viewKeys.length)];
+    }
+    return keys;
+  }
+
+  /**
+   * True when the history can be shown to fit `tokenBudget` (or there is none) without asking the proxy. The
+   * bound is the proxy's own count for `model` of the start of this history (what it last counted, or the
+   * compression it last returned) plus the size of the messages after that, or failing that the size of the whole
+   * history (see `jsonBytes`).
+   */
+  private fitsBudget(params: { sessionId: string; messages: any[]; tokenBudget?: number }, model: string): boolean {
+    if (!params.tokenBudget) return true;
+    const count = this.tokenCounts.get(params.sessionId);
+    if (count && count.model === model && startsWithKeys(params.messages, count.keys)) {
+      this.keep(this.tokenCounts, params.sessionId, count);
+      return count.tokens + jsonBytes(params.messages.slice(count.keys.length)) <= params.tokenBudget;
+    }
+    return jsonBytes(params.messages) <= params.tokenBudget;
+  }
+
+  /** Record the proxy's token count for `params.messages` under `model`, for `fitsBudget`. */
+  private rememberTokenCount(
+    params: { sessionId: string; messages: any[] },
+    model: string,
+    tokens: number,
+    assembly: number,
+  ): void {
+    // The SDK's fallback result (proxy unreachable) reports 0 tokens, which is not a count.
+    if (!(this.cacheWindowMs() > 0) || !(tokens > 0) || !this.isNewest(params.sessionId, assembly)) return;
+    this.keep(this.tokenCounts, params.sessionId, { keys: params.messages.map(messageKey), model, tokens });
+  }
+
+  /** False once a newer assembly of the session has started: the session's view and count are then the newer one's. */
+  private isNewest(sessionId: string, assembly: number): boolean {
+    return this.newestAssemblies.get(sessionId) === assembly;
+  }
+
+  /** Store `entry` as the session's most recently used, dropping the least recently used beyond the bound. */
+  private keep<T>(entries: Map<string, T>, sessionId: string, entry: T): void {
+    entries.delete(sessionId);
+    entries.set(sessionId, entry);
+    for (const oldest of entries.keys()) {
+      if (entries.size <= HeadroomContextEngine.MAX_SESSIONS_KEPT) break;
+      entries.delete(oldest);
+    }
+  }
+
+  private cacheWindowMs(): number {
+    return this.config.skipCompressionWhenCacheWarmMs ?? 0;
+  }
+
+  /**
+   * True while the newest assistant message in the history is younger than `skipCompressionWhenCacheWarmMs`. An
+   * assistant message is stamped when the provider is asked for it, which is the last time the provider read this
+   * prefix. Messages after it, such as the result of a tool that ran for a long time, do not keep the cache warm.
+   */
+  private isCacheWarm(messages: any[]): boolean {
+    const windowMs = this.cacheWindowMs();
+    if (!(windowMs > 0)) return false;
+    let newest = 0;
+    for (const message of messages) {
+      const ts = message?.timestamp;
+      if (message?.role === "assistant" && typeof ts === "number" && ts > newest) newest = ts;
+    }
+    return newest > 0 && Date.now() - newest < windowMs;
   }
 
   /** Delegate persistent compaction to OpenClaw's built-in runtime. */
