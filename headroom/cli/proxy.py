@@ -243,6 +243,40 @@ def _tcp_port_in_use(host: str, port: int, *, workers: int) -> tuple[OSError, An
 _WILDCARD_PROBE_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+def _client_base_url(host: str, port: int) -> str:
+    """The base URL to tell clients on this machine. ``http://0.0.0.0:8787``
+    is a bind address, not a destination, so a wildcard bind names loopback
+    of the same family: it reaches the proxy here (also through a container
+    port published on host loopback) and is exempt from the proxy token."""
+    host = _WILDCARD_PROBE_HOSTS.get(host, host)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _banner_usage_lines(host: str, port: int, *, gateway: bool) -> list[str]:
+    """Client recipes for the startup banner; *gateway* adds where a gateway
+    in front (LiteLLM guardrail, Kong plugin) points. Which name reaches this
+    host from the gateway is not knowable here, so a wildcard bind says so."""
+    base = _client_base_url(host, port)
+    lines = [
+        f"  Claude Code:   ANTHROPIC_BASE_URL={base} claude",
+        f"  Codex / OpenAI: OPENAI_BASE_URL={base}/v1 your-app",
+    ]
+    if gateway:
+        remote = (
+            f"http://<host the gateway reaches>:{port}"
+            if host in _WILDCARD_PROBE_HOSTS
+            else _client_base_url(host, port)
+        )
+        lines.append(
+            f"  Gateway:       Kong compressor_url={remote}/v1/compress,"
+            f" LiteLLM guardrail api_base={remote}"
+            " (with HEADROOM_PROXY_TOKEN as X-Headroom-Proxy-Token)"
+        )
+    return lines
+
+
 def _probe_host_for(address: Any) -> str | None:
     """The numeric address to ask "is this Headroom?", or None when it can't be targeted.
 
@@ -1827,7 +1861,7 @@ IMPORTANT for {provider_config.display_name} users:
   1. Set credentials: {env_vars_str}
   2. Set a dummy Anthropic key: ANTHROPIC_API_KEY="sk-ant-dummy"
      (Headroom ignores this - it uses your {provider_config.display_name} credentials)
-  3. Set base URL: ANTHROPIC_BASE_URL=http://{config.host}:{config.port}"""
+  3. Set base URL: ANTHROPIC_BASE_URL={_client_base_url(config.host, config.port)}"""
         if provider_config.model_format_hint:
             backend_section += f"\n  4. Use model names: {provider_config.model_format_hint}"
         backend_section += "\n"
@@ -1976,9 +2010,10 @@ Memory (Multi-Provider):
     else:
         listen_display = f"http://{config.host}:{config.port}"
         usage_section = "\n".join(
-            (
-                f"  Claude Code:   ANTHROPIC_BASE_URL=http://{config.host}:{config.port} claude",
-                f"  Codex / OpenAI: OPENAI_BASE_URL=http://{config.host}:{config.port}/v1 your-app",
+            _banner_usage_lines(
+                config.host,
+                config.port,
+                gateway=_get_env_bool("HEADROOM_COMPRESS_ALLOW_REMOTE", False),
             )
         )
 
