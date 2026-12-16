@@ -104,6 +104,20 @@ def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
     return paths, unreadable
 
 
+# Start of the block the memory writer manages in MEMORY.md (headroom.memory.writers.base).
+_WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
+
+
+def _is_headroom_export(text: str) -> bool:
+    """Whether a memory file was written by Headroom: a note synced by this adapter (it
+    carries a ``headroom_id``), a writer topic file (``name: headroom-<category>``), or a
+    ``MEMORY.md`` holding the writer's managed block. Claude's own notes are none of these."""
+    if _WRITER_BLOCK_START in text:
+        return True
+    fields, _ = _parse_frontmatter(text)
+    return bool(fields.get("headroom_id")) or fields.get("name", "").startswith("headroom-")
+
+
 def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str | None:
     """Why ``memory_dir`` may belong to another project, or None when it is safe to use.
 
@@ -131,19 +145,19 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     except OSError as exc:
         return f"cannot read the owner record {marker} ({exc.strerror or exc})"
     if raw is None:
-        # Notes an earlier Headroom exported carry a headroom_id but say nothing about the
-        # project they were exported for, and a session naming this project does not show
-        # they came from it: the sibling that exported them may never have opened Claude.
+        # Files an earlier Headroom exported say nothing about the project they were exported
+        # for, and a session naming this project does not show they came from it: the sibling
+        # that exported them may never have opened Claude.
         for note in memory_files:
             try:
-                fields, _ = _parse_frontmatter(note.read_text(encoding="utf-8", errors="replace"))
+                text = note.read_text(encoding="utf-8", errors="replace")
             except FileNotFoundError:
                 continue
             except OSError as exc:
                 return (
                     f"cannot read {note} ({exc.strerror or exc}), so the folder's owner is unknown"
                 )
-            if fields.get("headroom_id"):
+            if _is_headroom_export(text):
                 return (
                     f"{memory_dir} holds notes exported by an earlier Headroom but records no owning "
                     f"project; if they belong to {project_path}, write that path and a newline to {marker}"

@@ -507,3 +507,47 @@ class TestUnmarkedEvidence:
         assert claude_project_conflict(underscore, memory_dir) is not None
         assert acquire_claude_project(underscore, memory_dir) is not None
         assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()
+
+
+class TestUnmarkedWriterExports:
+    """Files main's ClaudeCodeMemoryWriter exported for my-app, in an unrecorded folder whose
+    only session names my_app."""
+
+    def _export(self, tmp_path, dash, underscore, which):
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
+        legacy = ClaudeCodeMemoryWriter(project_path=dash, memory_dir=memory_dir)
+        if "index" in which:
+            legacy.export(_entries("my-app"), dry_run=False)
+        if "topic" in which:
+            legacy.export_topics(_entries("my-app"), dry_run=False)
+        assert not (memory_dir / PROJECT_IDENTITY_FILE).exists()
+        _session(project_dir, underscore)
+        return memory_dir
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("which", [("index",), ("topic",), ("index", "topic")])
+    async def test_is_not_imported_claimed_or_overwritten(
+        self, tmp_path, siblings, monkeypatch, which
+    ):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        dash, underscore = siblings
+        memory_dir = self._export(tmp_path, dash, underscore, which)
+        before = {p.name: p.read_bytes() for p in memory_dir.iterdir()}
+
+        store = FakeBackend()
+        store.add_memory("my_app builds with tox", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await sync_import(store, adapter, "u") == 0
+        assert await sync_export(store, adapter, "u") == 0
+        writer = ClaudeCodeMemoryWriter(project_path=underscore)
+        assert writer.export(_entries("my_app"), dry_run=False).files_written == []
+        assert writer.export_topics(_entries("my_app"), dry_run=False) == {}
+
+        assert {p.name: p.read_bytes() for p in memory_dir.iterdir()} == before
+        assert [m.content for m in await store.get_user_memories("u")] == ["my_app builds with tox"]
+
+    def test_writer_block_marker_matches_the_writer(self):
+        from headroom.memory.writers.base import MARKER_START
+
+        assert claude_code._WRITER_BLOCK_START == MARKER_START
