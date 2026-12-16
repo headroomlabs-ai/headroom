@@ -528,14 +528,60 @@ def get_tokenizer_name(model: str) -> str:
     return DEFAULT_TOKENIZER
 
 
+@lru_cache(maxsize=32)
+def _template_iterates_content(template: str) -> bool:
+    """Whether a chat template loops over message content parts (block-aware).
+
+    Block-aware templates (``{% for part in message['content'] %}``) must get
+    the structured parts; string-only templates need them joined first. Same
+    detection idea as vLLM's content-format probe: look in the template's
+    Jinja AST for a ``for`` loop over ``<x>.content`` / ``<x>['content']``, or
+    over a variable assigned from one. When the template cannot be parsed,
+    answer True so the messages are passed through unchanged, as before.
+    """
+    try:
+        import jinja2
+        from jinja2 import nodes
+    except ImportError:  # transformers renders templates with jinja2; no jinja2, no template
+        return True
+
+    try:
+        tree = jinja2.Environment().parse(template)
+    except jinja2.TemplateSyntaxError:
+        return True
+
+    def is_content(node: nodes.Node) -> bool:
+        while isinstance(node, nodes.Filter) and node.node is not None:
+            node = node.node  # message['content'] | list, ... | selectattr(...)
+        if isinstance(node, nodes.Getattr):
+            return node.attr == "content"
+        if isinstance(node, nodes.Getitem):
+            return isinstance(node.arg, nodes.Const) and node.arg.value == "content"
+        return False
+
+    content_names = {
+        assign.target.name
+        for assign in tree.find_all(nodes.Assign)
+        if isinstance(assign.target, nodes.Name) and is_content(assign.node)
+    }
+    for loop in tree.find_all(nodes.For):
+        target = loop.iter
+        while isinstance(target, nodes.Filter) and target.node is not None:
+            target = target.node
+        if is_content(target) or (isinstance(target, nodes.Name) and target.name in content_names):
+            return True
+    return False
+
+
 def _flatten_text_parts(message: dict[str, Any]) -> dict[str, Any]:
     """``message`` with text-only content parts joined into one string.
 
-    Many chat templates interpolate ``message['content']`` as a string, so an
-    OpenAI-style list of text blocks would render as a serialized list (field
-    names and all) and over-count. Serving frontends (vLLM, Dynamo) join
-    text-only parts with newlines before rendering such templates; do the same.
-    Content with any non-text part is left as is.
+    For string-only chat templates (see :func:`_template_iterates_content`):
+    they interpolate ``message['content']`` as a string, so an OpenAI-style
+    list of text blocks would render as a serialized list (field names and
+    all) and over-count. Serving frontends (vLLM, Dynamo) join text-only parts
+    with newlines before rendering such templates; do the same. Content with
+    any non-text part is left as is.
     """
     content = message.get("content")
     if (
@@ -687,6 +733,9 @@ class HuggingFaceTokenizer(BaseTokenizer):
         """
         if not hasattr(self.tokenizer, "apply_chat_template"):
             return None
+        template = getattr(self.tokenizer, "chat_template", None)
+        if isinstance(template, str) and not _template_iterates_content(template):
+            messages = [_flatten_text_parts(m) for m in messages]
         try:
             # ``return_dict=False`` is load-bearing. transformers >= 5 defaults
             # ``apply_chat_template(tokenize=True)`` to ``return_dict=True``,
@@ -700,7 +749,7 @@ class HuggingFaceTokenizer(BaseTokenizer):
             # yi, falcon, starcoder. pyproject pins transformers>=5.5.0,<6.0,
             # so the affected version is the only installable one.
             formatted = self.tokenizer.apply_chat_template(
-                [_flatten_text_parts(m) for m in messages],
+                messages,
                 tokenize=True,
                 add_generation_prompt=add_generation_prompt,
                 return_dict=False,

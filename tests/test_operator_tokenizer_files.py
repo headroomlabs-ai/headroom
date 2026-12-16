@@ -198,10 +198,22 @@ def test_malformed_tokenizer_entries_warn_and_are_skipped(
     assert any("Ignoring tokenizer settings" in r.getMessage() for r in caplog.records)
 
 
-def test_text_blocks_count_like_the_same_text_as_a_string(
-    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A string-only chat template must not render a list of text blocks verbatim."""
+STRING_TEMPLATE = "{% for m in messages %}alpha {{ m['content'] }} bravo {% endfor %}"
+BLOCK_TEMPLATE = (
+    "{% for m in messages %}alpha "
+    "{% for part in m.content %}{% if part.type == 'text' %}{{ part.text }} {% endif %}{% endfor %}"
+    "bravo {% endfor %}"
+)
+AS_STRING = [{"role": "user", "content": "charlie delta\ncharlie"}]
+AS_BLOCKS = [
+    {
+        "role": "user",
+        "content": [{"type": "text", "text": "charlie delta"}, {"type": "text", "text": "charlie"}],
+    }
+]
+
+
+def _configured_counter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str):
     model_dir = tmp_path / "served-model"
     _write_tokenizer(model_dir / "tokenizer.json")
     (model_dir / "tokenizer_config.json").write_text(
@@ -209,21 +221,43 @@ def test_text_blocks_count_like_the_same_text_as_a_string(
             {
                 "tokenizer_class": "PreTrainedTokenizerFast",
                 "unk_token": "[UNK]",
-                "chat_template": "{% for m in messages %}alpha {{ m['content'] }} bravo {% endfor %}",
+                "chat_template": template,
             }
         )
     )
     _configure(monkeypatch, {"prima/served": str(model_dir)})
-    counter = get_tokenizer("prima/served")
+    return get_tokenizer("prima/served")
 
-    as_string = [{"role": "user", "content": "charlie delta\ncharlie"}]
-    as_blocks = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "charlie delta"},
-                {"type": "text", "text": "charlie"},
-            ],
-        }
-    ]
-    assert counter.count_messages(as_blocks) == counter.count_messages(as_string) == 5
+
+def _ordinary_counter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, template: str):
+    """A plain (Hub-resolved) HuggingFaceTokenizer holding the same vocabulary."""
+    from transformers import PreTrainedTokenizerFast
+
+    loaded = PreTrainedTokenizerFast(
+        tokenizer_file=str(_write_tokenizer(tmp_path / "hub" / "tokenizer.json")),
+        unk_token="[UNK]",
+    )
+    loaded.chat_template = template
+    counter = hf.HuggingFaceTokenizer("qwen2.5-7b")
+    counter._tokenizer = loaded  # stands in for the Hub download
+    return counter
+
+
+@pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
+def test_string_template_counts_text_blocks_like_the_same_text(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+) -> None:
+    """A string-only template must not render a list of text blocks verbatim."""
+    counter = make_counter(monkeypatch, tmp_path, STRING_TEMPLATE)
+    assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
+    assert counter.count_message(AS_BLOCKS[0]) == 5
+
+
+@pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
+def test_block_aware_template_keeps_structured_parts(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+) -> None:
+    """A template that loops over content parts must receive the parts, not a string."""
+    counter = make_counter(monkeypatch, tmp_path, BLOCK_TEMPLATE)
+    assert counter.count_messages(AS_BLOCKS) == 5
+    assert counter.count_message(AS_BLOCKS[0]) == 5
