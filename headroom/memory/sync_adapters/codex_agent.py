@@ -98,7 +98,8 @@ class CodexAdapter(AgentMemoryAdapter):
 
         added = 0
         for mem in memories:
-            fact = mem["content"].split("\n")[0].strip()  # First line only
+            # First non-blank line only; a leading blank line is not the fact.
+            fact = mem["content"].strip().split("\n")[0].strip()
             if fact and fact not in seen:
                 seen.add(fact)
                 facts.append(fact)
