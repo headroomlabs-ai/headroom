@@ -176,3 +176,26 @@ def test_text_of_exactly_max_chars_is_admitted() -> None:
     cache = TokenCountCache(min_chars=1, max_chars=10)
     cache.put("x" * 10, 5)
     assert cache.get("x" * 10) == 5
+
+
+def test_short_counts_scoped_bounded_and_isolated():
+    from headroom.tokenizers.base import hook_token_counts
+
+    first, second = TokenCountCache(), TokenCountCache()
+    with hook_token_counts():
+        first.put("role", 1)
+        second.put("role", 2)
+        with hook_token_counts():
+            assert first.get("role") is None
+            first.put("role", 3)
+        assert first.get("role") == 1
+        assert second.get("role") == 2
+        for i in range(2000):
+            first.put(str(i), i)
+        assert first.get("1999") is None
+        assert first.get("0") == 0
+        first.clear()
+        assert first.get("role") is None
+        first.put("end", 4)
+    assert first.get("end") is None
+    assert not first._counts
