@@ -5602,6 +5602,55 @@ class OpenAIHandlerMixin:
                             content=backend_response.body,
                         )
 
+                    # Continuation closure shared by CCR retrieval and the
+                    # response turn hooks below — delegates transport to the
+                    # backend abstraction. We strip encoding headers for
+                    # safety even though the backend owns transport (mirrors
+                    # the Anthropic block). ``tls`` is explicit on the CCR
+                    # path; a hook re-drive passes only messages, so fall
+                    # back to the request context's tools, which the hook
+                    # may have grown while resolving its call.
+                    async def api_call_fn(
+                        msgs: list[dict[str, Any]],
+                        tls: list[dict[str, Any]] | None = None,
+                    ) -> dict[str, Any]:
+                        continuation_body = {**body, "messages": msgs}
+                        if tls is not None:
+                            continuation_body["tools"] = tls
+                        elif _th_ctx is not None and _th_ctx.tools is not None:
+                            continuation_body["tools"] = _th_ctx.tools
+
+                        continuation_headers = {
+                            k: v
+                            for k, v in headers.items()
+                            if k.lower()
+                            not in (
+                                "content-encoding",
+                                "transfer-encoding",
+                                "accept-encoding",
+                                "content-length",
+                            )
+                        }
+
+                        assert request_backend is not None
+                        logger.info(
+                            f"[{request_id}] Issuing continuation via "
+                            f"{request_backend.name} backend "
+                            f"({len(msgs)} messages)"
+                        )
+                        cont_resp = await request_backend.send_openai_message(
+                            continuation_body, continuation_headers
+                        )
+                        if cont_resp.error or not 200 <= cont_resp.status_code < 300:
+                            # Never hand an error body back as the turn's
+                            # response: CCR keeps the response it had and a
+                            # failing hook is skipped, so the original
+                            # successful response survives either way.
+                            raise RuntimeError(
+                                f"continuation returned non-success status {cont_resp.status_code}"
+                            )
+                        return cont_resp.body
+
                     # CCR Response Handling: intercept headroom_retrieve
                     # tool calls server-side so a Bedrock/LiteLLM
                     # OpenAI-shape response doesn't propagate a tool_call
@@ -5628,41 +5677,6 @@ class OpenAIHandlerMixin:
                             f"on backend path, handling via {request_backend.name}"
                         )
 
-                        # Continuation closure — delegates transport to
-                        # the backend abstraction. We strip encoding
-                        # headers for safety even though the backend
-                        # owns transport (mirrors the Anthropic block).
-                        async def api_call_fn(
-                            msgs: list[dict[str, Any]],
-                            tls: list[dict[str, Any]] | None,
-                        ) -> dict[str, Any]:
-                            continuation_body = {**body, "messages": msgs}
-                            if tls is not None:
-                                continuation_body["tools"] = tls
-
-                            continuation_headers = {
-                                k: v
-                                for k, v in headers.items()
-                                if k.lower()
-                                not in (
-                                    "content-encoding",
-                                    "transfer-encoding",
-                                    "accept-encoding",
-                                    "content-length",
-                                )
-                            }
-
-                            assert request_backend is not None
-                            logger.info(
-                                f"[{request_id}] CCR: Issuing continuation via "
-                                f"{request_backend.name} backend "
-                                f"({len(msgs)} messages)"
-                            )
-                            cont_resp = await request_backend.send_openai_message(
-                                continuation_body, continuation_headers
-                            )
-                            return cont_resp.body
-
                         try:
                             final_resp_json = await self.ccr_response_handler.handle_response(
                                 backend_response.body,
@@ -5670,34 +5684,6 @@ class OpenAIHandlerMixin:
                                 tools,
                                 api_call_fn,
                                 provider="openai",
-                            )
-                            # Turn hooks (opt-in extensions) may inspect the turn
-                            # or re-drive the model before we hand back the
-                            # response. Inert when no hook is registered.
-                            #
-                            # Known gap: unlike the two HTTP paths, a re-drive
-                            # here is NOT folded into this request's token
-                            # accounting — `api_call_fn` goes through the custom
-                            # backend, whose usage is recorded elsewhere. Wire a
-                            # TurnHookUsage through `send_openai_message` before
-                            # relying on cost numbers from a backend deployment
-                            # that runs re-driving hooks.
-                            from headroom.proxy.turn_hooks import (
-                                TurnContext,
-                                run_response_hooks,
-                            )
-
-                            final_resp_json = await run_response_hooks(
-                                TurnContext(
-                                    provider="openai",
-                                    model=str(model),
-                                    messages=optimized_messages,
-                                    tools=tools,
-                                    config=self.config,
-                                    conversation=_th_conversation,
-                                ),
-                                final_resp_json,
-                                api_call_fn,
                             )
                             backend_response.body = final_resp_json
                             logger.info(
@@ -5715,6 +5701,36 @@ class OpenAIHandlerMixin:
                             # No silent fallback — fail loud per
                             # feedback_no_silent_fallbacks.md.
                             raise
+
+                    # Buffered response hooks run for every successful turn,
+                    # not only the CCR branch above: the request hooks have
+                    # already run on this path, so gating the response half
+                    # on a retrieval call strands a hook's synthetic tool
+                    # call (search_tools/call_tool) at the client. Reuse the
+                    # request context so observers close the exact turn they
+                    # opened. Runs once, after CCR resolution, so a turn
+                    # that hit both is not hooked twice.
+                    #
+                    # Known gap: unlike the two HTTP paths, a re-drive here
+                    # is NOT folded into this request's token accounting —
+                    # `api_call_fn` goes through the custom backend, whose
+                    # usage is recorded elsewhere. Wire a TurnHookUsage
+                    # through `send_openai_message` before relying on cost
+                    # numbers from a backend deployment that runs re-driving
+                    # hooks.
+                    if (
+                        _th_ctx is not None
+                        and isinstance(backend_response.body, dict)
+                        and backend_response.body
+                        and backend_response.status_code == 200
+                    ):
+                        from headroom.proxy.turn_hooks import run_response_hooks
+
+                        backend_response.body = await run_response_hooks(
+                            _th_ctx,
+                            backend_response.body,
+                            api_call_fn,
+                        )
 
                     # Inline marker resolution runs OUTSIDE the tool-call
                     # gate above: the callers this flag exists for (#2509,

@@ -338,6 +338,179 @@ def test_cost_recorded_once_not_twice_nonstreaming():
         assert calls["n"] == 1, f"cost recorded {calls['n']}x — double-count regression"
 
 
+def test_backend_path_runs_response_hooks_without_ccr():
+    """Custom-backend buffered path: response hooks run even when the reply
+    carries no CCR retrieval call, so a search_tools call is resolved by the
+    hook instead of reaching the client unanswered (#5318)."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    hook = _FakeRouterHook()
+    register_turn_hook(hook)
+
+    seen_bodies: list[dict] = []
+
+    async def fake_send(body, headers):
+        import copy
+
+        seen_bodies.append(copy.deepcopy(body))
+        payload = _search_call_response() if len(seen_bodies) == 1 else _final_response()
+        return BackendResponse(
+            body=payload,
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert len(seen_bodies) == 2
+    assert resp.json()["choices"][0]["message"]["content"] == "all done"
+    assert hook.on_request_calls == 1
+    assert hook.on_response_calls >= 1
+
+
+def test_backend_path_runs_response_hooks_once_after_ccr():
+    """A backend turn that hits CCR resolution is hooked exactly once, on the
+    CCR-resolved response — not inside the CCR branch and again outside it."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    hook = _FakeRouterHook()
+    register_turn_hook(hook)
+
+    seen_bodies: list[dict] = []
+
+    async def fake_send(body, headers):
+        import copy
+
+        seen_bodies.append(copy.deepcopy(body))
+        return BackendResponse(
+            body=_final_response(),
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            proxy = client.app.state.proxy
+            recording_handler = MagicMock()
+            recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
+            recording_handler.handle_response = AsyncMock(return_value=_search_call_response())
+            proxy.ccr_response_handler = recording_handler
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    recording_handler.handle_response.assert_awaited_once()
+    assert hook.on_response_calls == 1
+    # Initial backend call + the hook's re-drive resolving search_tools.
+    assert len(seen_bodies) == 2
+    assert resp.json()["choices"][0]["message"]["content"] == "all done"
+
+
+def test_backend_path_hook_redrive_failure_keeps_original_response():
+    """A failed hook re-drive (429 from the backend) must not replace the
+    successful response with the error body under a 200 status."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    hook = _FakeRouterHook()
+    register_turn_hook(hook)
+
+    calls = {"n": 0}
+
+    async def fake_send(body, headers):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return BackendResponse(
+                body=_search_call_response(),
+                status_code=200,
+                headers={"content-type": "application/json"},
+            )
+        return BackendResponse(
+            body={"error": {"message": "rate limited"}},
+            status_code=429,
+            headers={"content-type": "application/json"},
+            error="rate limited",
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert calls["n"] == 2
+    assert hook.on_response_calls == 1
+    # Original response survives; the 429 error body is not forwarded as 200.
+    message = resp.json()["choices"][0]["message"]
+    assert message["tool_calls"][0]["function"]["name"] == _SEARCH_TOOL
+
+
 def test_direct_path_noop_when_no_hook_registered():
     # No hook registered -> byte-identical passthrough, single upstream call.
     calls = {"n": 0}
