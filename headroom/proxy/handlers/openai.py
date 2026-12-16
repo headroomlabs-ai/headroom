@@ -12039,9 +12039,12 @@ class OpenAIHandlerMixin:
         # A timed-out session turn must not record state the caller never
         # received: the worker checks ``abandoned`` under ``commit_lock``
         # before it records, and the timeout handler sets it under the same
-        # lock, so a turn either recorded before its 503 or never records.
+        # lock. A turn that was already recording when its deadline passed
+        # (a slow shared-store publish) is answered with what it recorded,
+        # never a 503: ``committed`` holds its return value.
         abandoned = threading.Event()
         commit_lock = threading.Lock()
+        committed: list[Any] = []
         # Allocated before the executor so the extension stages it emits and
         # the turn's outcome share one id.
         compress_request_id: str | None = None
@@ -12608,12 +12611,15 @@ class OpenAIHandlerMixin:
                             shared.publish(
                                 self.session_tracker_store, _session_key, session_tracker
                             )
-                    info = {
-                        "id": session_id,
-                        "frozen_message_count": native_count(body, session_frozen),
-                        "cached_prefix_replayed": turn.replayed,
-                    }
-                    return result, final, raw_tokens_before, final_tokens_after, info
+                        info = {
+                            "id": session_id,
+                            "frozen_message_count": native_count(body, session_frozen),
+                            "cached_prefix_replayed": turn.replayed,
+                        }
+                        committed.append(
+                            (result, final, raw_tokens_before, final_tokens_after, info)
+                        )
+                    return committed[0]
                 finally:
                     try:
                         if shared is not None:
@@ -12626,16 +12632,40 @@ class OpenAIHandlerMixin:
             # the single event loop on a large payload, so even GET /health
             # stalled until it finished (#718). The executor also enforces a
             # timeout so a too-large body fails fast instead of hanging.
-            (
-                result,
-                final_messages,
-                tokens_before,
-                tokens_after,
-                session_info,
-            ) = await self._run_compression_in_executor(
-                _run_session_turn if session_id else _run_stateless,
-                timeout=COMPRESSION_TIMEOUT_SECONDS,
-            )
+            try:
+                (
+                    result,
+                    final_messages,
+                    tokens_before,
+                    tokens_after,
+                    session_info,
+                ) = await self._run_compression_in_executor(
+                    _run_session_turn if session_id else _run_stateless,
+                    timeout=COMPRESSION_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                if not session_id:
+                    raise
+
+                def _abandon_or_take() -> Any:
+                    # Waits out a commit in progress; then either the turn
+                    # recorded (answer with it) or it never will.
+                    with commit_lock:
+                        if committed:
+                            return committed[0]
+                        abandoned.set()
+                        return None
+
+                late = await asyncio.to_thread(_abandon_or_take)
+                if late is None:
+                    raise
+                logger.warning(
+                    "[compress:%s] session turn passed its %.0f s deadline while "
+                    "recording; answered with what it recorded",
+                    safe_id(session_id),
+                    COMPRESSION_TIMEOUT_SECONDS,
+                )
+                result, final_messages, tokens_before, tokens_after, session_info = late
 
             ccr_hashes = _response_ccr_hashes(final_messages, result.markers_inserted)
 

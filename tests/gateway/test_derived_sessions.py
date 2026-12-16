@@ -225,6 +225,41 @@ def test_a_timed_out_turn_answers_503_and_records_nothing(headroom_client, monke
     assert derived and all(not t.get_last_original_messages() for t in derived)
 
 
+def test_a_turn_that_times_out_while_publishing_answers_with_what_it_recorded(
+    monkeypatch, make_headroom_client
+) -> None:
+    """The deadline passed during the shared-store publish, after the turn had
+    recorded itself as the session's replay prefix. A 503 then would leave a
+    prefix the caller never received; the turn is answered with it instead."""
+    from headroom.cache.compression_store import reset_compression_store
+    from headroom.proxy.handlers import openai as openai_mod
+
+    pytest.importorskip("fakeredis")
+    share_one_redis(monkeypatch)
+    monkeypatch.setattr(openai_mod, "COMPRESSION_TIMEOUT_SECONDS", 0.8)
+    try:
+        replica = make_headroom_client()
+        shared = replica.app.state.proxy.shared_compress_sessions
+        original = shared.publish
+
+        def _slow_publish(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(1.5)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(shared, "publish", _slow_publish)
+        resp = _send(replica, _turn_one())
+        store = replica.app.state.proxy.session_tracker_store
+        recorded = [
+            t.get_last_forwarded_messages()
+            for k, t in store._trackers.items()
+            if k.startswith("compress\x00derived-")
+        ]
+    finally:
+        reset_compression_store()
+    data = _ok(resp)
+    assert recorded == [data["body"]["messages"]]
+
+
 def _turn_three() -> list[dict[str, Any]]:
     top = {"role": "user", "content": [{"type": "text", "text": "Top 3?", "cache_control": CC}]}
     sort = {"role": "user", "content": [{"type": "text", "text": "Sort."}]}
