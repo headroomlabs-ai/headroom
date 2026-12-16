@@ -916,9 +916,12 @@ const isPlainTextBlock = (b: any) => b.type === "text" && !(GEMINI_EXTRAS_KEY in
 // The `texts` entry for text parts sent as one joined string: the length of each, with the
 // fields a part had beside its text. `mixed` says the turn holds something else too (a
 // function call or response, a carried part) whose place among the text parts has to be
-// restorable. A turn that is nothing but plain text keeps no private key, as before.
+// restorable. A turn that is nothing but plain text keeps no private key, as before, unless
+// the string is empty: empty content on an OpenAI message also means "no text", so only the
+// record says that a part was there.
 function joinedTextRecord(texts: any[], mixed: boolean): Record<string, any> | undefined {
-  if (texts.every(isPlainTextBlock) && !(mixed && texts.length > 1)) return undefined;
+  const empty = texts.length === 1 && texts[0].text === "";
+  if (texts.every(isPlainTextBlock) && !(mixed && texts.length > 1) && !empty) return undefined;
   return {
     texts: texts.map((b) =>
       isPlainTextBlock(b) ? b.text.length : { length: b.text.length, part: geminiExtras(b).part },
@@ -1014,9 +1017,11 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
       ? visible
       : texts.length > 0 ? texts.map((b) => b.text).join("\n") : null;
     // Blocks that are all plain text only arise beside media the converter could not address;
-    // their count rides along so the reverse conversion does not take them for one text.
+    // their count rides along so the reverse conversion does not take them for one text, nor
+    // a single empty one for none.
+    const plainTexts = visible.length > 0 && visible.every(isPlainTextBlock);
     const record = asBlocks
-      ? (visible.length > 1 && visible.every(isPlainTextBlock) ? { texts: visible.map((b) => b.text.length) } : undefined)
+      ? (plainTexts && (visible.length > 1 || visible[0].text === "") ? { texts: visible.map((b) => b.text.length) } : undefined)
       : joinedTextRecord(texts, asides.length > 0 || carried.length > 0);
 
     // The parts the converter does not translate, for the bag of the turn's first message.
@@ -1070,8 +1075,11 @@ export function geminiToOpenAI(messages: any[]): OpenAIMessage[] {
         }
         // A response's attachments (`parts`: a tool's image or file output) go to the carrier.
         const attachments: any[] = Array.isArray(call.parts) ? call.parts : [];
+        // Media is sent as media, to be priced as such. Anything else is carried as it is:
+        // a carrier holds no text for the proxy to rewrite.
         for (const part of attachments) {
-          extra.push(geminiPartToBlock(part));
+          const block = geminiPartToBlock(part);
+          extra.push(block.type === "image_url" ? block : { type: "gemini_part", part });
           destinations.push({ response: k });
         }
         own.push(withGeminiExtras({
@@ -1208,7 +1216,8 @@ export function openAIToGemini(messages: OpenAIMessage[]): any[] {
       const positioned = msg.tool_calls?.some((tc) => geminiExtras(tc).position !== undefined) ?? false;
       const { texts } = geminiExtras(msg);
       if (typeof msg.content === "string") {
-        if (msg.content) turn.content.push(...splitJoinedText(msg.content, texts));
+        // Empty content is no text part, unless the record says an empty part was sent.
+        if (msg.content || Array.isArray(texts)) turn.content.push(...splitJoinedText(msg.content, texts));
       } else if (Array.isArray(msg.content)) {
         const blocks = msg.content.filter(isGeminiBlock);
         if (positioned || Array.isArray(texts) || blocks.some((p) => p.type === "gemini_part" || GEMINI_EXTRAS_KEY in p)) {

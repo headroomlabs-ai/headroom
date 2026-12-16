@@ -690,6 +690,39 @@ def _malformed_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
     return ids
 
 
+def _attachment_carriers_after(messages: list[dict[str, Any]]) -> list[int]:
+    """For each message, the number of attachment carriers that come after it.
+
+    A client that cannot put a tool result's media into the result itself sends it
+    in a carrier: a tool message that answers no call of the conversation and holds
+    content blocks, none of them text. It is there to be priced. It is not a turn of
+    the conversation, so it takes no place when a position is counted from the end.
+    """
+    call_ids = {
+        tc.get("id")
+        for msg in messages
+        if isinstance(msg, dict) and msg.get("role") == "assistant"
+        for tc in msg.get("tool_calls") or []
+        if isinstance(tc, dict)
+    }
+    after = [0] * len(messages)
+    carriers = 0
+    for i in range(len(messages) - 1, -1, -1):
+        after[i] = carriers
+        msg = messages[i]
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if (
+            isinstance(content, list)
+            and content
+            and msg.get("tool_call_id") not in call_ids
+            and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
+        ):
+            carriers += 1
+    return after
+
+
 def _tool_call_args_text(raw: Any) -> str:
     """Compact, query-usable text from a tool call's args.
 
@@ -7138,6 +7171,9 @@ class ContentRouter(Transform):
 
         # --- Adaptive parameters based on context pressure ---
         num_messages = len(messages)
+        # A position counted from the end is counted in turns of the conversation: an
+        # attachment carrier takes no place (see _attachment_carriers_after).
+        carriers_after = _attachment_carriers_after(messages)
         # The opening prompt: every user message before the first assistant
         # turn. See `protect_prompt_text` in _process_content_blocks.
         first_assistant_index = next(
@@ -7380,7 +7416,7 @@ class ContentRouter(Transform):
                 route_counts["hook_protected"] = route_counts.get("hook_protected", 0) + 1
                 continue
 
-            messages_from_end = num_messages - i
+            messages_from_end = num_messages - i - carriers_after[i]
             # The caller's own words stay verbatim on a replaying path even
             # when user messages are compressible for their tool observations:
             # the opening prompt (a task statement with test ids and paths)
@@ -7665,7 +7701,6 @@ class ContentRouter(Transform):
             is_code = detection.content_type == ContentType.SOURCE_CODE
 
             # Protection 2: Don't compress recent CODE
-            messages_from_end = num_messages - i
             if protect_recent > 0 and messages_from_end <= protect_recent and is_code:
                 result_slots[i] = message
                 transforms_applied.append("router:protected:recent_code")

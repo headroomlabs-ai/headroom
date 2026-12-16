@@ -2290,8 +2290,11 @@ describe("Gemini round trip returns generated conversations as sent", () => {
   const pick = <T,>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)];
   let serial = 0;
   const signed = (part: any) => (chance(0.25) ? { ...part, thoughtSignature: `sig-${serial++}` } : part);
-  const text = () => signed(chance(0.15) ? { text: pick(["Chart", "CPU utilization", "ok"]), thought: true } : { text: pick(["Chart", "CPU utilization", "ok"]) });
+  const words = ["Chart", "CPU utilization", "ok", ""];
+  const text = () => signed(chance(0.15) ? { text: pick(words), thought: true } : { text: pick(words) });
   const media = () => {
+    // Media without its data cannot be addressed by an image_url; it is carried as it is.
+    if (chance(0.1)) return { inlineData: { mimeType: "image/png" } };
     const part: any = chance(0.5)
       ? { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }
       : { fileData: { mimeType: pick(["image/png", "video/mp4"]), fileUri: `https://example.com/f${serial++}` } };
@@ -2461,6 +2464,15 @@ describe("Gemini functionResponse attachments travel where the proxy can price t
     });
   });
 
+  it("carries an attachment that is not media as it is, never as text the proxy could rewrite", () => {
+    // The proxy compresses the text blocks of a tool message. A carrier holds none: it is
+    // there to be priced and takes no part in what the proxy decides.
+    const captioned = turn({ response: { ok: true }, parts: [{ text: "caption ".repeat(400) }, png] });
+    const openai = geminiToOpenAI(captioned);
+    expect((openai[1].content as any[]).map((b) => b.type)).toEqual(["gemini_part", "image_url"]);
+    expect(openAIToGemini(JSON.parse(JSON.stringify(openai)))).toEqual(captioned);
+  });
+
   it("keeps an attachment of a kind it cannot translate, and an empty attachment list", () => {
     const odd = turn({ response: { ok: true }, parts: [png, { futurePart: { uri: "x" } }, { inlineData: { mimeType: "image/png" } }] });
     expect(openAIToGemini(JSON.parse(JSON.stringify(geminiToOpenAI(odd))))).toEqual(odd);
@@ -2613,6 +2625,42 @@ describe("Gemini turns reach the proxy in the shape it has always seen", () => {
       },
       { role: "tool", content: '{"ok":true}', tool_call_id: "gemini_render" },
     ]);
+  });
+
+  it("returns an empty text part that has other fields", () => {
+    // The joined string is empty, and an OpenAI message with empty content has no text. Only
+    // the recorded length says a part was there.
+    const contents = [{ role: "model", parts: [{ text: "", partMetadata: { id: 1 } }] }];
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    expect(openai).toEqual([
+      { role: "assistant", content: "", _headroomGemini: { texts: [{ length: 0, part: { partMetadata: { id: 1 } } }] } },
+    ]);
+    expect(openAIToGemini(openai)).toEqual(contents);
+  });
+
+  it("returns an empty text part on its own and beside a call or a part of another kind", () => {
+    for (const others of [[], [{ functionCall: { name: "f", args: {} } }], [{ executableCode: { language: "PYTHON", code: "1" } }]]) {
+      const contents = [{ role: "model", parts: [{ text: "" }, ...others] }];
+      const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+      expect(openai[0].content).toBe("");
+      expect(openAIToGemini(openai), JSON.stringify(contents)).toEqual(contents);
+    }
+  });
+
+  it("returns an empty text part beside media the converter cannot address", () => {
+    // Such a turn goes out as a block list holding the one empty text block.
+    const contents = [{ role: "model", parts: [{ inlineData: { mimeType: "image/png" } }, { text: "" }] }];
+    const openai = JSON.parse(JSON.stringify(geminiToOpenAI(contents)));
+    expect(openai[0].content).toEqual([{ type: "text", text: "" }]);
+    expect(openAIToGemini(openai)).toEqual(contents);
+  });
+
+  it("still adds no text part for an assistant message whose empty content is not from a Gemini turn", () => {
+    // Guard: an OpenAI assistant message that only calls a tool often has content "".
+    const back = openAIToGemini([
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] },
+    ]);
+    expect(back).toEqual([{ role: "model", parts: [{ functionCall: { name: "f", args: {} } }] }]);
   });
 
   it("returns a joined text as one part when the proxy rewrote it", () => {

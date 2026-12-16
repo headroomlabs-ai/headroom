@@ -402,6 +402,36 @@ describe("compress() restates positional config in proxy messages", () => {
     });
   });
 
+  it("does not count an attachment carrier in the restated protectRecent", async () => {
+    // The last four turns are the source response, the render call, the render response and
+    // the reply. With a PNG on the render response they are five proxy messages, one of them
+    // the carrier. The proxy counts its recent window in turns of the conversation, where a
+    // carrier takes no place, so the count sent is four either way.
+    const turns = (answer: any) => [
+      { role: "user", parts: [{ text: "Chart the handler latency." }] },
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: "fetch_source", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_1", name: "fetch_source", response: { source: "def f(): pass" } } }] },
+      { role: "model", parts: [{ functionCall: { id: "call_2", name: "render_chart", args: {} } }] },
+      { role: "user", parts: [{ functionResponse: { id: "call_2", name: "render_chart", response: { ok: true }, ...answer } }] },
+      { role: "model", parts: [{ text: "Here is the chart." }] },
+    ];
+    const sent = async (conversation: any[]) => {
+      const { client, calls } = capturingClient();
+      await compress(conversation, { format: "gemini", client, config: { protectRecent: 4 } });
+      const { messages, config } = calls[0];
+      const source = messages.findIndex((m) => m.role === "tool" && m.tool_call_id === "call_1");
+      const carriers = messages.slice(source).filter((m: any) => m._headroomGemini?.carrier).length;
+      return { protectRecent: config.protectRecent, sourceFromEnd: messages.length - source, carriers };
+    };
+
+    expect(await sent(turns({}))).toEqual({ protectRecent: 4, sourceFromEnd: 4, carriers: 0 });
+    expect(await sent(turns({ parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }))).toEqual({
+      protectRecent: 4,
+      sourceFromEnd: 5,
+      carriers: 1,
+    });
+  });
+
   it("restates protectRecent as the proxy messages of the last turns", async () => {
     const { client, calls } = capturingClient();
     // The last two turns (model call B, then its response and a note) are three proxy messages.

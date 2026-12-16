@@ -12,6 +12,9 @@ two shapes exactly as they were, and these tests pin the router side of that:
   attachments (``functionResponse.parts``, a tool's image output) travel in a carrier, a
   tool message of content blocks sent just ahead of it under an id no tool call has.
 
+A carrier is there to be priced. It is not a turn of the conversation, so the router
+gives it no place when it counts a position from the end.
+
 The messages built here are the ones the SDK sends for the conversation each test names.
 """
 
@@ -24,7 +27,9 @@ from typing import Any
 
 import pytest
 
+import headroom.transforms.content_router as content_router_module
 from headroom.tokenizers.base import BaseTokenizer
+from headroom.transforms.content_detector import ContentType, DetectionResult
 from headroom.transforms.content_router import (
     CompressionStrategy,
     ContentRouter,
@@ -62,6 +67,22 @@ def _stub_router(monkeypatch: pytest.MonkeyPatch) -> ContentRouter:
     return router
 
 
+def _pin_source_code(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    """Classify ``source`` as source code whichever detector backend is in use.
+
+    The recent-code guard acts on that classification, and the backends disagree on a
+    JSON-escaped string that is one line. These tests are about the guard.
+    """
+    detect = content_router_module._detect_content
+
+    def pinned(content: str) -> DetectionResult:
+        if content == source:
+            return DetectionResult(ContentType.SOURCE_CODE, 1.0, {"language": "python"})
+        return detect(content)
+
+    monkeypatch.setattr(content_router_module, "_detect_content", pinned)
+
+
 def _report() -> str:
     """A long JSON tool output, serialized as ``JSON.stringify`` does."""
     rows = [
@@ -89,51 +110,79 @@ def _source() -> str:
     return json.dumps(code)
 
 
-def _tool_turn(tool: str, body: str, *, attachment: bool) -> list[dict[str, Any]]:
-    """A question, a model call to ``tool``, and its functionResponse.
+def _call(call_id: str, tool: str) -> dict[str, Any]:
+    """A model turn that calls ``tool``."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": tool, "arguments": '{"path":"report.json"}'},
+                "_headroomGemini": {"call": {"id": call_id}},
+            }
+        ],
+    }
 
-    With ``attachment`` the functionResponse also has an inline PNG in ``parts``: the SDK
-    sends it as a carrier ahead of the response, which it then marks ``sameTurn``.
+
+def _response(
+    call_id: str, tool: str, body: str, *, attachment_turn: int | None = None
+) -> list[dict[str, Any]]:
+    """The user turn that answers ``call_id`` with a functionResponse.
+
+    With ``attachment_turn``, the turn's index in the Gemini conversation, the
+    functionResponse also has an inline PNG in ``parts``: the SDK sends it in a carrier
+    ahead of the response, which it then marks ``sameTurn``.
     """
     response: dict[str, Any] = {
         "role": "tool",
         "content": body,
-        "tool_call_id": "call_1",
-        "_headroomGemini": {"call": {"id": "call_1", "name": tool}},
+        "tool_call_id": call_id,
+        "_headroomGemini": {"call": {"id": call_id, "name": tool}},
     }
-    carrier: list[dict[str, Any]] = []
-    if attachment:
-        response["_headroomGemini"]["sameTurn"] = True
-        carrier = [
+    if attachment_turn is None:
+        return [response]
+    response["_headroomGemini"]["sameTurn"] = True
+    carrier = {
+        "role": "tool",
+        "content": [
             {
-                "role": "tool",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
-                        "_headroomGemini": {"media": {"displayName": "chart.png"}},
-                    }
-                ],
-                "tool_call_id": "gemini_carried_2",
-                "_headroomGemini": {"carrier": [{"response": 0}]},
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+                "_headroomGemini": {"media": {"displayName": "chart.png"}},
             }
-        ]
+        ],
+        "tool_call_id": f"gemini_carried_{attachment_turn}",
+        "_headroomGemini": {"carrier": [{"response": 0}]},
+    }
+    return [carrier, response]
+
+
+def _tool_turn(tool: str, body: str, *, attachment: bool) -> list[dict[str, Any]]:
+    """A question, a model call to ``tool``, and its functionResponse."""
     return [
         {"role": "user", "content": "Open the report."},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": tool, "arguments": '{"path":"report.json"}'},
-                    "_headroomGemini": {"call": {"id": "call_1"}},
-                }
-            ],
-        },
-        *carrier,
-        response,
+        _call("call_1", tool),
+        *_response("call_1", tool, body, attachment_turn=2 if attachment else None),
+    ]
+
+
+def _source_then_chart(*, attachment: bool) -> list[dict[str, Any]]:
+    """A fetch_source result, then a model call to render_chart, its response and a reply.
+
+    The source result is the fourth message from the end. With ``attachment`` the chart
+    response has a PNG, and its carrier sits between the source result and the end.
+    """
+    return [
+        {"role": "user", "content": "Chart the handler latency."},
+        _call("call_1", "fetch_source"),
+        *_response("call_1", "fetch_source", _source()),
+        _call("call_2", "render_chart"),
+        *_response(
+            "call_2", "render_chart", '{"ok":true}', attachment_turn=4 if attachment else None
+        ),
+        {"role": "assistant", "content": "Here is the chart."},
     ]
 
 
@@ -216,6 +265,7 @@ def test_recent_code_guard_covers_a_response_at_the_edge_of_its_window(
     ]
     assert len(later) == ContentRouterConfig().protect_recent_code - 1
     messages = [*_tool_turn("fetch_source", _source(), attachment=attachment), *later]
+    _pin_source_code(monkeypatch, _source())
 
     result = _stub_router(monkeypatch).apply(copy.deepcopy(messages), _get_tokenizer())
 
@@ -234,10 +284,58 @@ def test_recent_code_guard_ends_one_message_past_its_window(
         {"role": "user", "content": "And then?"},
     ]
     turn = _tool_turn("fetch_source", _source(), attachment=True)
+    _pin_source_code(monkeypatch, _source())
 
     result = _stub_router(monkeypatch).apply(copy.deepcopy([*turn, *later]), _get_tokenizer())
 
     assert result.messages[len(turn) - 1]["content"] == _STUB
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
+def test_default_recent_window_reaches_an_earlier_result_past_a_carrier(
+    monkeypatch: pytest.MonkeyPatch, attachment: bool
+) -> None:
+    """A later turn's attachment does not push an earlier result out of the window."""
+    messages = _source_then_chart(attachment=attachment)
+    _pin_source_code(monkeypatch, _source())
+
+    result = _stub_router(monkeypatch).apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages == messages
+    assert "router:protected:recent_code" in result.transforms_applied
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
+def test_default_recent_window_is_no_wider_for_a_carrier(
+    monkeypatch: pytest.MonkeyPatch, attachment: bool
+) -> None:
+    """The control for the test above: a fifth message from the end is rewritten either way."""
+    messages = [*_source_then_chart(attachment=attachment), {"role": "user", "content": "Thanks."}]
+    _pin_source_code(monkeypatch, _source())
+
+    result = _stub_router(monkeypatch).apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages[2]["content"] == _STUB
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
+def test_stated_recent_window_is_counted_the_same_way(
+    monkeypatch: pytest.MonkeyPatch, attachment: bool
+) -> None:
+    """A window the caller states does not count the carrier either.
+
+    ``protectRecent: 4`` over the last four Gemini turns reaches the SDK's proxy as
+    ``protect_recent: 4`` with and without the PNG.
+    """
+    messages = _source_then_chart(attachment=attachment)
+    _pin_source_code(monkeypatch, _source())
+    router = _stub_router(monkeypatch)
+
+    kept = router.apply(copy.deepcopy(messages), _get_tokenizer(), protect_recent=4)
+    lost = router.apply(copy.deepcopy(messages), _get_tokenizer(), protect_recent=3)
+
+    assert kept.messages == messages
+    assert lost.messages[2]["content"] == _STUB
 
 
 class _CharCounter(BaseTokenizer):
