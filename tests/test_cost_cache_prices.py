@@ -371,6 +371,207 @@ class _Capture(logging.Handler):
         self.records.append(record)
 
 
+_WARM = {"cache_read_tokens": 150_000, "uncached_tokens": 500}
+
+
+def _record_tool_savings(model: str, provider: str | None, usage: dict) -> CostTracker:
+    tracker = CostTracker()
+    tracker.record_tokens(
+        model,
+        tokens_saved=0,
+        tokens_sent=sum(usage.values()),
+        tool_schema_saved=100_000,
+        provider=provider,
+        **usage,
+    )
+    return tracker
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [
+        # A model newer than the price table, placed by its name.
+        ("claude-not-yet-in-catalog-9", None),
+        # An opaque gateway alias, placed only by the request's provider.
+        ("production-chat", "anthropic"),
+        # An alias that happens to share the overflow bucket's name.
+        ("other", "anthropic"),
+    ],
+)
+def test_session_summary_prices_tool_savings_as_the_savings_tracker_does(
+    monkeypatch: pytest.MonkeyPatch, model: str, provider: str | None
+) -> None:
+    """The session summary values deferred tool tokens as telemetry and the ledger do.
+
+    It used to price them separately: $0 for a model missing from the price
+    table, the flat fallback for an alias known only by its provider, and
+    nothing for a model literally named ``other``.
+    """
+    from headroom.pricing.counterfactual import BASIS_FALLBACK_PROVIDER_RATIO
+    from headroom.proxy.savings_tracker import estimate_request_savings_usd
+
+    _patch_litellm(monkeypatch, {})
+    stats = _record_tool_savings(model, provider, _WARM).stats()
+    telemetry = estimate_request_savings_usd(
+        model,
+        tool_schema_tokens_saved=100_000,
+        cache_read_tokens=_WARM["cache_read_tokens"],
+        uncached_input_tokens=_WARM["uncached_tokens"],
+        provider=provider,
+    )
+
+    # 100K cached-prefix tokens at the $3/M fallback and Claude's 0.1x read ratio.
+    assert stats["tool_savings_usd"] == pytest.approx(0.03)
+    assert stats["tool_savings_usd"] == pytest.approx(telemetry["tool_schema"])
+    assert stats["tool_savings_basis"] == BASIS_FALLBACK_PROVIDER_RATIO
+
+
+def test_tool_savings_without_a_cache_breakdown_are_labelled_no_mix(monkeypatch):
+    """A catalogued request with no cache breakdown is priced at list, and says so."""
+    from headroom.pricing.counterfactual import BASIS_NO_MIX
+
+    _patch_litellm(monkeypatch, {"m": {"input_cost_per_token": 1e-6}})
+    stats = _record_tool_savings("m", None, {"uncached_tokens": 0}).stats()
+
+    assert stats["tool_savings_usd"] == pytest.approx(0.1)
+    assert stats["tool_savings_basis"] == BASIS_NO_MIX
+
+
+def test_session_card_shows_no_savings_rate_when_spend_misses_priced_savings(monkeypatch):
+    """Savings estimated for traffic whose spend is unpriced must not read as 100%."""
+    from types import SimpleNamespace
+
+    from headroom.proxy.cost import build_session_summary
+
+    _patch_litellm(monkeypatch, {})
+    tracker = _record_tool_savings("claude-not-yet-in-catalog-9", None, _WARM)
+    proxy = SimpleNamespace(
+        config=SimpleNamespace(mode="token"),
+        logger=SimpleNamespace(_logs=[]),
+        cost_tracker=tracker,
+    )
+    metrics = SimpleNamespace(requests_by_model={}, tokens_saved_total=0)
+
+    cost = build_session_summary(proxy, metrics, {}, total_tokens_before=0)["cost"]
+
+    assert cost["total_saved_usd"] == pytest.approx(0.03)
+    assert cost["with_headroom_usd"] == 0.0
+    assert cost["savings_pct"] == 0.0
+    assert cost["savings_pct_available"] is False
+
+
+def _session_cost(tracker: CostTracker) -> dict:
+    from headroom.proxy.cost import build_session_summary
+
+    proxy = SimpleNamespace(
+        config=SimpleNamespace(mode="token"),
+        logger=SimpleNamespace(_logs=[]),
+        cost_tracker=tracker,
+    )
+    metrics = SimpleNamespace(requests_by_model={}, tokens_saved_total=0)
+    return build_session_summary(proxy, metrics, {}, total_tokens_before=0)["cost"]
+
+
+def test_unavailable_savings_rate_is_told_apart_from_a_measured_zero(monkeypatch):
+    """An unpriced session says it has no rate; a priced one that saved nothing says 0%.
+
+    Both carry ``savings_pct`` 0.0, so the dashboard and the MCP summary used to
+    show the same measured-looking "0.0%" for each.
+    """
+    from headroom.ccr.mcp_server import _format_session_summary
+
+    _patch_litellm(
+        monkeypatch,
+        {
+            "m": {
+                "input_cost_per_token": 3e-6,
+                "cache_read_input_token_cost": 3e-7,
+                "litellm_provider": "anthropic",
+            }
+        },
+    )
+    unpriced = _session_cost(_record_tool_savings("claude-not-yet-in-catalog-9", None, _WARM))
+    measured_zero = CostTracker()
+    measured_zero.record_tokens("m", tokens_saved=0, tokens_sent=150_500, **_WARM)
+    zero = _session_cost(measured_zero)
+
+    assert unpriced["savings_pct"] == zero["savings_pct"] == 0.0
+    assert unpriced["savings_pct_available"] is False
+    assert zero["savings_pct_available"] is True
+    assert "rate unavailable" in _format_session_summary({"cost": unpriced}, {})
+    assert "(0.0%)" not in _format_session_summary({"cost": unpriced}, {})
+    assert "(0.0%)" in _format_session_summary({"cost": zero}, {})
+
+
+def test_session_telemetry_and_ledger_tier_deferred_tools_on_the_billed_count(
+    monkeypatch, tmp_path
+):
+    """Billed input under the long-context cutoff, local count over it.
+
+    The session summary tiered deferred tools on the local count and reported
+    $0.06 at the long-context read rate, while the ledger, which re-prices from
+    the stored cache mix, reported $0.03 for the same turn. All three surfaces
+    now share one rule: the tier the provider billed.
+    """
+    import json
+
+    from headroom import savings_ledger
+    from headroom.pricing.counterfactual import long_context_threshold
+    from headroom.proxy.savings_tracker import estimate_request_savings_usd
+
+    _patch_litellm(
+        monkeypatch,
+        {
+            "m": {
+                "input_cost_per_token": 3e-6,
+                "input_cost_per_token_above_200k_tokens": 6e-6,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+                "litellm_provider": "anthropic",
+            }
+        },
+    )
+    long_context_threshold.cache_clear()
+    tracker = CostTracker()
+    tracker.record_tokens(
+        "m",
+        tokens_saved=0,
+        tokens_sent=150_500,
+        provider_reported=True,
+        tool_schema_saved=100_000,
+        local_tokens=201_000,
+        **_WARM,
+    )
+    stats = tracker.stats()
+    telemetry = estimate_request_savings_usd(
+        "m",
+        tool_schema_tokens_saved=100_000,
+        cache_read_tokens=_WARM["cache_read_tokens"],
+        uncached_input_tokens=_WARM["uncached_tokens"],
+        local_input_tokens=201_000,
+    )
+    ledger_path = tmp_path / "savings.jsonl"
+    assert savings_ledger.record_savings_event(
+        tokens_before=201_000 + 100_000,
+        tokens_after=201_000,
+        model="m",
+        saved_compression=0,
+        saved_tool_schema=100_000,
+        cache_read_tokens=_WARM["cache_read_tokens"],
+        uncached_input_tokens=_WARM["uncached_tokens"],
+        path=ledger_path,
+    )
+    ledger_usd = json.loads(ledger_path.read_text().splitlines()[-1])["cost_effective_usd"]
+    long_context_threshold.cache_clear()
+
+    # 100K cached-prefix tokens at the $0.30/M base read rate the provider billed.
+    assert ledger_usd == pytest.approx(0.03)
+    assert stats["tool_savings_usd"] == pytest.approx(ledger_usd)
+    assert telemetry["tool_schema"] == pytest.approx(ledger_usd)
+    # Spend stays on the billed count, which the provider billed at base rates.
+    assert stats["cost_with_headroom_usd"] == pytest.approx(150_000 * 3e-7 + 500 * 3e-6)
+
+
 def test_cache_rate_failure_warns_once_per_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """A raising rate resolver used to read as 'unpriced' ($0) with no trace."""
     from headroom.proxy import cost
@@ -436,3 +637,55 @@ def test_pricing_error_never_logs_its_text_at_any_level(monkeypatch: pytest.Monk
     rendered = [formatter.format(r) for r in capture.records if r.levelno >= logging.DEBUG]
     assert any("Failed to get pricing for model 'gpt-4o'" in line for line in rendered)
     assert all("sk-canary" not in line for line in rendered), rendered
+
+
+def test_avoided_long_context_premium_follows_the_billed_count(monkeypatch):
+    """Billed and local forwarded counts straddle the cutoff.
+
+    The provider billed 198,000 tokens at the base card; with the 5,000 removed
+    tokens it would have billed 203,000 at the long card. Headroom's own count
+    (201,000) is already over the cutoff, and it used to rule the crossing out,
+    dropping the avoided premium on the forwarded input from both the session
+    summary and telemetry.
+    """
+    from headroom.pricing.counterfactual import long_context_threshold
+    from headroom.proxy.savings_tracker import estimate_request_savings_usd
+
+    _patch_litellm(
+        monkeypatch,
+        {
+            "m": {
+                "input_cost_per_token": 3e-6,
+                "input_cost_per_token_above_200k_tokens": 6e-6,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_read_input_token_cost_above_200k_tokens": 6e-7,
+                "litellm_provider": "anthropic",
+            }
+        },
+    )
+    long_context_threshold.cache_clear()
+    tracker = CostTracker()
+    tracker.record_tokens(
+        "m",
+        tokens_saved=5_000,
+        tokens_sent=198_000,
+        provider_reported=True,
+        uncached_tokens=198_000,
+        local_tokens=201_000,
+    )
+    stats = tracker.stats()
+    telemetry = estimate_request_savings_usd(
+        "m",
+        compression_tokens_saved=5_000,
+        uncached_input_tokens=198_000,
+        local_input_tokens=201_000,
+    )
+    long_context_threshold.cache_clear()
+
+    # 5,000 removed at the long card, plus the long card's premium avoided on
+    # the 198,000 forwarded tokens.
+    expected = 5_000 * 6e-6 + 198_000 * (6e-6 - 3e-6)
+    assert stats["cache_aware_savings_usd"] == pytest.approx(expected)
+    assert telemetry["compression"] == pytest.approx(expected)
+    # Spend stays at the base card the provider billed.
+    assert stats["cost_with_headroom_usd"] == pytest.approx(198_000 * 3e-6)
