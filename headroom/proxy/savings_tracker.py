@@ -1741,6 +1741,16 @@ class SavingsTracker:
             result[model] = view
         return result
 
+    def lifetime_totals(self) -> dict[str, Any]:
+        """The persisted lifetime counters alone, without history or projects."""
+        with self._lock:
+            return dict(self._state["lifetime"])
+
+    @property
+    def persisted(self) -> bool:
+        """Whether the totals survive a restart (False in stateless mode)."""
+        return not self._stateless
+
     def lifetime_response(self) -> dict[str, Any]:
         """Return the durable aggregate used only by ``/stats-lifetime``."""
 

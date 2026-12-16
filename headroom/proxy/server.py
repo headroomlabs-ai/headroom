@@ -6316,6 +6316,19 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 payload["persistence"] = {**persistence, "error": None}
         return payload
 
+    _savings_at_start = proxy.metrics.savings_tracker.lifetime_totals()
+
+    @app.get("/stats/savings")
+    async def stats_savings():
+        """Requests, input tokens before/after, tokens and estimated dollars
+        saved, since this process started and over the persisted lifetime."""
+        from headroom.proxy.savings_summary import savings_summary
+
+        tracker = proxy.metrics.savings_tracker
+        return savings_summary(
+            tracker.lifetime_totals(), _savings_at_start, persisted=tracker.persisted
+        )
+
     @app.post(
         "/stats/reset",
         dependencies=[Depends(_require_loopback), Depends(_require_same_origin)],
