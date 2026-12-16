@@ -528,6 +528,30 @@ def get_tokenizer_name(model: str) -> str:
     return DEFAULT_TOKENIZER
 
 
+def _flatten_text_parts(message: dict[str, Any]) -> dict[str, Any]:
+    """``message`` with text-only content parts joined into one string.
+
+    Many chat templates interpolate ``message['content']`` as a string, so an
+    OpenAI-style list of text blocks would render as a serialized list (field
+    names and all) and over-count. Serving frontends (vLLM, Dynamo) join
+    text-only parts with newlines before rendering such templates; do the same.
+    Content with any non-text part is left as is.
+    """
+    content = message.get("content")
+    if (
+        isinstance(content, list)
+        and content
+        and all(
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            for part in content
+        )
+    ):
+        return {**message, "content": "\n".join(part["text"] for part in content)}
+    return message
+
+
 class HuggingFaceTokenizer(BaseTokenizer):
     """Token counter using HuggingFace tokenizers.
 
@@ -676,7 +700,7 @@ class HuggingFaceTokenizer(BaseTokenizer):
             # yi, falcon, starcoder. pyproject pins transformers>=5.5.0,<6.0,
             # so the affected version is the only installable one.
             formatted = self.tokenizer.apply_chat_template(
-                messages,
+                [_flatten_text_parts(m) for m in messages],
                 tokenize=True,
                 add_generation_prompt=add_generation_prompt,
                 return_dict=False,

@@ -196,3 +196,34 @@ def test_malformed_tokenizer_entries_warn_and_are_skipped(
         assert get_tokenizer("gpt-4o").count_text(TEXT) == baseline
         assert isinstance(get_tokenizer("prima/a"), EstimatingTokenCounter)
     assert any("Ignoring tokenizer settings" in r.getMessage() for r in caplog.records)
+
+
+def test_text_blocks_count_like_the_same_text_as_a_string(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A string-only chat template must not render a list of text blocks verbatim."""
+    model_dir = tmp_path / "served-model"
+    _write_tokenizer(model_dir / "tokenizer.json")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "unk_token": "[UNK]",
+                "chat_template": "{% for m in messages %}alpha {{ m['content'] }} bravo {% endfor %}",
+            }
+        )
+    )
+    _configure(monkeypatch, {"prima/served": str(model_dir)})
+    counter = get_tokenizer("prima/served")
+
+    as_string = [{"role": "user", "content": "charlie delta\ncharlie"}]
+    as_blocks = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "charlie delta"},
+                {"type": "text", "text": "charlie"},
+            ],
+        }
+    ]
+    assert counter.count_messages(as_blocks) == counter.count_messages(as_string) == 5
