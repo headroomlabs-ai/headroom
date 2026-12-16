@@ -369,6 +369,9 @@ def test_cleanup_lifespan_and_gateway_pin(tmp_path: Path, monkeypatch: pytest.Mo
     app = create_app(ProxyConfig(optimize=True, cache_enabled=False, rate_limit_enabled=False))
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as client:
         assert not old.exists()
+        bridge = TestClient(app, base_url="http://bridge", client=("172.18.0.1", 12345))
+        health = bridge.get("/health").json()
+        assert health["ccr_file_retrieval"] is True and "config" not in health
         task = app.state.ccr_cleanup_task
         assert not task.done()
         result = client.post(
@@ -455,11 +458,11 @@ def test_wrap_file_mode_avoids_hash_proxy(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("HEADROOM_PROXY_EXTENSIONS", "")
     monkeypatch.setattr(wrap, "_find_persistent_manifest", lambda port: None)
     monkeypatch.setattr(wrap, "_check_proxy", lambda port: True)
-    monkeypatch.setattr(wrap, "_query_proxy_config", lambda port: {})
+    monkeypatch.setattr(wrap, "_query_proxy_health", lambda port: {})
     monkeypatch.setattr(wrap, "_find_available_port", lambda port: port)
     monkeypatch.setattr(wrap, "_start_proxy", lambda *args, **kwargs: None)
     assert wrap._ensure_proxy_unlocked(8787, False, agent_type="codex") == (None, 8788)
     with pytest.raises(click.ClickException, match="file retrieval"):
         wrap._ensure_proxy_unlocked(8787, True)
-    monkeypatch.setattr(wrap, "_query_proxy_config", lambda port: {"ccr_file_retrieval": True})
+    monkeypatch.setattr(wrap, "_query_proxy_health", lambda port: {"ccr_file_retrieval": True})
     assert wrap._ensure_proxy_unlocked(8787, True) == (None, 8787)

@@ -37,7 +37,7 @@ directory is `ccr-files` under `HEADROOM_WORKSPACE_DIR` (normally
 Claude, Codex, Grok, and OpenCode wrappers skip Headroom retrieval MCP
 registration in this mode. Existing MCP registrations and unrelated integrations
 stay in place. A file-mode wrap starts a dedicated proxy if the requested port is occupied.
-With `--no-proxy`, the running proxy must report file retrieval in its health config.
+With `--no-proxy`, the running proxy must advertise `ccr_file_retrieval` in `/health`.
 File mode skips read maturation because that pass emits hash-only references.
 For `POST /v1/compress`, send `"config": {"mode": "ccr"}` to enable retrieval.
 The default endpoint mode stays marker-free.

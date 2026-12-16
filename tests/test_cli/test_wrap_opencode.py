@@ -2160,3 +2160,23 @@ def test_rewrap_without_the_extra_model_drops_the_stale_extra(
     models = json.loads(config_file.read_text(encoding="utf-8"))["provider"]["headroom"]["models"]
     assert "my-model" not in models
     assert set(models) == {"gpt-4o", "gpt-4.1"}
+
+
+def test_file_mode_temporary_port_is_launch_only(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
+        patch.object(wrap_mod, "_register_proxy_client"),
+        patch.object(wrap_mod, "_unregister_proxy_client"),
+        patch.object(wrap_mod, "inject_opencode_provider_config") as persist,
+        patch.object(wrap_mod, "_launch_tool") as launch,
+    ):
+        result = runner.invoke(main, ["wrap", "opencode", "--no-serena"])
+    assert result.exit_code == 0, result.output
+    assert "9010" in launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"]
+    persist.assert_not_called()

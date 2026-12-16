@@ -5350,7 +5350,7 @@ def _ensure_proxy_unlocked(
     # an older or differently configured proxy. Keep the shared proxy intact.
     file_mode = file_retrieval_requested()
     if file_mode and no_proxy:
-        if not (helpers._query_proxy_config(port) or {}).get("ccr_file_retrieval"):
+        if (helpers._query_proxy_health(port) or {}).get("ccr_file_retrieval") is not True:
             raise click.ClickException(
                 "--no-proxy requires a running file retrieval proxy when HEADROOM_CCR_RETRIEVAL=file"
             )
@@ -9394,10 +9394,12 @@ def opencode(
             session_token=_session_token,
         )
 
-        # Inject Headroom provider into OpenCode config so traffic routes through proxy.
-        inject_opencode_provider_config(
-            actual_port, extra_models, keep_user_entries=bool(openai_api_url)
-        )
+        # OPENCODE_CONFIG_CONTENT already points this launch at the temporary
+        # port. Leave the persistent provider pointing at the shared proxy.
+        if actual_port == port or not file_retrieval_requested():
+            inject_opencode_provider_config(
+                actual_port, extra_models, keep_user_entries=bool(openai_api_url)
+            )
         if memory:
             mem_dir = Path.cwd() / ".headroom"
             _inject_memory_mcp_config(

@@ -4396,6 +4396,10 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             # on `rust_core != "loaded"` (Finding #2).
             "rust_core": getattr(app.state, "rust_core_status", "missing"),
         }
+        # Bridge clients cannot see the loopback-only config. Advertise
+        # just this capability, never the volume paths or upstream settings.
+        if proxy.file_retrieval is not None:
+            payload["ccr_file_retrieval"] = True
         rust_core_error = getattr(app.state, "rust_core_error", None)
         if rust_core_error:
             payload["rust_core_error"] = rust_core_error
@@ -4432,7 +4436,6 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 "memory": config.memory_enabled,
                 "learn": config.traffic_learning_enabled,
                 "code_graph": config.code_graph_watcher,
-                "ccr_file_retrieval": proxy.file_retrieval is not None,
                 "anthropic_api_url": config.anthropic_api_url,
                 "openai_api_url": config.openai_api_url,
                 "gemini_api_url": config.gemini_api_url,
