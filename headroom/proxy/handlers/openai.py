@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -12288,7 +12289,22 @@ class OpenAIHandlerMixin:
                         tracker = shared.fetch(self.session_tracker_store, key, tracker) or tracker
                     return tracker.get_last_original_messages() if tracker is not None else None
 
-                session_id = _derived_session_fork(session_id, messages, _stored_history)
+                # The lookup reads the shared session store (Redis): off the
+                # event loop. Advisory, so a timeout keeps the derived id and
+                # the turn's own check under the session locks still applies.
+                try:
+                    session_id = await self._run_compression_in_executor(
+                        functools.partial(
+                            _derived_session_fork, session_id, messages, _stored_history
+                        ),
+                        timeout=COMPRESSION_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "[compress:%s] derived-session fork lookup timed out; "
+                        "using the derived id as is",
+                        safe_id(session_id),
+                    )
             if session_id:
                 # Namespaced with a NUL separator so sidecar sessions can
                 # never collide with proxy-path session ids: NUL cannot

@@ -324,6 +324,39 @@ def test_a_derived_session_on_two_replicas_takes_the_shared_lock(
     assert strip_cache_control(second["body"]["messages"][:3]) == sent_before
 
 
+def test_the_derived_fork_lookup_reads_redis_off_the_event_loop(
+    monkeypatch, make_headroom_client
+) -> None:
+    """The fork lookup fetches the session from the shared store; a slow
+    Redis must not stall every request on the event loop."""
+    import asyncio
+
+    from headroom.cache.compression_store import reset_compression_store
+
+    pytest.importorskip("fakeredis")
+    share_one_redis(monkeypatch)
+    on_loop: list[bool] = []
+    try:
+        replica = make_headroom_client()
+        shared = replica.app.state.proxy.shared_compress_sessions
+        original = shared.fetch
+
+        def _spy(*args: Any, **kwargs: Any) -> Any:
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(shared, "fetch", _spy)
+        _ok(_send(replica, _turn_one()))
+        _ok(_send(replica, _turn_two()))
+    finally:
+        reset_compression_store()
+    assert on_loop and not any(on_loop), on_loop
+
+
 @pytest.mark.parametrize("affinity", [False, None], ids=["declared-false", "default"])
 def test_without_declared_affinity_the_marked_tail_is_forwarded_raw(headroom_client, affinity):
     # Without a pinned replica or a header, no state is kept: the next turn
