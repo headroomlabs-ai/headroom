@@ -1237,6 +1237,165 @@ def test_savings_tracker_rollup_attributes_savings_per_model(tmp_path, monkeypat
     )
 
 
+@pytest.mark.parametrize(
+    "retention",
+    [
+        pytest.param({"max_history_points": 3, "max_history_age_days": 0}, id="point-cap"),
+        pytest.param({"max_history_points": 0, "max_history_age_days": 2}, id="age-cap"),
+    ],
+)
+def test_rollup_after_trim_counts_each_request_in_its_own_bucket(tmp_path, retention):
+    path = tmp_path / "proxy_savings.json"
+    tracker = SavingsTracker(path=str(path), **retention)
+    start = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    requests = [
+        ("claude-opus-4-5", 2000, 1000),
+        ("claude-opus-4-5", 2000, 1000),
+        ("claude-sonnet-4-5", 500, 100),
+        ("claude-haiku-4-5", 20, 0),
+        ("claude-haiku-4-5", 20, 0),
+    ]
+    for day, (model, saved, cache_reads) in enumerate(requests):
+        tracker.record_request(
+            model=model,
+            input_tokens=8000,
+            tokens_saved=saved,
+            cache_read_tokens=cache_reads,
+            provider="anthropic",
+            agent="claude-code",
+            timestamp=start + timedelta(days=day),
+        )
+    tracker.flush()
+
+    for current in (tracker, SavingsTracker(path=str(path), **retention)):
+        response = current.history_response()
+        # The two opus checkpoints were trimmed; lifetime still counts them.
+        assert [point["model"] for point in response["history"]] == [
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5",
+        ]
+        assert response["lifetime"]["tokens_saved"] == 4540
+
+        # Dec 1 and 2 are gone from the daily series; Dec 3 does not take them.
+        daily = response["series"]["daily"]
+        assert [(bucket["timestamp"][:10], bucket["tokens_saved"]) for bucket in daily] == [
+            ("2026-12-03", 500),
+            ("2026-12-04", 20),
+            ("2026-12-05", 20),
+        ]
+        first = daily[0]
+        assert first["cache_read_tokens_delta"] == 100
+        assert set(first["by_model"]) == {"claude-sonnet-4-5"}
+        assert first["by_provider"]["anthropic"]["tokens_saved"] == 500
+        assert first["by_agent"]["claude-code"]["tokens_saved"] == 500
+
+        # The week (from Nov 30) and the month still hold all five requests,
+        # each under its own model.
+        for series in ("weekly", "monthly"):
+            (bucket,) = response["series"][series]
+            assert bucket["tokens_saved"] == 4540
+            assert bucket["cache_read_tokens_delta"] == 2100
+            assert {m: v["tokens_saved"] for m, v in bucket["by_model"].items()} == {
+                "claude-opus-4-5": 4000,
+                "claude-sonnet-4-5": 500,
+                "claude-haiku-4-5": 40,
+            }
+            assert bucket["by_agent"]["claude-code"]["tokens_saved"] == 4540
+
+
+def test_rollup_after_trim_within_one_day_keeps_the_whole_day(tmp_path):
+    path = tmp_path / "proxy_savings.json"
+    tracker = SavingsTracker(path=str(path), max_history_points=3, max_history_age_days=0)
+    start = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    for hour, (model, saved) in enumerate(
+        [("opus", 2000), ("opus", 2000), ("sonnet", 500), ("haiku", 20), ("haiku", 20)]
+    ):
+        tracker.record_request(
+            model=model,
+            input_tokens=8000,
+            tokens_saved=saved,
+            provider="anthropic",
+            timestamp=start + timedelta(hours=hour),
+        )
+    tracker.flush()
+
+    for current in (tracker, SavingsTracker(path=str(path), max_history_points=3)):
+        series = current.history_response()["series"]
+        (day,) = series["daily"]
+        assert day["tokens_saved"] == 4540
+        assert {m: v["tokens_saved"] for m, v in day["by_model"].items()} == {
+            "opus": 4000,
+            "sonnet": 500,
+            "haiku": 40,
+        }
+        # Hours are finer than the trim: the 09:00 and 10:00 buckets are gone.
+        assert [b["tokens_saved"] for b in series["hourly"]] == [500, 20, 20]
+
+
+def test_legacy_history_at_the_cap_is_not_diffed_from_zero(tmp_path):
+    # Written before trimming kept a baseline. The first checkpoint's 4,500
+    # includes 4,000 saved by requests that were trimmed away.
+    path = tmp_path / "proxy_savings.json"
+    checkpoints = [("2026-12-03T12:00:00Z", 4500), ("2026-12-04T12:00:00Z", 4520)]
+    checkpoints.append(("2026-12-05T12:00:00Z", 4540))
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "lifetime": {"requests": 5, "tokens_saved": 4540},
+                "history": [
+                    {"timestamp": ts, "model": "claude-haiku-4-5", "total_tokens_saved": total}
+                    for ts, total in checkpoints
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tracker = SavingsTracker(path=str(path), max_history_points=3, max_history_age_days=0)
+    daily = tracker.history_response()["series"]["daily"]
+
+    assert [(bucket["timestamp"][:10], bucket["tokens_saved"]) for bucket in daily] == [
+        ("2026-12-03", 0),
+        ("2026-12-04", 20),
+        ("2026-12-05", 20),
+    ]
+
+
+def test_malformed_history_carry_is_dropped_on_load(tmp_path):
+    path = tmp_path / "proxy_savings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 6,
+                "lifetime": {"requests": 1, "tokens_saved": 20},
+                "history": [{"timestamp": "2026-12-05T12:00:00Z", "total_tokens_saved": 20}],
+                "history_baseline": None,
+                "history_carry": {
+                    "month": {"timestamp": "not a time", "tokens_saved": 9},
+                    "day": {
+                        "timestamp": "2026-12-05T00:00:00Z",
+                        "tokens_saved": "lots",
+                        "by_model": {"m": "x", "n": {"tokens_saved": 7}},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tracker = SavingsTracker(path=str(path))
+    carry = tracker.snapshot()["history_carry"]
+    assert set(carry) == {"day"}
+    assert carry["day"]["tokens_saved"] == 0
+    assert set(carry["day"]["by_model"]) == {"n"}
+
+    (day,) = tracker.history_response()["series"]["daily"]
+    assert day["tokens_saved"] == 20
+    assert day["by_model"]["n"]["tokens_saved"] == 7
+
+
 def test_legacy_checkpoints_without_model_collapse_into_unknown(tmp_path):
     path = tmp_path / "proxy_savings.json"
     legacy_state = {
