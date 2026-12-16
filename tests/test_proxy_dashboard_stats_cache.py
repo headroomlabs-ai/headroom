@@ -218,40 +218,17 @@ def test_dashboard_session_metrics_do_not_repeat_proxy_tokens_without_new_contex
 
 
 def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify that the /stats endpoint includes a 'throughput' key in the response.
-
-    The server's _compute_throughput closure does a fresh
-    `from headroom.perf.analyzer import ...` on every call, so we patch the
-    names directly on the `headroom.perf.analyzer` module so the local import
-    inside the closure picks up our fakes.
-
-    Skipped locally when headroom._core (Rust extension) is not compiled.
-    """
+    """A successful throughput scan is included in the stats response."""
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
     import headroom.perf.analyzer as _analyzer_mod
+    from headroom.proxy.server import ProxyConfig, create_app
 
-    try:
-        from headroom.proxy.server import (
-            _throughput_cache,
-            create_app,
-            require_loopback,
-        )
-    except (ImportError, ModuleNotFoundError) as exc:
-        pytest.skip(f"headroom._core not available (Rust extension not compiled): {exc}")
-
-    from headroom.config import ProxyConfig
-
-    # Reset the module-level cache so CI doesn't reuse a stale value
-    _throughput_cache.update({"expires_at": 0.0, "value": None})
-
-    # Patch at the module level so the local import inside _compute_throughput
-    # picks up our stubs instead of the real implementations.
     monkeypatch.setattr(
         _analyzer_mod,
         "parse_log_files",
-        lambda last_n_hours=1.0: _analyzer_mod.PerfReport(),
+        lambda last_n_hours=1.0, **_kwargs: _analyzer_mod.PerfReport(),
     )
     monkeypatch.setattr(
         _analyzer_mod,
@@ -271,7 +248,6 @@ def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
             ccr_context_tracking=False,
         )
     )
-    app.dependency_overrides[require_loopback] = lambda: None
 
     with TestClient(app) as client:
         response = client.get("/stats")
@@ -280,3 +256,114 @@ def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> 
     payload = response.json()
     assert "throughput" in payload
     assert payload["throughput"] == {"input_wall_clock": 99.0}
+
+
+def test_stats_throughput_timeout_does_not_block_the_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow log scan must not hold /stats open.
+
+    ``parse_log_files`` is stubbed to sleep well past
+    ``STATS_THROUGHPUT_TIMEOUT_SECONDS``. /stats must still answer, with
+    ``throughput`` falling back to the cached value (None on a cold cache).
+    Removing the ``asyncio.wait_for`` wrapper makes this hang for the full
+    stub sleep instead.
+    """
+    pytest.importorskip("fastapi")
+    import time as _time
+
+    from fastapi.testclient import TestClient
+
+    import headroom.perf.analyzer as _analyzer_mod
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    def _slow_parse(last_n_hours=1.0, **_kwargs):
+        _time.sleep(5.0)
+        return _analyzer_mod.PerfReport()
+
+    monkeypatch.setattr(_analyzer_mod, "parse_log_files", _slow_parse)
+    monkeypatch.setattr(
+        _analyzer_mod,
+        "build_perf_summary",
+        lambda report: {"throughput": {"input_wall_clock": 1.0}},
+    )
+
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            log_requests=False,
+            ccr_inject_tool=False,
+            ccr_handle_responses=False,
+            ccr_context_tracking=False,
+        )
+    )
+
+    with TestClient(app) as client:
+        started = _time.monotonic()
+        response = client.get("/stats")
+        elapsed = _time.monotonic() - started
+
+    assert response.status_code == 200
+    assert response.json()["throughput"] is None
+    # Generous bound: the stub sleeps 5s, the guard trips at 1s. (Measured
+    # around the request only -- loop teardown still joins the abandoned
+    # worker thread, which Python cannot cancel.)
+    assert elapsed < 4.0, elapsed
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stats_requests_share_one_throughput_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fastapi")
+    import asyncio
+    import threading
+
+    from httpx import ASGITransport, AsyncClient
+
+    import headroom.perf.analyzer as analyzer
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    started = []
+    gate = threading.Event()
+
+    def slow_parse(**_kwargs):
+        started.append(1)
+        gate.wait(timeout=8.0)
+        return analyzer.PerfReport()
+
+    monkeypatch.setattr(analyzer, "parse_log_files", slow_parse)
+    monkeypatch.setattr(
+        analyzer, "build_perf_summary", lambda report: {"throughput": {"input_wall_clock": 7.0}}
+    )
+
+    app = create_app(
+        ProxyConfig(
+            optimize=False,
+            cache_enabled=False,
+            rate_limit_enabled=False,
+            cost_tracking_enabled=False,
+            log_requests=False,
+            ccr_inject_tool=False,
+            ccr_handle_responses=False,
+            ccr_context_tracking=False,
+        )
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            responses = await asyncio.wait_for(
+                asyncio.gather(*(client.get("/stats") for _ in range(4))), timeout=3.5
+            )
+            assert all(response.status_code == 200 for response in responses)
+            assert all(response.json()["throughput"] is None for response in responses)
+            assert len(started) == 1
+
+            gate.set()
+            response = await client.get("/stats")
+            assert response.json()["throughput"] == {"input_wall_clock": 7.0}
+            assert len(started) == 1
+    finally:
+        gate.set()
