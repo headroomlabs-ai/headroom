@@ -17,6 +17,18 @@ def test_a_wildcard_bind_gives_local_clients_loopback_of_the_same_family():
     assert _client_base_url("::1", 8787) == "http://[::1]:8787"
 
 
+def test_an_ipv6_wildcard_bind_never_advertises_the_machine_hostname(monkeypatch):
+    """On a host whose name resolves to IPv4 only, a listener bound to ``::``
+    refused the advertised hostname; local clients get ``[::1]`` instead."""
+    import socket
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "ipv4-only.example")
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: "ipv4-only.example")
+    lines = _banner_usage_lines("::", 8787, gateway=True)
+    assert not any("ipv4-only.example" in line for line in lines)
+    assert any("http://[::1]:8787" in line for line in lines)
+
+
 def test_the_gateway_hint_gives_the_full_compress_endpoint_and_the_token_header():
     plain = _banner_usage_lines("0.0.0.0", 8787, gateway=False)
     gateway = _banner_usage_lines("0.0.0.0", 8787, gateway=True)
