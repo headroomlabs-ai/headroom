@@ -117,6 +117,13 @@ class FileRetrieval:
                 pass
         return hashlib.sha256(data).hexdigest() + suffix
 
+    def _reference(self, text: str) -> tuple[str, str]:
+        name = self._file_name(text)
+        return name, name
+
+    def _hint(self, path: Path) -> str:
+        return f"Read full output: {path}"
+
     def _publish(self, text: str) -> Path:
         data = text.encode()
         name = self._file_name(text)
@@ -287,10 +294,43 @@ class FileRetrieval:
         if original == compressed or not _MARKER.search(compressed) or _MARKER.search(original):
             return compressed
         try:
-            path = self.agent_root / self._file_name(original)
+            _, reference = self._reference(original)
         except (ValueError, RecursionError):
             return original
-        rendered = _MARKER.sub(lambda _: f"Read full output: {path}", compressed)
+        path = self.agent_root / reference
+        # A prospective link must account for the session manifest too.
+        # This deliberately errs on the safe side when quota is tight. The
+        # final publish still performs the authoritative eviction check.
+        session = _session.get()
+        if session and session[0] == self.root:
+            manifest = self.root / session[1]
+            try:
+                existing = manifest.read_bytes()
+            except FileNotFoundError:
+                existing = b""
+            line = path.name.encode() + b"\n"
+            reserve = 0 if line in existing else len(line)
+            try:
+                with self._locked():
+                    used = sum(
+                        p.stat(follow_symlinks=False).st_size
+                        for p in self.root.iterdir()
+                        if p.is_file()
+                    )
+                    # Existing content can be reused without charging bytes.
+                    target = self.root / path.name
+                    target_size = target.stat(follow_symlinks=False).st_size
+                    addition = (
+                        0 if target_size == len(original.encode()) else len(original.encode())
+                    )
+                    if used + addition + reserve > self.max_bytes:
+                        return original
+            except FileNotFoundError:
+                if len(original.encode()) + reserve > self.max_bytes:
+                    return original
+            except OSError:
+                return original
+        rendered = _MARKER.sub(lambda _: self._hint(path), compressed)
         return rendered if len(rendered) < len(original) else original
 
     def message(self, before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

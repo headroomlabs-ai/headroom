@@ -132,7 +132,7 @@ def test_anthropic_and_expiry(tmp_path: Path) -> None:
     path = next(tmp_path.iterdir())
     assert str(path) in str(result) and path.read_text() == "hello\nworld" * 100
     os.utime(path, (1, 1))
-    files.render("second", MARKER)
+    files.render("second" * 100, MARKER)
     assert not path.exists()
     assert files.message(msg(MARKER), msg(MARKER)) == msg(MARKER)
 
