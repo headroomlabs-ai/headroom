@@ -226,6 +226,7 @@ def _price_event(
             CacheMix,
             Region,
             long_context_threshold,
+            price_deferred_tool_savings,
             price_savings,
         )
     except Exception as exc:  # pragma: no cover - defensive
@@ -268,22 +269,32 @@ def _price_event(
         )
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
-        for tokens, region, earns, long_tier in (
-            (compression, Region.LIVE_ZONE, True, would_be_long),
-            (tool_schema, Region.PREFIX, True, billed_long),
-            (replayed, Region.HISTORY, mix.has_signal(), would_be_long),
+        for tokens, region, earns in (
+            (compression, Region.LIVE_ZONE, True),
+            (tool_schema, Region.PREFIX, True),
+            (replayed, Region.HISTORY, mix.has_signal()),
         ):
             if tokens <= 0:
                 continue
-            priced = price_savings(
-                tokens,
-                model=model,
-                mix=mix,
-                region=region,
-                long_context=long_tier,
-                provider=provider,
-                fallback_rate_per_token=fallback_rate,
-            )
+            if region is Region.PREFIX:
+                # The tier rule shared with the session summary and telemetry.
+                priced = price_deferred_tool_savings(
+                    tokens,
+                    model=model,
+                    mix=mix,
+                    provider=provider,
+                    fallback_rate_per_token=fallback_rate,
+                )
+            else:
+                priced = price_savings(
+                    tokens,
+                    model=model,
+                    mix=mix,
+                    region=region,
+                    long_context=would_be_long,
+                    provider=provider,
+                    fallback_rate_per_token=fallback_rate,
+                )
             if earns:
                 total += priced.usd
             total_list += priced.usd_list

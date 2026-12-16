@@ -194,11 +194,12 @@ def note_live_proxy_elsewhere(check: CheckResult, live_port: int | None) -> Chec
 def check_proxy_readiness(
     livez: dict[str, Any] | None, readyz: dict[str, Any] | None, base_url: str
 ) -> CheckResult:
-    """Is the live proxy also *ready* (``/readyz``: upstream reachable, warmed up)?
+    """Is the live proxy also *ready* (``/readyz``: startup done, local components up)?
 
     ``/livez`` only proves the event loop answers. ``/readyz`` answers 503 --
-    which the probe reports as ``None`` -- while the upstream check fails or
-    startup work is pending, so a live-but-unready proxy is a WARN, not a FAIL.
+    which the probe reports as ``None`` -- while startup work is pending or a
+    local component failed, so a live-but-unready proxy is a WARN, not a FAIL.
+    An unreachable upstream is reported in ``/health`` but does not gate it.
     """
     name = "readiness"
     if livez is None:
@@ -208,7 +209,7 @@ def check_proxy_readiness(
     return CheckResult(
         name=name,
         status=WARN,
-        summary="proxy is live but /readyz is not ready (upstream unreachable or still starting)",
+        summary="proxy is live but /readyz is not ready (still starting or a local component failed)",
         hint=f"inspect component state: curl {base_url}/health",
     )
 
