@@ -455,3 +455,16 @@ def test_a_responses_redrive_keeps_reloaded_tools_in_the_carrier():
 
     assert "tools" not in sent
     assert [t["name"] for t in sent["input"][0]["tools"]] == ["a", "headroom_retrieve"]
+
+
+def test_a_redrive_with_the_lift_off_adds_hook_tools_to_the_carrier(monkeypatch):
+    from headroom.proxy.gateway_responses import set_responses_tools
+
+    monkeypatch.setenv("HEADROOM_CODEX_ADDITIONAL_TOOLS_LIFT", "0")
+    body = codex_body()
+    body["input"].insert(0, {"type": "additional_tools", "id": "at_1", "tools": [{"name": "a"}]})
+
+    set_responses_tools(body, [{"name": "headroom_retrieve"}])
+
+    assert "tools" not in body
+    assert [t["name"] for t in body["input"][0]["tools"]] == ["a", "headroom_retrieve"]

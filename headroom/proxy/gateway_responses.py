@@ -192,8 +192,35 @@ def set_responses_tools(body: dict[str, Any], tools: Any) -> None:
         from headroom.proxy.handlers.openai import _lift_codex_additional_tools
 
         _lift_codex_additional_tools(body, restore_plan=plan)
-    body["tools"] = tools
-    restore_additional_tools(body, plan)
+    if plan or not has_tool_carriers(body):
+        body["tools"] = tools
+        restore_additional_tools(body, plan)
+        return
+    # The lift is switched off (HEADROOM_CODEX_ADDITIONAL_TOOLS_LIFT=0), so the
+    # carriers were never lifted and *tools* holds only what a hook added:
+    # append those to the first carrier rather than send both shapes at once.
+    items = list(body["input"])
+    first = next(i for i, item in enumerate(items) if _is_carrier(item))
+    carrier = dict(items[first])
+    names = {t.get("name") for t in carrier["tools"] if isinstance(t, dict)}
+    added = [t for t in tools or [] if not (isinstance(t, dict) and t.get("name") in names)]
+    carrier["tools"] = [*carrier["tools"], *added]
+    items[first] = carrier
+    body["input"] = items
+
+
+def _is_carrier(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "additional_tools"
+        and isinstance(item.get("tools"), list)
+    )
+
+
+def has_tool_carriers(body: dict[str, Any]) -> bool:
+    """Does this Responses body declare tools in ``additional_tools`` items?"""
+    items = body.get("input")
+    return isinstance(items, list) and any(_is_carrier(item) for item in items)
 
 
 def _part_text(part: Any) -> str | None:

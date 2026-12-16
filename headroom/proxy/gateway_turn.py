@@ -58,6 +58,7 @@ from headroom.proxy.gateway_responses import TOOLS_PLAN_KEY as GATEWAY_TOOLS_PLA
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
 from headroom.proxy.gateway_responses import (
     carries_view,
+    has_tool_carriers,
     is_responses_body,
     restore_additional_tools,
     set_responses_tools,
@@ -1849,7 +1850,8 @@ def shape_gateway_body(
             turn_kind=turn_kind,
             input_tokens=int(input_tokens or 0),
             model=model_name,
-            has_tools=bool(provider_body.get("tools")),
+            # A Codex body declares its tools in `additional_tools` items.
+            has_tools=bool(provider_body.get("tools")) or has_tool_carriers(provider_body),
         )
         # The conversation rides with the stratum, as on the proxy: it is the
         # unit the arm was assigned to, so the ledger counts conversations.
