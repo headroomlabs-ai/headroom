@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from headroom.proxy.output_verbosity_policy import (
@@ -94,7 +95,11 @@ def apply_openai_chat_verbosity_steering(
     text = steering_text(level)
     if text is None:
         return False
+    return _apply_openai_chat_steering_block(body, text)
 
+
+def _apply_openai_chat_steering_block(body: dict[str, Any], text: str) -> bool:
+    """Place the steering block ``text`` in an OpenAI chat body; True when it changed."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return False
@@ -131,6 +136,51 @@ def apply_openai_chat_verbosity_steering(
         content.append({"type": "text", "text": text})
         return True
     return False
+
+
+def _openai_chat_steering_block(messages: list[Any]) -> str | None:
+    """The steering block the steering target of ``messages`` carries, or None."""
+    target_index = openai_chat_steering_target_index(messages)
+    if target_index is None:
+        return None
+    content = messages[target_index].get("content")
+    if isinstance(content, str):
+        texts: list[Any] = [content]
+    elif isinstance(content, list):
+        texts = [part.get("text") for part in content if isinstance(part, dict)]
+    else:
+        return None
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        start = text.find(_STEERING_SENTINEL)
+        end = text.find(_STEERING_SUFFIX, start) if start >= 0 else -1
+        if end >= 0:
+            return text[start : end + len(_STEERING_SUFFIX)]
+    return None
+
+
+def with_openai_chat_steering_of(sent: Any, messages: Any) -> Any:
+    """``messages`` carrying the steering block ``sent`` went to the provider with.
+
+    A re-drive rebuilds the chat transcript from the hook's view, which never
+    saw the block output shaping placed on the provider body. Sending that
+    view as-is drops the block from the system message the provider already
+    cached and re-bills the whole conversation, twice: once without it, and
+    again on the next client turn, which carries it. ``messages`` is not
+    mutated: the list and the message the block lands on are copies.
+    """
+    if not isinstance(sent, list) or not isinstance(messages, list):
+        return messages
+    block = _openai_chat_steering_block(sent)
+    if block is None:
+        return messages
+    copied = list(messages)
+    target_index = openai_chat_steering_target_index(copied)
+    if target_index is not None:
+        copied[target_index] = copy.deepcopy(copied[target_index])
+    _apply_openai_chat_steering_block({"messages": copied}, block)
+    return copied
 
 
 def input_already_steered(items: Any) -> bool:

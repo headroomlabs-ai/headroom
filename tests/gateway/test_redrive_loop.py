@@ -20,8 +20,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
+from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL
 from tests.gateway import redrive_hook_ext
 from tests.gateway.conftest import count_loop_tasks, registry_of
+from tests.gateway.fake_gateway import FakeGateway
 from tests.gateway.fake_provider import (
     anthropic_text_response,
     anthropic_tool_use_response,
@@ -145,6 +149,36 @@ def test_one_redrive_round_end_to_end(headroom_client, fake_provider, make_gatew
     # L-CLEAN
     assert registry_of(headroom_client).get(result.turn_id) is None
     assert count_loop_tasks(headroom_client) <= baseline
+
+
+@pytest.mark.parametrize("with_system", [True, False])
+def test_redrive_keeps_the_steering_block_the_first_round_sent(
+    monkeypatch, make_headroom_client, provider_client, fake_provider, with_system: bool
+) -> None:
+    """L-PROVIDER with output shaping on: round 1 extends round 0 byte for byte.
+
+    The hook's view of the transcript predates the steering block, so a
+    re-drive built from it alone dropped the block from the system message the
+    provider had just cached: a full-price re-read of the whole conversation.
+    """
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.delenv("HEADROOM_OUTPUT_HOLDOUT", raising=False)
+    client = make_headroom_client()
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    messages = big_tool_history()
+    if with_system:
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+    body = _chat_body(messages=messages)
+
+    gateway = FakeGateway(client, provider_client, can_redrive=True, can_relay_response=True)
+    result = gateway.turn(body, "loop-steer")
+
+    assert result.path == "loop", result.fail_open_reason
+    assert len(fake_provider.calls) == 2
+    first, second = fake_provider.calls
+    assert STEERING_SENTINEL in str(first.messages[0]["content"])
+    assert second.messages[: len(first.messages)] == first.messages
 
 
 def test_no_search_call_means_done_with_null_response(

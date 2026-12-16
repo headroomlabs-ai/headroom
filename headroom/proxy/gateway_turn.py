@@ -1676,7 +1676,13 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
                     turn.turn_id,
                 )
     else:
-        redrive_body["messages"] = step.messages
+        # The hook's view predates output shaping: put back the steering block
+        # the provider already has cached, or this round busts the prefix.
+        from headroom.proxy.output_steering import with_openai_chat_steering_of
+
+        redrive_body["messages"] = with_openai_chat_steering_of(
+            turn.body.get("messages"), step.messages
+        )
     if step.tools is not None:
         redrive_body["tools"] = step.tools
     return {
