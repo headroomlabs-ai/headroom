@@ -812,3 +812,78 @@ def test_sub_microdollar_read_charges_survive_retention_and_reload(
     hourly = reopened.history_response()["series"]["hourly"]
     assert sum(b["cache_read_tokens_delta"] for b in hourly) == 10
     assert sum(b["cache_read_cost_usd_delta"] for b in hourly) == pytest.approx(0.000002)
+
+
+def test_migrated_seed_uses_unrounded_hourly_totals(catalog_pricing, tmp_path) -> None:
+    """The upgrade seed must sum exact charges, not rounded hourly buckets.
+
+    Two legacy hours on the same day each carry 9 reads at $0.0000256/read:
+    $0.0002304 per hour, displayed as $0.000230 in the hourly series, while the
+    daily bucket rounds the combined $0.0004608 to $0.000461. Seeding the
+    lifetime counter from the rounded hourly buckets stored $0.000460, which
+    future checkpoints then carried forward as a different lifetime total.
+    """
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    catalog_pricing(
+        {
+            "reader": {
+                "input_cost_per_token": 1e-6,
+                "cache_read_input_token_cost": 2.56e-5,
+            }
+        }
+    )
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    path = tmp_path / "savings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": st.SCHEMA_VERSION,
+                "lifetime": {
+                    "requests": 2,
+                    "tokens_saved": 0,
+                    "compression_savings_usd": 0.0,
+                    "compression_savings_list_usd": 0.0,
+                    "cache_read_tokens": 18,
+                    "total_input_tokens": 18,
+                    "total_input_cost_usd": 0.0,
+                },
+                "history": [
+                    {
+                        "timestamp": day.isoformat(),
+                        "provider": "anthropic",
+                        "model": "reader",
+                        "total_tokens_saved": 0,
+                        "compression_savings_usd": 0.0,
+                        "cache_read_tokens": 9,
+                        "total_input_tokens": 9,
+                        "total_input_cost_usd": 0.0,
+                    },
+                    {
+                        "timestamp": (day + timedelta(hours=1, minutes=15)).isoformat(),
+                        "provider": "anthropic",
+                        "model": "reader",
+                        "total_tokens_saved": 0,
+                        "compression_savings_usd": 0.0,
+                        "cache_read_tokens": 18,
+                        "total_input_tokens": 18,
+                        "total_input_cost_usd": 0.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tracker = SavingsTracker(path=path, save_flush_every=1)
+    series = tracker.history_response()["series"]
+
+    assert tracker._state["lifetime"]["cache_read_cost_usd"] == pytest.approx(0.0004608)
+    assert [b["cache_read_cost_usd_delta"] for b in series["hourly"]] == [
+        pytest.approx(0.000230),
+        pytest.approx(0.000230),
+    ]
+    assert series["daily"][0]["cache_read_cost_usd_delta"] == pytest.approx(0.000461)

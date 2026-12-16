@@ -2086,7 +2086,12 @@ class SavingsTracker:
         if not history or lifetime_reads > _coerce_int(history[-1].get("cache_read_tokens")):
             return None
         total = 0.0
-        for bucket in self._build_rollup(history, "hour", read_cost_coverage_known=True):
+        for bucket in self._build_rollup(
+            history,
+            "hour",
+            read_cost_coverage_known=True,
+            round_read_costs=False,
+        ):
             cost = bucket["cache_read_cost_usd_delta"]
             if cost is None:
                 return None
@@ -2579,6 +2584,7 @@ class SavingsTracker:
         bucket: str,
         *,
         read_cost_coverage_known: bool | None = None,
+        round_read_costs: bool = True,
     ) -> list[dict[str, Any]]:
         if not history:
             return []
@@ -2901,9 +2907,10 @@ class SavingsTracker:
                 )
             seen_point = True
 
-        for target in aggregated.values():
-            _round_bucket_read_cost(target)
-            for group in ("by_provider", "by_agent", "by_model"):
-                for sub in target[group].values():
-                    _round_bucket_read_cost(sub)
+        if round_read_costs:
+            for target in aggregated.values():
+                _round_bucket_read_cost(target)
+                for group in ("by_provider", "by_agent", "by_model"):
+                    for sub in target[group].values():
+                        _round_bucket_read_cost(sub)
         return list(aggregated.values())
