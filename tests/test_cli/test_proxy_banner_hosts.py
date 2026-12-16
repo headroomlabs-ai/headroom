@@ -6,23 +6,27 @@ is a bind address, not a destination."""
 
 from __future__ import annotations
 
-import socket
-
 from headroom.cli.proxy import _banner_usage_lines, _client_base_url
 
 
-def test_a_wildcard_bind_names_this_host():
-    expected = f"http://{socket.gethostname() or '<this-host>'}:8787"
-    assert _client_base_url("0.0.0.0", 8787) == expected
-    assert _client_base_url("::", 8787) == expected
-    assert _client_base_url("127.0.0.1", 8787) == "http://127.0.0.1:8787"
+def test_a_wildcard_bind_gives_local_clients_loopback_of_the_same_family():
+    assert _client_base_url("0.0.0.0", 8787) == "http://127.0.0.1:8787"
+    assert _client_base_url("", 8787) == "http://127.0.0.1:8787"
+    assert _client_base_url("::", 8787) == "http://[::1]:8787"
+    assert _client_base_url("10.0.0.5", 8787) == "http://10.0.0.5:8787"
     assert _client_base_url("::1", 8787) == "http://[::1]:8787"
 
 
-def test_the_gateway_hint_appears_only_when_remote_compress_is_allowed():
+def test_the_gateway_hint_gives_the_full_compress_endpoint_and_the_token_header():
     plain = _banner_usage_lines("0.0.0.0", 8787, gateway=False)
     gateway = _banner_usage_lines("0.0.0.0", 8787, gateway=True)
+    bound = _banner_usage_lines("10.0.0.5", 8787, gateway=True)
 
     assert not any("0.0.0.0" in line for line in plain + gateway)
-    assert not any("api_base=" in line for line in plain)
-    assert any(f"api_base={_client_base_url('0.0.0.0', 8787)}" in line for line in gateway)
+    assert not any("Gateway:" in line for line in plain)
+    [hint] = [line for line in gateway if "Gateway:" in line]
+    # A wildcard bind cannot know which name the gateway uses: say so, never guess.
+    assert "compressor_url=http://<host the gateway reaches>:8787/v1/compress" in hint
+    assert "api_base=http://<host the gateway reaches>:8787 " in hint
+    assert "X-Headroom-Proxy-Token" in hint
+    assert any("compressor_url=http://10.0.0.5:8787/v1/compress" in line for line in bound)

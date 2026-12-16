@@ -244,27 +244,35 @@ _WILDCARD_PROBE_HOSTS = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
 def _client_base_url(host: str, port: int) -> str:
-    """The base URL to tell clients. ``http://0.0.0.0:8787`` is a bind
-    address, not one a client can reach, so a wildcard bind names this host."""
-    if host in _WILDCARD_PROBE_HOSTS:
-        host = socket.gethostname() or "<this-host>"
-    elif ":" in host:
+    """The base URL to tell clients on this machine. ``http://0.0.0.0:8787``
+    is a bind address, not a destination, so a wildcard bind names loopback
+    of the same family: it reaches the proxy here (also through a container
+    port published on host loopback) and is exempt from the proxy token."""
+    host = _WILDCARD_PROBE_HOSTS.get(host, host)
+    if ":" in host:
         host = f"[{host}]"
     return f"http://{host}:{port}"
 
 
 def _banner_usage_lines(host: str, port: int, *, gateway: bool) -> list[str]:
-    """Client recipes for the startup banner; *gateway* adds the
-    ``/v1/compress`` hint for a gateway in front (LiteLLM, Kong)."""
+    """Client recipes for the startup banner; *gateway* adds where a gateway
+    in front (LiteLLM guardrail, Kong plugin) points. Which name reaches this
+    host from the gateway is not knowable here, so a wildcard bind says so."""
     base = _client_base_url(host, port)
     lines = [
         f"  Claude Code:   ANTHROPIC_BASE_URL={base} claude",
         f"  Codex / OpenAI: OPENAI_BASE_URL={base}/v1 your-app",
     ]
     if gateway:
+        remote = (
+            f"http://<host the gateway reaches>:{port}"
+            if host in _WILDCARD_PROBE_HOSTS
+            else _client_base_url(host, port)
+        )
         lines.append(
-            f"  Gateway:       api_base={base} (LiteLLM guardrail, Kong plugin;"
-            " send HEADROOM_PROXY_TOKEN)"
+            f"  Gateway:       Kong compressor_url={remote}/v1/compress,"
+            f" LiteLLM guardrail api_base={remote}"
+            " (with HEADROOM_PROXY_TOKEN as X-Headroom-Proxy-Token)"
         )
     return lines
 
