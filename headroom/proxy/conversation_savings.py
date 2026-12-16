@@ -164,6 +164,7 @@ class ConversationSavings:
         conversation_key: str | None,
         cumulative: int | None,
         baseline: int | None = None,
+        hold: bool = False,
     ) -> int | None:
         """Tokens this request removed for the first time in its conversation.
 
@@ -176,7 +177,10 @@ class ConversationSavings:
         ``baseline`` is the total the conversation is left at, when that is not
         ``cumulative``: a response that ends out of send order counts its own
         removals against the old baseline but must not move it away from a
-        newer transcript's total.
+        newer transcript's total. With ``hold`` the baseline does not fall
+        below what it was, and takes this request's total: older requests are
+        still awaiting their response, and are compared with what has been
+        credited so far when they end.
         """
         if not conversation_key or cumulative is None:
             return None
@@ -184,7 +188,8 @@ class ConversationSavings:
         total = max(0, int(cumulative))
         with self._lock:
             previous = self._seen.get(conversation_key, 0)
-            self._seen[conversation_key] = total if baseline is None else max(0, int(baseline))
+            left = total if baseline is None else max(0, int(baseline))
+            self._seen[conversation_key] = max(left, previous, total) if hold else left
             self._seen.move_to_end(conversation_key)
             while len(self._seen) > self._max:
                 self._seen.popitem(last=False)

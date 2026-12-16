@@ -210,6 +210,10 @@ class RequestOutcome:
     #     that ends after a newer transcript's: it books against its own total
     #     and leaves the newer baseline). ``None``: the running total.
     conversation_baseline_tokens_saved: int | None = None
+    # conversation_baseline_held: older requests of the conversation are still
+    #     awaiting their response, so the baseline is not lowered below what is
+    #     credited so far (they were sent against it): it drops when they end.
+    conversation_baseline_held: bool = False
     # savings_measure: the request's per-item original/sent counts against the
     #     conversation's previous request (``headroom.proxy.savings``), from
     #     which the per-request savings record is priced. None on paths that
@@ -644,6 +648,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         outcome.conversation_key,
         outcome.conversation_tokens_saved,
         outcome.conversation_baseline_tokens_saved,
+        hold=outcome.conversation_baseline_held,
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved

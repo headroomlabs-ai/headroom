@@ -18,7 +18,10 @@ from typing import Any
 
 import pytest
 
-from headroom.proxy.conversation_savings import reset_conversation_savings
+from headroom.proxy.conversation_savings import (
+    get_conversation_savings,
+    reset_conversation_savings,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1013,6 +1016,7 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
     ended: list[str] = []
     expected: dict[str, tuple[int, tuple[str | None, int], int | None]] = {}
     baseline: dict[str, int] = {}  # key -> total of its newest-sent ended frame
+    held: dict[str, bool] = {}
 
     def take(name: str) -> None:
         records[name] = booking = turns.take_completed()
@@ -1028,11 +1032,21 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
             # The cap covers the savings the record carries; the baseline is
             # the newest-sent ended frame's total, not the cap.
             conversation = (key, max(pair[f][1] for f in [name, *same]))
-            base = baseline[key] = pair[newest][1]
+            # It also stays at the credit already booked: the deferred frames
+            # this record books. While an older frame of the conversation is
+            # still awaiting its response the ledger holds the baseline it was
+            # sent against, until that frame ends.
+            booked = [pair[w][1] for w in same if pair[w][0] == key]
+            held[name] = any(
+                f not in ended and pair[f][0] == key and "AB".index(f) < "AB".index(newest)
+                for f in "AB"
+            )
+            base = max([pair[newest][1], *booked])
+            baseline[key] = max(base, baseline.get(key, 0), conversation[1]) if held[name] else base
         expected[name] = (saved[name] + sum(saved[w] for w in same), conversation, base)
         waiting[:] = [w for w in waiting if w not in same]
         if booking.conversation is not None:
-            ledger.novel(*booking.conversation, booking.baseline)
+            ledger.novel(*booking.conversation, booking.baseline, hold=booking.hold)
 
     def end(name: str) -> None:
         ended.append(name)
@@ -1076,9 +1090,11 @@ def test_every_pairing_of_two_frames_books_each_under_its_own_conversation(
         ledger.novel(*probe.conversation, probe.baseline)
         if (probe_key := probe.conversation[0]) is not None:  # it took waiting savings
             newest = max((f for f in ended if pair[f][0] == probe_key), key=lambda f: "AB".index(f))
-            baseline[probe_key] = pair[newest][1]
+            deferred = [pair[w][1] for w in waiting if pair[w][0] == probe_key]
+            baseline[probe_key] = max([pair[newest][1], *deferred])
     for name, booking in records.items():
         assert (booking.saved, booking.conversation, booking.baseline) == expected[name], name
+        assert booking.hold == held.get(name, False), name
     for key, total in baseline.items():
         assert ledger._seen[key] == total, key
         assert ledger.novel(key, total) == 0, key
@@ -1245,9 +1261,134 @@ def test_three_frames_of_one_conversation_book_in_any_completion_order(
         booking = turns.take_completed()
         assert booking is not None and booking.conversation is not None
         key, cap = booking.conversation
-        novel = ledger.novel(key, cap, booking.baseline)
+        novel = ledger.novel(key, cap, booking.baseline, hold=booking.hold)
         assert novel is not None
         booked = novel + max(0, min(booking.saved, cap) - novel)
         assert booked == totals[int(n)], (n, totals, completion)
     assert ledger._seen["c"] == totals[-1]
     assert turns.close().saved == 0
+
+
+# ── Deferred credit, overtaken frames and retries ──────────────────────
+
+_TWO_BIG = [_message("user", _BIG), _message("user", _BIG)]
+_ONE_BIG = [_message("user", _BIG)]
+
+
+@pytest.mark.asyncio
+async def test_an_incremental_frame_books_every_deferred_conversation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """17 threads each have a frame rejected (1,024 removed each; the socket
+    keeps 16 conversations deferred). An unrelated keyed frame completes, then
+    an unchanged ``previous_response_id`` frame with input usage. Compression
+    did not rewrite it, so it names no conversation and no single one's pair
+    can price the deferred removals: it books all 17,408. It used to adopt
+    one conversation's pair and book 1,024."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    rejected = [_create(_ONE_BIG, thread_id=f"t{n}") for n in range(17)]
+    keyed = _create(_ONE_BIG, thread_id="tK")
+    incremental = _create([_message("user", "Go on.")], previous_response_id="resp_18")
+
+    await _run_ws_session(
+        handler,
+        [*rejected, keyed, incremental],
+        [*([_REJECTED] for _ in rejected), _completed(18, 0, 3_072), _completed(19, 2_048, 1_024)],
+    )
+
+    rows = [_row(e)[:2] for e in _rows(ledger)]
+    assert rows == [(1_024, 0), (17_408, 0)]
+    m = handler.metrics
+    assert m.tokens_saved_total == 18_432
+    assert m.new_input_saved_tokens_total == 18_432
+
+
+@pytest.mark.asyncio
+async def test_the_largest_deferred_cap_is_kept_apart_from_the_newest_baseline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """On one thread a 2,048-token frame is rejected, then a 1,024 one, then
+    another 1,024 completes. The record is capped at the largest deferred
+    total, 2,048, and the baseline is left at the newest frame's, 1,024. The
+    cap used to be the newest rejected frame's, so the ledger booked 1,024."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+        ],
+        [[_REJECTED], [_REJECTED], _completed(3, 0, 3_072)],
+    )
+
+    rows = [_row(e)[:2] for e in _rows(ledger)]
+    assert rows == [(2_048, 0)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (2_048, 2_048)
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_replay_is_priced_against_the_total_it_was_sent_against(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """After a 2,048 warm-up, an identical replay and then a shorter 1,024
+    frame go out back to back, and the shorter one finishes first. The
+    replay's removals were all made by the warm-up: all 2,048 are replayed
+    ($0.008192 at the fixture rates), not 1,024 fresh and 1,024 replayed
+    against the baseline the shorter frame lowered. Once the replay ends the
+    baseline is the shorter frame's total, so later compaction still counts."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    replay = [*_TWO_BIG, _message("user", "Which?")]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(replay, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+        ],
+        [
+            _completed(1, 0, 3_072),
+            [_created(2)],
+            [_created(3), _completed(3, 1_024, 1_024), _completed(2, 2_048, 1_024)],
+        ],
+        pipelined=frozenset({2}),
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 2_048)]
+    assert rows[2][2] == 0.008192
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 2_048)
+    # The replay's end lowered the baseline to the shorter frame's total.
+    assert list(get_conversation_savings()._seen.values()) == [1_024]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_rejected_frame_is_priced_as_history(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """A 2,048-token frame is rejected, a shorter 1,024 one of the thread
+    completes (its record books the rejected frame's removals, 2,048 fresh),
+    and the original is retried. Those removals are already credited: the
+    retry is all replayed ($0.008192), not 1,024 fresh again."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+    retry = [*_TWO_BIG, _message("user", "Which?")]
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_TWO_BIG, thread_id="tX"),
+            _create(_ONE_BIG, thread_id="tX"),
+            _create(retry, thread_id="tX"),
+        ],
+        [[_REJECTED], _completed(2, 0, 3_072), _completed(3, 2_048, 1_024)],
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(2_048, 0), (2_048, 2_048)]
+    assert rows[1][2] == 0.008192
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (4_096, 2_048)
