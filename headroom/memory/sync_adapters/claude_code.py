@@ -97,16 +97,20 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     owners = _session_project_paths(memory_dir.parent)
     marker = memory_dir / PROJECT_IDENTITY_FILE
     try:
-        raw: str | None = marker.read_text(encoding="utf-8")
+        raw: bytes | None = marker.read_bytes()
     except OSError:
         raw = None
     if raw is not None:
-        # Only the record's own newline is dropped: a path may end in spaces.
-        recorded = raw[:-1] if raw.endswith("\n") else raw
-        if not recorded:
-            # Created exclusively but not written yet: another checkout is claiming it.
-            return f"{marker} is being claimed by another project"
-        owners.add(recorded)
+        # The record is only ever published whole (see acquire_claude_project) and ends with a
+        # newline; anything else was not written by it. Only that newline is dropped: a path may
+        # end in spaces.
+        try:
+            recorded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            recorded = ""
+        if not recorded.endswith("\n") or recorded == "\n":
+            return f"{marker} is not a complete owner record; delete it to let a project claim the folder"
+        owners.add(recorded[:-1])
     others = sorted(
         o
         for o in owners
@@ -122,10 +126,13 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
 def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | None:
     """Claim ``memory_dir`` for ``project_path`` before writing; the conflict if it is not ours.
 
-    The owner record is created with ``os.link``, which fails when the record
-    already exists, so of two checkouts claiming an empty folder at once only
-    one wins. The check runs again after the attempt, so the loser sees the
-    winner's record and must not write.
+    The owner record is written whole to a private file and published with
+    ``os.link``, which fails when the record already exists: of two checkouts
+    claiming an empty folder at once only one wins, and an interrupted claim
+    leaves no partial record behind. The check runs again after the attempt,
+    so the loser sees the winner's record and must not write. On a volume
+    without hard links nothing is published; the folder is then written only
+    when Claude Code's own sessions already name this project as its owner.
     """
     conflict = claude_project_conflict(project_path, memory_dir)
     if conflict:
@@ -141,25 +148,12 @@ def acquire_claude_project(project_path: Path | str, memory_dir: Path) -> str | 
                 os.link(tmp, marker)
             except FileExistsError:
                 pass
-            except OSError:
-                # No hard links on this volume: an exclusive create is still atomic. Readers
-                # treat the record as a rival claim until its content is written.
-                _create_exclusive(marker, record)
+            except OSError as exc:
+                if not _session_project_paths(memory_dir.parent):
+                    return f"cannot record ownership of {memory_dir} on this volume ({exc.strerror or exc})"
         finally:
             tmp.unlink(missing_ok=True)
     return claude_project_conflict(project_path, memory_dir)
-
-
-def _create_exclusive(path: Path, data: bytes) -> None:
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
-        return
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _parse_frontmatter(content: str) -> tuple[dict[str, str], str]:

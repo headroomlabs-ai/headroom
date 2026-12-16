@@ -283,7 +283,9 @@ class TestReadRacesAndVolumes:
         assert rival_wrote == [True]
         assert await store.get_user_memories("u") == []
 
-    def test_claim_is_exclusive_without_hard_links(self, tmp_path, siblings, monkeypatch):
+    def test_without_hard_links_an_unowned_folder_is_not_claimed(
+        self, tmp_path, siblings, monkeypatch
+    ):
         dash, underscore = siblings
         memory_dir = _project_dir(tmp_path, dash) / "memory"
 
@@ -291,17 +293,36 @@ class TestReadRacesAndVolumes:
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
         monkeypatch.setattr(claude_code.os, "link", no_links)
-        assert acquire_claude_project(dash, memory_dir) is None
-        assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8") == f"{dash}\n"
         assert acquire_claude_project(underscore, memory_dir) is not None
-        assert not list(memory_dir.glob(f"{PROJECT_IDENTITY_FILE}.*"))
+        assert sorted(p.name for p in memory_dir.iterdir()) == []
+        # Claude Code's own session already names the owner: that project may write, the sibling may not.
+        _session(memory_dir.parent, dash)
+        assert acquire_claude_project(dash, memory_dir) is None
+        assert acquire_claude_project(underscore, memory_dir) is not None
 
-    def test_record_being_written_counts_as_a_rival_claim(self, tmp_path, siblings):
+    def test_interrupted_claim_leaves_no_record_and_a_retry_succeeds(self, tmp_path, siblings):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        # A process that died before publishing leaves only its private file.
+        (memory_dir / f"{PROJECT_IDENTITY_FILE}.4242.dead").write_bytes(
+            f"{underscore}"[:-2].encode()
+        )
+        store = FakeBackend()
+        store.add_memory("my-app uses pnpm", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=dash)
+        assert asyncio.run(sync_export(store, adapter, "u")) == 1
+        assert acquire_claude_project(underscore, memory_dir) is not None
+
+    @pytest.mark.parametrize("raw", [b"", b"/work/my-app", "/work/caf\u00e9\n".encode()[:-2]])
+    def test_incomplete_record_is_a_conflict_not_a_crash(self, tmp_path, siblings, raw):
         dash, _ = siblings
         memory_dir = _project_dir(tmp_path, dash) / "memory"
         memory_dir.mkdir(parents=True)
-        (memory_dir / PROJECT_IDENTITY_FILE).write_text("")
-        assert claude_project_conflict(dash, memory_dir) is not None
+        (memory_dir / PROJECT_IDENTITY_FILE).write_bytes(raw)
+        assert "not a complete owner record" in (claude_project_conflict(dash, memory_dir) or "")
+        assert acquire_claude_project(dash, memory_dir) is not None
+        assert (memory_dir / PROJECT_IDENTITY_FILE).read_bytes() == raw
 
     def test_recorded_path_keeps_trailing_spaces(self, tmp_path):
         spaced = tmp_path / "proj "
