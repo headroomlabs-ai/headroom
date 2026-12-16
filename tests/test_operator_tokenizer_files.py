@@ -198,37 +198,39 @@ def test_malformed_tokenizer_entries_warn_and_are_skipped(
     assert any("Ignoring tokenizer settings" in r.getMessage() for r in caplog.records)
 
 
-STRING_TEMPLATE = "{% for m in messages %}alpha {{ m['content'] }} bravo {% endfor %}"
 BLOCK_TEMPLATE = (
     "{% for m in messages %}alpha "
     "{% for part in m.content %}{% if part.type == 'text' %}{{ part.text }} {% endif %}{% endfor %}"
     "bravo {% endfor %}"
 )
-# Block consumers that are not a plain ``for part in m.content`` loop.
+# Block consumers in other shapes, including ones that validate the part
+# strictly or emit their own JSON: each must see the parts exactly as sent.
+STRICT_BLOCK_TEMPLATE = (
+    "{% for m in messages %}alpha {% for part in m.content %}"
+    "{% if part is mapping and part | length == 2 and part.type == 'text' %}"
+    "{{ part.text }} {% endif %}{% endfor %}bravo {% endfor %}"
+)
 GET_TEMPLATE = BLOCK_TEMPLATE.replace("m.content", "m.get('content', [])")
 MAP_TEMPLATE = (
     "{% for m in messages %}alpha "
     "{{ m.content | map(attribute='text') | join(' ') }} bravo {% endfor %}"
 )
-# Emits a quoted ``type`` field of its own; still a block consumer.
+INDEXED_UPPER_TEMPLATE = (
+    "{% for m in messages %}alpha {{ m['content'][0]['text'] | upper }} "
+    "{{ m['content'][1].text }} bravo {% endfor %}"
+)
 JSON_BLOCK_TEMPLATE = (
     "{% for m in messages %}alpha "
     "{% for part in m.content %}{{ {'type': 'text'} | tojson }} {{ part.text }} {% endfor %}"
     "bravo {% endfor %}"
 )
-# Escapes the interpolated content; still string-only.
-ESCAPED_STRING_TEMPLATE = (
-    "{% for m in messages %}alpha {{ m['content'] | escape }} bravo {% endfor %}"
-)
-GENERATION_STRING_TEMPLATE = (
-    "{% for m in messages %}alpha "
-    "{% generation %}{{ m['content'] }}{% endgeneration %} bravo {% endfor %}"
-)
-AS_STRING = [{"role": "user", "content": "charlie delta\ncharlie"}]
 AS_BLOCKS = [
     {
         "role": "user",
-        "content": [{"type": "text", "text": "charlie delta"}, {"type": "text", "text": "charlie"}],
+        "content": [
+            {"type": "text", "text": "charlie delta"},
+            {"type": "text", "text": "charlie"},
+        ],
     }
 ]
 
@@ -270,42 +272,37 @@ def _ordinary_counter(
 
 
 @pytest.mark.parametrize(
-    "template", [STRING_TEMPLATE, GENERATION_STRING_TEMPLATE, ESCAPED_STRING_TEMPLATE]
+    "template",
+    [
+        BLOCK_TEMPLATE,
+        STRICT_BLOCK_TEMPLATE,
+        GET_TEMPLATE,
+        MAP_TEMPLATE,
+        INDEXED_UPPER_TEMPLATE,
+        JSON_BLOCK_TEMPLATE,
+    ],
 )
 @pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
-def test_string_template_counts_text_blocks_like_the_same_text(
+def test_chat_template_gets_content_parts_as_sent(
     registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
 ) -> None:
-    """A string-only template must not render a list of text blocks verbatim."""
-    counter = make_counter(monkeypatch, tmp_path, template)
-    assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
-    assert counter.count_message(AS_BLOCKS[0]) == 5
-
-
-@pytest.mark.parametrize(
-    "template", [BLOCK_TEMPLATE, GET_TEMPLATE, MAP_TEMPLATE, JSON_BLOCK_TEMPLATE]
-)
-@pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
-def test_block_aware_template_keeps_structured_parts(
-    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter, template: str
-) -> None:
-    """A template that consumes content parts must receive the parts, not a string."""
+    """Message counts are the template's own render of the request, unchanged."""
     counter = make_counter(monkeypatch, tmp_path, template)
     tok = counter.tokenizer
     direct = tok.apply_chat_template(AS_BLOCKS, tokenize=False)
-    assert "charlie delta" in direct and "charlie" in direct
+    assert "delta" in direct.lower()
     expected = len(tok.encode(direct, add_special_tokens=False))
-    assert counter.count_messages(AS_BLOCKS) == expected
+    assert counter.count_messages(AS_BLOCKS) == expected  # no generation prompt in these
     assert counter.count_message(AS_BLOCKS[0]) == expected
 
 
-@pytest.mark.parametrize("make_counter", [_configured_counter, _ordinary_counter])
-def test_named_templates_are_probed_on_the_default_one(
-    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, make_counter
+def test_an_unknown_home_directory_keeps_the_built_in_counter(
+    registry: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With named templates, the string-only ``default`` decides, not ``tool_use``."""
-    counter = make_counter(
-        monkeypatch, tmp_path, {"default": STRING_TEMPLATE, "tool_use": BLOCK_TEMPLATE}
-    )
-    assert counter.count_messages(AS_BLOCKS) == counter.count_messages(AS_STRING) == 5
-    assert counter.count_message(AS_BLOCKS[0]) == 5
+    """``~nonexistent/...`` makes expanduser() raise; that must not mean estimation."""
+    builtin = get_tokenizer("gpt-4o")
+    assert not isinstance(builtin, EstimatingTokenCounter)
+    _configure(monkeypatch, {"gpt-4o": "~nonexistent5311/tokenizer.json"})
+    configured = get_tokenizer("gpt-4o")
+    assert type(configured) is type(builtin)
+    assert configured.count_text(TEXT) == builtin.count_text(TEXT)

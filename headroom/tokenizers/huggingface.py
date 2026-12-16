@@ -431,11 +431,12 @@ def _load_local_tokenizer(path: str) -> Any | None:
     Cached per path, failures included: a missing or unreadable file warns once
     and returns None, and the caller counts with the built-in tokenizer.
     """
-    target = Path(path).expanduser()
     try:
+        # expanduser() raises RuntimeError for an unknown ``~user``;
         # Path.exists() raises PermissionError on Python 3.11/3.12.
+        target = Path(path).expanduser()
         exists = target.exists()
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         logger.warning(
             "Cannot read configured tokenizer %s (%s); counting with the built-in "
             "tokenizer for this model instead",
@@ -528,64 +529,6 @@ def get_tokenizer_name(model: str) -> str:
     return DEFAULT_TOKENIZER
 
 
-# Probe values for _template_takes_parts: plain lowercase alphanumerics, so no
-# filter (escape, tojson, trim) changes them.
-_PROBE_TEXT = "headroomprobe7f3a"
-_PROBE_MARKER = "headroommarker9c1e"
-
-
-def _template_takes_parts(tokenizer: Any) -> bool:
-    """Whether the tokenizer's chat template consumes structured content parts.
-
-    Rendered, not parsed: render one user message whose content is a single
-    text block carrying an extra field no template reads (``_PROBE_MARKER``).
-    A block consumer (any loop, ``.get('content', [])``, ``map(attribute=
-    'text')``, generation tags, named templates, even one that emits its own
-    JSON) renders the text and never the marker. A string-only template
-    either fails or interpolates the whole list, marker included, however it
-    escapes or serializes it. Only then are text parts joined before counting.
-    """
-    probe = [
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": _PROBE_TEXT, "headroom_probe": _PROBE_MARKER}],
-        }
-    ]
-    try:
-        rendered = tokenizer.apply_chat_template(probe, tokenize=False)
-    except Exception:
-        # Broad on purpose: a template raises whatever its Jinja code raises
-        # (TypeError on str + list, TemplateError, ...). Any of them means it
-        # cannot take parts.
-        return False
-    return isinstance(rendered, str) and _PROBE_TEXT in rendered and _PROBE_MARKER not in rendered
-
-
-def _flatten_text_parts(message: dict[str, Any]) -> dict[str, Any]:
-    """``message`` with text-only content parts joined into one string.
-
-    For string-only chat templates (see :func:`_template_takes_parts`):
-    they interpolate ``message['content']`` as a string, so an OpenAI-style
-    list of text blocks would render as a serialized list (field names and
-    all) and over-count. Serving frontends (vLLM, Dynamo) join text-only parts
-    with newlines before rendering such templates; do the same. Content with
-    any non-text part is left as is.
-    """
-    content = message.get("content")
-    if (
-        isinstance(content, list)
-        and content
-        and all(
-            isinstance(part, dict)
-            and part.get("type") == "text"
-            and isinstance(part.get("text"), str)
-            for part in content
-        )
-    ):
-        return {**message, "content": "\n".join(part["text"] for part in content)}
-    return message
-
-
 class HuggingFaceTokenizer(BaseTokenizer):
     """Token counter using HuggingFace tokenizers.
 
@@ -625,8 +568,6 @@ class HuggingFaceTokenizer(BaseTokenizer):
         self.tokenizer_file = tokenizer_file
         self.tokenizer_name = tokenizer_file or get_tokenizer_name(model)
         self._tokenizer = None  # Lazy load
-        # Whether the chat template takes content parts; probed once on first use.
-        self._takes_parts: bool | None = None
 
     @property
     def tokenizer(self):
@@ -724,10 +665,6 @@ class HuggingFaceTokenizer(BaseTokenizer):
         if not hasattr(self.tokenizer, "apply_chat_template"):
             return None
         try:
-            if self._takes_parts is None:
-                self._takes_parts = _template_takes_parts(self.tokenizer)
-            if not self._takes_parts:
-                messages = [_flatten_text_parts(m) for m in messages]
             # ``return_dict=False`` is load-bearing. transformers >= 5 defaults
             # ``apply_chat_template(tokenize=True)`` to ``return_dict=True``,
             # which hands back a BatchEncoding — so ``len(formatted)`` counted
