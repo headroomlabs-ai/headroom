@@ -6620,8 +6620,9 @@ class ContentRouter(Transform):
             # (the operator's endpoint is already a complete URL).
             # Cold parallel misses must share the same client and connection pool.
             with _remote_client_init_lock:
-                if getattr(self, "_kompress_remote", None) is not None:
-                    return self._kompress_remote
+                existing = getattr(self, "_kompress_remote", None)
+                if existing is not None:
+                    return existing
                 self._kompress_remote = RemoteKompressCompressor(
                     endpoint=endpoint,
                     token=os.environ.get("HEADROOM_KOMPRESS_ENDPOINT_TOKEN") or None,
