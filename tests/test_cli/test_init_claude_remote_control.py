@@ -569,27 +569,138 @@ def test_explicit_runtime_options_on_no_routing_still_win(init_env, monkeypatch)
     )
 
 
-def test_explicit_backend_alone_keeps_the_saved_region(init_env, monkeypatch) -> None:
-    """Each option falls back on its own; one override does not reset the others."""
+def _init(runner, fake_main, *args: str):
+    result = runner.invoke(fake_main, ["init", *args])
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def _runtime(init_cli) -> tuple:
+    manifest = _manifest(init_cli)
+    return (manifest.backend, manifest.region, manifest.anyllm_provider, manifest.memory_enabled)
+
+
+def test_switching_to_a_regionless_backend_drops_the_saved_region(init_env, monkeypatch) -> None:
+    """An AWS region is not kept on a backend that has no region (review on #5186)."""
     init_cli, fake_main, _settings = init_env
     _set_version(monkeypatch, init_cli, GATED)
     runner = CliRunner()
-    assert (
-        runner.invoke(
-            fake_main,
-            ["init", "--backend", "bedrock", "--region", "us-west-2", "--memory", "claude"],
-        ).exit_code
-        == 0
+    _init(runner, fake_main, "--backend", "bedrock", "--region", "us-west-2", "--memory", "claude")
+
+    _init(runner, fake_main, "--backend", "anthropic", "claude", "--no-routing")
+
+    assert _runtime(init_cli) == ("anthropic", None, None, True)
+    assert "--region" not in _manifest(init_cli).proxy_args
+
+
+def test_same_cloud_backend_keeps_the_saved_region(init_env, monkeypatch) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "bedrock", "--region", "eu-central-1", "claude")
+
+    _init(runner, fake_main, "--backend", "litellm-bedrock", "claude", "--no-routing")
+
+    assert _runtime(init_cli) == ("litellm-bedrock", "eu-central-1", None, False)
+
+
+@pytest.mark.parametrize(
+    ("first", "switch", "region"),
+    [
+        (["--backend", "vertex", "--region", "us-east5"], "bedrock", "us-west-2"),
+        (["--backend", "bedrock", "--region", "us-west-2"], "litellm-vertex", "us-east5"),
+    ],
+)
+def test_switching_clouds_requires_a_region(init_env, monkeypatch, first, switch, region) -> None:
+    """A Vertex location is not an AWS region, and the reverse (review on #5186)."""
+    init_cli, fake_main, settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, *first, "--memory", "claude")
+    before_manifest = _runtime(init_cli)
+    before_settings = settings.read_text(encoding="utf-8")
+
+    refused = runner.invoke(fake_main, ["init", "--backend", switch, "claude", "--no-routing"])
+
+    assert refused.exit_code != 0
+    assert f"--backend {switch}" in refused.output and "--region" in refused.output
+    assert _runtime(init_cli) == before_manifest, "a refused switch changes nothing"
+    assert settings.read_text(encoding="utf-8") == before_settings
+
+    _init(runner, fake_main, "--backend", switch, "--region", region, "claude", "--no-routing")
+
+    assert _runtime(init_cli) == (switch, region, None, True)
+    args = _manifest(init_cli).proxy_args
+    assert args[args.index("--region") + 1] == region
+
+
+def test_region_does_not_leak_through_a_regionless_backend(init_env, monkeypatch) -> None:
+    """Bedrock -> anthropic -> vertex must not end on Vertex with the AWS region (review on #5186)."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "bedrock", "--region", "us-west-2", "--memory", "claude")
+    _init(runner, fake_main, "--backend", "anthropic", "claude", "--no-routing")
+
+    refused = runner.invoke(fake_main, ["init", "--backend", "vertex", "claude", "--no-routing"])
+
+    assert refused.exit_code != 0
+    assert "--region" in refused.output
+    assert _runtime(init_cli) == ("anthropic", None, None, True)
+
+    _init(
+        runner,
+        fake_main,
+        "--backend",
+        "vertex",
+        "--region",
+        "europe-west4",
+        "claude",
+        "--no-routing",
     )
 
-    result = runner.invoke(fake_main, ["init", "--backend", "anthropic", "claude", "--no-routing"])
+    assert _runtime(init_cli) == ("vertex", "europe-west4", None, True)
+    assert "us-west-2" not in _manifest(init_cli).proxy_args
 
-    assert result.exit_code == 0, result.output
-    manifest = _manifest(init_cli)
-    assert (manifest.backend, manifest.region, manifest.memory_enabled) == (
-        "anthropic",
-        "us-west-2",
-        True,
+
+def test_switching_away_from_anyllm_drops_the_saved_provider(init_env, monkeypatch) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "anyllm", "--anyllm-provider", "openai", "claude")
+
+    _init(runner, fake_main, "--backend", "anthropic", "claude", "--no-routing")
+
+    assert _runtime(init_cli) == ("anthropic", None, None, False)
+
+
+def test_anyllm_provider_on_a_saved_anyllm_backend_is_not_called_ignored(
+    init_env, monkeypatch
+) -> None:
+    """The warning follows the backend that is saved, not the option default (review on #5186)."""
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "anyllm", "--anyllm-provider", "openai", "claude")
+
+    result = _init(runner, fake_main, "--anyllm-provider", "anthropic", "claude", "--no-routing")
+
+    assert "is ignored" not in result.output
+    assert _runtime(init_cli) == ("anyllm", None, "anthropic", False)
+
+
+def test_anyllm_provider_on_a_non_anyllm_backend_is_still_called_ignored(
+    init_env, monkeypatch
+) -> None:
+    init_cli, fake_main, _settings = init_env
+    _set_version(monkeypatch, init_cli, GATED)
+    runner = CliRunner()
+    _init(runner, fake_main, "--backend", "bedrock", "--region", "us-west-2", "claude")
+
+    result = _init(runner, fake_main, "--anyllm-provider", "openai", "claude", "--no-routing")
+
+    assert "--anyllm-provider is ignored unless --backend anyllm (got --backend bedrock)" in (
+        result.output
     )
 
 

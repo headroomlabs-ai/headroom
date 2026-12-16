@@ -87,6 +87,7 @@ from headroom.providers.codex.install import (
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom
+from headroom.providers.registry import _litellm_provider
 
 from .main import main
 
@@ -1493,11 +1494,6 @@ def init(
         memory,
         ctx.invoked_subcommand,
     )
-    if anyllm_provider and backend != "anyllm":
-        click.echo(
-            f"Warning: --anyllm-provider is ignored unless --backend anyllm "
-            f"(got --backend {backend})."
-        )
     if ctx.invoked_subcommand is not None:
         ctx.obj = {
             "global_scope": global_scope,
@@ -1516,6 +1512,7 @@ def init(
         }
         return
 
+    _warn_ignored_anyllm_provider(backend, anyllm_provider)
     targets = detect_init_targets(global_scope)
     if not targets:
         logger.debug("init: detect_init_targets returned empty; exiting with guided error")
@@ -1536,14 +1533,35 @@ def _ctx_value(ctx: click.Context, key: str) -> Any:
     return (ctx.obj or {}).get(key)
 
 
-# Runtime options of the `init` group, by parameter name, and the manifest
-# field each one is saved in.
-_RUNTIME_OPTIONS = {
-    "backend": "backend",
-    "anyllm_provider": "anyllm_provider",
-    "region": "region",
-    "memory": "memory_enabled",
-}
+# Runtime options of the `init` group that `--no-routing` can take from the
+# saved profile when they are not given (see `_init_runtime_options`).
+_RUNTIME_OPTIONS = ("backend", "anyllm_provider", "region", "memory")
+
+
+def _region_cloud(backend: str) -> str | None:
+    """The cloud ``--region`` names for ``backend``: ``"aws"``, ``"gcp"`` or None.
+
+    The proxy uses the region only as Bedrock's AWS region or Vertex's Google
+    Cloud location (``LiteLLMBackend``); every other backend ignores it.
+    Backend names are normalized as the proxy does, so ``litellm-vertex`` and
+    ``vertex`` are the same cloud.
+    """
+    if backend == "anthropic" or backend == "anyllm" or backend.startswith("anyllm-"):
+        return None
+    provider = _litellm_provider(backend)
+    if provider == "bedrock":
+        return "aws"
+    if provider in ("vertex_ai", "vertex_ai_beta"):
+        return "gcp"
+    return None
+
+
+def _warn_ignored_anyllm_provider(backend: str, anyllm_provider: str | None) -> None:
+    if anyllm_provider and backend != "anyllm":
+        click.echo(
+            f"Warning: --anyllm-provider is ignored unless --backend anyllm "
+            f"(got --backend {backend})."
+        )
 
 
 def _init_runtime_options(
@@ -1554,8 +1572,16 @@ def _init_runtime_options(
     With ``keep_saved`` (``--no-routing``), an option not given on the command
     line keeps the value the scope's runtime was set up with, instead of the
     option's default: undoing routing must not switch the shared proxy's
-    backend, drop its region or turn memory off for the other agents using it.
-    An option that is given still wins.
+    backend or turn memory off for the other agents using it. An option that
+    is given still wins.
+
+    The saved region and any-llm provider belong to the saved backend. They
+    are kept only while the backend stays on the same cloud (region) or is
+    unchanged (provider). On a switch to Bedrock or Vertex from any other
+    backend, a saved region may name the wrong cloud and the proxy's default
+    is an AWS region, so ``--region`` is required. On a switch to a backend
+    without a region, the saved one is dropped, so it cannot carry over into
+    a later switch. Raises before anything is changed.
     """
     options: dict[str, Any] = {
         "backend": str(_ctx_value(ctx, "backend") or "anthropic"),
@@ -1567,9 +1593,26 @@ def _init_runtime_options(
     if previous is None:
         return options
     given = _ctx_value(ctx, "runtime_flags_given") or frozenset()
-    for name, field in _RUNTIME_OPTIONS.items():
-        if name not in given:
-            options[name] = getattr(previous, field)
+    saved_backend = str(previous.backend)
+    if "backend" not in given:
+        options["backend"] = saved_backend
+    if "memory" not in given:
+        options["memory"] = bool(previous.memory_enabled)
+    backend = options["backend"]
+    if "anyllm_provider" not in given:
+        options["anyllm_provider"] = previous.anyllm_provider if backend == saved_backend else None
+    if "region" not in given:
+        cloud = _region_cloud(backend)
+        if backend == saved_backend or (cloud and cloud == _region_cloud(saved_backend)):
+            options["region"] = previous.region
+        elif cloud is None:
+            options["region"] = None
+        else:
+            raise click.ClickException(
+                f"--backend {backend} needs --region: this scope's proxy was set up "
+                f"for --backend {saved_backend}, whose region does not apply. "
+                f"Re-run with --backend {backend} --region <region>."
+            )
     return options
 
 
@@ -1613,12 +1656,14 @@ def init_claude(ctx: click.Context, no_routing: bool) -> None:
         no_routing=no_routing,
         global_scope=global_scope,
     )
+    runtime_options = _init_runtime_options(ctx, keep_saved=no_routing, global_scope=global_scope)
+    _warn_ignored_anyllm_provider(runtime_options["backend"], runtime_options["anyllm_provider"])
     _run_init_targets(
         claude_routing=not no_routing,
         targets=["claude"],
         global_scope=global_scope,
         port=port,
-        **_init_runtime_options(ctx, keep_saved=no_routing, global_scope=global_scope),
+        **runtime_options,
     )
 
 
@@ -1626,6 +1671,9 @@ def init_claude(ctx: click.Context, no_routing: bool) -> None:
 @click.pass_context
 def init_copilot(ctx: click.Context) -> None:
     """Install GitHub Copilot CLI durable hooks and provider routing."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["copilot"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
@@ -1641,6 +1689,9 @@ def init_copilot(ctx: click.Context) -> None:
 @click.pass_context
 def init_codex(ctx: click.Context) -> None:
     """Install Codex durable hooks and provider routing."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["codex"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
@@ -1656,6 +1707,9 @@ def init_codex(ctx: click.Context) -> None:
 @click.pass_context
 def init_openclaw(ctx: click.Context) -> None:
     """Install the durable OpenClaw Headroom plugin."""
+    _warn_ignored_anyllm_provider(
+        str(_ctx_value(ctx, "backend") or "anthropic"), _ctx_value(ctx, "anyllm_provider")
+    )
     _run_init_targets(
         targets=["openclaw"],
         global_scope=bool(_ctx_value(ctx, "global_scope")),
