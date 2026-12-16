@@ -7403,7 +7403,7 @@ class ContentRouter(Transform):
             if netcost_enabled and files is not None and original.get("role") == "tool":
                 source = original.get("content")
                 if isinstance(source, str):
-                    return files.render(source, candidate)
+                    return files.preview(source, candidate)
             return candidate
 
         frozen_unlock_slots: set[int] = set()
@@ -8083,6 +8083,33 @@ class ContentRouter(Transform):
                         if collect_diagnostics:
                             _diag[slot_idx] = "passthrough:netcost_blocked"
                         continue
+                    if files is not None and message.get("role") == "tool":
+                        source = originals[slot_idx].get("content")
+                        if isinstance(source, str):
+                            prior_floor = (
+                                netcost_batch_state.get("floor") if netcost_batch_state else None
+                            )
+                            candidate = files.render(source, result.compressed)
+                            if candidate == source:
+                                if netcost_batch_state is not None and prior_floor is None:
+                                    netcost_batch_state.pop("floor", None)
+                                route_counts["netcost_allowed"] = max(
+                                    0, route_counts.get("netcost_allowed", 1) - 1
+                                )
+                                route_counts["netcost_frozen_unlocked"] = max(
+                                    0, route_counts.get("netcost_frozen_unlocked", 0) - 1
+                                )
+                                transforms_applied[:] = [
+                                    item
+                                    for item in transforms_applied
+                                    if item
+                                    not in (
+                                        "router:netcost_batch_admit",
+                                        "router:netcost_frozen_unlock",
+                                    )
+                                ]
+                                result_slots[slot_idx] = message
+                                continue
                     result_slots[slot_idx] = {**message, "content": candidate}
                     transforms_applied.append(
                         f"router:{result.strategy_used.value}:{accept_ratio:.2f}"

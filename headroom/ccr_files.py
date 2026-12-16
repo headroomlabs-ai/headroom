@@ -104,7 +104,7 @@ class FileRetrieval:
             session_idle=COMPRESSION_CACHE_TTL_SECONDS,
         )
 
-    def _publish(self, text: str) -> Path:
+    def _file_name(self, text: str) -> str:
         data = text.encode()
         if len(data) > self.max_bytes:
             raise ValueError("CCR file exceeds quota")
@@ -115,7 +115,11 @@ class FileRetrieval:
                 suffix = ".json"
             except (ValueError, RecursionError):
                 pass
-        name = hashlib.sha256(data).hexdigest() + suffix
+        return hashlib.sha256(data).hexdigest() + suffix
+
+    def _publish(self, text: str) -> Path:
+        data = text.encode()
+        name = self._file_name(text)
         with self._locked(create=True):
             session = _session.get()
             manifest = self.root / session[1] if session and session[0] == self.root else None
@@ -268,10 +272,23 @@ class FileRetrieval:
             return compressed
         if _MARKER.search(original):
             return original
+        preview = self.preview(original, compressed)
+        if preview == original:
+            return original
         try:
-            path = self._publish(original)
+            self._publish(original)
         except (OSError, ValueError) as exc:
             logger.warning("CCR file unavailable (%s), retaining tool output", type(exc).__name__)
+            return original
+        return preview
+
+    def preview(self, original: str, compressed: str) -> str:
+        """Build a retrieval hint without consuming storage or pinning a file."""
+        if original == compressed or not _MARKER.search(compressed) or _MARKER.search(original):
+            return compressed
+        try:
+            path = self.agent_root / self._file_name(original)
+        except (ValueError, RecursionError):
             return original
         rendered = _MARKER.sub(lambda _: f"Read full output: {path}", compressed)
         return rendered if len(rendered) < len(original) else original
