@@ -60,10 +60,11 @@ def _send(
     messages: list[dict[str, Any]],
     header: str | None = "cc-1",
     gateway: dict[str, Any] | None = None,
+    system: Any = SYSTEM_PROMPT,
 ) -> Any:
     body = {
         "model": CLAUDE,
-        "system": SYSTEM_PROMPT,
+        "system": system,
         "tools": anthropic_tools(),
         "max_tokens": 64,
         "messages": messages,
@@ -92,6 +93,21 @@ def test_next_turn_replays_the_compressed_tail_byte_for_byte(headroom_client, he
     assert len(_tail(first)) < len(_turn_one()[2]["content"][0]["content"])  # compressed
     sent_before = strip_cache_control(first["body"]["messages"])
     assert strip_cache_control(second["body"]["messages"][:3]) == sent_before
+
+
+def test_claude_codes_attribution_block_does_not_split_the_session(headroom_client) -> None:
+    """Claude Code's leading ``x-anthropic-billing-header`` block changes
+    between turns of one conversation (a cron-started turn adds
+    ``cc_workload=cron;``); the session must not change with it."""
+
+    def system(fields: str) -> list[dict[str, Any]]:
+        attribution = {"type": "text", "text": f"x-anthropic-billing-header: {fields}"}
+        return [attribution, {"type": "text", "text": SYSTEM_PROMPT}]
+
+    first = _ok(_send(headroom_client, _turn_one(), system=system("cc_version=2.1;")))
+    cron = system("cc_version=2.1; cc_workload=cron;")
+    second = _ok(_send(headroom_client, _turn_two(), system=cron))
+    assert first["session"]["id"] == second["session"]["id"]
 
 
 def test_conversations_sharing_one_gateway_token_get_separate_sessions(headroom_client) -> None:

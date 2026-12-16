@@ -416,9 +416,11 @@ def _derived_compress_session_id(
     what replaying earlier turns needs. The header is
     shared by a session's subagents and is client-chosen, so it is never the
     key on its own: the id hashes the caller scope (:func:`_compress_caller_scope`),
-    model, system prompt, the tools that count toward the prompt-cache key,
-    the header and the conversation's first user message. Cache-control
-    placement is ignored, so the id is stable across a conversation's turns.
+    model, system prompt (without Claude Code's per-request attribution
+    block, :func:`~headroom.cache.prefix_tracker.session_key_system`), the
+    tools that count toward the prompt-cache key, the header and the
+    conversation's first user message. Cache-control placement is ignored, so
+    the id is stable across a conversation's turns.
 
     Two conversations that still collide (same scope, prompt, tools, header
     and opening message) cannot blend: a turn whose transcript does not
@@ -426,7 +428,11 @@ def _derived_compress_session_id(
     ``handle_compress``). Returns ``None`` (stay stateless) without a usable
     header or declared affinity, or without a caller scope.
     """
-    from headroom.cache.prefix_tracker import cache_key_tools, segment_fingerprint
+    from headroom.cache.prefix_tracker import (
+        cache_key_tools,
+        segment_fingerprint,
+        session_key_system,
+    )
 
     header = request.headers.get("x-claude-code-session-id")
     if not isinstance(header, str) or not header.strip() or len(header) > 256:
@@ -440,7 +446,7 @@ def _derived_compress_session_id(
         scope,
         model,
         header,
-        segment_fingerprint(_leading_system(body)),
+        segment_fingerprint(session_key_system(_leading_system(body))),
         segment_fingerprint(cache_key_tools(body.get("tools"))),
         segment_fingerprint(_first_user_message(body)),
     ]
