@@ -3125,7 +3125,9 @@ def test_absent_configured_file_is_not_created_from_an_ownerless_oversized_heade
     data = wide.load()
     data["patterns"]["active"]["padding"] = "x" * 4200
     data["owner"] = data.pop("owner")
-    wide.save(data)
+    # A hand-written / older file with the owner past the bounded prefix;
+    # versioned saves now always place the owner first.
+    sibling.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8", newline="\n")
     sibling_bytes = sibling.read_bytes()
     assert len(sibling_bytes) > 4096
     assert b'"owner"' not in sibling_bytes[:4096]
@@ -3142,6 +3144,56 @@ def test_absent_configured_file_is_not_created_from_an_ownerless_oversized_heade
     with pytest.raises(ValueError):
         tight.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
     assert not configured.exists()
+    assert sibling.read_bytes() == sibling_bytes
+
+    restored = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert restored.path == sibling
+    loaded = restored.load()
+    assert "active" in loaded["patterns"]
+    assert "new" not in loaded["patterns"]
+
+
+@pytest.mark.parametrize("denied_opens", [0, 1], ids=["no_denial", "one_denial"])
+def test_retained_archive_keeps_a_versioned_migration_with_a_reordered_owner(
+    tmp_path, monkeypatch, denied_opens
+) -> None:
+    """A versioned save puts a caller-supplied owner back in the header prefix.
+
+    The caller moves ``owner`` after 4200 characters of ``patterns``. Saving
+    through the versioned backend must still place it first, so reopening one
+    byte below the sibling size recognises the owned migration and keeps it
+    active instead of loading the retained archive and replacing it.
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+
+    FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000).save(
+        {"version": "3.0", "patterns": {"seed": {"padding": "x" * 1400}}}
+    )
+    archive_bytes = configured.read_bytes()
+
+    low = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=500)
+    assert low.path == sibling
+    low.save({"version": "3.0", "patterns": {"active": {"count": 1}}})
+
+    wide = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert wide.path == sibling
+    data = wide.load()
+    data["patterns"]["active"]["padding"] = "x" * 4200
+    data["owner"] = data.pop("owner")
+    wide.save(data)
+    sibling_bytes = sibling.read_bytes()
+    assert b'"owner"' in sibling_bytes[:4096]
+
+    _deny_sibling_opens(monkeypatch, sibling, denied_opens)
+    tight = FileSystemTOINBackend(
+        str(configured), store_version="3.0", max_load_bytes=len(sibling_bytes) - 1
+    )
+    assert tight.path == sibling
+    assert tight.load() == {}
+    with pytest.raises(ValueError):
+        tight.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
+    assert configured.read_bytes() == archive_bytes
     assert sibling.read_bytes() == sibling_bytes
 
     restored = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)

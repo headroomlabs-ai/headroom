@@ -1104,10 +1104,16 @@ class FileSystemTOINBackend:
                     f"TOIN store {self._path} was published after this process "
                     "started; refusing to overwrite history this process never loaded"
                 )
-            if self._store_version is not None and "owner" not in data:
-                # Every versioned write carries its owner, so the next start
-                # recognises this store as its own and not a neighbor's.
-                data = {"owner": self._owner_token(), **data}
+            if self._store_version is not None:
+                # Every versioned write carries its owner first, so the next
+                # start recognises this store as its own and not a neighbor's
+                # even from the bounded header prefix, and a caller-supplied
+                # owner placed after large fields still lands inside it.
+                owner = data["owner"] if "owner" in data else self._owner_token()
+                data = {
+                    "owner": owner,
+                    **{key: value for key, value in data.items() if key != "owner"},
+                }
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
             fd, tmp_path = tempfile.mkstemp(dir=self._path.parent, prefix=".toin_", suffix=".tmp")
