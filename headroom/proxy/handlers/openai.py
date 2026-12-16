@@ -12483,6 +12483,9 @@ class OpenAIHandlerMixin:
                             # The key is present (get_or_create above).
                             self.session_tracker_store.install(_session_key, newer)
                             session_tracker = newer
+                            # The last turn ran on another replica: the idle gap
+                            # is since then, not since this replica's fetch.
+                            pipeline_kwargs["idle_seconds"] = newer.seconds_since_activity()
                     session_tracker.observe_cache_ttl(_session_cache_ttl)
                     prev_original = session_tracker.get_last_original_messages()
                     prev_returned = session_tracker.get_last_forwarded_messages()

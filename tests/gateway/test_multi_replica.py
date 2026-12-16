@@ -567,6 +567,29 @@ def test_gw104_an_active_session_keeps_its_ccr_originals(replicas, monkeypatch):
     assert all(store.retrieve(h) is not None for h in hashes)
 
 
+def test_gw104_the_idle_gap_spans_a_replica_switch(replicas, monkeypatch):
+    """Turn 2 on another replica, 420 s after turn 1: the net-cost gate must
+    see 420 s idle (the provider cache may have lapsed), not 0."""
+    from headroom.transforms.pipeline import TransformPipeline
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    seen: list[float] = []
+    original = TransformPipeline.apply
+
+    def spy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("idle_seconds", -1.0))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TransformPipeline, "apply", spy)
+    history = big_tool_history()
+    compress(a, _chat(history, "conv-104i"))
+    clock.advance(420)
+    nxt = [*history, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+    compress(b, _chat(nxt, "conv-104i"))
+    assert seen[-1] >= 420
+
+
 def test_gw105_same_session_turns_on_two_replicas_are_serialized(replicas, monkeypatch):
     a, b, _ = replicas
     compress(a, _chat(big_tool_history(), "conv-105"))
