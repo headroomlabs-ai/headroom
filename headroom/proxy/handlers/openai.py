@@ -35,6 +35,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     _path_for_log,
     extract_tags,
+    gateway_kompress_enabled,
     invalid_request_body_message,
     jitter_delay_ms,
     refuse_if_over_budget,
@@ -11542,8 +11543,19 @@ class OpenAIHandlerMixin:
                 await websocket.close()
         return tuple(fallback_usage)  # type: ignore[return-value]
 
-    def _derived_compress_pipeline(self, key: str, **overrides: Any) -> Any:
+    def _derived_compress_pipeline(
+        self, key: str, *, gateway_kompress: bool | None = None, **overrides: Any
+    ) -> Any:
         """Cached ``/v1/compress`` pipeline derived from the live OpenAI router.
+
+        In-request Kompress is off here unless ``HEADROOM_GATEWAY_KOMPRESS=1``
+        (or ``gateway_kompress=True``, for a mode whose whole point is Kompress).
+        On the gateway path it cost seconds per call on a CPU sidecar (~10 ms a
+        word, up to 14 s on one request) for about 0.3% of the tokens saved;
+        tool-description condensing, which also uses the model, runs at startup
+        or from stored answers and is not affected. It still respects the
+        operator's own switches: it never turns Kompress back on where
+        ``HEADROOM_DISABLE_KOMPRESS*`` turned it off.
 
         ``overrides`` are applied to the live ContentRouter's config, so the
         derived pipeline inherits every operator setting (Kompress on/off,
@@ -11595,6 +11607,10 @@ class OpenAIHandlerMixin:
         base = find_content_router(self.openai_pipeline)
         if base is None:  # ponytail: nothing to derive from — use default pipeline
             return self.openai_pipeline
+        if gateway_kompress is None:
+            gateway_kompress = gateway_kompress_enabled()
+        if not gateway_kompress:
+            overrides["enable_kompress"] = False
         pipeline = TransformPipeline(
             transforms=[ContentRouter(replace(base.config, **overrides), observer=self.metrics)],
             provider=None,  # per-model registry tokenizer — see docstring
@@ -11642,10 +11658,12 @@ class OpenAIHandlerMixin:
         remainder (``lossless_then_lossy``), marker-free like
         :meth:`_no_ccr_pipeline`. Kept as a distinct mode because the
         fold-then-Kompress ordering is a different compression posture, not a
-        different CCR setting.
+        different CCR setting. The one ``/v1/compress`` mode that runs Kompress
+        without ``HEADROOM_GATEWAY_KOMPRESS``: the request names it.
         """
         return self._derived_compress_pipeline(
             "lossy_inline",
+            gateway_kompress=True,  # the caller asked for Kompress by name
             lossless=False,  # lossy mode (not lossless-only)
             lossless_then_lossy=True,  # fold first, then Kompress the remainder
             ccr_inject_marker=False,  # inline, marker-free everywhere
