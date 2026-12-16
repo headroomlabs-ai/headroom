@@ -12,9 +12,13 @@
   },
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "domutils": "4.1.2",
+    "hono": "4.13.28",
+    "htmlparser2": "12.0.0",
     "npm": "12.2.2",
     "cross-spawn": "7.1.2",
     "css-what": "8.1.0",
+    "semver": "7.8.6",
     "ws": "8.23.1",
     "zod": "4.6.7",
     "openclaw": {

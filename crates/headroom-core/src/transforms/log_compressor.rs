@@ -44,7 +44,7 @@
 //!   for human-readable summary output. Preserved for parity but
 //!   future code should treat them as equivalent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -120,6 +120,11 @@ pub struct LogLine {
     pub level: LogLevel,
     pub is_stack_trace: bool,
     pub is_summary: bool,
+    /// Error only via an uppercase level token right after a `0` that is not
+    /// a numbered ID (`with 0 ERROR entries`, but not `worker 0 ERROR`):
+    /// likely a zero count, so it is ranked below genuine errors and only
+    /// fills error quota that genuine errors left unused.
+    pub low_confidence_error: bool,
     pub score: f32,
 }
 
@@ -145,6 +150,7 @@ impl LogLine {
             level: LogLevel::Unknown,
             is_stack_trace: false,
             is_summary: false,
+            low_confidence_error: false,
             score: 0.0,
         }
     }
@@ -236,6 +242,8 @@ pub struct LogCompressorStats {
     pub runtime_frames_collapsed: usize,
     pub ccr_emitted: bool,
     pub ccr_skip_reason: Option<&'static str>,
+    /// Nothing classified was selected, so unclassified outliers were kept.
+    pub unclassified_fallback: bool,
 }
 
 // ─── Format detector ────────────────────────────────────────────────────
@@ -374,15 +382,492 @@ impl LevelClassifier {
         Self { automaton, levels }
     }
 
+    #[cfg(test)]
     fn classify(&self, line: &str) -> LogLevel {
+        self.classify_with_confidence(line).0
+    }
+
+    /// Level plus whether an Error result rests only on `0 ERROR`-style
+    /// matches (see `LogLine::low_confidence_error`). Each inline `\r`
+    /// segment is classified on its own, so a counter ending one segment
+    /// (`Retries remaining: 0\rERROR: ...`) never reads as a zero count of
+    /// the next; the line takes its strongest segment.
+    fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            let (level, low_confidence, _) = self.classify_segment(line);
+            return (level, low_confidence);
+        }
+        // As within one segment, an explicit warning outranks a zero-count
+        // ERROR in another segment, but not a genuine error or failure.
+        body.split('\r')
+            .map(|segment| self.classify_segment(segment))
+            .max_by_key(
+                |&(level, low_confidence, explicit_warn)| match (level, low_confidence) {
+                    (LogLevel::Error, false) => 10,
+                    (LogLevel::Fail, _) => 9,
+                    (LogLevel::Warn, _) if explicit_warn => 8,
+                    (LogLevel::Error, true) => 7,
+                    (other, _) => level_severity(other),
+                },
+            )
+            .map_or((LogLevel::Unknown, false), |(level, low, _)| (level, low))
+    }
+
+    /// `classify_with_confidence` for one `\r` segment, plus whether it
+    /// holds an explicit warning level marker. Ambiguous matches are tracked
+    /// apart from accepted ones, so a later `WARNING` cannot promote them
+    /// and an accepted `FAIL` is not demoted by them.
+    fn classify_segment(&self, line: &str) -> (LogLevel, bool, bool) {
         let bytes = line.as_bytes();
+        let mut accepted: Option<LogLevel> = None;
+        let mut ambiguous_error = false;
+        // A warning level marker (`WARN: ...`, `[warning]`), not a count
+        // (`2 WARNING entries`) or prose (`its warning threshold`), stays a
+        // warning beside a zero-count ERROR.
+        let mut explicit_warn = false;
         for m in self.automaton.find_iter(line) {
-            if is_word_boundary(bytes, m.start(), m.end()) {
-                return self.levels[m.pattern().as_usize()];
+            if !is_word_boundary(bytes, m.start(), m.end()) {
+                continue;
+            }
+            let level = self.levels[m.pattern().as_usize()];
+            // Guard against negated/zero counts like "0 failed", "0 errors", "no errors".
+            if matches!(level, LogLevel::Error | LogLevel::Fail)
+                && is_negated_error_prefix(line, m.start())
+            {
+                continue;
+            }
+            if level == LogLevel::Error
+                && follows_zero(line, m.start())
+                && !follows_numbered_id(line, m.start())
+            {
+                ambiguous_error = true;
+                continue;
+            }
+            if level == LogLevel::Warn
+                && !follows_count(line, m.start())
+                && is_level_marker(line, m.start(), m.end())
+            {
+                explicit_warn = true;
+            }
+            accepted = Some(match accepted {
+                Some(prev) if level_severity(prev) >= level_severity(level) => prev,
+                _ => level,
+            });
+            if accepted == Some(LogLevel::Error) {
+                break;
             }
         }
-        LogLevel::Unknown
+        match accepted {
+            Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false, explicit_warn),
+            _ if ambiguous_error && !explicit_warn => (LogLevel::Error, true, false),
+            other => (other.unwrap_or(LogLevel::Unknown), false, explicit_warn),
+        }
     }
+}
+
+#[inline]
+fn level_severity(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Error => 6,
+        LogLevel::Fail => 5,
+        LogLevel::Warn => 4,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 2,
+        LogLevel::Trace => 1,
+        LogLevel::Unknown => 0,
+    }
+}
+
+/// True when an error/fail keyword at `match_start` is immediately preceded by
+/// a standalone zero count ("0 failed", "(0 errors)") or benign negation
+/// ("no error", "without error"). Splits on whitespace so hyphenated
+/// identifiers like `worker-0 ERROR` or timestamps like `10:00:00 ERROR` are
+/// never skipped, and preserves test assertions with expected/actual contrasts
+/// (e.g. `expected no error, got EOF`).
+/// True when the whitespace token right before `match_start` is a standalone
+/// zero (`0`, `(0`, `zero`).
+fn follows_zero(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    cleaned == "0" || cleaned.eq_ignore_ascii_case("zero")
+}
+
+/// True when the whitespace token right before `match_start` is a number
+/// (`2 WARNING entries`), so the keyword names what was counted.
+fn follows_count(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when the level keyword at `start..end` is written as a level marker:
+/// all caps (`WARN`), or set off by `[`/`=` before or `:`/`]` after
+/// (`Warning: ...`, `[warn]`, `level=warn`), unlike prose such as `warning
+/// threshold`.
+fn is_level_marker(line: &str, start: usize, end: usize) -> bool {
+    let keyword = &line[start..end];
+    keyword.bytes().all(|b| b.is_ascii_uppercase())
+        || line[..start].ends_with(['[', '='])
+        || line[end..].starts_with([':', ']'])
+}
+
+/// True when the `0` before `match_start` is a numbered ID (`worker 0 ERROR`,
+/// `[shard 0 FATAL`) rather than a prose count (`with 0 ERROR entries`).
+fn follows_numbered_id(line: &str, match_start: usize) -> bool {
+    const ID_NOUNS: [&str; 16] = [
+        "worker",
+        "thread",
+        "shard",
+        "node",
+        "rank",
+        "replica",
+        "pod",
+        "partition",
+        "executor",
+        "gpu",
+        "cpu",
+        "core",
+        "task",
+        "job",
+        "process",
+        "slot",
+    ];
+    let noun = line[..match_start]
+        .split_whitespace()
+        .rev()
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    ID_NOUNS.iter().any(|id| noun.eq_ignore_ascii_case(id))
+}
+
+fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
+    let prefix = line[..match_start].trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    let last_token = words.last().copied().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    if follows_zero(line, match_start) {
+        // A level after a numbered ID is the ID's level in any case
+        // (`worker 0 error: disk full`). An explicit uppercase level token
+        // after a prose `0` stays an error, at low confidence (`with 0 ERROR
+        // entries`). Only lowercase count phrasing is a zero count.
+        if follows_numbered_id(line, match_start) {
+            return false;
+        }
+        let keyword_onward = &line[match_start..];
+        return !["ERROR", "FATAL", "CRITICAL"]
+            .iter()
+            .any(|kw| keyword_onward.starts_with(kw));
+    }
+    if cleaned.eq_ignore_ascii_case("no") || cleaned.eq_ignore_ascii_case("without") {
+        // Cancel negation when immediately preceded by an expectation cue
+        // ("expected no error", "want no error"), OR when immediately preceded
+        // by an actual-value cue ("got no error; want EOF") followed by a
+        // nearby expectation cue after the error keyword.
+        let prev_word = words
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| words.get(idx))
+            .copied()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_expected_contrast = prev_word.eq_ignore_ascii_case("expected")
+            || prev_word.eq_ignore_ascii_case("expect")
+            || prev_word.eq_ignore_ascii_case("expecting")
+            || prev_word.eq_ignore_ascii_case("want")
+            || prev_word.eq_ignore_ascii_case("wanted");
+        if is_expected_contrast {
+            return false;
+        }
+        let is_actual_cue = prev_word.eq_ignore_ascii_case("got")
+            || prev_word.eq_ignore_ascii_case("received")
+            || prev_word.eq_ignore_ascii_case("returned");
+        if is_actual_cue {
+            // Skip past the matched error/fail word itself, then require an
+            // immediate trailing assertion clause like `; want EOF` or `, expected EOF`
+            // (so "returned no error and completed as expected" stays negated).
+            let after_kw =
+                line[match_start..].trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            let next_clause = after_kw.trim_start_matches([';', ',', ':', ' ', '\t', '-', '(']);
+            let mut clause_words = next_clause.split_whitespace();
+            let mut first_after = clause_words
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if first_after.eq_ignore_ascii_case("but") {
+                first_after = clause_words
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            }
+            if (first_after.eq_ignore_ascii_case("want")
+                || first_after.eq_ignore_ascii_case("wanted")
+                || first_after.eq_ignore_ascii_case("expected")
+                || first_after.eq_ignore_ascii_case("expect"))
+                && clause_words
+                    .next()
+                    .is_some_and(|tok| tok.chars().any(char::is_alphanumeric))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Find the exact `=== RUN` line indices that belong to failed Go tests,
+/// scoped per package block (`ok  \t` / `FAIL\t` resets the active map) so
+/// passing runs with the same test name in another package are never promoted.
+fn find_failed_go_run_indices(lines: &[&str]) -> BTreeSet<usize> {
+    let mut failed_runs = BTreeSet::new();
+    let mut active_runs: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("ok  \t") || trimmed.starts_with("FAIL\t") {
+            active_runs.clear();
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("=== RUN") {
+            if let Some(name) = rest.split_whitespace().next() {
+                active_runs.insert(name, idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("--- FAIL:") {
+            if let Some(name) = rest.split_whitespace().next() {
+                if let Some(run_idx) = active_runs.remove(name) {
+                    failed_runs.insert(run_idx);
+                }
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--- PASS:")
+            .or_else(|| trimmed.strip_prefix("--- SKIP:"))
+        {
+            if let Some(name) = rest.split_whitespace().next() {
+                active_runs.remove(name);
+            }
+        }
+    }
+    failed_runs
+}
+
+/// True when any `\n`-delimited line contains a carriage return (`\r`) BEFORE
+/// its trailing `\r+` terminator run (i.e. genuine progress-bar overwrites,
+/// not CRLF `\r\n` or PTY double-CR `\r\r\n`).
+fn has_inline_cr(content: &str) -> bool {
+    content
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').contains('\r'))
+}
+
+/// For each `\n`-delimited line that contains inline `\r` overwrites, drop
+/// only the pure progress redraws: a segment without a warning/fail/error
+/// level that the next segment redraws (same words, other numbers or bar).
+/// `ERROR x\rDownloading 10%\rDownloading 40%\rpermission denied` keeps the
+/// error, `Downloading 40%` and the cause. Blank segments carry nothing and
+/// are dropped too. Kept segments stay on one `\r`-joined line, so the line
+/// count, context windows and record boundaries match the input. The trailing
+/// `\r+` terminator run (CRLF, PTY `\r\r\n`) is kept as is.
+fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
+    let mut out = String::with_capacity(content.len());
+    for (idx, line) in content.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let body = line.trim_end_matches('\r');
+        let segments: Vec<&str> = body.split('\r').filter(|s| !s.trim().is_empty()).collect();
+        let mut kept = 0usize;
+        for (i, segment) in segments.iter().enumerate() {
+            let redrawn = segments
+                .get(i + 1)
+                .is_some_and(|next| is_progress_update_of(segment, next))
+                && !matches!(
+                    levels.classify_with_confidence(segment).0,
+                    LogLevel::Error | LogLevel::Fail | LogLevel::Warn
+                );
+            if !redrawn {
+                if kept > 0 {
+                    out.push('\r');
+                }
+                out.push_str(segment);
+                kept += 1;
+            }
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+/// True when `segment` is an earlier frame of the progress line `next`: both
+/// show progress (a percentage, an `n/m` count or a bar) and carry the same
+/// letters once digits, bars and punctuation are ignored (`Downloading 10%`
+/// vs `Downloading 100%`). Numbers alone are not progress: `HTTP 503` then
+/// `HTTP 200` are two attempts and both stay.
+fn is_progress_update_of(segment: &str, next: &str) -> bool {
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
+}
+
+/// True when `segment` reads as a progress frame, on affirmative evidence
+/// only: it is a bar (`[=====>`) or a curl meter row, or it ends in a whole
+/// counter (`100%`, `3/10`) and is either nothing but counters or leads with
+/// a progress verb (`Downloading libc: 100%`). A message that only ends in a
+/// number keeps its diagnostic rank (`No space left on device (used: 100%)`,
+/// `No space left on device: ../..`).
+fn is_progress_frame(segment: &str) -> bool {
+    let Some(last) = segment.split_whitespace().last() else {
+        return false;
+    };
+    let uncolored = without_sgr(last);
+    let token = uncolored.trim_matches(['(', ')', '[', ']']);
+    let is_counter = token.strip_suffix('%').is_some_and(is_decimal)
+        || token
+            .split_once('/')
+            .is_some_and(|(done, total)| is_decimal(done) && is_decimal(total));
+    let is_bar = token.chars().all(|c| "#=█▓▒░>-.".contains(c)) && shows_progress(token);
+    let words: Vec<String> = without_sgr(segment)
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    // The verb must lead the segment, optionally after one `label:` prefix
+    // (git's `remote: Counting objects`): a verb later in the text describes
+    // what failed (`No space left while updating cache (used: 100%)`).
+    let first_is_label = segment
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.ends_with(':'));
+    let lead = if first_is_label { 2 } else { 1 };
+    let names_progress = words.is_empty()
+        || words
+            .iter()
+            .take(lead)
+            .any(|w| PROGRESS_VERBS.contains(&w.as_str()));
+    (is_counter && names_progress) || is_bar || is_curl_meter_row(segment)
+}
+
+/// Words that announce a progress update (`Downloading`, git's `Receiving
+/// objects`, `Progress:`), the evidence `is_progress_frame` needs before it
+/// reads a trailing counter as a progress frame.
+const PROGRESS_VERBS: &[&str] = &[
+    "building",
+    "cloning",
+    "compiling",
+    "compressing",
+    "copying",
+    "counting",
+    "downloaded",
+    "downloading",
+    "extracting",
+    "fetching",
+    "indexing",
+    "installing",
+    "loading",
+    "processing",
+    "progress",
+    "pulling",
+    "pushing",
+    "receiving",
+    "resolving",
+    "syncing",
+    "transferring",
+    "unpacking",
+    "updating",
+    "uploading",
+    "verifying",
+    "writing",
+];
+
+/// True for a plain decimal amount: at least one digit and at most one `.`
+/// (`100`, `12.5`), so a path such as `../..` is not a number.
+fn is_decimal(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().filter(|b| *b == b'.').count() <= 1
+}
+
+/// `token` without ANSI color sequences (`ESC [ digits/; m`), so a colored
+/// counter (`100%\x1b[0m`) still reads as a counter.
+fn without_sgr(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find("\x1b[") {
+        let after = &rest[start + 2..];
+        let params = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b';')
+            .count();
+        if after.as_bytes().get(params) != Some(&b'm') {
+            out.push_str(&rest[..start + 2]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        rest = &after[params + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True when `segment` carries a progress indicator: `%`, a digit `/` digit
+/// count (`3/10`), a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`, or
+/// a curl meter row.
+fn shows_progress(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let fraction = bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'/' && w[2].is_ascii_digit());
+    let bar = segment
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(3)
+        .any(|w| w[0] == w[1] && w[1] == w[2] && "#=█▓▒░".contains(w[0]));
+    segment.contains('%') || fraction || bar || is_curl_meter_row(segment)
+}
+
+/// True when `segment` is a curl meter data row: twelve columns (three
+/// percentages, sizes and speeds with optional `k`/`M`/`G`/`T`/`P` units,
+/// then total, spent and left times as `--:--:--` or `0:00:03`, then the
+/// current speed). It has no `%`, unlike the meter header.
+fn is_curl_meter_row(segment: &str) -> bool {
+    let columns: Vec<&str> = segment.split_whitespace().collect();
+    let is_amount = |token: &str| is_decimal(token.trim_end_matches(['k', 'M', 'G', 'T', 'P']));
+    let is_time = |token: &str| {
+        let parts: Vec<&str> = token.split(':').collect();
+        parts.len() == 3
+            && (parts.iter().all(|p| *p == "--")
+                || parts.iter().enumerate().all(|(i, p)| {
+                    !p.is_empty()
+                        && (i == 0 || p.len() == 2)
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                }))
+    };
+    columns.len() == 12
+        && columns.iter().enumerate().all(|(i, column)| {
+            if (8..11).contains(&i) {
+                is_time(column)
+            } else {
+                is_amount(column)
+            }
+        })
+}
+
+/// Levels carried by the `\r`-separated segments of a line, for lines that
+/// still hold more than one segment after `collapse_inline_cr`.
+fn inline_cr_segment_levels(line: &str, levels: &LevelClassifier) -> Vec<LogLevel> {
+    let body = line.trim_end_matches('\r');
+    if !body.contains('\r') {
+        return Vec::new();
+    }
+    body.split('\r')
+        .map(|segment| levels.classify_with_confidence(segment).0)
+        .collect()
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -845,9 +1330,31 @@ fn collapse_trace_frames(
     }
 }
 
+/// Trace flavor opened by `line` or, on a line with inline `\r` overwrites,
+/// by any of its segments (`Compiling 10%\rthread 'main' panicked at ...`).
+fn trace_opener(line: &str) -> Option<TraceFlavor> {
+    StackTraceDetector::flavor_for(line).or_else(|| {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            return None;
+        }
+        body.split('\r').find_map(StackTraceDetector::flavor_for)
+    })
+}
+
 // ─── Summary detector ──────────────────────────────────────────────────
 
 fn is_summary_line(line: &str) -> bool {
+    // Exclude Go `go test -v` per-test progress lines — they start with
+    // `=== ` / `--- ` but are high-volume per-test noise, not summaries.
+    if line.starts_with("=== RUN")
+        || line.starts_with("=== PAUSE")
+        || line.starts_with("=== CONT")
+        || line.starts_with("--- PASS:")
+        || line.starts_with("--- SKIP:")
+    {
+        return false;
+    }
     // Python's _SUMMARY_PATTERNS (anchored at start of line):
     //   ^={3,}            → e.g. pytest separator
     //   ^-{3,}
@@ -856,6 +1363,10 @@ fn is_summary_line(line: &str) -> bool {
     //   ^(TOTAL|Total|Summary)
     //   ^(Build|Compile|Test).*(succeeded|failed|complete)
     if line.starts_with("===") || line.starts_with("---") {
+        return true;
+    }
+    // Go package-level summary lines (`ok  \tpkg\t0.812s`, `FAIL\tpkg\t1.421s`).
+    if line.starts_with("ok  \t") || line.starts_with("FAIL\t") {
         return true;
     }
     let bytes = line.as_bytes();
@@ -1155,7 +1666,16 @@ impl LogCompressor {
         ccr_source: &str,
     ) -> (LogCompressionResult, LogCompressorStats) {
         let mut stats = LogCompressorStats::default();
-        let lines: Vec<&str> = content.split('\n').collect();
+        // Drop terminal progress-bar redraws (`foo 10%\rfoo 100%` keeps `foo 100%`)
+        // in place: no line is added or removed, and CRLF (`\r\n`) endings stay.
+        let cleaned_owned: String;
+        let effective_content: &str = if has_inline_cr(content) {
+            cleaned_owned = collapse_inline_cr(content, &self.levels);
+            &cleaned_owned
+        } else {
+            content
+        };
+        let lines: Vec<&str> = effective_content.split('\n').collect();
         let original_line_count = lines.len();
 
         if original_line_count < self.config.min_lines_for_ccr {
@@ -1189,6 +1709,31 @@ impl LogCompressor {
         let mut cache_key = None;
         if self.config.enable_ccr {
             if ratio >= self.config.min_compression_ratio_for_ccr {
+                if stats.unclassified_fallback {
+                    // The fallback excerpt is too large to emit a retrieval
+                    // marker, so the lines it left out could not be fetched
+                    // back. Unclassified lines carry no severity to tell
+                    // which of them matter, so keep the whole log.
+                    stats.ccr_skip_reason =
+                        Some("fallback excerpt above ccr ratio; returned verbatim");
+                    // Whole-input counts still describe the input; only the
+                    // selection changed, and now every line is kept.
+                    let mut verbatim_stats = output_stats;
+                    verbatim_stats.insert("selected".into(), original_line_count as u64);
+                    return (
+                        LogCompressionResult {
+                            compressed: content.to_string(),
+                            original: content.to_string(),
+                            original_line_count,
+                            compressed_line_count: original_line_count,
+                            format_detected: format,
+                            compression_ratio: 1.0,
+                            cache_key: None,
+                            stats: verbatim_stats,
+                        },
+                        stats,
+                    );
+                }
                 stats.ccr_skip_reason = Some("compression ratio too high");
             } else if let Some(store) = store {
                 let key = md5_hex_24(ccr_source);
@@ -1238,11 +1783,20 @@ impl LogCompressor {
         let mut active: Option<TraceFlavor> = None;
         let mut trace_lines = 0usize;
         let short_summary_entries = pytest_short_summary_entries(lines);
+        // Associate each `--- FAIL: <TestName>` with its matching `=== RUN` line
+        // within the same Go package block so passing runs in other packages are
+        // never promoted, and keep the anchor score low (0.05) so failure
+        // diagnostics outrank `=== RUN` headers under binding line caps.
+        let failed_go_run_indices = find_failed_go_run_indices(lines);
 
         for (i, line) in lines.iter().enumerate() {
             let mut entry = LogLine::new(i, *line);
-            entry.level = self.levels.classify(line);
+            (entry.level, entry.low_confidence_error) = self.levels.classify_with_confidence(line);
+            let is_failed_go_run = failed_go_run_indices.contains(&i);
             entry.is_summary = is_summary_line(line) || short_summary_entries.contains_key(&i);
+            if is_failed_go_run {
+                entry.is_summary = true;
+            }
 
             // Stack-trace state machine: open on a new flavor match, then
             // mark subsequent lines until the flavor terminates or we hit
@@ -1257,7 +1811,7 @@ impl LogCompressor {
                     // Re-check the current line against opener — chained
                     // traces start a new flavor on the same line that
                     // terminated the previous one.
-                    if let Some(new_flavor) = StackTraceDetector::flavor_for(line) {
+                    if let Some(new_flavor) = trace_opener(line) {
                         active = Some(new_flavor);
                         trace_lines = 1;
                         entry.is_stack_trace = true;
@@ -1277,13 +1831,18 @@ impl LogCompressor {
                     entry.is_stack_trace = true;
                     trace_lines += 1;
                 }
-            } else if let Some(flavor) = StackTraceDetector::flavor_for(line) {
+            } else if let Some(flavor) = trace_opener(line) {
                 active = Some(flavor);
                 trace_lines = 1;
                 entry.is_stack_trace = true;
             }
 
             entry.score = score_log_line(&entry);
+            if is_failed_go_run {
+                // Keep as a context anchor with score below unlabeled diagnostics
+                // (0.1) so RUN headers never displace failure messages under a cap.
+                entry.score = 0.05;
+            }
             out.push(entry);
         }
         out
@@ -1308,6 +1867,7 @@ impl LogCompressor {
 
         // Single pass to categorize (Python does 4).
         let mut errors: Vec<LogLine> = Vec::new();
+        let mut low_confidence_errors: Vec<LogLine> = Vec::new();
         let mut fails: Vec<LogLine> = Vec::new();
         let mut warnings: Vec<LogLine> = Vec::new();
         let mut summaries: Vec<LogLine> = Vec::new();
@@ -1316,6 +1876,9 @@ impl LogCompressor {
 
         for line in log_lines {
             match line.level {
+                LogLevel::Error if line.low_confidence_error => {
+                    low_confidence_errors.push(line.clone())
+                }
                 LogLevel::Error => errors.push(line.clone()),
                 LogLevel::Fail => fails.push(line.clone()),
                 LogLevel::Warn => warnings.push(line.clone()),
@@ -1341,10 +1904,26 @@ impl LogCompressor {
         // line-number-ordered output without an extra sort pass.
         let _ = (); // appease style; the BTreeSet ordering relies on Ord impl below.
 
-        for line in self.select_with_first_last(&errors, self.config.max_errors) {
+        let genuine_errors = self.select_with_first_last(&errors, self.config.max_errors);
+        // Low-confidence errors only fill quota that genuine errors left unused.
+        // Endpoint retention can return more than max_errors, so saturate and
+        // cap the low-confidence pick at the spare quota.
+        let low_confidence_quota = self.config.max_errors.saturating_sub(genuine_errors.len());
+        for line in genuine_errors {
             selected.insert(line);
         }
-        for line in self.select_with_first_last(&fails, self.config.max_errors) {
+        if low_confidence_quota > 0 {
+            for line in self
+                .select_with_first_last(&low_confidence_errors, low_confidence_quota)
+                .into_iter()
+                .take(low_confidence_quota)
+            {
+                selected.insert(line);
+            }
+        }
+        let picked_fails = self.select_with_first_last(&fails, self.config.max_errors);
+        let mut spare_fails = self.config.max_errors.saturating_sub(picked_fails.len());
+        for line in picked_fails {
             selected.insert(line);
         }
 
@@ -1355,8 +1934,40 @@ impl LogCompressor {
         } else {
             warnings
         };
+        let mut spare_warnings = self.config.max_warnings.saturating_sub(warnings.len());
         for line in warnings.into_iter().take(self.config.max_warnings) {
             selected.insert(line);
+        }
+
+        // A line ranks by its highest level, but a lower-level `\r` segment on
+        // it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
+        // spare quota, so it never displaces a line kept by its own level.
+        // It is capped at the admitting level's score, so under the global
+        // line cap it cannot evict an error the error quota picked.
+        for line in log_lines {
+            if spare_fails == 0 && spare_warnings == 0 {
+                break;
+            }
+            for level in inline_cr_segment_levels(&line.content, &self.levels) {
+                let spare = match level {
+                    LogLevel::Fail if line.level == LogLevel::Error => &mut spare_fails,
+                    LogLevel::Warn if matches!(line.level, LogLevel::Error | LogLevel::Fail) => {
+                        &mut spare_warnings
+                    }
+                    _ => continue,
+                };
+                if *spare > 0 && !selected.contains(line) {
+                    *spare -= 1;
+                    let as_admitted = LogLine {
+                        level,
+                        low_confidence_error: false,
+                        ..line.clone()
+                    };
+                    let mut admitted = line.clone();
+                    admitted.score = score_log_line(&as_admitted).min(line.score);
+                    selected.insert(admitted);
+                }
+            }
         }
 
         let mut collapsed_frame_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1392,6 +2003,29 @@ impl LogCompressor {
             }
         }
 
+        // Nothing above matched: no ERROR/FAIL/WARN line, trace or summary.
+        // Selecting nothing would compress the whole log away, including a
+        // failure reported in words the level classifier does not know
+        // ("Killed", "Segmentation fault (core dumped)", "npm ERR!",
+        // "permission denied"). Keep the unclassified lines that stand out.
+        let mut fallback_numbers: BTreeSet<usize> = BTreeSet::new();
+        let mut line_cap = adaptive_max;
+        if selected.is_empty() {
+            // `compute_optimal_k` never goes below its minimum of 10, even
+            // when `max_total_lines` is smaller. Lines kept by the fallback
+            // were not kept before, so they honour the configured cap.
+            line_cap = adaptive_max.min(self.config.max_total_lines);
+            // Cap here, while candidates are still ranked by rarity: the
+            // global cap below orders reserved lines by position, so more
+            // reserved lines than it keeps would lose the rarest one.
+            let cap = self.config.max_errors.min(line_cap);
+            for line in self.select_unclassified_outliers(log_lines, cap) {
+                fallback_numbers.insert(line.line_number);
+                selected.insert(line);
+            }
+            stats.unclassified_fallback = !fallback_numbers.is_empty();
+        }
+
         // Add context lines around every selected entry.
         let selected_indices: BTreeSet<usize> = selected.iter().map(|l| l.line_number).collect();
         let mut context_indices: BTreeSet<usize> = BTreeSet::new();
@@ -1416,12 +2050,16 @@ impl LogCompressor {
         }
 
         let mut ordered: Vec<LogLine> = selected.into_iter().collect();
-        if ordered.len() > adaptive_max {
-            let reserved = if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
-                pytest_cap_reserve(log_lines, &short_summary)
-            } else {
-                BTreeSet::new()
-            };
+        if ordered.len() > line_cap {
+            let mut reserved =
+                if self.config.keep_summary_lines && !short_summary_entries.is_empty() {
+                    pytest_cap_reserve(log_lines, &short_summary)
+                } else {
+                    BTreeSet::new()
+                };
+            // Context lines score the same as the outliers they surround;
+            // reserve the outliers so the cap trims context, not them.
+            reserved.extend(fallback_numbers.iter().copied());
             for line in log_lines
                 .iter()
                 .filter(|l| reserved.contains(&l.line_number))
@@ -1433,8 +2071,8 @@ impl LogCompressor {
                     ordered.push(line.clone());
                 }
             }
-            stats.lines_dropped_by_global_cap += ordered.len() - adaptive_max;
-            // Sort reserved lines first, then by score desc; take top adaptive_max,
+            stats.lines_dropped_by_global_cap += ordered.len() - line_cap;
+            // Sort reserved lines first, then by score desc; take top line_cap,
             // restore line order.
             ordered.sort_by(|a, b| {
                 reserved
@@ -1456,10 +2094,85 @@ impl LogCompressor {
                     })
                     .then_with(|| a.line_number.cmp(&b.line_number))
             });
-            ordered.truncate(adaptive_max);
+            ordered.truncate(line_cap);
             ordered.sort_by_key(|l| l.line_number);
         }
         ordered
+    }
+
+    /// Unclassified lines whose shape is rare in the log, rarest first and
+    /// then latest first, at most `cap` of them, returned in line order. A
+    /// shape is rare when it occurs on at most a tenth of the lines (and at
+    /// least once); that bounds each shape, while `cap` bounds the total.
+    ///
+    /// The shape ignores digits, so the repeated lines of a progress or
+    /// request log share one shape and do not qualify, while a failure that
+    /// repeats a few times (three `Killed` lines) still does. When every
+    /// line is distinct, the cap keeps the end of the output, where a
+    /// command reports how it finished. When no shape is rare (a log made
+    /// only of progress lines, or only of `Killed`), shape cannot tell noise
+    /// from failure, so the last unclassified line is kept for the same
+    /// reason.
+    fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
+        // Only unclassified lines need a shape: the level comes from the
+        // words of a line, which the shape keeps, so an unclassified line
+        // never shares a shape with a classified one. A labeled line with an
+        // unlabeled `\r` segment also counts, ranked by the shape of that
+        // segment alone, so an `INFO` frame cannot hide the cause after it
+        // (`INFO Checking cache\rNo space left on device`). When that text is
+        // only progress frames (`Downloading libc: 100%\rINFO Cached libc`),
+        // it ranks below every diagnostic candidate.
+        let unclassified: Vec<(&LogLine, String, bool)> = log_lines
+            .iter()
+            .filter_map(|l| {
+                let (shape, progress_only) = if l.level == LogLevel::Unknown {
+                    (line_shape(&l.content), false)
+                } else {
+                    let body = l.content.trim_end_matches('\r');
+                    if !body.contains('\r') {
+                        return None;
+                    }
+                    let causes: Vec<&str> = body
+                        .split('\r')
+                        .filter(|segment| {
+                            self.levels.classify_with_confidence(segment).0 == LogLevel::Unknown
+                        })
+                        .collect();
+                    let progress_only = causes.iter().all(|segment| is_progress_frame(segment));
+                    (line_shape(&causes.join(" ")), progress_only)
+                };
+                (!shape.is_empty()).then_some((l, shape, progress_only))
+            })
+            .collect();
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
+        for (_, shape, _) in &unclassified {
+            *counts.entry(shape.as_str()).or_insert(0) += 1;
+        }
+        let rare_limit = (log_lines.len() / 10).max(1);
+        // Rank by (progress only, count, latest first) on references; clone
+        // only what is kept.
+        let mut ranked: Vec<(bool, usize, &LogLine)> = unclassified
+            .iter()
+            .filter_map(|(line, shape, progress_only)| {
+                let count = counts[shape.as_str()];
+                (count <= rare_limit).then_some((*progress_only, count, *line))
+            })
+            .collect();
+        if ranked.is_empty() {
+            if let Some((last, _, _)) = unclassified.last() {
+                ranked.push((false, 0, *last));
+            }
+        }
+        ranked.sort_by_key(|(progress_only, count, line)| {
+            (*progress_only, *count, std::cmp::Reverse(line.line_number))
+        });
+        ranked.truncate(cap);
+        let mut outliers: Vec<LogLine> = ranked
+            .into_iter()
+            .map(|(_, _, line)| line.clone())
+            .collect();
+        outliers.sort_by_key(|l| l.line_number);
+        outliers
     }
 
     pub fn select_with_first_last(&self, lines: &[LogLine], max_count: usize) -> Vec<LogLine> {
@@ -1602,6 +2315,26 @@ impl LogCompressor {
     }
 }
 
+/// A line with every run of ASCII digits replaced by `0` and surrounding
+/// whitespace trimmed, so lines that differ only in counters, timestamps or
+/// ids share a shape.
+fn line_shape(content: &str) -> String {
+    let mut shape = String::with_capacity(content.len());
+    let mut in_digits = false;
+    for ch in content.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                shape.push('0');
+            }
+            in_digits = true;
+        } else {
+            shape.push(ch);
+            in_digits = false;
+        }
+    }
+    shape
+}
+
 fn count_level(lines: &[LogLine], level: LogLevel) -> u64 {
     lines.iter().filter(|l| l.level == level).count() as u64
 }
@@ -1635,6 +2368,10 @@ fn score_log_line(line: &LogLine) -> f32 {
     };
     let stack_boost: f32 = if line.is_stack_trace { 0.3 } else { 0.0 };
     let summary_boost: f32 = if line.is_summary { 0.4 } else { 0.0 };
+    if line.low_confidence_error {
+        // Above routine lines, below every genuine error (which scores 1.0).
+        return (0.6 + stack_boost + summary_boost).min(0.9_f32);
+    }
     (level_score + stack_boost + summary_boost).min(1.0_f32)
 }
 
@@ -1846,6 +2583,7 @@ mod tests {
             level,
             is_stack_trace,
             is_summary,
+            low_confidence_error: false,
             score: 0.0,
         };
         let info = score_log_line(&line(LogLevel::Info, false, false));
@@ -2587,6 +3325,7 @@ mod tests {
             level: LogLevel::Error,
             is_stack_trace: true,
             is_summary: true,
+            low_confidence_error: false,
             score: 0.0,
         };
         // Documented cap (Bug #4 in the audit); preserves Python behavior.
@@ -2765,5 +3504,1007 @@ mod tests {
         let (result, stats) = c.compress(&content, 1.0);
         assert_eq!(stats.runtime_frames_collapsed, 0);
         assert!(!result.compressed.contains("frames collapsed]"));
+    }
+
+    #[test]
+    fn level_classifier_picks_highest_severity_and_ignores_negated_zero() {
+        let lc = LevelClassifier::new();
+        assert_eq!(
+            lc.classify("2026-12-09T10:00:00Z INFO Request failed: timeout"),
+            LogLevel::Fail
+        );
+        assert_eq!(
+            lc.classify("2026-12-09T10:00:00Z WARN Fatal error in worker"),
+            LogLevel::Error
+        );
+        // Hyphenated identifier ending in 0 must NOT be treated as a zero count.
+        assert_eq!(
+            lc.classify("worker-0 ERROR database connection lost"),
+            LogLevel::Error
+        );
+        // Negated/zero summary counts must not classify as Fail/Error.
+        assert_eq!(
+            lc.classify("Summary: 120 passed, 0 failed, 0 errors"),
+            LogLevel::Unknown
+        );
+        assert_eq!(lc.classify("INFO completed with no errors"), LogLevel::Info);
+        // Assertion contrasts ("expected no error, got EOF") must stay Error,
+        // while benign success logs ("INFO got response without error") stay Info.
+        assert_eq!(
+            lc.classify("    auth_test.go:88: expected no error, got EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error; want EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error, but expected EOF"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error (expected EOF)"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("    auth_test.go:88: got no error; want アクセス"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("INFO health check returned no error (expected)"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            lc.classify("INFO health check returned no error and completed as expected"),
+            LogLevel::Info
+        );
+        assert_eq!(
+            lc.classify("INFO got response without error"),
+            LogLevel::Info
+        );
+    }
+
+    #[test]
+    fn level_classifier_keeps_explicit_level_after_numeric_prefix_id() {
+        let lc = LevelClassifier::new();
+        for line in [
+            "worker 0 ERROR database connection lost",
+            "thread 0 ERROR panic in handler",
+            "shard 0 FATAL out of memory",
+        ] {
+            assert_eq!(lc.classify(line), LogLevel::Error, "{line}");
+        }
+        // Devin counterexamples: an outer level or a noun after the keyword
+        // must not turn a worker ID into a count.
+        assert_eq!(
+            lc.classify("[INFO] worker 0 ERROR database connection lost"),
+            LogLevel::Error
+        );
+        assert_eq!(
+            lc.classify("worker 0 ERROR messages exceeded queue capacity"),
+            LogLevel::Error
+        );
+        // Lowercase count phrasing stays a zero count.
+        assert_eq!(lc.classify("found 0 errors"), LogLevel::Unknown);
+        assert_eq!(
+            lc.classify("build finished with 0 failed"),
+            LogLevel::Unknown
+        );
+        // An uppercase level token after a prose `0` is likely a count: it
+        // stays Error (so a lone one is kept) but at low confidence, ranked
+        // below genuine errors and outside their quota.
+        for line in [
+            "Summary: 0 ERROR",
+            "INFO completed with 0 ERROR entries",
+            // A later lower-severity match must not promote the zero count.
+            "INFO completed with 0 ERROR entries and 2 WARNING entries",
+        ] {
+            assert_eq!(
+                lc.classify_with_confidence(line),
+                (LogLevel::Error, true),
+                "{line}"
+            );
+        }
+        // An explicit warning level beside a zero-count ERROR stays a warning.
+        assert_eq!(
+            lc.classify_with_confidence(
+                "WARN: falling back to read-only mode after observing 0 ERROR entries"
+            ),
+            (LogLevel::Warn, false)
+        );
+        // A numbered ID before the `0` makes the level explicit.
+        for line in [
+            "worker 0 ERROR database connection lost",
+            "[shard 0 FATAL out of memory",
+        ] {
+            assert_eq!(
+                lc.classify_with_confidence(line),
+                (LogLevel::Error, false),
+                "{line}"
+            );
+        }
+        // An accepted FAIL is not demoted by a zero-count ERROR, in either order.
+        assert_eq!(
+            lc.classify_with_confidence("FAIL: expected 0 ERROR entries, found 2"),
+            (LogLevel::Fail, false)
+        );
+        assert_eq!(
+            lc.classify_with_confidence("expected 0 ERROR entries: FAIL"),
+            (LogLevel::Fail, false)
+        );
+        // A genuine error elsewhere in the line wins over the `0 ERROR` match.
+        assert_eq!(
+            lc.classify_with_confidence("worker 0 ERROR then FATAL: disk full"),
+            (LogLevel::Error, false)
+        );
+        assert_eq!(
+            lc.classify_with_confidence("ERROR disk full"),
+            (LogLevel::Error, false)
+        );
+    }
+
+    #[test]
+    fn zero_count_error_reports_do_not_crowd_out_genuine_error() {
+        let mut lines: Vec<String> = Vec::new();
+        for report in 0..12 {
+            if report == 11 {
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} before failure")));
+                lines.push("ERROR disk full".into());
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} after failure")));
+            }
+            lines.push("INFO completed with 0 ERROR entries".into());
+            lines.extend((0..6).map(|i| format!("INFO routine batch {report}.{i} processed")));
+        }
+        let content = lines.join("\n");
+        let (res, _) = cmp().compress(&content, 1.0);
+        assert!(res.compressed.len() < content.len());
+        assert!(res.compressed.contains("ERROR disk full"));
+    }
+
+    /// Long routine log with `special` lines at the given indices, each far
+    /// outside the others' context windows.
+    fn routine_log_with(special: &[(usize, String)], len: usize) -> String {
+        let mut lines: Vec<String> = (0..len)
+            .map(|i| format!("INFO routine batch {i} processed"))
+            .collect();
+        for (idx, line) in special {
+            lines[*idx] = line.clone();
+        }
+        lines.join("\n")
+    }
+
+    fn info_noise_with(needles: &[&str]) -> String {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| {
+                format!(
+                    "2026-11-30T10:00:{:02}Z INFO worker-{} step {i} ok",
+                    i % 60,
+                    i % 7
+                )
+            })
+            .collect();
+        for (j, needle) in needles.iter().enumerate() {
+            lines.insert(200 + j, (*needle).to_string());
+        }
+        lines.join("\n")
+    }
+
+    fn ten_genuine_errors_from(start: usize) -> Vec<(usize, String)> {
+        (0..10)
+            .map(|i| (start + i * 10, format!("ERROR genuine failure {i}")))
+            .collect()
+    }
+
+    #[test]
+    fn spare_error_quota_never_underflows_or_overfills() {
+        // max_errors=1 with both endpoints kept: two genuine errors exceed
+        // the quota; zero-count reports must not panic or slip in.
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            max_errors: 1,
+            ..LogCompressorConfig::default()
+        });
+        let mut special = vec![
+            (20, "ERROR first genuine".to_string()),
+            (150, "ERROR last genuine".to_string()),
+        ];
+        special.extend([60, 100].map(|i| (i, "INFO completed with 0 ERROR entries".to_string())));
+        let (res, _) = compressor.compress(&routine_log_with(&special, 200), 1.0);
+        assert!(res.compressed.contains("ERROR first genuine"));
+        assert!(res.compressed.contains("ERROR last genuine"));
+        assert!(!res.compressed.contains("0 ERROR entries"));
+
+        // Default quota of ten with nine genuine errors: one spare slot admits
+        // exactly one of two distant zero-count reports.
+        let mut special: Vec<(usize, String)> = ten_genuine_errors_from(20);
+        special.pop();
+        special.push((150, "INFO first report with 0 ERROR entries".into()));
+        special.push((190, "INFO second report with 0 ERROR entries".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert_eq!(res.compressed.matches("with 0 ERROR entries").count(), 1);
+    }
+
+    #[test]
+    fn zero_count_report_with_warning_does_not_crowd_out_genuine_error() {
+        let mut lines: Vec<String> = Vec::new();
+        for report in 0..12 {
+            if report == 11 {
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} before failure")));
+                lines.push("ERROR disk full".into());
+                lines.extend((0..5).map(|i| format!("INFO routine step {i} after failure")));
+            }
+            lines.push("INFO completed with 0 ERROR entries and 2 WARNING entries".into());
+            lines.extend((0..6).map(|i| format!("INFO routine batch {report}.{i} processed")));
+        }
+        let content = lines.join("\n");
+        let (res, _) = cmp().compress(&content, 1.0);
+        assert!(res.compressed.len() < content.len());
+        assert!(res.compressed.contains("ERROR disk full"));
+    }
+
+    #[test]
+    fn explicit_fail_with_zero_error_count_kept_when_error_quota_full() {
+        let mut special = ten_genuine_errors_from(20);
+        special.push((180, "FAIL: expected 0 ERROR entries, found 2".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert!(res
+            .compressed
+            .contains("FAIL: expected 0 ERROR entries, found 2"));
+    }
+
+    #[test]
+    fn numbered_worker_error_kept_before_full_error_quota() {
+        let mut special = ten_genuine_errors_from(60);
+        special.push((20, "worker 0 ERROR database connection lost".into()));
+        let (res, _) = cmp().compress(&routine_log_with(&special, 230), 1.0);
+        assert!(res
+            .compressed
+            .contains("worker 0 ERROR database connection lost"));
+    }
+
+    #[test]
+    fn inline_cr_progress_keeps_earlier_error_segment() {
+        let special = [(
+            100,
+            "ERROR database connection lost\rDownloading 10%\rDownloading 100%".to_string(),
+        )];
+        let (res, _) = cmp().compress(&routine_log_with(&special, 200), 1.0);
+        assert!(res.compressed.contains("ERROR database connection lost"));
+        assert!(res.compressed.contains("Downloading 100%"));
+        assert!(!res.compressed.contains("Downloading 10%\r"));
+    }
+
+    /// `max_errors=3` with two errors before and one after `diagnostic`, all
+    /// outside each other's context windows: the error quota is full.
+    fn compress_between_full_error_quota(diagnostic: &str) -> String {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            max_errors: 3,
+            ..LogCompressorConfig::default()
+        });
+        let special = [
+            (20, "ERROR first failure".to_string()),
+            (60, "ERROR second failure".to_string()),
+            (120, diagnostic.to_string()),
+            (180, "ERROR final failure".to_string()),
+        ];
+        compressor
+            .compress(&routine_log_with(&special, 230), 1.0)
+            .0
+            .compressed
+    }
+
+    #[test]
+    fn inline_cr_warning_segment_kept_when_error_quota_full() {
+        for diagnostic in [
+            "WARN: falling back to read-only mode\rERROR retrying",
+            "ERROR retrying\rWARN: falling back to read-only mode",
+        ] {
+            let compressed = compress_between_full_error_quota(diagnostic);
+            assert!(
+                compressed.contains("WARN: falling back to read-only mode"),
+                "{diagnostic:?}: {compressed}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_warning_with_zero_error_count_kept_when_error_quota_full() {
+        let diagnostic = "WARN: falling back to read-only mode after observing 0 ERROR entries";
+        assert!(compress_between_full_error_quota(diagnostic).contains(diagnostic));
+    }
+
+    #[test]
+    fn inline_cr_unclassified_diagnostic_kept_for_fallback() {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let special = [(
+            100,
+            "permission denied: /var/lib/postgres/data\rDownloading 100%".to_string(),
+        )];
+        let (res, _) = compressor.compress(&routine_log_with(&special, 200), 1.0);
+        assert!(
+            res.compressed
+                .contains("permission denied: /var/lib/postgres/data"),
+            "{}",
+            res.compressed
+        );
+    }
+
+    /// `\r`-joined lines in a 200-line INFO log (default settings, CCR off):
+    /// `(line, segments that must survive, redraw frames that must not)`.
+    /// The PR target keeps the whole physical line whenever it keeps the line,
+    /// so every non-redraw segment must survive here too; only progress frames
+    /// overwritten by the next frame of the same line may go.
+    const INLINE_CR_CASES: &[(&str, &[&str], &[&str])] = &[
+        // Diagnostic first.
+        (
+            "ERROR: download aborted\rDownloading 10%\rDownloading 20%\rDownloading 40%",
+            &["ERROR: download aborted", "Downloading 40%"],
+            &["Downloading 10%", "Downloading 20%"],
+        ),
+        // Diagnostic in the middle of two redraw runs.
+        (
+            "Downloading 10%\rDownloading 20%\rERROR: checksum mismatch\rDownloading 30%\rDownloading 90%",
+            &["Downloading 20%", "ERROR: checksum mismatch", "Downloading 90%"],
+            &["Downloading 10%", "Downloading 30%"],
+        ),
+        // Redraw run ending in an unlabeled cause after an error.
+        (
+            "ERROR: download aborted\rDownloading 10%\rDownloading 20%\rDownloading 30%\rDownloading 40%\rpermission denied: /cache/archive",
+            &["ERROR: download aborted", "Downloading 40%", "permission denied: /cache/archive"],
+            &["Downloading 10%", "Downloading 20%", "Downloading 30%"],
+        ),
+        // Unlabeled cause last, no labeled diagnostic anywhere.
+        (
+            "Downloading 10%\rDownloading 50%\rpermission denied: /cache/archive",
+            &["Downloading 50%", "permission denied: /cache/archive"],
+            &["Downloading 10%"],
+        ),
+        // Several diagnostics of mixed severity.
+        (
+            "WARN: slow mirror\rDownloading 10%\rDownloading 20%\rERROR: download aborted\rFAILED: fetch step",
+            &["WARN: slow mirror", "Downloading 20%", "ERROR: download aborted", "FAILED: fetch step"],
+            &["Downloading 10%"],
+        ),
+        // Only redraws.
+        (
+            "Downloading 10%\rDownloading 50%\rDownloading 100%",
+            &["Downloading 100%"],
+            &["Downloading 10%", "Downloading 50%"],
+        ),
+        // Redraws with trailing text are not redraws of each other.
+        (
+            "Downloading 10%\rDownloading 100% done\rcleanup: removed temp files",
+            &["Downloading 10%", "Downloading 100% done", "cleanup: removed temp files"],
+            &[],
+        ),
+        // CRLF terminator and a blank segment.
+        (
+            "ERROR: download aborted\r \rDownloading 10%\rDownloading 40%\r",
+            &["ERROR: download aborted", "Downloading 40%\r"],
+            &["Downloading 10%"],
+        ),
+        // Labeled frames are never treated as redraws.
+        (
+            "WARN: retry 1 of 3\rWARN: retry 2 of 3\rERROR: giving up",
+            &["WARN: retry 1 of 3", "WARN: retry 2 of 3", "ERROR: giving up"],
+            &[],
+        ),
+    ];
+
+    #[test]
+    fn inline_cr_keeps_every_segment_except_progress_redraws() {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        for (line, keep, drop) in INLINE_CR_CASES {
+            let input = routine_log_with(&[(100, line.to_string())], 200);
+            let (res, _) = compressor.compress(&input, 1.0);
+            let out = &res.compressed;
+            assert_eq!(res.original_line_count, 200, "{line:?}");
+            for segment in *keep {
+                assert!(out.contains(segment), "{line:?} lost {segment:?}:\n{out}");
+            }
+            for frame in *drop {
+                assert!(
+                    !out.contains(&format!("{frame}\r")),
+                    "{line:?} kept {frame:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_count_error_with_prose_warning_uses_spare_error_quota() {
+        let warnings = [
+            "WARN cache miss",
+            "WARN slow mirror",
+            "WARN retrying upload",
+            "WARN disk nearly full",
+            "WARN deprecated flag used",
+        ];
+        let mut special: Vec<(usize, String)> = warnings
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (10 + 20 * i, w.to_string()))
+            .collect();
+        let error = "0 ERROR: disk exceeded its warning threshold";
+        special.push((160, error.to_string()));
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let (res, _) = compressor.compress(&routine_log_with(&special, 220), 1.0);
+        assert!(res.compressed.contains(error), "{}", res.compressed);
+    }
+
+    #[test]
+    fn short_log_with_inline_cr_returned_verbatim() {
+        let mut lines: Vec<String> = (0..48).map(|i| format!("INFO request {i} ok")).collect();
+        lines.push("WARN: slow response\rDownloading 100%".into());
+        let input = lines.join("\n");
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..LogCompressorConfig::default()
+        });
+        let (res, _) = compressor.compress(&input, 1.0);
+        assert_eq!(res.compressed, input);
+        assert_eq!(res.original_line_count, 49);
+    }
+
+    #[test]
+    fn numeric_prefix_id_error_line_retained_when_only_error() {
+        let mut lines: Vec<String> = (0..80)
+            .map(|i| format!("worker {} INFO processed batch {i}", i % 4))
+            .collect();
+        lines.insert(40, "worker 0 ERROR database connection lost".into());
+        let (res, _) = cmp().compress(&lines.join("\n"), 1.0);
+        assert!(res
+            .compressed
+            .contains("worker 0 ERROR database connection lost"));
+        assert!(res.compressed.len() < lines.join("\n").len());
+    }
+
+    #[test]
+    fn go_test_failed_run_scoped_per_package_and_does_not_displace_diagnostics() {
+        let refs = [
+            // Package 1: TestCreate PASSES
+            "=== RUN   TestCreate",
+            "    api setup passed",
+            "--- PASS: TestCreate (0.01s)",
+            "ok  \tgithub.com/acme/api\t0.100s",
+            // Package 2: TestCreate FAILS
+            "=== RUN   TestCreate",
+            "    worker_test.go:42: expected status 201, got 500",
+            "--- FAIL: TestCreate (0.02s)",
+            "FAIL\tgithub.com/acme/worker\t0.200s",
+        ];
+        let failed = find_failed_go_run_indices(&refs);
+        assert_eq!(failed.len(), 1);
+        assert!(failed.contains(&4));
+        assert!(!failed.contains(&0));
+    }
+
+    #[test]
+    fn go_test_pass_lines_dropped_while_failure_diagnostic_preserved() {
+        let mut lines = Vec::new();
+        for i in 0..60 {
+            lines.push(format!("=== RUN   TestHandler_{i}"));
+            lines.push(format!("--- PASS: TestHandler_{i} (0.01s)"));
+        }
+        lines.push("=== RUN   TestAuthExpiry".into());
+        lines.push("    auth_test.go:88: expected status 401, got 200".into());
+        for i in 0..20 {
+            lines.push(format!("    ordinary debug log line {i}"));
+        }
+        lines.push("--- FAIL: TestAuthExpiry (0.03s)".into());
+        lines.push("FAIL\tgithub.com/acme/api/auth\t1.421s".into());
+        let input = lines.join("\n");
+        let (res, _) = cmp().compress(&input, 1.0);
+        assert!(res.compressed.contains("=== RUN   TestAuthExpiry"));
+        assert!(res
+            .compressed
+            .contains("auth_test.go:88: expected status 401"));
+        assert!(res.compressed.contains("--- FAIL: TestAuthExpiry"));
+        assert!(!res.compressed.contains("--- PASS: TestHandler_0"));
+    }
+
+    #[test]
+    fn inline_cr_progress_collapsed_preserving_crlf_and_double_cr() {
+        let raw = "step 1: 10%\rstep 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n";
+        assert_eq!(
+            collapse_inline_cr(raw, &LevelClassifier::new()),
+            "step 1: 100%\nline2\r\nline3\r\r\nERROR linker failed\r\r\n"
+        );
+        assert!(!has_inline_cr("line1\r\nline2\r\r\n"));
+        assert!(has_inline_cr("10%\r100%\n"));
+        // Through-compressor check: 60 lines with PTY \r\r\n endings keep explicit errors.
+        let mut pty_lines: Vec<String> = (0..58)
+            .map(|i| format!("INFO building module {i}\r\r"))
+            .collect();
+        pty_lines.push("Downloading 10%\rDownloading 100%\r\r".into());
+        pty_lines.push("ERROR linker failed\r\r".into());
+        let pty_input = pty_lines.join("\n");
+        let (res, _) = cmp().compress(&pty_input, 1.0);
+        assert!(res.compressed.contains("ERROR linker failed"));
+    }
+
+    #[test]
+    fn unclassified_failure_lines_survive_when_nothing_else_is_selected() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        for needles in [
+            &["Killed"][..],
+            &["Segmentation fault (core dumped)"][..],
+            &["npm ERR! code ELIFECYCLE", "npm ERR! errno 1"][..],
+            &["permission denied: /var/lib/postgres/data"][..],
+            &["    Reason:       OOMKilled", "    Exit Code:    137"][..],
+        ] {
+            let (result, _) = c.compress(&info_noise_with(needles), 1.0);
+            assert!(
+                result.compressed_line_count > 0,
+                "{needles:?}: kept nothing"
+            );
+            for needle in needles {
+                assert!(
+                    result.compressed.lines().any(|line| line == *needle),
+                    "{needle:?} dropped:\n{}",
+                    result.compressed
+                );
+            }
+            assert!(result.compressed_line_count < result.original_line_count / 10);
+        }
+    }
+
+    #[test]
+    fn unclassified_lines_differing_only_in_digits_keep_only_the_last_one() {
+        // No shape is rare, so shape cannot tell progress noise from a
+        // repeated failure: only the last line is kept, not the repeats.
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let progress: Vec<String> = (0..400)
+            .map(|i| format!("progress step {i} of 400"))
+            .collect();
+        let killed: Vec<String> = (0..400).map(|_| "Killed".to_string()).collect();
+        for lines in [progress, killed] {
+            let (result, stats) = c.compress(&lines.join("\n"), 1.0);
+            let kept: Vec<&str> = result
+                .compressed
+                .lines()
+                .filter(|l| !l.starts_with('['))
+                .collect();
+            assert_eq!(kept, [lines[399].as_str()], "{}", result.compressed);
+            assert!(stats.unclassified_fallback);
+        }
+    }
+
+    #[test]
+    fn last_unclassified_line_is_kept_with_its_context_when_no_shape_is_rare() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let content = vec!["Killed"; 400].join("\n");
+        let (result, _) = c.compress(&content, 1.0);
+        // The last line plus the three default context lines before it.
+        assert_eq!(result.compressed_line_count, 4, "{}", result.compressed);
+    }
+
+    #[test]
+    fn fallback_honours_a_line_cap_below_ten() {
+        // compute_optimal_k never returns less than 10 for diverse input;
+        // the fallback must still stay within max_total_lines.
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let content = lines.join("\n");
+        for context in [0, 3] {
+            for cap in [0, 1, 5, 9] {
+                let c = LogCompressor::new(LogCompressorConfig {
+                    enable_ccr: false,
+                    error_context_lines: context,
+                    max_total_lines: cap,
+                    ..Default::default()
+                });
+                let (result, _) = c.compress(&content, 1.0);
+                let kept: Vec<&str> = result
+                    .compressed
+                    .lines()
+                    .filter(|l| !l.starts_with('['))
+                    .collect();
+                assert!(
+                    result.compressed_line_count <= cap && kept.len() <= cap,
+                    "context={context} cap={cap}: {}",
+                    result.compressed
+                );
+                if context == 0 {
+                    let expected: Vec<&str> =
+                        lines[60 - cap..].iter().map(String::as_str).collect();
+                    assert_eq!(kept, expected, "cap={cap}");
+                } else if cap > 0 {
+                    assert!(kept.contains(&lines[59].as_str()), "cap={cap}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unclassified_outliers_keep_the_latest_lines_when_all_are_distinct() {
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            error_context_lines: 0,
+            ..Default::default()
+        });
+        let words = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let lines: Vec<String> = (0..60)
+            .map(|i| {
+                format!(
+                    "{} {} {}",
+                    words[i % 7],
+                    words[(i / 7) % 7],
+                    words[(i / 49) % 7]
+                )
+            })
+            .collect();
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+        let expected: Vec<&str> = lines[50..].iter().map(String::as_str).collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn fallback_excerpt_too_large_for_ccr_returns_the_original() {
+        // The excerpt (line 26 plus context) stays above the CCR ratio, so
+        // no retrieval marker can be emitted; the repeated `Killed` lines
+        // are not one-off outliers and would be dropped unrecoverably.
+        let mut lines: Vec<String> = (0..50).map(|_| "INFO waiting".to_string()).collect();
+        for line in &mut lines[5..=7] {
+            *line = "Killed".to_string();
+        }
+        lines[26] = format!("permission denied: {}", "x".repeat(600));
+        let content = lines.join("\n");
+        let store = InMemoryCcrStore::new();
+        let (result, stats) = cmp().compress_with_store(&content, 1.0, Some(&store));
+
+        assert!(stats.unclassified_fallback);
+        assert!(result.cache_key.is_none());
+        assert_eq!(result.compressed, content);
+        assert_eq!(result.compressed_line_count, result.original_line_count);
+        assert_eq!(result.stats["total"], 50);
+        assert_eq!(result.stats["selected"], 50);
+        assert_eq!(result.stats["info"], 46);
+    }
+
+    #[test]
+    fn repeated_unclassified_failure_lines_are_kept() {
+        let mut lines: Vec<String> = (0..400)
+            .map(|i| format!("2026-11-30T10:00:{:02}Z INFO worker step {i} ok", i % 60))
+            .collect();
+        for idx in [100, 200, 300] {
+            lines[idx] = "Killed".to_string();
+        }
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let killed = result.compressed.lines().filter(|l| *l == "Killed").count();
+        assert_eq!(killed, 3, "{}", result.compressed);
+        assert!(result.compressed_line_count < result.original_line_count / 10);
+    }
+
+    #[test]
+    fn fallback_lines_outrank_context_under_the_line_cap() {
+        let mut lines: Vec<String> = (0..60).map(|_| "INFO waiting".to_string()).collect();
+        lines[16] = "Killed".to_string();
+        lines[46] = "permission denied: /var/lib/postgres/data".to_string();
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result.compressed.lines().collect();
+
+        assert!(kept.contains(&"Killed"), "{}", result.compressed);
+        assert!(
+            kept.contains(&"permission denied: /var/lib/postgres/data"),
+            "{}",
+            result.compressed
+        );
+    }
+
+    #[test]
+    fn rarest_fallback_line_survives_when_candidates_exceed_the_cap() {
+        let mut lines: Vec<String> = (0..5).map(|_| "Retrying connection".to_string()).collect();
+        lines.extend((0..44).map(|_| "INFO waiting".to_string()));
+        lines.push("permission denied".to_string());
+        let c = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            max_total_lines: 5,
+            ..Default::default()
+        });
+        let (result, _) = c.compress(&lines.join("\n"), 1.0);
+        let kept: Vec<&str> = result
+            .compressed
+            .lines()
+            .filter(|l| !l.starts_with('['))
+            .collect();
+
+        assert!(kept.contains(&"permission denied"), "{}", result.compressed);
+        assert!(kept.len() <= 5, "{}", result.compressed);
+    }
+
+    fn compress_without_ccr(input: &str, config: LogCompressorConfig) -> String {
+        let compressor = LogCompressor::new(LogCompressorConfig {
+            enable_ccr: false,
+            ..config
+        });
+        compressor.compress(input, 1.0).0.compressed
+    }
+
+    #[test]
+    fn zero_valued_cr_segment_does_not_demote_final_error() {
+        let mut special = ten_genuine_errors_from(20);
+        special.push((
+            180,
+            "Retries remaining: 0\rERROR: connection refused".into(),
+        ));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("ERROR: connection refused"), "{out}");
+    }
+
+    #[test]
+    fn spare_warning_slot_does_not_evict_last_error_under_line_cap() {
+        let mut special: Vec<(usize, String)> = (0..9)
+            .map(|i| (20 + i * 10, format!("ERROR plain failure {i}")))
+            .collect();
+        special.push((110, "ERROR retrying\rWARN: read-only mode".into()));
+        special.push((120, "ERROR deployment aborted".into()));
+        let config = LogCompressorConfig {
+            max_total_lines: 10,
+            error_context_lines: 0,
+            ..Default::default()
+        };
+        let out = compress_without_ccr(&routine_log_with(&special, 200), config);
+        assert!(out.contains("ERROR deployment aborted"), "{out}");
+    }
+
+    #[test]
+    fn inline_cr_numeric_only_changes_are_not_progress_redraws() {
+        let special = [
+            (60, "Downloading 10%\rDownloading 100%".to_string()),
+            (
+                101,
+                "HTTP 503\rHTTP 200\rERROR unexpected response".to_string(),
+            ),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(
+            out.contains("HTTP 503\rHTTP 200\rERROR unexpected response"),
+            "{out}"
+        );
+        assert!(!out.contains("Downloading 10%\r"), "{out}");
+    }
+
+    #[test]
+    fn lowercase_error_after_numbered_worker_id_is_kept() {
+        let special = [
+            (11, "WARN slow response".to_string()),
+            (101, "worker 0 error: disk full".to_string()),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("WARN slow response"), "{out}");
+        assert!(out.contains("worker 0 error: disk full"), "{out}");
+    }
+
+    #[test]
+    fn rust_panic_after_progress_frame_keeps_panic_and_cause() {
+        let special = [
+            (11, "WARN slow response".to_string()),
+            (
+                100,
+                "Compiling 10%\rthread 'main' panicked at src/main.rs:4:5:".to_string(),
+            ),
+            (
+                101,
+                "index out of bounds: the len is 3 but the index is 7".to_string(),
+            ),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(
+            out.contains("thread 'main' panicked at src/main.rs:4:5:"),
+            "{out}"
+        );
+        assert!(out.contains("index out of bounds"), "{out}");
+    }
+
+    #[test]
+    fn info_progress_frame_does_not_hide_unlabeled_cause() {
+        let special = [(
+            100,
+            "INFO Downloading 10%\rpermission denied: /cache/archive".to_string(),
+        )];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache/archive"), "{out}");
+    }
+
+    #[test]
+    fn progress_beside_info_does_not_crowd_out_unlabeled_diagnostic() {
+        let mut special = vec![(40, "permission denied: /cache".to_string())];
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        special.extend(
+            deps.iter()
+                .enumerate()
+                .map(|(i, dep)| (60 + i * 12, format!("Downloading 100%\rINFO Cached {dep}"))),
+        );
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache"), "{out}");
+    }
+
+    #[test]
+    fn zero_count_segment_does_not_outrank_explicit_warning_segment() {
+        let mut special: Vec<(usize, String)> = (0..10)
+            .map(|i| {
+                (
+                    10 + i * 15,
+                    "INFO completed with 0 ERROR entries\rWARN: retrying".to_string(),
+                )
+            })
+            .collect();
+        special.push((185, "WARN: switched to read-only mode".into()));
+        let config = LogCompressorConfig {
+            max_total_lines: 10,
+            ..Default::default()
+        };
+        let out = compress_without_ccr(&routine_log_with(&special, 200), config);
+        assert!(out.contains("WARN: switched to read-only mode"), "{out}");
+    }
+
+    #[test]
+    fn curl_meter_rows_collapse_while_status_records_stay() {
+        let meter = [
+            " 42  9.8M   42 4211k    0     0  3150k      0  0:00:03  0:00:01  0:00:02 3150k",
+            " 87  9.8M   87 8730k    0     0  4100k      0  0:00:02  0:00:02  0:00:01 4100k",
+            "100  9.8M  100  9.8M    0     0  4402k      0  0:00:02  0:00:02 --:--:-- 4402k",
+        ]
+        .join("\r");
+        let special = [
+            (60, meter),
+            (
+                101,
+                "HTTP 503\rHTTP 200\rERROR unexpected response".to_string(),
+            ),
+            (62, "ERROR fetch failed".to_string()),
+        ];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("0:00:02  0:00:02 --:--:-- 4402k"), "{out}");
+        assert!(!out.contains("3150k\r"), "{out}");
+        assert!(out.contains("HTTP 503\rHTTP 200"), "{out}");
+    }
+
+    #[test]
+    fn percent_in_unlabeled_cause_beside_info_is_still_a_fallback_candidate() {
+        let special = [(
+            100,
+            "INFO Checking cache\rNo space left on device (100% used)".to_string(),
+        )];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("No space left on device (100% used)"), "{out}");
+    }
+
+    #[test]
+    fn timed_http_attempts_are_not_curl_meter_rows() {
+        let line = "HTTP 503 total 0:00:03 spent 0:00:02 left 0:00:01\r\
+                    HTTP 200 total 0:00:04 spent 0:00:04 left 0:00:00\r\
+                    ERROR unexpected response";
+        let out = compress_without_ccr(
+            &routine_log_with(&[(101, line.to_string())], 200),
+            Default::default(),
+        );
+        assert!(out.contains("HTTP 503 total 0:00:03"), "{out}");
+        assert!(out.contains("HTTP 200 total 0:00:04"), "{out}");
+    }
+
+    #[test]
+    fn distinct_download_frames_beside_info_rank_below_unlabeled_diagnostic() {
+        let mut special = vec![(40, "permission denied: /cache".to_string())];
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        special.extend(deps.iter().enumerate().map(|(i, dep)| {
+            (
+                60 + i * 12,
+                format!("Downloading {dep}: 100%\rINFO Cached {dep}"),
+            )
+        }));
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("permission denied: /cache"), "{out}");
+    }
+
+    /// Ten standalone download frames on lines 10..100, then `INFO Checking
+    /// cache` and `cause` on one carriage-return line at 180, compressed with
+    /// CCR off.
+    fn compress_downloads_then_cache_cause(cause: &str) -> String {
+        let pkgs = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        let mut special: Vec<(usize, String)> = pkgs
+            .iter()
+            .enumerate()
+            .map(|(i, pkg)| (10 + i * 10, format!("Downloading {pkg}: 100%")))
+            .collect();
+        special.push((180, format!("INFO Checking cache\r{cause}")));
+        compress_without_ccr(&routine_log_with(&special, 200), Default::default())
+    }
+
+    #[test]
+    fn numeric_path_in_cause_is_not_a_progress_counter() {
+        let cause = "No space left on device: /cache/2026/12";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn parent_directory_path_in_cause_is_not_a_progress_counter() {
+        let cause = "No space left on device: ../..";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn progress_verb_inside_a_diagnostic_is_not_a_progress_frame() {
+        let cause = "No space left while updating cache (used: 100%)";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn colored_percentage_in_cause_is_not_a_progress_frame() {
+        let cause = "No space left on device (used: \x1b[31m100%\x1b[0m)";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn colored_download_frames_beside_info_rank_below_unlabeled_diagnostic() {
+        let deps = [
+            "libc", "zlib", "ssl", "curl", "pcre", "yaml", "lzma", "bzip", "ffi", "gmp",
+        ];
+        for verb in ["Downloading", "Processing", "Updating"] {
+            let mut special = vec![(40, "permission denied: /cache".to_string())];
+            special.extend(deps.iter().enumerate().map(|(i, dep)| {
+                (
+                    60 + i * 12,
+                    format!("{verb} {dep}: \x1b[32m100%\x1b[0m\rINFO Cached {dep}"),
+                )
+            }));
+            let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+            assert!(out.contains("permission denied: /cache"), "{verb}: {out}");
+        }
     }
 }

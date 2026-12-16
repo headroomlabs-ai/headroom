@@ -35,21 +35,24 @@ class _FakeAsyncStream:
             raise StopAsyncIteration from None
 
 
-def _chunks(usage):
+def _chunks(usage, trailing: bool):
     delta = SimpleNamespace(
         reasoning_content=None, thinking_blocks=None, content="hi", tool_calls=None
     )
-    return [
-        SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", delta=delta)], usage=usage)
-    ]
+    choice = SimpleNamespace(finish_reason="stop", delta=delta)
+    if not trailing:
+        return [SimpleNamespace(choices=[choice], usage=usage)]
+    # OpenAI with stream_options.include_usage: usage arrives on a final
+    # chunk whose choices list is empty.
+    return [SimpleNamespace(choices=[choice], usage=None), SimpleNamespace(choices=[], usage=usage)]
 
 
-async def _final_usage(usage) -> dict:
+async def _final_usage(usage, trailing: bool = False) -> dict:
     with (
         patch("headroom.backends.litellm.acompletion", new_callable=AsyncMock) as mock_acomp,
         patch("headroom.backends.litellm._fetch_bedrock_inference_profiles", return_value={}),
     ):
-        mock_acomp.return_value = _FakeAsyncStream(_chunks(usage))
+        mock_acomp.return_value = _FakeAsyncStream(_chunks(usage, trailing))
         backend = LiteLLMBackend(provider="openai")
         body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
         events = [e async for e in backend.stream_message(body, {})]
@@ -101,3 +104,36 @@ async def test_stream_without_cache_reports_full_input() -> None:
     final = await _final_usage(usage)
     assert final["input_tokens"] == 1000
     assert "cache_read_input_tokens" not in final
+
+
+@pytest.mark.asyncio
+async def test_trailing_usage_chunk_maps_cached_tokens() -> None:
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=800),
+    )
+    final = await _final_usage(usage, trailing=True)
+    assert final == {"input_tokens": 200, "output_tokens": 5, "cache_read_input_tokens": 800}
+
+
+@pytest.mark.asyncio
+async def test_trailing_usage_maps_canonical_cache_write_tokens() -> None:
+    # LiteLLM's canonical OpenAI-dialect write field; cache_creation_tokens is
+    # only its older alias.
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=5,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=0, cache_write_tokens=800),
+    )
+    final = await _final_usage(usage, trailing=True)
+    assert final == {"input_tokens": 200, "output_tokens": 5, "cache_creation_input_tokens": 800}
+
+
+@pytest.mark.asyncio
+async def test_output_only_trailing_usage_omits_input_tokens() -> None:
+    # A present input_tokens on message_delta is treated as a cumulative update
+    # and would overwrite the message_start count, so an output-only usage
+    # chunk must not invent input_tokens=0.
+    final = await _final_usage(SimpleNamespace(completion_tokens=5), trailing=True)
+    assert final == {"output_tokens": 5}

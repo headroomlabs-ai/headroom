@@ -45,6 +45,12 @@ pub trait TransformComparator {
         input: &serde_json::Value,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value>;
+
+    /// The output the Rust port must produce for a recorded Python output.
+    /// Identity unless the port deliberately departs from the reference.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        recorded.clone()
+    }
 }
 
 /// Compare a single fixture against a comparator and return an outcome.
@@ -72,11 +78,12 @@ pub fn compare_fixture(
     let actual_normalized: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&actual)?)
             .context("re-parsing comparator output through serde_json (f64 normalization)")?;
-    if actual_normalized == fixture.output {
+    let expected = comparator.expected_output(&fixture.output);
+    if actual_normalized == expected {
         Ok(ComparisonOutcome::Match)
     } else {
         Ok(ComparisonOutcome::Diff {
-            expected: serde_json::to_string_pretty(&fixture.output)?,
+            expected: serde_json::to_string_pretty(&expected)?,
             actual: serde_json::to_string_pretty(&actual_normalized)?,
         })
     }
@@ -243,7 +250,8 @@ impl TransformComparator for LogCompressorComparator {
             // Rust default rather than to a Python-equivalent value, so the
             // comparator exercises the code as it actually ships.
             //
-            // Python applies the same 0.5 ratio gate inline.
+            // Python passes 1.0 (every cut carries a marker); both match on
+            // every fixture.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())
@@ -337,12 +345,13 @@ impl TransformComparator for DiffCompressorComparator {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(50),
-            // Rust-only knob; Python fixtures don't carry this field. The
-            // 0.8 default reproduces Python's hardcoded 20%-savings gate.
+            // Python fixtures don't carry this field. The Python wrapper
+            // passes 1.0 (every cut carries a marker); the Rust default stays
+            // 0.8 for the store-less live-zone path.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.8),
+                .unwrap_or(1.0),
         };
 
         let compressor = DiffCompressor::new(cfg);
@@ -712,6 +721,12 @@ impl TransformComparator for CodeCompressorComparator {
         "code_aware_compressor"
     }
 
+    /// The port never ships a rewrite that is not strictly shorter than
+    /// its input, unlike the reference.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        headroom_core::transforms::code_compressor::expected_parity_output(recorded)
+    }
+
     fn run(
         &self,
         input: &serde_json::Value,
@@ -786,6 +801,9 @@ impl TransformComparator for CodeCompressorComparator {
                 .unwrap_or(defaults.ccr_ttl),
         };
 
+        // The process-wide syntax breaker would make results depend on
+        // fixture order; the recorder runs with it off too.
+        std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
         let compressor = CodeAwareCompressor::new(cfg);
         let result = compressor.compress(content);
 

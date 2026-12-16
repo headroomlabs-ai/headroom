@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from headroom.cli import install as inst
 from headroom.cli.main import main
 from headroom.install.models import DeploymentManifest, ManagedMutation
+from headroom.install.paths import deploy_root
 from headroom.install.planner import build_tool_envs
 from headroom.install.state import load_manifest as load_state_manifest
 from headroom.install.state import save_manifest_strict
@@ -1188,8 +1189,8 @@ def test_install_apply_uses_requested_profile_for_recovery_snapshot(
     with pytest.raises(click.ClickException):
         inst._apply_manifest(new)
 
-    assert (tmp_path / ".headroom" / "deploy" / "requested-profile.recovery.json").exists()
-    assert not (tmp_path / ".headroom" / "deploy" / "loaded-profile.recovery.json").exists()
+    assert (deploy_root() / "requested-profile.recovery.json").exists()
+    assert not (deploy_root() / "loaded-profile.recovery.json").exists()
 
 
 def test_restore_deployment_requires_durable_manifest_before_start(monkeypatch) -> None:
@@ -1358,7 +1359,7 @@ def test_install_apply_keeps_new_owner_recovery_fail_closed(monkeypatch, tmp_pat
     owner = load_state_manifest("default")
     assert owner is not None
     assert owner.targets == ["new"]
-    recovery = tmp_path / ".headroom" / "deploy" / "default.recovery.json"
+    recovery = deploy_root() / "default.recovery.json"
     assert json.loads(recovery.read_text(encoding="utf-8"))["targets"] == ["old"]
 
 
@@ -1411,7 +1412,7 @@ def test_install_apply_keeps_snapshot_when_active_persistence_fails(
     owner = load_state_manifest("default")
     assert owner is not None
     assert owner.targets == ["new"]
-    recovery = tmp_path / ".headroom" / "deploy" / "default.recovery.json"
+    recovery = deploy_root() / "default.recovery.json"
     assert json.loads(recovery.read_text(encoding="utf-8"))["targets"] == ["old"]
 
 

@@ -414,7 +414,11 @@ class TestRegistryDriftAgainstClick:
             and param.envvar.startswith("HEADROOM_")
         }
         registry_envvars = {field.env for field in settings_store.SETTINGS}
-        missing = click_envvars - registry_envvars
+        # HEADROOM_PRESET is chosen at launch (environment or --preset), not in
+        # the dashboard: switching away from provider-zdr there would loosen
+        # retention that the preset exists to enforce.
+        environment_only = {"HEADROOM_PRESET"}
+        missing = click_envvars - registry_envvars - environment_only
         assert not missing, (
             f"New HEADROOM_* Click option(s) not covered by settings_store.SETTINGS: "
             f"{sorted(missing)}. Add a SettingField for each, or document why it's "

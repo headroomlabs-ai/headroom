@@ -386,7 +386,11 @@ class LocalEmbedder:
                 # Configure the private copy before concurrent query encodes.
                 self._query_tokenizer.encode("", add_special_tokens=False, truncation=False)
             tokenizer = self._query_tokenizer
-            available = max(0, self._model.max_seq_length - tokenizer.num_special_tokens_to_add())
+            # Some sentence-transformers models declare no sequence limit.
+            limit = self._model.max_seq_length
+            if limit is None:
+                limit = self.max_tokens
+            available = max(0, limit - tokenizer.num_special_tokens_to_add())
         return await asyncio.get_event_loop().run_in_executor(
             self._executor,
             lambda: _fit_query_to_window(

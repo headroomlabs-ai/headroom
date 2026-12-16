@@ -46,6 +46,10 @@ pub struct InMemoryCcrStore {
     /// recording it in `order`, to reproduce writer interleavings.
     #[cfg(test)]
     after_insert_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only pause point in `get` after it saw an expired entry and
+    /// released the shard lock, before the atomic re-check and removal.
+    #[cfg(test)]
+    before_expired_remove_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     ttl: Duration,
     max_lifetime: Duration,
     capacity: usize,
@@ -89,6 +93,8 @@ impl InMemoryCcrStore {
             next_seq: AtomicU64::new(0),
             #[cfg(test)]
             after_insert_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_expired_remove_hook: Mutex::new(None),
             ttl,
             max_lifetime,
             capacity,
@@ -208,6 +214,15 @@ impl CcrStore for InMemoryCcrStore {
         // under the shard write lock; if it's still expired, evict.
         // Otherwise (a concurrent `put` refreshed it) leave it alone
         // and re-fetch its payload.
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_expired_remove_hook
+            .lock()
+            .expect("hook mutex")
+            .take()
+        {
+            hook();
+        }
         let was_removed = self
             .map
             .remove_if(hash, |_, entry| {
@@ -398,63 +413,37 @@ mod tests {
 
     #[test]
     fn expired_get_does_not_wipe_concurrent_refresh() {
-        // Regression for the TOCTOU race fixed in the audit-cleanup PR.
-        // Two threads contend on the SAME key:
-        //   - Thread A: stores fresh value, then `get` it many times.
-        //   - Thread B: keeps re-storing the same key with FRESH
-        //     timestamps in a tight loop (simulating a second worker
-        //     touching the same payload).
-        // With the old 2-step check-then-remove, A's `get` could see
-        // an "expired" entry, drop the read lock, and remove B's
-        // freshly-inserted entry between drop and remove. With
-        // `remove_if`, the predicate runs under the shard write lock,
-        // so the race window is closed.
-        use std::sync::Arc;
-        use std::thread;
+        // Regression for the TOCTOU race fixed in the audit-cleanup PR:
+        // `get` sees an expired entry and drops the shard lock; a
+        // concurrent `put` of the same hash stores a fresh entry; `get`
+        // must then leave that fresh entry alone (the old drop-then-
+        // `remove` wiped it). The hook pins that exact interleaving, and
+        // the seed is made expired by backdating it, so nothing depends
+        // on wall-clock timing: the refreshed entry has a 60 s idle TTL.
+        use std::sync::{mpsc, Arc};
+        let ttl = Duration::from_secs(60);
+        let store = Arc::new(InMemoryCcrStore::with_capacity_and_ttl(64, ttl));
+        store.put("k", "stale");
+        store.map.get_mut("k").unwrap().last_accessed = Instant::now()
+            .checked_sub(ttl * 2)
+            .expect("monotonic clock should be older than 2x the test TTL");
 
-        let store = Arc::new(InMemoryCcrStore::with_capacity_and_ttl(
-            64,
-            Duration::from_millis(20),
-        ));
-        let key = "shared_key";
-        let payload = "fresh";
-
-        // Seed.
-        store.put(key, payload);
-
-        let writer = {
-            let s = store.clone();
-            thread::spawn(move || {
-                // 200 fresh re-stores, racing the reader.
-                for _ in 0..200 {
-                    s.put(key, payload);
-                }
-            })
-        };
-
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        *store.before_expired_remove_hook.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
         let reader = {
-            let s = store.clone();
-            thread::spawn(move || {
-                let mut hits = 0;
-                for _ in 0..200 {
-                    if s.get(key).as_deref() == Some(payload) {
-                        hits += 1;
-                    }
-                }
-                hits
-            })
+            let s = Arc::clone(&store);
+            std::thread::spawn(move || s.get("k"))
         };
+        paused_rx.recv().unwrap();
+        store.put("k", "fresh");
+        release_tx.send(()).unwrap();
 
-        writer.join().unwrap();
-        let hits = reader.join().unwrap();
-        // The entry must be live at the end (writer's last put won).
-        assert_eq!(store.get(key).as_deref(), Some(payload));
-        // Reader should have observed the live entry the vast majority
-        // of the time. Allow some misses on first iterations / TTL
-        // transitions but require strong majority.
-        assert!(
-            hits > 100,
-            "reader should mostly observe live entry, hits={hits}"
-        );
+        assert_eq!(reader.join().unwrap().as_deref(), Some("fresh"));
+        assert_eq!(store.get("k").as_deref(), Some("fresh"));
+        assert_eq!(store.len(), 1);
     }
 }

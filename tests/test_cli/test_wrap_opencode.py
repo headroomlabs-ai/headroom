@@ -1715,6 +1715,32 @@ def test_no_proxy_with_openai_api_url_rejects_mismatched_listener(
     assert "headroom proxy --port 8787 --openai-api-url https://api.deepseek.com/v1" in message
 
 
+@pytest.mark.parametrize(
+    ("running", "requested"),
+    [
+        ("https://gateway.example/api/v3", "https://gateway.example/api/v3/v1"),
+        ("https://gateway.example/api/v3/v1", "https://gateway.example/api/v3"),
+    ],
+)
+def test_no_proxy_rejects_a_listener_that_routes_a_versioned_base_differently(
+    monkeypatch: pytest.MonkeyPatch, running: str, requested: str
+) -> None:
+    """``/api/v3`` and ``/api/v3/v1`` are distinct upstreams, so neither reuses the other."""
+    monkeypatch.setattr(wrap_mod, "_check_proxy", lambda _port: True)
+    monkeypatch.setattr(wrap_mod, "_query_proxy_health", lambda _port: _no_proxy_health(running))
+
+    with pytest.raises(click.ClickException) as excinfo:
+        wrap_mod._ensure_proxy_unlocked(
+            8787, True, openai_api_url=requested, require_openai_api_url=True
+        )
+    assert f"{running}, not {requested}" in str(excinfo.value)
+
+    # An exact match is still reused.
+    assert wrap_mod._ensure_proxy_unlocked(
+        8787, True, openai_api_url=f"{running}/", require_openai_api_url=True
+    ) == (None, 8787)
+
+
 def test_no_proxy_without_required_openai_api_url_keeps_lenient_reuse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2134,3 +2160,53 @@ def test_rewrap_without_the_extra_model_drops_the_stale_extra(
     models = json.loads(config_file.read_text(encoding="utf-8"))["provider"]["headroom"]["models"]
     assert "my-model" not in models
     assert set(models) == {"gpt-4o", "gpt-4.1"}
+
+
+def test_file_mode_temporary_port_is_launch_only(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        json.dumps({"provider": {"headroom": {"options": {"headers": {}, "timeout": 1000}}}})
+    )
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
+        patch.object(wrap_mod, "_register_proxy_client"),
+        patch.object(wrap_mod, "_unregister_proxy_client"),
+        patch.object(wrap_mod, "inject_opencode_provider_config") as persist,
+        patch.object(wrap_mod, "_launch_tool") as launch,
+    ):
+        result = runner.invoke(main, ["wrap", "opencode", "--no-serena"])
+    assert result.exit_code == 0, result.output
+    assert "9010" in launch.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"]
+    persist.assert_not_called()
+
+
+def test_file_mode_does_not_merge_saved_upstream_credentials(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_test_home(monkeypatch, tmp_path)
+    monkeypatch.setenv("HEADROOM_CCR_RETRIEVAL", "file")
+    config = tmp_path / ".config" / "opencode" / "opencode.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    saved = json.dumps({"provider": {"headroom": {"options": {"apiKey": "test-placeholder"}}}})
+    config.write_text(saved)
+    with (
+        patch.object(wrap_mod.shutil, "which", return_value="opencode"),
+        patch.object(wrap_mod, "_ensure_proxy", return_value=(None, 9010)),
+        patch.object(wrap_mod, "_register_proxy_client"),
+        patch.object(wrap_mod, "_unregister_proxy_client"),
+        patch.object(wrap_mod, "_launch_tool") as launch,
+    ):
+        result = runner.invoke(main, ["wrap", "opencode", "--no-serena", "--memory"])
+    assert result.exit_code != 0 and "--openai-api-url" in result.output
+    assert "test-placeholder" not in result.output
+    assert config.read_text() == saved
+    assert not (tmp_path / "AGENTS.md").exists()
+    launch.assert_not_called()

@@ -18,9 +18,12 @@ import contextlib
 import gc
 import hashlib
 import itertools
+import json
 import logging
+import math
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -172,6 +175,22 @@ def _join_kept_words_by_line(words: list[str], line_ids: list[int], kept_ids: se
     return "".join(parts)
 
 
+def _fully_protected(
+    content: str, words: list[str], line_ids: list[int], protected: set[int], original: str | None
+) -> bool:
+    """Skip scoring only when keeping every word reproduces the exact source."""
+    if original is not None and original != content:
+        return False
+    if os.environ.get(_KOMPRESS_MUST_KEEP_ENV, "1") == "0":
+        return False
+    for word, line in zip(words, line_ids, strict=True):
+        # Avoid scanning long opaque strings with the protection regex twice.
+        if line not in protected and (len(word) > 256 or not _KOMPRESS_MUST_KEEP_RE.search(word)):
+            return False
+    # Even an all-kept block can shrink via whitespace normalization.
+    return _join_kept_words_by_line(words, line_ids, set(range(len(words)))) == content
+
+
 def _tabular_protected_line_ids(content: str) -> set[int]:
     """Flag lines in a run of >=3 consecutive lines with a consistent fixed-width
     column count (ls -l, ps, etc.), so compression keeps each such row whole
@@ -262,6 +281,15 @@ class KompressModelNotCached(RuntimeError):
     """
 
 
+class KompressModelBusy(KompressModelNotCached):
+    """Raised when another thread is loading the model and does not finish in time.
+
+    A subclass so every existing ``except KompressModelNotCached`` (compression
+    passthrough, next-backend fallback, deferred preload) already treats it as
+    "no ML compression available right now", which is exactly what it means.
+    """
+
+
 def _hf_artifact(model_id: str, filename: str, *, allow_network: bool) -> str:
     """``hf_hub_download_local_first`` with the air-gap refusal translated.
 
@@ -330,6 +358,239 @@ def _hf_pretrained(
 # Supports multiple models loaded simultaneously.
 _kompress_cache: dict[str, tuple[Any, Any, str]] = {}
 _kompress_lock = threading.Lock()
+
+# How long a caller may wait for the loader before giving up and passing through.
+# A load is CPU- and I/O-bound work held under ``_kompress_lock`` -- session
+# build, ``from transformers import AutoTokenizer`` (which pulls torch through
+# dlopen), tokenizer load. Measured on a degraded filesystem that import alone
+# took 156.9s wall for 2.8s CPU, and every other kompress caller queues on this
+# lock for the duration. An unbounded ``with`` there turns a slow disk into a
+# frozen request (#4967), so the wait is capped and the caller falls back to the
+# non-ML path -- the same shape as the tiktoken load budget (#956).
+KOMPRESS_LOAD_LOCK_TIMEOUT_ENV = "HEADROOM_KOMPRESS_LOAD_LOCK_TIMEOUT_SECONDS"
+_DEFAULT_LOAD_LOCK_TIMEOUT_SECONDS = 10.0
+
+
+def _load_lock_budget_seconds() -> float:
+    raw = os.environ.get(KOMPRESS_LOAD_LOCK_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_LOAD_LOCK_TIMEOUT_SECONDS
+    try:
+        secs = float(raw)
+    except ValueError:
+        return _DEFAULT_LOAD_LOCK_TIMEOUT_SECONDS
+    if not math.isfinite(secs) or secs < 0:
+        return _DEFAULT_LOAD_LOCK_TIMEOUT_SECONDS
+    return secs
+
+
+@contextlib.contextmanager
+def _kompress_load_lock(model_id: str, deadline: float | None = None) -> Iterator[None]:
+    """``_kompress_lock`` with a bounded wait; cached result wins after it.
+
+    On timeout the caller gets :class:`KompressModelBusy` instead of blocking for
+    as long as the loader takes. If the wait *succeeds*, the loader is done and
+    the body's cache check picks up its entry -- so a bounded wait still returns
+    a usable model rather than a needless passthrough.
+
+    ``deadline`` (a ``time.monotonic()`` value) carries the budget already spent
+    elsewhere -- the first-time import, or an earlier backend the dispatcher
+    tried. Otherwise each contention point would get its own full budget and a
+    caller could wait twice over.
+    """
+    budget = _load_lock_budget_seconds()
+    if deadline is not None:
+        budget = max(deadline - time.monotonic(), 0.0)
+    acquired = (
+        _kompress_lock.acquire(timeout=budget)
+        if budget > 0
+        else _kompress_lock.acquire(blocking=False)
+    )
+    if not acquired:
+        _report_load_busy(model_id, budget, stage="lock")
+        raise KompressModelBusy(model_id)
+    try:
+        yield
+    finally:
+        _kompress_lock.release()
+
+
+def _report_load_busy(model_id: str, budget: float, *, stage: str) -> None:
+    logger.warning(
+        "event=kompress_load_lock_timeout model=%s stage=%s budget_seconds=%.1f detail=another "
+        "thread is loading the model; compression falls back to the non-ML path "
+        "(%s to tune)",
+        safe_id(model_id),
+        stage,
+        budget,
+        KOMPRESS_LOAD_LOCK_TIMEOUT_ENV,
+    )
+
+
+# One in-flight import per module stack, so a stalled import is not re-entered by
+# every caller that times out behind it.
+_inflight_imports: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
+_inflight_imports_guard = threading.Lock()
+
+
+def _modules_initialised(names: tuple[str, ...]) -> bool:
+    """True when every module is imported *and* has finished initialising.
+
+    Presence in ``sys.modules`` is not readiness -- importlib publishes the
+    module before running ``exec_module`` -- so the window that matters is
+    importlib's own ``spec._initializing`` flag.
+    """
+    for name in names:
+        module = sys.modules.get(name)
+        if module is None:
+            return False
+        if getattr(getattr(module, "__spec__", None), "_initializing", False):
+            return False
+    return True
+
+
+def _attribute_available(module_name: str, attribute: str) -> bool:
+    """True when ``module_name.attribute`` is already in the module's dict.
+
+    ``transformers`` is a lazy module: ``AutoTokenizer`` is served by a module
+    ``__getattr__`` that imports a submodule on first touch. Asking for the
+    attribute would perform that import in the caller, so only a present entry
+    counts as "nothing left to import".
+    """
+    module = sys.modules.get(module_name)
+    if module is None:
+        return False
+    return attribute in getattr(module, "__dict__", {})
+
+
+def _tokenizer_ready() -> bool:
+    """``_load_auto_tokenizer`` has nothing left to import."""
+    return _modules_initialised(("transformers",)) and _attribute_available(
+        "transformers", "AutoTokenizer"
+    )
+
+
+def _ml_stack_ready() -> bool:
+    """``_load_ml_stack`` has nothing left to import."""
+    return _modules_initialised(("torch",)) and _tokenizer_ready()
+
+
+def _import_bounded(
+    model_id: str,
+    deadline: float,
+    key: str,
+    loader: Callable[[], Any],
+    ready: Callable[[], bool] | None = None,
+) -> Any:
+    """Run (or join) ``loader``, but not for longer than the remaining budget.
+
+    ``import transformers`` pulls torch in through ``dlopen``; importlib
+    serialises a module's first import behind a per-module lock, so a caller that
+    merely *imports* can wait just as long as one waiting on our model lock.
+    Running it here means a busy-import caller reaches its timeout instead of
+    inheriting someone else's minute-scale page-in.
+
+    ``sys.modules`` is not a readiness check: importlib publishes the module
+    *before* running ``exec_module``, so ``"transformers" in sys.modules`` is
+    already true for the whole window this is meant to cover. Every path goes
+    through here instead.
+
+    Only the *in-flight* worker is shared, never a finished one's value: the
+    result is whatever ``sys.modules`` held while it ran, and a module swapped in
+    for one load and restored afterwards must not be handed to the next. Once
+    the import has completed, a re-run is a ``sys.modules`` lookup.
+    """
+    if ready is not None and ready():
+        # Nothing left to import: hand it over inline. Spawning the worker here
+        # would race the caller's non-blocking join -- an instantaneous import
+        # that has not started yet looks alive -- and report contention on a free
+        # stack before model construction. Evaluating readiness now also honours
+        # a module swapped in since the last load.
+        return loader()
+    with _inflight_imports_guard:
+        entry = _inflight_imports.get(key)
+        if entry is None or not entry[0].is_alive():
+            box: dict[str, Any] = {}
+
+            def _run(box: dict[str, Any] = box) -> None:
+                try:
+                    box["value"] = loader()
+                except OfflineEgressBlocked as exc:
+                    # A refusal is a BaseException on purpose; keep it out of the
+                    # broad handler below so nothing here can look like a swallow.
+                    box["error"] = exc
+                    raise
+                except BaseException as exc:  # relayed to the caller's thread below
+                    box["error"] = exc
+
+            worker = threading.Thread(target=_run, name="kompress-import", daemon=True)
+            entry = (worker, box)
+            _inflight_imports[key] = entry
+            worker.start()
+
+    worker, box = entry
+    worker.join(max(deadline - time.monotonic(), 0.0))
+    if worker.is_alive():
+        # The import keeps running on its own; the next caller joins this thread
+        # instead of paying for the import again.
+        _report_load_busy(model_id, 0.0, stage="import")
+        raise KompressModelBusy(model_id)
+    # Only drop our own worker: a concurrent caller may already have replaced a
+    # dead entry with a fresh one, and removing that would lose the import other
+    # callers are about to join.
+    with _inflight_imports_guard:
+        if _inflight_imports.get(key, (None, {}))[0] is worker:
+            _inflight_imports.pop(key, None)
+    error = box.get("error")
+    if error is not None:
+        raise error
+    return box["value"]
+
+
+def wait_for_inflight_imports(timeout: float | None = None) -> bool:
+    """Block until background import workers finish; ``True`` when none remain.
+
+    For callers that must not give up when the budget expires -- the startup
+    warm-up, which otherwise records ``not_cached`` and leaves the model
+    unloaded until a request pays for the load.
+    """
+    with _inflight_imports_guard:
+        workers = [entry[0] for entry in _inflight_imports.values() if entry[0].is_alive()]
+    for worker in workers:
+        worker.join(timeout)
+        if worker.is_alive():
+            return False
+    return True
+
+
+def _load_ml_stack() -> tuple[Any, Any]:
+    """``(torch, transformers.AutoTokenizer)`` for a first-touch load."""
+    import torch
+    from transformers import AutoTokenizer
+
+    return torch, AutoTokenizer
+
+
+def _load_auto_tokenizer() -> Any:
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer
+
+
+def _import_ml_stack(model_id: str, deadline: float) -> tuple[Any, Any]:
+    stack: tuple[Any, Any] = _import_bounded(
+        model_id, deadline, "torch+transformers", _load_ml_stack, _ml_stack_ready
+    )
+    return stack
+
+
+def _import_auto_tokenizer(model_id: str, deadline: float) -> Any:
+    """``transformers.AutoTokenizer``, bounded whatever the import is doing."""
+    return _import_bounded(
+        model_id, deadline, "transformers", _load_auto_tokenizer, _tokenizer_ready
+    )
+
+
 _execution_semaphores: dict[str, threading.BoundedSemaphore] = {}
 _execution_semaphores_lock = threading.Lock()
 _execution_metrics_lock = threading.Lock()
@@ -683,6 +944,33 @@ def _is_pytorch_available() -> bool:
         return False
 
 
+def _probe_within(model_id: str, deadline: float, key: str, probe: Callable[[], bool]) -> bool:
+    """Run a *complete* backend availability probe inside the shared budget.
+
+    ``_is_onnx_available``/``_is_pytorch_available`` each import their own native
+    dependency (``onnxruntime``, ``safetensors``/``torch``) and then
+    ``transformers``, which pulls torch in through ``dlopen``. Bounding only the
+    ``transformers`` import left the first import in each probe unbounded: with
+    ``transformers`` already loaded the probe walked straight past a paused
+    ``onnxruntime.exec_module``/``safetensors.exec_module`` and waited it out, so
+    the caller's 20 ms budget produced a block at 150 ms and a result only after
+    release.
+
+    The whole probe therefore runs on the import worker, and the caller joins it
+    under the same deadline as the loader. A budget-starved probe raises
+    :class:`KompressModelBusy` instead of answering, so contention never
+    masquerades as "no ML stack installed"; the worker keeps running and the
+    ``lru_cache`` on the probe is filled by it, never by the caller's timeout.
+    """
+    # A verdict already in the probe's own cache costs one dict lookup, so answer
+    # it inline: spawning a worker for it would report contention on a zero wait
+    # budget while the answer was available all along.
+    cache_info = getattr(probe, "cache_info", None)
+    if cache_info is not None and cache_info().currsize:
+        return bool(probe())
+    return bool(_import_bounded(model_id, deadline, key, probe))
+
+
 def is_kompress_available() -> bool:
     """Check if Kompress can run — ONNX (lightweight) or PyTorch (full)."""
     return _is_onnx_available() or _is_pytorch_available()
@@ -954,6 +1242,7 @@ def _load_kompress_onnx(
     *,
     use_coreml: bool = False,
     allow_download: bool = True,
+    deadline: float | None = None,
 ) -> tuple[Any, Any, str]:
     """Download ONNX INT8 model from HuggingFace and load with onnxruntime.
 
@@ -961,7 +1250,27 @@ def _load_kompress_onnx(
     the local cache only; a cache miss raises :class:`KompressModelNotCached`
     instead of hitting the network.
     """
-    with _kompress_lock:
+    stage_ms: StageTimings = {}
+    if model_id in _kompress_cache:
+        # Already loaded: no import, no lock, no budget.
+        return _kompress_cache[model_id]
+
+    if deadline is None:
+        deadline = time.monotonic() + _load_lock_budget_seconds()
+    # Imported BEFORE the lock on purpose. This import pulls torch in through
+    # dlopen and has been measured at 156.9s wall for 2.8s CPU on a degraded
+    # filesystem; holding the load lock across it means every other kompress
+    # caller waits minutes (#4967). Outside the lock only the importer does --
+    # and it is bounded by the same deadline, because importlib serialises a
+    # first import behind its own lock, so "just importing" waits too.
+    auto_tokenizer: Any = None
+    with _timed_stage(stage_ms, "transformers_import"):
+        try:
+            auto_tokenizer = _import_auto_tokenizer(model_id, deadline)
+        except ImportError:
+            pass
+
+    with _kompress_load_lock(model_id, deadline):
         if model_id in _kompress_cache:
             return _kompress_cache[model_id]
 
@@ -970,7 +1279,6 @@ def _load_kompress_onnx(
         logger.info("Loading Kompress ONNX model from %s ...", model_id)
         load_started = time.perf_counter()
         load_cpu_started = time.thread_time()
-        stage_ms: StageTimings = {}
 
         backend = "onnx_coreml" if use_coreml else "onnx"
         providers: list[Any]
@@ -1004,11 +1312,10 @@ def _load_kompress_onnx(
         )
         model = _OnnxModel(session)
 
-        with _timed_stage(stage_ms, "transformers_import"):
-            from transformers import AutoTokenizer
-
         with _timed_stage(stage_ms, "tokenizer_load"):
-            tokenizer = _load_modernbert_tokenizer(AutoTokenizer, allow_download=allow_download)
+            if auto_tokenizer is None:
+                auto_tokenizer = _import_auto_tokenizer(model_id, deadline)
+            tokenizer = _load_modernbert_tokenizer(auto_tokenizer, allow_download=allow_download)
 
         _kompress_cache[model_id] = (model, tokenizer, backend)
         logger.info(
@@ -1110,6 +1417,63 @@ def _load_plain_state_dict(model: Any, weights_path: str, model_id: str) -> None
         )
 
 
+# Encoders a Kompress checkpoint may name in ``base_model_name``. Each is pinned
+# in ``_PINNED_REVISIONS``; anything else in checkpoint metadata is refused.
+_KOMPRESS_ENCODERS = frozenset({_MODERNBERT_TOKENIZER_REPO, "answerdotai/ModernBERT-large"})
+
+
+def _weights_cached(model_id: str) -> bool:
+    for filename in ("merged.pt", "model.safetensors"):
+        try:
+            _hf_artifact(model_id, filename, allow_network=False)
+            return True
+        except _NOT_CACHED_ERRORS:
+            continue
+    return False
+
+
+def _encoder_name(model_id: str, *, allow_download: bool) -> str:
+    """The ModernBERT encoder a Kompress repo was fine-tuned from.
+
+    Read from the repo's ``config.json`` (``base_model_name``), so
+    ``kompress-v2-large`` gets ModernBERT-large: building the base-size encoder
+    and loading large's 1024-wide weights into it fails. When the config is
+    unavailable (absent from the repo, not cached on a cache-only load, refused
+    under ``HEADROOM_OFFLINE``, or unfetchable while the weights are already
+    cached, e.g. a private repo answering 401) or lacks the field,
+    ModernBERT-base is used, as before; a large checkpoint then fails its
+    state-dict check loudly. A name outside ``_KOMPRESS_ENCODERS`` is refused.
+    """
+    try:
+        config_path = _hf_artifact(model_id, "config.json", allow_network=allow_download)
+    except KompressModelNotCached:
+        return _MODERNBERT_TOKENIZER_REPO
+    except _NOT_CACHED_ERRORS as exc:
+        if (
+            allow_download
+            and not isinstance(exc, EntryNotFoundError)
+            and not _weights_cached(model_id)
+        ):
+            raise
+        logger.info(
+            "Kompress: no encoder config for %s (%s); using %s",
+            model_id,
+            type(exc).__name__,
+            _MODERNBERT_TOKENIZER_REPO,
+        )
+        return _MODERNBERT_TOKENIZER_REPO
+    with open(config_path, encoding="utf-8") as fh:
+        name = json.load(fh).get("base_model_name")
+    if name is None or name == "":
+        return _MODERNBERT_TOKENIZER_REPO
+    if not isinstance(name, str) or name not in _KOMPRESS_ENCODERS:
+        raise RuntimeError(
+            f"{model_id} config.json names encoder {name!r}, which Kompress does not "
+            f"support; expected one of {sorted(_KOMPRESS_ENCODERS)}."
+        )
+    return name
+
+
 def _load_pytorch_weights(model: Any, model_id: str, *, allow_download: bool) -> None:
     """Load PyTorch weights into ``model``, preferring the merged v2 checkpoint.
 
@@ -1155,29 +1519,42 @@ def _load_pytorch_weights(model: Any, model_id: str, *, allow_download: bool) ->
 
 
 def _load_kompress_pytorch(
-    model_id: str, device: str = "auto", *, allow_download: bool = True
+    model_id: str,
+    device: str = "auto",
+    *,
+    allow_download: bool = True,
+    deadline: float | None = None,
 ) -> tuple[Any, Any, str]:
     """Download PyTorch model from HuggingFace and load with torch.
 
     When ``allow_download`` is ``False`` weights and tokenizer are loaded from
     the local cache only; a cache miss raises :class:`KompressModelNotCached`.
     """
-    import torch
-    from transformers import AutoTokenizer
+    if model_id in _kompress_cache:
+        # Already loaded: no import, no lock, no budget.
+        return _kompress_cache[model_id]
 
-    with _kompress_lock:
+    if deadline is None:
+        deadline = time.monotonic() + _load_lock_budget_seconds()
+
+    # First touch of the ML stack is minutes of dlopen on a degraded filesystem,
+    # so it spends the same contention budget as the lock.
+    torch, AutoTokenizer = _import_ml_stack(model_id, deadline)
+
+    with _kompress_load_lock(model_id, deadline):
         if model_id in _kompress_cache:
             return _kompress_cache[model_id]
 
         logger.info("Downloading Kompress PyTorch model from %s ...", model_id)
 
         HeadroomCompressorModel = _get_model_class()
+        encoder = _encoder_name(model_id, allow_download=allow_download)
         try:
-            model = HeadroomCompressorModel(allow_download=allow_download)
+            model = HeadroomCompressorModel(encoder, allow_download=allow_download)
         except _NOT_CACHED_ERRORS as exc:
             if allow_download:
                 raise
-            raise KompressModelNotCached(_MODERNBERT_TOKENIZER_REPO) from exc
+            raise KompressModelNotCached(encoder) from exc
 
         _load_pytorch_weights(model, model_id, allow_download=allow_download)
 
@@ -1246,22 +1623,34 @@ def _load_kompress(
     than fetching from the network.
 
     Models are cached by model_id — multiple models can coexist.
+
+    One contention budget covers the whole call: the first-time import, the lock
+    wait, and -- in ``auto`` mode -- every backend the dispatcher tries. A busy
+    result is final rather than a fallback trigger, so a second backend cannot
+    spend the same budget again.
     """
     if model_id in _kompress_cache:
         return _kompress_cache[model_id]
 
+    deadline = time.monotonic() + _load_lock_budget_seconds()
     backend = _selected_backend()
     if backend in ("onnx", "onnx_cpu"):
-        return _load_kompress_onnx(model_id, use_coreml=False, allow_download=allow_download)
+        return _load_kompress_onnx(
+            model_id, use_coreml=False, allow_download=allow_download, deadline=deadline
+        )
 
     if backend == "onnx_coreml":
-        return _load_kompress_onnx(model_id, use_coreml=True, allow_download=allow_download)
+        return _load_kompress_onnx(
+            model_id, use_coreml=True, allow_download=allow_download, deadline=deadline
+        )
 
     if backend in ("pytorch", "pytorch_mps"):
         forced_device = "mps" if backend == "pytorch_mps" else device
         try:
-            return _load_kompress_pytorch(model_id, forced_device, allow_download=allow_download)
-        except KompressModelNotCached:
+            return _load_kompress_pytorch(
+                model_id, forced_device, allow_download=allow_download, deadline=deadline
+            )
+        except (KompressModelNotCached, KompressModelBusy):
             raise
         except Exception as exc:
             if backend != "pytorch_mps":
@@ -1271,19 +1660,40 @@ def _load_kompress(
                 model_id,
                 exc,
             )
-            if _is_onnx_available():
+            # Same budget as the rest of the call: this probe imports onnxruntime.
+            if _probe_within(model_id, deadline, "probe-onnx", _is_onnx_available):
                 return _load_kompress_onnx(
-                    model_id, use_coreml=False, allow_download=allow_download
+                    model_id,
+                    use_coreml=False,
+                    allow_download=allow_download,
+                    deadline=deadline,
                 )
-            return _load_kompress_pytorch(model_id, "cpu", allow_download=allow_download)
+            return _load_kompress_pytorch(
+                model_id, "cpu", allow_download=allow_download, deadline=deadline
+            )
 
     # Auto mode: preserve stable default behavior. This avoids changing
     # compression quality/perf characteristics for existing installs while
     # allowing opt-in MPS/CoreML experiments via HEADROOM_KOMPRESS_BACKEND.
     onnx_error: Exception | None = None
-    if _is_onnx_available():
+    # Each probe imports its own native dependency (onnxruntime; then
+    # safetensors/torch) *before* transformers, so bounding only the transformers
+    # import let the first, unbounded one wait out the caller's whole budget: with
+    # transformers already loaded a 20 ms call blocked for 150 ms+ until the pause
+    # was released. Both complete probes now run on the import worker under this
+    # one deadline. A starved probe raises KompressModelBusy -- contention, not
+    # absence -- so it must not be read as "this backend is missing".
+    onnx_available = _probe_within(model_id, deadline, "probe-onnx", _is_onnx_available)
+    if onnx_available:
         try:
-            return _load_kompress_onnx(model_id, use_coreml=False, allow_download=allow_download)
+            return _load_kompress_onnx(
+                model_id, use_coreml=False, allow_download=allow_download, deadline=deadline
+            )
+        except KompressModelBusy:
+            # Another thread is mid-load and this caller's budget is spent.
+            # Falling through to PyTorch would queue on the very same lock for a
+            # second full budget and report busy twice as late.
+            raise
         except KompressModelNotCached:
             # Cache-only miss: don't trigger a PyTorch network download as a
             # fallback — propagate so the caller can defer.
@@ -1293,9 +1703,15 @@ def _load_kompress(
             onnx_error = e
             logger.warning("ONNX load failed for %s, trying PyTorch: %s", model_id, e)
 
-    if _is_pytorch_available():
-        return _load_kompress_pytorch(model_id, device, allow_download=allow_download)
+    if _probe_within(model_id, deadline, "probe-pytorch", _is_pytorch_available):
+        return _load_kompress_pytorch(
+            model_id, device, allow_download=allow_download, deadline=deadline
+        )
 
+    # Both probes answer "is the ML stack even importable here"; if the budget
+    # ran out before either could tell, that is contention, not absence -- report
+    # busy rather than "requires onnxruntime or torch". Reaching here without a
+    # starved probe means both answered False: a genuine no-backend install.
     if onnx_error is not None:
         # onnxruntime IS installed and was tried, but loading failed. The
         # "requires onnxruntime or torch" message would be a lie that sends the
@@ -1662,13 +2078,41 @@ class KompressResult:
 _payload_encoder: Any = None
 
 
-def payload_tokens(text: str) -> int:
-    """Token count of a complete payload, in one consistent unit.
+def _payload_encoding() -> Any:
+    """The cl100k_base encoder, or None while it cannot load.
+
+    A refused or timed-out vocabulary load is not remembered here: the
+    bounded loader fails fast while it cannot load and returns the vocabulary
+    once it is cached, so the BPE unit comes back without a restart. Only a
+    missing or broken tiktoken disables the encoder for the process.
+    """
+    global _payload_encoder
+    if _payload_encoder is None:
+        try:
+            from headroom.tokenizers.tiktoken_counter import TiktokenLoadError, load_encoding
+
+            try:
+                # The bounded, offline-aware loader: a bare tiktoken.get_encoding
+                # downloads a cold vocab with no timeout, even under HEADROOM_OFFLINE.
+                _payload_encoder = load_encoding("cl100k_base")
+            except TiktokenLoadError:
+                return None
+        except Exception:
+            _payload_encoder = False
+    return _payload_encoder or None
+
+
+def payload_token_counts(*texts: str) -> tuple[int, ...]:
+    """Token counts of complete payloads, all in one unit.
 
     The unit is cl100k_base (tiktoken, a hard dependency), used as a fixed
     estimate. Actual model tokenizers, including those of other OpenAI
     models, can differ. Without an encoder, the fallback compares character
     counts; that heuristic is not a bound on provider token counts.
+
+    The unit is resolved once for all ``texts``, so counts that are compared
+    with each other never mix characters and BPE tokens, even when the
+    vocabulary becomes available between two of them.
 
     The CCR gate measures the whole original and the whole candidate-plus-
     marker with this, never a marker-only cost against a word count: the
@@ -1678,20 +2122,22 @@ def payload_tokens(text: str) -> int:
     of the two complete texts in one unit establishes that the shipped
     payload is smaller.
     """
-    global _payload_encoder
-    if _payload_encoder is None:
+    encoder = _payload_encoding()
+    if encoder is not None:
         try:
-            import tiktoken
-
-            _payload_encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            _payload_encoder = False
-    if _payload_encoder:
-        try:
-            return len(_payload_encoder.encode(text, disallowed_special=()))
+            return tuple(len(encoder.encode(text, disallowed_special=())) for text in texts)
         except Exception:
             pass
-    return len(text)
+    return tuple(len(text) for text in texts)
+
+
+def payload_tokens(text: str) -> int:
+    """Token count of one payload, in :func:`payload_token_counts`' unit.
+
+    Two calls can resolve different units; compare counts from a single
+    :func:`payload_token_counts` call instead.
+    """
+    return payload_token_counts(text)[0]
 
 
 def ccr_retrieval_marker(
@@ -1978,6 +2424,8 @@ class KompressCompressor(Transform):
             return self._passthrough(content, n_words)
 
         protected_line_ids = _tabular_protected_line_ids(content)
+        if _fully_protected(content, words, line_ids, protected_line_ids, ccr_original):
+            return self._passthrough(content, n_words)
 
         # Cooperative wall-clock budget (#1171): kompress ONNX inference is
         # O(tokens) and non-preemptible once the request's asyncio timeout fires,
@@ -2204,7 +2652,7 @@ class KompressCompressor(Transform):
 
             # CCR marker: anything the lossy pass shrank must stay retrievable,
             # and the complete marked payload must be smaller than the
-            # original. Both are measured whole, in one unit (payload_tokens);
+            # original. Both are measured whole, in one unit (payload_token_counts);
             # a candidate that is not is passed through. The accounting then
             # reports that same measurement, so ``tokens_saved`` describes
             # the shipped payload rather than a word count.
@@ -2220,11 +2668,12 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         return self._passthrough(content, n_words)
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    return self._passthrough(content, n_words)
 
             ratio = compressed_tokens / original_tokens if original_tokens else 1.0
             result = KompressResult(
@@ -2398,6 +2847,20 @@ class KompressCompressor(Transform):
         if getattr(self, "_degraded_reason", None) is not None:
             return [self._passthrough(c, len(c.split())) for c in contents]
 
+        # Backend detection loads the model. Only preflight a cold batch,
+        # stopping at the first input that could benefit from inference.
+        if self.config.model_id not in _kompress_cache:
+            passthrough = []
+            for content, original in zip(contents, ccr_sources, strict=True):
+                words, line_ids = _words_by_line(content)
+                if len(words) >= max(10, self.config.min_input_words) and not _fully_protected(
+                    content, words, line_ids, _tabular_protected_line_ids(content), original
+                ):
+                    break
+                passthrough.append(self._passthrough(content, len(words)))
+            else:
+                return passthrough
+
         # Fast path: on backends where batch-dim parallelism does NOT help
         # (ONNX CPU, PyTorch CPU), fall back to sequential `compress()`
         # internally. This keeps the public API consistent while avoiding the
@@ -2442,7 +2905,9 @@ class KompressCompressor(Transform):
         _floor = max(10, self.config.min_input_words)
         chunk_queue: list[tuple[int, int, list[str], float | None]] = []
         for i, (words, ratio) in enumerate(zip(word_lists, ratios, strict=True)):
-            if len(words) < _floor:
+            if len(words) < _floor or _fully_protected(
+                contents[i], words, line_id_lists[i], protected_line_ids_list[i], ccr_sources[i]
+            ):
                 results[i] = self._passthrough(contents[i], len(words))
                 continue
             for chunk_start in range(0, len(words), max_chunk_words):
@@ -2450,7 +2915,7 @@ class KompressCompressor(Transform):
                 chunk_queue.append((i, chunk_start, chunk_words, ratio))
 
         if not chunk_queue:
-            # Every input was short — all passthrough, no model needed.
+            # Every input was short or protected — all passthrough, no model needed.
             return [r for r in results if r is not None]
 
         # Load model once for the whole batch.
@@ -2663,12 +3128,14 @@ class KompressCompressor(Transform):
                     marked = compressed + ccr_retrieval_marker(
                         n_words, compressed_count, ccr_source, cache_key
                     )
-                    original_tokens = payload_tokens(content)
-                    compressed_tokens = payload_tokens(marked)
+                    original_tokens, compressed_tokens = payload_token_counts(content, marked)
                     if compressed_tokens >= original_tokens:
                         results[text_idx] = self._passthrough(content, n_words)
                         continue
                     compressed = marked
+                else:  # the store refused it: no marker, so nothing may be cut
+                    results[text_idx] = self._passthrough(content, n_words)
+                    continue
 
             results[text_idx] = KompressResult(
                 compressed=compressed,
@@ -2755,6 +3222,7 @@ class KompressCompressor(Transform):
             original_tokens=n_words,
             compressed_tokens=n_words,
             compression_ratio=1.0,
+            model_used=self.config.model_id,
         )
 
     def apply(

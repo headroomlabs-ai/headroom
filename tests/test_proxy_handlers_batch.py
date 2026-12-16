@@ -124,7 +124,7 @@ class DummyBatchHandler(batch_module.BatchHandlerMixin, GeminiHandlerMixin):
             if k.lower().startswith("x-headroom-")
         }
 
-    async def handle_passthrough(self, request, base_url):  # noqa: ANN001, ANN201
+    async def handle_passthrough(self, request, base_url, provider=None):  # noqa: ANN001, ANN201
         return {"request": request, "base_url": base_url}
 
     async def _run_compression_in_executor(self, fn, *, timeout):  # noqa: ANN001, ANN201
@@ -280,7 +280,7 @@ async def test_gemini_native_ccr_continuation(monkeypatch: pytest.MonkeyPatch) -
         }
     )
     handler = NativeGeminiHandler([native_ccr_response(), final])
-    handler.ccr_response_handler._execute_retrieval = lambda call: CCRToolResult(
+    handler.ccr_response_handler._execute_retrieval = lambda call, _history=None: CCRToolResult(
         call.tool_call_id,
         json.dumps({"hash": call.hash_key, "original_content": [{"type": "code"}]}),
         True,
@@ -600,7 +600,7 @@ async def test_gemini_native_ccr_residual(monkeypatch: pytest.MonkeyPatch) -> No
     from headroom.ccr.response_handler import CCRToolResult
 
     handler = NativeGeminiHandler([native_ccr_response()] * 4)
-    handler.ccr_response_handler._execute_retrieval = lambda call: CCRToolResult(
+    handler.ccr_response_handler._execute_retrieval = lambda call, _history=None: CCRToolResult(
         "headroom_retrieve", "still unresolved", True, 0
     )
 
@@ -1691,7 +1691,7 @@ async def test_batch_helper_methods_and_openai_file_error_branches() -> None:
     handler = DummyBatchHandler()
     marker = object()
 
-    async def fake_passthrough(request, base_url):  # noqa: ANN001
+    async def fake_passthrough(request, base_url, provider=None):  # noqa: ANN001
         return marker
 
     handler.handle_passthrough = fake_passthrough

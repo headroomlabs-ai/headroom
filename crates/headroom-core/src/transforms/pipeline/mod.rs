@@ -60,8 +60,11 @@
 //!   drops what a terminal never shows (colour, titles, cursor toggles)
 //!   from command output; a bare `\r` declines. Never run on file reads
 //!   or in byte-exact mode.
-//! - [`reformats::LineRuns`], [`reformats::SearchHeading`], [`reformats::PathHeading`] — exact,
-//!   self-verified lossless folds.
+//! - [`reformats::LineRuns`], [`reformats::SearchHeading`],
+//!   [`reformats::PathHeading`] — exact, self-verified folds (identical
+//!   line runs, grep rows under their file/directory, path listings under
+//!   their directory). [`reformats::lossless_pass`] chains them; the live
+//!   zone runs it before any lossy compressor.
 //!
 //! Offloads:
 //! - [`offloads::JsonOffload`] — wraps `SmartCrusher` for JSON arrays

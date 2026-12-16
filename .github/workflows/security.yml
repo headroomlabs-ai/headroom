@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Last day the CVE-2026-137940 ignore below is accepted; both audit jobs fail after it.
+  PILLOW_IGNORE_EXPIRES: "2027-03-07"
+
 concurrency:
   group: security-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -55,7 +59,13 @@ jobs:
         # as is. pip must not re-resolve it (fastembed's pillow<13 cap would
         # fail; see [tool.uv] override-dependencies), and the pip-audit action
         # has no --disable-pip input, so pip-audit runs directly.
-        run: uvx pip-audit==2.10.1 -r requirements-prod.txt --no-deps --disable-pip
+        # Ignored 2026-12-23: CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9), a Pillow
+        # ImageMath divide-by--1 crash with no fixed release (<= 13.0.0).
+        # Headroom never calls ImageMath. Remove once a fixed Pillow ships.
+        run: |
+          python3 -c 'import datetime, os, sys; e = os.environ["PILLOW_IGNORE_EXPIRES"]; datetime.date.today().isoformat() > e and sys.exit(f"CVE-2026-137940 ignore expired on {e}: recheck Pillow.")'
+          uvx pip-audit==2.10.1 -r requirements-prod.txt --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940
 
   # ---- SCA: what `pip install headroom-ai[all]` gets ---------------------
   # The job above audits uv.lock, which the release image also installs
@@ -128,10 +138,13 @@ jobs:
           print("Pillow", PIL.__version__, "decodes images:", fixed)
           PY
 
+      # CVE-2026-137940 is ignored for the reason given in dependency-audit.
       - name: Audit it (pip-audit)
         if: steps.gate.outputs.run == 'true'
         run: |
+          python3 -c 'import datetime, os, sys; e = os.environ["PILLOW_IGNORE_EXPIRES"]; datetime.date.today().isoformat() > e and sys.exit(f"CVE-2026-137940 ignore expired on {e}: recheck Pillow.")'
           uvx pip-audit==2.10.1 -r published.txt --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940 \
             --format json -o audit.json || true
           python - <<'PY'
           import json
@@ -207,11 +220,11 @@ jobs:
       # Any other finding fails, and so does an entry that no longer matches.
       # `tooling_tar` is the maintainer-approved tar 7.5.22 exception (PR #5117,
       # widened 2026-12-02 to every tar advisory, since all are fixed only in
-      # tar 8, which breaks pacote and OpenClaw). It accepts any advisory on
-      # the package named tar, but only at exactly 7.5.22, only at the listed
-      # lock paths of its two directories (OpenCode's dev-only entry; the
-      # private E2E harness, including npm's bundled copy), and only until the
-      # hard Dec 15 cutoff. Any other scope fails, and so does an unused entry.
+      # tar 8, which breaks OpenClaw). It accepts any advisory on the package
+      # named tar, but only at exactly 7.5.22, only at the listed lock paths
+      # of the private E2E harness (including npm's bundled copy), and only
+      # until the hard 2027-03-07 cutoff (the CEO-accepted E2E-only extension).
+      # Any other scope fails, and so does an unused entry.
       - name: Audit locked dependencies at every severity
         working-directory: ${{ matrix.directory }}
         env:
@@ -240,12 +253,11 @@ jobs:
           tooling = exceptions.get("tooling_tar")  # {"version": ..., "nodes": [lock paths]}
           if tooling is not None:
               approved_nodes = {
-                  "plugins/opencode": {"node_modules/tar"},
                   "e2e/wrap/tools": {"node_modules/tar", "node_modules/npm/node_modules/tar"},
               }.get(directory, set())
               if (tooling.get("version") != "7.5.22" or not tooling.get("nodes")
                       or not set(tooling["nodes"]) <= approved_nodes
-                      or exceptions["expires"] > "2026-12-15"):
+                      or exceptions["expires"] > "2027-03-07"):
                   sys.exit("tooling_tar exceeds the approved tar 7.5.22 scope or cutoff.")
           seen, seen_tooling, unexpected = set(), set(), []
           for name, vuln in vulns.items():
@@ -267,10 +279,9 @@ jobs:
                           and node in tooling["nodes"]
                           and entry.get("version") == "7.5.22"
                           and (
-                              (directory == "plugins/opencode" and entry.get("dev") is True)
-                              or (directory == "e2e/wrap/tools"
-                                  and package.get("private") is True
-                                  and package.get("name") == "headroom-wrap-e2e-tools")
+                              directory == "e2e/wrap/tools"
+                              and package.get("private") is True
+                              and package.get("name") == "headroom-wrap-e2e-tools"
                           )
                       )
                       if tooling_tar:

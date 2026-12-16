@@ -27,6 +27,13 @@ from headroom.providers.openai import (
 
 
 @pytest.fixture(autouse=True)
+def _default_workspace(monkeypatch):
+    """These tests point HOME / Path.home() at a tmp dir and read the default
+    ``~/.headroom`` layout; the suite-wide workspace override would hide it."""
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_developer_models_config(monkeypatch, tmp_path):
     """Keep the developer's own ``models.json`` out of these tests.
 
