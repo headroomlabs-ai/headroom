@@ -61,12 +61,26 @@ def _normalize_project_path(path: Path | str) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(str(path)))))
 
 
+def _list_files(directory: Path, suffix: str) -> list[Path]:
+    """Files in ``directory`` whose name ends in ``suffix``; none if it does not exist.
+
+    Unlike ``Path.glob``, a directory that exists but cannot be listed raises
+    ``OSError``: its contents, and so its owner, are unknown.
+    """
+    try:
+        with os.scandir(directory) as entries:
+            return sorted(Path(e.path) for e in entries if e.name.endswith(suffix))
+    except FileNotFoundError:
+        return []
+
+
 def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
     """Working directory each Claude Code session in the folder started in, and the
-    session files that could not be read (their owner is unknown)."""
+    session files that could not be read (their owner is unknown). Raises ``OSError``
+    when the folder cannot be listed."""
     paths: set[str] = set()
     unreadable: list[Path] = []
-    for jsonl_path in sorted(project_dir.glob("*.jsonl")):
+    for jsonl_path in _list_files(project_dir, ".jsonl"):
         try:
             with open(jsonl_path, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -98,7 +112,11 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     ownership was recorded) is ambiguous too; an empty folder is free to claim.
     """
     mine = _normalize_project_path(project_path)
-    owners, unreadable = _session_project_paths(memory_dir.parent)
+    try:
+        owners, unreadable = _session_project_paths(memory_dir.parent)
+        memory_files = _list_files(memory_dir, ".md")
+    except OSError as exc:
+        return f"cannot list {exc.filename or memory_dir.parent}, so the folder's owner is unknown"
     if unreadable:
         return f"cannot read Claude session {unreadable[0]}, so the folder's owner is unknown"
     marker = memory_dir / PROJECT_IDENTITY_FILE
@@ -126,7 +144,7 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     )
     if others:
         return f"{memory_dir.parent} is also used by {', '.join(others)}"
-    if not owners and memory_dir.is_dir() and any(memory_dir.glob("*.md")):
+    if not owners and memory_files:
         return f"{memory_dir} holds memory files but records no owning project"
     return None
 
@@ -426,11 +444,12 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         """
         if self._project_path is not None:
             conflict = claude_project_conflict(self._project_path, self._memory_dir)
-            if not conflict and self._claim_failed:
-                # A claim that failed this sync (e.g. the link was refused) leaves no lasting
-                # conflict to see, so report it once: the state saved after that sync then
-                # differs from the next sync's fingerprint, and the next sync runs.
-                conflict, self._claim_failed = self._claim_failed, None
+            if self._claim_failed:
+                # A claim that failed this sync is reported once, whether or not a conflict is
+                # still visible (a refused link leaves none): the state saved after that sync
+                # then differs from the next sync's fingerprint, and the next sync runs.
+                conflict = conflict or self._claim_failed
+                self._claim_failed = None
             if conflict:
                 return "skipped-" + hashlib.sha256(conflict.encode()).hexdigest()[:16]
         if not self._memory_dir.exists():

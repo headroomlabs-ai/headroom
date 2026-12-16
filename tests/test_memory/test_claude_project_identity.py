@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import errno
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -407,4 +408,43 @@ class TestSessionEvidenceAndRetries:
         monkeypatch.setattr(claude_code.os, "link", refuse_once)
         adapter = ClaudeCodeAdapter(memory_dir, project_path=dash)
         assert (await sync(store, adapter, "u", state_path=state)).exported == 0
+        assert (await sync(store, adapter, "u", state_path=state)).exported == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="needs POSIX permissions enforced for a non-root user",
+    )
+    async def test_unlistable_memory_folder_makes_the_owner_unknown(self, tmp_path, siblings):
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        _note(memory_dir, "release", "my-app release note")
+        store = FakeBackend()
+        store.add_memory("my_app pending note", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        memory_dir.chmod(0o300)
+        try:
+            assert await sync_export(store, adapter, "u") == 0
+            assert await sync_import(store, adapter, "u") == 0
+        finally:
+            memory_dir.chmod(0o700)
+        assert sorted(p.name for p in memory_dir.iterdir()) == ["release.md"]
+        assert [m.content for m in await store.get_user_memories("u")] == ["my_app pending note"]
+        # Once the folder can be listed again, the unclaimed notes keep it skipped.
+        assert await sync_import(store, adapter, "u") == 0
+
+    @pytest.mark.asyncio
+    async def test_first_retry_after_the_conflict_is_corrected_runs(self, tmp_path, siblings):
+        dash, _ = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        marker = memory_dir / PROJECT_IDENTITY_FILE
+        marker.write_text(str(tmp_path / "elsewhere") + "\n")
+        state = tmp_path / "state.json"
+        store = FakeBackend()
+        store.add_memory("my-app pending note", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=dash)
+
+        assert (await sync(store, adapter, "u", state_path=state)).exported == 0
+        marker.write_text(str(dash) + "\n")
         assert (await sync(store, adapter, "u", state_path=state)).exported == 1
