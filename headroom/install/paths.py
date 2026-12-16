@@ -97,10 +97,28 @@ def chmod_owner_only(path: Path, mode: int) -> bool:
 
 
 def validate_profile_name(profile: str) -> str:
-    """Validate and normalize a deployment profile name."""
+    """Validate and normalize a deployment profile name.
 
-    if profile in {".", ".."} or not _PROFILE_RE.fullmatch(profile):
+    A trailing dot is accepted here so a deployment created before
+    :func:`validate_new_profile_name` existed can still be loaded, restarted and
+    removed (its runner scripts and supervisor entries pass that exact name).
+    """
+
+    if not _PROFILE_RE.fullmatch(profile) or not profile.strip("."):
         raise click.ClickException(f"Invalid profile name '{profile}'")
+    return profile
+
+
+def validate_new_profile_name(profile: str) -> str:
+    """Validate a name for a profile about to be CREATED.
+
+    Windows drops a trailing dot from a path component, so "demo." would address
+    the directory of "demo" and overwrite its manifest.
+    """
+
+    validate_profile_name(profile)
+    if profile.endswith("."):
+        raise click.ClickException(f"Invalid profile name '{profile}': must not end with a dot")
     return profile
 
 
@@ -193,9 +211,19 @@ def unix_system_env_targets() -> list[Path]:
 
 
 def claude_settings_path() -> Path:
-    """Return the Claude user settings path."""
+    """Return the Claude user settings path, honoring ``CLAUDE_CONFIG_DIR``.
 
-    return Path.home() / ".claude" / "settings.json"
+    Claude Code reads ``settings.json`` from ``CLAUDE_CONFIG_DIR`` when it is
+    set (falling back to ``~/.claude``); Headroom must write and inspect the
+    same file or the routing silently never applies.
+    """
+
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = Path(configured).expanduser() if configured else Path.home() / ".claude"
+    # Absolute: the provider installer records this path for a later cleanup that may
+    # run from another directory.
+    # Path.absolute() keeps ".."; abspath() would fold it before a symlink is followed.
+    return base.absolute() / "settings.json"
 
 
 def codex_home_dir() -> Path:

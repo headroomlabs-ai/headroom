@@ -31,6 +31,7 @@ from urllib.parse import urlsplit, urlunsplit
 from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
+from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -84,6 +85,9 @@ from headroom.proxy.internal_header_policy import (
     StripInternalHeadersMode,
     resolve_strip_internal_headers_mode,
     strip_internal_headers,
+)
+from headroom.proxy.loggable_headers import (
+    loggable_headers,
 )
 from headroom.proxy.memory_golden_policy import (
     replay_golden_memory_tool_definition,
@@ -208,7 +212,7 @@ def capture_codex_wire_debug(
             "method": method,
             "url": url,
             "status_code": status_code,
-            "headers": redact_for_wire_debug(headers or {}),
+            "headers": loggable_headers(headers),
             "body": redact_for_wire_debug(body),
             "raw_text": raw_text,
             "metadata": redact_for_wire_debug(metadata or {}),
@@ -308,6 +312,67 @@ def extract_tags(headers: Any) -> dict[str, str]:
         for k, v in headers.items()
         if k.lower().startswith("x-headroom-") and not is_credential_header(k)
     }
+
+
+MODEL_CONTEXT_HEADER = "x-headroom-model-context"
+
+# Bounds for a client-declared input budget. Below the floor a typo would make
+# every request look many times over budget and compress it as hard as
+# possible; above the ceiling the value is not a real model window.
+_MIN_CLIENT_CONTEXT_LIMIT = 1024
+_MAX_CLIENT_CONTEXT_LIMIT = 100_000_000
+
+
+def client_context_limit(headers: Any) -> int | None:
+    """Return the input budget the client declared for this request's model, or None.
+
+    Gateway aliases such as OpenCode's ``*-free`` models are unknown to the
+    built-in tables and to LiteLLM, which can also answer wrongly for them, so
+    the proxy would fall back to a 128K default for a 1M window. The client
+    already knows the window: the OpenCode plugin sends it as
+    ``x-headroom-model-context``. A value that is not a plain decimal integer
+    inside the bounds above is ignored, and the registry lookup is used.
+    """
+    if headers is None:
+        return None
+    raw = headers.get(MODEL_CONTEXT_HEADER)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value.isascii() or not value.isdigit():
+        return None
+    # Bound the length before int(): Python refuses to convert a decimal
+    # string past its digit limit (4,300 by default) and the ValueError would
+    # fail the request instead of ignoring the header.
+    significant = value.lstrip("0")
+    if len(significant) > len(str(_MAX_CLIENT_CONTEXT_LIMIT)):
+        return None
+    limit = int(significant or "0")
+    if not _MIN_CLIENT_CONTEXT_LIMIT <= limit <= _MAX_CLIENT_CONTEXT_LIMIT:
+        return None
+    return limit
+
+
+def resolve_context_limit(provider: Any, model: str, headers: Any) -> int:
+    """The model's input budget: the client-declared one when valid, else the provider's."""
+    declared = client_context_limit(headers)
+    if declared is not None:
+        return declared
+    return int(provider.get_context_limit(model))
+
+
+def refuse_if_over_budget(cost_tracker: Any) -> None:
+    """Raise 429 when the spend budget is exhausted (as the generation routes do).
+
+    A free function so every handler mixin can reach it without depending on
+    another mixin being composed into the same class.
+    """
+    from fastapi import HTTPException
+
+    if cost_tracker:
+        allowed, _ = cost_tracker.check_budget()
+        if not allowed:
+            raise HTTPException(status_code=429, detail=cost_tracker.budget_denial_detail())
 
 
 def _headroom_bypass_enabled(headers: Any) -> bool:
@@ -1778,6 +1843,12 @@ class RequestWriteTrace:
     (``send_request_headers`` / ``send_request_body`` failed): upstream then
     never had a complete request to run. Raised after the write, upstream may
     already have accepted, and billed, the POST, so it is not replayed.
+
+    The same holds for an upstream watchdog expiry after the request headers
+    went out (its ``response``/``body`` phases): upstream may be running the
+    request, and the client it waited on is not recycled for those phases, so a
+    retry would wait on the same connection. Only a ``send``-phase expiry, which
+    the request never got past, is retried.
     """
 
     def __init__(self) -> None:
@@ -1788,7 +1859,11 @@ class RequestWriteTrace:
             self.write_failed = True
 
     def forbids_retry(self, exc: BaseException) -> bool:
-        """True for a raw TLS error raised after the request was fully written."""
+        """True when upstream may already hold the request, so replaying it is unsafe."""
+        from headroom.proxy.upstream_watchdog import PHASE_SEND, UpstreamWatchdogTimeout
+
+        if isinstance(exc, UpstreamWatchdogTimeout):
+            return exc.phase != PHASE_SEND
         return isinstance(exc, ssl.SSLError) and not self.write_failed
 
 
@@ -2084,9 +2159,7 @@ def _setup_file_logging(
         )
         handler.set_name(_PROXY_LOG_HANDLER_NAME)
         handler.setLevel(level)
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-        )
+        handler.setFormatter(SingleLineFormatter(LOG_FORMAT))
         for stale in existing:
             headroom_logger.removeHandler(stale)
             stale.close()
@@ -3873,6 +3946,8 @@ _TOOL_SEARCH_CORE_TOOLS = frozenset(
         "glob",
         "grep",
         "task",
+        # The subagent tool: ``task`` in some clients, ``Agent`` in others.
+        "agent",
         "todowrite",
         "todoread",
         "webfetch",
@@ -4056,6 +4131,13 @@ def _tool_search_resident_key(name: Any) -> str:
 # stays as an escape hatch for a future harness that signals deferral by name.
 _CLIENT_TOOL_SEARCH_NAMES: frozenset[str] = frozenset()
 
+# Client-side search tools that can resolve ``defer_loading`` marks. Not a
+# deferral signal on their own (see above), but when marks ARE present, one of
+# these is what resolves them, so the request is coherent rather than orphaned.
+# Claude Code sends ``ToolSearch`` with a deferred ``DeferredToolPlaceholder``
+# and every tool it has loaded, still marked.
+_CLIENT_DEFERRAL_RESOLVER_NAMES: frozenset[str] = frozenset({"toolsearch"})
+
 
 def _client_tool_search_names() -> frozenset[str]:
     """Extra tool names that mean "the client is already deferring".
@@ -4130,7 +4212,9 @@ def request_already_defers_tools(tools: Any) -> bool:
 
     NOT true for a bare client-side tool name such as ``ToolSearch``, which a
     client may send whether or not it is deferring -- see
-    ``_CLIENT_TOOL_SEARCH_NAMES``.
+    ``_CLIENT_TOOL_SEARCH_NAMES``. Paired with ``defer_loading`` marks, such a
+    name is what resolves them, so that request counts as a coherent client
+    deferral and does not log the orphan warning.
 
     Deferring on top of a client that already defers suppresses ITS mechanism
     and inlines the catalog we were trying to keep out, so a miss here costs
@@ -4147,11 +4231,18 @@ def request_already_defers_tools(tools: Any) -> bool:
     """
 
     deferred_without_search_tool = False
+    client_resolver_present = False
     for tool in iter_tool_entries(tools):
         if _is_tool_search_meta_tool(tool):
             return True
         if tool.get("defer_loading") is True:
             deferred_without_search_tool = True
+        elif _tool_search_resident_key(tool.get("name")) in _CLIENT_DEFERRAL_RESOLVER_NAMES:
+            client_resolver_present = True
+    if deferred_without_search_tool and client_resolver_present:
+        # The client defers with its own search tool (Claude Code's
+        # ``ToolSearch``): coherent, nothing to warn about.
+        return True
     if deferred_without_search_tool:
         # Tools marked deferred with no meta-tool we recognize that could
         # resolve them. Two very different causes, and the operator wants to
@@ -4421,6 +4512,30 @@ def _tool_search_reference_names(content: Any) -> list[str]:
             name = _tool_entry_name(entry)
             if name:
                 names.append(name)
+    return names
+
+
+def referenced_tool_names(messages: Any) -> set[str]:
+    """Return the tool names a ``tool_reference`` anywhere in ``messages`` loads.
+
+    A deferred (``defer_loading``) tool is billed only once a reference to it
+    is in the history. Both carriers count: Anthropic's server-side
+    ``tool_search_tool_result`` block and a client-side search's plain
+    ``tool_result`` (VS Code Copilot Chat). Never raises on odd shapes.
+    """
+    names: set[str] = set()
+    if not isinstance(messages, list):
+        return names
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in (
+                _TOOL_SEARCH_RESULT_TYPE,
+                "tool_result",
+            ):
+                names.update(_tool_search_reference_names(block.get("content")))
     return names
 
 

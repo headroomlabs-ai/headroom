@@ -6,6 +6,8 @@ These are real tests that:
 - Test MCP server initialization (when MCP SDK is available)
 """
 
+import os
+import shutil
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -311,3 +313,66 @@ class TestMCPUninstallWithRegistrars:
         assert result.exit_code == 0
         assert "nothing to uninstall" in result.output.lower()
         assert registrar.removed == []
+
+    def test_uninstall_reports_incomplete_cleanup_and_exits_nonzero(self, tmp_path, monkeypatch):
+        # Issue #5129: an Antigravity cache that could not be deleted was
+        # reported as "removed" with exit code 0.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        def deny(path):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            raise PermissionError(13, "Permission denied", str(path))
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            with monkeypatch.context() as patched:
+                patched.setattr(shutil, "rmtree", deny)
+                failed = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert failed.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache" in failed.output
+        assert str(cache_dir) in failed.output
+        assert "removed" not in failed.output.replace("a removed server", "")
+        assert "nothing to uninstall" not in failed.output.lower()
+
+        assert retried.exit_code == 0
+        assert "Antigravity IDE: removed headroom" in retried.output
+        assert not cache_dir.exists()
+
+    @pytest.mark.skipif(
+        os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="needs POSIX permissions that the current user cannot bypass",
+    )
+    def test_uninstall_reports_a_cache_it_is_not_allowed_to_look_at(self, tmp_path):
+        # A cache whose parent denies traversal is not "no cache": the lookup
+        # fails with PermissionError and the directory is still there.
+        from headroom.mcp_registry import AntigravityRegistrar
+
+        registrar = AntigravityRegistrar(home_dir=tmp_path)
+        registrar.register_server(ServerSpec(name="headroom", command="headroom"))
+        cache_dir = tmp_path / ".gemini" / "antigravity" / "mcp" / "headroom"
+        cache_dir.mkdir(parents=True)
+
+        runner = CliRunner()
+        with patch("headroom.mcp_registry.get_all_registrars", return_value=[registrar]):
+            cache_dir.parent.chmod(0o000)
+            try:
+                denied = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+            finally:
+                cache_dir.parent.chmod(0o755)
+            retried = runner.invoke(main, ["mcp", "uninstall", "--agent", "antigravity"])
+
+        assert denied.exit_code == 1
+        assert "Antigravity IDE: could not delete the MCP cache for 'headroom'" in denied.output
+        assert str(cache_dir) in denied.output
+        assert "Permission denied" in denied.output
+
+        assert retried.exit_code == 0
+        assert not cache_dir.exists()

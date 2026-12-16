@@ -11,6 +11,7 @@ compression. Non-search bash commands (cat/build/mutate) are untouched.
 from __future__ import annotations
 
 import json
+import tracemalloc
 
 import pytest
 
@@ -20,9 +21,10 @@ from headroom.transforms.content_router import (
     ContentRouter,
     ContentRouterConfig,
     _bash_command_is_search,
+    _bash_command_lists_files,
     _bash_program,
 )
-from headroom.transforms.lossless_compaction import search_unheading
+from headroom.transforms.lossless_compaction import search_heading, search_unheading
 
 SEARCH = frozenset({"grep", "egrep", "fgrep", "rg", "ripgrep", "ag", "ack"})
 GREP = "".join(
@@ -169,6 +171,176 @@ def test_go_log_keeps_its_timestamps(command, tokenizer):
     assert "2026/09/02 14" not in out.split("\n")
 
 
+def _route(command, text, ccr, tokenizer):
+    """The default lossy router with no relevance context."""
+    config = ContentRouterConfig()
+    config.ccr_enabled = config.ccr_inject_marker = ccr
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": command}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}],
+        },
+    ]
+    result = ContentRouter(config).apply(messages, tokenizer, compress_user_messages=True)
+    return result.messages[1]["content"][0]["content"], result.transforms_applied
+
+
+_PREFIXED_CLOCKS = {
+    "git-blame": "c75ebdee6 (Dev One  2026-07-02 {} -0700) value = ",
+    "java-util-logging": "Nov 24, 2026 {} AM com.example.Order.",
+    "bracket": "worker[{}] heartbeat ",
+    "logfmt-clock": "ts={} level=info msg=handled ",
+    "logfmt-iso": 'time="2026-09-02T{}Z" level=info msg=handled ',
+    "docker-compose": "web-1  | {} GET /health 200 ",
+}
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("command", ["grep record app.log", "cat app.log"])
+@pytest.mark.parametrize("row", _PREFIXED_CLOCKS.values(), ids=_PREFIXED_CLOCKS)
+def test_prefixed_clock_records_survive_the_lossy_router(row, command, ccr, tokenizer):
+    # Only the fold keeps these rows out of the search and log compressors, so a
+    # fold that refused them would drop records.
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route(command, text, ccr, tokenizer)
+    assert any(t.endswith(":lossless_search") for t in transforms)
+    assert search_unheading(out, clocks=True) == text
+    assert [c for c in clocks if c not in out] == []
+
+
+class _KeepEveryWordKompress:
+    """A loaded Kompress whose pass keeps every word: it drops only the final
+    newline of what it is given."""
+
+    def is_ready(self) -> bool:
+        return True
+
+    def is_loading(self) -> bool:
+        return False
+
+    def compress(self, content, *args, **kwargs):
+        from headroom.transforms.kompress_compressor import KompressResult
+
+        kept = content.rstrip("\n")
+        return KompressResult(kept, content, len(content), len(kept), 1.0)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+def test_a_relevance_split_weaker_than_the_fold_does_not_displace_it(ccr, tokenizer, monkeypatch):
+    # `cat` output goes through the strategy dispatch, where the relevance
+    # split sends the low-relevance records to Kompress. For these logfmt rows
+    # its candidate beats `compact_lossless` of the block, which does not fold
+    # them, but saves less than the search fold, so the fold must ship.
+    row = _PREFIXED_CLOCKS["logfmt-iso"]
+    candidates: list[str | None] = []
+    split = ContentRouter._relevance_split_compress
+
+    def spy(self, content, kind, query):
+        candidates.append(split(self, content, kind, query))
+        return candidates[-1]
+
+    monkeypatch.setattr(ContentRouter, "_get_kompress", lambda self: _KeepEveryWordKompress())
+    monkeypatch.setattr(ContentRouter, "_relevance_split_compress", spy)
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route("cat app.log", text, ccr, tokenizer)
+    assert [c for c in candidates if c is not None], "no split candidate was made"
+    assert any(t.endswith(":lossless_search") for t in transforms), transforms
+    assert search_unheading(out, clocks=True) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("command", ["grep record app.log", "cat app.log"])
+@pytest.mark.parametrize("row", _PREFIXED_CLOCKS.values(), ids=_PREFIXED_CLOCKS)
+def test_a_ready_kompress_that_keeps_every_word_does_not_displace_the_fold(
+    row, command, ccr, tokenizer, monkeypatch
+):
+    # With Kompress loaded, the relevance split sends the low-relevance records
+    # through it. A Kompress pass that keeps every word (here it drops only the
+    # final newline) saves less than the search fold, so the fold must ship.
+    from headroom.transforms import kompress_compressor as kc
+
+    def keep_every_word(self, content, *args, **kwargs):
+        kept = content.rstrip("\n")
+        return kc.KompressResult(kept, content, len(content), len(kept), 1.0)
+
+    monkeypatch.setattr(kc.KompressCompressor, "is_ready", lambda self: True)
+    monkeypatch.setattr(kc.KompressCompressor, "compress", keep_every_word)
+    clocks = [f"{10 + i // 60}:{i % 60:02d}:10" for i in range(240)]
+    text = "".join(f"{row.format(clock)}record_{i:03}\n" for i, clock in enumerate(clocks))
+    out, transforms = _route(command, text, ccr, tokenizer)
+    assert any(t.endswith(":lossless_search") for t in transforms), transforms
+    assert search_unheading(out, clocks=True) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["results,14", "my notes 14", "ts=14", "x[14"])
+def test_mixed_matches_of_a_file_named_like_a_clock_survive_the_lossy_router(path, ccr, tokenizer):
+    # Every other match looks like the rest of a clock (`ts=14:30:10 items`).
+    text = "".join(
+        f"{path}:{10 + i % 50}:{'normal text' if i % 2 else '10 items'} record_{i:03}\n"
+        for i in range(240)
+    )
+    out, transforms = _route("grep -n record .", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert search_unheading(out) == text
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["ts=", "worker[", "web-1  | "])
+def test_matches_of_a_file_named_like_a_clock_prefix_survive_the_lossy_router(path, ccr, tokenizer):
+    # Every match reads like a clock (`ts=:10:30:10`); folded under `ts=` with each row
+    # keeping its ":", they still stay out of the lossy search compressor, as on main.
+    text = "".join(f"{path}:{n}:{n % 60:02d}:10 record_{n:03}\n" for n in range(1, 100))
+    out, transforms = _route("grep -rn record .", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert out.split("\n")[0] == path
+    assert out.split("\n")[1].startswith(":1:")
+    assert search_unheading(out, clocks=True) == text
+
+
+def _grep_after_one(path, lines, word):
+    """GNU ``grep -nH -A1 word path``."""
+    out, printed = [], 0
+    for n, line in enumerate(lines, 1):
+        match = word in line
+        if not match and not (n > 1 and word in lines[n - 2]):
+            continue
+        if printed and n > printed + 1:
+            out.append("--")
+        sep = ":" if match else "-"
+        out.append(f"{path}{sep}{n}{sep}{line}")
+        printed = n
+    return "".join(f"{row}\n" for row in out)
+
+
+@pytest.mark.parametrize("ccr", [True, False], ids=["ccr", "no-ccr"])
+@pytest.mark.parametrize("path", ["[", "=", '"'])
+def test_paired_clock_shaped_matches_survive_the_lossy_router(path, ccr, tokenizer):
+    # `grep -nH -A1 match '['`: two matches per group, each reading like a clock
+    # (`[:14:30:10 match`). Kept whole, a pair under a one-character heading saves
+    # nothing, so main's fold is taken and no match reaches the lossy compressor.
+    lines = [
+        f"30:10 match {i} " + "payload " * 12
+        if i >= 10 and i % 4 in (2, 3)
+        else f"context {i} " + "context " * 12
+        for i in range(1, 100)
+    ]
+    text = _grep_after_one(path, lines, "match")
+    assert compact_lossless(text, "search") == search_heading(text)
+    out, transforms = _route(f"grep -nH -A1 match '{path}'", text, ccr, tokenizer)
+    assert "router:bash:lossless_search" in transforms
+    assert search_unheading(out) == text
+    assert [n for n in range(10, 100) if n % 4 in (2, 3) and f"match {n} " not in out] == []
+
+
 # ---- path-listing fold (find/ls -1/rg -l): fold repeated parent dirs ----
 from headroom.transforms.lossless_compaction import (
     compact_lossless as _cl,
@@ -303,6 +475,7 @@ def test_experimental_read_keep_ratio_flag_and_gating(monkeypatch):
 
 # --- directory-prefix fold: grep -rn across many distinct files ---
 from headroom.transforms.lossless_compaction import (  # noqa: E402
+    _ExpansionLimitExceeded,
     compact_lossless,
     search_dir_heading,
     search_dir_unheading,
@@ -341,3 +514,460 @@ def test_search_file_fold_still_wins_for_many_matches_one_file() -> None:
     out = compact_lossless(grep, "search")
     assert len(out) < len(grep)
     assert search_unheading(out) == grep
+
+
+# --- Windows separators: ripgrep and Claude Code's Grep print "\" in paths ---
+_DEEP_ROWS = "".join(
+    f"crates/headroom-core/src/{folder}/{name}.rs:{line}:use std::collections::HashMap;\n"
+    for folder, names in (
+        ("transforms", ("anchor", "content", "diff", "log", "search", "smart")),
+        ("ccr", ("store", "marker", "resolve", "batch")),
+        ("signals", ("keyword", "tokens", "budget", "error")),
+    )
+    for line, name in enumerate(names, start=3)
+)
+
+
+def _windows(rows: str) -> str:
+    """The same grep rows as a Windows tool prints them: backslashes in each path."""
+    out = []
+    for row in rows.splitlines(keepends=True):
+        path, rest = row.split(":", 1)
+        out.append(path.replace("/", chr(92)) + ":" + rest)
+    return "".join(out)
+
+
+def test_search_dir_fold_handles_windows_backslash_paths() -> None:
+    windows = _windows(_DEEP_ROWS)
+    folded = compact_lossless(windows, "search")
+    assert len(folded) == len(compact_lossless(_DEEP_ROWS, "search")) < len(windows)
+    assert folded.split("\n")[0] == chr(92).join(
+        ["crates", "headroom-core", "src", "transforms", ""]
+    )
+    assert search_dir_unheading(folded, backslash=True) == windows
+
+
+def test_windows_rows_whose_content_ends_in_a_backslash_round_trip() -> None:
+    # A shell line continuation in the matched text must not read as a header.
+    posix = "".join(
+        f"docs/guides/page_{i}.md:{i + 1}:headroom proxy --port 8787 {chr(92)}\n" for i in range(12)
+    )
+    windows = _windows(posix)
+    folded = compact_lossless(windows, "search")
+    assert len(folded) < len(windows)
+    assert search_dir_unheading(folded, backslash=True) == windows
+
+
+def test_slash_fold_keeps_a_line_ending_in_a_backslash_as_text() -> None:
+    # Without backslash=True a "\" never ends a header, so a text line ending in
+    # one stays text even when a grep row with no folder follows it.
+    text = f"src/app/a.py:1:x\nsrc/app/b.py:2:y\nrun it with {chr(92)}\nREADME.md:3:z\n"
+    assert search_dir_unheading(search_dir_heading(text)) == text
+
+
+def test_mixed_separators_keep_the_slash_fold_when_it_is_smaller() -> None:
+    # `rg pat headroom/cli headroom/proxy` on Windows prints headroom/cli\x.py.
+    # With the two folders interleaved, factoring headroom/ beats a header per
+    # folder, so the "/" fold must stay available alongside the backslash one.
+    mixed = "".join(
+        f"headroom/{folder}{chr(92)}mod_{i}.py:{i + 1}:import json\n"
+        for i in range(12)
+        for folder in ("cli", "proxy")
+    )
+    assert compact_lossless(mixed, "search") == search_dir_heading(mixed)
+
+
+@pytest.mark.parametrize(
+    ("name", "tool_input", "label"),
+    [
+        ("Grep", {"pattern": "HashMap", "path": "crates"}, "router:excluded:lossless_search"),
+        ("bash", {"command": "rg -n HashMap crates"}, "router:bash:lossless_search"),
+    ],
+)
+def test_windows_search_output_takes_the_lossless_dir_fold(name, tool_input, label, tokenizer):
+    windows = _windows(_DEEP_ROWS)
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": name, "input": tool_input}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": windows}],
+        },
+    ]
+    result = ContentRouter(ContentRouterConfig()).apply(
+        messages, tokenizer, compress_user_messages=True
+    )
+    out = result.messages[1]["content"][0]["content"]
+    assert label in result.transforms_applied
+    assert search_dir_unheading(out, backslash=True) == windows
+
+
+# --- Windows separators in path listings: rg --files, rg -l, PowerShell ---
+_DEEP_FILES = "".join(
+    f"crates/headroom-core/src/{folder}/{name}.rs\n"
+    for folder, names in (
+        ("transforms", ("anchor", "content", "diff", "log", "search", "smart")),
+        ("ccr", ("store", "marker", "resolve", "batch")),
+        ("signals", ("keyword", "tokens", "budget", "error")),
+    )
+    for name in names
+)
+
+
+@pytest.mark.parametrize("root", ["", "./"])  # rg --files / PowerShell Resolve-Path -Relative
+def test_path_fold_handles_windows_backslash_paths(root) -> None:
+    posix = "".join(root + row for row in _DEEP_FILES.splitlines(keepends=True))
+    windows = posix.replace("/", chr(92))
+    folded = compact_lossless(windows, "paths", listing=True)
+    assert len(folded) == len(compact_lossless(posix, "paths")) < len(windows)
+    first_header = f"{root}crates/headroom-core/src/transforms/".replace("/", chr(92))
+    assert folded.split("\n")[0] == first_header
+    assert _puh(folded, backslash=True) == windows
+
+
+def test_mixed_separator_listing_takes_the_smaller_fold() -> None:
+    # `rg --files headroom/cli headroom/proxy` on Windows prints headroom/cli\x.py.
+    grouped = "".join(
+        f"headroom/{folder}{chr(92)}mod_{i}.py\n" for folder in ("cli", "proxy") for i in range(12)
+    )
+    assert compact_lossless(grouped, "paths", listing=True) == _ph(grouped, backslash=True)
+    assert compact_lossless(grouped, "paths") == _ph(grouped)
+    # Interleaved folders: factoring headroom/ beats a header per row, so the
+    # "/" fold has to stay a candidate, and its bases may hold a "\".
+    interleaved = "".join(
+        f"headroom/{folder}{chr(92)}mod_{i}.py\n" for i in range(12) for folder in ("cli", "proxy")
+    )
+    assert compact_lossless(interleaved, "paths", listing=True) == _ph(interleaved)
+
+
+_REGEX_LISTS = {
+    "anchored": ["^invoice@A@d$", "^invoice@A@w$"],
+    "star": ["^invoice@A@d*$", "^invoice@A@w*$"],
+    "quantified": ["invoice@A@d{2}@A@tvalue", "invoice@A@d{2}@A@tstatus"],
+    "bracket": ["invoice@A@d[0-9].pdf", "invoice@A@d[0-9].csv"],
+    "tab-and-extension": ["foo@A@tday.txt", "foo@A@tnight.txt"],
+    "escaped-dots": ["ads@A@.example@A@.com", "ads@A@.example@A@.net"],
+    "looks-like-a-listing": ["src@A@services@A@service_1.py", "src@A@services@A@service_2.py"],
+}
+
+
+@pytest.mark.parametrize("rows", _REGEX_LISTS.values(), ids=_REGEX_LISTS)
+def test_backslash_rows_stay_whole_unless_known_to_be_a_listing(rows) -> None:
+    text = "".join(row.replace("@A@", chr(92)) + "\n" for row in rows)
+    assert compact_lossless(text, "paths") == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A lone leading "\" is not a path root.
+        f"{chr(92)}home{chr(92)}a.py\n{chr(92)}home{chr(92)}b.py\n",
+        # The "/" fold's markup rule holds with "\" as a separator too.
+        f"{{{{/if}}}}{chr(92)}x.py\n{{{{/if}}}}{chr(92)}y.py\n",
+        f"app{chr(92)}a.py\nnot a path\napp{chr(92)}b.py\n",
+    ],
+    ids=["lone-root", "template-closers", "not-pure"],
+)
+def test_backslash_path_fold_skips_rows_that_are_not_paths(text) -> None:
+    assert _ph(text, backslash=True) == text
+
+
+@pytest.mark.parametrize("sep", ["/", chr(92)], ids=["slash", "backslash"])
+def test_paths_fold_does_not_decode_text_that_is_not_a_listing(sep) -> None:
+    # A long line ending in a separator is not a header here. Decoding the text
+    # anyway would copy it onto every following row: 5000 * 500 characters.
+    text = "h" * 5000 + sep + "\n" + "".join(f"f{i}.py\n" for i in range(500))
+    tracemalloc.start()
+    try:
+        assert compact_lossless(text, "paths", listing=True) == text
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * len(text)
+
+
+@pytest.mark.parametrize("sep", ["/", chr(92)], ids=["slash", "backslash"])
+@pytest.mark.parametrize("end", ["", "\n"], ids=["no-newline", "newline"])
+def test_path_unheading_stops_at_its_limit(sep, end) -> None:
+    # The blank line ends the listing, so "note" is passed through.
+    text = "\n".join(["src" + sep, "a.py", "b.py", "c.py", "", "note"]) + end
+    decoded = "\n".join([f"src{sep}{name}.py" for name in "abc"] + ["", "note"]) + end
+    assert _puh(text, len(decoded), backslash=True) == decoded
+    with pytest.raises(_ExpansionLimitExceeded):
+        _puh(text, len(decoded) - 1, backslash=True)
+
+
+def test_paths_fold_bounds_its_verification(monkeypatch) -> None:
+    # A candidate smaller than the content that would decode to 2000 * 1000 characters.
+    content = "x" * 8000
+    bomb = "h" * 2000 + "/\n" + "f\n" * 1000
+    monkeypatch.setattr(
+        "headroom.transforms.lossless_compaction.path_heading", lambda text, **_: bomb
+    )
+    tracemalloc.start()
+    try:
+        assert compact_lossless(content, "paths") == content
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * len(content)
+
+
+_LISTING_COMMANDS = [
+    "rg --files",
+    "rg --files src tests",
+    "rg -l HashMap crates",
+    "rg -il 'import re' headroom",
+    "rg -g '*.py' -l x",
+    "rg -tpy -l x",
+    "rg -e pat -l src",
+    "rg --files-with-matches x",
+    "rg --files-without-match x",
+    "rg.exe --files",
+    ".\\rg.exe --files tests",
+    "C:\\tools\\rg.exe -l x",
+    "rg --regexp pat -l src",
+    "rg --glob=*.py -l x",
+    "rg 'a # b' -l src",  # a quoted # starts no comment
+    "rg C# -l src",  # nor does one inside a word
+    "rg --files  # every file",
+    "rg --files .\\",  # PowerShell: the trailing backslash is part of the path
+    "rg --files .\\headroom\\ | sort",
+    "rg --files 'C:\\src\\'",  # single quotes: "\" is a character in both shells
+    "grep -rl 'foo\\|bar' .",
+    'grep -rl "foo\\|bar" .',
+    "rg --files |\n  sort",  # a line break after "|" continues the pipeline in both shells
+    "rg --files |\n\n  sort | head -20",
+    "bash -c 'rg --files |\n sort'",
+    "Get-ChildItem -Recurse -Name |\n  Sort-Object",
+    "grep -rl foo .",
+    "grep -rL foo .",
+    "grep -r --files-with-matches foo .",
+    "fd",
+    "fd -e py",
+    "fdfind -H rs crates",
+    "cd repo && rg --files",
+    "sudo rg --files",
+    "rg --files 2>/dev/null",
+    "rg --files | sort",
+    "rg -l 'a|b' src | sort | uniq | head -n 40",
+    "rg --files | tail -20",
+    "rg --files | sort -k 2 -n | tail -n 5",  # a number as the value of a count option
+    "rg --files | uniq -f 1",
+    "rg --files | head --lines 120",  # its long form
+    "rg --files | head -qn 120",  # a short group ending in it
+    "rg --files | tail --bytes 4096 | sort --key 2 | uniq --skip-fields 1",
+    "rg --files | sort -t , -k 2 -rV | uniq -i",  # an option value need not be a number
+    "rg --files | tail -n +2 | head -n -5",
+    "rg --files | head --lin 20",  # a unique prefix of a long option, as GNU allows
+    "rg --files | sort -t ' ' -k 2",  # a quoted separator is one argument
+    "rg --files | sort -t '|' -k 1 | uniq",  # and a quoted "|" is no pipe
+    "Get-ChildItem -Recurse -Name | Sort-Object -Top 10",
+    "Get-ChildItem -Recurse -Name | sort -u",  # Sort-Object -Unique and GNU sort -u alike
+    "Get-ChildItem -Recurse -Name | select -First 10",  # and select is Select-Object
+    "pwsh -c 'rg --files | Sort-Object -Descending'",
+    "rg --files | sort | Select-Object -First 5",
+    "fd -e py | select -First 5 | Sort-Object -Desc",
+    "Get-ChildItem -Recurse -Name | Select-Object -First:50",  # a value after a colon
+    "Get-ChildItem -Recurse -Name | Select-Object -First: 50 -Skip:2",
+    "Get-ChildItem -Recurse -Name | Sort-Object -Descending:$false",
+    "Get-ChildItem -Recurse -Name | Sort-Object -Desc | select -F 5",  # a unique prefix
+    "Get-ChildItem -Recurse -Name | Select-Object -Skip 2",  # an exact name, not a prefix
+    'bash -lc "rg --files | head -20"',
+    "bash -c 'rg --files' | sort",
+    "pwsh -Command 'rg --files'",
+    "powershell.exe -c 'Get-ChildItem -Recurse -Name'",
+    "Get-ChildItem -Recurse -File -Name headroom",
+    "gci -r -name",
+    "Get-ChildItem -Recurse -File headroom | Resolve-Path -Relative",
+    "Get-ChildItem -Recurse -Name | Sort-Object | Select-Object -First 50",
+    "Resolve-Path -Relative .\\headroom\\proxy\\*.py",
+    "Resolve-Path -Relative .\\src\\*.rs | Sort-Object",
+]
+_OTHER_COMMANDS = [
+    "",
+    "cat rules.txt",
+    "type rules.txt",
+    "rg -n foo src",
+    "rg -INtlua foo",  # -t takes "lua": the l is not -l
+    "rg -e -l src",  # -e takes "-l": the pattern
+    "rg --no-filename --regexp -legacy rules.txt",  # so does --regexp
+    "rg --replace -l foo rules.txt",
+    "rg --context-separator -l -C1 foo rules.txt",
+    "grep --regexp -l rules.txt",
+    "grep --label -l foo",
+    "rg --no-filename legacy rules.txt # -l",  # a comment is not an argument
+    "rg -n foo src  # --files",
+    "rg 'a -l b' rules.txt",  # a quoted pattern is one argument
+    "rg -l 'unclosed",
+    "rg -A l foo",
+    "rg -- --files rules.txt",
+    "rg -L foo src",  # follow symlinks, not a listing
+    "rg --no-filename foo rules",
+    "grep -h foo rules.txt",
+    "grep -e -l rules.txt",
+    "grep -f l rules.txt",
+    "fd -x cat",
+    "fd --exec-batch cat",
+    "fd -HX cat",
+    "rg --files | xargs cat",
+    "rg --files | head -n 120 123",  # head prints the file named 123
+    "rg --files | head --lines 120 123",
+    "rg --files | head -qn 120 123",
+    "rg --files | head -nq 120",  # -n takes "q": 120 is a file
+    "rg --files | head -- 5",
+    "rg --files | sort --check 5",  # a long option is no group: --check takes no value
+    # Options that make a row filter read a file, or print something else.
+    "rg --files | sort --files0-from=manifest",
+    "rg --files | sort --files0-from manifest",
+    "rg --files | sort -o out.txt",
+    "rg --files | sort --debug",
+    "rg --files | uniq -c",
+    "Get-ChildItem -Name | Select-Object -ExpandProperty Length",
+    "Get-ChildItem -Name | Select-Object -First",  # no count given
+    "Get-ChildItem -Name | select Length",  # -Property: a table
+    "Get-ChildItem -Name | select Unique",  # of the property Unique: not -Unique
+    "Get-ChildItem -Name | Select-Object -Property:Length",
+    "Get-ChildItem -Name | Select-Object -Exp Length",  # -ExpandProperty, by a prefix
+    "Get-ChildItem -Name | Select-Object -S 1",  # -Skip, -SkipLast or -SkipIndex
+    "rg --files | sort -Top 5",  # GNU sort outside PowerShell: -T op, and 5 is a file
+    "bash -c 'rg --files | sort -Top 5'",
+    # PowerShell aliases sort to Sort-Object only on Windows; elsewhere it runs GNU sort.
+    "pwsh -c 'rg --files | sort -Top rules.txt'",  # GNU: -T op, and rules.txt is a file
+    "Get-ChildItem -Recurse -Name | sort -Descending",
+    "rg --files | head -n '5",  # a quote left open
+    "rg --files | sort -t \\' rules.txt -t\\'",  # Bash: \' is a quote mark, rules.txt a file
+    "rg foo\\ -l rules.txt",  # Bash: the pattern is "foo -l"
+    "rg foo\\ -l .\\",  # and so it is when the command ends in "\"
+    "rg \\-l foo rules.txt",  # PowerShell: the pattern is \-l
+    "rg --files | head \\-n 5",  # PowerShell: \-n and 5 are files
+    "rg --files | head 7",
+    "rg --files | sort -n 5",  # sort's -n takes no value: 5 is a file
+    "rg --files | uniq -c 3",
+    "Get-ChildItem -Name | Select-Object -First 5 6",
+    "rg --files | xargs -n1 head -5",
+    "rg --files | head rules.txt",
+    "rg --files | sed 's/a/b/'",
+    "rg --files | wc -l",
+    "rg --files | cut -c1-20",
+    "bash -c 'rg --files' | xargs cat",
+    "rg --files | grep -o x",
+    "rg --files; cat rules.txt",
+    "rg --files && cat rules.txt",
+    "rg --files || cat rules.txt",
+    "cat rules.txt | sort",
+    "cat files.txt | xargs rg -l x",
+    'bash -lc "cat rules.txt"',
+    "bash list_files.sh",
+    "Get-ChildItem -Recurse",
+    "Get-ChildItem | Resolve-Path",
+    "Get-Content rules.txt | Resolve-Path -Relative",
+    "Resolve-Path .\\src\\*.rs",  # absolute paths in a table
+    "Resolve-Path -Relative x | Get-Content",
+    "git show HEAD:rules.txt",
+    "rg --files\ncat rules.txt",
+    # Bash reads "\" as an escape, PowerShell as a character; where that moves a
+    # pipe or line break the shell decides, and it is not known.
+    "rg --no-filename --regexp \\\n  -legacy rules.txt",  # Bash: -legacy is the pattern
+    "rg \\\n  --files crates",  # PowerShell: two commands
+    "rg --files .\\\nGet-Content rules.txt",
+    'rg --files ".\\crates\\" | ForEach-Object { Get-Content -LiteralPath $_ }',
+    "rg --files .\\| xargs cat",
+    "rg --files .\\; Get-Content rules.txt",
+    "rg --files .\\&& Get-Content rules.txt",
+    # The same inside bash -c: the script keeps its line breaks.
+    "bash -c 'rg --no-filename --regexp \\\n  -legacy rules.txt'",
+    "bash -c 'rg --files\ncat rules.txt'",
+    'pwsh -Command "rg --files\nGet-Content rules.txt"',
+    "rg --files |\n  xargs cat",  # the pipeline goes on, into a stage that reads files
+    "rg --files |\n  sort\ncat rules.txt",
+    "rg --files | # names\n  sort",
+]
+
+
+@pytest.mark.parametrize("command", _LISTING_COMMANDS)
+def test_detects_commands_that_list_files(command) -> None:
+    assert _bash_command_lists_files(command)
+
+
+@pytest.mark.parametrize("command", _OTHER_COMMANDS)
+def test_ignores_commands_that_do_not_list_files(command) -> None:
+    assert not _bash_command_lists_files(command)
+
+
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg --files crates",
+        "rg -l HashMap crates",
+        "fd -e rs | sort",
+        ".\\rg.exe --files crates",
+        "Resolve-Path -Relative .\\crates\\*\\src\\*\\*.rs",
+        "rg --files .\\crates\\",
+        "bash -c 'rg --files crates |\n sort'",
+        "rg --files crates | head --lines 120",
+        "rg --files crates | sort -t ' ' -k 2",
+        "Get-ChildItem -Recurse -Name crates | Sort-Object -Descending",
+        "Get-ChildItem -Recurse -Name crates | Select-Object -First:120",
+    ],
+)
+def test_windows_listing_takes_the_lossless_paths_fold(command, send, tokenizer) -> None:
+    posix = "".join(
+        f"crates/headroom-core/src/{folder}/module_{i:02}.rs\n"
+        for folder in ("transforms", "ccr", "signals")
+        for i in range(20)
+    )
+    windows = posix.replace("/", chr(92))
+    out, transforms = send(command, windows, tokenizer)
+    assert "router:bash:lossless_paths" in transforms
+    assert out == _ph(windows, backslash=True)
+    assert _puh(out, backslash=True) == windows
+
+
+@pytest.mark.parametrize("send", [_openai, _anthropic], ids=["openai", "anthropic"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat rules.txt",
+        "rg --no-filename foo rules",
+        "rg --files | xargs cat",
+        "rg --files |\n  xargs cat",
+        "rg --files | head -n 120 123",
+        "rg --files | sort --files0-from=manifest",
+        "rg --files | sort -Top 5",
+        "pwsh -c 'rg --files | sort -Top rules'",
+        "rg --files | sort -t \\' rules -t\\'",
+        "rg foo\\ -l rules",
+        "rg --no-filename --regexp -legacy rules",
+        "rg --no-filename foo rules # -l",
+        "rg --no-filename --regexp \\\n  -legacy rules",
+        'rg --files ".\\rules\\" | ForEach-Object { Get-Content -LiteralPath $_ }',
+        "bash -c 'rg --no-filename --regexp \\\n  -legacy rules'",
+        "bash -c 'rg --files\ncat rules.txt'",
+    ],
+)
+def test_router_keeps_regex_rules_whole(command, send, tokenizer) -> None:
+    # Every rule is also a valid Windows path; only the command tells them apart.
+    rules = "".join(f"foo{chr(92)}tday_{i:03}.txt\n" for i in range(120))
+    out, transforms = send(command, rules, tokenizer)
+    assert "router:bash:lossless_paths" not in transforms
+    assert "router:tool_result:lossless_paths" not in transforms
+    assert out == rules
+
+
+def test_windows_listing_that_does_not_fold_takes_the_general_path(tokenizer) -> None:
+    # One folder per file: a header per row would only add bytes.
+    listing = "".join(f"crate_{i:03}{chr(92)}lib.rs\n" for i in range(120))
+    out, transforms = _anthropic("rg --files", listing, tokenizer)
+    assert "router:bash:lossless_paths" not in transforms
+
+
+def test_posix_listing_is_left_to_the_general_path(tokenizer) -> None:
+    posix = "".join(f"crates/core/src/module_{i:03}.rs\n" for i in range(120))
+    out, transforms = _anthropic("rg --files crates", posix, tokenizer)
+    assert "router:bash:lossless_paths" not in transforms
+    assert "router:tool_result:lossless_paths" in transforms
+    assert _puh(out) == posix

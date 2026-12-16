@@ -23,11 +23,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh label create "status: stale" \
-            --repo "${{ github.repository }}" \
-            --color "ededed" \
-            --description "No recent activity; may be closed if it stays inactive" \
-            --force
+          # Label creation is idempotent; retry transient API failures.
+          for attempt in 1 2 3; do
+            if gh label create "status: stale" \
+                --repo "${{ github.repository }}" \
+                --color "ededed" \
+                --description "No recent activity; may be closed if it stays inactive" \
+                --force; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          exit 1
 
       - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:

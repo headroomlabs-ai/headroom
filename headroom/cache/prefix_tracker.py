@@ -83,7 +83,9 @@ _PREFIX_STATE_MAX_TRACKERS = 256
 _PREFIX_STATE_MAX_BYTES = 64 * 1024 * 1024
 # Any CCR reference in saved messages: ``hash=<hex>`` markers (Retrieve
 # more/original, compressed-item counts) and SmartCrusher's ``<<ccr:<hex>``.
-_CCR_HASH_RE = re.compile(r"(?:hash=|<<ccr:)([0-9a-f]{12,24})")
+# Keep the whole reference: explicit producer hashes can exceed the store's
+# default 24 hex characters, and exporting a prefix loses the real original.
+_CCR_HASH_RE = re.compile(r"(?:hash=|<<ccr:)([0-9a-f]{12,64})(?![0-9a-f])")
 
 
 def prefix_state_file() -> str | None:
@@ -577,6 +579,38 @@ def cache_key_tools(tools: Any) -> Any:
     if not isinstance(tools, list):
         return tools
     return [t for t in tools if not (isinstance(t, dict) and t.get("defer_loading"))]
+
+
+# Claude Code's per-request attribution block, sent as the first ``system`` text block.
+_CLAUDE_CODE_ATTRIBUTION_PREFIX = "x-anthropic-billing-header:"
+
+
+def session_key_system(system: Any) -> Any:
+    """The Anthropic ``system`` prompt as it identifies a conversation.
+
+    Claude Code sends a per-request attribution block as the first ``system``
+    text block (``x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;``).
+    Its fields change between turns of one conversation: a turn started by a
+    scheduled task carries ``cc_workload=cron;``, the next one does not. Those
+    turns still read the conversation's cached prefix, so the block is request
+    metadata, not conversation identity. Counting it would give such a turn a new
+    session id and a fresh lineage at frozen=0, recompress the already-cached
+    history and re-write the prompt cache, and the next normal turn flips back
+    the same way. Only the leading block is dropped, and only when it is a text
+    block that starts with that header: a later block with the same text is
+    part of the prompt itself, and a string ``system`` and every other block still count.
+    """
+    if not isinstance(system, list) or not system:
+        return system
+    first = system[0]
+    if (
+        isinstance(first, dict)
+        and first.get("type") == "text"
+        and isinstance(first.get("text"), str)
+        and first["text"].startswith(_CLAUDE_CODE_ATTRIBUTION_PREFIX)
+    ):
+        return system[1:]
+    return system
 
 
 def segment_fingerprint(value: Any) -> str:
@@ -1244,6 +1278,11 @@ class PrefixCacheTracker:
         self._last_activity: float = time.time()
         self._last_original_messages: list[dict[str, Any]] = []
         self._last_forwarded_messages: list[dict[str, Any]] = []
+        # Identity of this conversation lineage for savings accounting (see
+        # ``headroom.proxy.conversation_savings``). Random per tracker, so a
+        # restored or re-created tracker counts its transcript once more
+        # rather than aliasing another conversation.
+        self.savings_key: str = os.urandom(8).hex()
         # Idle gap (seconds) since the PREVIOUS turn's response, captured by
         # SessionTrackerStore.get_or_create at fetch time — BEFORE it refreshes
         # _last_activity. Without this snapshot, seconds_since_activity() reads
@@ -1403,9 +1442,9 @@ class PrefixCacheTracker:
                 # Keep writes associated with the resolved request's floor,
                 # not a sibling fork that mutated the live value (#4548).
                 if resolved[2] is not None and len(resolved[2]) > 5:
-                    state = list(state)
-                    state[5] = resolved[2][5]
-                    state = tuple(state)
+                    mutable_state = list(state)
+                    mutable_state[5] = resolved[2][5]
+                    state = tuple(mutable_state)
                 self._turn_states[resolved[1]] = state
             # The request has its response; later reads see the current state.
             _resolved_turn.set((self, resolved[1], None))

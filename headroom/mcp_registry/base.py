@@ -18,6 +18,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from headroom.exceptions import HeadroomError
+
+
+class MCPUnregisterError(HeadroomError):
+    """An unregistration left something behind that needs another attempt."""
+
 
 class RegisterStatus(str, Enum):
     """Outcome of a :meth:`MCPRegistrar.register_server` call."""
@@ -104,7 +110,11 @@ class MCPRegistrar(ABC):
 
     @abstractmethod
     def unregister_server(self, server_name: str) -> bool:
-        """Remove the named server. Returns True on success."""
+        """Remove the named server. Returns True on success.
+
+        Raises :class:`MCPUnregisterError` when the removal was left
+        incomplete and needs another attempt.
+        """
 
 
 # ----------------------------------------------------------------------

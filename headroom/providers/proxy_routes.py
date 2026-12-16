@@ -5,13 +5,21 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
+from headroom.exceptions import ProviderError
 from headroom.log_safety import redact_url
-from headroom.providers.cloudcode import normalize_cloudcode_passthrough_path
+from headroom.providers.bedrock_models import newest_snapshot
+from headroom.providers.claude import DEFAULT_API_URL as DEFAULT_ANTHROPIC_API_URL
+from headroom.providers.cloudcode import (
+    cloudcode_passthrough_target,
+    normalize_cloudcode_passthrough_path,
+)
 from headroom.providers.codex.endpoints import codex_backend_url
 from headroom.providers.codex.headers import drop_header
 from headroom.providers.codex.live import (
@@ -71,6 +79,7 @@ from headroom.providers.vertex import (
     vertex_publisher_provider_name,
     with_vertex_diagnostics,
 )
+from headroom.proxy.buffered_ccr_response import ANTHROPIC_ERROR_TYPES
 from headroom.proxy.passthrough import (
     custom_base_passthrough_telemetry as _custom_base_passthrough_telemetry,
 )
@@ -106,6 +115,73 @@ async def _handle_chatgpt_codex_alpha_search(request: Request, proxy: Any) -> Re
     )
 
 
+def _same_origin(a: str, b: str) -> bool:
+    """True when two URLs name the same scheme, host, port and path (default ports implied)."""
+
+    def key(url: str) -> tuple[str, str, int | None, str]:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        port = parts.port if parts.port is not None else {"https": 443, "http": 80}.get(scheme)
+        return scheme, (parts.hostname or "").lower(), port, parts.path.rstrip("/")
+
+    return key(a) == key(b)
+
+
+def _count_tokens_error_message(exc: ProviderError, status: int, model: Any) -> str:
+    """A fixed client-facing message for a failed backend count; no provider text."""
+    name = model[:200] if isinstance(model, str) and model else "the requested model"
+    if exc.details.get("reason") == "unsupported_model":
+        return f"Token counting is not available on Bedrock for {name}."
+    if status == 401:
+        return "AWS credentials for Bedrock are unavailable on the proxy; refresh them and retry."
+    if status == 403:
+        return (
+            "Bedrock CountTokens denied access for this model; "
+            "check the bedrock:CountTokens IAM permission."
+        )
+    if status in (400, 404):
+        return f"Bedrock CountTokens rejected the request for model {name}."
+    if status == 429:
+        return "Bedrock CountTokens is throttling requests; retry later."
+    return "Bedrock CountTokens failed; see the proxy log for details."
+
+
+async def _count_tokens_on_backend(proxy: Any, request: Request) -> Response | None:
+    """Answer ``/v1/messages/count_tokens`` from the Anthropic backend, or None to pass through.
+
+    In Bedrock mode there is no Anthropic account behind the placeholder key
+    clients send, so the passthrough would 401; the backend counts instead.
+    """
+    backend = getattr(proxy, "anthropic_backend", None)
+    if backend is None:
+        return None
+    try:
+        body = await request.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    try:
+        tokens = await backend.count_tokens(body, dict(request.headers))
+    except ProviderError as exc:
+        status = int(exc.details.get("status", 502))
+        # The raw provider text (ARNs, account and request IDs) stays in the log.
+        logger.warning("count_tokens on backend %s failed: %s", backend.name, exc)
+        return JSONResponse(
+            {
+                "type": "error",
+                "error": {
+                    "type": ANTHROPIC_ERROR_TYPES.get(status, "api_error"),
+                    "message": _count_tokens_error_message(exc, status, body.get("model")),
+                },
+            },
+            status_code=status,
+        )
+    if tokens is None:
+        return None
+    return JSONResponse({"input_tokens": tokens})
+
+
 def _register_provider_passthrough_route(
     app: FastAPI,
     proxy: Any,
@@ -136,6 +212,16 @@ def _register_provider_passthrough_route(
                 spec.sub_path,
                 spec.provider_name,
             )
+        # Only where the passthrough would reach api.anthropic.com: an operator
+        # who points the Anthropic target at a gateway keeps getting its counts.
+        if (
+            spec.provider_name == "anthropic"
+            and spec.sub_path == "count_tokens"
+            and _same_origin(_api_target(proxy, "anthropic"), DEFAULT_ANTHROPIC_API_URL)
+        ):
+            counted = await _count_tokens_on_backend(proxy, request)
+            if counted is not None:
+                return counted
         return await proxy.handle_passthrough(
             request,
             _api_target(proxy, spec.provider_name),
@@ -339,7 +425,13 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
 
             return await proxy.handle_passthrough(
                 request,
-                _api_target(proxy, "cloudcode"),
+                # Antigravity's non-generateContent calls (fetchAvailableModels,
+                # loadCodeAssist) land here, not in the Gemini handler, so the
+                # daily-sandbox routing has to happen at this seam too (#4957).
+                cloudcode_passthrough_target(
+                    request.headers.get("user-agent"),
+                    _api_target(proxy, "cloudcode"),
+                ),
             )
 
         return await proxy.handle_passthrough(
@@ -650,9 +742,57 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
         )
         return provider_name, base_url
 
+    def _bedrock_model_ids(request: Request, provider_name: str) -> list[str] | None:
+        # In Bedrock mode an Anthropic-format model lookup has no Anthropic
+        # account behind it (Claude Desktop in gateway mode sends a placeholder
+        # key); answer from the Bedrock models the backend discovered. A
+        # caller-named upstream still gets the passthrough.
+        if provider_name != "anthropic" or request.headers.get("x-headroom-base-url", "").strip():
+            return None
+        backend = getattr(proxy, "anthropic_backend", None)
+        return backend.bedrock_model_ids() if backend is not None else None
+
+    def _anthropic_model_entry(model_id: str) -> dict[str, str]:
+        return {
+            "type": "model",
+            "id": model_id,
+            "display_name": model_id,
+            "created_at": "1970-01-01T00:00:00Z",
+        }
+
+    def _anthropic_model_page(ids: list[str], params: Mapping[str, str]) -> dict[str, Any]:
+        # Anthropic's list paging: ``limit`` (default 20, 1-1000), and cursors
+        # ``after_id`` / ``before_id`` naming a model id.
+        try:
+            limit = min(max(int(params.get("limit", "20")), 1), 1000)
+        except ValueError:
+            limit = 20
+        cursors = [params[c] for c in ("after_id", "before_id") if c in params]
+        if any(cursor not in ids for cursor in cursors):
+            # A cursor naming a model no longer listed: an empty page, never a
+            # silent restart from the top.
+            return {"data": [], "has_more": False, "first_id": None, "last_id": None}
+        start, end = 0, len(ids)
+        if params.get("after_id") in ids:
+            start = ids.index(params["after_id"]) + 1
+        if params.get("before_id") in ids:
+            end = ids.index(params["before_id"])
+            start = max(start, end - limit)
+        page = ids[start:end][:limit]
+        return {
+            "data": [_anthropic_model_entry(m) for m in page],
+            # More pages in the direction being paged.
+            "has_more": start > 0 if "before_id" in params else start + len(page) < end,
+            "first_id": page[0] if page else None,
+            "last_id": page[-1] if page else None,
+        }
+
     @app.get("/v1/models")
     async def list_models(request: Request):
         provider_name, base_url = await _model_metadata_route(request)
+        bedrock_ids = _bedrock_model_ids(request, provider_name)
+        if bedrock_ids is not None:
+            return JSONResponse(_anthropic_model_page(bedrock_ids, request.query_params))
         return await handle_model_metadata_endpoint(
             proxy,
             request,
@@ -664,6 +804,26 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
     @app.get("/v1/models/{model_id}")
     async def get_model(request: Request, model_id: str):
         provider_name, base_url = await _model_metadata_route(request)
+        bedrock_ids = _bedrock_model_ids(request, provider_name)
+        if bedrock_ids is not None:
+            # Same names inference accepts: a "[1m]" context suffix and an
+            # undated alias of a listed snapshot.
+            # Local import: the module pulls in litellm, which proxy startup avoids.
+            from headroom.providers.anthropic import sanitize_anthropic_model_id
+
+            clean_id = sanitize_anthropic_model_id(model_id)
+            if clean_id in bedrock_ids or newest_snapshot(clean_id, bedrock_ids):
+                return JSONResponse(_anthropic_model_entry(model_id))
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "not_found_error",
+                        "message": f"Model {model_id!r} is not available on this Bedrock backend.",
+                    },
+                },
+                status_code=404,
+            )
         return await handle_model_metadata_endpoint(
             proxy,
             request,
@@ -677,14 +837,16 @@ def register_provider_routes(app: FastAPI, proxy: Any) -> None:
         chatgpt_response = await _handle_chatgpt_codex_alpha_search(request, proxy)
         if chatgpt_response is not None:
             return chatgpt_response
-        # This route resolves a caller-named upstream like the catch-all does,
-        # so it needs the same rejection. Without it a client could point the
-        # proxy at loopback/RFC1918/cloud-metadata and read the response back
-        # (CVE-2026-77775).
+        # A caller-named upstream is checked once, here, and that checked value
+        # is the destination -- as in the catch-all. Re-deriving it later would
+        # resolve the name a second time and, on a different answer, send the
+        # caller's credential to a host it did not name.
         custom_base = request.headers.get("x-headroom-base-url", "").strip()
-        if custom_base and not await is_safe_upstream_url_async(custom_base):
-            logger.warning("rejecting unsafe x-headroom-base-url: %r", custom_base)
-            raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
+        if custom_base:
+            if not await is_safe_upstream_url_async(custom_base):
+                logger.warning("rejecting unsafe x-headroom-base-url: %r", custom_base)
+                raise HTTPException(status_code=400, detail="Rejected unsafe upstream base URL")
+            return await proxy.handle_passthrough(request, custom_base.rstrip("/"))
         return await proxy.handle_passthrough(
             request,
             _select_passthrough_base_url(proxy, dict(request.headers)),

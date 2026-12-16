@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.responses import Response
 
+from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.handlers._failure_logging import log_request_failure
 from headroom.proxy.helpers import (
@@ -21,6 +22,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     extract_tags,
     invalid_request_body_message,
+    refuse_if_over_budget,
 )
 from headroom.proxy.outcome import RequestOutcome
 
@@ -63,6 +65,7 @@ class BatchHandlerMixin:
         from headroom.utils import extract_user_query
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Check request body size
@@ -654,12 +657,12 @@ class BatchHandlerMixin:
             # Convert contents to messages format for CCR handler
             messages, _ = self._gemini_contents_to_messages(contents, system_instruction)
 
-            # Extract system instruction text if present
-            sys_text = None
-            if system_instruction:
-                parts = system_instruction.get("parts", [])
-                if parts and isinstance(parts[0], dict):
-                    sys_text = parts[0].get("text")
+            # Replay the system instruction that was forwarded, including any CCR
+            # retrieval instructions injected into it, with every text part joined.
+            forwarded_system, _ = self._gemini_contents_to_messages(
+                [], forwarded_req.get("request", {}).get("systemInstruction")
+            )
+            sys_text = next((m["content"] for m in forwarded_system), None)
 
             context.add_request(
                 BatchRequestContext(
@@ -692,6 +695,12 @@ class BatchHandlerMixin:
         from headroom.ccr import BatchResultProcessor, get_batch_context_store
 
         start_time = time.time()
+
+        # The route `/v1beta/batches/{batch_name}` captures only the id, but the
+        # upstream resource and the stored batch context both use the full
+        # `batches/<id>` name that batch create returned.
+        if not batch_name.startswith("batches/"):
+            batch_name = f"batches/{batch_name}"
 
         # Forward request to get batch status/results
         url = f"{self.GEMINI_API_URL}/v1beta/{batch_name}"
@@ -848,6 +857,7 @@ class BatchHandlerMixin:
         from headroom.proxy.helpers import _read_request_json
 
         start_time = time.time()
+        refuse_if_over_budget(getattr(self, "cost_tracker", None))
         request_id = await self._next_request_id()
 
         # Parse request
@@ -1001,7 +1011,7 @@ class BatchHandlerMixin:
                 "metadata": compression_metadata,
             }
 
-            url = f"{self.OPENAI_API_URL}/v1/batches"
+            url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/batches")
 
             # Byte-faithful re-serialization (PR-A3, fixes P0-2).
             # batch_body is synthesized by Headroom (compressed file_id +
@@ -1089,7 +1099,7 @@ class BatchHandlerMixin:
 
     async def _download_openai_file(self, file_id: str, headers: dict) -> str | None:
         """Download file content from OpenAI."""
-        url = f"{self.OPENAI_API_URL}/v1/files/{file_id}/content"
+        url = build_copilot_upstream_url(self.OPENAI_API_URL, f"/v1/files/{file_id}/content")
         try:
             response = await self.http_client.get(url, headers=headers)  # type: ignore[union-attr]
             if response.status_code == 200:
@@ -1102,7 +1112,7 @@ class BatchHandlerMixin:
 
     async def _upload_openai_file(self, content: str, filename: str, headers: dict) -> str | None:
         """Upload a file to OpenAI for batch processing."""
-        url = f"{self.OPENAI_API_URL}/v1/files"
+        url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/files")
 
         # Prepare multipart form data
         # We need to use httpx's files parameter for multipart upload
@@ -1312,7 +1322,7 @@ class BatchHandlerMixin:
             request_id=None,
         )
 
-        url = f"{self.OPENAI_API_URL}/v1/batches"
+        url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/batches")
 
         # Best effort: capture the original (decompressed) bytes so the
         # passthrough is truly byte-faithful. If the body was already
@@ -1376,12 +1386,12 @@ class BatchHandlerMixin:
 
     async def handle_batch_list(self, request: Request) -> Response:
         """Handle GET /v1/batches - List batches (passthrough)."""
-        return await self.handle_passthrough(request, self.OPENAI_API_URL)
+        return await self.handle_passthrough(request, self.OPENAI_API_URL, provider="openai")
 
     async def handle_batch_get(self, request: Request, batch_id: str) -> Response:
         """Handle GET /v1/batches/{batch_id} - Get batch (passthrough)."""
-        return await self.handle_passthrough(request, self.OPENAI_API_URL)
+        return await self.handle_passthrough(request, self.OPENAI_API_URL, provider="openai")
 
     async def handle_batch_cancel(self, request: Request, batch_id: str) -> Response:
         """Handle POST /v1/batches/{batch_id}/cancel - Cancel batch (passthrough)."""
-        return await self.handle_passthrough(request, self.OPENAI_API_URL)
+        return await self.handle_passthrough(request, self.OPENAI_API_URL, provider="openai")

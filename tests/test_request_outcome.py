@@ -307,9 +307,18 @@ async def test_funnel_passes_canonical_record_tokens_shape() -> None:
         # it here is what lets the dashboard's per-model table count the layer
         # its own headline counts. Zero for this outcome (no deferral tags).
         "tool_schema_saved": 0,
+        # Compression from earlier turns still absent from this request. Zero
+        # here: the outcome names no conversation.
+        "replayed_saved": 0,
         # Whether the positional tokens_sent is the provider's billed count.
         # This outcome carries no provider_input_tokens, so it is an estimate.
         "provider_reported": False,
+        # Places a model its name does not identify in a cache-pricing family
+        # when the tool savings are priced, as metrics.record_request does.
+        "provider": "anthropic",
+        # Headroom's own count of the forwarded prompt, apart from the billed
+        # count above, so the savings tier matches metrics.record_request.
+        "local_tokens": 300,
     }
 
 
