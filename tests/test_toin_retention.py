@@ -3096,6 +3096,61 @@ def test_denied_oversized_header_settles_when_readable(tmp_path, monkeypatch, ow
         assert sibling.read_bytes() == sibling_bytes
 
 
+@pytest.mark.parametrize("denied_opens", [0, 1, 2], ids=["no_denial", "one_denial", "two_denials"])
+def test_absent_configured_file_is_not_created_from_an_ownerless_oversized_header(
+    tmp_path, monkeypatch, denied_opens
+) -> None:
+    """A recovered oversized header without a visible owner keeps the sibling.
+
+    The retained archive is removed and the sibling's owner is moved past the
+    bounded header prefix, so a recovered header shows only the version. With
+    the first two opens denied, the routing recheck must not treat the missing
+    owner as a foreign sibling and publish a fresh configured store: that would
+    recreate ``toin.v3.json`` and orphan the sibling's history on the next
+    full-cap start. The sibling stays the protected target in every case.
+    """
+    configured = tmp_path / "toin.v3.json"
+    sibling = tmp_path / "toin.v3.json.v3"
+
+    FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000).save(
+        {"version": "3.0", "patterns": {"seed": {"padding": "x" * 1400}}}
+    )
+
+    low = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=500)
+    assert low.path == sibling
+    low.save({"version": "3.0", "patterns": {"active": {"count": 1}}})
+
+    wide = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert wide.path == sibling
+    data = wide.load()
+    data["patterns"]["active"]["padding"] = "x" * 4200
+    data["owner"] = data.pop("owner")
+    wide.save(data)
+    sibling_bytes = sibling.read_bytes()
+    assert len(sibling_bytes) > 4096
+    assert b'"owner"' not in sibling_bytes[:4096]
+
+    configured.rename(tmp_path / "archived.json")
+    assert not configured.exists()
+
+    _deny_sibling_opens(monkeypatch, sibling, denied_opens)
+    tight = FileSystemTOINBackend(
+        str(configured), store_version="3.0", max_load_bytes=len(sibling_bytes) - 1
+    )
+    assert tight.path == sibling
+    assert tight.load() == {}
+    with pytest.raises(ValueError):
+        tight.save({"version": "3.0", "patterns": {"new": {"count": 2}}})
+    assert not configured.exists()
+    assert sibling.read_bytes() == sibling_bytes
+
+    restored = FileSystemTOINBackend(str(configured), store_version="3.0", max_load_bytes=10_000)
+    assert restored.path == sibling
+    loaded = restored.load()
+    assert "active" in loaded["patterns"]
+    assert "new" not in loaded["patterns"]
+
+
 def test_neighbor_oversized_sibling_does_not_redirect_the_configured_store(tmp_path) -> None:
     """A sibling oversized relative to this proxy's cap must not redirect writes.
 

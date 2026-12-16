@@ -608,9 +608,9 @@ class FileSystemTOINBackend:
         then. When access returns, a sibling that is not this path's own
         migration is a neighbour's store: the healthy configured store keeps
         the writes, and the sibling is left untouched. Still unreadable
-        (including an oversized sibling whose header cannot be read) keeps
-        the guard and the pending writes; an oversized sibling settles from
-        its bounded header once that header becomes readable.
+        (including an oversized sibling whose header cannot be read), or a
+        readable oversized header without a visible owner, keeps the guard
+        and the pending writes; a visible own or different owner settles it.
         """
         if not self._sibling_routed_unreadable or self._pre_upgrade_path is None:
             return
@@ -618,11 +618,19 @@ class FileSystemTOINBackend:
             header = self._store_header(self._path)
             if header is None:
                 return  # still unreadable: keep the writes guarded
-            if self._header_is_ours(*header):
+            version, owner = header
+            if self._header_is_ours(version, owner):
                 self._sibling_routed_unreadable = False  # ours after all
                 return
-            # A readable header that is not ours settles the oversized sibling
-            # as foreign, falling through to the configured store below.
+            if not (isinstance(owner, str) and owner and owner != self._owner_token()):
+                # Missing ownership evidence is not a foreign verdict: this
+                # path's own owner may lie outside the bounded prefix. Settling
+                # here could return writes to an absent configured name and
+                # fork the history, so keep the sibling guarded until the
+                # header names a visible, different owner.
+                return
+            # A visible, different owner settles the oversized sibling as
+            # foreign, falling through to the configured store below.
         else:
             if self._migrated_store_exists(self._path):
                 self._sibling_routed_unreadable = False  # ours after all
