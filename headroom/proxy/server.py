@@ -209,6 +209,7 @@ from headroom.proxy.query_log_policy import (
     redact_query_string_for_log,
 )
 from headroom.proxy.rate_limiter import TokenBucketRateLimiter
+from headroom.proxy.readiness import ReadinessGate, gateway_mode
 from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
 from headroom.proxy.savings_tracker import LITELLM_AVAILABLE
@@ -547,6 +548,18 @@ logging.getLogger("httpx").addFilter(_filter_httpx_probe_log)
 # How long the background warm-up waits out an in-flight first-touch import
 # before giving up on its one retry (see _warm).
 _WARM_BUSY_WAIT_SECONDS = 300.0
+# What the readiness gate compresses to prove a freshly loaded Kompress works.
+# Long enough to clear Kompress's minimum input size (64 words), and loose
+# enough prose that a working model drops some of it.
+_KOMPRESS_SELF_TEST_TEXT = " ".join(
+    [
+        "This paragraph exists only so that the proxy can check, once at startup,",
+        "that the freshly loaded compression model really does run end to end.",
+        "It is deliberately wordy and repetitive, and it says very little, so",
+        "that a working model has plenty of filler words that it can safely drop.",
+    ]
+    * 3
+)
 
 
 def _output_reduction_payload(shaper_active: bool, est: Any = None) -> dict[str, Any]:
@@ -1611,6 +1624,9 @@ class HeadroomProxy(
         # Daemon thread that warms the Kompress model after startup when the
         # eager preload deferred the native load (GH #2730). None until started.
         self._kompress_warm_thread: threading.Thread | None = None
+        self._kompress_warm_compressor: Any = None
+        # In gateway mode /readyz waits for Kompress and extension primes.
+        self.readiness = ReadinessGate(required=gateway_mode())
 
         # Backend for Anthropic API (direct, LiteLLM, or any-llm)
         # Supports: "anthropic" (direct), "bedrock", "vertex", "litellm-<provider>", or "anyllm"
@@ -2328,8 +2344,39 @@ class HeadroomProxy(
 
         # Registered as the model's loader, so a request during the warm-up
         # doesn't start a second load thread.
+        self._kompress_warm_compressor = compressor
         self._kompress_warm_thread = start_kompress_warmup_thread(compressor.config.model_id, _warm)
         return True
+
+    def _start_readiness_gate(self) -> None:
+        """Start the readiness sequence: wait out the Kompress background
+        warm-up when one runs (then a tiny self-test compress), then the
+        extension primes. See :mod:`headroom.proxy.readiness`."""
+        thread = self._kompress_warm_thread
+        compressor = self._kompress_warm_compressor
+        if thread is None or compressor is None:
+            self.readiness.start()
+            return
+        slot = self.warmup.kompress
+
+        def wait_kompress() -> bool:
+            # The gate bounds this wait (KOMPRESS_WAIT_SECONDS).
+            thread.join()
+            return slot.status == "loaded"
+
+        def self_test() -> bool:
+            # Kompress passes short or failing input through unchanged, so only
+            # dropped words prove inference ran. A CCR-free copy keeps the
+            # probe out of the store; it shares the loaded model.
+            if getattr(compressor, "_degraded_reason", None) is not None:
+                return False
+            probe = type(compressor)(replace(compressor.config, enable_ccr=False))
+            result = probe.compress(
+                _KOMPRESS_SELF_TEST_TEXT, allow_download=False, record_toin=False
+            )
+            return bool(result.compressed_tokens < result.original_tokens)
+
+        self.readiness.start(wait_kompress=wait_kompress, self_test=self_test)
 
     async def startup(self):
         """Initialize async resources."""
@@ -2540,6 +2587,7 @@ class HeadroomProxy(
             logger.info("Kompress: DISABLED")
         elif self.config.optimize:
             logger.info("Kompress: not installed (pip install headroom-ai[ml] for ML compression)")
+        self._start_readiness_gate()
 
         if self._code_aware_status == "enabled":
             logger.info("Code-Aware: ENABLED (AST-based compression)")
@@ -4225,6 +4273,13 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 optional=True,
                 backend=proxy.warmup.kompress.info.get("backend", None),
                 detail=_kompress_detail(),
+            ),
+            # Gateway mode only: Kompress loaded and extension primes done
+            # (headroom.proxy.readiness). Disabled, so always ready, otherwise.
+            "readiness": _component_health(
+                enabled=proxy.readiness.required,
+                ready=proxy.readiness.ready,
+                **proxy.readiness.check(),
             ),
             "session_store": _component_health(
                 enabled=session_store_enabled,
