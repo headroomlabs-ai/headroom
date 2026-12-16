@@ -4040,8 +4040,12 @@ class OpenAIHandlerMixin:
         # if httpx lacks brotli support the response body is undecipherable → 502.
         headers.pop("accept-encoding", None)
         tags = extract_tags(headers)
+        # One identity for both paths: the tag carries the same once-decoded
+        # project the contextvar holds, never the raw header value.
         if project:
             tags["project"] = project
+        else:
+            tags.pop("project", None)
         from headroom.proxy.savings_attribution import bind_scope
 
         bind_scope(tags, request.scope)
