@@ -361,3 +361,50 @@ class TestReadRacesAndVolumes:
         adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
         assert asyncio.run(sync_import(store, adapter, "u")) == 0
         assert asyncio.run(sync_export(store, adapter, "u")) == 0
+
+
+class TestSessionEvidenceAndRetries:
+    @pytest.mark.asyncio
+    async def test_unreadable_session_makes_the_owner_unknown(
+        self, tmp_path, siblings, monkeypatch
+    ):
+        dash, underscore = siblings
+        project_dir = _project_dir(tmp_path, dash)
+        memory_dir = project_dir / "memory"
+        _note(memory_dir, "release", "my-app release note")
+        (project_dir / "my-app.jsonl").write_text(json.dumps({"cwd": str(dash)}) + "\n")
+        (project_dir / "my_app.jsonl").write_text(json.dumps({"cwd": str(underscore)}) + "\n")
+        before = {p.name: p.read_bytes() for p in memory_dir.iterdir()}
+        real_open = open
+
+        def deny_my_app_session(path, *args, **kwargs):
+            if Path(path).name == "my-app.jsonl":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", deny_my_app_session)
+        store = FakeBackend()
+        store.add_memory("my_app note", user_id="u")
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert await sync_import(store, adapter, "u") == 0
+        assert await sync_export(store, adapter, "u") == 0
+        assert [m.content for m in await store.get_user_memories("u")] == ["my_app note"]
+        assert {p.name: p.read_bytes() for p in memory_dir.iterdir()} == before
+
+    @pytest.mark.asyncio
+    async def test_ordinary_retry_after_a_failed_claim(self, tmp_path, siblings, monkeypatch):
+        dash, _ = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        state = tmp_path / "state.json"
+        store = FakeBackend()
+        store.add_memory("my-app pending note", user_id="u")
+        real_link = claude_code.os.link
+
+        def refuse_once(src, dst):
+            monkeypatch.setattr(claude_code.os, "link", real_link)
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(claude_code.os, "link", refuse_once)
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=dash)
+        assert (await sync(store, adapter, "u", state_path=state)).exported == 0
+        assert (await sync(store, adapter, "u", state_path=state)).exported == 1

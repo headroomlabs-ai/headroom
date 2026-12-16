@@ -61,9 +61,11 @@ def _normalize_project_path(path: Path | str) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(os.path.expanduser(str(path)))))
 
 
-def _session_project_paths(project_dir: Path) -> set[str]:
-    """Working directory each Claude Code session in the folder started in."""
+def _session_project_paths(project_dir: Path) -> tuple[set[str], list[Path]]:
+    """Working directory each Claude Code session in the folder started in, and the
+    session files that could not be read (their owner is unknown)."""
     paths: set[str] = set()
+    unreadable: list[Path] = []
     for jsonl_path in sorted(project_dir.glob("*.jsonl")):
         try:
             with open(jsonl_path, encoding="utf-8", errors="replace") as f:
@@ -77,9 +79,11 @@ def _session_project_paths(project_dir: Path) -> set[str]:
                     if isinstance(cwd, str) and cwd:
                         paths.add(cwd)
                         break
-        except OSError:
+        except FileNotFoundError:
             continue
-    return paths
+        except OSError:
+            unreadable.append(jsonl_path)
+    return paths, unreadable
 
 
 def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str | None:
@@ -94,7 +98,9 @@ def claude_project_conflict(project_path: Path | str, memory_dir: Path) -> str |
     ownership was recorded) is ambiguous too; an empty folder is free to claim.
     """
     mine = _normalize_project_path(project_path)
-    owners = _session_project_paths(memory_dir.parent)
+    owners, unreadable = _session_project_paths(memory_dir.parent)
+    if unreadable:
+        return f"cannot read Claude session {unreadable[0]}, so the folder's owner is unknown"
     marker = memory_dir / PROJECT_IDENTITY_FILE
     try:
         raw: bytes | None = marker.read_bytes()
@@ -245,6 +251,9 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         project (see ``claude_project_conflict``)."""
         self._memory_dir = Path(memory_dir)
         self._project_path = project_path
+        # Set when a write was skipped because the folder could not be claimed; reported once
+        # by fingerprint() so the sync that skipped is not recorded as up to date.
+        self._claim_failed: str | None = None
 
     def _conflict(self) -> str | None:
         if self._project_path is None:
@@ -302,6 +311,7 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         if self._project_path is not None:
             conflict = acquire_claude_project(self._project_path, self._memory_dir)
             if conflict:
+                self._claim_failed = conflict
                 logger.warning("Skipping Claude memory sync: %s", conflict)
                 return 0
 
@@ -416,6 +426,11 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
         """
         if self._project_path is not None:
             conflict = claude_project_conflict(self._project_path, self._memory_dir)
+            if not conflict and self._claim_failed:
+                # A claim that failed this sync (e.g. the link was refused) leaves no lasting
+                # conflict to see, so report it once: the state saved after that sync then
+                # differs from the next sync's fingerprint, and the next sync runs.
+                conflict, self._claim_failed = self._claim_failed, None
             if conflict:
                 return "skipped-" + hashlib.sha256(conflict.encode()).hexdigest()[:16]
         if not self._memory_dir.exists():
