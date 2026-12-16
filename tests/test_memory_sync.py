@@ -207,6 +207,19 @@ class TestSyncExport:
         assert "source_agent: codex" in content
 
     @pytest.mark.asyncio
+    async def test_export_writes_one_file_for_rows_equal_after_normalisation(
+        self, backend, claude_dir
+    ):
+        """Two rows that are one memory to sync must not land in two files."""
+        backend.add_memory("Use tabs")
+        backend.add_memory("\nUse tabs")
+
+        exported = await sync_export(backend, ClaudeCodeAdapter(claude_dir), "tcms")
+
+        assert exported == 1
+        assert [f.name for f in claude_dir.glob("headroom_*.md")] == ["headroom_use_tabs.md"]
+
+    @pytest.mark.asyncio
     async def test_export_skips_claude_originated(self, backend, claude_dir):
         """Don't re-export memories that were imported FROM claude (anti-echo)."""
         backend.add_memory(
@@ -311,6 +324,27 @@ class TestBidirectionalSync:
         # No duplicates in DB
         mems = await backend.get_user_memories("tcms")
         assert len(mems) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content", ["use tabs\n", "  use tabs", "Deploy:\r\nstep one"])
+    async def test_edge_whitespace_memory_is_not_reimported_or_rewritten(
+        self, backend, claude_dir, state_path, content
+    ):
+        """#5144: the file copy loses edge whitespace and CRs; identity must not."""
+        backend.add_memory(content)
+        adapter = ClaudeCodeAdapter(claude_dir)
+
+        first = await sync(backend, adapter, "tcms", state_path=state_path, force=True)
+        assert (first.imported, first.exported) == (0, 1)
+        (exported,) = claude_dir.glob("headroom_*.md")
+        written = exported.stat().st_mtime_ns
+
+        for _ in range(2):
+            later = await sync(backend, adapter, "tcms", state_path=state_path, force=True)
+            assert (later.imported, later.exported) == (0, 0)
+
+        assert [m.content for m in await backend.get_user_memories("tcms")] == [content]
+        assert exported.stat().st_mtime_ns == written
 
     @pytest.mark.asyncio
     async def test_fast_noop_when_unchanged(self, backend, claude_dir, state_path):
@@ -646,6 +680,18 @@ class TestCodexAdapter:
         again = await adapter.write_memories([{"content": "fact A"}])
         assert again == 0
         assert (await adapter.read_memories()).__len__() == 3
+
+    @pytest.mark.asyncio
+    async def test_export_keeps_memory_whose_first_line_is_blank(self, agents_md):
+        """The padded row represents the pair in the batch; it must still be written."""
+        backend = FakeBackend()
+        backend.add_memory("\nUse tabs")
+        backend.add_memory("Use tabs")
+        adapter = CodexAdapter(agents_md)
+
+        assert await sync_export(backend, adapter, "tcms") == 1
+        assert [m.content for m in await adapter.read_memories()] == ["Use tabs"]
+        assert await sync_export(backend, adapter, "tcms") == 0
 
     @pytest.mark.asyncio
     async def test_read_empty_agents_md(self, agents_md):
