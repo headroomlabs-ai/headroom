@@ -690,8 +690,8 @@ def _malformed_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
     return ids
 
 
-def _attachment_carriers_after(messages: list[dict[str, Any]]) -> list[int]:
-    """For each message, the number of attachment carriers that come after it.
+def _attachment_carriers_after(messages: list[dict[str, Any]]) -> tuple[list[int], int]:
+    """For each message, the number of attachment carriers that come after it, and the total.
 
     A client that cannot put a tool result's media into the result itself sends it
     in a carrier: a tool message that answers no call of the conversation and holds
@@ -720,7 +720,7 @@ def _attachment_carriers_after(messages: list[dict[str, Any]]) -> list[int]:
             and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
         ):
             carriers += 1
-    return after
+    return after, carriers
 
 
 def _tool_call_args_text(raw: Any) -> str:
@@ -7173,7 +7173,7 @@ class ContentRouter(Transform):
         num_messages = len(messages)
         # A position counted from the end is counted in turns of the conversation: an
         # attachment carrier takes no place (see _attachment_carriers_after).
-        carriers_after = _attachment_carriers_after(messages)
+        carriers_after, carrier_count = _attachment_carriers_after(messages)
         # The opening prompt: every user message before the first assistant
         # turn. See `protect_prompt_text` in _process_content_blocks.
         first_assistant_index = next(
@@ -7198,9 +7198,10 @@ class ContentRouter(Transform):
         if self.config.protect_recent_reads_fraction > 0:
             # Scale: at 10 msgs protect 5, at 50 msgs protect 25, at 200 msgs protect 100
             # But cap at a reasonable floor so very short convos still protect everything
+            # A message's age leaves carriers out, so the fraction is taken without them too.
             read_protection_window = max(
                 4,  # always protect at least last 4 messages
-                int(num_messages * self.config.protect_recent_reads_fraction),
+                int((num_messages - carrier_count) * self.config.protect_recent_reads_fraction),
             )
         else:
             read_protection_window = num_messages  # 0.0 = protect all (old behavior)

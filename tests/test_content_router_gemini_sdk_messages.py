@@ -13,7 +13,8 @@ two shapes exactly as they were, and these tests pin the router side of that:
   tool message of content blocks sent just ahead of it under an id no tool call has.
 
 A carrier is there to be priced. It is not a turn of the conversation, so the router
-gives it no place when it counts a position from the end.
+gives it no place when it counts a position from the end, and leaves it out of a window
+that is a share of the conversation.
 
 The messages built here are the ones the SDK sends for the conversation each test names.
 """
@@ -48,13 +49,15 @@ def _get_tokenizer() -> Any:
     return Tokenizer(token_counter, "gpt-4o")
 
 
-def _stub_router(monkeypatch: pytest.MonkeyPatch) -> ContentRouter:
+def _stub_router(
+    monkeypatch: pytest.MonkeyPatch, config: ContentRouterConfig | None = None
+) -> ContentRouter:
     """A router whose compressor returns one fixed string for any content.
 
     SMART_CRUSHER is a strategy the router accepts without a retrieval marker, so
     whatever reaches the compressor comes back as ``_STUB``.
     """
-    router = ContentRouter(ContentRouterConfig())
+    router = ContentRouter(config or ContentRouterConfig())
 
     def compress(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
         return SimpleNamespace(
@@ -184,6 +187,35 @@ def _source_then_chart(*, attachment: bool) -> list[dict[str, Any]]:
         ),
         {"role": "assistant", "content": "Here is the chart."},
     ]
+
+
+def _read_then_chart(*, later: int, attachment: bool) -> tuple[list[dict[str, Any]], int]:
+    """Nine text turns, a request, a Read result and ``later`` messages; and the read's index.
+
+    The later messages are a model call to render_chart, its response and the turns of a
+    short exchange. With ``attachment`` the chart response has a PNG, and its carrier sits
+    between the Read result and the end.
+    """
+    earlier = [
+        {"role": "assistant" if i % 2 else "user", "content": f"Earlier turn {i}."}
+        for i in range(9)
+    ]
+    closing = [
+        {"role": "assistant", "content": "Here is the chart."},
+        {"role": "user", "content": "Thanks."},
+    ]
+    messages = [
+        *earlier,
+        {"role": "user", "content": "Open the report."},
+        _call("call_1", "Read"),
+        *_response("call_1", "Read", _report()),
+        _call("call_2", "render_chart"),
+        *_response(
+            "call_2", "render_chart", '{"ok":true}', attachment_turn=13 if attachment else None
+        ),
+        *closing[: later - 2],
+    ]
+    return messages, len(earlier) + 2
 
 
 def test_analysis_intent_is_read_from_a_user_turn_that_holds_a_server_tool_response() -> None:
@@ -336,6 +368,38 @@ def test_stated_recent_window_is_counted_the_same_way(
 
     assert kept.messages == messages
     assert lost.messages[2]["content"] == _STUB
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
+def test_adaptive_read_window_is_no_wider_for_a_carrier(
+    monkeypatch: pytest.MonkeyPatch, attachment: bool
+) -> None:
+    """A carrier does not enlarge the share of the conversation whose reads are protected.
+
+    In token mode that share is the last 30%, and no less than four messages: four of 16.
+    The Read result is the fifth from the end. A carrier makes 17 messages, of which 30%
+    is five.
+    """
+    messages, read = _read_then_chart(later=4, attachment=attachment)
+    router = _stub_router(monkeypatch, ContentRouterConfig(protect_recent_reads_fraction=0.3))
+
+    result = router.apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages[read]["content"] == _STUB
+
+
+@pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
+def test_adaptive_read_window_covers_a_read_at_its_edge(
+    monkeypatch: pytest.MonkeyPatch, attachment: bool
+) -> None:
+    """The control for the test above: one message nearer the end the same read is kept."""
+    messages, _ = _read_then_chart(later=3, attachment=attachment)
+    router = _stub_router(monkeypatch, ContentRouterConfig(protect_recent_reads_fraction=0.3))
+
+    result = router.apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages == messages
+    assert "router:excluded:tool" in result.transforms_applied
 
 
 class _CharCounter(BaseTokenizer):
