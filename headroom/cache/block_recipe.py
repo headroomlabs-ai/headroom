@@ -409,11 +409,13 @@ _deriver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="headroom-recipe
 
 #: HMAC keys whose output has no recipe, so it is not derived again every turn.
 _NO_RECIPE_MAX = 65536
-_no_recipe: OrderedDict[str, None] = OrderedDict()
+_no_recipe: OrderedDict[str | bytes, None] = OrderedDict()
 _no_recipe_lock = threading.Lock()
 
 
-def derive_later(store: Callable[[Recipe], None], original: str, output: str, key: str) -> None:
+def derive_later(
+    store: Callable[[Recipe], None], original: str, output: str, key: str | bytes
+) -> None:
     """Derive in the background and pass a verified, content-free recipe to ``store``.
 
     ``key`` (an HMAC from :func:`keyed`) names the block; one that had no
@@ -436,7 +438,8 @@ def derive_later(store: Callable[[Recipe], None], original: str, output: str, ke
         except (ValueError, IndexError, OverflowError):
             # A derivation bug costs a recompute, never a request; say so.
             logger.exception(
-                "recipe derivation failed for block %s; it will be recomputed", key[:12]
+                "recipe derivation failed for block %s; it will be recomputed",
+                (key.hex() if isinstance(key, bytes) else key)[:12],
             )
         finally:
             _pending.release()
