@@ -698,21 +698,22 @@ def _attachment_carriers_after(messages: list[dict[str, Any]]) -> tuple[list[int
     content blocks, none of them text. It is there to be priced. It is not a turn of
     the conversation, so it takes no place when a position is counted from the end.
     A call made after it cannot claim it: a client that sends a conversation as it
-    grows cannot know the ids still to come.
+    grows cannot know the ids still to come. An id that is no string answers no call.
     """
-    made: set[Any] = set()
+    made: set[str] = set()
     is_carrier = [False] * len(messages)
     for i, msg in enumerate(messages):
-        if not isinstance(msg, dict):
-            continue
         if msg.get("role") == "assistant":
-            made.update(tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict))
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str):
+                    made.add(tc["id"])
         elif msg.get("role") == "tool":
             content = msg.get("content")
+            tool_call_id = msg.get("tool_call_id")
             is_carrier[i] = (
                 isinstance(content, list)
                 and bool(content)
-                and msg.get("tool_call_id") not in made
+                and not (isinstance(tool_call_id, str) and tool_call_id in made)
                 and not any(isinstance(b, dict) and b.get("type") == "text" for b in content)
             )
     after = [0] * len(messages)

@@ -434,6 +434,33 @@ def test_a_block_message_under_the_id_of_an_earlier_call_takes_a_place(
     assert result.messages[2]["content"] == _STUB
 
 
+@pytest.mark.parametrize(
+    "tool_call_id", [["x"], {"x": 1}, 7, None], ids=["a_list", "an_object", "a_number", "none"]
+)
+def test_a_block_message_under_an_id_that_is_no_string_is_left_alone(tool_call_id: Any) -> None:
+    """A tool message can arrive under any id. Looking for carriers must not raise on one.
+
+    An id that is no string answers no call, so the message is a carrier and is returned as
+    it came, like any tool message of image blocks.
+    """
+    messages = [
+        {"role": "user", "content": "Chart the handler latency."},
+        _call("call_1", "render_chart"),
+        {
+            "role": "tool",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ],
+            "tool_call_id": tool_call_id,
+        },
+        {"role": "assistant", "content": "Here is the chart."},
+    ]
+
+    result = ContentRouter(ContentRouterConfig()).apply(copy.deepcopy(messages), _get_tokenizer())
+
+    assert result.messages == messages
+
+
 @pytest.mark.parametrize("attachment", [False, True], ids=["alone", "with_png"])
 def test_adaptive_read_window_is_no_wider_for_a_carrier(
     monkeypatch: pytest.MonkeyPatch, attachment: bool
