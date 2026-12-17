@@ -5016,7 +5016,9 @@ class OpenAIHandlerMixin:
                         f"hashes_seen={len(injector.detected_hashes)})"
                     )
 
-        if is_cache_mode(self.config.mode):
+        # Replay mode already sent every earlier tail as it was first sent;
+        # restoring the client's originals here would undo that.
+        if is_cache_mode(self.config.mode) and not prefix_replay_enabled():
             optimized_messages, restored_count = self._restore_frozen_prefix(
                 original_client_messages,
                 optimized_messages,

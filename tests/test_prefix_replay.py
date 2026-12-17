@@ -336,12 +336,16 @@ def test_anthropic_messages_resend_previous_turn_bytes(replay_env):
     assert _unmarked(second[: len(first)]) == _unmarked(first)
 
 
-def test_openai_chat_resends_previous_turn_bytes(replay_env):
+@pytest.mark.parametrize("mode", ["token", "cache"])
+def test_openai_chat_resends_previous_turn_bytes(replay_env, mode):
+    # Cache mode (the CLI default) restores frozen-prefix messages to the
+    # client's originals; replay must not let it undo an earlier turn's bytes.
     sent = []
     for name in ("turn_a", "turn_b"):
         body = {"model": "gpt-4o", "messages": copy.deepcopy(_turns()[name])}
         headers = {"authorization": "Bearer test-key"}
-        sent.append(_forward_once("/v1/chat/completions", body, headers, _CHAT_REPLY)["messages"])
+        out = _forward_once("/v1/chat/completions", body, headers, _CHAT_REPLY, mode=mode)
+        sent.append(out["messages"])
     first, second = sent
     assert first != _turns()["turn_a"]
     assert second[: len(first)] == first
