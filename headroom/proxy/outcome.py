@@ -29,7 +29,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from headroom.log_safety import describe_exception, log_token
 from headroom.proxy.conversation_savings import get_conversation_savings
@@ -40,6 +40,31 @@ from headroom.proxy.tool_schema_savings_policy import (
 )
 
 logger = logging.getLogger("headroom.proxy")
+
+
+class BilledCallUsage(NamedTuple):
+    """One upstream call's billed usage within a multi-call client request.
+
+    The outcome's token fields stay aggregate (one client request, total
+    volume); this breakdown exists only so tiered pricing can be applied
+    per call, as the provider applies it, instead of to the sum.
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_5m_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    # True when this call's write count was derived from its uncached input
+    # rather than reported by the provider, so it carries no write premium.
+    cache_write_inferred: bool = False
+
+    @property
+    def billed_tokens(self) -> int:
+        """Prompt size the provider tiered this call on."""
+        write = 0 if self.cache_write_inferred else max(self.cache_write_tokens, 0)
+        return max(self.input_tokens, max(self.cache_read_tokens, 0) + write)
 
 
 @dataclass(frozen=True)
@@ -101,6 +126,10 @@ class RequestOutcome:
     # no provider count (or whose optimized_tokens is already provider-scaled)
     # leaves it 0 and billing falls back to optimized_tokens, exactly as before.
     provider_input_tokens: int = 0
+    # Per-call breakdown when one client request billed several upstream
+    # calls (hook/CCR re-drives), in call order. Empty for the single-call
+    # norm, where the aggregate fields already describe the only call.
+    billed_calls: tuple[BilledCallUsage, ...] = ()
 
     # ── Cache (provider-agnostic; unused fields stay 0) ───────────────
     # Anthropic populates all five (read + write + 5m + 1h + uncached).
@@ -770,6 +799,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         # OpenAI never charges.
         cache_inferred=outcome.cache_inferred,
         input_provider_reported=input_provider_reported,
+        billed_calls=outcome.billed_calls,
     )
 
     # 2. Cost tracker (optional).
@@ -797,6 +827,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # The savings tier follows the local count too, as it does for
             # metrics.record_request; spend stays on the billed count above.
             local_tokens=outcome.optimized_tokens,
+            billed_calls=outcome.billed_calls,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is

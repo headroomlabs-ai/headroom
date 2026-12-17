@@ -140,7 +140,7 @@ from headroom.proxy.handlers._debug_dump import (
 )
 from headroom.proxy.handlers.streaming import _stream_outcome_status
 from headroom.proxy.image_isolation import run_image_compression_isolated
-from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.outcome import BilledCallUsage, RequestOutcome
 from headroom.proxy.output_shaper import shaper_enabled_for, steering_allowed_for
 from headroom.proxy.passthrough import (
     CUSTOM_BASE_PROVIDER,
@@ -509,20 +509,28 @@ class TurnHookUsage:
 
     __slots__ = (
         "_seen",
+        "_calls",
+        "_final_write_split",
         "input_tokens",
         "output_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
+        "cache_write_5m_tokens",
+        "cache_write_1h_tokens",
         "extra_calls",
     )
 
     def __init__(self) -> None:
-        self._seen: list[tuple[int, Any, int, int, int, int]] = []
+        self._seen: list[tuple[int, Any, int, int, int, int, int, int]] = []
+        self._final_write_split = (0, 0)
+        self._calls: list[BilledCallUsage | None] = []
         self.input_tokens = 0
         self.output_tokens = 0
         self.cache_read_tokens = 0
         #: Reported (Responses ``cache_write_tokens``) writes only; 0 otherwise.
         self.cache_write_tokens = 0
+        self.cache_write_5m_tokens = 0
+        self.cache_write_1h_tokens = 0
         self.extra_calls = 0
 
     def record(
@@ -536,7 +544,6 @@ class TurnHookUsage:
         """Note one upstream response. Never raises: a hook must not be able to
         500 a request by returning an odd shape."""
         usage = payload.get("usage") if isinstance(payload, dict) else None
-
         if isinstance(usage, dict):
             details = usage.get(details_key)
             cached = usage_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
@@ -544,9 +551,10 @@ class TurnHookUsage:
                 # Translating backends report the Anthropic spellings at the
                 # top level instead of prompt_tokens_details.
                 cached = usage_int(usage.get("cache_read_input_tokens"))
-            written = _reported_cache_write(details)
+            written = _usage_reported_write(usage, details)
             if written is None:
-                written = usage_int(usage.get("cache_creation_input_tokens"))
+                written = 0
+            write_1h = _usage_write_1h(usage, details, written)
             entry = (
                 id(payload),
                 payload,
@@ -554,26 +562,71 @@ class TurnHookUsage:
                 usage_int(usage.get(output_key)),
                 cached,
                 written,
+                max(written - write_1h, 0),
+                write_1h,
             )
         else:
-            entry = (id(payload), payload, 0, 0, 0, 0)
+            entry = (id(payload), payload, 0, 0, 0, 0, 0, 0)
         self._seen.append(entry)
 
     def settle(self, final: Any) -> None:
         """Total everything except ``final``, which the usage block will read."""
         self.input_tokens = self.output_tokens = self.cache_read_tokens = 0
         self.cache_write_tokens = 0
+        self.cache_write_5m_tokens = 0
+        self.cache_write_1h_tokens = 0
         self.extra_calls = 0
+        self._calls = []
         dropped = False
-        for _ident, payload, tin, tout, cached, written in self._seen:
-            if not dropped and payload is final:
+        self._final_write_split = (0, 0)
+        for _ident, payload, tin, tout, cached, written, w5m, w1h in self._seen:
+            if not dropped and (payload is final or payload == final):
                 dropped = True
+                self._final_write_split = (w5m, w1h)
+                self._calls.append(None)
                 continue
             self.extra_calls += 1
             self.input_tokens += tin
             self.output_tokens += tout
             self.cache_read_tokens += cached
             self.cache_write_tokens += written
+            self.cache_write_5m_tokens += w5m
+            self.cache_write_1h_tokens += w1h
+            self._calls.append(BilledCallUsage(tin, tout, cached, written, w5m, w1h))
+
+    def billed_calls(
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int,
+        cache_write_tokens: int,
+        cache_write_inferred: bool = False,
+    ) -> tuple[BilledCallUsage, ...]:
+        """Every call in order, the final one as the usage block read it.
+
+        Empty when nothing extra was billed: the aggregate outcome fields
+        already describe the only call. The final call keeps its recorded
+        position, and its values come from the caller because the usage
+        block may derive counts (an inferred cache write, a local input
+        fallback) that the recorded payload did not carry.
+        """
+        if not self.extra_calls:
+            return ()
+        w5m, w1h = (0, 0) if cache_write_inferred else self._final_write_split
+        final = BilledCallUsage(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            w5m,
+            w1h,
+            cache_write_inferred=cache_write_inferred,
+        )
+        calls = [final if call is None else call for call in self._calls]
+        if None not in self._calls:
+            calls.append(final)
+        return tuple(calls)
 
 
 def _sanitize_forwarded_response_headers(
@@ -2187,6 +2240,49 @@ def _reported_cache_write(details: Any) -> int | None:
     if not isinstance(details, dict) or details.get("cache_write_tokens") is None:
         return None
     return usage_int(details.get("cache_write_tokens"))
+
+
+def _usage_write_1h(usage: Any, details: Any, written: int) -> int:
+    """Reported 1h-TTL share of ``written`` cache-write tokens."""
+    if not isinstance(usage, dict):
+        return 0
+    creation = usage.get("cache_creation")
+    try:
+        write_1h = (
+            usage_int(usage.get("cache_creation_ephemeral_1h_input_tokens"))
+            or (usage_int(details.get("cache_write_1h_tokens")) if isinstance(details, dict) else 0)
+            or (
+                usage_int(creation.get("ephemeral_1h_input_tokens"))
+                if isinstance(creation, dict)
+                else 0
+            )
+        )
+    except (OverflowError, ValueError):
+        return 0
+    return min(max(write_1h, 0), max(written, 0))
+
+
+def _usage_reported_write(usage: Any, details: Any) -> int | None:
+    """Reported cache writes for one usage block, top-level spelling first."""
+    try:
+        nested = _reported_cache_write(details)
+    except (OverflowError, ValueError):
+        nested = None
+    try:
+        top = (
+            usage_int(usage.get("cache_creation_input_tokens"))
+            if isinstance(usage, dict) and usage.get("cache_creation_input_tokens") is not None
+            else None
+        )
+    except (OverflowError, ValueError):
+        top = None
+    if nested is None:
+        return top
+    if top is None:
+        return nested
+    # Either spelling may carry a zero placeholder; the reported count is
+    # the positive one.
+    return max(nested, top)
 
 
 def _hook_reported_write(final_write: int | None, hook_usage: Any) -> int | None:
@@ -5640,8 +5736,6 @@ class OpenAIHandlerMixin:
                             continuation_body["tools"] = tls
                         elif _th_ctx is not None and _th_ctx.tools is not None:
                             continuation_body["tools"] = _th_ctx.tools
-                        _continuation_messages = msgs
-                        _continuation_tools = continuation_body.get("tools")
                         _continuation_calls += 1
 
                         continuation_headers = {
@@ -5673,6 +5767,10 @@ class OpenAIHandlerMixin:
                             raise RuntimeError(
                                 f"continuation returned non-success status {cont_resp.status_code}"
                             )
+                        # Only a successful continuation owns the history
+                        # a later CCR pass continues from.
+                        _continuation_messages = msgs
+                        _continuation_tools = continuation_body.get("tools")
                         _continuation_usage.record(cont_resp.body, **CHAT_USAGE_KEYS)
                         return cont_resp.body
 
@@ -5811,26 +5909,34 @@ class OpenAIHandlerMixin:
                     # if the top-level keys are absent/zero.
                     cache_read_tokens = usage.get("cache_read_input_tokens", 0) or 0
                     cache_creation_input_tokens = usage.get("cache_creation_input_tokens", 0) or 0
+                    prompt_details = usage.get("prompt_tokens_details") or {}
                     if cache_read_tokens == 0:
-                        prompt_details = usage.get("prompt_tokens_details") or {}
                         cache_read_tokens = prompt_details.get("cached_tokens", 0) or 0
+                    _details_write = _usage_reported_write(usage, prompt_details)
+                    if _details_write is not None:
+                        cache_creation_input_tokens = _details_write
 
                     # Bedrock reports cache creation directly. Only infer
                     # when no explicit count is available. Skip inference
                     # entirely when upstream omitted prompt_tokens.
-                    if cache_creation_input_tokens > 0:
+                    _final_write_inferred = False
+                    if cache_creation_input_tokens > 0 or _details_write is not None:
                         cache_write_tokens = cache_creation_input_tokens
                     elif "prompt_tokens" in usage:
                         cache_write_tokens = _infer_openai_cache_write_tokens(
                             total_input_tokens,
                             cache_read_tokens,
                         )
+                        _final_write_inferred = True
                     else:
                         cache_write_tokens = 0
 
                     # Final-call cache stats drive the prefix tracker and TTL
                     # attribution below; the outcome gets the combined billed
-                    # usage of every call this turn made.
+                    # usage of every call this turn made, plus the per-call
+                    # breakdown so tiered pricing stays per call.
+                    _final_input_tokens = total_input_tokens
+                    _final_output_tokens = output_tokens
                     _final_cache_read_tokens = cache_read_tokens
                     _final_cache_write_tokens = cache_write_tokens
                     if _continuation_usage.extra_calls:
@@ -5845,8 +5951,13 @@ class OpenAIHandlerMixin:
                             f"+{_continuation_usage.output_tokens} out"
                         )
 
+                    # An inferred final write is the uncached slice under
+                    # another name, so only reported writes leave uncached.
+                    _reported_write_tokens = _continuation_usage.cache_write_tokens + (
+                        0 if _final_write_inferred else _final_cache_write_tokens
+                    )
                     uncached_input_tokens = max(
-                        0, total_input_tokens - cache_read_tokens - cache_write_tokens
+                        0, total_input_tokens - cache_read_tokens - _reported_write_tokens
                     )
 
                     # Cache-TTL learning seam: attribute this turn's cache outcome
@@ -5898,14 +6009,50 @@ class OpenAIHandlerMixin:
                             # billing — see RequestOutcome's field docs.
                             optimized_tokens=optimized_tokens,
                             provider_input_tokens=total_input_tokens,
+                            billed_calls=_continuation_usage.billed_calls(
+                                input_tokens=_final_input_tokens,
+                                output_tokens=_final_output_tokens,
+                                cache_read_tokens=_final_cache_read_tokens,
+                                cache_write_tokens=_final_cache_write_tokens,
+                                cache_write_inferred=_final_write_inferred,
+                            ),
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
                             thinking_inferred=_thinking.inferred,
                             tokens_saved=tokens_saved,
                             attempted_input_tokens=optimized_tokens + tokens_saved,
                             cache_read_tokens=cache_read_tokens,
-                            cache_write_tokens=cache_write_tokens,
+                            cache_write_tokens=(
+                                _continuation_usage.cache_write_tokens
+                                if _final_write_inferred and _continuation_usage.extra_calls
+                                else cache_write_tokens
+                            ),
+                            cache_write_5m_tokens=_continuation_usage.cache_write_5m_tokens
+                            + (
+                                0
+                                if _final_write_inferred
+                                else max(
+                                    _final_cache_write_tokens
+                                    - _usage_write_1h(
+                                        usage, prompt_details, _final_cache_write_tokens
+                                    ),
+                                    0,
+                                )
+                            ),
+                            cache_write_1h_tokens=_continuation_usage.cache_write_1h_tokens
+                            + (
+                                0
+                                if _final_write_inferred
+                                else _usage_write_1h(
+                                    usage, prompt_details, _final_cache_write_tokens
+                                )
+                            ),
                             uncached_input_tokens=uncached_input_tokens,
+                            # Per-call provenance rides in billed_calls when
+                            # earlier calls reported real writes; the
+                            # aggregate flag covers the rest.
+                            cache_inferred=_final_write_inferred
+                            and not _continuation_usage.cache_write_tokens,
                             total_latency_ms=total_latency,
                             overhead_ms=optimization_latency,
                             pipeline_timing=pipeline_timing,
@@ -6040,6 +6187,7 @@ class OpenAIHandlerMixin:
                 # Tokens the hook's own re-drives cost. Stays at zero unless a
                 # hook actually calls the model again.
                 _hook_usage = TurnHookUsage()
+                _hook_final_obj: Any = None
 
                 # A buffered turn only ran stream-safe on_request hooks (that is
                 # decided before dispatch), so it skips their response half too.
@@ -6093,6 +6241,7 @@ class OpenAIHandlerMixin:
                                 body["tools"] = _hook_body_tools
                         # Drop whichever response the usage block below reads;
                         # what is left is the spend nothing else records.
+                        _hook_final_obj = _hook_final
                         _hook_usage.settle(_hook_final)
                         if _hook_final is not _hook_resp_json:
                             response = httpx.Response(
@@ -6303,7 +6452,10 @@ class OpenAIHandlerMixin:
                             return cont_json
 
                         try:
-                            _hook_usage.record(_pre_ccr_json, **CHAT_USAGE_KEYS)
+                            # With hooks, the pre-CCR reply is already
+                            # recorded (initial or hook re-drive).
+                            if _hook_final_obj is None:
+                                _hook_usage.record(_pre_ccr_json, **CHAT_USAGE_KEYS)
                             _ccr_final_json = await self.ccr_response_handler.handle_response(
                                 _pre_ccr_json,
                                 optimized_messages,
@@ -6335,7 +6487,7 @@ class OpenAIHandlerMixin:
                                         "forwarding the upstream reply unchanged"
                                     )
                                 _ccr_final_json = None
-                                _hook_usage.settle(_pre_ccr_json)
+                                _hook_usage.settle(_hook_final_obj or _pre_ccr_json)
                             else:
                                 _hook_usage.settle(_ccr_final_json)
                         except Exception as ccr_err:
@@ -6347,11 +6499,13 @@ class OpenAIHandlerMixin:
                                 "the upstream reply unchanged"
                             )
                             _ccr_final_json = None
-                            _hook_usage.settle(_pre_ccr_json)
+                            _hook_usage.settle(_hook_final_obj or _pre_ccr_json)
 
                 total_input_tokens = optimized_tokens  # fallback
                 output_tokens = 0
                 cache_read_tokens = 0
+                _final_reported_write: int | None = None
+                _final_write_1h = 0
                 resp_json = None
                 try:
                     resp_json = _ccr_final_json if _ccr_final_json is not None else response.json()
@@ -6367,8 +6521,14 @@ class OpenAIHandlerMixin:
                     # OpenAI returns cached_tokens in prompt_tokens_details
                     # These are charged at 50% of the input price
                     prompt_details = usage.get("prompt_tokens_details") or {}
-                    cache_read_tokens = usage_int(prompt_details.get("cached_tokens"))
-                except (KeyError, TypeError, AttributeError) as e:
+                    cache_read_tokens = usage_int(prompt_details.get("cached_tokens")) or usage_int(
+                        usage.get("cache_read_input_tokens")
+                    )
+                    _final_reported_write = _usage_reported_write(usage, prompt_details)
+                    _final_write_1h = _usage_write_1h(
+                        usage, prompt_details, _final_reported_write or 0
+                    )
+                except (KeyError, TypeError, AttributeError, OverflowError) as e:
                     logger.debug(
                         f"[{request_id}] Failed to extract cached tokens from OpenAI response: {e}"
                     )
@@ -6377,6 +6537,9 @@ class OpenAIHandlerMixin:
                 # the Responses path. A tool-search reload is a whole extra model
                 # call; counting only the last one lets the feature hide its own
                 # overhead behind the saving it is claiming.
+                _final_input_tokens = total_input_tokens
+                _final_output_tokens = output_tokens
+                _final_cache_read_tokens = cache_read_tokens
                 if _hook_usage.extra_calls:
                     total_input_tokens += _hook_usage.input_tokens
                     output_tokens += _hook_usage.output_tokens
@@ -6425,8 +6588,15 @@ class OpenAIHandlerMixin:
                     original_messages=original_client_messages,
                 )
 
-                # OpenAI has no write penalty — uncached = total - cached
-                uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
+                # OpenAI has no write penalty — uncached = total - cached,
+                # less any reported writes from earlier hook calls.
+                uncached_input_tokens = max(
+                    0,
+                    total_input_tokens
+                    - cache_read_tokens
+                    - _hook_usage.cache_write_tokens
+                    - (_final_reported_write or 0),
+                )
 
                 # Cost is recorded exactly once by the outcome funnel below
                 # (_record_request_outcome -> emit_request_outcome -> cost_tracker.
@@ -6555,15 +6725,37 @@ class OpenAIHandlerMixin:
                         # Same-tokenizer pair; provider count carried separately.
                         optimized_tokens=optimized_tokens,
                         provider_input_tokens=total_input_tokens,
+                        billed_calls=_hook_usage.billed_calls(
+                            input_tokens=_final_input_tokens,
+                            output_tokens=_final_output_tokens,
+                            cache_read_tokens=_final_cache_read_tokens,
+                            cache_write_tokens=(
+                                _final_reported_write
+                                if _final_reported_write is not None
+                                else max(_final_input_tokens - _final_cache_read_tokens, 0)
+                            ),
+                            cache_write_inferred=_final_reported_write is None,
+                        ),
                         output_tokens=output_tokens,
                         thinking_tokens=_thinking.tokens,
                         thinking_inferred=_thinking.inferred,
                         tokens_saved=tokens_saved,
                         attempted_input_tokens=optimized_tokens + tokens_saved,
                         cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
+                        cache_write_tokens=_hook_usage.cache_write_tokens
+                        + (
+                            _final_reported_write
+                            if _final_reported_write is not None
+                            else 0
+                            if _hook_usage.extra_calls
+                            else max(_final_input_tokens - _final_cache_read_tokens, 0)
+                        ),
+                        cache_write_5m_tokens=_hook_usage.cache_write_5m_tokens
+                        + max((_final_reported_write or 0) - _final_write_1h, 0),
+                        cache_write_1h_tokens=_hook_usage.cache_write_1h_tokens + _final_write_1h,
                         uncached_input_tokens=uncached_input_tokens,
-                        cache_inferred=True,
+                        cache_inferred=_final_reported_write is None
+                        and not _hook_usage.cache_write_tokens,
                         total_latency_ms=total_latency,
                         overhead_ms=optimization_latency,
                         pipeline_timing=pipeline_timing,
@@ -7867,6 +8059,8 @@ class OpenAIHandlerMixin:
                     output_tokens = 0
                     cache_read_tokens = 0
                     details: Any = None
+                    _final_reported_write: int | None = None
+                    _final_write_1h = 0
                     resp_json = None
                     try:
                         resp_json = response.json()
@@ -7881,12 +8075,20 @@ class OpenAIHandlerMixin:
                         details = usage.get("input_tokens_details")
                         if isinstance(details, dict):
                             cache_read_tokens = usage_int(details.get("cached_tokens"))
+                        cache_read_tokens = cache_read_tokens or usage_int(
+                            usage.get("cache_read_input_tokens")
+                        )
+                        _final_reported_write = _usage_reported_write(usage, details)
+                        _final_write_1h = _usage_write_1h(
+                            usage, details, _final_reported_write or 0
+                        )
                     except (
                         json.JSONDecodeError,
                         ValueError,
                         KeyError,
                         TypeError,
                         AttributeError,
+                        OverflowError,
                     ) as e:
                         logger.debug(
                             f"[{request_id}] Failed to extract cached tokens from OpenAI passthrough response: {e}"
@@ -7897,6 +8099,9 @@ class OpenAIHandlerMixin:
                     # model made earlier ones that were just as billed. Leaving
                     # them out lets a token-saving feature hide its own overhead,
                     # so cost and savings both read better than they are.
+                    _final_input_tokens = total_input_tokens
+                    _final_output_tokens = output_tokens
+                    _final_cache_read_tokens = cache_read_tokens
                     if _resp_hook_usage.extra_calls:
                         total_input_tokens += _resp_hook_usage.input_tokens
                         output_tokens += _resp_hook_usage.output_tokens
@@ -8093,7 +8298,7 @@ class OpenAIHandlerMixin:
                     ) = _openai_responses_cache_split(
                         total_input_tokens,
                         cache_read_tokens,
-                        _hook_reported_write(_reported_cache_write(details), _resp_hook_usage),
+                        _hook_reported_write(_final_reported_write, _resp_hook_usage),
                     )
 
                     # Was: optimized := provider count, then original := max(original,
@@ -8131,15 +8336,34 @@ class OpenAIHandlerMixin:
                             original_tokens=effective_original_tokens,
                             optimized_tokens=effective_optimized_tokens,
                             provider_input_tokens=total_input_tokens,
+                            billed_calls=_resp_hook_usage.billed_calls(
+                                input_tokens=_final_input_tokens,
+                                output_tokens=_final_output_tokens,
+                                cache_read_tokens=_final_cache_read_tokens,
+                                cache_write_tokens=(
+                                    _final_reported_write
+                                    if _final_reported_write is not None
+                                    else max(_final_input_tokens - _final_cache_read_tokens, 0)
+                                ),
+                                cache_write_inferred=_final_reported_write is None,
+                            ),
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
                             thinking_inferred=_thinking.inferred,
                             tokens_saved=tokens_saved,
                             attempted_input_tokens=attempted_input_tokens,
                             cache_read_tokens=cache_read_tokens,
-                            cache_write_tokens=cache_write_tokens,
+                            cache_write_tokens=(
+                                _resp_hook_usage.cache_write_tokens + (_final_reported_write or 0)
+                                if _resp_hook_usage.extra_calls
+                                else cache_write_tokens
+                            ),
+                            cache_write_5m_tokens=_resp_hook_usage.cache_write_5m_tokens
+                            + max((_final_reported_write or 0) - _final_write_1h, 0),
+                            cache_write_1h_tokens=_resp_hook_usage.cache_write_1h_tokens
+                            + _final_write_1h,
                             uncached_input_tokens=uncached_input_tokens,
-                            cache_inferred=cache_inferred,
+                            cache_inferred=cache_inferred and not _resp_hook_usage.extra_calls,
                             total_latency_ms=total_latency,
                             overhead_ms=optimization_latency,
                             transforms_applied=tuple(transforms_applied),

@@ -621,9 +621,222 @@ def test_backend_path_hook_redrive_usage_is_accounted():
         int(lg.get("provider_input_tokens", 0) or 0) == 220
         and int(lg.get("output_tokens", 0) or 0) == 15
         and int(lg.get("cache_read_tokens", 0) or 0) == 70
-        and int(lg.get("uncached_input_tokens", 0) or 0) == 60
+        and int(lg.get("uncached_input_tokens", 0) or 0) == 140
         for lg in logs
     ), logs
+
+
+def test_backend_path_short_calls_are_not_priced_as_one_long_context_call():
+    """Two sub-threshold calls summing over 200k keep base-tier pricing.
+
+    The provider tiers each billed call separately, so summing the initial
+    110k call and the 112k hook re-drive into one 222k outcome must not
+    price either at the long-context card or exhaust the budget early.
+    Aggregate token counts and the single client request stay intact.
+    """
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import litellm
+
+    from headroom.backends.base import BackendResponse
+    from headroom.pricing.litellm_pricing import resolve_litellm_model
+    from tests._pricing_models import anthropic_pricing_model
+
+    model = anthropic_pricing_model(
+        "input_cost_per_token_above_200k_tokens",
+        "output_cost_per_token_above_200k_tokens",
+        "cache_creation_input_token_cost",
+    )
+    register_turn_hook(_FakeRouterHook())
+
+    payloads = [_search_call_response(), _final_response()]
+    payloads[0]["usage"] = {"prompt_tokens": 110_000, "completion_tokens": 1_000}
+    payloads[1]["usage"] = {"prompt_tokens": 112_000, "completion_tokens": 1_000}
+    calls = {"n": 0}
+
+    async def fake_send(body, headers):
+        calls["n"] += 1
+        return BackendResponse(
+            body=payloads[calls["n"] - 1],
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            ct = client.app.state.proxy.cost_tracker
+            # Neither call reports a cache write, so neither earns a write
+            # premium: the final call's inferred write is uncached input.
+            expected_spend = ct.estimate_cost(
+                model=model, input_tokens=110_000, output_tokens=1_000
+            ) + ct.estimate_cost(model=model, input_tokens=112_000, output_tokens=1_000)
+            ct.budget_limit_usd = expected_spend * 1.05
+            resp = _post(
+                client,
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            stats = ct.stats()
+            allowed, _remaining = ct.check_budget()
+            logs = client.app.state.proxy.logger.get_recent(5)
+
+    assert calls["n"] == 2
+    assert any(int(lg.get("provider_input_tokens", 0) or 0) == 222_000 for lg in logs), logs
+    assert stats["per_model"][model]["requests"] == 1
+    assert stats["budget_basis"]["total_usd"] == pytest.approx(expected_spend, rel=1e-9)
+    info = litellm.model_cost.get(resolve_litellm_model(model), {})
+    assert stats["output_cost_usd"] == pytest.approx(2_000 * info["output_cost_per_token"])
+    assert stats["cost_with_headroom_usd"] == pytest.approx(222_000 * info["input_cost_per_token"])
+    assert allowed, "per-call spend fits the budget; aggregate long-tier pricing would not"
+
+
+def test_backend_path_single_call_inferred_write_keeps_uncached_spend():
+    """A lone backend call with no reported cache write still books its
+    uncached input to the budget, without a write premium."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+    from tests._pricing_models import anthropic_pricing_model
+
+    model = anthropic_pricing_model("cache_creation_input_token_cost")
+    payload = _final_response()
+    payload["usage"] = {
+        "prompt_tokens": 100_000,
+        "completion_tokens": 100,
+        "prompt_tokens_details": {"cached_tokens": 10_000},
+    }
+
+    async def fake_send(body, headers):
+        return BackendResponse(
+            body=payload, status_code=200, headers={"content-type": "application/json"}
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            ct = client.app.state.proxy.cost_tracker
+            expected = ct.estimate_cost(
+                model=model,
+                input_tokens=100_000,
+                output_tokens=100,
+                cache_read_tokens=10_000,
+            )
+            resp = _post(
+                client,
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            stats = ct.stats()
+
+    assert stats["budget_basis"]["total_usd"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_backend_path_resolves_retrieval_after_ccr_and_hook_redrive():
+    """CCR runs again when a hook re-drive asks for retrieval after an
+    initial CCR resolution already produced the hook's search call."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    hook = _FakeRouterHook()
+    register_turn_hook(hook)
+
+    payloads = [
+        _retrieve_call_response(),
+        _search_call_response(),
+        _retrieve_call_response(),
+        _final_response(),
+    ]
+    seen_bodies: list[dict] = []
+
+    async def fake_send(body, headers):
+        import copy
+
+        seen_bodies.append(copy.deepcopy(body))
+        return BackendResponse(
+            body=payloads[len(seen_bodies) - 1],
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    def has_retrieve(response, provider):
+        tcs = (response.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
+        return any(tc.get("function", {}).get("name") == "headroom_retrieve" for tc in tcs)
+
+    async def handle_retrieve(response, messages, tools, api_call_fn, provider="openai"):
+        return await api_call_fn(
+            messages
+            + [{"role": "tool", "tool_call_id": "call_retrieve", "content": "full content"}],
+            tools,
+        )
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            handler = MagicMock()
+            handler.has_ccr_tool_calls = MagicMock(side_effect=has_retrieve)
+            handler.handle_response = AsyncMock(side_effect=handle_retrieve)
+            client.app.state.proxy.ccr_response_handler = handler
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert len(seen_bodies) == 4
+    assert resp.json()["choices"][0]["message"]["content"] == "all done"
+    assert hook.on_response_calls == 1
+    assert handler.handle_response.await_count == 2
+    # The second CCR pass continues the hook's re-drive turn.
+    assert {"role": "user", "content": "resolved"} in seen_bodies[3]["messages"]
+    assert any(m.get("tool_call_id") == "call_retrieve" for m in seen_bodies[3]["messages"])
 
 
 def test_backend_path_hook_redrive_failure_keeps_original_response():

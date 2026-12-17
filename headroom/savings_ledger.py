@@ -263,10 +263,18 @@ def _price_event(
         # have been billed in: compression that kept a request under the
         # model's long-context threshold saved them at the long rates.
         threshold = long_context_threshold(model)
-        billed_long = mix.is_long_context(threshold=threshold)
-        would_be_long = billed_long or (
-            mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
-        )
+        # Multi-call turns store the largest and first billed calls: the
+        # tier is per provider call, not the summed turn.
+        largest_call = _nonneg_int(cache.get("mc"))
+        first_call = _nonneg_int(cache.get("fc"))
+        if largest_call:
+            billed_long = largest_call > threshold
+            would_be_long = billed_long or (first_call + compression + replayed > threshold)
+        else:
+            billed_long = mix.is_long_context(threshold=threshold)
+            would_be_long = billed_long or (
+                mix.has_signal() and mix.normalized().billed + compression + replayed > threshold
+            )
         # A replayed token with no observed mix earns nothing: a cache read
         # cannot be told from a re-write. It stays in the list figure.
         for tokens, region, earns in (
@@ -276,7 +284,30 @@ def _price_event(
         ):
             if tokens <= 0:
                 continue
-            if region is Region.PREFIX:
+            if region is Region.PREFIX and largest_call:
+                lm = cache.get("lm") or {}
+                largest_mix = (
+                    CacheMix.from_usage(
+                        cache_read_tokens=lm.get("cr", 0),
+                        cache_write_tokens=lm.get("cw", 0),
+                        cache_write_5m_tokens=lm.get("cw5", 0),
+                        cache_write_1h_tokens=lm.get("cw1h", 0),
+                        uncached_input_tokens=lm.get("un", 0),
+                        cache_inferred=lm.get("inf", False),
+                    )
+                    if lm
+                    else mix
+                )
+                priced = price_savings(
+                    tokens,
+                    model=model,
+                    mix=largest_mix,
+                    region=region,
+                    long_context=billed_long,
+                    provider=provider,
+                    fallback_rate_per_token=fallback_rate,
+                )
+            elif region is Region.PREFIX:
                 # The tier rule shared with the session summary and telemetry.
                 priced = price_deferred_tool_savings(
                     tokens,
@@ -340,6 +371,9 @@ def record_savings_event(
     provider: Any = None,
     new_input_tokens: int | None = None,
     deferred_tokens: int = 0,
+    largest_call_tokens: Any = 0,
+    first_call_tokens: Any = 0,
+    largest_call_mix: Any = None,
 ) -> bool:
     """Append one savings event to the durable ledger. Never raises.
 
@@ -447,6 +481,19 @@ def record_savings_event(
         mix = {k: v for k, v in mix.items() if v}
         if cache_inferred:
             mix["inf"] = True
+        if _nonneg_int(largest_call_tokens):
+            mix["mc"] = _nonneg_int(largest_call_tokens)
+            mix["fc"] = _nonneg_int(first_call_tokens)
+            if isinstance(largest_call_mix, dict):
+                lm = {
+                    k: _nonneg_int(largest_call_mix.get(k))
+                    for k in ("cr", "cw5", "cw1h", "cw", "un")
+                }
+                lm = {k: v for k, v in lm.items() if v}
+                if largest_call_mix.get("inf"):
+                    lm["inf"] = True
+                if lm:
+                    mix["lm"] = lm
         event["cache"] = mix
         if provider:
             event["provider"] = str(provider)[:64]
