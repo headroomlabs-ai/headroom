@@ -2401,9 +2401,9 @@ class CompressionCache:
                     self._misses += 1
                     self._record_lookup(t0)
                     return None
-            from ..cache.block_recipe import apply
+            from ..cache.block_recipe import apply, unpack
 
-            return apply(hit[0], content), hit[1], hit[2]  # type: ignore[arg-type]
+            return apply(unpack(hit[0]), content), hit[1], hit[2]  # type: ignore[arg-type]
         self._drop_if_a_marker_died(key, compression_store)
         with self._lock:
             hit = self._memory_hit_locked(key, t0)

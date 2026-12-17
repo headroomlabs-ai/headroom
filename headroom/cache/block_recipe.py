@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
 import threading
+import zlib
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 
 from ..parser import CCR_RETRIEVAL_MARKER_RE
 
@@ -384,6 +387,160 @@ def op_count(recipe: Recipe) -> int:
     return len(_decode(recipe))
 
 
+# ---------------------------------------------------------------- JSON trees
+#
+# A JSON recipe maps one JSON document to another of the same shape (same
+# keys in the same order, same list lengths, same non-string values) whose
+# string values may differ. It is ``b"T"``, the number of changed strings,
+# then per changed string: the gap since the previous one (counting every
+# string value in document order), the length of its text recipe, and that
+# recipe. A text recipe over a string value sees its decoded text, so escaped
+# JSON inside a string costs no extra ops. Documents of another shape get a
+# text recipe over the whole document instead, prefixed ``b"S"``.
+
+
+def _string_slots(doc: Any) -> list[tuple[Any, Any]]:
+    """Every string value of ``doc`` as ``(container, key)``, in document order."""
+    slots: list[tuple[Any, Any]] = []
+    stack: list[Any] = [doc]
+    while stack:
+        node = stack.pop()
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        children = []
+        for k, v in items:
+            if isinstance(v, str):
+                slots.append((node, k))
+            elif isinstance(v, (dict, list)):
+                children.append(v)
+            # Strings of a container come before its children's: a fixed order.
+        stack.extend(reversed(children))
+    return slots
+
+
+def _same_shape(a: Any, b: Any) -> bool:
+    if isinstance(a, dict):
+        return (
+            isinstance(b, dict)
+            and list(a) == list(b)
+            and all(_same_shape(v, b[k]) for k, v in a.items())
+        )
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(map(_same_shape, a, b))
+    if isinstance(a, str):
+        return isinstance(b, str)
+    return type(a) is type(b) and a == b
+
+
+def derive_json(original: str, output: str) -> Recipe | None:
+    """A recipe with ``apply_json(recipe, original) == output`` for two JSON documents."""
+    src, dst = json.loads(original), json.loads(output)
+    if not isinstance(src, (dict, list)) or not _same_shape(src, dst):
+        text = derive(original, output)
+        return None if text is None else b"S" + text
+    out = bytearray(b"T")
+    changed: list[tuple[int, bytes]] = []
+    for i, ((sc, sk), (dc, dk)) in enumerate(zip(_string_slots(src), _string_slots(dst))):
+        if sc[sk] != dc[dk]:
+            recipe = derive(sc[sk], dc[dk])
+            if recipe is None:
+                return None
+            changed.append((i, recipe))
+    _varint(out, len(changed))
+    last = 0
+    for i, recipe in changed:
+        _varint(out, i - last)
+        _varint(out, len(recipe))
+        out += recipe
+        last = i
+    return bytes(out)
+
+
+def _json_parts(recipe: Recipe) -> list[tuple[int, bytes]]:
+    """``(string index, text recipe)`` per changed string of a ``b"T"`` recipe."""
+    parts: list[tuple[int, bytes]] = []
+    i, idx = 1, 0
+
+    def varint() -> int:
+        nonlocal i
+        value, shift = 0, 0
+        while True:
+            b = recipe[i]
+            i += 1
+            value |= (b & 0x7F) << shift
+            if b < 0x80:
+                return value
+            shift += 7
+
+    for _ in range(varint()):
+        idx += varint()
+        n = varint()
+        parts.append((idx, recipe[i : i + n]))
+        i += n
+    if i != len(recipe):
+        raise ValueError("trailing bytes in a JSON recipe")
+    return parts
+
+
+def apply_json_value(recipe: Recipe, original: str) -> Any:
+    """The output document of a JSON recipe, parsed."""
+    if recipe[:1] == b"S":
+        return json.loads(apply(recipe[1:], original))
+    doc = json.loads(original)
+    parts = _json_parts(recipe)
+    if parts:
+        slots = _string_slots(doc)
+        for idx, text_recipe in parts:
+            node, k = slots[idx]
+            node[k] = apply(text_recipe, node[k])
+    return doc
+
+
+def apply_json(recipe: Recipe, original: str) -> str:
+    """The output document of a JSON recipe, serialised as the tail memo does."""
+    if recipe[:1] == b"S":
+        return apply(recipe[1:], original)
+    return json.dumps(apply_json_value(recipe, original), ensure_ascii=False)
+
+
+def is_content_free_json(recipe: Recipe) -> bool:
+    """Every text recipe inside a JSON recipe is content-free."""
+    if recipe[:1] == b"S":
+        return is_content_free(recipe[1:])
+    if recipe[:1] != b"T":
+        return False
+    try:
+        parts = _json_parts(recipe)
+    except (IndexError, ValueError):
+        return False
+    return all(is_content_free(r) for _, r in parts)
+
+
+# ---------------------------------------------------------------- storage
+#
+# Stores keep recipes packed: one header byte, then the recipe as is (0) or
+# raw-deflated (1) when that is shorter. Long recipes repeat their own op
+# patterns (a kept line, a newline, the next kept line), so deflate halves them.
+_PLAIN, _DEFLATED = b"\x00", b"\x01"
+_PACK_MIN = 32
+
+
+def pack(recipe: Recipe) -> bytes:
+    """A recipe as a store keeps it (see :func:`unpack`)."""
+    if len(recipe) >= _PACK_MIN:
+        c = zlib.compressobj(9, zlib.DEFLATED, -15)
+        small = c.compress(recipe) + c.flush()
+        if len(small) < len(recipe):
+            return _DEFLATED + small
+    return _PLAIN + recipe
+
+
+def unpack(stored: bytes) -> Recipe:
+    """The recipe a store kept with :func:`pack`."""
+    if stored[:1] == _DEFLATED:
+        return zlib.decompress(stored[1:], -15)
+    return stored[1:]
+
+
 def recipe_size(recipe: Recipe) -> int:
     """Bytes a recipe takes (the shared literal table is counted once, elsewhere)."""
     return len(recipe)
@@ -414,13 +571,25 @@ _no_recipe_lock = threading.Lock()
 
 
 def derive_later(
-    store: Callable[[Recipe], None], original: str, output: str, key: str | bytes
+    store: Callable[[Recipe], None],
+    original: str,
+    output: str,
+    key: str | bytes,
+    *,
+    json_tree: bool = False,
 ) -> None:
     """Derive in the background and pass a verified, content-free recipe to ``store``.
 
     ``key`` (an HMAC from :func:`keyed`) names the block; one that had no
     recipe before is skipped. Dropped (never derived) when too many are pending.
+    With ``json_tree`` the texts are JSON documents and the recipe is a
+    :func:`derive_json` recipe.
     """
+    derive_fn, apply_fn, check = (
+        (derive_json, apply_json, is_content_free_json)
+        if json_tree
+        else (derive, apply, is_content_free)
+    )
     if len(original) > MAX_ORIGINAL_CHARS:
         return  # the n-gram index would cost too much memory and GIL time
     with _no_recipe_lock:
@@ -431,11 +600,11 @@ def derive_later(
 
     def run() -> None:
         try:
-            recipe = derive(original, output)
-            if recipe is not None and is_content_free(recipe) and apply(recipe, original) == output:
-                store(recipe)
+            recipe = derive_fn(original, output)
+            if recipe is not None and check(recipe) and apply_fn(recipe, original) == output:
+                store(pack(recipe))
                 return
-        except (ValueError, IndexError, OverflowError):
+        except (ValueError, IndexError, OverflowError, RecursionError):
             # A derivation bug costs a recompute, never a request; say so.
             logger.exception(
                 "recipe derivation failed for block %s; it will be recomputed",

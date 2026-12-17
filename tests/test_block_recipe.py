@@ -129,7 +129,8 @@ def test_recipe_cache_holds_no_input_text(monkeypatch):
     assert {"smart_crusher", "log", "search", "html", "diff", "lossless"} <= cached
     labels = {s.value for s in CompressionStrategy}
     dump = []
-    for key, (recipe, ratio, strategy, *_rest) in cache._results.items():
+    for key, (stored, ratio, strategy, *_rest) in cache._results.items():
+        recipe = br.unpack(stored)
         assert re.fullmatch(r"[0-9a-f]{32}", key)  # an HMAC, not a content digest
         assert strategy in labels or re.fullmatch(r"lossless_[a-z_]+(\+[a-z_]+)*", strategy)
         assert br.is_content_free(recipe)
@@ -140,7 +141,10 @@ def test_recipe_cache_holds_no_input_text(monkeypatch):
     assert CANARY not in text and CANARY.lower() not in text.lower()
     # Not even a 4-letter run survives: recipes are numbers and punctuation.
     assert (
-        re.search(r"[A-Za-z]{4}", "\n".join(br.serialise(r) for r, *_ in cache._results.values()))
+        re.search(
+            r"[A-Za-z]{4}",
+            "\n".join(br.serialise(br.unpack(r)) for r, *_ in cache._results.values()),
+        )
         is None
     )
     letters = set(re.findall(r"[A-Za-z]{4,}", text))
@@ -219,10 +223,12 @@ def test_tail_memo_holds_no_text_and_replays_the_same_bytes(monkeypatch):
     hit, _ = replay_compress(copy.deepcopy(convo), run, memo=memo)
     assert hit == strict
     assert memo._data
-    for key, recipe in memo._data.items():
+    for key, stored in memo._data.items():
         assert isinstance(key, bytes) and len(key) == 16
-        assert br.is_content_free(recipe)
-        assert re.search(r"[A-Za-z]{4}", br.serialise(recipe)) is None
+        recipe = br.unpack(stored)
+        assert br.is_content_free_json(recipe)
+        texts = [r for _, r in br._json_parts(recipe)] if recipe[:1] == b"T" else [recipe[1:]]
+        assert all(re.search(r"[A-Za-z]{4}", br.serialise(r)) is None for r in texts)
 
 
 def test_a_recipe_finished_after_clear_does_not_come_back():

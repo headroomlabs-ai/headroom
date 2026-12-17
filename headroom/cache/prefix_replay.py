@@ -173,6 +173,8 @@ class ReplayMemo:
 #: Bytes a RecipeMemo entry costs beyond its recipe: the 16-byte key and the
 #: recipe as Python bytes objects plus the dict slot (measured).
 _RECIPE_ENTRY_OVERHEAD = 150
+#: Recipes up to this long are stored once and shared (few distinct ones exist).
+_SHARED_RECIPE_BYTES = 8
 
 
 class RecipeMemo:
@@ -190,13 +192,15 @@ class RecipeMemo:
         self._data: OrderedDict[bytes, bytes] = OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
+        # Short recipes repeat (most tails replay unchanged): keep one copy each.
+        self._shared: dict[bytes, bytes] = {}
 
     @property
     def size_bytes(self) -> int:
         return self._bytes
 
     def get(self, key: str, raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
-        from .block_recipe import apply
+        from .block_recipe import apply_json_value, unpack
 
         if raw is None:
             return None
@@ -207,7 +211,7 @@ class RecipeMemo:
             if hit is None:
                 return None
             self._data.move_to_end(k)
-        value: list[dict[str, Any]] = json.loads(apply(hit, src))
+        value: list[dict[str, Any]] = apply_json_value(unpack(hit), src)
         return value
 
     @staticmethod
@@ -234,7 +238,7 @@ class RecipeMemo:
             return  # see ReplayMemo.put
         src = json.dumps(raw, ensure_ascii=False)
         k = self._key(key, src)
-        derive_later(lambda recipe: self._store(k, recipe), src, out, k)
+        derive_later(lambda recipe: self._store(k, recipe), src, out, k, json_tree=True)
 
     def _store(self, k: bytes, recipe: bytes) -> None:
         size = len(recipe) + _RECIPE_ENTRY_OVERHEAD
@@ -244,6 +248,8 @@ class RecipeMemo:
             old = self._data.pop(k, None)
             if old is not None:
                 self._bytes -= len(old) + _RECIPE_ENTRY_OVERHEAD
+            if len(recipe) <= _SHARED_RECIPE_BYTES:
+                recipe = self._shared.setdefault(recipe, recipe)
             self._data[k] = recipe
             self._bytes += size
             while self._bytes > self.max_bytes:
