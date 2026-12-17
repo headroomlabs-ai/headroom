@@ -426,7 +426,7 @@ Most deployments differ on a handful of decisions: how much request content Head
 
 `HEADROOM_DISABLE_KOMPRESS=1` stops Kompress inside requests, where it costs seconds per call on a CPU. Condensing tool and skill descriptions loads its own model and keeps working. Builds that do not know `HEADROOM_STATE` ignore it; the other variables give the same result.
 
-`provider-zdr` keeps request content only in process memory, and refuses to start (exit code 2) when a setting would keep it longer: `HEADROOM_CCR_BACKEND` other than `memory`, `HEADROOM_COMPRESS_SESSION_STORE`, `HEADROOM_LOG_MESSAGES` or `--log-messages`, `HEADROOM_CODEX_WIRE_DEBUG` or `--codex-wire-debug`, `HEADROOM_LOG_PAYLOAD_PREVIEW`, `HEADROOM_STATELESS` not true, `HEADROOM_STATE` other than `no_content`/`none`, and `HEADROOM_TELEMETRY=on` or `--telemetry`.
+`provider-zdr` keeps request content only in process memory, and refuses to start (exit code 2) when a setting would keep it longer: `HEADROOM_CCR_BACKEND` other than `memory`, `HEADROOM_COMPRESS_SESSION_STORE`, `HEADROOM_LOG_MESSAGES` or `--log-messages`, `HEADROOM_CODEX_WIRE_DEBUG` or `--codex-wire-debug`, `HEADROOM_LOG_PAYLOAD_PREVIEW`, `HEADROOM_PROBE_RECORD_DIR`, `HEADROOM_DEBUG_PREFIX_MISMATCH`, `HEADROOM_DEBUG_DUMP=full`, `HEADROOM_STATELESS` not true, `HEADROOM_STATE` other than `no_content`/`none`, and `HEADROOM_TELEMETRY=on` or `--telemetry`.
 
 A gateway that runs a shared Redis (`HEADROOM_COMPRESS_SESSION_STORE`) uses `provider`, not `gateway-stateless`.
 
