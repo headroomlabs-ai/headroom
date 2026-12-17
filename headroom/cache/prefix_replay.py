@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
@@ -175,6 +176,28 @@ class ReplayMemo:
 _RECIPE_ENTRY_OVERHEAD = 150
 #: Recipes up to this long are stored once and shared (few distinct ones exist).
 _SHARED_RECIPE_BYTES = 8
+_SHARED_RECIPES_MAX = 4096
+
+#: Seconds a tail recipe stays after its last use (about the provider's
+#: prompt-cache lifetime: a conversation idle longer pays a cache write anyway).
+REPLAY_CACHE_IDLE_ENV = "HEADROOM_REPLAY_CACHE_IDLE_S"
+DEFAULT_REPLAY_CACHE_IDLE_S = 3600
+
+
+def _idle_seconds() -> float:
+    raw = os.environ.get(REPLAY_CACHE_IDLE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_REPLAY_CACHE_IDLE_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning(
+            "%s=%r is not a number; using %d s",
+            REPLAY_CACHE_IDLE_ENV,
+            raw,
+            DEFAULT_REPLAY_CACHE_IDLE_S,
+        )
+        return DEFAULT_REPLAY_CACHE_IDLE_S
 
 
 class RecipeMemo:
@@ -185,11 +208,18 @@ class RecipeMemo:
     the raw tail's JSON to the compressed tail's JSON, under an HMAC of the
     key: offsets, counts and punctuation, no text. A tail whose result is not
     expressible that way is not kept, so it is recomputed (to the same bytes).
+
+    Entries idle for ``idle_s`` seconds go away within another ``idle_s``:
+    two generations, the older dropped whole at each rotation, so expiry
+    costs nothing per entry. ``idle_s=0`` keeps entries until LRU eviction.
     """
 
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, max_bytes: int, idle_s: float | None = None) -> None:
         self.max_bytes = max_bytes
+        self.idle_s = _idle_seconds() if idle_s is None else idle_s
         self._data: OrderedDict[bytes, bytes] = OrderedDict()
+        self._old: OrderedDict[bytes, bytes] = OrderedDict()
+        self._rotated = time.monotonic()
         self._bytes = 0
         self._lock = threading.Lock()
         # Short recipes repeat (most tails replay unchanged): keep one copy each.
@@ -207,10 +237,15 @@ class RecipeMemo:
         src = json.dumps(raw, ensure_ascii=False)
         k = self._key(key, src)
         with self._lock:
+            self._expire_locked()
             hit = self._data.get(k)
-            if hit is None:
-                return None
-            self._data.move_to_end(k)
+            if hit is not None:
+                self._data.move_to_end(k)
+            else:
+                hit = self._old.pop(k, None)
+                if hit is None:
+                    return None
+                self._data[k] = hit
         value: list[dict[str, Any]] = apply_json_value(unpack(hit), src)
         return value
 
@@ -245,16 +280,36 @@ class RecipeMemo:
         if size > self.max_bytes:
             return
         with self._lock:
+            self._expire_locked()
             old = self._data.pop(k, None)
+            if old is None:
+                old = self._old.pop(k, None)
             if old is not None:
                 self._bytes -= len(old) + _RECIPE_ENTRY_OVERHEAD
-            if len(recipe) <= _SHARED_RECIPE_BYTES:
+            if len(recipe) <= _SHARED_RECIPE_BYTES and (
+                recipe in self._shared or len(self._shared) < _SHARED_RECIPES_MAX
+            ):
                 recipe = self._shared.setdefault(recipe, recipe)
             self._data[k] = recipe
             self._bytes += size
             while self._bytes > self.max_bytes:
-                _, evicted = self._data.popitem(last=False)
+                _, evicted = (self._old or self._data).popitem(last=False)
                 self._bytes -= len(evicted) + _RECIPE_ENTRY_OVERHEAD
+
+    def _expire_locked(self) -> None:
+        """Drop the older generation once per ``idle_s`` (caller holds the lock)."""
+        if not self.idle_s:
+            return
+        now = time.monotonic()
+        if now - self._rotated < self.idle_s:
+            return
+        gone = list(self._old.values())
+        if now - self._rotated >= 2 * self.idle_s:  # nothing used for two periods
+            gone = [*gone, *self._data.values()]
+            self._data = OrderedDict()
+        self._bytes -= sum(len(v) + _RECIPE_ENTRY_OVERHEAD for v in gone)
+        self._old, self._data = self._data, OrderedDict()
+        self._rotated = now
 
 
 _memo: ReplayMemo | RecipeMemo | None = None

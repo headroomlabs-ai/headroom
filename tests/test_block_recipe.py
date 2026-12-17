@@ -222,6 +222,7 @@ def test_tail_memo_holds_no_text_and_replays_the_same_bytes(monkeypatch):
     br.drain()
     hit, _ = replay_compress(copy.deepcopy(convo), run, memo=memo)
     assert hit == strict
+    br.drain()  # puts from the replayed run may still be deriving
     assert memo._data
     for key, stored in memo._data.items():
         assert isinstance(key, bytes) and len(key) == 16
@@ -302,3 +303,25 @@ def test_a_failing_derivation_is_logged_and_costs_only_a_recompute(monkeypatch, 
     assert "recipe derivation failed" in caplog.text
     assert br._pending.acquire(blocking=False)
     br._pending.release()
+
+
+def test_tail_recipes_expire_after_idle_time(monkeypatch):
+    import headroom.cache.prefix_replay as pr
+
+    clock = [1000.0]
+    monkeypatch.setattr(pr.time, "monotonic", lambda: clock[0])
+    memo = pr.RecipeMemo(1 << 20, idle_s=60)
+    text = "line one\nline two\nline three\n" * 20
+    raw = [{"role": "tool", "tool_call_id": "c1", "content": text}]
+    value = [{"role": "tool", "tool_call_id": "c1", "content": "line one\n[59 lines omitted]"}]
+    for key in ("used", "idle"):
+        memo.put(key, value, raw)
+    br.drain()
+    clock[0] += 61  # one period: both kept, the older generation
+    assert memo.get("used", raw) == value
+    clock[0] += 61  # the idle one was not used for two periods
+    assert memo.get("idle", raw) is None
+    assert memo.get("used", raw) == value
+    clock[0] += 200  # nothing used for longer than two periods
+    assert memo.get("used", raw) is None
+    assert memo.size_bytes == 0
