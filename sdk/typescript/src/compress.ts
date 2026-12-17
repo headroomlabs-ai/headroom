@@ -125,13 +125,15 @@ export async function compress(
   }
 
   // 5. Compress via proxy. The config's message counts are in the caller's messages; restate
-  //    them when the proxy is sent converted ones.
+  //    them when the proxy is sent converted ones. The client's own config is read off the
+  //    object, not through `instanceof`: the package's CommonJS and ES-module builds each have
+  //    their own HeadroomClient class, and a client made by one can reach the other's compress().
   const client = providedClient ?? new HeadroomClient(clientOptions);
   const converted = !native && inputFormat !== "openai";
   const proxyConfig = converted
     ? withProxyMessageCounts(
         config,
-        { ...(client instanceof HeadroomClient ? client.config : undefined), ...config },
+        { ...(client as { config?: CompressRequestConfig }).config, ...config },
         processedMessages,
         proxyMessages,
         inputFormat,

@@ -530,6 +530,48 @@ describe("compress() restates positional config in proxy messages", () => {
     });
   });
 
+  it("restates a count set on a client made by another copy of the package", async () => {
+    // The package ships a CommonJS build and an ES-module build, each with its own
+    // HeadroomClient class. A client from require() handed to the compress() of import() is
+    // no instance of the class compress() knows, yet its config is the same field. Here the
+    // second copy is a second evaluation of the module.
+    const echo = async (_url: string, init: any) => okResponse({ messages: JSON.parse(init.body).messages });
+    mockFetch.mockImplementation(echo);
+    vi.resetModules();
+    const other = await import("../src/client.js");
+    expect(other.HeadroomClient).not.toBe(HeadroomClient);
+    const client = new other.HeadroomClient({
+      baseUrl: "http://localhost:8787",
+      config: { frozenMessageCount: 3 },
+    });
+    // A question, a call, its response with a PNG, a reply. The carrier puts the response at
+    // proxy index 3, so the three frozen turns are four proxy messages.
+    const turns = [
+      { role: "user", parts: [{ text: "Fetch the report." }] },
+      { role: "model", parts: [{ functionCall: { id: "call_1", name: "fetch_report", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "call_1",
+              name: "fetch_report",
+              response: { rows: [1, 2, 3] },
+              parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }],
+            },
+          },
+        ],
+      },
+      { role: "model", parts: [{ text: "Here it is." }] },
+    ];
+
+    await compress(turns, { format: "gemini", client });
+
+    const sent = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(sent.messages.findIndex((m: any) => m.tool_call_id === "call_1")).toBe(3);
+    expect(sent.config).toEqual({ frozen_message_count: 4 });
+  });
+
   it("restates the counts for a Vercel tool message that becomes several proxy messages", async () => {
     const { client, calls } = capturingClient();
     const prompt = [
