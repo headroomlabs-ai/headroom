@@ -14,6 +14,7 @@ from headroom.cache.prefix_replay import (
     _strip_cache_control,
     memo_tenant,
     replay_compress,
+    tail_spans,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -117,6 +118,42 @@ def test_client_marker_survives_when_compression_merges_blocks():
     final, _ = replay_compress([{"role": "user", "content": "go"}, marked], merge, memo=None)
     assert final[1]["content"] == "merged"
     assert final[1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_memo_never_holds_a_retrieval_marker():
+    # The original behind a marker expires on the CCR store's clock; a memo hit
+    # would keep forwarding a marker that no longer resolves.
+    def ccr(messages, frozen):
+        out = [
+            {**m, "content": "[3 lines. Retrieve original: hash=abc]"}
+            if i >= frozen and m["role"] == "tool"
+            else m
+            for i, m in enumerate(messages)
+        ]
+        return out, None
+
+    memo = ReplayMemo(1 << 20)
+    replay_compress(_conversation(3, marked_turn=0), ccr, memo=memo)
+    assert memo.size_bytes == 0
+
+
+def test_gemini_function_call_turn_ends_the_turn_before_it():
+    from headroom.proxy.handlers.gemini import GeminiHandlerMixin
+
+    contents = [
+        {"role": "user", "parts": [{"text": "a"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "f", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {}}}]},
+        {"role": "user", "parts": [{"text": "b"}]},
+    ]
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b"},
+    ]
+    breaks = GeminiHandlerMixin._model_turn_breaks(messages, contents)
+    assert breaks == {2}
+    assert tail_spans(messages, breaks) == [(0, 2), (2, 3)]
 
 
 def test_memo_never_serves_one_tenant_another_tenants_result():

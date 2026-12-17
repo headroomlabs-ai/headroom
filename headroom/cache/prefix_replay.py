@@ -116,7 +116,15 @@ class ReplayMemo:
             return hit[0]
 
     def put(self, key: str, value: list[dict[str, Any]]) -> None:
-        size = len(_dumps(value).encode())
+        from ..parser import CCR_RETRIEVAL_MARKER_RE
+
+        text = _dumps(value)
+        if CCR_RETRIEVAL_MARKER_RE.search(text):
+            # The original behind a retrieval marker lives in the CCR store, on
+            # its own clock. Recompute instead, so the router's cache can check
+            # that the original is still retrievable.
+            return
+        size = len(text.encode())
         if size > self.max_bytes:
             return
         with self._lock:
@@ -225,10 +233,19 @@ def _restore_cache_control(client: dict[str, Any], out: dict[str, Any]) -> dict[
     return out
 
 
-def tail_spans(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    """``(start, end)`` of each run of non-assistant messages, in order."""
+def tail_spans(
+    messages: list[dict[str, Any]], breaks: frozenset[int] = frozenset()
+) -> list[tuple[int, int]]:
+    """``(start, end)`` of each run of non-assistant messages, in order.
+
+    ``breaks`` are indexes where a turn also ends before that message: a model
+    turn the caller's view left out (a Gemini function call with no text).
+    """
     spans, start = [], 0
     for i, m in enumerate(messages):
+        if i in breaks and start < i:
+            spans.append((start, i))
+            start = i
         if m.get("role") in _ASSISTANT_ROLES:
             if start < i:
                 spans.append((start, i))
@@ -250,6 +267,7 @@ def replay_compress(
     *,
     memo: ReplayMemo | None = None,
     memo_scope: str = "",
+    breaks: frozenset[int] = frozenset(),
 ) -> tuple[list[dict[str, Any]], Any]:
     """Compress ``messages`` so every re-sent message comes out as it did when it was new.
 
@@ -265,7 +283,7 @@ def replay_compress(
     key = hashlib.sha256(memo_scope.encode()).hexdigest()
     last_result = None
     pos = 0
-    for start, end in tail_spans(stripped):
+    for start, end in tail_spans(stripped, breaks):
         out.extend(copy.deepcopy(stripped[pos:start]))  # assistant messages pass through
         key = _chain(key, stripped[pos:end])
         live = end == len(stripped)
@@ -314,13 +332,15 @@ def replay_apply(
     model: str,
     kwargs: Mapping[str, Any],
     use_memo: bool = True,
+    breaks: frozenset[int] = frozenset(),
 ) -> Any:
     """Run ``apply(messages, frozen_message_count)`` (a pipeline's ``apply``) in replay mode.
 
     ``kwargs`` are the settings ``apply`` passes to the pipeline besides the
     messages; with ``tenant`` (see :func:`memo_tenant`) they scope the memo.
     Pass ``use_memo=False`` when the request carries per-message input the
-    memo key cannot see (hook biases or vetoes). Returns the live tail's
+    memo key cannot see (hook biases or vetoes). ``breaks``: see
+    :func:`tail_spans`. Returns the live tail's
     ``TransformResult`` with ``messages`` set to the whole replayed request.
     """
 
@@ -333,6 +353,7 @@ def replay_apply(
         run,
         memo=get_replay_memo() if use_memo else None,
         memo_scope=replay_scope(tenant, pipeline, model, kwargs),
+        breaks=breaks,
     )
     if result is None:
         # Nothing after the last assistant message: everything is frozen, the

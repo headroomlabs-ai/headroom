@@ -72,11 +72,29 @@ class GeminiHandlerMixin:
 
         return await count_tokens_offloaded(self, model, messages)
 
+    @classmethod
+    def _model_turn_breaks(cls, messages: list[dict], contents: list[Any]) -> frozenset[int]:
+        """Message indexes where a model turn missing from ``messages`` ended a turn.
+
+        ``messages`` holds only contents with text, so a model turn that is only
+        a function call is not in it. It still ends the turn before it, which
+        prefix replay needs to know (see ``headroom.cache.prefix_replay.tail_spans``).
+        """
+        breaks: set[int] = set()
+        index = 1 if messages and messages[0].get("role") == "system" else 0
+        for content in contents:
+            if any(isinstance(p.get("text"), str) for p in cls._dict_parts(content)):
+                index += 1
+            elif isinstance(content, dict) and content.get("role") == "model":
+                breaks.add(index)
+        return frozenset(breaks)
+
     async def _gemini_apply_pipeline(
         self,
         request,  # noqa: ANN001
         headers: dict[str, str],
         messages: list[dict],
+        contents: list[Any],
         *,
         model: str,
         tokenizer,  # noqa: ANN001
@@ -113,6 +131,7 @@ class GeminiHandlerMixin:
             )
         # A key in the query string is the credential too.
         credential = {"x-goog-api-key": request.query_params.get("key", ""), **headers}
+        breaks = self._model_turn_breaks(messages, contents)
         tenant = memo_tenant(resolve_tenant_key(request)[0], credential)
         result = await self._run_compression_in_executor(
             lambda: replay_apply(
@@ -128,6 +147,7 @@ class GeminiHandlerMixin:
                 pipeline="gemini",
                 model=model,
                 kwargs=kwargs,
+                breaks=breaks,
             ),
             timeout=COMPRESSION_TIMEOUT_SECONDS,
         )
@@ -860,6 +880,7 @@ class GeminiHandlerMixin:
                     request,
                     headers,
                     messages,
+                    contents,
                     model=model,
                     tokenizer=tokenizer,
                     context_limit=context_limit,
@@ -1488,6 +1509,7 @@ class GeminiHandlerMixin:
                     request,
                     headers,
                     messages,
+                    contents,
                     model=model,
                     tokenizer=tokenizer,
                     context_limit=context_limit,
@@ -1715,6 +1737,7 @@ class GeminiHandlerMixin:
                     request,
                     headers,
                     messages,
+                    contents,
                     model=model,
                     tokenizer=tokenizer,
                     context_limit=context_limit,

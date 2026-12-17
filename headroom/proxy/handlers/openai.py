@@ -3076,7 +3076,10 @@ class OpenAIHandlerMixin:
                 )
             else:
                 large_unit_indexes.append(unit_idx)
-        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")):
+        if (
+            is_cache_mode(getattr(getattr(self, "config", None), "mode", "token"))
+            or prefix_replay_enabled()
+        ):
             # Appending outputs can push an old below-floor unit into a batch.
             # Preserve its first-forwarded bytes instead of retroactively
             # compressing it. Large units retain their per-unit result cache.
@@ -5291,11 +5294,10 @@ class OpenAIHandlerMixin:
         # `<think>…</think>` (GLM/DeepSeek); no-ops when neither is present (OpenAI's
         # own encrypted models). Deterministic → forwarded prefix stays cache-stable;
         # keep_last_turns protects the active reasoning. Never breaks the request.
-        if os.environ.get("HEADROOM_THINKING_COMPACT", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        ):
+        # Not in replay mode: its cold-turn drop floor is session state.
+        if not prefix_replay_enabled() and os.environ.get(
+            "HEADROOM_THINKING_COMPACT", ""
+        ).strip().lower() in ("1", "true", "yes"):
             try:
                 from headroom.cache.ttl_observations import resolve_learned_ttl
                 from headroom.transforms.cold_prefix import is_cold_prefix

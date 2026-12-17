@@ -1494,8 +1494,11 @@ def test_openai_responses_adapter_excludes_custom_tool_beside_compressed_functio
     assert new_payload["input"][3]["output"] == "compressed tool output"
 
 
-def test_openai_responses_cache_mode_never_batches_old_small_outputs():
-    """Cache mode: an appended output must not pull earlier outputs into a batch.
+@pytest.mark.parametrize("mode, prefix_mode", [("cache", "track"), ("token", "replay")])
+def test_openai_responses_cache_mode_never_batches_old_small_outputs(
+    monkeypatch, mode, prefix_mode
+):
+    """Cache mode or prefix replay: an appended output must not pull earlier outputs into a batch.
 
     Turn 1 forwards four small outputs raw (under the batch floor). Turn 2
     appends two more, crossing the floor. Batching then would rewrite the
@@ -1521,7 +1524,8 @@ def test_openai_responses_cache_mode_never_batches_old_small_outputs():
 
     router.compress = MethodType(compress, router)
     handler = _handler_with_router(router)
-    handler.config = SimpleNamespace(mode="cache")
+    handler.config = SimpleNamespace(mode=mode)
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
 
     def turn(count: int) -> dict:
         return {
