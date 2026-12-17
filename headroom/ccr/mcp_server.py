@@ -281,11 +281,20 @@ def _read_shared_events(window_seconds: int = SESSION_WINDOW_SECONDS) -> list[di
                 continue
             try:
                 evt = json.loads(line)
-                if evt.get("timestamp", 0) >= cutoff:
-                    events.append(evt)
-                    keep_lines.append(line + "\n")
-            except json.JSONDecodeError:
+            except ValueError:
                 continue
+            # One malformed row must not hide later events or break either stats consumer.
+            if not isinstance(evt, dict):
+                continue
+            timestamp = evt.get("timestamp")
+            if not isinstance(timestamp, (int, float)) or not cutoff <= timestamp < float("inf"):
+                continue
+            if evt.get("type") == "compress":
+                counts = (evt.get("input_tokens", 0), evt.get("output_tokens", 0))
+                if any(type(n) is not int or n < 0 for n in counts):
+                    continue
+            events.append(evt)
+            keep_lines.append(line + "\n")
         # Prune old entries (only if we dropped some). Never rewrite the file in
         # stateless mode — reading is fine, writing is not.
         if len(keep_lines) < len(lines) and _paths.persistence_allowed("MCP session stats"):

@@ -41,6 +41,37 @@ def test_shared_stats_work_without_fcntl(monkeypatch, tmp_path) -> None:
     assert events == [{"type": "compress", "timestamp": 1000.0, "pid": 4242}]
 
 
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        "null",
+        "[]",
+        '{"timestamp": null}',
+        '{"timestamp": "invalid"}',
+        '{"timestamp": Infinity}',
+        '{"timestamp": 1000, "type": "compress", "input_tokens": -1}',
+        '{"timestamp": 1000, "type": "compress", "output_tokens": true}',
+        '{"timestamp": 1000, "type": "compress", "input_tokens": "bad"}',
+        '{"timestamp": 1000, "type": "compress", "output_tokens": []}',
+    ],
+)
+def test_shared_stats_skip_invalid_rows_without_losing_later_events(
+    monkeypatch, tmp_path, bad_row: str
+) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    before = {"timestamp": 999, "type": "compress", "input_tokens": 100, "output_tokens": 40}
+    after = {"timestamp": 1001, "type": "retrieve", "hash": "abc"}
+    path.write_text(
+        f"{json.dumps(before)}\n{bad_row}\n{json.dumps(after)}\n", encoding="utf-8", newline="\n"
+    )
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [before, after]
+    # A second reader must see the same valid events after pruning.
+    assert mcp_server._read_shared_events(window_seconds=60) == [before, after]
+
+
 # --- Shared compression store wiring ---------------------------------------
 # MCP's _get_local_store() must return the get_compression_store() singleton —
 # the same instance the proxy and response_handler use — so content compressed
