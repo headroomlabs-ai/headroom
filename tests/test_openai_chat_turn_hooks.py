@@ -483,7 +483,8 @@ def test_backend_path_runs_response_hooks_once_after_ccr():
     assert resp.json()["choices"][0]["message"]["content"] == "all done"
 
 
-def test_backend_path_resolves_retrieval_after_hook_redrive():
+@pytest.mark.parametrize("copy_reply", [False, True])
+def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply):
     """A hook re-drive that asks for CCR retrieval is resolved server-side,
     using the hook's continuation messages, instead of returning the
     internal headroom_retrieve call to the client."""
@@ -500,7 +501,7 @@ def test_backend_path_resolves_retrieval_after_hook_redrive():
             ctx.messages[-1]["content"] = "another call"
             ctx.tools[-1]["function"]["name"] = "another"
             await call_model(ctx.messages)
-            return first
+            return {**first, "id": None, "usage": {}} if copy_reply else first
 
     hook = Hook()
     register_turn_hook(hook)
@@ -1000,3 +1001,146 @@ def test_direct_hook_reply_and_billed_usage_are_independent(mode):
     outcome = capture.await_args.args[0]
     assert outcome.provider_input_tokens == (120 if mode == "rewrite" else 240)
     assert outcome.output_tokens == (5 if mode == "rewrite" else 10)
+
+
+@pytest.mark.parametrize("backend", [False, True])
+def test_client_owned_retrieval_reaches_chat_client(backend):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    config = _config()
+    config.ccr_handle_responses = False
+    payload = _retrieve_call_response()
+    mock_backend = MagicMock(name="backend")
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(
+        return_value=BackendResponse(body=payload, status_code=200)
+    )
+    if backend:
+        config.backend = "anyllm"
+        config.anyllm_provider = "openai"
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            proxy = app.state.proxy
+            assert proxy.ccr_response_handler is None
+            proxy._retry_request = AsyncMock(return_value=httpx.Response(200, json=payload))
+            response = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [_big_tool("headroom_retrieve")],
+                },
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"] == payload["choices"]
+    upstream = mock_backend.send_openai_message if backend else proxy._retry_request
+    assert upstream.await_count == 1
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_backend_retrieval_failure_preserves_status_and_spend(status):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    config = _config()
+    config.backend = "anyllm"
+    config.anyllm_provider = "openai"
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    payload = _retrieve_call_response()
+    payload["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = (
+        '{"hash":"abc123def456abc123def456"}'
+    )
+    mock_backend.send_openai_message = AsyncMock(
+        side_effect=[
+            BackendResponse(body=payload, status_code=200),
+            BackendResponse(
+                body={"error": {"message": "private"}, "usage": {"prompt_tokens": 130}},
+                status_code=status,
+            ),
+        ]
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            capture = app.state.proxy._record_request_outcome = AsyncMock()
+            response = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [_big_tool("headroom_retrieve")],
+                },
+            )
+
+    assert response.status_code == status, response.text
+    assert "private" not in response.text
+    assert mock_backend.send_openai_message.await_count == 2
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    assert outcome.status_code == status
+    assert outcome.provider_input_tokens == 240
+
+
+@pytest.mark.parametrize("initial_reports", [True, False])
+def test_unreported_prompts_are_estimated_per_forwarded_call(initial_reports):
+    import json
+    from unittest.mock import AsyncMock
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            ctx.tools = [_big_tool("restored")]
+            return await call_model([*ctx.messages, {"role": "user", "content": "more " * 2300}])
+
+    register_turn_hook(Hook())
+    first, second = _final_response(), _final_response()
+    if initial_reports:
+        first["usage"]["prompt_tokens"] = 2000
+    else:
+        del first["usage"]["prompt_tokens"]
+    del second["usage"]["prompt_tokens"]
+    expected = []
+    app = create_app(_config())
+
+    async def upstream(method, url, headers, body, **kwargs):
+        tokenizer, _ = await proxy._count_tokens_offloaded(body["model"], body["messages"])
+        expected.append(
+            tokenizer.count_messages(body["messages"])
+            + tokenizer.count_text(
+                json.dumps(body["tools"], ensure_ascii=False, separators=(",", ":"))
+            )
+        )
+        return httpx.Response(200, json=(first, second)[len(expected) - 1])
+
+    with TestClient(app) as client:
+        proxy = app.state.proxy
+        proxy._retry_request = upstream
+        capture = proxy._record_request_outcome = AsyncMock(wraps=proxy._record_request_outcome)
+        response = _post(
+            client,
+            {
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [_big_tool("initial")],
+            },
+        )
+        budget = proxy.cost_tracker.period_cost_breakdown()
+        price = proxy.cost_tracker.estimate_cost
+
+    assert response.status_code == 200, response.text
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    if initial_reports:
+        expected[0] = 2000
+    assert outcome.provider_input_tokens == sum(expected)
+    assert [call.input_tokens for call in outcome.billed_calls] == expected
+    assert [call.input_estimated for call in outcome.billed_calls] == [not initial_reports, True]
+    costs = [price(model="gpt-4o", input_tokens=count, output_tokens=5) for count in expected]
+    assert budget["records"] == 1
+    assert budget["measured_usd"] == pytest.approx(costs[0] if initial_reports else 0)
+    assert budget["estimated_usd"] == pytest.approx(costs[1] if initial_reports else sum(costs))

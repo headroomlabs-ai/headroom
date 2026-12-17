@@ -270,17 +270,20 @@ def _price_event(
         # model's long-context threshold saved them at the long rates.
         threshold = long_context_threshold(model)
         largest_call = _nonneg_int(cache.get("mc"))
-        first_call = _nonneg_int(cache.get("fc"))
-        if not first_call:
-            first_call = mix.billed if mix.has_signal() else _nonneg_int(event.get("after"))
-        billed_long = (largest_call or first_call) > threshold
+        local_tokens = _nonneg_int(event.get("after"))
+        first_call = (
+            _nonneg_int(cache["fc"])
+            if "fc" in cache
+            else (mix.billed if mix.has_signal() else local_tokens)
+        )
+        billed_long = max(largest_call, first_call, local_tokens) > threshold
         crossed = first_call <= threshold < first_call + compression + replayed
         would_be_long = billed_long or crossed
-        if crossed and (not largest_call or "fm" in cache):
+        if crossed and ("fc" not in cache or "fm" in cache):
             total += long_context_premium_avoided_usd(
                 model,
                 first_mix,
-                local_tokens=first_call,
+                local_tokens=local_tokens,
                 output_tokens=_nonneg_int(cache.get("fo")),
                 provider=provider,
             )
@@ -458,7 +461,7 @@ def record_savings_event(
         "cw": _nonneg_int(cache_write_tokens),
         "un": _nonneg_int(uncached_input_tokens),
     }
-    if any(mix.values()):
+    if any(mix.values()) or provider or largest_call_tokens or first_call_output_tokens:
         # `cw` is the write TOTAL and is redundant whenever the TTL buckets
         # already account for it, which is the common Anthropic case. It is kept
         # only when a provider reported a total it did not break down.
@@ -467,7 +470,7 @@ def record_savings_event(
         stored_mix: dict[str, Any] = {k: v for k, v in mix.items() if v}
         if cache_inferred:
             stored_mix["inf"] = True
-        if _nonneg_int(largest_call_tokens):
+        if _nonneg_int(largest_call_tokens) or first_call_mix is not None:
             stored_mix["mc"] = _nonneg_int(largest_call_tokens)
             stored_mix["fc"] = _nonneg_int(first_call_tokens)
             if first_call_mix is not None:

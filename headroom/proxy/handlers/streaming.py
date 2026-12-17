@@ -418,19 +418,17 @@ class StreamingMixin:
                         or {}
                     )
                     from headroom.proxy.handlers.openai import (
+                        _usage_cache_writes,
                         _usage_read,
-                        _usage_reported_write,
-                        _usage_write_1h,
                     )
 
                     if chunk_usage.get("cache_read_input_tokens") is not None or (
                         isinstance(details, dict) and details.get("cached_tokens") is not None
                     ):
                         usage_found["cache_read_input_tokens"] = _usage_read(chunk_usage, details)
-                    written = _usage_reported_write(chunk_usage, details)
+                    written, write_1h = _usage_cache_writes(chunk_usage, details)
                     if written is not None:
                         usage_found["cache_creation_input_tokens"] = written
-                    write_1h = _usage_write_1h(chunk_usage, details)
                     if write_1h is not None or written == 0:
                         usage_found["cache_creation_ephemeral_1h_input_tokens"] = write_1h or 0
 

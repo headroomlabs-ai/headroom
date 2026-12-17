@@ -125,6 +125,11 @@ class CostEntry(NamedTuple):
     timestamp: datetime
     cost_usd: float
     basis: str
+    estimated_usd: float = 0.0
+
+    @property
+    def estimated_cost(self) -> float:
+        return self.cost_usd if self.basis == COST_BASIS_ESTIMATED else self.estimated_usd
 
 
 class _CallUsage(NamedTuple):
@@ -1162,6 +1167,7 @@ class CostTracker:
         cache_inferred: bool = False,
         tool_schema_saved: int = 0,
         provider_reported: bool = False,
+        input_estimated: bool = False,
         provider: str | None = None,
         replayed_saved: int = 0,
         local_tokens: int = 0,
@@ -1509,31 +1515,38 @@ class CostTracker:
         # ``uncached_tokens``. Adding it to the total would double-count the
         # prompt, and charging it at the write premium would invent a cost OpenAI
         # does not have — so it is excluded from both.
-        basis = COST_BASIS_MEASURED
-        if not (uncached_tokens or cache_read_tokens or cache_write_tokens):
-            basis = COST_BASIS_ESTIMATED
-            _warn_estimated_basis_once(key)
-        # Priced call by call and summed into the one ledger entry for this
-        # client request, so the provider's per-call tier is what the
-        # budget enforces against.
-        cost = None
-        for call in calls:
+        cost = estimated_cost = 0.0
+        multi_call = len(calls) > 1
+        for index, call in enumerate(calls):
+            estimated = (
+                billed_calls[index].input_estimated
+                if multi_call
+                else input_estimated
+                or not (uncached_tokens or cache_read_tokens or cache_write_tokens)
+            )
             call_cost = self.estimate_cost(
                 model=model,
-                input_tokens=max(call.uncached_tokens, 0)
-                + max(call.cache_read_tokens, 0)
-                + call.cache_write_tokens
-                if len(calls) > 1 or basis == COST_BASIS_MEASURED
-                else tokens_sent,
+                input_tokens=(
+                    call.billed_forwarded
+                    if multi_call
+                    else tokens_sent
+                    if estimated
+                    else billed_prompt
+                ),
                 output_tokens=call.output_tokens,
                 cache_read_tokens=call.cache_read_tokens,
                 cache_write_tokens=call.cache_write_tokens,
                 cache_write_1h_tokens=call.cache_write_1h_tokens,
             )
             if call_cost is not None:
-                cost = call_cost if cost is None else cost + call_cost
-        if cost is not None:
-            entry = CostEntry(datetime.now(), cost, basis)
+                cost += call_cost
+                if estimated:
+                    estimated_cost += call_cost
+        if cost:
+            if estimated_cost:
+                _warn_estimated_basis_once(key)
+            basis = COST_BASIS_ESTIMATED if estimated_cost == cost else COST_BASIS_MEASURED
+            entry = CostEntry(datetime.now(), cost, basis, estimated_cost)
             self._costs.append(entry)
             self._record_budget_cost(entry)
             self._prune_old_costs()
@@ -1550,11 +1563,9 @@ class CostTracker:
         return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
     def _subtract_budget_cost(self, entry: CostEntry) -> None:
-        if entry.basis == COST_BASIS_ESTIMATED:
-            self._budget_estimated_usd -= entry.cost_usd
-            self._budget_estimated_records -= 1
-        else:
-            self._budget_measured_usd -= entry.cost_usd
+        self._budget_estimated_usd -= entry.estimated_cost
+        self._budget_measured_usd -= entry.cost_usd - entry.estimated_cost
+        self._budget_estimated_records -= int(entry.estimated_cost > 0)
 
     def _refresh_budget_window(self, now: datetime | None = None) -> None:
         """Evict expired current-period entries, each exactly once."""
@@ -1572,11 +1583,9 @@ class CostTracker:
         """Add one entry to the current-period aggregate in amortized O(1)."""
         self._refresh_budget_window(entry.timestamp)
         self._budget_costs.append(entry)
-        if entry.basis == COST_BASIS_ESTIMATED:
-            self._budget_estimated_usd += entry.cost_usd
-            self._budget_estimated_records += 1
-        else:
-            self._budget_measured_usd += entry.cost_usd
+        self._budget_estimated_usd += entry.estimated_cost
+        self._budget_measured_usd += entry.cost_usd - entry.estimated_cost
+        self._budget_estimated_records += int(entry.estimated_cost > 0)
 
     def get_period_cost(self, basis: str | None = None) -> float:
         """Get cost for current budget period.

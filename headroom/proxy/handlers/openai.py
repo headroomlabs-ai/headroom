@@ -489,6 +489,9 @@ class TurnHookUsage:
     __slots__ = (
         "_seen",
         "_histories",
+        "_rewrites",
+        "_estimate",
+        "continuation_status",
         "usage",
         "final_call",
         "input_tokens",
@@ -500,7 +503,10 @@ class TurnHookUsage:
         "extra_calls",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, estimate: Callable[[dict[str, Any]], int] | None = None) -> None:
+        self._estimate = estimate
+        self.continuation_status: int | None = None
+        self._rewrites: dict[int, tuple[Any, int]] = {}
         self._seen: list[tuple[Any, dict[str, Any], BilledCallUsage]] = []
         self._histories: dict[int, tuple[Any, Any]] = {}
         self.usage: dict[str, Any] = {}
@@ -522,22 +528,34 @@ class TurnHookUsage:
         output_key: str,
         details_key: str,
         successful: bool = True,
+        body: dict[str, Any] | None = None,
     ) -> None:
         usage = payload.get("usage") if isinstance(payload, dict) else None
         usage = copy.deepcopy(usage) if isinstance(usage, dict) else {}
         details = usage.get(details_key)
         cached = _usage_read(usage, details)
-        reported_write = _usage_reported_write(usage, details)
+        reported_write, reported_1h = _usage_cache_writes(usage, details)
         written = reported_write or 0
-        write_1h = min(written, _usage_write_1h(usage, details) or 0)
+        write_1h = min(written, reported_1h or 0)
+        prompt = usage_int(usage.get(input_key), -1)
+        estimated = False
+        if successful and prompt < 0 and self._estimate is not None and body is not None:
+            from headroom.proxy.turn_hooks import accounting_call
+
+            estimate = accounting_call(self._estimate, body)
+            prompt = max(
+                estimate if estimate is not None else _json_byte_len(body) // 4, cached + written
+            )
+            estimated = True
         call = BilledCallUsage(
-            usage_int(usage.get(input_key)),
+            max(prompt, 0),
             usage_int(usage.get(output_key)),
             cached,
             written,
             max(written - write_1h, 0),
             write_1h,
             cache_write_inferred=reported_write is None,
+            input_estimated=estimated,
         )
         if successful or call.billed_tokens or call.output_tokens:
             self._seen.append((payload, usage, call))
@@ -546,10 +564,25 @@ class TurnHookUsage:
     def has_calls(self) -> bool:
         return bool(self._seen)
 
-    def _source(self, payload: Any) -> int:
+    @property
+    def first_call(self) -> BilledCallUsage:
+        return self._seen[0][2] if self._seen else self.final_call
+
+    def prefix_cache_write(self) -> int:
+        call = self.first_call
+        if call.cache_write_inferred and not call.input_estimated:
+            return _infer_openai_cache_write_tokens(call.input_tokens, call.cache_read_tokens)
+        return call.cache_write_tokens
+
+    def reply_status(self, upstream_status: int, unresolved: bool) -> int:
+        return (self.continuation_status or 502) if unresolved else upstream_status
+
+    def _source(self, payload: Any) -> int | None:
         for i, (reply, _, _) in enumerate(self._seen):
             if reply is payload:
                 return i
+        if (rewrite := self._rewrites.get(id(payload))) is not None:
+            return rewrite[1]
         if isinstance(payload, dict) and (response_id := payload.get("id")):
             matches = [
                 i
@@ -558,23 +591,39 @@ class TurnHookUsage:
             ]
             if len(matches) == 1:
                 return matches[0]
-        return 0
+        if isinstance(payload, dict):
+            for key in ("choices", "output"):
+                if payload.get(key):
+                    matches = [
+                        i
+                        for i, (reply, _, _) in enumerate(self._seen)
+                        if isinstance(reply, dict) and reply.get(key) == payload[key]
+                    ]
+                    if len(matches) == 1:
+                        return matches[0]
+        return None
+
+    def remember_rewrite(self, replacement: Any, source: Any) -> None:
+        if self._source(replacement) is None and (index := self._source(source)) is not None:
+            self._rewrites[id(replacement)] = replacement, index
 
     def history(self, payload: Any, messages: Any, tools: Any) -> tuple[Any, Any]:
         if self._seen:
-            payload = self._seen[self._source(payload)][0]
+            payload = self._seen[self._source(payload) or 0][0]
         return self._histories.get(id(payload), (messages, tools))
 
     def remember(self, payload: dict[str, Any], history: tuple[Any, Any]) -> dict[str, Any]:
         self._histories[id(payload)] = history
         return payload
 
-    def read_response(self, response: httpx.Response, keys: dict[str, str]) -> Any:
+    def read_response(
+        self, response: httpx.Response, keys: dict[str, str], body: dict[str, Any] | None = None
+    ) -> Any:
         try:
             payload = response.json()
         except ValueError:
             payload = None
-        self.record(payload, **keys, successful=response.is_success)
+        self.record(payload, **keys, successful=response.is_success, body=body)
         return payload
 
     async def continue_http(
@@ -599,19 +648,23 @@ class TurnHookUsage:
             on_discarded_response=lambda reply: self.read_response(reply, keys),
             **kwargs,
         )
-        payload = self.read_response(response, keys)
-        if not response.is_success:
-            raise CCRContinuationHTTPError(response.status_code)
+        payload = self.read_response(response, keys, body)
+        self.check_continuation_status(response.is_success, response.status_code)
         if not isinstance(payload, dict):
             raise ValueError("Invalid continuation response")
         return self.remember(payload, history), response
+
+    def check_continuation_status(self, successful: bool, status: int) -> None:
+        self.continuation_status = None if successful else status
+        if not successful:
+            raise CCRContinuationHTTPError(status)
 
     def settle(self, final: Any) -> None:
         if not self._seen:
             return
         index = self._source(final)
-        self.usage = self._seen[index][1]
-        self.final_call = self._seen[index][2]
+        if index is not None:
+            _, self.usage, self.final_call = self._seen[index]
         others = [call for i, (_, _, call) in enumerate(self._seen) if i != index]
         self.extra_calls = len(others)
         self.input_tokens = sum(call.input_tokens for call in others)
@@ -622,7 +675,7 @@ class TurnHookUsage:
         self.cache_write_1h_tokens = sum(call.cache_write_1h_tokens for call in others)
 
     def billed_calls(self) -> tuple[BilledCallUsage, ...]:
-        return tuple(call for _, _, call in self._seen) if self.extra_calls else ()
+        return tuple(call for _, _, call in self._seen) if len(self._seen) > 1 else ()
 
 
 def _unresolved_ccr_reply(
@@ -671,6 +724,13 @@ def _replaced_json_body(response: httpx.Response, body: bytes) -> tuple[bytes, d
     )
     headers["content-type"] = "application/json"
     return body, headers
+
+
+def _replace_json_reply(response: httpx.Response, payload: dict[str, Any]) -> httpx.Response:
+    headers = _sanitize_forwarded_response_headers(
+        response.headers, "etag", "last-modified", "content-digest", "digest", "content-type"
+    )
+    return httpx.Response(response.status_code, json=payload, headers=headers)
 
 
 def _resolve_openai_handler_path(
@@ -2233,16 +2293,19 @@ def _reported_cache_write(details: Any) -> int | None:
     return usage_int(details.get("cache_write_tokens"))
 
 
-def _usage_write_1h(usage: dict[str, Any], details: Any) -> int | None:
-    creation = usage.get("cache_creation")
+def _usage_write_ttl(usage: dict[str, Any], details: Any, ttl: str) -> int | None:
+    nested = details.get("cache_creation_token_details") if isinstance(details, dict) else None
+    key = f"ephemeral_{ttl}_input_tokens"
     reported = (
-        usage.get("cache_creation_ephemeral_1h_input_tokens"),
-        details.get("cache_write_1h_tokens") if isinstance(details, dict) else None,
-        creation.get("ephemeral_1h_input_tokens") if isinstance(creation, dict) else None,
+        usage.get(f"cache_creation_{key}"),
+        details.get(f"cache_write_{ttl}_tokens") if isinstance(details, dict) else None,
+        *(
+            creation.get(key)
+            for creation in (usage.get("cache_creation"), nested)
+            if isinstance(creation, dict)
+        ),
     )
-    if all(value is None for value in reported):
-        return None
-    return max(map(usage_int, reported))
+    return max(map(usage_int, reported)) if any(value is not None for value in reported) else None
 
 
 def _usage_read(usage: dict[str, Any], details: Any) -> int:
@@ -2251,27 +2314,16 @@ def _usage_read(usage: dict[str, Any], details: Any) -> int:
     )
 
 
-def _usage_reported_write(usage: Any, details: Any) -> int | None:
-    """Reported cache writes for one usage block, top-level spelling first."""
-    try:
-        nested = _reported_cache_write(details)
-    except (OverflowError, ValueError):
-        nested = None
-    try:
-        top = (
-            usage_int(usage.get("cache_creation_input_tokens"))
-            if isinstance(usage, dict) and usage.get("cache_creation_input_tokens") is not None
-            else None
-        )
-    except (OverflowError, ValueError):
-        top = None
-    if nested is None:
-        return top
-    if top is None:
-        return nested
-    # Either spelling may carry a zero placeholder; the reported count is
-    # the positive one.
-    return max(nested, top)
+def _usage_cache_writes(usage: dict[str, Any], details: Any) -> tuple[int | None, int | None]:
+    totals = (
+        _reported_cache_write(details),
+        usage.get("cache_creation_input_tokens"),
+    )
+    write_5m = _usage_write_ttl(usage, details, "5m")
+    write_1h = _usage_write_ttl(usage, details, "1h")
+    if all(value is None for value in (*totals, write_5m, write_1h)):
+        return None, None
+    return max(*map(usage_int, totals), (write_5m or 0) + (write_1h or 0)), write_1h
 
 
 def _hook_reported_write(final_write: int | None, hook_usage: Any) -> int | None:
@@ -4426,6 +4478,15 @@ class OpenAIHandlerMixin:
             cached = await self.cache.get(
                 messages, model, partition=cache_partition, **cache_key_fields
             )
+            if cached and self.ccr_response_handler is not None:
+                try:
+                    cached_payload = json.loads(cached.response_body)
+                    if isinstance(cached_payload, dict) and has_ccr_tool_calls(
+                        cached_payload, "openai"
+                    ):
+                        cached = None
+                except ValueError:
+                    pass
             if cached:
                 self.pipeline_extensions.emit(
                     PipelineStage.INPUT_CACHED,
@@ -5621,6 +5682,14 @@ class OpenAIHandlerMixin:
         request_backend = resolver_for(self).for_request(
             request, body=body, native_providers=("openai",), upstream_url=upstream_base_url
         )
+
+        def _estimate_chat_prompt(payload: dict[str, Any]) -> int:
+            return tokenizer.count_messages(payload["messages"]) + (
+                tokenizer.count_text(_json_debug_dumps(payload["tools"]))
+                if payload.get("tools")
+                else 0
+            )
+
         if request_backend is not None:
             try:
                 if stream:
@@ -5699,9 +5768,11 @@ class OpenAIHandlerMixin:
                     # settled against the final body below, exactly like the
                     # direct path, so a re-drive's spend cannot escape the
                     # outcome and budget ledger.
-                    _continuation_usage = TurnHookUsage()
+                    _continuation_usage = TurnHookUsage(_estimate_chat_prompt)
                     if isinstance(backend_response.body, dict):
-                        _continuation_usage.record(backend_response.body, **CHAT_USAGE_KEYS)
+                        _continuation_usage.record(
+                            backend_response.body, **CHAT_USAGE_KEYS, body=body
+                        )
 
                     async def api_call_fn(
                         msgs: list[dict[str, Any]],
@@ -5737,10 +5808,14 @@ class OpenAIHandlerMixin:
                         )
                         successful = not cont_resp.error and 200 <= cont_resp.status_code < 300
                         _continuation_usage.record(
-                            cont_resp.body, **CHAT_USAGE_KEYS, successful=successful
+                            cont_resp.body,
+                            **CHAT_USAGE_KEYS,
+                            successful=successful,
+                            body=continuation_body,
                         )
-                        if not successful:
-                            raise CCRContinuationHTTPError(cont_resp.status_code)
+                        _continuation_usage.check_continuation_status(
+                            successful, cont_resp.status_code
+                        )
                         return _continuation_usage.remember(cont_resp.body, history)
 
                     _backend_ccr_error: Exception | None = None
@@ -5776,6 +5851,8 @@ class OpenAIHandlerMixin:
                                 f"[{request_id}] CCR: Retrieval handled "
                                 "successfully on backend path"
                             )
+                        except CCRContinuationHTTPError:
+                            pass
                         except Exception as e:
                             _backend_ccr_error = e
                             import traceback
@@ -5815,6 +5892,7 @@ class OpenAIHandlerMixin:
                             _th_ctx,
                             backend_response.body,
                             _backend_hook_call,
+                            on_replacement=_continuation_usage.remember_rewrite,
                         )
 
                     # A hook re-drive can itself ask for retrieval: the
@@ -5847,17 +5925,20 @@ class OpenAIHandlerMixin:
                     ):
                         backend_response.body = resolve_markers_in_response(backend_response.body)
 
+                    _ccr_unresolved = self.ccr_response_handler is not None and has_ccr_tool_calls(
+                        backend_response.body, "openai"
+                    )
+                    _reply_status = _continuation_usage.reply_status(
+                        backend_response.status_code, _ccr_unresolved
+                    )
                     total_latency = (time.time() - start_time) * 1000
                     _final_call = _continuation_usage.final_call
                     _thinking = extract_from_usage(_continuation_usage.usage)
-                    total_input_tokens = _final_call.input_tokens or (
-                        0 if _continuation_usage.extra_calls else optimized_tokens
-                    )
+                    total_input_tokens = _final_call.input_tokens
                     output_tokens = _final_call.output_tokens
                     cache_read_tokens = _final_call.cache_read_tokens
                     _final_write_inferred = (
-                        _final_call.cache_write_inferred
-                        and "prompt_tokens" in _continuation_usage.usage
+                        _final_call.cache_write_inferred and not _final_call.input_estimated
                     )
                     cache_write_tokens = (
                         _infer_openai_cache_write_tokens(total_input_tokens, cache_read_tokens)
@@ -5865,12 +5946,8 @@ class OpenAIHandlerMixin:
                         else _final_call.cache_write_tokens
                     )
 
-                    # Final-call cache stats drive the prefix tracker and TTL
-                    # attribution below; the outcome gets the combined billed
-                    # usage of every call this turn made, plus the per-call
-                    # breakdown so tiered pricing stays per call.
-                    _final_cache_read_tokens = cache_read_tokens
                     _final_cache_write_tokens = cache_write_tokens
+                    _prefix_read = _continuation_usage.first_call.cache_read_tokens
                     if _continuation_usage.extra_calls:
                         total_input_tokens += _continuation_usage.input_tokens
                         output_tokens += _continuation_usage.output_tokens
@@ -5911,7 +5988,7 @@ class OpenAIHandlerMixin:
                                 provider="openai",
                                 model=model,
                                 attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=_final_cache_read_tokens,
+                                    cache_read_tokens=_prefix_read,
                                     current_forwarded_messages=optimized_messages,
                                 ),
                             )
@@ -5923,8 +6000,8 @@ class OpenAIHandlerMixin:
                         )
 
                     openai_prefix_tracker.update_from_response(
-                        cache_read_tokens=_final_cache_read_tokens,
-                        cache_write_tokens=_final_cache_write_tokens,
+                        cache_read_tokens=_prefix_read,
+                        cache_write_tokens=_continuation_usage.prefix_cache_write(),
                         messages=optimized_messages,
                         original_messages=original_client_messages,
                     )
@@ -5933,6 +6010,7 @@ class OpenAIHandlerMixin:
                         RequestOutcome(
                             request_id=request_id,
                             provider=request_backend.name,
+                            status_code=_reply_status,
                             model=model,
                             original_tokens=original_tokens,
                             # Local count, same tokenizer as original_tokens, so
@@ -5941,6 +6019,7 @@ class OpenAIHandlerMixin:
                             # billing — see RequestOutcome's field docs.
                             optimized_tokens=optimized_tokens,
                             provider_input_tokens=total_input_tokens,
+                            input_tokens_estimated=_continuation_usage.first_call.input_estimated,
                             billed_calls=_continuation_usage.billed_calls(),
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
@@ -5987,8 +6066,8 @@ class OpenAIHandlerMixin:
 
                     if _backend_ccr_error is not None:
                         raise _backend_ccr_error
-                    if has_ccr_tool_calls(backend_response.body, "openai"):
-                        return _unresolved_ccr_reply(OPENAI_ERROR_FORMAT)
+                    if _ccr_unresolved:
+                        return _unresolved_ccr_reply(OPENAI_ERROR_FORMAT, _reply_status)
                     return JSONResponse(
                         status_code=backend_response.status_code,
                         content=backend_response.body,
@@ -6080,7 +6159,6 @@ class OpenAIHandlerMixin:
                 # live in here, so a buffered turn is accounted for exactly like
                 # a non-streaming one instead of through a second copy.
                 nonlocal headers
-                continuation_status: int | None = None
                 headers = await apply_copilot_api_auth(headers, url=url)
                 response = await self._retry_request("POST", url, headers, body)
 
@@ -6100,8 +6178,8 @@ class OpenAIHandlerMixin:
 
                 # Tokens the hook's own re-drives cost. Stays at zero unless a
                 # hook actually calls the model again.
-                _hook_usage = TurnHookUsage()
-                resp_json = _hook_usage.read_response(response, CHAT_USAGE_KEYS)
+                _hook_usage = TurnHookUsage(_estimate_chat_prompt)
+                resp_json = _hook_usage.read_response(response, CHAT_USAGE_KEYS, body)
 
                 # A buffered turn only ran stream-safe on_request hooks (that is
                 # decided before dispatch), so it skips their response half too.
@@ -6132,17 +6210,14 @@ class OpenAIHandlerMixin:
                         )
                         return payload
 
-                    _hook_final = await run_response_hooks(_hook_ctx, resp_json, _hook_call_model)
-                    if _hook_final is not resp_json:
-                        response = httpx.Response(
-                            status_code=200,
-                            headers={
-                                k: v
-                                for k, v in response.headers.items()
-                                if k.lower() not in ("content-encoding", "content-length")
-                            },
-                            content=json.dumps(_hook_final).encode(),
-                        )
+                    _hook_final = await run_response_hooks(
+                        _hook_ctx,
+                        resp_json,
+                        _hook_call_model,
+                        on_replacement=_hook_usage.remember_rewrite,
+                    )
+                    if _hook_final != response.json():
+                        response = _replace_json_reply(response, _hook_final)
                     resp_json = _hook_final
 
                 self.pipeline_extensions.emit(
@@ -6264,7 +6339,6 @@ class OpenAIHandlerMixin:
                         except Exception as dump_err:
                             logger.error(f"[{request_id}] Failed to write debug dump: {dump_err}")
 
-                _ccr_final_json: dict[str, Any] | None = None
                 if (
                     self.ccr_response_handler is not None
                     and response.status_code == 200
@@ -6297,20 +6371,15 @@ class OpenAIHandlerMixin:
                         }
                         continuation_headers["content-type"] = "application/json"
                         continuation_headers["accept"] = "application/json"
-                        nonlocal continuation_status
-                        try:
-                            payload, _ = await _hook_usage.continue_http(
-                                self._retry_request,
-                                url,
-                                continuation_headers,
-                                continuation_body,
-                                CHAT_USAGE_KEYS,
-                                history_key="messages",
-                            )
-                            return payload
-                        except CCRContinuationHTTPError as error:
-                            continuation_status = error.status_code
-                            raise
+                        payload, _ = await _hook_usage.continue_http(
+                            self._retry_request,
+                            url,
+                            continuation_headers,
+                            continuation_body,
+                            CHAT_USAGE_KEYS,
+                            history_key="messages",
+                        )
+                        return payload
 
                     try:
                         final = await self.ccr_response_handler.handle_response(
@@ -6320,7 +6389,8 @@ class OpenAIHandlerMixin:
                             provider="openai",
                         )
                         if final is not resp_json:
-                            _ccr_final_json = resp_json = final
+                            resp_json = final
+                            response = _replace_json_reply(response, final)
                     except Exception as ccr_err:
                         logger.warning(f"[{request_id}] CCR resolution failed: {ccr_err}")
 
@@ -6367,7 +6437,6 @@ class OpenAIHandlerMixin:
                                 CHAT_USAGE_KEYS,
                                 history_key="messages",
                             )
-                            _ccr_final_json = None
 
                             logger.info(
                                 f"[{request_id}] Memory: Handled {len(tool_results)} "
@@ -6380,9 +6449,7 @@ class OpenAIHandlerMixin:
                 _hook_usage.settle(resp_json)
                 _final_call = _hook_usage.final_call
                 _thinking = extract_from_usage(_hook_usage.usage)
-                total_input_tokens = _final_call.input_tokens or (
-                    0 if _hook_usage.extra_calls else optimized_tokens
-                )
+                total_input_tokens = _final_call.input_tokens
                 output_tokens = _final_call.output_tokens
                 cache_read_tokens = _final_call.cache_read_tokens
                 _final_reported_write = (
@@ -6407,10 +6474,7 @@ class OpenAIHandlerMixin:
                     )
 
                 # Update prefix cache tracker for next turn
-                cache_write_tokens = _infer_openai_cache_write_tokens(
-                    total_input_tokens,
-                    cache_read_tokens,
-                )
+                _prefix_read = _hook_usage.first_call.cache_read_tokens
                 # Cache-TTL learning seam (see the /v1/chat path above): record the
                 # cache-outcome attribution before update_from_response. Best-effort.
                 try:
@@ -6426,7 +6490,7 @@ class OpenAIHandlerMixin:
                             provider="openai",
                             model=model,
                             attribution=openai_prefix_tracker.classify_cache_miss(
-                                cache_read_tokens=cache_read_tokens,
+                                cache_read_tokens=_prefix_read,
                                 current_forwarded_messages=optimized_messages,
                             ),
                         )
@@ -6438,8 +6502,8 @@ class OpenAIHandlerMixin:
                     )
 
                 openai_prefix_tracker.update_from_response(
-                    cache_read_tokens=cache_read_tokens,
-                    cache_write_tokens=cache_write_tokens,
+                    cache_read_tokens=_prefix_read,
+                    cache_write_tokens=_hook_usage.prefix_cache_write(),
                     messages=optimized_messages,
                     original_messages=original_client_messages,
                 )
@@ -6459,14 +6523,12 @@ class OpenAIHandlerMixin:
                 # record_tokens); recording here too double-counted spend + budget.
 
                 # Cache the same bytes the client receives, excluding unresolved retrievals.
-                _reply_body = (
-                    json.dumps(_ccr_final_json).encode()
-                    if _ccr_final_json is not None
-                    else response.content
+                _ccr_unresolved = (
+                    self.ccr_response_handler is not None
+                    and isinstance(resp_json, dict)
+                    and has_ccr_tool_calls(resp_json, "openai")
                 )
-                _ccr_unresolved = isinstance(resp_json, dict) and has_ccr_tool_calls(
-                    resp_json, "openai"
-                )
+                _reply_status = _hook_usage.reply_status(response.status_code, _ccr_unresolved)
 
                 # Cache response under the SAME key it was looked up by:
                 # cache_lookup_messages is the raw pre-mutation snapshot, not
@@ -6486,7 +6548,7 @@ class OpenAIHandlerMixin:
                     await self.cache.set(
                         cache_lookup_messages,
                         model,
-                        _reply_body,
+                        response.content,
                         dict(response.headers),
                         tokens_saved,
                         partition=cache_partition,
@@ -6520,11 +6582,12 @@ class OpenAIHandlerMixin:
                         request_id=request_id,
                         provider=openai_chat_outcome_provider,
                         model=model,
-                        status_code=response.status_code,
+                        status_code=_reply_status,
                         original_tokens=original_tokens,
                         # Same-tokenizer pair; provider count carried separately.
                         optimized_tokens=optimized_tokens,
                         provider_input_tokens=total_input_tokens,
+                        input_tokens_estimated=_hook_usage.first_call.input_estimated,
                         billed_calls=_hook_usage.billed_calls(),
                         output_tokens=output_tokens,
                         thinking_tokens=_thinking.tokens,
@@ -6573,7 +6636,7 @@ class OpenAIHandlerMixin:
                 if _ccr_unresolved:
                     return _unresolved_ccr_reply(
                         OPENAI_ERROR_FORMAT,
-                        continuation_status or 502,
+                        _reply_status,
                         stream=buffered_chat_ccr,
                     )
 
@@ -6610,7 +6673,7 @@ class OpenAIHandlerMixin:
                     )
 
                 return Response(
-                    content=_reply_body,
+                    content=response.content,
                     status_code=response.status_code,
                     headers=response_headers,
                 )
@@ -7726,7 +7789,11 @@ class OpenAIHandlerMixin:
 
                     # Tokens the hook's own re-drives cost. Stays at zero unless a
                     # hook actually calls the model again.
-                    _resp_hook_usage = TurnHookUsage()
+                    _resp_hook_usage = TurnHookUsage(
+                        lambda payload: _openai_responses_payload_input_tokens(
+                            payload, self.openai_provider
+                        )
+                    )
                     _resp_hook_final = None
 
                     if _resp_registered_hooks() and response.status_code == 200:
@@ -7738,7 +7805,9 @@ class OpenAIHandlerMixin:
                             # The Responses API names the turn's items `input`;
                             # fall back to `messages` so an OpenAI-compatible
                             # upstream that accepts either still round-trips.
-                            _resp_hook_usage.record(_resp_hook_json, **RESPONSES_USAGE_KEYS)
+                            _resp_hook_usage.record(
+                                _resp_hook_json, **RESPONSES_USAGE_KEYS, body=body
+                            )
                             _resp_key = "input" if body.get("input") is not None else "messages"
                             _resp_hook_ctx = _RespTurnContext(
                                 provider="openai",
@@ -7768,18 +7837,13 @@ class OpenAIHandlerMixin:
                                 return payload
 
                             _resp_hook_final = await _run_resp_hooks(
-                                _resp_hook_ctx, _resp_hook_json, _resp_hook_call_model
+                                _resp_hook_ctx,
+                                _resp_hook_json,
+                                _resp_hook_call_model,
+                                on_replacement=_resp_hook_usage.remember_rewrite,
                             )
-                            if _resp_hook_final is not _resp_hook_json:
-                                response = httpx.Response(
-                                    status_code=200,
-                                    headers={
-                                        k: v
-                                        for k, v in response.headers.items()
-                                        if k.lower() not in ("content-encoding", "content-length")
-                                    },
-                                    content=json.dumps(_resp_hook_final).encode(),
-                                )
+                            if _resp_hook_final != response.json():
+                                response = _replace_json_reply(response, _resp_hook_final)
 
                     # Some OpenAI-compatible upstreams answer a ``stream: false``
                     # request with a valid 200 SSE body carrying Responses API
@@ -7827,7 +7891,12 @@ class OpenAIHandlerMixin:
                     except ValueError:
                         resp_json = None
                     if not _resp_hook_usage.has_calls:
-                        _resp_hook_usage.record(resp_json, **RESPONSES_USAGE_KEYS)
+                        _resp_hook_usage.record(
+                            resp_json,
+                            **RESPONSES_USAGE_KEYS,
+                            body=body,
+                            successful=200 <= response.status_code < 300,
+                        )
 
                     # CCR Response Handling: intercept headroom_retrieve tool
                     # calls server-side so a Responses API function_call the
@@ -7906,18 +7975,7 @@ class OpenAIHandlerMixin:
                                 provider="openai_responses",
                             )
                             resp_json = final_resp_json
-                            # Remove encoding headers since content is now
-                            # uncompressed JSON we synthesized.
-                            ccr_response_headers = {
-                                k: v
-                                for k, v in response.headers.items()
-                                if k.lower() not in ("content-encoding", "content-length")
-                            }
-                            response = httpx.Response(
-                                status_code=200,
-                                content=json.dumps(final_resp_json).encode(),
-                                headers=ccr_response_headers,
-                            )
+                            response = _replace_json_reply(response, final_resp_json)
                             logger.info(
                                 f"[{request_id}] CCR: Retrieval handled successfully (responses)"
                             )
@@ -8011,10 +8069,7 @@ class OpenAIHandlerMixin:
                     _resp_hook_usage.settle(resp_json)
                     _final_call = _resp_hook_usage.final_call
                     _thinking = extract_from_usage(_resp_hook_usage.usage)
-                    total_input_tokens = usage_int(
-                        _resp_hook_usage.usage.get("input_tokens"),
-                        0 if _resp_hook_usage.extra_calls else original_tokens,
-                    )
+                    total_input_tokens = _final_call.input_tokens
                     output_tokens = _final_call.output_tokens
                     cache_read_tokens = _final_call.cache_read_tokens
                     _final_reported_write = (
@@ -8076,6 +8131,14 @@ class OpenAIHandlerMixin:
                     from headroom.proxy.helpers import compute_turn_id
 
                     # A next turn naming this response keeps this arm.
+                    _ccr_unresolved = (
+                        _ccr_response_handler is not None
+                        and isinstance(resp_json, dict)
+                        and has_ccr_tool_calls(resp_json, "openai_responses")
+                    )
+                    _reply_status = _resp_hook_usage.reply_status(
+                        response.status_code, _ccr_unresolved
+                    )
                     if isinstance(resp_json, dict):
                         remember_response_arm_key(resp_json.get("id"), _output_arm_key)
                     await self._record_request_outcome(
@@ -8083,10 +8146,11 @@ class OpenAIHandlerMixin:
                             request_id=request_id,
                             provider="openai",
                             model=model,
-                            status_code=response.status_code,
+                            status_code=_reply_status,
                             original_tokens=effective_original_tokens,
                             optimized_tokens=effective_optimized_tokens,
                             provider_input_tokens=total_input_tokens,
+                            input_tokens_estimated=_resp_hook_usage.first_call.input_estimated,
                             billed_calls=_resp_hook_usage.billed_calls(),
                             output_tokens=output_tokens,
                             thinking_tokens=_thinking.tokens,
@@ -8136,11 +8200,9 @@ class OpenAIHandlerMixin:
                     # Remove compression headers
                     response_headers = _sanitize_forwarded_response_headers(response.headers)
 
-                    if isinstance(resp_json, dict) and has_ccr_tool_calls(
-                        resp_json, "openai_responses"
-                    ):
+                    if _ccr_unresolved:
                         return _unresolved_ccr_reply(
-                            OPENAI_RESPONSES_ERROR_FORMAT, stream=buffered_stream_ccr
+                            OPENAI_RESPONSES_ERROR_FORMAT, _reply_status, stream=buffered_stream_ccr
                         )
 
                     if buffered_stream_ccr and response.status_code == 200 and resp_json:

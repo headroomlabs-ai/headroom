@@ -461,7 +461,11 @@ def run_request_hooks(
 
 
 async def run_response_hooks(
-    ctx: TurnContext, response: dict[str, Any], call_model: CallModel
+    ctx: TurnContext,
+    response: dict[str, Any],
+    call_model: CallModel,
+    *,
+    on_replacement: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run every hook's ``on_response``, chaining any replacements.
 
@@ -469,6 +473,13 @@ async def run_response_hooks(
     (returns ``response`` unchanged); a failing hook is logged and skipped.
     """
     current = response
+    latest: dict[str, Any] | None = None
+
+    async def track_call(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal latest
+        latest = await call_model(messages)
+        return latest
+
     for hook in registered_turn_hooks():
         fn = getattr(hook, "on_response", None)
         if fn is None:
@@ -477,7 +488,8 @@ async def run_response_hooks(
         ctx.messages, ctx.tools, ctx.system = deepcopy((messages, tools, system))
         original, tags, provider_headers = deepcopy((current, ctx.tags, ctx.provider_headers))
         try:
-            replacement = await fn(ctx, current, call_model)
+            latest = None
+            replacement = await fn(ctx, current, track_call if on_replacement else call_model)
         except Exception:
             ctx.messages, ctx.tools, ctx.system = messages, tools, system
             ctx.tags.clear()
@@ -489,6 +501,8 @@ async def run_response_hooks(
             log.exception("turn hook %r on_response failed", getattr(hook, "name", hook))
             continue
         if replacement is not None:
+            if on_replacement is not None:
+                on_replacement(replacement, latest if latest is not None else current)
             current = replacement
     return current
 

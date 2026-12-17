@@ -59,6 +59,7 @@ class BilledCallUsage(NamedTuple):
     # True when this call's write count was derived from its uncached input
     # rather than reported by the provider, so it carries no write premium.
     cache_write_inferred: bool = False
+    input_estimated: bool = False
 
     @property
     def billed_tokens(self) -> int:
@@ -126,6 +127,7 @@ class RequestOutcome:
     # no provider count (or whose optimized_tokens is already provider-scaled)
     # leaves it 0 and billing falls back to optimized_tokens, exactly as before.
     provider_input_tokens: int = 0
+    input_tokens_estimated: bool = False
     # Per-call breakdown when one client request billed several upstream
     # calls (hook/CCR re-drives), in call order. Empty for the single-call
     # norm, where the aggregate fields already describe the only call.
@@ -761,7 +763,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Deliberately NOT used for any delta: differencing this against
     # ``original_tokens`` mixes tokenizer scales. See the field docs.
     billed_input_tokens = outcome.provider_input_tokens or outcome.optimized_tokens
-    input_provider_reported = outcome.provider_input_tokens > 0
+    input_estimated = outcome.input_tokens_estimated or any(
+        call.input_estimated for call in outcome.billed_calls
+    )
+    input_provider_reported = outcome.provider_input_tokens > 0 and not input_estimated
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
@@ -828,6 +833,11 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             # metrics.record_request; spend stays on the billed count above.
             local_tokens=outcome.optimized_tokens,
             billed_calls=outcome.billed_calls,
+            **(
+                {"input_estimated": True}
+                if outcome.input_tokens_estimated and not outcome.billed_calls
+                else {}
+            ),
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is

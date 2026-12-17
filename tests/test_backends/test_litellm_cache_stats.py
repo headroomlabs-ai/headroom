@@ -245,3 +245,37 @@ async def test_none_core_counts_coerced_to_zero() -> None:
         isinstance(body_usage[k], int)
         for k in ("prompt_tokens", "completion_tokens", "total_tokens")
     )
+
+
+def test_native_cache_creation_lifetimes_survive_buffered_and_streaming_usage():
+    import json
+
+    from litellm.types.utils import Usage
+
+    from headroom.backends.litellm import _openai_usage_from_completion
+    from headroom.proxy.handlers.streaming import StreamingMixin
+
+    usage = Usage(
+        prompt_tokens=100,
+        completion_tokens=5,
+        total_tokens=105,
+        cache_creation_input_tokens=70,
+        prompt_tokens_details={
+            "cache_creation_tokens": 70,
+            "cache_creation_token_details": {
+                "ephemeral_5m_input_tokens": 10,
+                "ephemeral_1h_input_tokens": 60,
+            },
+        },
+    )
+    buffered = _openai_usage_from_completion(usage)
+    assert buffered["cache_creation_input_tokens"] == 70
+    assert buffered["cache_creation_ephemeral_5m_input_tokens"] == 10
+    assert buffered["cache_creation_ephemeral_1h_input_tokens"] == 60
+
+    data = json.dumps({"choices": [], "usage": usage.model_dump()})
+    streamed = StreamingMixin._parse_sse_usage_from_buffer(
+        None, {"sse_buffer": bytearray(f"data: {data}\n\n".encode())}, "openai"
+    )
+    assert streamed["cache_creation_input_tokens"] == 70
+    assert streamed["cache_creation_ephemeral_1h_input_tokens"] == 60

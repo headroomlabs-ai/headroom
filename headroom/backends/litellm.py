@@ -716,7 +716,9 @@ def _openai_usage_from_completion(usage: Any) -> dict[str, Any]:
     if write is not None or nested_write is not None:
         result["cache_creation_input_tokens"] = max(int(write or 0), int(nested_write or 0))
 
-    creation = getattr(usage, "cache_creation", None)
+    creation = getattr(usage, "cache_creation", None) or getattr(
+        details, "cache_creation_token_details", None
+    )
     ttl = {}
     for ttl_name in ("5m", "1h"):
         key = f"cache_creation_ephemeral_{ttl_name}_input_tokens"

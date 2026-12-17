@@ -364,3 +364,33 @@ def test_ledger_prices_the_first_calls_avoided_input_and_output_premium(tier_mod
         path=path,
     )
     assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(0.6345)
+
+
+@pytest.mark.parametrize(
+    ("local", "calls", "expected"),
+    [
+        (195_000, (), 0.6345),
+        (195_000, (0, 195_000), 0.021),
+        (210_000, (100_000, 110_000), 0.042),
+    ],
+)
+def test_ledger_tier_matches_tracker_with_missing_usage_or_local_tier(
+    tier_model, tmp_path, local, calls, expected
+):
+    from headroom.savings_ledger import aggregate_savings, record_savings_event
+
+    path = tmp_path / "ledger.jsonl"
+    record_savings_event(
+        tokens_before=local + 7000,
+        tokens_after=local,
+        model=tier_model,
+        source="proxy",
+        provider="anthropic",
+        uncached_input_tokens=sum(calls),
+        largest_call_tokens=max(calls, default=0),
+        first_call_tokens=calls[0] if calls else 0,
+        first_call_mix={"un": calls[0]} if calls else None,
+        first_call_output_tokens=0 if calls else 1000,
+        path=path,
+    )
+    assert aggregate_savings(path=path).lifetime["cost_effective_usd"] == pytest.approx(expected)

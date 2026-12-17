@@ -704,14 +704,16 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("status", [200, 503])
-def test_responses_bills_hook_and_ccr_continuations(stream, status):
+@pytest.mark.parametrize("status", [200, 429, 503])
+@pytest.mark.parametrize("duplicate_id", [False, True])
+def test_responses_bills_hook_and_ccr_continuations(stream, status, duplicate_id):
     from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
 
     class Hook:
         async def on_response(self, ctx, response, call_model):
             ctx.tools.append({**_RETRIEVE_TOOL, "name": "restored"})
-            return await call_model([{"role": "user", "content": "hook result"}])
+            reply = await call_model([{"role": "user", "content": "hook result"}])
+            return {**reply, "metadata": {"rewritten": True}}
 
     hook = Hook()
     app = _make_app()
@@ -725,6 +727,11 @@ def test_responses_bills_hook_and_ccr_continuations(stream, status):
             payload = {"error": {"message": "private error"}}
         else:
             payload = _final_response(url).json()
+        if len(sent) < 3:
+            if duplicate_id:
+                payload["id"] = "same"
+            else:
+                payload.pop("id", None)
         payload["usage"] = {
             "input_tokens": (100_000, 110_000, 210_000)[len(sent) - 1],
             "output_tokens": len(sent),
@@ -750,13 +757,44 @@ def test_responses_bills_hook_and_ccr_continuations(stream, status):
     finally:
         clear_turn_hooks()
 
-    assert response.status_code == (200 if status == 200 else 502), response.text
+    assert response.status_code == status, response.text
     assert CCR_TOOL_NAME not in response.text
     assert "private error" not in response.text
     assert sent[2]["input"][0]["content"] == "hook result"
     assert sent[2]["tools"][-1]["name"] == "restored"
     capture.assert_awaited_once()
     outcome = capture.await_args.args[0]
+    assert outcome.status_code == status
     assert outcome.provider_input_tokens == 420_000
     assert outcome.output_tokens == 6
     assert [call.billed_tokens for call in outcome.billed_calls] == [100_000, 110_000, 210_000]
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_responses_retrieval_ownership_and_in_place_hook(owned):
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            response["output"] = _final_response("https://example.com").json()["output"]
+
+    app = _make_app(ccr_handle_responses=owned)
+    proxy = app.state.proxy
+    reply = _tool_call_response("https://example.com")
+    proxy._retry_request = AsyncMock(return_value=reply)
+    if owned:
+        register_turn_hook(Hook())
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/responses",
+                json={"model": "gpt-4o", "input": "hi", "tools": [_RETRIEVE_TOOL]},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+    finally:
+        clear_turn_hooks()
+
+    assert response.status_code == 200, response.text
+    expected = _final_response("https://example.com") if owned else reply
+    assert response.json()["output"] == expected.json()["output"]
+    proxy._retry_request.assert_awaited_once()
