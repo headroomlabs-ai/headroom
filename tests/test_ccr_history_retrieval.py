@@ -186,6 +186,42 @@ def test_a_marker_the_history_answers_counts_as_owned_without_the_store() -> Non
     assert kept == [ours]
 
 
+class _NoStore:
+    def exists(self, hash_key: str) -> bool:
+        return False
+
+
+def _ownership_with_failing_history(history: Any) -> list[str]:
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    injector = CCRToolInjector(provider="anthropic", inject_tool=False)
+    injector.scan_for_markers([{"role": "user", "content": "<<ccr:0123456789abcdef01234567>>"}])
+    return injector.verify_ownership(_NoStore(), history=history)
+
+
+def test_a_fips_md5_refusal_reads_as_unavailable_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.ccr.history_index import HistoryIndex
+
+    def refuse_md5(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("[digital envelope routines] unsupported")
+
+    monkeypatch.setattr(hashlib, "md5", refuse_md5)
+
+    assert _ownership_with_failing_history(HistoryIndex(["original tool output"])) == []
+
+
+def test_a_raising_history_index_reads_as_unavailable_history() -> None:
+    from headroom.ccr.history_index import HistoryIndex
+
+    class _BrokenIndex(HistoryIndex):
+        def get(self, hash_key: str) -> str | None:
+            raise RuntimeError("index failed")
+
+    assert _ownership_with_failing_history(_BrokenIndex(["original tool output"])) == []
+
+
 def test_history_finds_joined_text_blocks_and_skips_lone_surrogates() -> None:
     from headroom.ccr.history_index import HistoryIndex
 

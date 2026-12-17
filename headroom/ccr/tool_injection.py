@@ -14,11 +14,14 @@ The LLM can then call the tool or follow instructions to retrieve more data.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from .history_index import HistoryIndex
+
+logger = logging.getLogger(__name__)
 
 # Tool name constant - used for matching tool calls
 CCR_TOOL_NAME = "headroom_retrieve"
@@ -440,10 +443,24 @@ class CCRToolInjector:
                 # for it this turn, the same failure mode as CCR being off.
                 return False
 
+        def _in_history(hash_key: str) -> bool:
+            if history is None:
+                return False
+            try:
+                return history.get(hash_key) is not None
+            except Exception as e:  # noqa: BLE001 - history is a fallback, never a request failure
+                # Indexing hashes the request's text (MD5 is refused on FIPS
+                # builds); a failure reads as unavailable history, so the
+                # marker is judged by the store alone, as without history.
+                logger.warning(
+                    "CCR: history lookup failed for %s (%s); verifying against the store only",
+                    hash_key,
+                    type(e).__name__,
+                )
+                return False
+
         self._detected_hashes = [
-            h
-            for h in self._detected_hashes
-            if _safe_exists(h) or (history is not None and history.get(h) is not None)
+            h for h in self._detected_hashes if _safe_exists(h) or _in_history(h)
         ]
         return self._detected_hashes
 
