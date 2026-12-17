@@ -55,6 +55,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from ..cache.prefix_replay import recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
     DEFAULT_EXCLUDE_TOOLS,
@@ -4096,6 +4097,8 @@ class ContentRouter(Transform):
         anyway, swallow at debug level. Compression already succeeded;
         a buggy observer must not turn a 200 into a 500.
         """
+        if recomputing_earlier_turn():
+            return  # a replay recompute; counted when that turn was live
         _record_beacon_shapes(result.routing_log)
         if self._observer is None:
             return

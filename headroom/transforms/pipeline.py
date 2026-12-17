@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ..cache.prefix_replay import recomputing_earlier_turn
 from ..config import (
     DiffArtifact,
     HeadroomConfig,
@@ -292,7 +293,8 @@ class TransformPipeline:
         Returns:
             Combined TransformResult.
         """
-        record_metrics = kwargs.pop("record_metrics", True)
+        # A replay recompute of an already-sent turn was counted when it was live.
+        record_metrics = kwargs.pop("record_metrics", True) and not recomputing_earlier_turn()
         waste_messages = kwargs.pop("waste_messages", None)
         waste_signal_token_limit = int(
             kwargs.pop("waste_signal_token_limit", MAX_WASTE_SIGNAL_DETECTION_TOKENS)

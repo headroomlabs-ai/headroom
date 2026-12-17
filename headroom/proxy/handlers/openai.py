@@ -93,6 +93,11 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.cache.prefix_replay import (
+    memo_tenant,
+    prefix_replay_enabled,
+    replay_apply,
+)
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
 from headroom.config import ReadLifecycleConfig, is_tool_excluded, unwrap_tool_call_name
@@ -2298,6 +2303,36 @@ def _openai_outcome_provider(
     )
 
 
+def _responses_live_user_items(items: list[Any], output_types: Any, *, per_turn: bool) -> set[int]:
+    """Indexes of the user messages a Responses request leaves uncompressed.
+
+    The newest user message stays intact. In replay mode
+    (``HEADROOM_PREFIX_MODE=replay``) so does the newest one of every earlier
+    turn: it was the newest when that turn went out, so it went out intact,
+    and compressing it now would change bytes the provider cached. A turn ends
+    at any item the model produced: an assistant message, or an item that is
+    neither a message nor a tool output (a function call, reasoning).
+    """
+    live: set[int] = set()
+    newest = -1
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        role = item.get("role")
+        if item_type == "message" and role == "user":
+            newest = idx
+        elif per_turn and (
+            role == "assistant" or item_type not in (None, "message", *output_types)
+        ):
+            if newest >= 0:
+                live.add(newest)
+            newest = -1
+    if newest >= 0:
+        live.add(newest)
+    return live
+
+
 class OpenAIHandlerMixin:
     """Mixin providing OpenAI API handler methods for HeadroomProxy."""
 
@@ -2882,15 +2917,8 @@ class OpenAIHandlerMixin:
         # (item_index, slot_ref, folded_text, original_text). Spliced after the
         # normal candidate compression — no ML, byte/data-lossless only.
         lossless_excluded: list[tuple[int, tuple[str, int | None], str, str]] = []
-        last_user_item_idx = max(
-            (
-                idx
-                for idx, item in enumerate(items)
-                if isinstance(item, dict)
-                and item.get("type") == "message"
-                and item.get("role") == "user"
-            ),
-            default=-1,
+        live_user_item_idxs = _responses_live_user_items(
+            items, self.OPENAI_RESPONSES_OUTPUT_TYPES, per_turn=prefix_replay_enabled()
         )
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -2947,7 +2975,7 @@ class OpenAIHandlerMixin:
                 for text, slot_ref in slots:
                     candidates.append((idx, slot_ref, text))
             elif item_type == "message":
-                if item.get("role") == "user" and idx == last_user_item_idx:
+                if idx in live_user_item_idxs:
                     continue
                 slots = _slot_texts(item)
                 for text, slot_ref in slots:
@@ -2990,7 +3018,7 @@ class OpenAIHandlerMixin:
             metadata: dict[str, str] = {}
             if role == "assistant":
                 metadata["compress_assistant"] = "true"
-            if role == "user" and item_idx != last_user_item_idx and compress_user_units:
+            if role == "user" and item_idx not in live_user_item_idxs and compress_user_units:
                 metadata["compress_user"] = "true"
             min_bytes = (
                 self.OPENAI_RESPONSES_MESSAGE_ROUTER_MIN_BYTES
@@ -4589,7 +4617,43 @@ class OpenAIHandlerMixin:
 
                 compression_policy = resolve_policy(getattr(request.state, "auth_mode", None))
 
-                if is_token_mode(self.config.mode):
+                if prefix_replay_enabled():
+                    # Recompute the frozen prefix from the request instead of
+                    # replaying a stored copy (headroom.cache.prefix_replay).
+                    _replay_kwargs = {
+                        "token_counter": tokenizer,
+                        "model_limit": context_limit,
+                        "prefix_replay_guaranteed": True,
+                        "compression_policy": compression_policy,
+                        "cross_turn_dedup_recoverable": _dedup_pointers_recoverable,
+                        **proxy_pipeline_kwargs(self.config),
+                    }
+                    result = await self._run_compression_in_executor(
+                        lambda: replay_apply(
+                            lambda msgs, frozen: self.openai_pipeline.apply(
+                                messages=msgs,
+                                model=model,
+                                context=extract_user_query(msgs),
+                                frozen_message_count=frozen,
+                                biases=_hook_biases,
+                                protect=_hook_protect,
+                                **_replay_kwargs,
+                            ),
+                            messages,
+                            tenant=memo_tenant(tenant_key, headers),
+                            pipeline="openai",
+                            model=model,
+                            kwargs=_replay_kwargs,
+                            # Hook input is per message; the memo key cannot see it.
+                            use_memo=not (_hook_biases or _hook_protect),
+                        ),
+                        timeout=COMPRESSION_TIMEOUT_SECONDS,
+                    )
+                    optimized_messages = result.messages
+                    transforms_applied = result.transforms_applied
+                    pipeline_timing = result.timing
+                    optimized_tokens = tokenizer.count_messages(optimized_messages)
+                elif is_token_mode(self.config.mode):
                     comp_cache = self._get_compression_cache(openai_session_id)
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
 
@@ -4769,8 +4833,14 @@ class OpenAIHandlerMixin:
         # cached, and reverting to raw originals re-forwards the uncompressed
         # prefix — trading a 90% read discount for a full cache re-write. The
         # nominal "inflation" there is an artifact of comparing the cached
-        # (compressed) forwarding against the raw original count.
-        if optimized_tokens > original_tokens and not _final.replayed:
+        # (compressed) forwarding against the raw original count. Nor in replay
+        # mode: earlier tails are recomputed compressed every turn, so raw
+        # originals would differ from what the provider cached.
+        if (
+            optimized_tokens > original_tokens
+            and not _final.replayed
+            and not prefix_replay_enabled()
+        ):
             logger.warning(
                 f"[{request_id}] Optimization inflated tokens "
                 f"({original_tokens} -> {optimized_tokens}), reverting to original messages"
@@ -12063,7 +12133,10 @@ class OpenAIHandlerMixin:
             # provider cache than local state does.
             comp_cache = None
             session_tracker = None
-            if session_id:
+            _replay = prefix_replay_enabled()
+            if _replay:
+                _replay_tenant = memo_tenant(resolve_tenant_key(request)[0], request.headers)
+            if session_id and not _replay:
                 # Namespaced with a NUL separator so sidecar sessions can
                 # never collide with proxy-path session ids: NUL cannot
                 # appear in an HTTP header value, so no client-supplied
@@ -12248,6 +12321,54 @@ class OpenAIHandlerMixin:
                 finally:
                     comp_cache.session_turn_lock.release()
 
+            def _run_replay_turn():
+                # HEADROOM_PREFIX_MODE=replay: no session memory. Earlier tails
+                # are recomputed from the request (headroom.cache.prefix_replay).
+                # An explicit frozen_message_count is ignored: a frozen message
+                # would go out raw where an earlier turn sent it compressed.
+                kwargs = {k: v for k, v in pipeline_kwargs.items() if k != "frozen_message_count"}
+                kwargs["prefix_replay_guaranteed"] = True
+                result = replay_apply(
+                    lambda msgs, frozen: pipeline.apply(
+                        messages=msgs, model=model, frozen_message_count=frozen, **kwargs
+                    ),
+                    messages,
+                    tenant=_replay_tenant,
+                    pipeline=f"compress:{mode}",
+                    model=model,
+                    kwargs=kwargs,
+                )
+                final = result.messages
+                if _turn is not None:
+                    final = _turn.transform(final)
+                from headroom.tokenizers import get_tokenizer
+
+                tok = get_tokenizer(model_name)
+                _after_counts_hook[0] = True
+                # Same keys as a tracked session: nothing is frozen by count and
+                # nothing is replayed from storage.
+                info = (
+                    {
+                        "id": session_id,
+                        "frozen_message_count": 0,
+                        "cached_prefix_replayed": False,
+                        "prefix_mode": "replay",
+                    }
+                    if session_id
+                    else None
+                )
+                return (
+                    result,
+                    final,
+                    tok.count_messages(messages),
+                    tok.count_messages(final),
+                    info,
+                )
+
+            if _replay:
+                _runner = _run_replay_turn
+            else:
+                _runner = _run_session_turn if session_id else _run_stateless
             # Offload the CPU-bound work to the bounded compression executor
             # (mirrors the request handlers above). Running it inline blocked
             # the single event loop on a large payload, so even GET /health
@@ -12260,7 +12381,7 @@ class OpenAIHandlerMixin:
                 tokens_after,
                 session_info,
             ) = await self._run_compression_in_executor(
-                _run_session_turn if session_id else _run_stateless,
+                _runner,
                 timeout=COMPRESSION_TIMEOUT_SECONDS,
             )
 
@@ -12355,7 +12476,7 @@ class OpenAIHandlerMixin:
             if _turn is not None:
                 _deferred = _turn.commit(
                     _outcome,
-                    session_key=(_session_key if session_id else None),
+                    session_key=(_session_key if comp_cache is not None else None),
                     session_id=session_id,
                 )
             if not _deferred:
@@ -12581,6 +12702,13 @@ class OpenAIHandlerMixin:
             return _invalid(
                 "usage.cache_read_input_tokens and usage.cache_creation_input_tokens "
                 "must be non-negative integers when present."
+            )
+
+        if prefix_replay_enabled():
+            # Replay mode keeps no per-session tracker: the freeze comes from
+            # the request itself, so there is nothing for the relay to feed.
+            return JSONResponse(
+                {"session_id": session_id, "applied": False, "reason": "prefix_replay"}
             )
 
         # Same NUL-separated namespace as handle_compress: unspoofable from

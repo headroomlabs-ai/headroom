@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .prefix_replay import prefix_replay_enabled
+
 logger = logging.getLogger(__name__)
 
 # Provider cache economics for cost comparisons
@@ -1362,8 +1364,7 @@ class PrefixCacheTracker:
         """
         self._last_activity = time.time()
         self._turn_number += 1
-        self._last_original_messages = copy.deepcopy(original_messages or messages)
-        self._last_forwarded_messages = copy.deepcopy(messages)
+        self._remember_messages(original_messages or messages, messages)
 
         # Compute total cached tokens (read + write = what's in cache now)
         total_cached = cache_read_tokens + cache_write_tokens
@@ -1504,8 +1505,19 @@ class PrefixCacheTracker:
         (``update_from_response``), or stay at their conservative local value.
         """
         self._last_activity = time.time()
-        self._last_original_messages = copy.deepcopy(original_messages)
-        self._last_forwarded_messages = copy.deepcopy(returned_messages)
+        self._remember_messages(original_messages, returned_messages)
+
+    def _remember_messages(
+        self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
+    ) -> None:
+        """Keep this turn's messages for next turn's replay, unless replay mode
+        recomputes them (``HEADROOM_PREFIX_MODE=replay``): then no copy is kept."""
+        if prefix_replay_enabled():
+            self._last_original_messages = []
+            self._last_forwarded_messages = []
+            return
+        self._last_original_messages = copy.deepcopy(original)
+        self._last_forwarded_messages = copy.deepcopy(forwarded)
 
     def resolved_cache_ttl_seconds(self) -> int:
         """Effective prompt-cache lifetime for this session's provider."""
@@ -1967,8 +1979,9 @@ class SessionTrackerStore:
         Returns:
             The ``PrefixCacheTracker`` for this conversation's lineage.
         """
-        if not messages or not self._default_config.enabled:
-            # No lineage signal, or freeze disabled: use the session tracker.
+        if not messages or not self._default_config.enabled or prefix_replay_enabled():
+            # No lineage signal, freeze disabled, or replay mode (which keeps
+            # no message snapshots): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing

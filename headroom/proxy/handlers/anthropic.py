@@ -40,6 +40,11 @@ if TYPE_CHECKING:
 import httpx
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.cache.prefix_replay import (
+    memo_tenant,
+    prefix_replay_enabled,
+    replay_apply,
+)
 from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.marker_resolution import resolve_markers_in_response
@@ -2494,7 +2499,48 @@ class AnthropicHandlerMixin:
                     from headroom.transforms.compression_policy import resolve_policy
 
                     compression_policy = resolve_policy(getattr(request.state, "auth_mode", None))
-                    if is_token_mode(self.config.mode):
+                    if prefix_replay_enabled():
+                        # Recompute the frozen prefix from the request instead
+                        # of replaying a stored copy (headroom.cache.prefix_replay).
+                        # Runs inline: a background pass would send a tail one
+                        # way now and another way once it lands.
+                        _replay_kwargs = {
+                            "token_counter": tokenizer,
+                            "model_limit": context_limit,
+                            "prefix_replay_guaranteed": True,
+                            "compression_policy": compression_policy,
+                            "cache_ttl_seconds": _cc_ttl,
+                            **proxy_pipeline_kwargs(self.config),
+                        }
+                        async with stage_timer.measure("compression_first_stage"):
+                            result = await self._run_compression_in_executor(
+                                lambda: replay_apply(
+                                    lambda msgs, frozen: self.anthropic_pipeline.apply(
+                                        messages=msgs,
+                                        model=model,
+                                        context=extract_user_query(msgs),
+                                        frozen_message_count=frozen,
+                                        biases=biases,
+                                        protect=protect,
+                                        request_id=request_id,
+                                        **_replay_kwargs,
+                                    ),
+                                    messages,
+                                    tenant=memo_tenant(tenant_key, headers),
+                                    pipeline="anthropic",
+                                    model=model,
+                                    kwargs=_replay_kwargs,
+                                    # Hook input is per message; the memo key
+                                    # cannot see it.
+                                    use_memo=not (biases or protect),
+                                ),
+                                timeout=COMPRESSION_TIMEOUT_SECONDS,
+                            )
+                        optimized_messages = result.messages
+                        transforms_applied = result.transforms_applied
+                        pipeline_timing = result.timing
+                        optimized_tokens = tokenizer.count_messages(optimized_messages)
+                    elif is_token_mode(self.config.mode):
                         comp_cache = self._get_compression_cache(session_id)
                         from headroom.cache.prefix_tracker import (
                             seed_restored_compression_cache,
@@ -2932,7 +2978,7 @@ class AnthropicHandlerMixin:
             # replays, which is far cheaper than the whole-prefix cache re-write
             # it prevents, so it stays on even under backpressure.
             if _decision.should_compress:
-                if _cold_recompact_active:
+                if _cold_recompact_active or prefix_replay_enabled():
                     _overlay_replayed = False
                 else:
                     _final = finalize_turn(
@@ -2992,10 +3038,13 @@ class AnthropicHandlerMixin:
             # far more expensive than the small tail inflation this guard exists
             # to avoid. The nominal "inflation" is also an artifact of comparing
             # the cached (compressed) forwarding against the raw original count.
+            # Replay mode is exempt for the same reason: every turn recomputes the
+            # earlier tails compressed, and raw originals would bust them.
             if (
                 optimized_tokens > original_tokens
                 and not is_cache_mode(self.config.mode)
                 and not _overlay_replayed
+                and not prefix_replay_enabled()
             ):
                 logger.warning(
                     f"[{request_id}] Optimization inflated tokens "
@@ -3059,7 +3108,8 @@ class AnthropicHandlerMixin:
             # state (matured markers) rides on the prefix tracker — same
             # affinity and TTL cleanup as the freeze state. Advisory:
             # must never fail the request.
-            if self.config.read_maturation and not _bypass:
+            # Not in replay mode: maturation decides from session state.
+            if self.config.read_maturation and not _bypass and not prefix_replay_enabled():
                 try:
                     from headroom.config import ReadMaturationConfig
                     from headroom.transforms.read_maturation import ReadMaturationManager
