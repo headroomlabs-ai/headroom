@@ -144,12 +144,22 @@ async def test_litellm_callback(gateway, caplog):
         assert first_match
         owner = {**AUTH, "x-headroom-user-id": "auth0|alice"}
         assert (await client.get(first_match[1], headers=owner)).content == output().encode()
+        # Second pass: the client replays its history, raw tool output included,
+        # so the sidecar compresses and publishes it again. It must yield the
+        # same hint, and the URL must still restore every byte.
+        compressed_passes = sum("Headroom Sidecar" in r.message for r in caplog.records)
+        replay = {**data, "messages": [{**data["messages"][0], "content": output()}]}
+        replay["messages"].append(data["messages"][1])
         await callback.async_pre_call_hook(
             user_api_key_dict=SimpleNamespace(user_id="auth0|alice"),
-            data=data,
+            data=replay,
             call_type="acompletion",
         )
-        assert data["messages"][0]["content"] == first_text
+        assert sum("Headroom Sidecar" in r.message for r in caplog.records) == (
+            compressed_passes + 1
+        ), "the second pass did not compress"
+        assert replay["messages"][0]["content"] == first_text
+        assert (await client.get(first_match[1], headers=owner)).content == output().encode()
         log = next(record for record in caplog.records if "Headroom Sidecar" in record.message)
         _, before, after, saved, percent, _ = log.args
         assert saved == before - after
