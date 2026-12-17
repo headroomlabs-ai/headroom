@@ -60,9 +60,9 @@ class InMemoryBackend:
         with self._lock:
             old = self._store.get(hash_key)
             if old is not None:
-                self._content_bytes -= _entry_bytes(old)
+                self._content_bytes -= entry_bytes(old)
             self._store[hash_key] = entry
-            self._content_bytes += _entry_bytes(entry)
+            self._content_bytes += entry_bytes(entry)
 
     def delete(self, hash_key: str) -> bool:
         """Delete an entry by hash key.
@@ -77,7 +77,7 @@ class InMemoryBackend:
             entry = self._store.pop(hash_key, None)
             if entry is None:
                 return False
-            self._content_bytes -= _entry_bytes(entry)
+            self._content_bytes -= entry_bytes(entry)
             return True
 
     def exists(self, hash_key: str) -> bool:
@@ -152,5 +152,5 @@ class InMemoryBackend:
             }
 
 
-def _entry_bytes(entry: CompressionEntry) -> int:
+def entry_bytes(entry: CompressionEntry) -> int:
     return len(entry.original_content) + len(entry.compressed_content)

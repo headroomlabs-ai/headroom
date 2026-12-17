@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..exceptions import StorageError
 from ..log_safety import describe_exception, safe_id
+from .backends.memory import entry_bytes
 from .memory_budget import budget_bytes
 
 if TYPE_CHECKING:
@@ -470,14 +471,19 @@ class CompressionStore:
             # turn a marker is re-encountered, so duplicate stores are common.
             existing = self._backend.get(hash_key)
             size = len(original) + len(compressed)
+            if (
+                existing is not None
+                and size > entry_bytes(existing)
+                and self._over_bytes(size, replacing=hash_key)
+            ):
+                # A longer re-store needs byte room, not a new slot. The expiry
+                # sweep may delete the old entry, so look it up again.
+                self._evict_if_needed(size, replacing=hash_key)
+                existing = self._backend.get(hash_key)
             if existing is None:
                 if not self._backend_expires_entries:
                     self._evict_if_needed(size)
             else:
-                growth = size - len(existing.original_content) - len(existing.compressed_content)
-                if growth > 0 and self._over_bytes(growth):
-                    # A longer re-store needs byte room, not a new slot.
-                    self._evict_if_needed(growth, replacing=hash_key)
                 # Hash already present. Different content means a true (extremely
                 # rare with SHA256[:24]) collision; same content is a duplicate
                 # re-store. Either way we overwrite in place.
@@ -952,30 +958,36 @@ class CompressionStore:
                 except Exception:
                     pass
 
-    def _over_capacity(self, incoming_bytes: int, need_slot: bool = True) -> bool:
-        """No room for ``incoming_bytes`` more (and, with ``need_slot``, one more entry)."""
+    def _over_capacity(self, incoming_bytes: int, replacing: str | None = None) -> bool:
+        """No room for an entry of ``incoming_bytes`` (stored under ``replacing``, if live)."""
+        need_slot = replacing is None or not self._backend.exists(replacing)
         return (need_slot and self._backend.count() >= self._max_entries) or self._over_bytes(
-            incoming_bytes
+            incoming_bytes, replacing
         )
 
-    def _over_bytes(self, incoming_bytes: int) -> bool:
-        """An in-process backend would pass its byte budget with ``incoming_bytes`` more.
+    def _over_bytes(self, incoming_bytes: int, replacing: str | None = None) -> bool:
+        """An in-process backend would pass its byte budget with an entry of ``incoming_bytes``.
 
-        An entry larger than the whole budget is stored without evicting the
-        rest: emptying the store for it would 404 every live marker.
+        The live entry under ``replacing`` is about to be overwritten, so its
+        bytes do not count. An entry larger than the whole budget is stored
+        without evicting the rest: emptying the store for it would 404 every
+        live marker.
         """
-        return (
-            self._content_bytes is not None
-            and 0 < self._max_bytes
-            and incoming_bytes <= self._max_bytes
-            and self._content_bytes() + incoming_bytes > self._max_bytes
-        )
+        if (
+            self._content_bytes is None
+            or not 0 < self._max_bytes
+            or incoming_bytes > self._max_bytes
+        ):
+            return False
+        old = self._backend.get(replacing) if replacing is not None else None
+        held: int = self._content_bytes() - (entry_bytes(old) if old is not None else 0)
+        return held + incoming_bytes > self._max_bytes
 
     def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> None:
         """Evict expired, then oversized, then oldest live entries until there is room.
 
-        ``replacing`` is a key being re-stored larger: it needs byte room
-        only, and is never evicted to make it.
+        ``replacing`` is a key being re-stored larger: while it is live it
+        needs byte room only, and it is never evicted to make it.
 
         MEDIUM FIX #16: Use heap for O(log n) eviction instead of O(n) scan.
         CRITICAL FIX: Track and clean stale heap entries to prevent memory leak.
@@ -985,9 +997,9 @@ class CompressionStore:
 
         backend_count = self._backend.count()
         indexed_count = max(0, len(self._eviction_heap) - self._stale_heap_entries)
-        need_slot = replacing is None
+        need_slot = replacing is None or not self._backend.exists(replacing)
         at_capacity = (need_slot and backend_count >= self._max_entries) or self._over_bytes(
-            incoming_bytes
+            incoming_bytes, replacing
         )
         if at_capacity:
             backend_revision = self._read_backend_revision()
@@ -1011,8 +1023,10 @@ class CompressionStore:
 
             entry = self._backend.get(hash_key)
             if entry is None and at_capacity:
+                # Retry once: a backend may miss transiently. Stop only while
+                # it still reports the key; a key evicted for room is gone.
                 entry = self._backend.get(hash_key)
-                if entry is None:
+                if entry is None and self._backend.exists(hash_key):
                     return
             heapq.heappop(self._expiration_heap)
             if (
@@ -1028,7 +1042,7 @@ class CompressionStore:
                 # Backend-side TTL purges leave the matching eviction tuple stale.
                 self._stale_heap_entries += 1
 
-            if not at_capacity or not self._over_capacity(incoming_bytes, need_slot):
+            if not at_capacity or not self._over_capacity(incoming_bytes, replacing):
                 return
 
         if not at_capacity:
@@ -1036,7 +1050,7 @@ class CompressionStore:
 
         evicted = 0
         for hash_key in list(self._oversized):
-            if not self._over_capacity(incoming_bytes, need_slot):
+            if not self._over_capacity(incoming_bytes, replacing):
                 break
             self._oversized.discard(hash_key)
             if hash_key != replacing and self._backend.delete(hash_key):
@@ -1045,7 +1059,7 @@ class CompressionStore:
 
         # If still at capacity, remove oldest entries using heap
         skipped: list[tuple[float, str]] = []
-        while self._over_capacity(incoming_bytes, need_slot) and self._eviction_heap:
+        while self._over_capacity(incoming_bytes, replacing) and self._eviction_heap:
             # Pop oldest from heap (O(log n))
             created_at, hash_key = heapq.heappop(self._eviction_heap)
             if hash_key == replacing:

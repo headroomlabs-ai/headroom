@@ -75,6 +75,45 @@ def test_ccr_larger_restore_of_a_hash_makes_byte_room():
     assert store.exists(grown) and not store.exists(older)
 
 
+def _assert_bytes_match_live_entries(store: cs.CompressionStore) -> None:
+    backend = store._backend
+    live = sum(len(e.original_content) + len(e.compressed_content) for _, e in backend.items())
+    assert backend.content_bytes() == live
+
+
+def test_ccr_byte_eviction_skips_expiry_records_of_evicted_keys(monkeypatch):
+    clock = iter([100, 102, 104, 106, 111, 111.5])
+    store = cs.CompressionStore(max_entries=1000, max_bytes=100, default_ttl=10)
+    for i in range(6):
+        now = next(clock)
+        monkeypatch.setattr(cs.time, "time", lambda now=now: now)
+        store.store(f"{i}" + "o" * 28, "c")  # 30 bytes each
+        assert store._backend.content_bytes() <= 100
+        _assert_bytes_match_live_entries(store)
+
+
+def test_ccr_oversized_replacement_keeps_other_entries():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+    first = store.store("aaaaaa", "c")
+    other = store.store("b", "c")
+    store.store("aaaaaa", "ccccc", explicit_hash=first)  # 11 bytes: over the budget alone
+    assert store.retrieve(first) is not None and store.retrieve(other) is not None
+    _assert_bytes_match_live_entries(store)
+
+
+def test_ccr_replacement_whose_old_entry_expires_counts_its_full_size(monkeypatch):
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10, default_ttl=10)
+    monkeypatch.setattr(cs.time, "time", lambda: 100)
+    replaced = store.store("aaaaaa", "c")
+    monkeypatch.setattr(cs.time, "time", lambda: 102)
+    other = store.store("b", "c")
+    monkeypatch.setattr(cs.time, "time", lambda: 111)
+    store.store("aaaaaa", "ccc", explicit_hash=replaced)  # old entry expired at 110
+    assert store._backend.content_bytes() <= 10
+    _assert_bytes_match_live_entries(store)
+    assert store.exists(replaced) and not store.exists(other)
+
+
 def _pending(turn_id: str, size: int) -> PendingTurn:
     return PendingTurn(
         turn_id=turn_id,
