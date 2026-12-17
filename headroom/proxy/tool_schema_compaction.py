@@ -43,10 +43,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # Keys that are JSON Schema annotations, not constraints.
-# Removing them does not change the set of valid inputs.
+# Removing them does not change the set of valid inputs. ``$id`` is not one:
+# a ``$ref`` can point to it.
 TOOL_SCHEMA_DROP_KEYS: frozenset[str] = frozenset(
     {
-        "$id",
         "$schema",
         "$comment",
         "deprecated",
@@ -74,6 +74,9 @@ TOOL_SCHEMA_NAME_CONTAINERS: frozenset[str] = frozenset(
         "dependentSchemas",
     }
 )
+
+# Keywords whose value is literal data, not a schema, so it must not be rewritten.
+_TOOL_SCHEMA_LITERAL_KEYS: frozenset[str] = frozenset({"const", "default", "enum"})
 
 # Parameter names that are self-explanatory.  When ``description``
 # matches the name (case-insensitive prefix), it can be stripped.
@@ -229,6 +232,7 @@ def compact_tool_schema_value(
       *names* inside a name-container keyword (``TOOL_SCHEMA_NAME_CONTAINERS``,
       e.g. ``properties`` or ``$defs``). A field literally named ``"title"`` or
       a ``$defs`` subschema named ``"title"`` must survive.
+    - Copies literal values (``const``, ``default``, ``enum``) unchanged.
     - Normalises ``description`` strings by collapsing whitespace.
     """
     if isinstance(value, list):
@@ -245,6 +249,11 @@ def compact_tool_schema_value(
         # "title" is a reusable subschema referenced by `$ref`, not an
         # annotation. Only drop these keys when they are schema annotations.
         if not in_name_container and key in TOOL_SCHEMA_DROP_KEYS:
+            continue
+
+        if not in_name_container and key in _TOOL_SCHEMA_LITERAL_KEYS:
+            # deepcopy: the result is cached and must not share objects with the request
+            compacted[key] = copy.deepcopy(child)
             continue
 
         if key == "description" and isinstance(child, str):

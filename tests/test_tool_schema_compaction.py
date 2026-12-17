@@ -91,6 +91,24 @@ class TestCompactToolSchemaValue:
         result = compact_tool_schema_value(schema)
         assert result == {"properties": {"definitions": {"type": "string"}}}
 
+    def test_preserves_id_that_a_ref_points_to(self) -> None:
+        schema = {
+            "properties": {"x": {"$ref": "urn:foo"}},
+            "$defs": {"Foo": {"$id": "urn:foo", "type": "string"}},
+        }
+        assert compact_tool_schema_value(schema) == schema
+
+    def test_preserves_literal_values(self) -> None:
+        """Objects under enum/const/default are data the caller must match exactly."""
+        literal = {"title": "Draft", "description": "two  spaces"}
+        schema = {"enum": [literal], "const": literal, "default": literal}
+        assert compact_tool_schema_value(schema) == schema
+
+    def test_compacts_field_named_like_literal_keyword(self) -> None:
+        schema = {"properties": {"default": {"type": "string", "title": "Default"}}}
+        result = compact_tool_schema_value(schema)
+        assert result == {"properties": {"default": {"type": "string"}}}
+
     def test_normalises_description_whitespace(self) -> None:
         schema = {
             "name": "my_tool",
