@@ -2071,7 +2071,11 @@ def _openai_responses_to_sse(response: dict[str, Any]) -> list[bytes]:
 
         _emit("response.output_item.done", {"output_index": out_idx, "item": item})
 
-    _emit("response.completed", {"response": response})
+    terminal = {
+        "incomplete": "response.incomplete",
+        "failed": "response.failed",
+    }.get(str(response.get("status")), "response.completed")
+    _emit(terminal, {"response": response})
     events.append(b"data: [DONE]\n\n")
     return events
 
@@ -2353,6 +2357,16 @@ def _usage_cache_writes(usage: dict[str, Any], details: Any) -> tuple[int | None
     if total is None and write_5m is None and write_1h is None:
         return None, None
     return max(total or 0, (write_5m or 0) + (write_1h or 0)), write_1h
+
+
+def _client_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+    usage = body.get("usage")
+    if (
+        isinstance(usage, dict)
+        and not {"prompt_tokens", "completion_tokens", "total_tokens"} <= usage.keys()
+    ):
+        return {**body, "usage": None}
+    return body
 
 
 def _hook_reported_write(final_write: int | None, hook_usage: Any) -> int | None:
@@ -6103,7 +6117,7 @@ class OpenAIHandlerMixin:
                         return _unresolved_ccr_reply(OPENAI_ERROR_FORMAT, _reply_status)
                     return JSONResponse(
                         status_code=backend_response.status_code,
-                        content=backend_response.body,
+                        content=_client_chat_body(backend_response.body),
                     )
             except Exception as e:
                 logger.error(f"[{request_id}] Backend error: {e}")
