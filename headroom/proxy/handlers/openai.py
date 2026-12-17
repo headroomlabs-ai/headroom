@@ -12487,8 +12487,10 @@ class OpenAIHandlerMixin:
                             self.session_tracker_store, _session_key, session_tracker
                         )
                         if newer is not None:
-                            # The key is present (get_or_create above).
-                            self.session_tracker_store.install(_session_key, newer)
+                            # This turn runs on (and publishes) the newer copy;
+                            # it replaces the local one only while that is still
+                            # there, so an eviction meanwhile stands.
+                            self.session_tracker_store.replace(_session_key, session_tracker, newer)
                             session_tracker = newer
                             # The last turn ran on another replica: the idle gap
                             # is since then, not since this replica's fetch.

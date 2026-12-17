@@ -16,7 +16,9 @@ record that is simply gone (it expired before anyone took it, as when the
 owner's sweep runs late) from its local copy, but only while a marker would
 still be there (:func:`claim_window_open`); past that it cannot tell the two
 apart and drops the turn with a WARNING rather than risk booking it twice. A Redis error is a miss (:class:`~headroom.cache.redis_client.Guard`):
-the owner then books from its local copy, as without the store.
+when the owner's take fails it deletes the record instead, keeping another
+replica's marker; when Redis answers neither, the owner books nothing until it
+can tell whether another replica took the turn.
 
 A turn booked on expiry (without usage) leaves a tombstone,
 ``<prefix>:turn:done:{turn_id}``, for :data:`TOMBSTONE_SECONDS`, so a relay that
@@ -56,6 +58,23 @@ _DISCARD = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
 redis.call('DEL', KEYS[1])
 return 1
+"""
+# The tombstone, deleted only when the relay answers the round it waits for
+# (ARGV[1], empty for a relay naming none): {1, v} when deleted, {0, v} when
+# left with its TTL as it was, nil when absent. One step, so a stale round
+# never takes the correction away from the right one, even for a moment.
+_DIG_UP = """
+local v = redis.call('GET', KEYS[1])
+if not v then return nil end
+if ARGV[1] ~= '' then
+  local ok, t = pcall(cjson.decode, v)
+  if ok and type(t) == 'table' and type(t['round']) == 'number'
+      and t['round'] ~= tonumber(ARGV[1]) then
+    return {0, v}
+  end
+end
+redis.call('DEL', KEYS[1])
+return {1, v}
 """
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
@@ -100,6 +119,7 @@ class SharedTurns:
         self._prefix = f"{key_prefix()}:turn:"
         self._take_script = client.register_script(_TAKE)
         self._discard_script = client.register_script(_DISCARD)
+        self._dig_up_script = client.register_script(_DIG_UP)
 
     def put(self, turn_id: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         """Store ``record``; ``False`` when it is not JSON or Redis failed."""
@@ -136,9 +156,19 @@ class SharedTurns:
     def bury(self, turn_id: str, tombstone: dict[str, Any]) -> bool:
         return self._put(f"{self._prefix}done:{turn_id}", tombstone, TOMBSTONE_SECONDS)
 
-    def dig_up(self, turn_id: str) -> Any:
-        """The tombstone, removed (see :meth:`take`)."""
-        return self._take(f"{self._prefix}done:{turn_id}")
+    def dig_up(self, turn_id: str, round_no: int | None) -> tuple[Any, bool]:
+        """``(tombstone, consumed)`` for a relay naming ``round_no``: removed
+        only when it answers the tombstone's round; the record is ``None``
+        when absent or unreadable, :data:`UNAVAILABLE` on a Redis error."""
+        key = f"{self._prefix}done:{turn_id}"
+        arg = "" if round_no is None else str(round_no)
+        found: Any = self._guard.call(
+            "read", lambda: self._dig_up_script(keys=[key], args=[arg]), UNAVAILABLE
+        )
+        if found is None or found is UNAVAILABLE:
+            return found, False
+        consumed, raw = found
+        return self._decode(key, raw), bool(int(consumed))
 
     def _put(self, key: str, record: dict[str, Any], ttl_seconds: float) -> bool:
         try:
@@ -150,10 +180,6 @@ class SharedTurns:
         return bool(
             self._guard.call("write", lambda: self._client.set(key, value, px=ttl_ms), False)
         )
-
-    def _take(self, key: str) -> Any:
-        raw = self._guard.call("read", lambda: self._client.getdel(key), UNAVAILABLE)
-        return self._decode(key, raw)
 
     @staticmethod
     def _decode(key: str, raw: Any) -> Any:

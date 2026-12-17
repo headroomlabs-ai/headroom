@@ -930,3 +930,269 @@ def test_a_discard_after_a_failed_take_keeps_another_replicas_claim(shared_redis
     assert turns.put("r1.ghi", {"outcome": {}}, 10)
     assert turns.discard("r1.ghi") is True
     assert turns.take("r1.ghi") is None
+
+
+# --------------------------------------------------------------------------- #
+# Re-drive turns that expire: each provider call booked once, at its own tier  #
+# --------------------------------------------------------------------------- #
+
+
+def _search_call(usage: dict[str, Any]) -> dict[str, Any]:
+    return openai_tool_call_response(
+        redrive_hook_ext.SEARCH_TOOL_NAME, {"query": "create issue"}, usage, call_id="call_s1"
+    )
+
+
+def _open_redrive_turn(client: Any, model: str = "gpt-4o") -> str:
+    redrive_hook_ext.register()
+    body = {"model": model, "messages": big_tool_history(), "tools": openai_tools()}
+    compress_answer = client.post(
+        "/v1/compress", json={**body, "gateway": {"can_redrive": True, "can_relay_response": True}}
+    ).json()
+    assert "redrive" in compress_answer["obligations"], compress_answer
+    return compress_answer["turn_id"]
+
+
+def _relay_round(client: Any, turn_id: str, round_no: int, response: dict[str, Any]) -> Any:
+    return client.post(
+        "/v1/compress/response",
+        json={
+            "turn_id": turn_id,
+            "round": round_no,
+            "usage": response["usage"],
+            "response": response,
+        },
+    )
+
+
+def test_an_output_only_round_keeps_its_spend_when_the_late_round_arrives(
+    make_headroom_client, monkeypatch
+):
+    """Round 0 reports only its output and re-drives; the turn expires before
+    round 1. Expiry books round 0 (estimated prompt plus 5 output tokens). The
+    late round 1 is another provider call: it adds its own bill and must not
+    replace round 0's entry."""
+    client = make_headroom_client(cost_tracking_enabled=True)
+    clock = FakeClock(monkeypatch, [client])
+    proxy = client.app.state.proxy
+    turn_id = _open_redrive_turn(client)
+    first = _relay_round(client, turn_id, 0, _search_call({"completion_tokens": 5}))
+    assert first.json()["action"] == "redrive", first.text
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    client.portal.call(proxy.gateway_turns.sweep)
+    client.portal.call(_yield_loop)
+    round_0 = proxy.cost_tracker.get_period_cost()
+    assert round_0 > 0
+    final = openai_text_response("done", {"prompt_tokens": 120, "completion_tokens": 7})
+    assert _relay_round(client, turn_id, 1, final).json()["status"] == "late"
+    round_1 = proxy.cost_tracker.estimate_cost(model="gpt-4o", input_tokens=120, output_tokens=7)
+    assert proxy.cost_tracker.get_period_cost() == pytest.approx(round_0 + (round_1 or 0.0))
+
+
+def _two_calls_cross_a_tier(tracker: Any, model: str, prompt: int) -> bool:
+    one = tracker.estimate_cost(model=model, input_tokens=prompt, output_tokens=10)
+    both = tracker.estimate_cost(model=model, input_tokens=2 * prompt, output_tokens=20)
+    return bool(one and both) and both > 2 * one * 1.01
+
+
+@pytest.mark.parametrize("expire", [False, True], ids=["on-time", "on-expiry"])
+def test_each_redrive_round_is_priced_at_its_own_prompt(
+    make_headroom_client, fake_provider, monkeypatch, expire
+):
+    """Two gpt-5.5 calls of 150,000 prompt tokens each stay below the
+    long-context cutoff; their sum does not. Each call is billed at its own
+    tier, whether the turn finishes or expires waiting for a third call."""
+    model, prompt = "gpt-5.5", 150_000
+    client = make_headroom_client(cost_tracking_enabled=True)
+    tracker = client.app.state.proxy.cost_tracker
+    if not _two_calls_cross_a_tier(tracker, model, prompt):
+        pytest.skip(f"no long-context tier for {model} in this pricing data")
+    clock = FakeClock(monkeypatch, [client])
+    proxy = client.app.state.proxy
+    usage = {"prompt_tokens": prompt, "completion_tokens": 10}
+    turn_id = _open_redrive_turn(client, model)
+    assert _relay_round(client, turn_id, 0, _search_call(usage)).json()["action"] == "redrive"
+    if expire:
+        assert _relay_round(client, turn_id, 1, _search_call(usage)).json()["action"] == "redrive"
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        client.portal.call(proxy.gateway_turns.sweep)
+        client.portal.call(_yield_loop)
+    else:
+        final = openai_text_response("done", usage)
+        assert _relay_round(client, turn_id, 1, final).json()["action"] == "done"
+    one = tracker.estimate_cost(model=model, input_tokens=prompt, output_tokens=10)
+    assert tracker.get_period_cost() == pytest.approx(2 * one)
+
+
+# --------------------------------------------------------------------------- #
+# A stale round never touches the late correction                             #
+# --------------------------------------------------------------------------- #
+
+
+def _expire_awaiting_round_1(client: Any, clock: FakeClock) -> str:
+    proxy = client.app.state.proxy
+    turn_id = _open_redrive_turn(client)
+    search = _search_call({"prompt_tokens": 100, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, search).json()["action"] == "redrive"
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    client.portal.call(proxy.gateway_turns.sweep)
+    client.portal.call(_yield_loop)
+    return turn_id
+
+
+def test_a_stale_round_keeps_the_corrections_deadline(make_headroom_client, monkeypatch):
+    """Expired at t=0 awaiting round 1: a stale round 0 at 3,599 s is refused
+    and must not restart the one-hour correction window."""
+    from headroom.proxy.gateway_shared_turns import TOMBSTONE_SECONDS
+
+    client = make_headroom_client()
+    clock = FakeClock(monkeypatch, [client])
+    turn_id = _expire_awaiting_round_1(client, clock)
+    final = openai_text_response("done", {"prompt_tokens": 120, "completion_tokens": 7})
+    clock.advance(TOMBSTONE_SECONDS - 1)
+    stale = _relay_round(client, turn_id, 0, final)
+    assert stale.status_code == 400 and "round 1" in stale.text, stale.text
+    clock.advance(2)
+    assert _relay_round(client, turn_id, 1, final).status_code == 404
+
+
+def test_a_stale_round_on_one_replica_leaves_the_correction_for_another(
+    replicas, shared_redis, outcome_spy, monkeypatch
+):
+    """No forwarding, two replicas on one Redis. A stale round 0 lands on A
+    while A's Redis writes fail; the real round 1 then lands on B. The stale
+    round must neither take the correction out of Redis nor touch its TTL, so
+    B books round 1."""
+    import redis
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    turn_id = _expire_awaiting_round_1(a, clock)
+    (key,) = shared_redis.keys(f"*turn:done:{turn_id}")
+    ttl = shared_redis.pttl(key)
+    b_outcomes = outcome_spy(b)
+    final = openai_text_response("done", {"prompt_tokens": 120, "completion_tokens": 7})
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ResponseError("OOM command not allowed")
+
+    client = a.app.state.proxy.gateway_shared_turns._client
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "set", refuse)
+        assert _relay_round(a, turn_id, 0, final).status_code == 400
+    assert shared_redis.pttl(key) <= ttl
+    late = _relay_round(b, turn_id, 1, final)
+    assert late.status_code == 200 and late.json()["status"] == "late", late.text
+    assert [o.provider_input_tokens for o in b_outcomes] == [120]
+
+
+# --------------------------------------------------------------------------- #
+# An owner that cannot confirm its claim waits instead of booking             #
+# --------------------------------------------------------------------------- #
+
+
+def test_an_owner_whose_take_fails_waits_to_confirm_its_claim(replicas, outcome_spy, monkeypatch):
+    """Another replica took the record. The owner's take then hits a
+    connection error, so its Guard skips the fallback delete too. The owner
+    must not book the turn on that: it waits, and once Redis answers it sees
+    the other claim and stands down."""
+    import redis
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    a_outcomes = outcome_spy(a)
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-claim")).json()["turn_id"]
+    assert isinstance(b.app.state.proxy.gateway_shared_turns.take(turn_id), dict)
+
+    def unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ConnectionError("connection refused")
+
+    shared = proxy.gateway_shared_turns
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "_take_script", unreachable)
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        a.portal.call(proxy.gateway_turns.sweep)
+        a.portal.call(_yield_loop)
+        assert a_outcomes == []
+        assert proxy.gateway_turns.get(turn_id) is not None  # still waiting to claim
+    shared._guard._skip_until = 0.0  # Redis is back
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert a_outcomes == []
+    assert proxy.gateway_turns.get(turn_id) is None
+
+
+# --------------------------------------------------------------------------- #
+# A re-drive renews the owner's URL pin with the turn's deadline              #
+# --------------------------------------------------------------------------- #
+
+
+def test_a_redrive_renews_the_owners_url_pin(addressed_replicas, monkeypatch):
+    """TTL 900 s: the pin first lasts until t=1,500. Round 0 re-drives at
+    t=800, so the turn lives until t=1,700. With the owner's advertisement
+    lapsed, round 1 on another replica at t=1,501 must still reach the owner."""
+    a, b, _ = addressed_replicas
+    clock = FakeClock(monkeypatch, addressed_replicas)
+    registry = a.app.state.proxy.gateway_turns
+    monkeypatch.setattr(registry, "ttl_seconds", 900.0)
+    turn_id = _open_redrive_turn(a)
+    clock.advance(800)
+    search = _search_call({"prompt_tokens": 100, "completion_tokens": 5})
+    assert _relay_round(a, turn_id, 0, search).json()["action"] == "redrive"
+    clock.advance(701)
+    final = openai_text_response("done", {"prompt_tokens": 120, "completion_tokens": 7})
+    answer = _relay_round(b, turn_id, 1, final)
+    assert answer.status_code == 200 and answer.json()["action"] == "done", answer.text
+
+
+# --------------------------------------------------------------------------- #
+# A fetched tracker never undoes an eviction                                  #
+# --------------------------------------------------------------------------- #
+
+
+def _evict_during_fetch(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While ``client`` fetches a newer shared tracker, another session's turn
+    takes the only tracker slot."""
+    proxy = client.app.state.proxy
+    shared = proxy.shared_compress_sessions
+    fetch = shared.fetch
+
+    def fetch_then_evict(*args: Any, **kwargs: Any) -> Any:
+        newer = fetch(*args, **kwargs)
+        proxy.session_tracker_store.get_or_create("compress\x00other", "openai")
+        return newer
+
+    monkeypatch.setattr(shared, "fetch", fetch_then_evict)
+
+
+def _next_turn(history: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    return [
+        *history,
+        {"role": "assistant", "content": f"answer {n}"},
+        {"role": "user", "content": f"question {n}"},
+    ]
+
+
+@pytest.mark.parametrize("path", ["request", "relay"])
+def test_a_fetched_tracker_does_not_undo_an_eviction(replicas, monkeypatch, path):
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX", "1")
+    a, b, _ = replicas
+    store = a.app.state.proxy.session_tracker_store
+    history = big_tool_history()
+    turn = compress(a, _chat(history, "conv-cap")).json()
+    history = _next_turn(history, 1)
+    assert compress(b, _chat(history, "conv-cap")).status_code == 200  # newer, shared
+    _evict_during_fetch(a, monkeypatch)
+    if path == "request":
+        assert compress(a, _chat(_next_turn(history, 2), "conv-cap")).status_code == 200
+    else:
+        usage = {
+            "prompt_tokens": 900,
+            "completion_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 800},
+        }
+        body = {"turn_id": turn["turn_id"], "status": 200, "usage": usage}
+        assert a.post("/v1/compress/response", json=body).status_code == 200
+    assert len(store._trackers) == 1, list(store._trackers)

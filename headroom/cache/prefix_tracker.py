@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict, deque
 from contextvars import ContextVar
@@ -1872,6 +1873,9 @@ class SessionTrackerStore:
         # snapshot is the one in ``_lineages``.
         self._lineage_history: dict[str, deque[tuple[list[Any], int]]] = {}
         self._turn_counter = itertools.count(1)
+        # Orders :meth:`replace` (a worker thread) with removals (the loop),
+        # so a tracker swapped in never revives one evicted meanwhile.
+        self._removal_lock = threading.Lock()
 
     def peek(self, session_id: str) -> PrefixCacheTracker | None:
         """Return the live tracker for ``session_id``, else None.
@@ -1925,7 +1929,8 @@ class SessionTrackerStore:
 
     def _discard_tracker(self, tracker_key: str) -> None:
         """Remove a tracker and any lineage indexes that point to it."""
-        self._trackers.pop(tracker_key, None)
+        with self._removal_lock:
+            self._trackers.pop(tracker_key, None)
         self._lineage_history.pop(tracker_key, None)
         for session_id, family in list(self._lineages.items()):
             family.pop(tracker_key, None)
@@ -2221,9 +2226,10 @@ class SessionTrackerStore:
         if now - self._last_cleanup < self._cleanup_interval:
             return
 
-        expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
-        for sid in expired:
-            del self._trackers[sid]
+        with self._removal_lock:
+            expired = [sid for sid, tracker in self._trackers.items() if tracker.is_expired]
+            for sid in expired:
+                del self._trackers[sid]
 
         if expired:
             # Keep the lineage index in step with the tracker map.
@@ -2447,6 +2453,17 @@ class SessionTrackerStore:
         from a worker thread only for a key already present (replacing a value
         does not resize the dict the loop may be iterating)."""
         self._trackers[key] = tracker
+
+    def replace(self, key: str, current: PrefixCacheTracker, tracker: PrefixCacheTracker) -> bool:
+        """Put ``tracker`` under ``key`` only while ``current`` is still the one
+        there; ``False`` when it was evicted, expired or replaced meanwhile, so
+        a turn that fetched a newer copy never brings an evicted session back
+        past the tracker cap. Safe from a worker thread."""
+        with self._removal_lock:
+            if self._trackers.get(key) is not current:
+                return False
+            self._trackers[key] = tracker
+            return True
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

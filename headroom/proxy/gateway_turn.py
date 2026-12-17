@@ -120,6 +120,9 @@ TURN_SWEEP_ENV = "HEADROOM_GATEWAY_TURN_SWEEP_SECONDS"
 DEFAULT_TURN_SWEEP_SECONDS = 30.0
 DEFAULT_MAX_PENDING_TURNS = 10_000
 DEFAULT_MAX_REDRIVES = 8
+# An owner that could not confirm its claim on a shared turn (Redis answered
+# neither the take nor the delete) tries again this long after.
+CLAIM_RETRY_SECONDS = 30.0
 
 # Strong references to fire-and-forget bookkeeping tasks (outcome recording
 # for an expired turn, cancelling its parked coroutine). asyncio keeps only a
@@ -732,6 +735,9 @@ class PendingTurn:
     usage: NormalizedUsage | None = None
     # Every counter summed across rounds: the turn's bill.
     billed: NormalizedUsage | None = None
+    # Each provider call's usage, in order. Booked one call at a time, so a
+    # long-context tier follows each call's own prompt, never their sum.
+    call_usages: list[NormalizedUsage] = field(default_factory=list)
     # A second response-half call while one is being driven would race the
     # parked coroutine; the handler answers 409 instead.
     in_flight: bool = False
@@ -813,10 +819,24 @@ class PendingTurnRegistry:
             while len(self._tombstones) > self.max_entries:
                 self._tombstones.popitem(last=False)
 
-    def dig_up(self, turn_id: str) -> dict[str, Any] | None:
+    def dig_up(self, turn_id: str, round_no: int | None) -> tuple[dict[str, Any] | None, bool]:
+        """``(tombstone, consumed)``: see :func:`dig_up_turn`."""
         with self._lock:
-            expires_at, tombstone = self._tombstones.pop(turn_id, (0.0, None))
-        return tombstone if expires_at > self._clock() else None
+            expires_at, tombstone = self._tombstones.get(turn_id, (0.0, None))
+            if tombstone is None or expires_at <= self._clock():
+                self._tombstones.pop(turn_id, None)
+                return None, False
+            if not answers_tombstone(tombstone, round_no):
+                return tombstone, False
+            del self._tombstones[turn_id]
+        return tombstone, True
+
+    def retry_claim(self, turn: PendingTurn, seconds: float) -> None:
+        """Keep ``turn`` for another expiry in ``seconds``: its owner could not
+        yet confirm that it, and not another replica, books it."""
+        turn.deadline = self._clock() + seconds
+        with self._lock:
+            self._turns[turn.turn_id] = turn
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
@@ -954,6 +974,7 @@ async def forward_to_owner(
 def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
     """Leave a tombstone for a turn booked without usage, so its late relay
     can still book the usage (see :func:`book_late_relay`)."""
+    relayed = bool(turn.call_usages)
     tombstone = {
         "request_id": draft.request_id,
         "provider": draft.provider,
@@ -963,19 +984,23 @@ def bury_turn(proxy: Any, turn: PendingTurn, draft: RequestOutcome) -> None:
         # What the expiry booked as an estimated prompt (none once rounds
         # had relayed their billed usage); a late relay books only the
         # provider's input beyond it.
-        "booked_input_tokens": 0 if turn.billed is not None else draft.optimized_tokens,
+        "booked_input_tokens": 0 if relayed else draft.optimized_tokens,
         # The round the turn was waiting for: a late relay must answer it.
         "round": turn.rounds,
         # The budget ledger that booked the estimate: only a relay landing on
-        # this replica can replace it (each replica has its own budget).
-        "ledger": getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None),
+        # this replica can replace it (each replica has its own budget). None
+        # once calls had relayed: the expiry booked those calls, never the
+        # one still owed, so the late call adds its own bill and settles
+        # nothing (an earlier call's estimated prompt is that call's spend).
+        "ledger": None
+        if relayed
+        else getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None),
     }
     store_tombstone(proxy, turn.turn_id, tombstone)
 
 
 def store_tombstone(proxy: Any, turn_id: str, tombstone: dict[str, Any]) -> None:
-    """Keep ``tombstone`` for a late relay: in the shared store, else locally.
-    Also puts back one dug up for a relay that was not its answer."""
+    """Keep ``tombstone`` for a late relay: in the shared store, else locally."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None and shared.bury(turn_id, tombstone):
         return
@@ -984,14 +1009,77 @@ def store_tombstone(proxy: Any, turn_id: str, tombstone: dict[str, Any]) -> None
         registry.bury(turn_id, tombstone, TOMBSTONE_SECONDS)
 
 
-def dig_up_turn(proxy: Any, turn_id: str) -> dict[str, Any] | None:
+def answers_tombstone(tombstone: dict[str, Any], round_no: int | None) -> bool:
+    """Whether a relay naming ``round_no`` answers the round the turn expired
+    waiting for (a relay naming no round, or a tombstone naming none, does)."""
+    expected = tombstone.get("round")
+    return round_no is None or not isinstance(expected, int) or expected == round_no
+
+
+def dig_up_turn(
+    proxy: Any, turn_id: str, round_no: int | None
+) -> tuple[dict[str, Any] | None, bool]:
+    """``(tombstone, consumed)`` for a late relay naming ``round_no``. The
+    tombstone is taken only when the relay answers its round, in one step, so
+    a stale round leaves it and its deadline as they were for the right one."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if shared is not None:
-        tombstone = shared.dig_up(turn_id)
+        tombstone, consumed = shared.dig_up(turn_id, round_no)
         if isinstance(tombstone, dict):
-            return tombstone
+            return tombstone, consumed
     registry = getattr(proxy, "gateway_turns", None)
-    return registry.dig_up(turn_id) if registry is not None else None
+    return registry.dig_up(turn_id, round_no) if registry is not None else (None, False)
+
+
+def _usage_correction(
+    request_id: str,
+    usage: NormalizedUsage,
+    of: dict[str, Any],
+    *,
+    status: int,
+    latency_ms: float | None,
+) -> RequestOutcome:
+    """A booking of ``usage`` for a request already counted: tokens and cost
+    only (``usage_correction``), never a request, failure or saving. ``of``
+    names the request: its provider, model, client and project."""
+    correction = RequestOutcome(
+        request_id=request_id,
+        provider=str(of.get("provider") or ""),
+        model=str(of.get("model") or ""),
+        original_tokens=0,
+        optimized_tokens=0,
+        output_tokens=0,
+        tokens_saved=0,
+        attempted_input_tokens=0,
+        client=of.get("client"),
+        project=of.get("project"),
+        usage_correction=True,
+    )
+    return complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
+
+
+def turn_bookings(
+    turn: PendingTurn, draft: RequestOutcome, *, status: int, latency_ms: float | None
+) -> list[RequestOutcome]:
+    """What booking ``turn`` records: its outcome, carrying the last provider
+    call's usage and the turn's status, then one usage correction per earlier
+    call. The turn counts once as a request and a saving, and each call is
+    priced at its own prompt, as the provider billed it."""
+    calls = turn.call_usages
+    outcome = complete_outcome(
+        draft, calls[-1] if calls else None, status=status, latency_ms=latency_ms
+    )
+    of = {
+        "provider": draft.provider,
+        "model": draft.model,
+        "client": draft.client,
+        "project": draft.project,
+    }
+    earlier = [
+        _usage_correction(f"{draft.request_id}:call{n}", usage, of, status=200, latency_ms=None)
+        for n, usage in enumerate(calls[:-1])
+    ]
+    return [outcome, *earlier]
 
 
 async def book_late_relay(
@@ -1009,20 +1097,13 @@ async def book_late_relay(
     from fastapi.responses import JSONResponse
 
     if usage is not None:
-        correction = RequestOutcome(
-            request_id=f"{tombstone.get('request_id') or turn_id}:late",
-            provider=str(tombstone.get("provider") or ""),
-            model=str(tombstone.get("model") or ""),
-            original_tokens=0,
-            optimized_tokens=0,
-            output_tokens=0,
-            tokens_saved=0,
-            attempted_input_tokens=0,
-            client=tombstone.get("client"),
-            project=tombstone.get("project"),
-            usage_correction=True,
+        completed = _usage_correction(
+            f"{tombstone.get('request_id') or turn_id}:late",
+            usage,
+            tombstone,
+            status=status,
+            latency_ms=latency_ms,
         )
-        completed = complete_outcome(correction, usage, status=status, latency_ms=latency_ms)
         booked = int(tombstone.get("booked_input_tokens") or 0)
         ledger = getattr(getattr(proxy, "cost_tracker", None), "ledger_id", None)
         # Settle only with an input count to settle to: a relay without one
@@ -1075,24 +1156,31 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     registry = getattr(proxy, "gateway_turns", None)
     orphans: list[RequestOutcome] | None = getattr(registry, "orphaned_outcomes", None)
 
+    draft = turn.outcome_draft
+    if draft is not None:
+        claimed = claim_shared_turn(proxy, turn)
+        if claimed is None and registry is not None:
+            # Redis could not say whether another replica took the turn:
+            # book it only once that is known, not on a guess.
+            registry.retry_claim(turn, CLAIM_RETRY_SECONDS)
+            return
+        if not claimed:
+            draft = None  # another replica took the relay and booked it
+    turn.outcome_draft = None
     if turn.runner is not None:
         _spawn(turn.runner.cancel())
 
-    draft = turn.outcome_draft
-    turn.outcome_draft = None
-    if draft is not None and not claim_shared_turn(proxy, turn):
-        draft = None  # another replica took the relay and booked it
-    if draft is not None and turn.billed is not None:
-        # Rounds relayed before expiry are billed usage, not an estimate.
-        draft = complete_outcome(draft, turn.billed, status=200, latency_ms=None)
+    bookings: list[RequestOutcome] = []
     if draft is not None:
+        # Calls relayed before expiry are billed usage, not an estimate.
+        bookings = turn_bookings(turn, draft, status=200, latency_ms=None)
+        draft = bookings[0]
         bury_turn(proxy, turn, draft)
     to_record: list[RequestOutcome] = []
     if orphans:
         to_record.extend(orphans)
         orphans.clear()
-    if draft is not None:
-        to_record.append(draft)
+    to_record.extend(bookings)
     for outcome in to_record:
         task = _spawn(proxy._record_request_outcome(outcome))
         if task is not None and outcome is draft and registry is not None:
@@ -2018,22 +2106,30 @@ def register_pending_turn(
             "wire_shape": wire_shape,
         }
         turn.shared = shared.put(turn_id, record, ttl)
-    directory = getattr(proxy, "gateway_replica", None)
-    if directory is not None and not turn.shared:
-        # Only the owner can answer this turn: pin its URL to the turn, so a
-        # response half on another replica still finds it when the owner's
-        # advertisement has lapsed. Written before /v1/compress answers.
-        directory.pin_turn(turn_id, ttl + GRACE_SECONDS)
+    if not turn.shared:
+        pin_owner(proxy, turn)  # written before /v1/compress answers
     return turn
 
 
-def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
+def pin_owner(proxy: Any, turn: PendingTurn) -> None:
+    """Only the owner can answer ``turn``: pin its URL to the turn for the
+    turn's remaining life, so a response half on another replica still finds
+    it when the owner's advertisement has lapsed."""
+    directory = getattr(proxy, "gateway_replica", None)
+    if directory is not None:
+        directory.pin_turn(turn.turn_id, turn.ttl_seconds + GRACE_SECONDS)
+
+
+def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool | None:
     """Take a shared turn's record before booking it; ``False`` when another
     replica already took it. A record that is simply gone (it expired before
     anyone took it, as when this replica's sweep ran late) is booked here: no
-    one else could have. Without the store (or with Redis failing) the local
-    copy is the only one that can book, so it may; it then deletes the record
-    if it can, so no other replica books the turn too."""
+    one else could have. Without the store the local copy is the only one that
+    can book, so it may. When the take fails, the record is deleted instead,
+    atomically keeping another replica's claim; ``None`` when Redis answers
+    neither, so the caller books nothing until it can tell (the turn stays
+    shared). Past the window a taken marker lives, it gives up with a WARNING,
+    as for a record that is gone."""
     shared = getattr(proxy, "gateway_shared_turns", None)
     if not turn.shared or shared is None:
         return True
@@ -2044,11 +2140,15 @@ def claim_shared_turn(proxy: Any, turn: PendingTurn) -> bool:
         if discarded is TAKEN:
             return False  # the take failed, but another replica's claim is there
         if not discarded:
+            if claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
+                turn.shared = True  # still to be claimed
+                return None
             logger.warning(
-                "gateway turn %s: booked locally but its shared record could not be "
-                "deleted; another replica may book it too",
+                "gateway turn %s: Redis could not confirm this replica's claim before "
+                "any taken marker expired; not booking it, as another replica may have",
                 turn.turn_id,
             )
+            return False
         return True
     if record is None and not claim_window_open(turn.created_at, turn.ttl_seconds, time.time()):
         logger.warning(
@@ -2156,12 +2256,12 @@ async def apply_session_usage(
                 )
                 newer = shared.fetch(store, turn.session_key, tracker)
                 if newer is not None:
-                    # Installed only over a local tracker (a key already
-                    # present): a replica that never compressed this session
-                    # applies and publishes without keeping a copy, so relays
-                    # cannot grow its store past the tracker cap.
+                    # Replaces only the local tracker still in place: a replica
+                    # that never compressed this session, or whose tracker was
+                    # evicted meanwhile, applies and publishes without keeping a
+                    # copy, so relays cannot grow its store past the tracker cap.
                     if tracker is not None:
-                        store.install(turn.session_key, newer)
+                        store.replace(turn.session_key, tracker, newer)
                     tracker = newer
             if tracker is None:
                 return None  # expired everywhere
@@ -2389,17 +2489,17 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
     if turn is None:
         # A re-drive turn parked on its owner (turn_id names it).
         forwarded, reason = await forward_to_owner(proxy, request, turn_id, body)
-        tombstone = dig_up_turn(proxy, turn_id) if forwarded is None else None
-        expected = tombstone.get("round") if tombstone is not None else None
-        if tombstone is not None and round_no is not None and isinstance(expected, int):
-            if round_no != expected:
-                # Not this turn's pending round: the correction stays for it.
-                store_tombstone(proxy, turn_id, tombstone)
-                return _error(
-                    400,
-                    "round_out_of_sequence",
-                    f"Turn {turn_id!r} expired waiting for round {expected}, got {round_no}.",
-                )
+        tombstone, consumed = (
+            dig_up_turn(proxy, turn_id, round_no) if forwarded is None else (None, False)
+        )
+        if tombstone is not None and not consumed:
+            # Not this turn's pending round: the correction stays for it.
+            return _error(
+                400,
+                "round_out_of_sequence",
+                f"Turn {turn_id!r} expired waiting for round {tombstone.get('round')}, "
+                f"got {round_no}.",
+            )
         if tombstone is not None:
             return await book_late_relay(
                 proxy, turn_id, tombstone, usage, status=status, latency_ms=latency_ms
@@ -2454,7 +2554,15 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             f"Round {round_no} of turn {turn_id!r} was already answered.",
         )
 
-    if not claim_shared_turn(proxy, turn):
+    claimed = claim_shared_turn(proxy, turn)
+    if claimed is None:
+        return _error(
+            503,
+            "shared_store_unavailable",
+            f"Turn {turn_id!r} cannot be confirmed as unbooked while Redis is unavailable; "
+            "retry the same relay.",
+        )
+    if not claimed:
         if registry is not None:
             registry.pop(turn_id)
         return _error(
@@ -2465,6 +2573,7 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if usage is not None:
             turn.usage = usage if turn.usage is None else turn.usage.merged_with(usage)
             turn.billed = usage if turn.billed is None else turn.billed.summed_with(usage)
+            turn.call_usages.append(usage)
 
         step: Step | None = None
         if turn.hooks_armed and turn.ctx is not None:
@@ -2502,21 +2611,19 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
                     await turn.runner.cancel()
                 step = Step("done", response=None)
             else:
-                # Refresh the deadline: the gateway is actively working the turn.
+                # Refresh the deadline: the gateway is actively working the
+                # turn. The owner's URL pin must last as long.
                 turn.deadline = time.time() + turn.ttl_seconds
+                pin_owner(proxy, turn)
                 return JSONResponse(_redrive_payload(turn, step))
 
         final_response = step.response if step is not None else None
         frozen, applied = await apply_session_usage(proxy, turn, turn.usage)
         if turn.outcome_draft is not None:
-            outcome = complete_outcome(
-                turn.outcome_draft,
-                turn.billed or turn.usage,
-                status=status,
-                latency_ms=latency_ms,
-            )
+            bookings = turn_bookings(turn, turn.outcome_draft, status=status, latency_ms=latency_ms)
             turn.outcome_draft = None
-            await proxy._record_request_outcome(outcome)
+            for outcome in bookings:
+                await proxy._record_request_outcome(outcome)
         _emit_response_received(
             proxy, turn, final_response if final_response is not None else response, status
         )
