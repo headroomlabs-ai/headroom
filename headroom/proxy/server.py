@@ -7308,6 +7308,14 @@ def _proxy_config_from_env() -> ProxyConfig:
     )
 
 
+def _apply_saved_settings_then_preset() -> None:
+    """Saved settings are explicit choices: load them before the preset's defaults."""
+    from headroom import presets, settings_store
+
+    settings_store.apply_to_environ(settings_store.load())
+    presets.apply_preset()
+
+
 def create_app_from_env() -> FastAPI:
     # Seed the coding-profile defaults into the process env BEFORE reading config,
     # so the uvicorn factory launch gets Headroom's out-of-box posture (cache mode,
@@ -7317,10 +7325,14 @@ def create_app_from_env() -> FastAPI:
 
     # A uvicorn worker inherits the parent's preset; a factory launched
     # directly (uvicorn --factory) applies HEADROOM_PRESET here.
-    presets.apply_preset()
+    _apply_saved_settings_then_preset()
     presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
+    # HEADROOM_STATELESS (or a stateless preset) must also stop file logging.
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     config.profile_seeded_env_keys = frozenset(
         set(config.profile_seeded_env_keys) | set(seeded_env_keys)
     )
@@ -8058,7 +8070,7 @@ if __name__ == "__main__":
     from headroom import presets
 
     try:
-        presets.apply_preset()  # before the env reads below; explicit env wins
+        _apply_saved_settings_then_preset()  # before the env reads below
         presets.refuse_loosening(
             {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if args.log_messages else {})}
         )
@@ -8243,4 +8255,7 @@ if __name__ == "__main__":
     workers = _get_env_int("HEADROOM_WORKERS", args.workers)
     limit_concurrency = _get_env_int("HEADROOM_LIMIT_CONCURRENCY", args.limit_concurrency)
 
+    from headroom.paths import process_is_stateless
+
+    config.stateless = config.stateless or process_is_stateless()
     run_server(config, workers=workers, limit_concurrency=limit_concurrency)

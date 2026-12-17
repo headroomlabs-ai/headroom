@@ -25,8 +25,9 @@ _SET_BY_PRESET_ENV = "_HEADROOM_PRESET_SET"
 # descriptions loads its own model and does not read this variable.
 _NO_IN_REQUEST_KOMPRESS = {"HEADROOM_DISABLE_KOMPRESS": "1"}
 _STATELESS = {
+    # Stateless also keeps CCR in memory unless HEADROOM_COMPRESS_SESSION_STORE
+    # names a shared Redis, which replicas then use for CCR too.
     "HEADROOM_STATELESS": "1",
-    "HEADROOM_CCR_BACKEND": "memory",
     "ROUTEMEGOOD_PERSIST": "0",
     # Read by builds that know HEADROOM_STATE; ignored by older ones.
     "HEADROOM_STATE": "no_content",
@@ -39,6 +40,7 @@ PRESETS: dict[str, dict[str, str]] = {
     "provider-zdr": {
         **_NO_IN_REQUEST_KOMPRESS,
         **_STATELESS,
+        "HEADROOM_CCR_BACKEND": "memory",
         "HEADROOM_TELEMETRY": "off",
         "HEADROOM_BEACON": "off",
         # The Kiro extension treats an empty value as "do not record".
@@ -56,6 +58,7 @@ _ZDR_LOOSENING: dict[str, Callable[[str], bool]] = {
     "HEADROOM_COMPRESS_SESSION_STORE": lambda v: v != "",
     "HEADROOM_LOG_MESSAGES": lambda v: v in _TRUE,
     "HEADROOM_CODEX_WIRE_DEBUG": lambda v: v in _TRUE,
+    "HEADROOM_LOG_PAYLOAD_PREVIEW": lambda v: v in _TRUE,
     "HEADROOM_STATELESS": lambda v: v not in _TRUE,
     "HEADROOM_STATE": lambda v: v not in ("no_content", "none"),
     "HEADROOM_TELEMETRY": lambda v: v in (*_TRUE, "enable", "enabled"),
@@ -108,9 +111,11 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
         return
     for var, loosens in _ZDR_LOOSENING.items():
         if var in environ and loosens(environ[var].strip().lower()):
+            # The value is never echoed: a store URL can carry a password.
             raise ConfigurationError(
-                f"{var}={environ[var]!r} keeps request content longer than "
-                f"{PRESET_ENV}={_ZDR} allows; unset {var} (environment or settings.json) or choose another preset."
+                f"{var} is set to a value that keeps request content longer than "
+                f"{PRESET_ENV}={_ZDR} allows; unset {var} (environment or settings.json) "
+                "or choose another preset."
             )
 
 

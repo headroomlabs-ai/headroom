@@ -36,10 +36,11 @@ def test_explicit_environment_wins(name):
     assert sources["HEADROOM_DISABLE_KOMPRESS"] == "environment"
 
 
-def test_gateway_stateless_allows_redis():
-    env = {presets.PRESET_ENV: "gateway-stateless", "HEADROOM_CCR_BACKEND": "redis"}
+def test_gateway_stateless_keeps_shared_redis_for_ccr():
+    # A session store makes CCR use the same Redis; the preset must not pin memory.
+    env = {presets.PRESET_ENV: "gateway-stateless", "HEADROOM_COMPRESS_SESSION_STORE": "redis://r"}
     presets.apply_preset(env)
-    assert env["HEADROOM_CCR_BACKEND"] == "redis"
+    assert "HEADROOM_CCR_BACKEND" not in env
 
 
 @pytest.mark.parametrize(
@@ -49,14 +50,16 @@ def test_gateway_stateless_allows_redis():
         ("HEADROOM_COMPRESS_SESSION_STORE", "redis://cache:6379/0"),
         ("HEADROOM_LOG_MESSAGES", "1"),
         ("HEADROOM_CODEX_WIRE_DEBUG", "1"),
+        ("HEADROOM_LOG_PAYLOAD_PREVIEW", "1"),
         ("HEADROOM_STATELESS", "0"),
         ("HEADROOM_STATE", "full"),
         ("HEADROOM_TELEMETRY", "on"),
     ],
 )
 def test_provider_zdr_refuses_loosening(var, value):
-    with pytest.raises(ConfigurationError, match=f"{var}.*provider-zdr"):
+    with pytest.raises(ConfigurationError, match=f"{var}.*provider-zdr") as err:
         presets.apply_preset({presets.PRESET_ENV: "provider-zdr", var: value})
+    assert repr(value) not in str(err.value)  # store URLs hold passwords
 
 
 def test_unknown_preset_lists_valid_names():
@@ -128,6 +131,7 @@ def test_worker_app_factory_applies_preset(monkeypatch):
     with patch.dict(os.environ):
         config = server.create_app_from_env()
         assert os.environ["HEADROOM_STATELESS"] == "1"
+    assert config.stateless is True  # no file logging
     assert config.disable_kompress is True
 
 

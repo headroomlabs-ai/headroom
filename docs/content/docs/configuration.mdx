@@ -422,11 +422,11 @@ Most deployments differ on a handful of decisions: how much request content Head
 | Laptop or workstation (`headroom wrap`, `headroom proxy`) | `laptop` | Nothing: today's defaults. |
 | Inference provider or gateway, no zero-data-retention promise | `provider` | `HEADROOM_DISABLE_KOMPRESS=1` |
 | Inference provider's "No content" retention tier | `provider-zdr` | `HEADROOM_DISABLE_KOMPRESS=1`, `HEADROOM_STATELESS=1`, `HEADROOM_CCR_BACKEND=memory`, `HEADROOM_STATE=no_content`, `HEADROOM_TELEMETRY=off`, `HEADROOM_BEACON=off`, `ROUTEMEGOOD_PERSIST=0`, `HEADROOM_KIRO_TOOL_CAPTURE=`, `HEADROOM_KIRO_TURNLOG=` |
-| Gateway with no Redis or writable disk (read-only container) | `gateway-stateless` | `HEADROOM_DISABLE_KOMPRESS=1`, `HEADROOM_STATELESS=1`, `HEADROOM_CCR_BACKEND=memory`, `HEADROOM_STATE=no_content`, `ROUTEMEGOOD_PERSIST=0` |
+| Gateway with no writable disk (read-only container), optionally sharing Redis via `HEADROOM_COMPRESS_SESSION_STORE` | `gateway-stateless` | `HEADROOM_DISABLE_KOMPRESS=1`, `HEADROOM_STATELESS=1`, `HEADROOM_STATE=no_content`, `ROUTEMEGOOD_PERSIST=0` |
 
 `HEADROOM_DISABLE_KOMPRESS=1` stops Kompress inside requests, where it costs seconds per call on a CPU. Condensing tool and skill descriptions loads its own model and keeps working. Builds that do not know `HEADROOM_STATE` ignore it; the other variables give the same result.
 
-`provider-zdr` keeps request content only in process memory, and refuses to start (exit code 2) when a setting would keep it longer: `HEADROOM_CCR_BACKEND` other than `memory`, `HEADROOM_COMPRESS_SESSION_STORE`, `HEADROOM_LOG_MESSAGES` or `--log-messages`, `HEADROOM_CODEX_WIRE_DEBUG` or `--codex-wire-debug`, `HEADROOM_STATELESS` not true, `HEADROOM_STATE` other than `no_content`/`none`, and `HEADROOM_TELEMETRY=on` or `--telemetry`.
+`provider-zdr` keeps request content only in process memory, and refuses to start (exit code 2) when a setting would keep it longer: `HEADROOM_CCR_BACKEND` other than `memory`, `HEADROOM_COMPRESS_SESSION_STORE`, `HEADROOM_LOG_MESSAGES` or `--log-messages`, `HEADROOM_CODEX_WIRE_DEBUG` or `--codex-wire-debug`, `HEADROOM_LOG_PAYLOAD_PREVIEW`, `HEADROOM_STATELESS` not true, `HEADROOM_STATE` other than `no_content`/`none`, and `HEADROOM_TELEMETRY=on` or `--telemetry`.
 
 With several replicas and no shared store, send every request of a session to the same replica, keyed on `prompt_cache_key` or the session id. Providers already do this to keep their own prompt cache warm; Headroom's in-memory session state then stays on the replica that built it.
 
