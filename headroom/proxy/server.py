@@ -3199,6 +3199,9 @@ def _register_memory_components(proxy: HeadroomProxy, tracker: MemoryTracker) ->
     if proxy.logger and "request_logger" not in tracker.registered_components:
         tracker.register("request_logger", proxy.logger.get_memory_stats)
 
+    if "session_tracker" not in tracker.registered_components:
+        tracker.register("session_tracker", proxy.session_tracker_store.memory_stats)
+
     # Register batch context store (global singleton)
     if "batch_context_store" not in tracker.registered_components:
         try:
