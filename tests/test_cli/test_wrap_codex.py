@@ -2797,6 +2797,36 @@ def test_unwrap_codex_after_init_then_wrap_removes_init_routing(
     assert tomllib.loads(restored) == tomllib.loads(original)
 
 
+def test_unwrap_codex_after_full_init_then_wrap_removes_hooks_and_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The pre-wrap snapshot holds init's features block too; restoring it must
+    not bring the hooks flag back once init's hooks are gone."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n'
+    config_file.write_text(original, encoding="utf-8")
+    # No Headroom MCP block here: wrap only snapshots a config without its markers.
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+    assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Restored prior" in result.output
+    assert not hooks_file.exists()
+    restored = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in restored
+    assert "127.0.0.1:8787" not in restored
+
+
 def test_unwrap_codex_keeps_snapshot_when_init_cleanup_write_fails(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
