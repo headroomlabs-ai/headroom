@@ -10,6 +10,7 @@ way a user would from the shell.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import shutil
 import sqlite3
@@ -2661,6 +2662,113 @@ def test_unwrap_codex_removes_init_only_config_file(
 
     assert result.exit_code == 0, result.output
     assert not config_file.exists()
+
+
+def _codex_init(config_file: Path, hooks_file: Path) -> None:
+    """Everything `headroom init -g codex` writes, without starting a proxy."""
+    from headroom.cli import init as init_cli
+
+    init_cli._ensure_codex_provider(config_file, 8787)
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    # init then registers the MCP server, which lands after the [features] table.
+    with config_file.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            f"\n{wrap_mod._CODEX_MCP_MARKER}\n[mcp_servers.headroom]\n"
+            f'command = "headroom"\nargs = ["mcp", "serve"]\n{wrap_mod._CODEX_MCP_END}\n'
+        )
+
+
+def test_unwrap_codex_removes_init_hooks_and_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """init's hooks keep starting a proxy on every Codex session, so unwrap
+    must take them and their feature flag out along with the routing."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n\n[mcp_servers.local_thing]\ncommand = "thing"\n'
+    config_file.write_text(original, encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+    assert "headroom-init-codex" in hooks_file.read_text(encoding="utf-8")
+    assert tomllib.loads(config_file.read_text(encoding="utf-8"))["features"]["hooks"] is True
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert not hooks_file.exists()
+    cleaned = config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" not in cleaned
+    assert "[features]" not in cleaned
+    assert tomllib.loads(cleaned) == tomllib.loads(original)
+
+
+def test_unwrap_codex_keeps_user_hooks_and_their_feature_flag(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    user_hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-linter"}]}
+    hooks_file.write_text(json.dumps({"hooks": {"PreToolUse": [user_hook]}}), encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"PreToolUse": [user_hook]}
+    }
+    cleaned = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    assert cleaned["features"]["hooks"] is True
+    assert "model_provider" not in cleaned
+    assert "model_providers" not in cleaned
+
+
+def test_unwrap_codex_keeps_user_feature_keys(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n\n[features]\nweb_search = true\n'
+    config_file.write_text(original, encoding="utf-8")
+    _codex_init(config_file, hooks_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+def test_unwrap_codex_cleans_hooks_left_by_earlier_unwrap(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Configs unwrapped before this fix still carry init's hooks and feature
+    flag with no routing block; a second unwrap must clean them up."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+    init_cli._ensure_codex_hooks(hooks_file, "init-user")
+    assert "Headroom init provider" not in config_file.read_text(encoding="utf-8")
+    assert "Headroom init features" in config_file.read_text(encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Nothing to undo" not in result.output
+    assert not hooks_file.exists()
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
 
 
 def test_unwrap_codex_after_init_then_wrap_removes_init_routing(

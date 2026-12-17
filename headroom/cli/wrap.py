@@ -2136,6 +2136,42 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     marker in the project-local settings.local.json. Returns True if anything
     was removed. Unrelated hooks and user-authored entries are left untouched.
     """
+    return _remove_marked_hooks(settings_path, _WRAP_SELFHEAL_HOOK_MARKER)
+
+
+def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
+    """Remove the hooks ``headroom init codex`` added to Codex's hooks.json.
+
+    Matches the ``headroom-init-codex`` marker only, so user-authored hooks
+    survive. The file is deleted when nothing else is left in it. Returns True
+    if anything was removed.
+    """
+    from headroom.cli.init import _CODEX_HOOK_MARKER
+
+    return _remove_marked_hooks(hooks_path, _CODEX_HOOK_MARKER)
+
+
+def _hooks_file_has_hooks(hooks_path: Path) -> bool:
+    """True when a Claude/Codex-style hooks JSON file still defines any hook."""
+    if not hooks_path.exists():
+        return False
+    try:
+        payload = json.loads(_read_text(hooks_path))
+    except (OSError, json.JSONDecodeError):
+        # Unreadable: assume the user still relies on it.
+        return True
+    if not isinstance(payload, dict):
+        return True
+    hooks = payload.get("hooks")
+    return isinstance(hooks, dict) and any(hooks.values())
+
+
+def _remove_marked_hooks(settings_path: Path, marker: str) -> bool:
+    """Drop hook commands containing ``marker`` from a hooks JSON file.
+
+    Empty entries, events and the file itself are removed once nothing else is
+    left. Returns True if anything was removed.
+    """
     if not settings_path.exists():
         return False
     try:
@@ -2157,10 +2193,7 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
                 kept = [
                     item
                     for item in entry["hooks"]
-                    if not (
-                        isinstance(item, dict)
-                        and _WRAP_SELFHEAL_HOOK_MARKER in str(item.get("command", ""))
-                    )
+                    if not (isinstance(item, dict) and marker in str(item.get("command", "")))
                 ]
                 if len(kept) != len(entry["hooks"]):
                     changed = True
@@ -4044,9 +4077,12 @@ def _inject_codex_provider_config(port: int) -> str | None:
     return custom_upstream_base_url
 
 
-def _restore_codex_provider_config() -> tuple[str, Path]:
+def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[str, Path]:
     """Undo ``_inject_codex_provider_config`` (and ``headroom init codex``
-    routing) for the active Codex config file.
+    routing and its ``[features].hooks`` flag) for the active Codex config file.
+
+    ``keep_feature_flag`` keeps init's hooks flag, for when hooks other than
+    Headroom's are still configured.
 
     Returns a tuple of ``(status, config_file)`` where status is one of:
 
@@ -4059,10 +4095,17 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     * ``"noop"``     — nothing to undo; no Headroom marker and no backup.
     """
     from headroom.cli.init import (
+        _CODEX_FEATURE_MARKER_START,
         _CODEX_PROVIDER_MARKER_START,
         _codex_init_provider_snapshot,
+        _drop_empty_codex_features_table,
         _strip_codex_init_block,
     )
+
+    def _has_init_markers(text: str) -> bool:
+        return _CODEX_PROVIDER_MARKER_START in text or (
+            not keep_feature_flag and _CODEX_FEATURE_MARKER_START in text
+        )
 
     config_file, backup_file = _codex_config_paths()
     helper_auth_path = config_file.parent / "auth.json"
@@ -4084,8 +4127,8 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
         snapshot = _read_text(backup_file)
-        if _CODEX_PROVIDER_MARKER_START in snapshot:
-            cleaned = _strip_codex_init_block(snapshot)
+        if _has_init_markers(snapshot):
+            cleaned = _strip_codex_init_block(snapshot, keep_feature_flag=keep_feature_flag)
             if not cleaned.strip():
                 config_file.unlink(missing_ok=True)
                 backup_file.unlink()
@@ -4105,7 +4148,7 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
         original = _read_text(config_file)
-        has_init_block = _CODEX_PROVIDER_MARKER_START in original
+        has_init_block = _has_init_markers(original)
         if has_init_block or _codex_config_has_headroom_markers(original):
             helper_was_referenced = codex_auth_helper_is_referenced(
                 original, str(helper_path.resolve())
@@ -4125,7 +4168,9 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
             # removes it (#3749). Strip it first so its markers go with its keys.
             provider_snapshot = _codex_init_provider_snapshot(original) if has_init_block else None
             content = (
-                _strip_codex_init_block(original, restore_provider=False)
+                _strip_codex_init_block(
+                    original, restore_provider=False, keep_feature_flag=keep_feature_flag
+                )
                 if has_init_block
                 else original
             )
@@ -4134,6 +4179,10 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
                 remove_mcp=True,
                 remove_named_mcp=remove_named_mcp,
             )
+            if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in original:
+                # init's MCP block can follow the [features] header it added,
+                # hiding that the header is empty until the block is gone.
+                cleaned = _drop_empty_codex_features_table(cleaned)
             if provider_snapshot is not None:
                 cleaned = cleaned.rstrip() + "\n\n" + provider_snapshot
             if not cleaned.strip():
@@ -9721,18 +9770,29 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
     click.echo("  ╚═══════════════════════════════════════════════╝")
     click.echo()
 
+    from headroom.cli.init import _codex_hooks_path
+
+    # `headroom init codex` also adds hooks that start the proxy on every Codex
+    # session. Remove them first: whether other hooks remain decides if init's
+    # `[features].hooks` flag can go with the routing.
+    hooks_file = _codex_hooks_path(True)
+    hooks_removed = _remove_codex_managed_hooks(hooks_file)
     try:
-        status, config_file = _restore_codex_provider_config()
+        status, config_file = _restore_codex_provider_config(
+            keep_feature_flag=_hooks_file_has_hooks(hooks_file)
+        )
     except Exception as e:  # pragma: no cover - filesystem-level errors
         raise click.ClickException(f"could not unwrap Codex config: {e}") from e
 
+    if hooks_removed:
+        click.echo(f"  Removed Headroom init hooks from {hooks_file}.")
     if status == "restored":
         click.echo(f"  Restored prior {config_file} from pre-wrap backup.")
     elif status == "cleaned":
         click.echo(f"  Removed Headroom block from {config_file}; other content preserved.")
     elif status == "removed":
         click.echo(f"  Removed {config_file} (contained only Headroom-written config).")
-    else:
+    elif not hooks_removed:
         if not os.environ.get("CODEX_HOME"):
             click.echo(
                 "  Warning: found no Headroom wrap markers in the default Codex config. "
