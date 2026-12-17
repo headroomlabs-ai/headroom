@@ -254,7 +254,9 @@ _PATHS: dict[str, dict[str, Any]] = {
 }
 
 
-async def _post(app: Any, kind: str, tools: list[dict[str, Any]], call: str) -> tuple:
+async def _post(
+    app: Any, kind: str, tools: list[dict[str, Any]], call: str, *, continuation_error=None
+) -> tuple:
     spec = _PATHS[kind]
     upstream_bodies: list[dict[str, Any]] = []
 
@@ -265,6 +267,8 @@ async def _post(app: Any, kind: str, tools: list[dict[str, Any]], call: str) -> 
             return httpx.Response(
                 200, content=_anthropic_sse(call), headers={"content-type": "text/event-stream"}
             )
+        if not first and continuation_error is not None:
+            return continuation_error
         return httpx.Response(
             200,
             json=spec["turn"](call if first else None),
@@ -330,6 +334,24 @@ async def test_memory_call_the_proxy_injected_still_runs(tmp_path, monkeypatch, 
     # than the bare name.
     assert '"name": "memory_list"' not in response.text
     assert ("toolu_1" if kind.startswith("anthropic") else "call_1") not in response.text
+
+
+async def test_responses_memory_continuation_forwards_upstream_error(tmp_path):
+    app, backend = _make_app(tmp_path, inject_tools=True)
+    error = {"error": {"message": "unavailable"}}
+    response, upstream_bodies = await _post(
+        app,
+        "responses",
+        [_PATHS["responses"]["tool"]],
+        "memory_delete",
+        continuation_error=httpx.Response(503, json=error, headers={"retry-after": "15"}),
+    )
+
+    assert backend.calls == ["delete"]
+    assert len(upstream_bodies) == 1 + app.state.proxy.config.retry_max_attempts
+    assert response.status_code == 503
+    assert response.json() == error
+    assert response.headers["retry-after"] == "15"
 
 
 # --- Responses over WebSocket ---------------------------------------------

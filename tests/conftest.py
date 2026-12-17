@@ -723,3 +723,16 @@ def _detach_leaked_proxy_log_handler():
                 handler.close()
             except Exception:  # pragma: no cover - a closed/rotated file is fine
                 pass
+
+
+@pytest.fixture
+def ccr_marker(_scrub_developer_headroom_env):
+    from headroom.cache.compression_store import get_compression_store
+
+    hash_key = get_compression_store().store(
+        original='["first row", "second row"]',
+        compressed="[]",
+        original_item_count=2,
+        compressed_item_count=0,
+    )
+    return f"[2 items compressed to 0. Retrieve more: hash={hash_key}]", hash_key

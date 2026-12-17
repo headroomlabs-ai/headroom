@@ -418,7 +418,7 @@ class StreamingMixin:
                         or {}
                     )
                     from headroom.proxy.handlers.openai import (
-                        _usage_cache_writes,
+                        _usage_cache_write_fields,
                         _usage_read,
                     )
 
@@ -426,11 +426,22 @@ class StreamingMixin:
                         isinstance(details, dict) and details.get("cached_tokens") is not None
                     ):
                         usage_found["cache_read_input_tokens"] = _usage_read(chunk_usage, details)
-                    written, write_1h = _usage_cache_writes(chunk_usage, details)
-                    if written is not None:
+                    total, write_5m, write_1h = _usage_cache_write_fields(chunk_usage, details)
+                    if total is not None or write_5m is not None or write_1h is not None:
+                        totals = stream_state.setdefault("openai_cache_writes", {})
+                        if total == 0:
+                            totals.clear()
+                        if total is not None:
+                            totals["total"] = total
+                        if write_5m is not None:
+                            totals["5m"] = write_5m
+                        if write_1h is not None:
+                            totals["1h"] = write_1h
+                        written = totals.get("total", totals.get("5m", 0) + totals.get("1h", 0))
+                        one_hour = min(written, totals.get("1h", 0))
                         usage_found["cache_creation_input_tokens"] = written
-                    if write_1h is not None or written == 0:
-                        usage_found["cache_creation_ephemeral_1h_input_tokens"] = write_1h or 0
+                        usage_found["cache_creation_ephemeral_5m_input_tokens"] = written - one_hour
+                        usage_found["cache_creation_ephemeral_1h_input_tokens"] = one_hour
 
             elif provider == "gemini":
                 usage_meta = _sse_dict(data.get("usageMetadata"))

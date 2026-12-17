@@ -576,7 +576,7 @@ class AnyLLMBackend(Backend):
                 "created": response.created,
                 "model": original_model,
                 "choices": choices,
-                "usage": _openai_usage_from_completion(response.usage),
+                "usage": _openai_usage_from_completion(getattr(response, "usage", None)),
             }
 
             return BackendResponse(

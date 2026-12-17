@@ -422,7 +422,7 @@ def test_backend_path_runs_response_hooks_without_ccr():
     assert hook.on_response_calls >= 1
 
 
-def test_backend_path_runs_response_hooks_once_after_ccr():
+def test_backend_path_runs_response_hooks_once_after_ccr(ccr_marker):
     """A backend turn that hits CCR resolution is hooked exactly once, on the
     CCR-resolved response — not inside the CCR branch and again outside it."""
     from unittest.mock import AsyncMock, MagicMock, patch
@@ -469,7 +469,7 @@ def test_backend_path_runs_response_hooks_once_after_ccr():
                 client,
                 {
                     "model": "gpt-4o",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "tools": _tools(13),
                     "stream": False,
                 },
@@ -483,8 +483,8 @@ def test_backend_path_runs_response_hooks_once_after_ccr():
     assert resp.json()["choices"][0]["message"]["content"] == "all done"
 
 
-@pytest.mark.parametrize("copy_reply", [False, True])
-def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply):
+@pytest.mark.parametrize("copy_reply", ["identity", "rewrite", "deepcopy"])
+def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply, ccr_marker):
     """A hook re-drive that asks for CCR retrieval is resolved server-side,
     using the hook's continuation messages, instead of returning the
     internal headroom_retrieve call to the client."""
@@ -501,7 +501,11 @@ def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply):
             ctx.messages[-1]["content"] = "another call"
             ctx.tools[-1]["function"]["name"] = "another"
             await call_model(ctx.messages)
-            return {**first, "id": None, "usage": {}} if copy_reply else first
+            if copy_reply == "deepcopy":
+                from copy import deepcopy
+
+                return deepcopy(first)
+            return {**first, "id": None, "usage": {}} if copy_reply == "rewrite" else first
 
     hook = Hook()
     register_turn_hook(hook)
@@ -513,6 +517,8 @@ def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply):
         _final_response(),
         _final_response(),
     ]
+    if copy_reply == "deepcopy":
+        payloads[2] = {**payloads[1], "usage": {"prompt_tokens": 200}}
 
     async def fake_send(body, headers):
         import copy
@@ -560,7 +566,7 @@ def test_backend_path_resolves_retrieval_after_hook_redrive(copy_reply):
                 client,
                 {
                     "model": "gpt-4o",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "tools": _tools(13),
                     "stream": False,
                 },
@@ -782,7 +788,7 @@ def test_backend_path_single_call_inferred_write_keeps_uncached_spend():
     assert stats["budget_basis"]["total_usd"] == pytest.approx(expected, rel=1e-9)
 
 
-def test_backend_path_resolves_retrieval_after_ccr_and_hook_redrive():
+def test_backend_path_resolves_retrieval_after_ccr_and_hook_redrive(ccr_marker):
     """CCR runs again when a hook re-drive asks for retrieval after an
     initial CCR resolution already produced the hook's search call."""
     from unittest.mock import AsyncMock, MagicMock, patch
@@ -843,7 +849,7 @@ def test_backend_path_resolves_retrieval_after_ccr_and_hook_redrive():
                 client,
                 {
                     "model": "gpt-4o",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "tools": _tools(13),
                     "stream": False,
                 },
@@ -1004,13 +1010,14 @@ def test_direct_hook_reply_and_billed_usage_are_independent(mode):
 
 
 @pytest.mark.parametrize("backend", [False, True])
-def test_client_owned_retrieval_reaches_chat_client(backend):
+@pytest.mark.parametrize("inject", [False, True])
+def test_client_owned_retrieval_reaches_chat_client(backend, inject, ccr_marker):
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from headroom.backends.base import BackendResponse
 
     config = _config()
-    config.ccr_handle_responses = False
+    config.ccr_inject_tool = inject
     payload = _retrieve_call_response()
     mock_backend = MagicMock(name="backend")
     mock_backend.name = "anyllm-openai"
@@ -1024,13 +1031,13 @@ def test_client_owned_retrieval_reaches_chat_client(backend):
         app = create_app(config)
         with TestClient(app) as client:
             proxy = app.state.proxy
-            assert proxy.ccr_response_handler is None
+            assert proxy.ccr_response_handler is not None
             proxy._retry_request = AsyncMock(return_value=httpx.Response(200, json=payload))
             response = _post(
                 client,
                 {
                     "model": "gpt-4o",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "tools": [_big_tool("headroom_retrieve")],
                 },
             )
@@ -1042,7 +1049,7 @@ def test_client_owned_retrieval_reaches_chat_client(backend):
 
 
 @pytest.mark.parametrize("status", [429, 503])
-def test_backend_retrieval_failure_preserves_status_and_spend(status):
+def test_backend_retrieval_failure_preserves_status_and_spend(status, ccr_marker):
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from headroom.backends.base import BackendResponse
@@ -1054,7 +1061,7 @@ def test_backend_retrieval_failure_preserves_status_and_spend(status):
     mock_backend.name = "anyllm-openai"
     payload = _retrieve_call_response()
     payload["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = (
-        '{"hash":"abc123def456abc123def456"}'
+        f'{{"hash":"{ccr_marker[1]}"}}'
     )
     mock_backend.send_openai_message = AsyncMock(
         side_effect=[
@@ -1073,8 +1080,8 @@ def test_backend_retrieval_failure_preserves_status_and_spend(status):
                 client,
                 {
                     "model": "gpt-4o",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "tools": [_big_tool("headroom_retrieve")],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
+                    "tools": [_big_tool("lookup")],
                 },
             )
 
@@ -1144,3 +1151,43 @@ def test_unreported_prompts_are_estimated_per_forwarded_call(initial_reports):
     assert budget["records"] == 1
     assert budget["measured_usd"] == pytest.approx(costs[0] if initial_reports else 0)
     assert budget["estimated_usd"] == pytest.approx(costs[1] if initial_reports else sum(costs))
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_failed_retrieval_charges_the_real_budget(status, ccr_marker):
+    import json
+    from unittest.mock import AsyncMock
+
+    marker, hash_key = ccr_marker
+    payload = _retrieve_call_response()
+    payload["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"hash": hash_key}
+    )
+    app = create_app(_config())
+    with TestClient(app) as client:
+        proxy = app.state.proxy
+        proxy._retry_request = AsyncMock(
+            side_effect=[
+                httpx.Response(200, json=payload),
+                httpx.Response(status, json={"usage": {"prompt_tokens": 130}}),
+            ]
+        )
+        response = _post(
+            client,
+            {
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": marker}],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert proxy._retry_request.await_count == 2
+        expected = proxy.cost_tracker.estimate_cost(
+            model="gpt-4o", input_tokens=240, output_tokens=payload["usage"]["completion_tokens"]
+        )
+        budget = proxy.cost_tracker.period_cost_breakdown()
+        assert budget["measured_usd"] == pytest.approx(expected)
+        assert budget["records"] == 1
+        proxy.cost_tracker.budget_limit_usd = expected * 0.99
+        assert not proxy.cost_tracker.check_budget()[0]
+        assert proxy.metrics.tokens_input_total == 240
+        assert proxy.metrics.requests_total == 1

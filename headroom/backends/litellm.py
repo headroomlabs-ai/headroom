@@ -701,8 +701,9 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
 
 def _openai_usage_from_completion(usage: Any) -> dict[str, Any]:
     result = {
-        key: int(getattr(usage, key, 0) or 0)
+        key: int(value)
         for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        if (value := getattr(usage, key, None)) is not None
     }
     details = getattr(usage, "prompt_tokens_details", None)
     read = getattr(usage, "cache_read_input_tokens", None)
@@ -2507,7 +2508,7 @@ class LiteLLMBackend(Backend):
             kwargs.setdefault("timeout", _upstream_timeout())
             response = await acompletion(**kwargs)
 
-            usage_block = _openai_usage_from_completion(response.usage)
+            usage_block = _openai_usage_from_completion(getattr(response, "usage", None))
             if "prompt_tokens_details" in usage_block:
                 usage_block.setdefault("cache_read_input_tokens", 0)
                 usage_block.setdefault("cache_creation_input_tokens", 0)

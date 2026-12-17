@@ -917,6 +917,7 @@ class PrometheusMetrics:
         # split) records nothing in either bucket.
         input_provider_reported: bool | None = None,
         billed_calls: tuple = (),
+        failed: bool = False,
     ):
         """Record metrics for a request.
 
@@ -1001,6 +1002,17 @@ class PrometheusMetrics:
             billed_calls=billed_calls,
         )
         async with self._lock:
+            self.tokens_input_total += input_tokens
+            if input_provider_reported is True:
+                self.tokens_input_provider_reported_total += input_tokens
+                self.requests_input_provider_reported += 1
+            elif input_provider_reported is False and input_tokens > 0:
+                self.tokens_input_estimated_total += input_tokens
+                self.requests_input_estimated += 1
+            self.tokens_output_total += output_tokens
+            if failed:
+                return
+
             self.requests_total += 1
             self.requests_by_provider[provider] += 1
             # Cap client-supplied model cardinality. `model` is client-controlled
@@ -1033,14 +1045,6 @@ class PrometheusMetrics:
             if cached:
                 self.requests_cached += 1
 
-            self.tokens_input_total += input_tokens
-            if input_provider_reported is True:
-                self.tokens_input_provider_reported_total += input_tokens
-                self.requests_input_provider_reported += 1
-            elif input_provider_reported is False and input_tokens > 0:
-                self.tokens_input_estimated_total += input_tokens
-                self.requests_input_estimated += 1
-            self.tokens_output_total += output_tokens
             self.tokens_saved_total += tokens_saved
             self.tool_search_saved_total += max(0, int(tool_search_saved))
             for item in savings_attribution or ():

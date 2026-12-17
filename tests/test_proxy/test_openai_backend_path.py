@@ -250,7 +250,7 @@ def test_litellm_vertex_backend_path_preserves_max_tokens_and_vendor_fields():
     assert "max_completion_tokens" not in kwargs["extra_body"]
 
 
-def test_backend_response_with_ccr_tool_call_is_intercepted_and_resolved():
+def test_backend_response_with_ccr_tool_call_is_intercepted_and_resolved(ccr_marker):
     """OpenAI-shape response carrying headroom_retrieve → CCR handler resolves it."""
     config = _make_config()
     # First response: tool_call for headroom_retrieve
@@ -318,7 +318,7 @@ def test_backend_response_with_ccr_tool_call_is_intercepted_and_resolved():
                 "/v1/chat/completions",
                 json={
                     "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "stream": False,
                 },
                 headers={"Authorization": "Bearer test-key"},
@@ -333,7 +333,7 @@ def test_backend_response_with_ccr_tool_call_is_intercepted_and_resolved():
     assert resp.json()["choices"][0]["message"]["content"] == "Resolved!"
 
 
-def test_backend_ccr_intercept_exception_is_reraised_not_swallowed():
+def test_backend_ccr_intercept_exception_is_reraised_not_swallowed(ccr_marker):
     """CCR resolution failure on the backend path → 500, NOT silent fallback to original body."""
     config = _make_config()
     tool_call_response = {
@@ -393,7 +393,7 @@ def test_backend_ccr_intercept_exception_is_reraised_not_swallowed():
                 "/v1/chat/completions",
                 json={
                     "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": ccr_marker[0]}],
                     "stream": False,
                 },
                 headers={"Authorization": "Bearer test-key"},

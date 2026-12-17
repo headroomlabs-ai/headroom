@@ -527,10 +527,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
          (skipped when logger is None, i.e. ``--no-request-logging``)
       4. structured PERF log line — consumed by ``headroom perf``
 
-    A rejected outcome (``status_code >= 400``, e.g. a 429 rate limit or a 529
-    surfaced after retry exhaustion) short-circuits before effects 1-4: it
-    records the request under the counter that names what happened and returns,
-    so a turn the provider never billed cannot feed the success stats.
+    Rejected outcomes record the failure and any observed billed usage.
+    Savings and per-request success logs require a successful outcome.
 
     Takes the handler as a free argument rather than ``self`` so this
     function is callable from:
@@ -577,8 +575,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    Placed before the 5xx short-circuit, for the same reason the Copilot
     #    relabel above is: a session's failure count has to see upstream
     #    failures, and per-session error rate is exactly the signal that shows a
-    #    provider going flaky for real users. Everything below this point is
-    #    success-only bookkeeping.
+    #    provider going flaky for real users.
     #
     #    Synchronous but allocation-light, and swallows its own exceptions — the
     #    beacon must never add latency to, or take down, the request path.
@@ -588,20 +585,6 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         # Only a request the provider served becomes the next one's baseline.
         get_item_ledger().settle(outcome.savings_measure, succeeded=outcome.status_code < 400)
 
-    # A rejected turn must not feed the savings/cost/log success stats; that
-    # would let a request the provider never billed inflate the save-rate.
-    # Record it under the counter that names what happened, and stop.
-    #
-    # This covers 4xx as well as 5xx. A 4xx is an error the PROXY served but the
-    # PROVIDER did not: nothing was generated, so nothing was billed, so
-    # compression on that turn saved exactly nothing. Counting it anyway is not a
-    # rounding error — measured on a real session where 143 of 300 turns came
-    # back 429 ("Usage credits are required for fast mode"), 46.5% of the
-    # headline `total_saved` was compression on turns Anthropic rejected, and
-    # `requests.rate_limited` still read 0 because only Headroom's own limiter
-    # ever incremented it. The 60M `tokens.input` and the $8.90 compression
-    # savings shown against a $2.26 measured spend came from the same place.
-    #
     # 429 goes to record_rate_limited rather than record_failed: an upstream rate
     # limit is the one 4xx a user is expected to act on (back off, raise a cap),
     # and folding it into a generic failure count hides exactly that. Both
@@ -613,12 +596,20 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # raise our cap vs. back off / shard keys — so they must stay separable
     # (issue #3696). ``outcome.provider`` is the already-Copilot-relabelled
     # value, matching every other provider-labelled metric on this path.
-    if outcome.status_code >= 400:
+    failed = outcome.status_code >= 400
+    if failed:
         if outcome.status_code == 429:
             await handler.metrics.record_rate_limited(provider=outcome.provider, source="upstream")
         else:
             await handler.metrics.record_failed(provider=outcome.provider)
-        return
+        if not (
+            outcome.billed_calls
+            or outcome.provider_input_tokens
+            or outcome.output_tokens
+            or outcome.cache_read_tokens
+            or outcome.cache_write_tokens
+        ):
+            return
 
     # Output-shaping savings ledger (counterfactual estimator). The shaper
     # tags each request's (arm, stratum) onto ``transforms_applied``; feed the
@@ -628,7 +619,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # High end of the range when the saving is modelled from benchmark factors;
     # equal to the point estimate otherwise. Only the lifetime totals carry it.
     output_tokens_saved_high_est = 0
-    if any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied):
+    if not failed and any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied):
         try:
             from headroom.proxy.output_savings import get_recorder
 
@@ -664,8 +655,12 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Savings that are new to this conversation: the part of this request's
     # removal priced as fresh input. Falls back to ``tokens_saved`` on paths
     # that do not distinguish. See ``conversation_savings``.
-    novel_tokens_saved = get_conversation_savings().novel(
-        outcome.conversation_key, outcome.conversation_tokens_saved
+    novel_tokens_saved = (
+        0
+        if failed
+        else get_conversation_savings().novel(
+            outcome.conversation_key, outcome.conversation_tokens_saved
+        )
     )
     if novel_tokens_saved is None:
         novel_tokens_saved = outcome.tokens_saved
@@ -678,7 +673,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # running total, so a turn that carries a deferred frame's savings (the
     # Responses WebSocket) cannot book the standing removal twice.
     replayed_tokens_saved = 0
-    if outcome.conversation_key and outcome.conversation_tokens_saved is not None:
+    if not failed and outcome.conversation_key and outcome.conversation_tokens_saved is not None:
         standing = min(outcome.tokens_saved, int(outcome.conversation_tokens_saved))
         replayed_tokens_saved = max(0, standing - novel_tokens_saved)
     booked_tokens_saved = novel_tokens_saved + replayed_tokens_saved
@@ -696,7 +691,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Best-effort: a handler without a pipeline manager, or an extension that
     # raises, must not affect the response or the stats below.
     _pipeline = getattr(handler, "pipeline_extensions", None)
-    if _pipeline is not None and getattr(_pipeline, "enabled", False):
+    if not failed and _pipeline is not None and getattr(_pipeline, "enabled", False):
         try:
             from headroom.pipeline import OutcomeSnapshot, PipelineStage
 
@@ -737,7 +732,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # Tool-schema savings (deferral + turn-hook tool shrink) live in per-request
     # tags and never move tok_before/after; aggregate them into Metrics so the
     # session summary / cost summary / all-layers total can surface the layer.
-    tool_search_saved = tool_schema_saved_from_tags(outcome.tags or {})
+    tool_search_saved = 0 if failed else tool_schema_saved_from_tags(outcome.tags or {})
     savings_breakdown = from_tags(outcome.tags)
 
     # Stage timings contributed from OUTSIDE the handler, folded in here rather
@@ -762,7 +757,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #
     # Deliberately NOT used for any delta: differencing this against
     # ``original_tokens`` mixes tokenizer scales. See the field docs.
-    billed_input_tokens = outcome.provider_input_tokens or outcome.optimized_tokens
+    billed_input_tokens = outcome.provider_input_tokens or (
+        0 if failed else outcome.optimized_tokens
+    )
     input_estimated = outcome.input_tokens_estimated or any(
         call.input_estimated for call in outcome.billed_calls
     )
@@ -805,6 +802,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         cache_inferred=outcome.cache_inferred,
         input_provider_reported=input_provider_reported,
         billed_calls=outcome.billed_calls,
+        **({"failed": True} if failed else {}),
     )
 
     # 2. Cost tracker (optional).
@@ -839,6 +837,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                 else {}
             ),
         )
+
+    if failed:
+        return
 
     # 3. Per-request log (optional). The ``client`` outcome field is
     #    copied into ``tags["client"]`` so the dashboard's existing
