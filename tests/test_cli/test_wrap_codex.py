@@ -2745,6 +2745,37 @@ def test_unwrap_codex_keeps_user_feature_keys(
     assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, False),
+        ("{not json", True),
+        ("[]", True),
+        ('{"hooks": {}}', False),
+        ('{"hooks": {"PreToolUse": []}}', False),
+        ('{"hooks": {"PreToolUse": [{"hooks": []}]}}', True),
+    ],
+)
+def test_hooks_file_has_hooks_keeps_flag_when_unsure(
+    tmp_path: Path, content: str | None, expected: bool
+) -> None:
+    """An unreadable or unexpected hooks.json counts as still in use, so unwrap
+    keeps the feature flag rather than silently disabling the user's hooks."""
+    hooks_file = tmp_path / "hooks.json"
+    if content is not None:
+        hooks_file.write_text(content, encoding="utf-8")
+
+    assert wrap_mod._hooks_file_has_hooks(hooks_file) is expected
+
+
+def test_remove_codex_managed_hooks_leaves_invalid_json_alone(tmp_path: Path) -> None:
+    hooks_file = tmp_path / "hooks.json"
+    hooks_file.write_text("{not json", encoding="utf-8")
+
+    assert wrap_mod._remove_codex_managed_hooks(hooks_file) is False
+    assert hooks_file.read_text(encoding="utf-8") == "{not json"
+
+
 def test_unwrap_codex_cleans_hooks_left_by_earlier_unwrap(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
