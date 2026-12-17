@@ -270,7 +270,7 @@ def _read_shared_events(window_seconds: int = SESSION_WINDOW_SECONDS) -> list[di
     events: list[dict[str, Any]] = []
     keep_lines: list[str] = []
     try:
-        with open(SHARED_STATS_FILE, newline="\n") as f:
+        with open(SHARED_STATS_FILE, newline="") as f:
             if _HAS_FCNTL:
                 fcntl.flock(f, fcntl.LOCK_SH)
             lines = f.readlines()
@@ -307,7 +307,7 @@ def _read_shared_events(window_seconds: int = SESSION_WINDOW_SECONDS) -> list[di
                     fcntl.flock(f, fcntl.LOCK_EX)
                     # A writer may have appended since the shared lock was released.
                     # Leave a changed log for the next reader rather than dropping new rows.
-                    if f.readlines() == lines:
+                    if f.read() == "".join(lines):
                         f.seek(0)
                         f.writelines(keep_lines)
                         f.truncate()

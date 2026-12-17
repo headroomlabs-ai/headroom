@@ -72,6 +72,20 @@ def test_shared_stats_skip_invalid_rows_without_losing_later_events(
     assert mcp_server._read_shared_events(window_seconds=60) == [before, after]
 
 
+def test_shared_stats_preserve_mixed_line_endings_during_pruning(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "session_stats.jsonl"
+    monkeypatch.setattr(mcp_server, "SHARED_STATS_FILE", path)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: 1001.0)
+    path.write_bytes(b'{"timestamp":1}\r\n{"timestamp":999}\r{"timestamp":1000}\n')
+
+    assert mcp_server._read_shared_events(window_seconds=60) == [
+        {"timestamp": 999},
+        {"timestamp": 1000},
+    ]
+    if mcp_server._HAS_FCNTL:
+        assert path.read_bytes() == b'{"timestamp":999}\n{"timestamp":1000}\n'
+
+
 @pytest.mark.skipif(not mcp_server._HAS_FCNTL, reason="requires locked pruning")
 def test_shared_stats_preserve_append_between_read_and_prune(monkeypatch, tmp_path) -> None:
     path = tmp_path / "session_stats.jsonl"
