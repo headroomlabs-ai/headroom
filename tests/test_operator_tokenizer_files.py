@@ -306,3 +306,72 @@ def test_an_unknown_home_directory_keeps_the_built_in_counter(
     configured = get_tokenizer("gpt-4o")
     assert type(configured) is type(builtin)
     assert configured.count_text(TEXT) == builtin.count_text(TEXT)
+
+
+def _write_model_dir(model_dir: Path) -> Path:
+    _write_tokenizer(model_dir / "tokenizer.json")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "[UNK]"})
+    )
+    return model_dir
+
+
+def _verify(*args: str):
+    from click.testing import CliRunner
+
+    from headroom.cli.main import main
+
+    return CliRunner().invoke(main, ["verify-hf-cache", *args])
+
+
+@pytest.mark.parametrize("key", ["qwen2.5-7b", "qwen2.5-"])
+@pytest.mark.parametrize("layout", ["file", "directory"])
+def test_verify_accepts_a_loadable_local_tokenizer_for_the_model(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str, layout: str
+) -> None:
+    """An offline host counting with its local tokenizer needs no Hub snapshot."""
+    monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+    if layout == "file":
+        target = _write_tokenizer(tmp_path / "local" / "tokenizer.json")
+    else:
+        target = _write_model_dir(tmp_path / "local")
+    _configure(monkeypatch, {key: str(target)})
+    cache = tmp_path / "hub"
+    cache.mkdir()
+
+    assert get_tokenizer("qwen2.5-7b").count_text(TEXT) == 30
+    result = _verify(str(cache), "--no-kompress", "--model", "qwen2.5-7b")
+    assert result.exit_code == 0, result.output
+    assert "OK" in result.output
+
+
+@pytest.mark.parametrize("bad", ["missing", "empty"])
+def test_verify_still_checks_the_hub_when_the_local_tokenizer_cannot_load(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad: str
+) -> None:
+    """The runtime falls back to the Hub tokenizer, so the verifier must too."""
+    target = tmp_path / "local" / "tokenizer.json"
+    if bad == "empty":
+        target.parent.mkdir(parents=True)
+        target.write_text("")
+    _configure(monkeypatch, {"qwen2.5-": str(target)})
+    cache = tmp_path / "hub"
+    cache.mkdir()
+
+    result = _verify(str(cache), "--no-kompress", "--model", "qwen2.5-7b")
+    assert result.exit_code == 1
+    assert "MISSING" in result.output and "Qwen" in result.output
+
+
+def test_an_explicit_tokenizer_repo_is_checked_despite_a_local_override(
+    registry: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, {"qwen2.5-": str(_write_model_dir(tmp_path / "local"))})
+    cache = tmp_path / "hub"
+    cache.mkdir()
+
+    result = _verify(
+        str(cache), "--no-kompress", "--model", "qwen2.5-7b", "--tokenizer-repo", "Qwen/Qwen2.5-7B"
+    )
+    assert result.exit_code == 1
+    assert "Qwen/Qwen2.5-7B" in result.output or "Qwen--Qwen2.5-7B" in result.output

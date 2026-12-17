@@ -22,6 +22,20 @@ def _snapshot(cache: Path, repo: str, pin: str) -> Path:
     return cache / f"models--{repo.replace('/', '--')}" / "snapshots" / pin
 
 
+def _local_tokenizer_loads(model: str) -> bool:
+    """Whether the runtime counts ``model`` with an operator-configured local tokenizer.
+
+    Uses the registry's own matching (exact name, then longest prefix) and its
+    own loader, so this agrees with what ``get_tokenizer(model)`` will use.
+    """
+    from headroom.model_limits import configured_tokenizer_file, load_tokenizer_settings
+    from headroom.tokenizers.huggingface import _load_local_tokenizer
+
+    _, files = load_tokenizer_settings()
+    path = configured_tokenizer_file(model, files)
+    return path is not None and _load_local_tokenizer(path) is not None
+
+
 def check(
     cache: Path,
     *,
@@ -112,7 +126,12 @@ def check(
     # literal id would pass while the runtime asks for a snapshot this guide
     # never seeded, and falls back to estimation. So `model` resolves exactly as
     # the runtime does.
-    if model:
+    #
+    # An operator's local tokenizer for this model (``tokenizers`` in
+    # HEADROOM_MODEL_LIMITS / models.json) replaces the Hub one at runtime, so
+    # the Hub snapshot is only needed when no entry matches or the configured
+    # file or directory cannot be loaded (the runtime then falls back to it).
+    if model and not _local_tokenizer_loads(model):
         want(
             get_tokenizer_name(model),
             "tokenizer.json",
