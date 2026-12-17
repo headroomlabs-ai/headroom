@@ -413,6 +413,25 @@ headroom proxy --memory
 headroom proxy --learn --min-evidence 3
 ```
 
+## Deployment presets
+
+Most deployments differ on a handful of decisions: how much request content Headroom may keep, whether Kompress runs inside requests, and whether anything is written to disk or sent out. `HEADROOM_PRESET` (or `headroom proxy --preset`) makes those decisions in one setting. It fills in the variables below before the proxy reads its configuration, so anything you set yourself still wins, except where `provider-zdr` refuses it.
+
+| Deployment | Preset | What it sets |
+|------------|--------|--------------|
+| Laptop or workstation (`headroom wrap`, `headroom proxy`) | `laptop` | Nothing: today's defaults. |
+| Inference provider or gateway, no zero-data-retention promise | `provider` | `HEADROOM_DISABLE_KOMPRESS=1` |
+| Inference provider's "No content" retention tier | `provider-zdr` | `HEADROOM_DISABLE_KOMPRESS=1`, `HEADROOM_STATELESS=1`, `HEADROOM_CCR_BACKEND=memory`, `HEADROOM_STATE=no_content`, `HEADROOM_TELEMETRY=off`, `HEADROOM_BEACON=off`, `ROUTEMEGOOD_PERSIST=0`, `HEADROOM_KIRO_TOOL_CAPTURE=`, `HEADROOM_KIRO_TURNLOG=` |
+| Gateway with no Redis or writable disk (read-only container) | `gateway-stateless` | `HEADROOM_DISABLE_KOMPRESS=1`, `HEADROOM_STATELESS=1`, `HEADROOM_CCR_BACKEND=memory`, `HEADROOM_STATE=no_content`, `ROUTEMEGOOD_PERSIST=0` |
+
+`HEADROOM_DISABLE_KOMPRESS=1` stops Kompress inside requests, where it costs seconds per call on a CPU. Condensing tool and skill descriptions loads its own model and keeps working. Builds that do not know `HEADROOM_STATE` ignore it; the other variables give the same result.
+
+`provider-zdr` keeps request content only in process memory, and refuses to start (exit code 2) when a setting would keep it longer: `HEADROOM_CCR_BACKEND` other than `memory`, `HEADROOM_COMPRESS_SESSION_STORE`, `HEADROOM_LOG_MESSAGES` or `--log-messages`, `HEADROOM_CODEX_WIRE_DEBUG` or `--codex-wire-debug`, `HEADROOM_STATELESS` not true, `HEADROOM_STATE` other than `no_content`/`none`, and `HEADROOM_TELEMETRY=on` or `--telemetry`.
+
+With several replicas and no shared store, send every request of a session to the same replica, keyed on `prompt_cache_key` or the session id. Providers already do this to keep their own prompt cache warm; Headroom's in-memory session state then stays on the replica that built it.
+
+The proxy logs the preset at startup, with what it set and what you overrode. `headroom doctor` shows the preset and, for each variable a preset can set, its value and whether it came from the preset, the environment or the default.
+
 ## Environment Variables
 
 | Variable | Description | Default |
@@ -428,6 +447,7 @@ headroom proxy --learn --min-evidence 3
 | `HEADROOM_HTTP_PROXY` | HTTP proxy URL for upstream provider requests only; HTTPS provider APIs use CONNECT | -- |
 | `HEADROOM_BUDGET` | Daily budget limit in USD | -- |
 | `HEADROOM_TELEMETRY` | Set to `on` for **local-only** usage stats (powers your own `/stats` and dashboard; nothing is sent externally) | `off` |
+| `HEADROOM_PRESET` | Deployment preset: `laptop`, `provider`, `provider-zdr` or `gateway-stateless`; see [deployment presets](#deployment-presets) | -- |
 | `HEADROOM_STATELESS` | Set to `true` to disable filesystem writes | `false` |
 | `HEADROOM_MODEL_LIMITS` | Custom model config (JSON string or file path) | -- |
 | `HEADROOM_LOSSLESS_COMPACTION` | Set to `0` to disable the byte-reversible lossless folds (grep heading, log run-collapse, diff/config folds) while leaving the rest of the compression pipeline active. Read per request, so the proxy's `/admin/runtime-env` hot-sync applies without a restart. | `1` |

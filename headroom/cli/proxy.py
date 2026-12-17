@@ -371,7 +371,32 @@ def dashboard(port: int | None, no_open: bool) -> None:
             pass
 
 
+def _apply_preset_option(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    """Apply --preset / HEADROOM_PRESET before Click reads other options' env vars."""
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    if value:
+        os.environ[presets.PRESET_ENV] = value
+    try:
+        presets.apply_preset()
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
+
+
 @main.command()
+@click.option(
+    "--preset",
+    envvar="HEADROOM_PRESET",
+    is_eager=True,
+    expose_value=False,
+    callback=_apply_preset_option,
+    help=(
+        "Configure Headroom for a deployment type: laptop, provider, provider-zdr or "
+        "gateway-stateless. Explicit settings win, except values provider-zdr refuses "
+        "(env: HEADROOM_PRESET)"
+    ),
+)
 @click.option(
     "--headroom-deployment-profile",
     hidden=True,
@@ -1580,6 +1605,19 @@ def proxy(
         os.environ["HEADROOM_CODEX_WIRE_DEBUG_DIR"] = codex_wire_debug_dir or str(
             _paths.codex_wire_debug_dir()
         )
+
+    # provider-zdr also refuses the content-keeping CLI flags (--telemetry
+    # and --codex-wire-debug wrote their env vars just above).
+    from headroom import presets
+    from headroom.exceptions import ConfigurationError
+
+    try:
+        presets.refuse_loosening(
+            {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if log_messages else {})}
+        )
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
+    presets.log_active_preset()
 
     # Stateless mode: suppress TOIN filesystem persistence, and export the flag
     # so code that runs before the proxy records it (the update check) and

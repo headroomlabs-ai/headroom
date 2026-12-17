@@ -7312,8 +7312,13 @@ def create_app_from_env() -> FastAPI:
     # Seed the coding-profile defaults into the process env BEFORE reading config,
     # so the uvicorn factory launch gets Headroom's out-of-box posture (cache mode,
     # tool-search, dedupe, read protection, …). setdefault → explicit env wins.
+    from headroom import presets
     from headroom.agent_savings import seed_proxy_env_defaults
 
+    # A uvicorn worker inherits the parent's preset; a factory launched
+    # directly (uvicorn --factory) applies HEADROOM_PRESET here.
+    presets.apply_preset()
+    presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
     config.profile_seeded_env_keys = frozenset(
@@ -8049,6 +8054,17 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    from headroom import presets
+
+    try:
+        presets.apply_preset()  # before the env reads below; explicit env wins
+        presets.refuse_loosening(
+            {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if args.log_messages else {})}
+        )
+    except ConfigurationError as exc:
+        parser.error(str(exc))
+    presets.log_active_preset()
 
     # Environment variable defaults (HEADROOM_* prefix)
     # CLI args override env vars, env vars override ProxyConfig defaults

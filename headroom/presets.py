@@ -1,0 +1,150 @@
+"""Deployment presets: one setting, ``HEADROOM_PRESET``, for a deployment type.
+
+A preset fills in a few environment variables before the proxy reads its
+configuration. Anything the operator set (environment, settings.json, CLI flag)
+wins, except under ``provider-zdr``: there a value that would keep request
+content longer than a provider's "No content" retention tier allows is refused.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Callable, Mapping, MutableMapping
+
+from headroom.exceptions import ConfigurationError
+
+logger = logging.getLogger(__name__)
+
+PRESET_ENV = "HEADROOM_PRESET"
+# Variables the preset itself set. A re-exec'd proxy or a uvicorn worker
+# inherits them, and must still report them as preset values, not overrides.
+_SET_BY_PRESET_ENV = "_HEADROOM_PRESET_SET"
+
+# Kompress inside requests stalls 3-15 s on a CPU. Condensing tool and skill
+# descriptions loads its own model and does not read this variable.
+_NO_IN_REQUEST_KOMPRESS = {"HEADROOM_DISABLE_KOMPRESS": "1"}
+_STATELESS = {
+    "HEADROOM_STATELESS": "1",
+    "HEADROOM_CCR_BACKEND": "memory",
+    "ROUTEMEGOOD_PERSIST": "0",
+    # Read by builds that know HEADROOM_STATE; ignored by older ones.
+    "HEADROOM_STATE": "no_content",
+}
+
+PRESETS: dict[str, dict[str, str]] = {
+    "laptop": {},
+    "provider": dict(_NO_IN_REQUEST_KOMPRESS),
+    "gateway-stateless": {**_NO_IN_REQUEST_KOMPRESS, **_STATELESS},
+    "provider-zdr": {
+        **_NO_IN_REQUEST_KOMPRESS,
+        **_STATELESS,
+        "HEADROOM_TELEMETRY": "off",
+        "HEADROOM_BEACON": "off",
+        # The Kiro extension treats an empty value as "do not record".
+        "HEADROOM_KIRO_TOOL_CAPTURE": "",
+        "HEADROOM_KIRO_TURNLOG": "",
+    },
+}
+
+_ZDR = "provider-zdr"
+_TRUE = ("1", "true", "yes", "on")
+# provider-zdr refuses these values: each keeps request content somewhere
+# that outlives the request (Redis, disk, logs) or sends data out.
+_ZDR_LOOSENING: dict[str, Callable[[str], bool]] = {
+    "HEADROOM_CCR_BACKEND": lambda v: v not in ("", "memory"),
+    "HEADROOM_COMPRESS_SESSION_STORE": lambda v: v != "",
+    "HEADROOM_LOG_MESSAGES": lambda v: v in _TRUE,
+    "HEADROOM_CODEX_WIRE_DEBUG": lambda v: v in _TRUE,
+    "HEADROOM_STATELESS": lambda v: v not in _TRUE,
+    "HEADROOM_STATE": lambda v: v not in ("no_content", "none"),
+    "HEADROOM_TELEMETRY": lambda v: v in (*_TRUE, "enable", "enabled"),
+}
+
+
+def active_preset(environ: Mapping[str, str] = os.environ) -> str | None:
+    """Return the preset named by ``HEADROOM_PRESET``, or None when unset.
+
+    Raises ConfigurationError for a name that is not a preset.
+    """
+    name = environ.get(PRESET_ENV, "").strip().lower()
+    if not name:
+        return None
+    if name not in PRESETS:
+        raise ConfigurationError(
+            f"{PRESET_ENV}={name!r} is not a preset; use one of {', '.join(PRESETS)}."
+        )
+    return name
+
+
+def _set_by_preset(environ: Mapping[str, str]) -> set[str]:
+    return {v for v in environ.get(_SET_BY_PRESET_ENV, "").split(",") if v}
+
+
+def apply_preset(environ: MutableMapping[str, str] = os.environ) -> str | None:
+    """Fill in the active preset's variables that are not already set.
+
+    Returns the preset name (None when no preset is set). Raises
+    ConfigurationError for an unknown preset or, under ``provider-zdr``, for a
+    value that loosens retention.
+    """
+    name = active_preset(environ)
+    if name is None:
+        return None
+    values = PRESETS[name]
+    newly_set = {var for var in values if var not in environ}
+    for var in newly_set:
+        environ[var] = values[var]
+    set_by_preset = _set_by_preset(environ) | newly_set
+    if set_by_preset:
+        environ[_SET_BY_PRESET_ENV] = ",".join(sorted(set_by_preset))
+    refuse_loosening(environ)
+    return name
+
+
+def refuse_loosening(environ: Mapping[str, str]) -> None:
+    """Under ``provider-zdr``, raise ConfigurationError for a loosening value."""
+    if active_preset(environ) != _ZDR:
+        return
+    for var, loosens in _ZDR_LOOSENING.items():
+        if var in environ and loosens(environ[var].strip().lower()):
+            raise ConfigurationError(
+                f"{var}={environ[var]!r} keeps request content longer than "
+                f"{PRESET_ENV}={_ZDR} allows; unset {var} (environment or settings.json) or choose another preset."
+            )
+
+
+def preset_sources(environ: Mapping[str, str] = os.environ) -> list[tuple[str, str, str]]:
+    """(variable, effective value, source) for every preset-owned variable.
+
+    Source is ``preset`` (the active preset set it), ``environment`` (the
+    operator set it) or ``default`` (unset; Headroom's built-in default).
+    """
+    values = PRESETS.get(environ.get(PRESET_ENV, "").strip().lower(), {})
+    set_by_preset = _set_by_preset(environ)
+    rows = []
+    for var in sorted({var for preset in PRESETS.values() for var in preset}):
+        if var in environ and var not in set_by_preset:
+            rows.append((var, environ[var], "environment"))
+        elif var in values:
+            rows.append((var, values[var], "preset"))
+        else:
+            rows.append((var, "(unset)", "default"))
+    return rows
+
+
+def log_active_preset(environ: Mapping[str, str] = os.environ) -> None:
+    """Log the active preset, what it set and what the operator overrode."""
+    name = active_preset(environ)
+    if name is None:
+        return
+    values = PRESETS[name]
+    rows = [row for row in preset_sources(environ) if row[0] in values]
+    set_here = [f"{var}={value}" for var, value, source in rows if source == "preset"]
+    overridden = [f"{var}={value}" for var, value, source in rows if source == "environment"]
+    logger.info(
+        "Preset %s: set %s; overridden by environment: %s",
+        name,
+        ", ".join(set_here) or "nothing",
+        ", ".join(overridden) or "nothing",
+    )
