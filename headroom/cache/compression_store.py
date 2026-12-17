@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..exceptions import StorageError
 from ..log_safety import describe_exception, safe_id
+from .memory_budget import budget_bytes
 
 if TYPE_CHECKING:
     from ..memory.tracker import ComponentStats
@@ -56,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CCR_TTL_SECONDS = 1800  # session-scale; override via HEADROOM_CCR_TTL_SECONDS
 CCR_TTL_SECONDS_ENV = "HEADROOM_CCR_TTL_SECONDS"
+# Byte budget for an in-process backend: original + compressed text held.
+CCR_MEMORY_MAX_MB_ENV = "HEADROOM_CCR_MEMORY_MAX_MB"
+DEFAULT_CCR_MEMORY_MAX_MB = 256
 
 _RETRIEVAL_LOG_PREVIEW_CHARS = 4096
 # Previews carry verbatim tool-result content (post-redaction) — source code,
@@ -242,6 +246,7 @@ class CompressionStore:
         default_ttl: int = DEFAULT_CCR_TTL_SECONDS,
         enable_feedback: bool = True,
         backend: CompressionStoreBackend | None = None,
+        max_bytes: int | None = None,
     ):
         """Initialize the compression store.
 
@@ -254,6 +259,9 @@ class CompressionStore:
                      defaults to SQLiteBackend for restart/multi-worker
                      safety. Custom backends can be passed for
                      persistence (MongoDB, Redis).
+            max_bytes: Byte budget for an in-process backend (one that
+                     reports ``content_bytes``); 0 = none. Default
+                     ``HEADROOM_CCR_MEMORY_MAX_MB`` (256 MB).
         """
         # Import here to avoid circular imports
         from .backends import InMemoryBackend
@@ -261,6 +269,14 @@ class CompressionStore:
         self._backend: CompressionStoreBackend = backend or InMemoryBackend()
         self._lock = threading.Lock()
         self._max_entries = max_entries
+        self._max_bytes = (
+            budget_bytes(CCR_MEMORY_MAX_MB_ENV, DEFAULT_CCR_MEMORY_MAX_MB)
+            if max_bytes is None
+            else max_bytes
+        )
+        content_bytes = getattr(self._backend, "content_bytes", None)
+        self._content_bytes = content_bytes if callable(content_bytes) else None
+        self._evictions = 0
         self._default_ttl = default_ttl
         self._enable_feedback = enable_feedback
 
@@ -452,7 +468,7 @@ class CompressionStore:
             existing = self._backend.get(hash_key)
             if existing is None:
                 if not self._backend_expires_entries:
-                    self._evict_if_needed()
+                    self._evict_if_needed(len(original) + len(compressed))
             else:
                 # Hash already present. Different content means a true (extremely
                 # rare with SHA256[:24]) collision; same content is a duplicate
@@ -818,13 +834,13 @@ class CompressionStore:
                 if self._backend_expires_entries
                 else self._backend.count(),
                 size_bytes=bytes_used,
-                budget_bytes=None,  # No budget set yet
+                budget_bytes=(self._max_bytes or None) if self._content_bytes else None,
                 # A shared store would be read whole to count these.
                 hits=0
                 if self._backend_expires_entries
                 else sum(1 for _, e in self._backend.items() if e.retrieval_count > 0),
                 misses=0,  # CompressionStore doesn't track misses directly
-                evictions=0,  # Would need to track this separately
+                evictions=self._evictions,
             )
 
     def get_retrieval_events(
@@ -921,8 +937,25 @@ class CompressionStore:
                 except Exception:
                     pass
 
-    def _evict_if_needed(self) -> None:
-        """Evict expired, then oldest live entries until below capacity.
+    def _over_capacity(self, incoming_bytes: int) -> bool:
+        """No room for one more entry of ``incoming_bytes`` (count, then byte budget)."""
+        return self._backend.count() >= self._max_entries or self._over_bytes(incoming_bytes)
+
+    def _over_bytes(self, incoming_bytes: int) -> bool:
+        """An in-process backend would pass its byte budget with ``incoming_bytes`` more.
+
+        An entry larger than the whole budget is stored without evicting the
+        rest: emptying the store for it would 404 every live marker.
+        """
+        return (
+            self._content_bytes is not None
+            and 0 < self._max_bytes
+            and incoming_bytes <= self._max_bytes
+            and self._content_bytes() + incoming_bytes > self._max_bytes
+        )
+
+    def _evict_if_needed(self, incoming_bytes: int = 0) -> None:
+        """Evict expired, then oldest live entries until there is room.
 
         MEDIUM FIX #16: Use heap for O(log n) eviction instead of O(n) scan.
         CRITICAL FIX: Track and clean stale heap entries to prevent memory leak.
@@ -932,7 +965,7 @@ class CompressionStore:
 
         backend_count = self._backend.count()
         indexed_count = max(0, len(self._eviction_heap) - self._stale_heap_entries)
-        at_capacity = backend_count >= self._max_entries
+        at_capacity = backend_count >= self._max_entries or self._over_bytes(incoming_bytes)
         if at_capacity:
             backend_revision = self._read_backend_revision()
             backend_changed = self._backend_revision_reader is not None and (
@@ -972,14 +1005,15 @@ class CompressionStore:
                 # Backend-side TTL purges leave the matching eviction tuple stale.
                 self._stale_heap_entries += 1
 
-            if not at_capacity or self._backend.count() < self._max_entries:
+            if not at_capacity or not self._over_capacity(incoming_bytes):
                 return
 
         if not at_capacity:
             return
 
         # If still at capacity, remove oldest entries using heap
-        while self._backend.count() >= self._max_entries and self._eviction_heap:
+        evicted = 0
+        while self._over_capacity(incoming_bytes) and self._eviction_heap:
             # Pop oldest from heap (O(log n))
             created_at, hash_key = heapq.heappop(self._eviction_heap)
 
@@ -991,11 +1025,19 @@ class CompressionStore:
                     self._record_eviction_success(entry)
                 self._backend.delete(hash_key)
                 self._stale_expiration_heap_entries += 1
+                evicted += 1
             else:
                 # CRITICAL FIX: This was a stale entry, decrement counter
                 # (we already popped it, so the stale entry is now gone)
                 if self._stale_heap_entries > 0:
                     self._stale_heap_entries -= 1
+        self._evictions += evicted
+        logger.debug(
+            "CCR store: evicted %d oldest entries to stay within %d entries / %d bytes",
+            evicted,
+            self._max_entries,
+            self._max_bytes,
+        )
 
     def _mark_heap_entries_stale(self) -> None:
         """Record lazy tuples invalidated by deleting or replacing an entry."""
@@ -1300,6 +1342,33 @@ def request_compression_store(store: CompressionStore | None) -> Iterator[None]:
         _request_ccr_store.reset(token)
 
 
+def refuse_shared_store_when_stateless(stateless: bool) -> None:
+    """Stateless mode keeps retrieval content in this process only.
+
+    A shared CCR backend (Redis or a plugin) or the shared ``/v1/compress``
+    session store would send original content off the host, so either one
+    with ``--stateless`` / ``HEADROOM_STATELESS`` is a startup error.
+
+    Raises:
+        ConfigurationError: ``stateless`` and a shared store is configured.
+    """
+    from ..exceptions import ConfigurationError
+
+    if not stateless:
+        return
+    backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    if backend_type not in ("", "memory", "sqlite"):
+        setting = f"HEADROOM_CCR_BACKEND={backend_type}"
+    elif os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip():
+        setting = "HEADROOM_COMPRESS_SESSION_STORE"
+    else:
+        return
+    raise ConfigurationError(
+        f"{setting} keeps request content outside this process, which stateless mode "
+        "(--stateless / HEADROOM_STATELESS) forbids; unset it or run without --stateless."
+    )
+
+
 def _create_default_ccr_backend() -> CompressionStoreBackend | None:
     """Create a CCR backend from env (e.g. HEADROOM_CCR_BACKEND=redis).
 
@@ -1317,11 +1386,12 @@ def _create_default_ccr_backend() -> CompressionStoreBackend | None:
     stateless deployments run stateless to keep off disk. The default and an
     explicit ``sqlite`` both fall back to the in-process store (retrieval then
     does not survive a restart or cross workers, which is the documented
-    stateless trade-off). A named entry-point backend is still honoured — the
-    operator chose it explicitly, and it is how a stateless multi-worker
-    deployment gets a non-file (e.g. redis) store.
+    stateless trade-off). A shared backend (redis, an entry point) or the
+    shared session store is refused: see :func:`refuse_shared_store_when_stateless`.
     """
-    from ..paths import persistence_allowed
+    from ..paths import persistence_allowed, process_is_stateless
+
+    refuse_shared_store_when_stateless(process_is_stateless())
 
     backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
     session_store = os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()

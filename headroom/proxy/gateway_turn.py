@@ -48,8 +48,9 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from headroom.cache.memory_budget import approx_bytes, budget_bytes
 from headroom.proxy.gateway_native import VIEW_MARKER as GATEWAY_NATIVE_VIEW_MARKER
 from headroom.proxy.gateway_native import native_shape, view_shape
 from headroom.proxy.gateway_responses import VIEW_MARKER as GATEWAY_RESPONSES_VIEW_MARKER
@@ -70,6 +71,9 @@ from headroom.proxy.turn_hooks import (
     run_request_hooks,
     run_response_hooks,
 )
+
+if TYPE_CHECKING:
+    from headroom.memory.tracker import ComponentStats
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,8 @@ GATEWAY_REQUEST_HEADERS: frozenset[str] = frozenset({ANTHROPIC_BETA_HEADER})
 
 DEFAULT_TURN_TTL_SECONDS = 120.0
 DEFAULT_MAX_PENDING_TURNS = 10_000
+GATEWAY_PENDING_MAX_MB_ENV = "HEADROOM_GATEWAY_PENDING_MAX_MB"
+DEFAULT_GATEWAY_PENDING_MAX_MB = 256
 DEFAULT_MAX_REDRIVES = 8
 
 # Strong references to fire-and-forget bookkeeping tasks (outcome recording
@@ -662,6 +668,8 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # Approximate bytes of ``body``, set by the registry for its byte budget.
+    size_bytes: int = 0
 
     @property
     def tool_call_provider(self) -> str:
@@ -693,6 +701,7 @@ class PendingTurnRegistry:
         *,
         ttl_seconds: float | None = None,
         max_entries: int | None = None,
+        max_bytes: int | None = None,
         on_expire: Callable[[PendingTurn], None] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -706,6 +715,13 @@ class PendingTurnRegistry:
             if max_entries is not None
             else _env_int("HEADROOM_GATEWAY_MAX_PENDING_TURNS", DEFAULT_MAX_PENDING_TURNS)
         )
+        # Approximate bytes of the pending bodies; 0 = no byte limit.
+        self.max_bytes = (
+            max_bytes
+            if max_bytes is not None
+            else budget_bytes(GATEWAY_PENDING_MAX_MB_ENV, DEFAULT_GATEWAY_PENDING_MAX_MB)
+        )
+        self._bytes = 0
         self._on_expire = on_expire
         self._clock = clock
         self._turns: OrderedDict[str, PendingTurn] = OrderedDict()
@@ -718,21 +734,44 @@ class PendingTurnRegistry:
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
+        turn.size_bytes = approx_bytes(turn.body)
         with self._lock:
             dropped = self._sweep_locked(now)
-            while len(self._turns) >= self.max_entries and self._turns:
+            while self._turns:
+                over_count = len(self._turns) >= self.max_entries
+                # A body larger than the whole budget does not empty the registry.
+                if not over_count and not (
+                    0 < turn.size_bytes <= self.max_bytes
+                    and self._bytes + turn.size_bytes > self.max_bytes
+                ):
+                    break
                 # Oldest first, but not one being driven right now: evicting
                 # it cancels the hook mid-step and its replacement response is
                 # lost (the sweep skips in-flight turns for the same reason).
-                # Only when every turn is in flight does the bound win.
+                # Only when every turn is in flight does the count bound win;
+                # the byte budget never cancels an in-flight turn.
                 oldest = next((t for t in self._turns.values() if not t.in_flight), None)
                 if oldest is None:
+                    if not over_count:
+                        break
                     _, oldest = self._turns.popitem(last=False)
                 else:
                     del self._turns[oldest.turn_id]
+                self._bytes -= oldest.size_bytes
                 self._evicted += 1
                 dropped.append(oldest)
+            previous = self._turns.pop(turn.turn_id, None)
+            if previous is not None:
+                self._bytes -= previous.size_bytes
             self._turns[turn.turn_id] = turn
+            self._bytes += turn.size_bytes
+            if dropped:
+                logger.debug(
+                    "gateway turns: dropped %d pending turns (%d pending, ~%d bytes)",
+                    len(dropped),
+                    len(self._turns),
+                    self._bytes,
+                )
         self._notify(dropped)
 
     def get(self, turn_id: str) -> PendingTurn | None:
@@ -745,7 +784,10 @@ class PendingTurnRegistry:
 
     def pop(self, turn_id: str) -> PendingTurn | None:
         with self._lock:
-            return self._turns.pop(turn_id, None)
+            turn = self._turns.pop(turn_id, None)
+            if turn is not None:
+                self._bytes -= turn.size_bytes
+            return turn
 
     def sweep(self, now: float | None = None) -> list[PendingTurn]:
         with self._lock:
@@ -757,6 +799,7 @@ class PendingTurnRegistry:
         expired = [t for t in self._turns.values() if t.deadline <= now and not t.in_flight]
         for turn in expired:
             self._turns.pop(turn.turn_id, None)
+            self._bytes -= turn.size_bytes
         self._expired += len(expired)
         return expired
 
@@ -781,7 +824,22 @@ class PendingTurnRegistry:
                 "evicted": self._evicted,
                 "ttl_seconds": self.ttl_seconds,
                 "max_entries": self.max_entries,
+                "bytes": self._bytes,
+                "max_bytes": self.max_bytes,
             }
+
+    def memory_stats(self) -> ComponentStats:
+        """Entry count and approximate bytes for ``/debug/memory``."""
+        from headroom.memory.tracker import ComponentStats
+
+        with self._lock:
+            return ComponentStats(
+                name="gateway_pending_turns",
+                entry_count=len(self._turns),
+                size_bytes=self._bytes,
+                budget_bytes=self.max_bytes or None,
+                evictions=self._evicted,
+            )
 
 
 def _spawn(coro: Any) -> asyncio.Task[Any] | None:
