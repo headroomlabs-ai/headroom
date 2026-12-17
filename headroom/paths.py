@@ -114,13 +114,16 @@ def set_process_stateless(value: bool) -> None:
 
 
 # Ordered from most to least retained; the strictest level is last.
-STATE_LEVELS = ("full", "none")
+STATE_LEVELS = ("full", "no_content", "none")
 
 
 def state_level() -> str:
     """How much customer content the process may keep: ``HEADROOM_STATE``.
 
     ``full`` (default) keeps session and cache memory between requests.
+    ``no_content`` keeps content only in short-lived process memory (session
+    trackers, compression caches, CCR): never on disk, in shared stores or in
+    logs, and implies stateless.
     ``none`` keeps no prompt, compressed text or response beyond the request
     that carried it, and implies stateless (no workspace writes).
     """
@@ -139,23 +142,24 @@ def retains_content() -> bool:
     """Whether customer content may outlive the request that carried it.
 
     Every in-memory or shared store that keeps prompt text, compressed text or
-    responses across requests consults this; ``False`` in ``HEADROOM_STATE=none``.
+    responses across requests in process memory consults this; ``False`` only in
+    ``HEADROOM_STATE=none``. Disk is governed by :func:`process_is_stateless`.
     """
 
-    # Never raises on the hot path: anything but full (or unset) keeps nothing,
-    # so a typo fails closed. ``state_level()`` reports bad values at startup.
-    return _env("HEADROOM_STATE").lower() in ("", "full")
+    # Never raises on the hot path: an unknown value keeps nothing, so a typo
+    # fails closed. ``state_level()`` reports bad values at startup.
+    return _env("HEADROOM_STATE").lower() in ("", "full", "no_content")
 
 
 def process_is_stateless() -> bool:
     """True when the process must not write to the workspace.
 
     True if ``set_process_stateless(True)`` was called, the ``HEADROOM_STATELESS``
-    environment variable is set, or ``HEADROOM_STATE=none``, so non-proxy
-    entrypoints honor it too.
+    environment variable is set, or ``HEADROOM_STATE`` is anything but ``full``,
+    so non-proxy entrypoints honor it too.
     """
 
-    if _PROCESS_STATELESS or not retains_content():
+    if _PROCESS_STATELESS or _env("HEADROOM_STATE").lower() not in ("", "full"):
         return True
     return _env("HEADROOM_STATELESS").lower() in ("1", "true", "yes", "on")
 

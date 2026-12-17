@@ -987,52 +987,63 @@ def _is_refused_browser_request(request: Request) -> bool:
     return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
-def _check_state_none(config: ProxyConfig) -> None:
-    """Refuse settings that keep request content, under ``HEADROOM_STATE=none``.
+def _check_state_level(config: ProxyConfig, level: str) -> None:
+    """Refuse settings a ``HEADROOM_STATE`` level forbids (``no_content``, ``none``).
 
-    The one check: ``run_server`` calls it before uvicorn forks workers (a
-    worker that raises is respawned forever) and ``_apply_state_none`` calls it
-    for embedders that build the app directly.
+    Both levels forbid content on disk, in shared stores and in logs; ``none``
+    also forbids keeping it in memory for a later turn. The one check:
+    ``run_server`` calls it before uvicorn forks workers (a worker that raises
+    is respawned forever) and ``_apply_state_level`` calls it for embedders
+    that build the app directly.
     """
     from headroom.cache.shared_sessions import STORE_ENV
     from headroom.proxy.helpers import codex_wire_debug_enabled
     from headroom.proxy.probe_recorder import RECORD_DIR_ENV
 
     ccr_backend = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    ccr_retrieval = (os.environ.get("HEADROOM_CCR_RETRIEVAL") or "").strip().lower()
     keepers = {
         "--log-messages / HEADROOM_LOG_MESSAGES": config.log_full_messages,
         "--codex-wire-debug / HEADROOM_CODEX_WIRE_DEBUG": codex_wire_debug_enabled(),
         RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
         f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
+        "HEADROOM_CCR_RETRIEVAL=file (originals on disk)": ccr_retrieval == "file",
         f"{STORE_ENV} (session transcripts in Redis)": bool(os.environ.get(STORE_ENV, "").strip()),
-        "HEADROOM_BACKGROUND_COMPRESSION": os.environ.get("HEADROOM_BACKGROUND_COMPRESSION", "")
-        .strip()
-        .lower()
+        # Kept in process memory for the next turn: allowed in no_content only.
+        "HEADROOM_BACKGROUND_COMPRESSION": level == "none"
+        and os.environ.get("HEADROOM_BACKGROUND_COMPRESSION", "").strip().lower()
         in ("1", "true", "yes", "on"),
     }
     for setting, enabled in keepers.items():
         if enabled:
             raise ConfigurationError(
-                f"{setting} keeps request content outside the request, which "
-                "HEADROOM_STATE=none forbids; unset one of them."
+                f"{setting} keeps request content where HEADROOM_STATE={level} "
+                "forbids it; unset one of them."
             )
 
 
-def _apply_state_none(config: ProxyConfig) -> None:
-    """``HEADROOM_STATE=none``: keep no customer content beyond one request.
+def _apply_state_level(config: ProxyConfig, level: str) -> None:
+    """Apply a ``HEADROOM_STATE`` stricter than ``full``.
 
-    Turns off what would keep it (disk writes, the semantic cache) and refuses
-    settings that exist only to keep it. The per-session tracker, compression
-    caches and router result cache consult ``paths.retains_content()`` directly.
+    Both levels write nothing to disk and turn the semantic cache off (it holds
+    whole responses and adds nothing to savings). ``none`` also stops every
+    in-memory store that keeps content for a later turn; those stores consult
+    ``paths.retains_content()`` directly.
     """
-    _check_state_none(config)
+    _check_state_level(config, level)
     config.stateless = True
     config.cache_enabled = False
-    logger.info(
-        "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "
-        "snapshots and compression caches request-scoped, router result and "
-        "thinking caches off"
-    )
+    if level == "none":
+        logger.info(
+            "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "
+            "snapshots and compression caches request-scoped, router result and "
+            "thinking caches off"
+        )
+    else:
+        logger.info(
+            "HEADROOM_STATE=no_content: no disk writes, semantic cache off; session "
+            "and compression state kept in process memory only"
+        )
 
 
 def _apply_stateless_persistence(config: ProxyConfig) -> None:
@@ -1238,8 +1249,9 @@ class HeadroomProxy(
         # (output-savings recorder, etc.) can skip workspace writes.
         from headroom import paths as _hr_paths
 
-        if _hr_paths.state_level() == "none":
-            _apply_state_none(config)
+        _state = _hr_paths.state_level()
+        if _state != "full":
+            _apply_state_level(config, _state)
         _hr_paths.set_process_stateless(config.stateless)
         # Stateless: keep TOIN learning in-memory; never touch toin.json.
         _apply_stateless_persistence(self.config)
@@ -7456,13 +7468,14 @@ def run_server(
     if _bind.refused:
         print(f"ERROR: {_bind.message()}", file=sys.stderr)
         sys.exit(2)
-    # Same for HEADROOM_STATE=none: uvicorn respawns a worker that fails in
+    # Same for HEADROOM_STATE: uvicorn respawns a worker that fails in
     # create_app, so a bad combination must stop the parent instead.
     from headroom import paths as _hr_paths
 
     try:
-        if _hr_paths.state_level() == "none":
-            _check_state_none(config)
+        _state = _hr_paths.state_level()
+        if _state != "full":
+            _check_state_level(config, _state)
     except ConfigurationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)

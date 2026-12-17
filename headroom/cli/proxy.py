@@ -1623,7 +1623,7 @@ def proxy(
         omlx_target_api_url=resolve_omlx_target_api_url(omlx_api_url, os.environ),
         mode=effective_mode,
         optimize=not no_optimize,
-        cache_enabled=not no_cache and _paths.retains_content(),
+        cache_enabled=not no_cache and _paths.state_level() == "full",
         rate_limit_enabled=not no_rate_limit,
         rate_limit_requests_per_minute=rpm if rpm is not None else 60,
         rate_limit_tokens_per_minute=tpm,

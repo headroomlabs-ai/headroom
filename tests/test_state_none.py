@@ -34,6 +34,7 @@ def _isolate(monkeypatch, tmp_path):
         "HEADROOM_CODEX_WIRE_DEBUG",
         "HEADROOM_PROBE_RECORD_DIR",
         "HEADROOM_CCR_BACKEND",
+        "HEADROOM_CCR_RETRIEVAL",
     ):
         monkeypatch.delenv(name, raising=False)
     paths.set_process_stateless(False)
@@ -42,12 +43,12 @@ def _isolate(monkeypatch, tmp_path):
     paths.set_process_stateless(False)
 
 
-def _config() -> ProxyConfig:
+def _config(log_requests: bool = False) -> ProxyConfig:
     return ProxyConfig(
         mode="token",
         rate_limit_enabled=False,
         cost_tracking_enabled=False,
-        log_requests=False,
+        log_requests=log_requests,
         ccr_inject_tool=False,
         image_optimize=False,
     )
@@ -90,8 +91,8 @@ _TOOL = {
 }
 
 
-def _drive_two_turns():
-    client = TestClient(create_app(_config()))
+def _drive_two_turns(config: ProxyConfig | None = None):
+    client = TestClient(create_app(config or _config()))
     with client:
         proxy = client.app.state.proxy
 
@@ -182,10 +183,12 @@ def test_state_none_refuses_the_shared_session_store(monkeypatch):
         ("HEADROOM_CODEX_WIRE_DEBUG", "1"),
         ("HEADROOM_PROBE_RECORD_DIR", "/tmp/probe"),
         ("HEADROOM_CCR_BACKEND", "redis"),
+        ("HEADROOM_CCR_RETRIEVAL", "file"),
     ],
 )
-def test_state_none_refuses_settings_that_keep_content(monkeypatch, name, value):
-    monkeypatch.setenv("HEADROOM_STATE", "none")
+@pytest.mark.parametrize("level", ["no_content", "none"])
+def test_restricted_levels_refuse_settings_that_keep_content(monkeypatch, level, name, value):
+    monkeypatch.setenv("HEADROOM_STATE", level)
     monkeypatch.setenv(name, value)
 
     with pytest.raises(ConfigurationError, match=name):
@@ -205,15 +208,16 @@ def test_state_none_refuses_logging_messages(monkeypatch):
 def test_unknown_state_level_is_rejected(monkeypatch, value):
     monkeypatch.setenv("HEADROOM_STATE", value)
 
-    with pytest.raises(ConfigurationError, match="full, none"):
+    with pytest.raises(ConfigurationError, match="full, no_content, none"):
         create_app(_config())
     assert paths.retains_content() is False  # a typo fails closed
 
 
-def test_run_server_refuses_state_none_conflict_before_forking_workers(monkeypatch, capsys):
+@pytest.mark.parametrize("level", ["no_content", "none"])
+def test_run_server_refuses_state_conflict_before_forking_workers(monkeypatch, capsys, level):
     from headroom.proxy import server
 
-    monkeypatch.setenv("HEADROOM_STATE", "none")
+    monkeypatch.setenv("HEADROOM_STATE", level)
     monkeypatch.setenv("HEADROOM_CODEX_WIRE_DEBUG", "1")
     forked = []
     monkeypatch.setattr(server, "_run_uvicorn", lambda *a, **k: forked.append(a))
@@ -224,3 +228,23 @@ def test_run_server_refuses_state_none_conflict_before_forking_workers(monkeypat
     assert exit_info.value.code == 2
     assert forked == []
     assert "HEADROOM_CODEX_WIRE_DEBUG" in capsys.readouterr().err
+
+
+def test_state_no_content_keeps_session_memory_but_writes_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv("HEADROOM_STATE", "no_content")
+    proxy = _drive_two_turns(_config(log_requests=True))
+
+    # Cache stability kept: the session tracker still holds the transcript.
+    assert CANARY in _retained_content(proxy)
+    assert proxy.config.stateless is True
+    assert proxy.cache is None
+    assert CANARY not in repr(list(proxy.logger._logs))
+    written = [p for p in (tmp_path / "ws").rglob("*") if p.is_file()]
+    assert not any(CANARY.encode() in p.read_bytes() for p in written), written
+
+
+def test_state_no_content_allows_background_compression(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "no_content")
+    monkeypatch.setenv("HEADROOM_BACKGROUND_COMPRESSION", "1")
+
+    create_app(_config())
