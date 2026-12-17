@@ -503,9 +503,12 @@ class CompressionStore:
                 # Mark old heap entry as stale since we're replacing it.
                 self._mark_heap_entries_stale()
             if self._content_bytes is not None and 0 < self._max_bytes < size:
-                # Rare: drop keys that expired or were evicted since, then add.
-                self._oversized = {h for h in self._oversized if self._backend.exists(h)}
-                self._oversized.add(hash_key)
+                # Rare. Keep one entry larger than the budget: the newest.
+                for other in self._oversized - {hash_key}:
+                    if self._backend.delete(other):
+                        self._mark_heap_entries_stale()
+                        self._evictions += 1
+                self._oversized = {hash_key}
             else:
                 self._oversized.discard(hash_key)  # a re-store that shrank
 

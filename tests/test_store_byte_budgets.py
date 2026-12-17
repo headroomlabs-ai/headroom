@@ -114,6 +114,16 @@ def test_ccr_replacement_whose_old_entry_expires_counts_its_full_size(monkeypatc
     assert store.exists(replaced) and not store.exists(other)
 
 
+def test_ccr_keeps_one_entry_larger_than_the_budget():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+    small = store.store("s", "s")
+    first_big = store.store("a" * 20, "a")
+    second_big = store.store("b" * 20, "b")
+    assert store.exists(small) and store.exists(second_big)
+    assert not store.exists(first_big)
+    _assert_bytes_match_live_entries(store)
+
+
 def _pending(turn_id: str, size: int) -> PendingTurn:
     return PendingTurn(
         turn_id=turn_id,
@@ -152,6 +162,24 @@ def test_pending_small_oversized_small_keeps_the_small_turns():
     registry.register(_pending("big", 200 * KB))
     registry.register(_pending("second", 10 * KB))
     assert registry.get("first") is not None and registry.get("second") is not None
+    assert registry.get("big") is None
+
+
+def test_pending_keeps_one_turn_larger_than_the_budget():
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
+    registry.register(_pending("small", 10 * KB))
+    registry.register(_pending("big1", 200 * KB))
+    registry.register(_pending("big2", 200 * KB))
+    assert registry.get("small") is not None and registry.get("big2") is not None
+    assert registry.get("big1") is None
+
+
+def test_pending_over_both_limits_drops_the_oversized_turn_first():
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=2, max_bytes=100 * KB)
+    registry.register(_pending("small", 10 * KB))
+    registry.register(_pending("big", 200 * KB))
+    registry.register(_pending("new", 10 * KB))
+    assert registry.get("small") is not None and registry.get("new") is not None
     assert registry.get("big") is None
 
 

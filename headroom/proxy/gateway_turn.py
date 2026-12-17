@@ -737,13 +737,27 @@ class PendingTurnRegistry:
         turn.size_bytes = approx_bytes(turn.body)
         with self._lock:
             dropped = self._sweep_locked(now)
+            if 0 < self.max_bytes < turn.size_bytes:
+                # Keep one idle body larger than the budget: the newest.
+                for old in [
+                    t
+                    for t in self._turns.values()
+                    if t.size_bytes > self.max_bytes
+                    and not t.in_flight
+                    and t.turn_id != turn.turn_id
+                ]:
+                    del self._turns[old.turn_id]
+                    self._bytes -= old.size_bytes
+                    self._evicted += 1
+                    dropped.append(old)
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
                 # A body larger than the whole budget does not empty the registry.
-                if not over_count and not (
+                over_bytes = (
                     0 < turn.size_bytes <= self.max_bytes
                     and self._bytes + turn.size_bytes > self.max_bytes
-                ):
+                )
+                if not over_count and not over_bytes:
                     break
                 # Oldest first, but not one being driven right now: evicting
                 # it cancels the hook mid-step and its replacement response is
@@ -751,9 +765,9 @@ class PendingTurnRegistry:
                 # Only when every turn is in flight does the count bound win;
                 # the byte budget never cancels an in-flight turn.
                 oldest = None
-                if not over_count:
-                    # Over bytes: a body larger than the whole budget goes
-                    # first, so it never pushes out turns registered after it.
+                if over_bytes:
+                    # A body larger than the whole budget goes first, so it
+                    # never pushes out turns registered after it.
                     oldest = next(
                         (
                             t
