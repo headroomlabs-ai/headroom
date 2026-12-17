@@ -84,6 +84,35 @@ def _search_call_response() -> dict:
     }
 
 
+def _retrieve_call_response() -> dict:
+    return {
+        "id": "chatcmpl-retrieve",
+        "object": "chat.completion",
+        "model": "gpt-4o",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_retrieve",
+                            "type": "function",
+                            "function": {
+                                "name": "headroom_retrieve",
+                                "arguments": '{"hash":"abc123"}',
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 110, "completion_tokens": 7, "total_tokens": 117},
+    }
+
+
 def _final_response() -> dict:
     return {
         "id": "chatcmpl-2",
@@ -431,7 +460,9 @@ def test_backend_path_runs_response_hooks_once_after_ccr():
         with TestClient(app) as client:
             proxy = client.app.state.proxy
             recording_handler = MagicMock()
-            recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
+            # Initial reply carries a retrieval call; the hook-resolved
+            # final answer does not, so CCR handling runs exactly once.
+            recording_handler.has_ccr_tool_calls = MagicMock(side_effect=[True, False])
             recording_handler.handle_response = AsyncMock(return_value=_search_call_response())
             proxy.ccr_response_handler = recording_handler
             resp = _post(
@@ -450,6 +481,140 @@ def test_backend_path_runs_response_hooks_once_after_ccr():
     # Initial backend call + the hook's re-drive resolving search_tools.
     assert len(seen_bodies) == 2
     assert resp.json()["choices"][0]["message"]["content"] == "all done"
+
+
+def test_backend_path_resolves_retrieval_after_hook_redrive():
+    """A hook re-drive that asks for CCR retrieval is resolved server-side,
+    using the hook's continuation messages, instead of returning the
+    internal headroom_retrieve call to the client."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    hook = _FakeRouterHook()
+    register_turn_hook(hook)
+
+    seen_bodies: list[dict] = []
+    payloads = [_search_call_response(), _retrieve_call_response(), _final_response()]
+
+    async def fake_send(body, headers):
+        import copy
+
+        seen_bodies.append(copy.deepcopy(body))
+        return BackendResponse(
+            body=payloads[len(seen_bodies) - 1],
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    def has_retrieve(response, provider):
+        tcs = (response.get("choices") or [{}])[0].get("message", {}).get("tool_calls") or []
+        return any(tc.get("function", {}).get("name") == "headroom_retrieve" for tc in tcs)
+
+    async def handle_retrieve(response, messages, tools, api_call_fn, provider="openai"):
+        return await api_call_fn(
+            messages
+            + [
+                {"role": "assistant", "content": None, "tool_calls": []},
+                {"role": "tool", "tool_call_id": "call_retrieve", "content": "full content"},
+            ],
+            tools,
+        )
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            handler = MagicMock()
+            handler.has_ccr_tool_calls = MagicMock(side_effect=has_retrieve)
+            handler.handle_response = AsyncMock(side_effect=handle_retrieve)
+            client.app.state.proxy.ccr_response_handler = handler
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    assert len(seen_bodies) == 3
+    assert resp.json()["choices"][0]["message"]["content"] == "all done"
+    assert hook.on_response_calls == 1
+    handler.handle_response.assert_awaited_once()
+    # The CCR continuation continues the hook's re-drive turn, not the
+    # original request: it carries the hook's resolved message and the
+    # retrieval tool result.
+    third_messages = seen_bodies[2]["messages"]
+    assert {"role": "user", "content": "resolved"} in third_messages
+    assert any(m.get("tool_call_id") == "call_retrieve" for m in third_messages)
+
+
+def test_backend_path_hook_redrive_usage_is_accounted():
+    """Both billed calls of a hook re-drive land in the request outcome:
+    the initial search reply (100 in / 10 out) and the final answer
+    (120 in / 5 out), not only the final body."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from headroom.backends.base import BackendResponse
+
+    register_turn_hook(_FakeRouterHook())
+
+    calls = {"n": 0}
+
+    async def fake_send(body, headers):
+        calls["n"] += 1
+        payload = _search_call_response() if calls["n"] == 1 else _final_response()
+        return BackendResponse(
+            body=payload,
+            status_code=200,
+            headers={"content-type": "application/json"},
+        )
+
+    mock_backend = MagicMock()
+    mock_backend.name = "anyllm-openai"
+    mock_backend.send_openai_message = AsyncMock(side_effect=fake_send)
+
+    config = ProxyConfig(
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        backend="anyllm",
+        anyllm_provider="openai",
+    )
+    with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
+        app = create_app(config)
+        with TestClient(app) as client:
+            resp = _post(
+                client,
+                {
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": _tools(13),
+                    "stream": False,
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            logs = client.app.state.proxy.logger.get_recent(5)
+
+    assert calls["n"] == 2
+    assert any(
+        int(lg.get("provider_input_tokens", 0) or 0) == 220
+        and int(lg.get("output_tokens", 0) or 0) == 15
+        for lg in logs
+    ), logs
 
 
 def test_backend_path_hook_redrive_failure_keeps_original_response():

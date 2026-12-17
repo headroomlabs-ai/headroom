@@ -5602,6 +5602,18 @@ class OpenAIHandlerMixin:
                             content=backend_response.body,
                         )
 
+                    # Every billed call on this turn — the initial reply and
+                    # each CCR/hook continuation — is recorded here and
+                    # settled against the final body below, exactly like the
+                    # direct path, so a re-drive's spend cannot escape the
+                    # outcome and budget ledger.
+                    _continuation_usage = TurnHookUsage()
+                    if isinstance(backend_response.body, dict):
+                        _continuation_usage.record(backend_response.body, **CHAT_USAGE_KEYS)
+                    _continuation_messages: list[dict[str, Any]] | None = None
+                    _continuation_tools: list[dict[str, Any]] | None = None
+                    _continuation_calls = 0
+
                     # Continuation closure shared by CCR retrieval and the
                     # response turn hooks below — delegates transport to the
                     # backend abstraction. We strip encoding headers for
@@ -5614,11 +5626,16 @@ class OpenAIHandlerMixin:
                         msgs: list[dict[str, Any]],
                         tls: list[dict[str, Any]] | None = None,
                     ) -> dict[str, Any]:
+                        nonlocal _continuation_messages, _continuation_tools
+                        nonlocal _continuation_calls
                         continuation_body = {**body, "messages": msgs}
                         if tls is not None:
                             continuation_body["tools"] = tls
                         elif _th_ctx is not None and _th_ctx.tools is not None:
                             continuation_body["tools"] = _th_ctx.tools
+                        _continuation_messages = msgs
+                        _continuation_tools = continuation_body.get("tools")
+                        _continuation_calls += 1
 
                         continuation_headers = {
                             k: v
@@ -5649,6 +5666,7 @@ class OpenAIHandlerMixin:
                             raise RuntimeError(
                                 f"continuation returned non-success status {cont_resp.status_code}"
                             )
+                        _continuation_usage.record(cont_resp.body, **CHAT_USAGE_KEYS)
                         return cont_resp.body
 
                     # CCR Response Handling: intercept headroom_retrieve
@@ -5664,28 +5682,32 @@ class OpenAIHandlerMixin:
                     # legacy reasons; align it in a follow-up.
                     # TODO(#realignment): align anthropic.py CCR block to
                     # re-raise on exception so both providers fail loud.
-                    if (
-                        self.ccr_response_handler
-                        and backend_response.body
-                        and backend_response.status_code == 200
-                        and self.ccr_response_handler.has_ccr_tool_calls(
-                            backend_response.body, "openai"
-                        )
-                    ):
+                    async def _resolve_backend_ccr(
+                        ccr_messages: list[dict[str, Any]],
+                        ccr_tools: list[dict[str, Any]] | None,
+                    ) -> None:
+                        if not (
+                            self.ccr_response_handler
+                            and backend_response.body
+                            and backend_response.status_code == 200
+                            and self.ccr_response_handler.has_ccr_tool_calls(
+                                backend_response.body, "openai"
+                            )
+                        ):
+                            return
                         logger.info(
                             f"[{request_id}] CCR: Detected retrieval tool call "
                             f"on backend path, handling via {request_backend.name}"
                         )
 
                         try:
-                            final_resp_json = await self.ccr_response_handler.handle_response(
+                            backend_response.body = await self.ccr_response_handler.handle_response(
                                 backend_response.body,
-                                optimized_messages,
-                                tools,
+                                ccr_messages,
+                                ccr_tools,
                                 api_call_fn,
                                 provider="openai",
                             )
-                            backend_response.body = final_resp_json
                             logger.info(
                                 f"[{request_id}] CCR: Retrieval handled "
                                 "successfully on backend path"
@@ -5702,6 +5724,8 @@ class OpenAIHandlerMixin:
                             # feedback_no_silent_fallbacks.md.
                             raise
 
+                    await _resolve_backend_ccr(optimized_messages, tools)
+
                     # Buffered response hooks run for every successful turn,
                     # not only the CCR branch above: the request hooks have
                     # already run on this path, so gating the response half
@@ -5710,14 +5734,7 @@ class OpenAIHandlerMixin:
                     # request context so observers close the exact turn they
                     # opened. Runs once, after CCR resolution, so a turn
                     # that hit both is not hooked twice.
-                    #
-                    # Known gap: unlike the two HTTP paths, a re-drive here
-                    # is NOT folded into this request's token accounting —
-                    # `api_call_fn` goes through the custom backend, whose
-                    # usage is recorded elsewhere. Wire a TurnHookUsage
-                    # through `send_openai_message` before relying on cost
-                    # numbers from a backend deployment that runs re-driving
-                    # hooks.
+                    _calls_before_hooks = _continuation_calls
                     if (
                         _th_ctx is not None
                         and isinstance(backend_response.body, dict)
@@ -5731,6 +5748,27 @@ class OpenAIHandlerMixin:
                             backend_response.body,
                             api_call_fn,
                         )
+
+                    # A hook re-drive can itself ask for retrieval: the
+                    # continuation carries the injected headroom_retrieve
+                    # tool, so resolve that call too, continuing the
+                    # hook's actual messages/tools rather than the original
+                    # request. Bounded by the CCR handler's own rounds;
+                    # the hook pass above stays single.
+                    if _continuation_calls > _calls_before_hooks:
+                        await _resolve_backend_ccr(
+                            _continuation_messages or optimized_messages,
+                            _continuation_tools,
+                        )
+                    elif _th_ctx is not None:
+                        await _resolve_backend_ccr(
+                            optimized_messages,
+                            _th_ctx.tools if _th_ctx.tools is not None else tools,
+                        )
+
+                    # Drop the final body the usage block below reads; the
+                    # remainder is the spend of every other billed call.
+                    _continuation_usage.settle(backend_response.body)
 
                     # Inline marker resolution runs OUTSIDE the tool-call
                     # gate above: the callers this flag exists for (#2509,
@@ -5784,6 +5822,22 @@ class OpenAIHandlerMixin:
                     else:
                         cache_write_tokens = 0
 
+                    # Final-call cache stats drive the prefix tracker and TTL
+                    # attribution below; the outcome gets the combined billed
+                    # usage of every call this turn made.
+                    _final_cache_read_tokens = cache_read_tokens
+                    _final_cache_write_tokens = cache_write_tokens
+                    if _continuation_usage.extra_calls:
+                        total_input_tokens += _continuation_usage.input_tokens
+                        output_tokens += _continuation_usage.output_tokens
+                        cache_read_tokens += _continuation_usage.cache_read_tokens
+                        logger.debug(
+                            f"[{request_id}] continuation: "
+                            f"{_continuation_usage.extra_calls} unaccounted call(s): "
+                            f"+{_continuation_usage.input_tokens} in / "
+                            f"+{_continuation_usage.output_tokens} out"
+                        )
+
                     uncached_input_tokens = max(
                         0, total_input_tokens - cache_read_tokens - cache_write_tokens
                     )
@@ -5807,7 +5861,7 @@ class OpenAIHandlerMixin:
                                 provider="openai",
                                 model=model,
                                 attribution=openai_prefix_tracker.classify_cache_miss(
-                                    cache_read_tokens=cache_read_tokens,
+                                    cache_read_tokens=_final_cache_read_tokens,
                                     current_forwarded_messages=optimized_messages,
                                 ),
                             )
@@ -5819,8 +5873,8 @@ class OpenAIHandlerMixin:
                         )
 
                     openai_prefix_tracker.update_from_response(
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
+                        cache_read_tokens=_final_cache_read_tokens,
+                        cache_write_tokens=_final_cache_write_tokens,
                         messages=optimized_messages,
                         original_messages=original_client_messages,
                     )
