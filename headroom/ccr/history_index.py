@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
-from typing import Any
+import re
+from collections.abc import Generator, Iterator
+from typing import Any, NamedTuple
 
 #: SmartCrusher row-drop marker hashes are this long (``hash_canonical`` in
 #: crates/headroom-core/src/transforms/smart_crusher/crusher.rs).
@@ -29,6 +30,8 @@ _ROW_HASH_CHARS = 12
 #: the store had no entry), so a huge request costs bounded CPU.
 MAX_INDEXED_CHARS = 64 * 1024 * 1024
 MAX_JSON_CHARS = 8 * 1024 * 1024
+#: Most text serializing one JSON text's arrays may write, per char of it.
+MAX_SERIALIZED_FACTOR = 4
 
 
 def _strings(node: Any) -> Iterator[str]:
@@ -86,12 +89,25 @@ def _candidates(text: str) -> Iterator[str]:
             yield content
 
 
+#: serde_json's ``arbitrary_precision`` keeps a number as written, except
+#: that an exponent is lowercased and given a sign (``1E3`` -> ``1e+3``).
+_EXPONENT = re.compile(r"[eE]([+-]?)")
+
+
 class _Number(str):
-    """A JSON number kept as its source token, as ``arbitrary_precision`` does."""
+    """A JSON number token as serde_json keeps it (see :data:`_EXPONENT`)."""
+
+
+def _number(token: str) -> _Number:
+    return _Number(_EXPONENT.sub(lambda m: "e" + (m.group(1) or "+"), token))
 
 
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")  # serde_json refuses NaN/Infinity too
+
+
+class _OverBudget(Exception):
+    pass
 
 
 def _json_arrays(text: str) -> Iterator[str]:
@@ -99,21 +115,33 @@ def _json_arrays(text: str) -> Iterator[str]:
 
     That form is ``serde_json::to_string`` with the workspace's
     ``preserve_order`` and ``arbitrary_precision`` features: compact, keys in
-    source order, numbers as written, strings escaped only where JSON requires
-    (which ``json.dumps(..., ensure_ascii=False)`` matches). A string value that
-    is itself a JSON document is searched too, as SmartCrusher recurses into it.
+    source order, numbers as written (exponents aside, see :data:`_EXPONENT`),
+    strings escaped only where JSON requires (which ``json.dumps(...,
+    ensure_ascii=False)`` matches). A string value that is itself a JSON
+    document is searched too, as SmartCrusher recurses into it.
+
+    Arrays come out one at a time, innermost first, always in the same order
+    (:class:`_ArrayRef` relies on it). An array holds its descendants' text,
+    so deep nesting multiplies the work: it stops once the arrays written
+    reach :data:`MAX_SERIALIZED_FACTOR` times ``text``'s length.
     """
     head = text.lstrip()[:1]
     if head not in ("[", "{") or len(text) > MAX_JSON_CHARS:
         return
     try:
-        doc = json.loads(text, parse_int=_Number, parse_float=_Number, parse_constant=_no_constant)
+        doc = json.loads(text, parse_int=_number, parse_float=_number, parse_constant=_no_constant)
     except (ValueError, RecursionError):
         return
-    found: list[str] = []
+    budget = [MAX_SERIALIZED_FACTOR * len(text)]
     nested: list[str] = []
 
-    def write(node: Any) -> str:
+    def spend(out: str) -> str:
+        budget[0] -= len(out)
+        if budget[0] < 0:
+            raise _OverBudget
+        return out
+
+    def write(node: Any) -> Generator[str, None, str]:
         if isinstance(node, _Number):
             return str(node)
         if isinstance(node, str):
@@ -127,24 +155,42 @@ def _json_arrays(text: str) -> Iterator[str]:
         if node is None:
             return "null"
         if isinstance(node, dict):
-            return (
-                "{"
-                + ",".join(
-                    json.dumps(k, ensure_ascii=False) + ":" + write(v) for k, v in node.items()
+            members = []
+            for key, value in node.items():
+                members.append(
+                    json.dumps(key, ensure_ascii=False) + ":" + (yield from write(value))
                 )
-                + "}"
-            )
-        out = "[" + ",".join(write(item) for item in node) + "]"
-        found.append(out)
+            return spend("{" + ",".join(members) + "}")
+        items = []
+        for item in node:
+            items.append((yield from write(item)))
+        out = spend("[" + ",".join(items) + "]")
+        yield out
         return out
 
     try:
-        write(doc)
-    except RecursionError:
+        yield from write(doc)
+    except (_OverBudget, RecursionError):
         return
-    yield from found
     for inner in nested:
         yield from _json_arrays(inner)
+
+
+class _ArrayRef(NamedTuple):
+    """Where a row-drop original is: the ``ordinal``-th array of ``text``.
+
+    The index keeps this rather than the array's text, which for nested
+    arrays would repeat each descendant once per ancestor.
+    """
+
+    text: str
+    ordinal: int
+
+    def resolve(self) -> str | None:
+        for n, array in enumerate(_json_arrays(self.text)):
+            if n == self.ordinal:
+                return array
+        return None
 
 
 class HistoryIndex:
@@ -152,7 +198,7 @@ class HistoryIndex:
 
     def __init__(self, history: Any) -> None:
         self._history = history
-        self._index: dict[str, str] | None = None
+        self._index: dict[str, str | _ArrayRef] | None = None
 
     @property
     def searchable(self) -> bool:
@@ -165,7 +211,7 @@ class HistoryIndex:
         if self._index is None:
             # Built in full before it is kept: a failure part-way must not
             # leave a partial index that later lookups trust.
-            index: dict[str, str] = {}
+            index: dict[str, str | _ArrayRef] = {}
             md5_ok = True
             budget = MAX_INDEXED_CHARS
             for text in _strings(self._history):
@@ -185,10 +231,13 @@ class HistoryIndex:
                             md5_ok = False  # SHA-256 markers still resolve
                         else:
                             index.setdefault(md5, candidate)
-                    for array in _json_arrays(candidate):
-                        # A lone surrogate is a valid JSON escape but no producer hashed it.
-                        array_data = array.encode("utf-8", errors="surrogatepass")
+                    for ordinal, array in enumerate(_json_arrays(candidate)):
+                        try:
+                            array_data = array.encode("utf-8")
+                        except UnicodeEncodeError:  # serde_json refuses a lone surrogate
+                            continue
                         digest = hashlib.sha256(array_data).hexdigest()
-                        index.setdefault(digest[:_ROW_HASH_CHARS], array)
+                        index.setdefault(digest[:_ROW_HASH_CHARS], _ArrayRef(candidate, ordinal))
             self._index = index
-        return self._index.get(hash_key.lower())
+        found = self._index.get(hash_key.lower())
+        return found.resolve() if isinstance(found, _ArrayRef) else found

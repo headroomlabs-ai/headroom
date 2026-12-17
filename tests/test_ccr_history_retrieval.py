@@ -417,13 +417,45 @@ def test_smartcrusher_row_markers_resolve_from_history() -> None:
     assert original == json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
 
 
-def test_row_hash_keeps_numbers_and_key_order_as_written() -> None:
+@pytest.mark.parametrize("number", ["{i}.0E-1", "1E400"])
+def test_row_markers_resolve_with_numbers_as_serde_json_writes_them(number: str) -> None:
+    """serde_json keeps a number's spelling but lowercases an exponent and
+    signs it (``1E400`` -> ``1e+400``); the hash is over that form."""
+    from headroom.ccr.history_index import HistoryIndex
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    rows = [f'{{"id": {i}, "status": "ok", "r": {number.format(i=i)}}}' for i in range(60)]
+    text = "[" + ", ".join(rows) + "]"
+    crusher = SmartCrusher(SmartCrusherConfig(lossless_min_savings_ratio=0.99))
+    compressed = str(getattr(crusher.crush(text, "", 1.0), "compressed", ""))
+    marker = re.search(r"<<ccr:([0-9a-f]{12}) \d+_rows_offloaded>>", compressed)
+    if marker is None:
+        pytest.skip(f"SmartCrusher kept every row for {number!r}")
+
+    original = HistoryIndex({"content": text}).get(marker.group(1))
+
+    assert original is not None
+    assert json.loads(original) == json.loads(text)
+
+
+def test_nested_arrays_with_a_shared_large_descendant_stay_bounded() -> None:
+    """Each ancestor's text repeats its descendants; the index keeps none of it."""
+    import tracemalloc
+
+    from headroom.ccr import history_index
     from headroom.ccr.history_index import HistoryIndex
 
-    canonical = '[{"b":1.50,"a":1e3,"c":[true,null]}]'
-    pretty = '[ {"b": 1.50, "a": 1e3, "c": [true, null]} ]'
-    digest = hashlib.sha256(canonical.encode()).hexdigest()[:12]
-    assert HistoryIndex({"content": pretty}).get(digest) == canonical
+    big = json.dumps(["x" * 1000] * 1000)  # ~1 MB
+    text = "[" * 60 + big + "]" * 60
+    tracemalloc.start()
+    index = HistoryIndex({"content": text})
+    assert index.get("0" * 12) is None
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    limit = (history_index.MAX_SERIALIZED_FACTOR + 4) * len(text)
+    assert peak < limit, f"peak {peak} bytes for a {len(text)}-char text"
+    innermost = hashlib.sha256(json.dumps(json.loads(big), separators=(",", ":")).encode())
+    assert index.get(innermost.hexdigest()[:12]) is not None
 
 
 def test_history_lookup_runs_off_the_event_loop() -> None:
