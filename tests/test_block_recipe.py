@@ -222,3 +222,44 @@ def test_tail_memo_holds_no_text_and_replays_the_same_bytes(monkeypatch):
         assert re.fullmatch(r"[0-9a-f]{64}", key)
         assert br.is_content_free(recipe)
         assert re.search(r"[A-Za-z]{4}", br.serialise(recipe)) is None
+
+
+def test_a_recipe_finished_after_clear_does_not_come_back():
+    import threading
+
+    from headroom.transforms.content_router import CompressionCache
+
+    cache = CompressionCache(mode="recipe")
+    original = "line one\nline two\nline three\n" * 20
+    compressed = "line one\n[59 lines omitted]"
+    gate = threading.Event()
+    br._deriver.submit(gate.wait)  # hold the deriver so put() is still pending
+    cache.put("k", compressed, 0.1, "log", content=original)
+    cache.clear()
+    gate.set()
+    br.drain()
+    assert cache.get("k", content=original) is None
+
+    cache.put("k", compressed, 0.1, "log", content=original)
+    br.drain()
+    assert cache.get("k", content=original) == (compressed, 0.1, "log")
+
+
+@pytest.mark.parametrize(
+    ("prefix_mode", "setting", "expected"),
+    [
+        ("replay", None, "recipe"),
+        ("track", None, "memo"),
+        ("replay", "memo", "memo"),
+        ("track", "bogus", "memo"),
+    ],
+)
+def test_stateless_deployments_default_to_recipes(monkeypatch, prefix_mode, setting, expected):
+    from headroom.cache.prefix_replay import replay_cache_mode
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", prefix_mode)
+    if setting is None:
+        monkeypatch.delenv("HEADROOM_REPLAY_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_REPLAY_CACHE", setting)
+    assert replay_cache_mode() == expected

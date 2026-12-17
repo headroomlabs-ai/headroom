@@ -46,9 +46,9 @@ REPLAY_MEMO_MB_ENV = "HEADROOM_REPLAY_MEMO_MB"
 REPLAY_CACHE_ENV = "HEADROOM_REPLAY_CACHE"
 PREFIX_MODES = ("track", "replay")
 #: What survives a request to speed up the next one. ``memo``: compressed text
-#: (the replay memo and the router's block results). ``recipe``: no memo; the
-#: router keeps content-free recipes (headroom.cache.block_recipe). ``none``:
-#: neither.
+#: (the replay memo and the router's block results). ``recipe``: the same two
+#: caches hold content-free recipes instead (headroom.cache.block_recipe).
+#: ``none``: neither.
 REPLAY_CACHE_MODES = ("memo", "recipe", "none")
 DEFAULT_REPLAY_MEMO_MB = 256
 
@@ -83,15 +83,24 @@ def prefix_replay_enabled() -> bool:
 
 
 def replay_cache_mode() -> str:
-    """``HEADROOM_REPLAY_CACHE``: ``memo`` (default), ``recipe`` or ``none``."""
-    mode = os.environ.get(REPLAY_CACHE_ENV, "memo").strip().lower() or "memo"
+    """``HEADROOM_REPLAY_CACHE``: ``memo``, ``recipe`` or ``none``.
+
+    Unset, it is ``recipe`` under ``HEADROOM_PREFIX_MODE=replay`` (a stateless
+    deployment keeps no text) and ``memo`` otherwise.
+    """
+    default = "recipe" if prefix_replay_enabled() else "memo"
+    mode = os.environ.get(REPLAY_CACHE_ENV, "").strip().lower() or default
     if mode not in REPLAY_CACHE_MODES:
         if mode not in _warned_mode:
             _warned_mode.add(mode)
             logger.warning(
-                "%s=%r is not one of %s; using 'memo'", REPLAY_CACHE_ENV, mode, REPLAY_CACHE_MODES
+                "%s=%r is not one of %s; using %r",
+                REPLAY_CACHE_ENV,
+                mode,
+                REPLAY_CACHE_MODES,
+                default,
             )
-        return "memo"
+        return default
     return mode
 
 

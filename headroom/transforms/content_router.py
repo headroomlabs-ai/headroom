@@ -2325,6 +2325,11 @@ class CompressionCache:
         self.mode = mode or replay_cache_mode()
         if self.mode != "memo":
             store = None
+        # Bumped by every invalidation (clear, invalidate, move_to_skip). A
+        # recipe derived in the background is admitted only if no
+        # invalidation happened since its put(), so it cannot bring back a
+        # result the cache dropped meanwhile.
+        self._generation = 0
 
         # Tier 2: {key: (text, ratio, strategy, stamp, disk_touched, has_marker)},
         # least recently used first. ``stamp`` is the last use, or the creation
@@ -2524,6 +2529,7 @@ class CompressionCache:
     def invalidate(self, key: str) -> bool:
         """Drop a stale cached result without marking it skipped.  Thread-safe."""
         with self._lock:
+            self._generation += 1
             existed = key in self._results
             self._drop_locked(key)
             if existed:
@@ -2554,8 +2560,13 @@ class CompressionCache:
             if content is None or marker_hashes or CCR_MARKER_RE.search(compressed):
                 return
 
+            with self._lock:
+                generation = self._generation
+
             def store(recipe: Any) -> None:
                 with self._lock:
+                    if self._generation != generation:
+                        return
                     self._skip.pop(key, None)
                     self._admit_locked(key, recipe, ratio, strategy)
 
@@ -2598,6 +2609,7 @@ class CompressionCache:
         Thread-safe."""
         with self._disk_lock:
             with self._lock:
+                self._generation += 1
                 self._disk_reads.pop(key, None)
                 self._disk_writes.pop(key, None)
                 self._drop_locked(key)
@@ -2681,6 +2693,7 @@ class CompressionCache:
         workers with the same config share them).  Thread-safe."""
         with self._disk_lock:
             with self._lock:
+                self._generation += 1
                 self._results.clear()
                 self._marker_hashes.clear()
                 self._bytes = 0
