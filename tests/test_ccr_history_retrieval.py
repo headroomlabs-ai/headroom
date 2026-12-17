@@ -198,3 +198,14 @@ def test_history_finds_joined_text_blocks_and_skips_lone_surrogates() -> None:
     ]
 
     assert HistoryIndex(history).get(hash_key) == joined
+
+
+def test_text_shaped_tool_arguments_do_not_stop_history_retrieval() -> None:
+    # A later tool call whose arguments look like text blocks but are not.
+    parts = [{"type": "text", "text": 123}, {"type": "text", "text": "x"}]
+    call = {"type": "tool_use", "id": "toolu_2", "name": "app", "input": {"parts": parts}}
+    history = [*_anthropic_history(), {"role": "assistant", "content": [call]}]
+    hash_key = get_compression_store().store(LOGS, "elided")
+    get_compression_store().clear()
+
+    assert _retrieve(history, hash_key)["original_content"] == LOGS

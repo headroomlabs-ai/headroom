@@ -35,7 +35,8 @@ def _strings(node: Any) -> Iterator[str]:
         elif isinstance(current, list):
             stack.extend(current)
             if len(current) > 1 and all(
-                isinstance(b, dict) and b.get("type") == "text" for b in current
+                isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                for b in current
             ):
                 from headroom.transforms.content_router import _join_tool_result_text_blocks
 
@@ -70,7 +71,9 @@ class HistoryIndex:
         if self._history is None:
             return None
         if self._index is None:
-            self._index = {}
+            # Built in full before it is kept: a failure part-way must not
+            # leave a partial index that later lookups trust.
+            index: dict[str, str] = {}
             for text in _strings(self._history):
                 for candidate in _candidates(text):
                     try:
@@ -81,5 +84,6 @@ class HistoryIndex:
                         hashlib.sha256(data).hexdigest()[:24],
                         hashlib.md5(data).hexdigest()[:24],  # nosec B324 - Rust marker key
                     ):
-                        self._index.setdefault(digest, candidate)
+                        index.setdefault(digest, candidate)
+            self._index = index
         return self._index.get(hash_key.lower())
