@@ -103,6 +103,10 @@ class RequestOutcome:
     # no provider count (or whose optimized_tokens is already provider-scaled)
     # leaves it 0 and billing falls back to optimized_tokens, exactly as before.
     provider_input_tokens: int = 0
+    # True when the provider reported an input count, even 0. An explicit 0 is
+    # then billed as 0 instead of falling back to ``optimized_tokens``; the
+    # fallback is for a count the provider omitted.
+    provider_input_reported: bool = False
 
     # ── Cache (provider-agnostic; unused fields stay 0) ───────────────
     # Anthropic populates all five (read + write + 5m + 1h + uncached).
@@ -866,8 +870,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #
     # Deliberately NOT used for any delta: differencing this against
     # ``original_tokens`` mixes tokenizer scales. See the field docs.
-    billed_input_tokens = outcome.provider_input_tokens or outcome.optimized_tokens
-    input_provider_reported = outcome.provider_input_tokens > 0
+    input_provider_reported = outcome.provider_input_tokens > 0 or outcome.provider_input_reported
+    billed_input_tokens = (
+        outcome.provider_input_tokens if input_provider_reported else outcome.optimized_tokens
+    )
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 

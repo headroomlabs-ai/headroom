@@ -487,12 +487,14 @@ def test_gw101_past_the_marker_window_an_owner_does_not_guess(replicas, outcome_
     assert [o for spy in spies for o in spy] == []
 
 
+@pytest.mark.parametrize("sweep", ["none", "booking-pending"])
 def test_gw103_a_relay_in_the_expiring_sweep_settles_after_the_booking(
-    shared_redis, make_headroom_client, monkeypatch
+    shared_redis, make_headroom_client, monkeypatch, sweep
 ):
-    """No sweep ran before the late relay: its own lookup expires the turn and
-    schedules the estimate's booking. Settlement must still replace that
-    estimate, not run first and leave it behind."""
+    """The late relay lands before the expiry's booking has run: either no
+    sweep ran and the relay's own lookup expires the turn, or a sweep expired
+    it and its booking task has not run yet. Settlement must still replace
+    that estimate, not run first and leave it behind."""
     on_time = make_headroom_client(cost_tracking_enabled=True)
     turn_id = compress(on_time, _chat(big_tool_history(), "conv-103i")).json()["turn_id"]
     assert _relay(on_time, turn_id).status_code == 200
@@ -503,6 +505,8 @@ def test_gw103_a_relay_in_the_expiring_sweep_settles_after_the_booking(
     proxy = late.app.state.proxy
     turn_id = compress(late, _chat(big_tool_history(), "conv-103j")).json()["turn_id"]
     clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    if sweep == "booking-pending":
+        late.portal.call(proxy.gateway_turns.sweep)  # schedules the booking, no yield
     assert _relay(late, turn_id).json()["status"] == "late"
     late.portal.call(_yield_loop)
     assert proxy.cost_tracker.get_period_cost() == pytest.approx(billed)
@@ -1292,17 +1296,28 @@ def test_a_deferred_claim_never_grows_the_registry_past_its_cap(replicas, outcom
     assert registry.get(first) is None
 
 
-def test_a_final_call_with_zero_input_adds_no_prompt_estimate(make_headroom_client, monkeypatch):
-    """Round 0 reports its prompt; the final call reports an explicit zero
-    input and 7 output tokens. The turn costs round 0 plus 7 output tokens:
-    Headroom's prompt estimate must not stand in for the final call's input."""
+@pytest.mark.parametrize(
+    ("first", "final"),
+    [
+        pytest.param((1_000, 5), (0, 7), id="final-zero"),
+        pytest.param((0, 5), (1_000, 7), id="first-zero"),
+    ],
+)
+def test_a_call_with_zero_input_adds_no_prompt_estimate(
+    make_headroom_client, monkeypatch, first, final
+):
+    """One call reports an explicit zero input, in either position. The turn
+    costs exactly the two calls as billed: Headroom's local prompt estimate
+    stands in only for an input count the provider omitted, never for a 0."""
     client = make_headroom_client(cost_tracking_enabled=True)
     tracker = client.app.state.proxy.cost_tracker
     turn_id = _open_redrive_turn(client)
-    search = _search_call({"prompt_tokens": 1_000, "completion_tokens": 5})
+    search = _search_call({"prompt_tokens": first[0], "completion_tokens": first[1]})
     assert _relay_round(client, turn_id, 0, search).json()["action"] == "redrive"
-    final = openai_text_response("done", {"prompt_tokens": 0, "completion_tokens": 7})
-    assert _relay_round(client, turn_id, 1, final).json()["action"] == "done"
-    first = tracker.estimate_cost(model="gpt-4o", input_tokens=1_000, output_tokens=5)
-    output = tracker.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
-    assert tracker.get_period_cost() == pytest.approx((first or 0.0) + (output or 0.0))
+    done = openai_text_response("done", {"prompt_tokens": final[0], "completion_tokens": final[1]})
+    assert _relay_round(client, turn_id, 1, done).json()["action"] == "done"
+    expected = sum(
+        tracker.estimate_cost(model="gpt-4o", input_tokens=i, output_tokens=o) or 0.0
+        for i, o in (first, final)
+    )
+    assert tracker.get_period_cost() == pytest.approx(expected)

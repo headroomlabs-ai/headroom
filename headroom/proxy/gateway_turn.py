@@ -2370,6 +2370,7 @@ def complete_outcome(
         draft,
         output_tokens=usage.output_tokens or 0,
         provider_input_tokens=billed_input,
+        provider_input_reported=usage.input_tokens is not None,
         uncached_input_tokens=uncached_input,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
