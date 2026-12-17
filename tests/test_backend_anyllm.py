@@ -648,7 +648,12 @@ async def test_send_openai_message_maps_choices_and_tool_calls(
             ],
             index=0,
         ),
-        usage=SimpleNamespace(prompt_tokens=2, completion_tokens=3, total_tokens=5),
+        usage=SimpleNamespace(
+            prompt_tokens=2,
+            completion_tokens=3,
+            total_tokens=5,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1),
+        ),
     )
 
     result = await backend.send_openai_message(
@@ -677,7 +682,9 @@ async def test_send_openai_message_maps_choices_and_tool_calls(
         "id": "tc2",
         "type": "function",
     }
-    assert result.body["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+    usage = result.body["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (2, 3, 5)
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 1
 
 
 @pytest.mark.asyncio

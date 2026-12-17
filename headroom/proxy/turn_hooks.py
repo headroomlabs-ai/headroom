@@ -25,6 +25,7 @@ import hashlib
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -472,9 +473,19 @@ async def run_response_hooks(
         fn = getattr(hook, "on_response", None)
         if fn is None:
             continue
+        messages, tools, system = ctx.messages, ctx.tools, ctx.system
+        ctx.messages, ctx.tools, ctx.system = deepcopy((messages, tools, system))
+        original, tags, provider_headers = deepcopy((current, ctx.tags, ctx.provider_headers))
         try:
             replacement = await fn(ctx, current, call_model)
         except Exception:
+            ctx.messages, ctx.tools, ctx.system = messages, tools, system
+            ctx.tags.clear()
+            ctx.tags.update(tags)
+            ctx.provider_headers.clear()
+            ctx.provider_headers.update(provider_headers)
+            current.clear()
+            current.update(original)
             log.exception("turn hook %r on_response failed", getattr(hook, "name", hook))
             continue
         if replacement is not None:

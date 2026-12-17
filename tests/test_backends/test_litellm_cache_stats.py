@@ -129,6 +129,7 @@ async def test_anthropic_style_cache_fields_surface_in_usage_block() -> None:
             cache_creation_tokens=200,
         ),
     )
+    usage.cache_creation = {"ephemeral_5m_input_tokens": 40, "ephemeral_1h_input_tokens": 160}
     response = _make_response(usage)
 
     backend = _make_backend()
@@ -142,6 +143,8 @@ async def test_anthropic_style_cache_fields_surface_in_usage_block() -> None:
     assert body_usage["total_tokens"] == 2100
     assert body_usage["cache_read_input_tokens"] == 1500
     assert body_usage["cache_creation_input_tokens"] == 200
+    assert body_usage["cache_creation_ephemeral_1h_input_tokens"] == 160
+    assert body_usage["cache_creation_ephemeral_5m_input_tokens"] == 40
     assert body_usage["prompt_tokens_details"] == {"cached_tokens": 1500}
 
 

@@ -417,18 +417,22 @@ class StreamingMixin:
                         or chunk_usage.get("input_tokens_details")
                         or {}
                     )
-                    if isinstance(details, dict):
-                        if details.get("cached_tokens") is not None:
-                            usage_found["cache_read_input_tokens"] = usage_int(
-                                details["cached_tokens"]
-                            )
-                        # Responses reports billed cache writes itself; the
-                        # Anthropic-shape key routes them down the real-write
-                        # branch instead of inferring them from uncached.
-                        if details.get("cache_write_tokens") is not None:
-                            usage_found["cache_creation_input_tokens"] = usage_int(
-                                details.get("cache_write_tokens")
-                            )
+                    from headroom.proxy.handlers.openai import (
+                        _usage_read,
+                        _usage_reported_write,
+                        _usage_write_1h,
+                    )
+
+                    if chunk_usage.get("cache_read_input_tokens") is not None or (
+                        isinstance(details, dict) and details.get("cached_tokens") is not None
+                    ):
+                        usage_found["cache_read_input_tokens"] = _usage_read(chunk_usage, details)
+                    written = _usage_reported_write(chunk_usage, details)
+                    if written is not None:
+                        usage_found["cache_creation_input_tokens"] = written
+                    write_1h = _usage_write_1h(chunk_usage, details)
+                    if write_1h is not None or written == 0:
+                        usage_found["cache_creation_ephemeral_1h_input_tokens"] = write_1h or 0
 
             elif provider == "gemini":
                 usage_meta = _sse_dict(data.get("usageMetadata"))
@@ -2595,6 +2599,7 @@ class StreamingMixin:
                 "output_tokens": None,
                 "cache_read_input_tokens": None,
                 "cache_creation_input_tokens": None,
+                "cache_creation_ephemeral_1h_input_tokens": 0,
             }
             # Bytes-level mirror of the SSE stream so we can parse the
             # final response shape for CCR feedback after the stream
@@ -2615,6 +2620,7 @@ class StreamingMixin:
                     "output_tokens",
                     "cache_read_input_tokens",
                     "cache_creation_input_tokens",
+                    "cache_creation_ephemeral_1h_input_tokens",
                 ):
                     if key in usage:
                         stream_state[key] = usage[key]
@@ -2672,6 +2678,14 @@ class StreamingMixin:
                 # and must not fall through to the inferred branch.
                 reported_write = stream_state.get("cache_creation_input_tokens")
                 cache_creation_input_tokens = reported_write or 0
+                cache_write_1h_tokens = (
+                    min(
+                        cache_creation_input_tokens,
+                        stream_state["cache_creation_ephemeral_1h_input_tokens"],
+                    )
+                    if upstream_input is not None
+                    else 0
+                )
                 if upstream_input is None:
                     cache_write_tokens = 0
                     uncached_input_tokens = 0
@@ -2751,6 +2765,12 @@ class StreamingMixin:
                     log_full_messages=getattr(self.config, "log_full_messages", False),
                     cache_read_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
+                    cache_write_5m_tokens=(
+                        cache_creation_input_tokens - cache_write_1h_tokens
+                        if upstream_input is not None
+                        else 0
+                    ),
+                    cache_write_1h_tokens=cache_write_1h_tokens,
                     uncached_input_tokens=uncached_input_tokens,
                     cache_inferred=cache_inferred,
                     pipeline_timing=pipeline_timing,

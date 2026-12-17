@@ -381,6 +381,7 @@ def test_backend_ccr_intercept_exception_is_reraised_not_swallowed():
             proxy_logger.addHandler(handler)
             _install_tracker_stub(client)
             proxy = client.app.state.proxy
+            capture = proxy._record_request_outcome = AsyncMock()
             failing_handler = MagicMock()
             failing_handler.has_ccr_tool_calls = MagicMock(return_value=True)
             failing_handler.handle_response = AsyncMock(
@@ -404,6 +405,8 @@ def test_backend_ccr_intercept_exception_is_reraised_not_swallowed():
     # original tool_call body is NOT returned to the client — which is
     # what a silent fallback would do.
     failing_handler.handle_response.assert_awaited_once()
+    capture.assert_awaited_once()
+    assert capture.await_args.args[0].provider_input_tokens == 50
     assert resp.status_code == 500, (
         f"expected 500 (CCR error re-raised), got {resp.status_code}: {resp.text[:200]}"
     )

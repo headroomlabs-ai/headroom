@@ -1250,23 +1250,27 @@ class CostTracker:
         # single call, exactly as before.
         if len(billed_calls) > 1:
             calls = []
-            for call in billed_calls:
-                read = max(0, call.cache_read_tokens)
-                write = 0 if call.cache_write_inferred else max(0, call.cache_write_tokens)
+            for billed_call in billed_calls:
+                read = max(0, billed_call.cache_read_tokens)
+                write = (
+                    0
+                    if billed_call.cache_write_inferred
+                    else max(0, billed_call.cache_write_tokens)
+                )
                 calls.append(
                     _CallUsage(
-                        input_tokens=max(0, call.input_tokens),
-                        output_tokens=max(0, call.output_tokens),
+                        input_tokens=max(0, billed_call.input_tokens),
+                        output_tokens=max(0, billed_call.output_tokens),
                         cache_read_tokens=read,
                         cache_write_tokens=write,
                         cache_write_5m_tokens=0
-                        if call.cache_write_inferred
-                        else max(0, call.cache_write_5m_tokens),
+                        if billed_call.cache_write_inferred
+                        else max(0, billed_call.cache_write_5m_tokens),
                         cache_write_1h_tokens=0
-                        if call.cache_write_inferred
-                        else max(0, call.cache_write_1h_tokens),
-                        uncached_tokens=max(0, call.input_tokens - read - write),
-                        billed_forwarded=max(call.input_tokens, read + write),
+                        if billed_call.cache_write_inferred
+                        else max(0, billed_call.cache_write_1h_tokens),
+                        uncached_tokens=max(0, billed_call.input_tokens - read - write),
+                        billed_forwarded=max(billed_call.input_tokens, read + write),
                     )
                 )
         else:
@@ -1388,11 +1392,7 @@ class CostTracker:
             )
             from headroom.proxy.savings_tracker import DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN
 
-            # The mix sets the tier, so a multi-call turn prices against its
-            # largest single call, not the sum of its calls.
-            mix_call = (
-                max(calls, key=lambda call: call.billed_forwarded) if len(calls) > 1 else None
-            )
+            mix_call = calls[0] if len(calls) > 1 else None
             priced = price_deferred_tool_savings(
                 tool_schema_saved,
                 model=model,
@@ -1408,7 +1408,7 @@ class CostTracker:
                     if mix_call
                     else cache_write_1h_tokens,
                     uncached_input_tokens=mix_call.uncached_tokens if mix_call else uncached_tokens,
-                    cache_inferred=cache_inferred,
+                    cache_inferred=cache_inferred and mix_call is None,
                 ),
                 provider=provider,
                 fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
@@ -1430,11 +1430,11 @@ class CostTracker:
             self._output_tokens_by_tier[okey] = self._output_tokens_by_tier.get(okey, 0) + max(
                 0, call.output_tokens
             )
-            bucket = self._api_tokens_by_tier.setdefault(okey, [0] * 6)
-            bucket[0] += max(0, call.cache_read_tokens)
-            bucket[1] += call.cache_write_tokens
-            bucket[2] += call.cache_write_5m_tokens
-            bucket[3] += call.cache_write_1h_tokens
+            spend_bucket = self._api_tokens_by_tier.setdefault(okey, [0] * 6)
+            spend_bucket[0] += max(0, call.cache_read_tokens)
+            spend_bucket[1] += call.cache_write_tokens
+            spend_bucket[2] += call.cache_write_5m_tokens
+            spend_bucket[3] += call.cache_write_1h_tokens
             sent = call.input_tokens if len(calls) > 1 else tokens_sent
             uncached = max(0, call.uncached_tokens) if len(calls) > 1 else uncached_eff
             # A call with no cache breakdown still billed its sent tokens;
@@ -1442,8 +1442,8 @@ class CostTracker:
             # segmented call shares the tier bucket.
             if not (max(0, call.cache_read_tokens) + call.cache_write_tokens + uncached):
                 uncached = max(0, sent)
-            bucket[4] += uncached
-            bucket[5] += sent
+            spend_bucket[4] += uncached
+            spend_bucket[5] += sent
         self._requests_by_model[key] = self._requests_by_model.get(key, 0) + 1
         self._api_cache_read_by_model[key] = (
             self._api_cache_read_by_model.get(key, 0) + cache_read_tokens

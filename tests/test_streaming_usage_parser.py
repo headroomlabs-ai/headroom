@@ -24,20 +24,25 @@ from headroom.proxy.handlers.streaming import StreamingMixin
             {
                 "input_tokens": 13,
                 "output_tokens": 5,
-                "input_tokens_details": {"cached_tokens": 9, "cache_write_tokens": 1},
+                "input_tokens_details": {
+                    "cached_tokens": 9,
+                    "cache_write_tokens": 1,
+                    "cache_write_1h_tokens": 1,
+                },
+                "cache_read_input_tokens": 8,
             },
-            (13, 5, 9, 1),
+            (13, 5, 8, 1, 1),
         ),
-        ({"output_tokens": 5}, (10, 5, 2, 3)),
+        ({"output_tokens": 5}, (10, 5, 2, 3, 2)),
         (
             {
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             },
-            (0, 0, 0, 0),
+            (0, 0, 0, 0, 0),
         ),
-        ({}, (10, 1, 2, 3)),
+        ({}, (10, 1, 2, 3, 2)),
     ],
     ids=["latest-snapshot", "partial", "explicit-zero", "absent"],
 )
@@ -45,7 +50,11 @@ def test_backend_stream_records_latest_present_usage(responses, last, expected):
     initial = {
         "input_tokens": 10,
         "output_tokens": 1,
-        "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 3},
+        "input_tokens_details": {
+            "cached_tokens": 2,
+            "cache_write_tokens": 3,
+            "cache_write_1h_tokens": 2,
+        },
     }
 
     def frame(usage):
@@ -57,7 +66,7 @@ def test_backend_stream_records_latest_present_usage(responses, last, expected):
                 "output_tokens": "completion_tokens",
                 "input_tokens_details": "prompt_tokens_details",
             }
-            data = {"usage": {names[key]: value for key, value in usage.items()}}
+            data = {"usage": {names.get(key, key): value for key, value in usage.items()}}
         return f"data: {json.dumps(data)}\n\n"
 
     class Backend:
@@ -93,5 +102,6 @@ def test_backend_stream_records_latest_present_usage(responses, last, expected):
         outcome.output_tokens,
         outcome.cache_read_tokens,
         outcome.cache_write_tokens,
+        outcome.cache_write_1h_tokens,
     ) == expected
     assert outcome.cache_inferred is False

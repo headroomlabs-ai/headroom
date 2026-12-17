@@ -701,3 +701,62 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
     assert payload["error"]["type"] == "server_error"
     assert payload["error"]["code"] == "proxy_error"
     assert payload["error"]["message"] == "Unable to safely complete streamed CCR retrieval."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [200, 503])
+def test_responses_bills_hook_and_ccr_continuations(stream, status):
+    from headroom.proxy.turn_hooks import clear_turn_hooks, register_turn_hook
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            ctx.tools.append({**_RETRIEVE_TOOL, "name": "restored"})
+            return await call_model([{"role": "user", "content": "hook result"}])
+
+    hook = Hook()
+    app = _make_app()
+    sent = []
+
+    async def upstream(method, url, headers, body, **kwargs):
+        sent.append(body)
+        if len(sent) == 2:
+            payload = _tool_call_response(url).json()
+        elif len(sent) == 3 and status != 200:
+            payload = {"error": {"message": "private error"}}
+        else:
+            payload = _final_response(url).json()
+        payload["usage"] = {
+            "input_tokens": (100_000, 110_000, 210_000)[len(sent) - 1],
+            "output_tokens": len(sent),
+        }
+        return httpx.Response(status if len(sent) == 3 else 200, json=payload)
+
+    register_turn_hook(hook)
+    try:
+        with TestClient(app) as client:
+            proxy = app.state.proxy
+            proxy._retry_request = upstream
+            capture = proxy._record_request_outcome = AsyncMock()
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "gpt-4o",
+                    "input": "original",
+                    "tools": [_RETRIEVE_TOOL],
+                    "stream": stream,
+                },
+                headers={"Authorization": "Bearer sk-test"},
+            )
+    finally:
+        clear_turn_hooks()
+
+    assert response.status_code == (200 if status == 200 else 502), response.text
+    assert CCR_TOOL_NAME not in response.text
+    assert "private error" not in response.text
+    assert sent[2]["input"][0]["content"] == "hook result"
+    assert sent[2]["tools"][-1]["name"] == "restored"
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    assert outcome.provider_input_tokens == 420_000
+    assert outcome.output_tokens == 6
+    assert [call.billed_tokens for call in outcome.billed_calls] == [100_000, 110_000, 210_000]

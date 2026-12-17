@@ -491,11 +491,27 @@ def test_backend_path_resolves_retrieval_after_hook_redrive():
 
     from headroom.backends.base import BackendResponse
 
-    hook = _FakeRouterHook()
+    class Hook(_FakeRouterHook):
+        async def on_response(self, ctx, response, call_model):
+            self.on_response_calls += 1
+            ctx.messages.append({"role": "user", "content": "resolved"})
+            ctx.tools.append(_big_tool("restored"))
+            first = await call_model(ctx.messages)
+            ctx.messages[-1]["content"] = "another call"
+            ctx.tools[-1]["function"]["name"] = "another"
+            await call_model(ctx.messages)
+            return first
+
+    hook = Hook()
     register_turn_hook(hook)
 
     seen_bodies: list[dict] = []
-    payloads = [_search_call_response(), _retrieve_call_response(), _final_response()]
+    payloads = [
+        _search_call_response(),
+        _retrieve_call_response(),
+        _final_response(),
+        _final_response(),
+    ]
 
     async def fake_send(body, headers):
         import copy
@@ -550,16 +566,18 @@ def test_backend_path_resolves_retrieval_after_hook_redrive():
             )
 
     assert resp.status_code == 200, resp.text
-    assert len(seen_bodies) == 3
+    assert len(seen_bodies) == 4
     assert resp.json()["choices"][0]["message"]["content"] == "all done"
     assert hook.on_response_calls == 1
     handler.handle_response.assert_awaited_once()
     # The CCR continuation continues the hook's re-drive turn, not the
     # original request: it carries the hook's resolved message and the
     # retrieval tool result.
-    third_messages = seen_bodies[2]["messages"]
-    assert {"role": "user", "content": "resolved"} in third_messages
-    assert any(m.get("tool_call_id") == "call_retrieve" for m in third_messages)
+    history = seen_bodies[3]["messages"]
+    assert {"role": "user", "content": "resolved"} in history
+    assert {"role": "user", "content": "another call"} not in history
+    assert seen_bodies[3]["tools"][-1]["function"]["name"] == "restored"
+    assert any(m.get("tool_call_id") == "call_retrieve" for m in history)
 
 
 def test_backend_path_hook_redrive_usage_is_accounted():
@@ -580,6 +598,7 @@ def test_backend_path_hook_redrive_usage_is_accounted():
             payload = _search_call_response()
             # Translating-backend cache dialect: top-level Anthropic spellings.
             payload["usage"]["cache_read_input_tokens"] = 30
+            payload["usage"]["prompt_tokens_details"] = {"cached_tokens": 90}
             payload["usage"]["cache_creation_input_tokens"] = 10
         else:
             payload = _final_response()
@@ -860,7 +879,10 @@ def test_backend_path_hook_redrive_failure_keeps_original_response():
                 headers={"content-type": "application/json"},
             )
         return BackendResponse(
-            body={"error": {"message": "rate limited"}},
+            body={
+                "error": {"message": "rate limited"},
+                "usage": {"prompt_tokens": 120_000, "completion_tokens": 500},
+            },
             status_code=429,
             headers={"content-type": "application/json"},
             error="rate limited",
@@ -880,6 +902,7 @@ def test_backend_path_hook_redrive_failure_keeps_original_response():
     with patch("headroom.proxy.server.AnyLLMBackend", return_value=mock_backend):
         app = create_app(config)
         with TestClient(app) as client:
+            capture = app.state.proxy._record_request_outcome = AsyncMock()
             resp = _post(
                 client,
                 {
@@ -891,6 +914,10 @@ def test_backend_path_hook_redrive_failure_keeps_original_response():
             )
 
     assert resp.status_code == 200, resp.text
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    assert outcome.provider_input_tokens == 120_100
+    assert outcome.output_tokens == 510
     assert calls["n"] == 2
     assert hook.on_response_calls == 1
     # Original response survives; the 429 error body is not forwarded as 200.
@@ -925,3 +952,51 @@ def test_direct_path_noop_when_no_hook_registered():
     assert calls["n"] == 1  # no reload
     assert resp.json()["choices"][0]["message"]["content"] == "all done"
     assert "turn_hook" not in resp.headers.get("x-headroom-transforms", "")
+
+
+@pytest.mark.parametrize("mode", ["rewrite", "rewrite_redrive", "failed_redrive"])
+def test_direct_hook_reply_and_billed_usage_are_independent(mode):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    class Hook:
+        async def on_response(self, ctx, response, call_model):
+            if mode == "failed_redrive":
+                return await call_model(ctx.messages)
+            if mode == "rewrite_redrive":
+                response = await call_model(ctx.messages)
+            rewritten = deepcopy(response)
+            rewritten["choices"][0]["message"]["content"] = "rewritten"
+            rewritten["usage"]["prompt_tokens"] = 999
+            return rewritten
+
+    register_turn_hook(Hook())
+    second = (
+        httpx.Response(
+            503,
+            json={
+                "error": {"message": "unavailable"},
+                "usage": {"prompt_tokens": 120, "completion_tokens": 5},
+            },
+        )
+        if mode == "failed_redrive"
+        else httpx.Response(200, json=_final_response())
+    )
+    app = create_app(_config())
+    with TestClient(app) as client:
+        proxy = app.state.proxy
+        proxy._retry_request = AsyncMock(
+            side_effect=[httpx.Response(200, json=_final_response()), second]
+        )
+        capture = proxy._record_request_outcome = AsyncMock()
+        response = _post(
+            client, {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]}
+        )
+
+    assert response.status_code == 200
+    expected = "all done" if mode == "failed_redrive" else "rewritten"
+    assert response.json()["choices"][0]["message"]["content"] == expected
+    capture.assert_awaited_once()
+    outcome = capture.await_args.args[0]
+    assert outcome.provider_input_tokens == (120 if mode == "rewrite" else 240)
+    assert outcome.output_tokens == (5 if mode == "rewrite" else 10)

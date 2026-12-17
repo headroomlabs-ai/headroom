@@ -13,7 +13,7 @@ import json
 import sys
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -265,7 +265,11 @@ async def _post(app: Any, kind: str, tools: list[dict[str, Any]], call: str) -> 
             return httpx.Response(
                 200, content=_anthropic_sse(call), headers={"content-type": "text/event-stream"}
             )
-        return httpx.Response(200, json=spec["turn"](call if first else None))
+        return httpx.Response(
+            200,
+            json=spec["turn"](call if first else None),
+            headers={"x-upstream-turn": str(len(upstream_bodies))},
+        )
 
     mock = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     app.state.proxy.http_client = mock
@@ -308,11 +312,18 @@ async def test_memory_call_the_proxy_injected_still_runs(tmp_path, monkeypatch, 
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     app, backend = _make_app(tmp_path, inject_tools=True)
 
+    capture = app.state.proxy._record_request_outcome = AsyncMock()
     response, upstream_bodies = await _post(app, kind, [_PATHS[kind]["tool"]], "memory_list")
 
     assert response.status_code == 200
     assert backend.calls == ["list"]
     assert len(upstream_bodies) == 2
+    if kind in {"chat", "responses"}:
+        assert response.headers["x-upstream-turn"] == "2"
+        capture.assert_awaited_once()
+        outcome = capture.await_args.args[0]
+        assert (outcome.provider_input_tokens, outcome.output_tokens) == (2, 2)
+        assert len(outcome.billed_calls) == 2
     # The call stays hidden: the client gets no tool call it could itself run.
     # On the Anthropic path the proxy now appends a receipt naming what it ran
     # (GH #4888), so assert the serialised call and its id are absent rather

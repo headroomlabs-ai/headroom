@@ -1198,6 +1198,10 @@ class PrometheusMetrics:
                 cache_inferred = False
             self.savings_tracker.record_lifetime_request(
                 persist=False,
+                compression_savings_usd=savings_usd["compression"],
+                compression_savings_list_usd=savings_usd["compression_list"],
+                savings_basis=savings_usd["basis"],
+                cache_savings_usd=savings_usd["provider_cache"],
                 provider=provider,
                 stack=None,
                 record_stack=False,
@@ -1365,30 +1369,32 @@ class PrometheusMetrics:
                 first_call_tokens=(
                     int(billed_calls[0].billed_tokens) if len(billed_calls) > 1 else 0
                 ),
-                largest_call_mix=(
+                first_call_output_tokens=(
+                    int(billed_calls[0].output_tokens) if len(billed_calls) > 1 else output_tokens
+                ),
+                first_call_mix=(
                     {
-                        "cr": int(_largest.cache_read_tokens),
-                        "cw5": int(_largest.cache_write_5m_tokens),
-                        "cw1h": int(_largest.cache_write_1h_tokens),
+                        "cr": int(_first.cache_read_tokens),
+                        "cw5": int(_first.cache_write_5m_tokens),
+                        "cw1h": int(_first.cache_write_1h_tokens),
                         "cw": (
                             0
-                            if getattr(_largest, "cache_write_inferred", False)
-                            else int(_largest.cache_write_tokens)
+                            if getattr(_first, "cache_write_inferred", False)
+                            else int(_first.cache_write_tokens)
                         ),
                         "un": max(
-                            int(_largest.input_tokens)
-                            - int(_largest.cache_read_tokens)
+                            int(_first.input_tokens)
+                            - int(_first.cache_read_tokens)
                             - (
                                 0
-                                if getattr(_largest, "cache_write_inferred", False)
-                                else int(_largest.cache_write_tokens)
+                                if getattr(_first, "cache_write_inferred", False)
+                                else int(_first.cache_write_tokens)
                             ),
                             0,
                         ),
-                        "inf": bool(getattr(_largest, "cache_write_inferred", False)),
+                        "inf": bool(getattr(_first, "cache_write_inferred", False)),
                     }
-                    if len(billed_calls) > 1
-                    and (_largest := max(billed_calls, key=lambda c: int(c.billed_tokens)))
+                    if len(billed_calls) > 1 and (_first := billed_calls[0])
                     else None
                 ),
             )
