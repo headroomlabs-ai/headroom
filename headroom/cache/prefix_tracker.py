@@ -2524,10 +2524,13 @@ class SessionTrackerStore:
     def install(self, key: str, tracker: PrefixCacheTracker) -> None:
         """Make ``tracker`` the one under ``key``. Call on the event loop, or
         from a worker thread only for a key already present (replacing a value
-        does not resize the dict the loop may be iterating)."""
-        if key not in self._trackers:
-            self._enforce_budget(keep=key)
+        does not resize the dict the loop may be iterating). A new key is
+        admitted with its own messages counted, so an incoming tracker that
+        tips the store over budget evicts older ones, never itself."""
+        admitting = key not in self._trackers
         self._trackers[key] = tracker
+        if admitting:
+            self._enforce_budget(keep=key)
 
     def _decode_state(self, data: Any) -> int:
         """Validate the whole file first, then install it; a bad file installs nothing."""

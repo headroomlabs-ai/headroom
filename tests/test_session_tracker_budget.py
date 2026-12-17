@@ -107,6 +107,26 @@ def test_installing_a_new_key_enforces_the_budget(monkeypatch):
     assert store.peek("c") is not None
 
 
+def test_an_installed_tracker_counts_its_own_messages_at_admission(monkeypatch):
+    """A populated tracker fetched on a usage relay is sized before admission."""
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_MB", "1")
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "2")
+    clock = [1000.0]
+    monkeypatch.setattr("headroom.cache.prefix_tracker.time.time", lambda: clock[0])
+    store = SessionTrackerStore()
+    for session, key in enumerate(("alpha", "beta")):
+        clock[0] += 1
+        tracker = PrefixCacheTracker("anthropic")
+        tracker.record_returned(_conversation(session, 300 * KB), _conversation(session, 300 * KB))
+        store.install(key, tracker)
+
+    assert store.peek("beta") is not None
+    assert store.peek("alpha") is None
+    assert store.memory_stats().size_bytes <= 1024 * KB
+
+
 def test_lineage_snapshots_count_toward_the_budget():
     store = SessionTrackerStore()
     store.resolve_tracker("s", "anthropic", _conversation(0, 50 * KB))
