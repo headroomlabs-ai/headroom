@@ -44,6 +44,24 @@ def test_ccr_oversized_entry_does_not_empty_the_store():
     assert store.exists(small) and store.exists(big)
 
 
+def test_ccr_small_oversized_small_keeps_the_small_entries():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10 * KB)
+    first = store.store("a" * 3 * KB, "a")
+    big = store.store("x" * 20 * KB, "b")
+    second = store.store("c" * 3 * KB, "c")
+    assert store.exists(first) and store.exists(second)
+    assert not store.exists(big)
+
+
+def test_ccr_larger_restore_of_a_hash_makes_byte_room():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10 * KB)
+    older = store.store("o" * 4 * KB, "o")
+    grown = store.store("g" * 4 * KB, "g")
+    store.store("g" * 4 * KB, "k" * 4 * KB, explicit_hash=grown)  # same hash, longer
+    assert store._backend.content_bytes() <= 10 * KB
+    assert store.exists(grown) and not store.exists(older)
+
+
 def _pending(turn_id: str, size: int) -> PendingTurn:
     return PendingTurn(
         turn_id=turn_id,
@@ -74,6 +92,15 @@ def test_pending_turn_byte_budget_never_drops_an_in_flight_turn():
     registry.register(_pending("new", 20 * KB))
     assert dropped == []
     assert len(registry) == 3
+
+
+def test_pending_small_oversized_small_keeps_the_small_turns():
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
+    registry.register(_pending("first", 30 * KB))
+    registry.register(_pending("big", 200 * KB))
+    registry.register(_pending("second", 10 * KB))
+    assert registry.get("first") is not None and registry.get("second") is not None
+    assert registry.get("big") is None
 
 
 def test_pending_turns_evict_oldest_by_bytes():
@@ -130,3 +157,12 @@ def test_stateless_refuses_a_shared_store(monkeypatch, env):
 def test_stateless_with_memory_backend_is_allowed(monkeypatch):
     monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
     cs.refuse_shared_store_when_stateless(True)
+
+
+def test_embedded_app_with_stateless_env_refuses_a_shared_store(monkeypatch):
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    monkeypatch.setenv("HEADROOM_STATELESS", "1")
+    monkeypatch.setenv("HEADROOM_COMPRESS_SESSION_STORE", "redis://localhost:1")
+    with pytest.raises(ConfigurationError, match="HEADROOM_COMPRESS_SESSION_STORE"):
+        create_app(ProxyConfig(optimize=False, cache_enabled=False, log_requests=False))

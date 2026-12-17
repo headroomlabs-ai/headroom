@@ -1013,15 +1013,17 @@ def _apply_stateless_persistence(config: ProxyConfig) -> None:
     direction). A co-resident stateful proxy would then also stop persisting
     TOIN — acceptable, since not-writing can never leak data.
     """
+    from headroom.cache.compression_store import refuse_shared_store_when_stateless
+    from headroom.paths import process_is_stateless
+
+    # HEADROOM_STATELESS alone (an embedder's create_app) counts too.
+    refuse_shared_store_when_stateless(
+        bool(getattr(config, "stateless", False)) or process_is_stateless()
+    )
     if not getattr(config, "stateless", False):
         return
-    from headroom.cache.compression_store import (
-        detach_compression_store,
-        refuse_shared_store_when_stateless,
-    )
+    from headroom.cache.compression_store import detach_compression_store
     from headroom.telemetry.toin import TOINConfig, get_toin, reset_toin
-
-    refuse_shared_store_when_stateless(True)
 
     # Reset first so this wins regardless of whether the singleton was already
     # created with a filesystem backend earlier in the process.

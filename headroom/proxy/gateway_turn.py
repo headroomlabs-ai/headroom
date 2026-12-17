@@ -750,7 +750,20 @@ class PendingTurnRegistry:
                 # lost (the sweep skips in-flight turns for the same reason).
                 # Only when every turn is in flight does the count bound win;
                 # the byte budget never cancels an in-flight turn.
-                oldest = next((t for t in self._turns.values() if not t.in_flight), None)
+                oldest = None
+                if not over_count:
+                    # Over bytes: a body larger than the whole budget goes
+                    # first, so it never pushes out turns registered after it.
+                    oldest = next(
+                        (
+                            t
+                            for t in self._turns.values()
+                            if not t.in_flight and t.size_bytes > self.max_bytes
+                        ),
+                        None,
+                    )
+                if oldest is None:
+                    oldest = next((t for t in self._turns.values() if not t.in_flight), None)
                 if oldest is None:
                     if not over_count:
                         break

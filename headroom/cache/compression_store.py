@@ -277,6 +277,9 @@ class CompressionStore:
         content_bytes = getattr(self._backend, "content_bytes", None)
         self._content_bytes = content_bytes if callable(content_bytes) else None
         self._evictions = 0
+        # Entries stored while larger than the whole byte budget: evicted
+        # first, so one never pushes out the regular entries stored after it.
+        self._oversized: set[str] = set()
         self._default_ttl = default_ttl
         self._enable_feedback = enable_feedback
 
@@ -466,10 +469,15 @@ class CompressionStore:
             # The CCR mirror bridge re-stores the same explicit_hash on every
             # turn a marker is re-encountered, so duplicate stores are common.
             existing = self._backend.get(hash_key)
+            size = len(original) + len(compressed)
             if existing is None:
                 if not self._backend_expires_entries:
-                    self._evict_if_needed(len(original) + len(compressed))
+                    self._evict_if_needed(size)
             else:
+                growth = size - len(existing.original_content) - len(existing.compressed_content)
+                if growth > 0 and self._over_bytes(growth):
+                    # A longer re-store needs byte room, not a new slot.
+                    self._evict_if_needed(growth, replacing=hash_key)
                 # Hash already present. Different content means a true (extremely
                 # rare with SHA256[:24]) collision; same content is a duplicate
                 # re-store. Either way we overwrite in place.
@@ -488,6 +496,8 @@ class CompressionStore:
                     )
                 # Mark old heap entry as stale since we're replacing it.
                 self._mark_heap_entries_stale()
+            if self._content_bytes is not None and 0 < self._max_bytes < size:
+                self._oversized.add(hash_key)
 
             if self._backend.set(hash_key, entry) is False:
                 # Only a backend that absorbs its errors (Redis) returns False;
@@ -917,6 +927,7 @@ class CompressionStore:
             self._retrieval_events.clear()
             self._pending_feedback_events.clear()
             self._eviction_heap.clear()  # MEDIUM FIX #16: Clear heap too
+            self._oversized.clear()
             self._expiration_heap.clear()
             self._stale_heap_entries = 0  # CRITICAL FIX: Reset stale counter
             self._stale_expiration_heap_entries = 0
@@ -937,9 +948,11 @@ class CompressionStore:
                 except Exception:
                     pass
 
-    def _over_capacity(self, incoming_bytes: int) -> bool:
-        """No room for one more entry of ``incoming_bytes`` (count, then byte budget)."""
-        return self._backend.count() >= self._max_entries or self._over_bytes(incoming_bytes)
+    def _over_capacity(self, incoming_bytes: int, need_slot: bool = True) -> bool:
+        """No room for ``incoming_bytes`` more (and, with ``need_slot``, one more entry)."""
+        return (need_slot and self._backend.count() >= self._max_entries) or self._over_bytes(
+            incoming_bytes
+        )
 
     def _over_bytes(self, incoming_bytes: int) -> bool:
         """An in-process backend would pass its byte budget with ``incoming_bytes`` more.
@@ -954,8 +967,11 @@ class CompressionStore:
             and self._content_bytes() + incoming_bytes > self._max_bytes
         )
 
-    def _evict_if_needed(self, incoming_bytes: int = 0) -> None:
-        """Evict expired, then oldest live entries until there is room.
+    def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> None:
+        """Evict expired, then oversized, then oldest live entries until there is room.
+
+        ``replacing`` is a key being re-stored larger: it needs byte room
+        only, and is never evicted to make it.
 
         MEDIUM FIX #16: Use heap for O(log n) eviction instead of O(n) scan.
         CRITICAL FIX: Track and clean stale heap entries to prevent memory leak.
@@ -965,7 +981,10 @@ class CompressionStore:
 
         backend_count = self._backend.count()
         indexed_count = max(0, len(self._eviction_heap) - self._stale_heap_entries)
-        at_capacity = backend_count >= self._max_entries or self._over_bytes(incoming_bytes)
+        need_slot = replacing is None
+        at_capacity = (need_slot and backend_count >= self._max_entries) or self._over_bytes(
+            incoming_bytes
+        )
         if at_capacity:
             backend_revision = self._read_backend_revision()
             backend_changed = self._backend_revision_reader is not None and (
@@ -1005,17 +1024,29 @@ class CompressionStore:
                 # Backend-side TTL purges leave the matching eviction tuple stale.
                 self._stale_heap_entries += 1
 
-            if not at_capacity or not self._over_capacity(incoming_bytes):
+            if not at_capacity or not self._over_capacity(incoming_bytes, need_slot):
                 return
 
         if not at_capacity:
             return
 
-        # If still at capacity, remove oldest entries using heap
         evicted = 0
-        while self._over_capacity(incoming_bytes) and self._eviction_heap:
+        for hash_key in list(self._oversized):
+            if not self._over_capacity(incoming_bytes, need_slot):
+                break
+            self._oversized.discard(hash_key)
+            if hash_key != replacing and self._backend.delete(hash_key):
+                self._mark_heap_entries_stale()
+                evicted += 1
+
+        # If still at capacity, remove oldest entries using heap
+        skipped: list[tuple[float, str]] = []
+        while self._over_capacity(incoming_bytes, need_slot) and self._eviction_heap:
             # Pop oldest from heap (O(log n))
             created_at, hash_key = heapq.heappop(self._eviction_heap)
+            if hash_key == replacing:
+                skipped.append((created_at, hash_key))
+                continue
 
             # Check if entry still exists and matches timestamp
             # (entry might have been deleted or replaced)
@@ -1031,13 +1062,16 @@ class CompressionStore:
                 # (we already popped it, so the stale entry is now gone)
                 if self._stale_heap_entries > 0:
                     self._stale_heap_entries -= 1
+        for item in skipped:
+            heapq.heappush(self._eviction_heap, item)
         self._evictions += evicted
-        logger.debug(
-            "CCR store: evicted %d oldest entries to stay within %d entries / %d bytes",
-            evicted,
-            self._max_entries,
-            self._max_bytes,
-        )
+        if evicted:
+            logger.debug(
+                "CCR store: evicted %d entries to stay within %d entries / %d bytes",
+                evicted,
+                self._max_entries,
+                self._max_bytes,
+            )
 
     def _mark_heap_entries_stale(self) -> None:
         """Record lazy tuples invalidated by deleting or replacing an entry."""
