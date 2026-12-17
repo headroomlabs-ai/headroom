@@ -246,11 +246,12 @@ def _append_shared_event(event: dict[str, Any]) -> None:
         SHARED_STATS_DIR.mkdir(parents=True, exist_ok=True)
         event["pid"] = os.getpid()
         line = json.dumps(event, separators=(",", ":")) + "\n"
-        with open(SHARED_STATS_FILE, "a") as f:
+        with open(SHARED_STATS_FILE, "a", newline="\n") as f:
             if _HAS_FCNTL:
                 fcntl.flock(f, fcntl.LOCK_EX)
             f.write(line)
             if _HAS_FCNTL:
+                f.flush()
                 fcntl.flock(f, fcntl.LOCK_UN)
     except Exception as exc:
         # Never break compression because of stats
@@ -269,7 +270,7 @@ def _read_shared_events(window_seconds: int = SESSION_WINDOW_SECONDS) -> list[di
     events: list[dict[str, Any]] = []
     keep_lines: list[str] = []
     try:
-        with open(SHARED_STATS_FILE) as f:
+        with open(SHARED_STATS_FILE, newline="\n") as f:
             if _HAS_FCNTL:
                 fcntl.flock(f, fcntl.LOCK_SH)
             lines = f.readlines()
@@ -295,16 +296,23 @@ def _read_shared_events(window_seconds: int = SESSION_WINDOW_SECONDS) -> list[di
                     continue
             events.append(evt)
             keep_lines.append(line + "\n")
-        # Prune old entries (only if we dropped some). Never rewrite the file in
-        # stateless mode — reading is fine, writing is not.
-        if len(keep_lines) < len(lines) and _paths.persistence_allowed("MCP session stats"):
+        # Without a cross-process lock we can filter, but cannot safely rewrite.
+        if (
+            len(keep_lines) < len(lines)
+            and _HAS_FCNTL
+            and _paths.persistence_allowed("MCP session stats")
+        ):
             try:
-                with open(SHARED_STATS_FILE, "w") as f:
-                    if _HAS_FCNTL:
-                        fcntl.flock(f, fcntl.LOCK_EX)
-                    f.writelines(keep_lines)
-                    if _HAS_FCNTL:
-                        fcntl.flock(f, fcntl.LOCK_UN)
+                with open(SHARED_STATS_FILE, "r+", newline="\n") as f:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    # A writer may have appended since the shared lock was released.
+                    # Leave a changed log for the next reader rather than dropping new rows.
+                    if f.readlines() == lines:
+                        f.seek(0)
+                        f.writelines(keep_lines)
+                        f.truncate()
+                        f.flush()
+                    fcntl.flock(f, fcntl.LOCK_UN)
             except Exception as exc:
                 logger.debug(
                     "MCP session stats: pruning %s failed: %s",
