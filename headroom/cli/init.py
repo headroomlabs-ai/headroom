@@ -374,6 +374,17 @@ def _drop_empty_codex_features_table(content: str) -> str:
     return re.sub(r"(?m)^\[features\][ \t]*\n(?:[ \t]*\n)*(?=\[|\Z)", "", content)
 
 
+def _strip_codex_init_feature_block(content: str) -> str:
+    """Remove init's ``[features].hooks`` block, and the header if it was all init added.
+
+    Touches nothing else, so a config that only carries this block keeps the
+    user's own routing keys.
+    """
+    return _drop_empty_codex_features_table(
+        _remove_marker_block(content, _CODEX_FEATURE_MARKER_START, _CODEX_FEATURE_MARKER_END)
+    )
+
+
 def _strip_codex_init_block(
     content: str, *, restore_provider: bool = True, keep_feature_flag: bool = False
 ) -> str:
@@ -387,9 +398,7 @@ def _strip_codex_init_block(
     provider_snapshot = _codex_init_provider_snapshot(content)
 
     if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in content:
-        content = _drop_empty_codex_features_table(
-            _remove_marker_block(content, _CODEX_FEATURE_MARKER_START, _CODEX_FEATURE_MARKER_END)
-        )
+        content = _strip_codex_init_feature_block(content)
 
     # Remove any provider marker → end marker span, possibly repeated.
     while _CODEX_PROVIDER_MARKER_START in content and _CODEX_PROVIDER_MARKER_END in content:

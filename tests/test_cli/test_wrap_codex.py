@@ -2802,6 +2802,95 @@ def test_unwrap_codex_cleans_hooks_left_by_earlier_unwrap(
     assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
 
 
+def test_unwrap_codex_feature_only_remnant_keeps_user_loopback_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With only init's features block left, unwrap removes that block and
+    nothing else: a root loopback URL the user set for another local service
+    is not Headroom's routing."""
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\nopenai_base_url = "http://127.0.0.1:11434/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+def test_unwrap_codex_feature_only_snapshot_keeps_user_loopback_url(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from headroom.cli import init as init_cli
+
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    config_file.parent.mkdir(parents=True)
+    original = 'model = "gpt-5"\nopenai_base_url = "http://127.0.0.1:11434/v1"\n'
+    config_file.write_text(original, encoding="utf-8")
+    init_cli._ensure_codex_feature_flag(config_file)
+    runner.invoke(main, ["wrap", "codex", "--prepare-only", "--port", "8787"])
+    assert wrap_mod._codex_config_paths()[1].exists()
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Restored prior" in result.output
+    assert tomllib.loads(config_file.read_text(encoding="utf-8")) == tomllib.loads(original)
+
+
+def test_unwrap_codex_keeps_user_hooks_that_mention_the_marker(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only init's own `init hook ensure --marker headroom-init-codex` command
+    is Headroom's; user hooks whose command merely contains the text stay."""
+    _set_test_home(monkeypatch, tmp_path)
+    config_file = tmp_path / ".codex" / "config.toml"
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    stop_hook = {
+        "hooks": [{"type": "command", "command": "/usr/local/bin/headroom-init-codex-cleanup"}]
+    }
+    pre_hook = {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "audit --tag headroom-init-codex-extra"}],
+    }
+    _codex_init(config_file, hooks_file)
+    # Added after init: init's own dedupe would otherwise drop them first.
+    payload = json.loads(hooks_file.read_text(encoding="utf-8"))
+    payload["hooks"]["Stop"] = [stop_hook]
+    payload["hooks"]["PreToolUse"].append(pre_hook)
+    hooks_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = runner.invoke(main, ["unwrap", "codex", "--no-stop-proxy"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed Headroom init hooks" in result.output
+    assert json.loads(hooks_file.read_text(encoding="utf-8")) == {
+        "hooks": {"Stop": [stop_hook], "PreToolUse": [pre_hook]}
+    }
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("headroom init hook ensure --profile init-user --marker headroom-init-codex", True),
+        ('"C:/Program Files/headroom.exe" init hook ensure --marker headroom-init-codex', True),
+        ("headroom init hook ensure --marker 'headroom-init-codex'", True),
+        ("headroom init hook ensure --marker headroom-init-codex-extra", False),
+        ("headroom init hook ensure --marker headroom-init-claude", False),
+        ("my-tool --marker headroom-init-codex", False),
+        ("/usr/local/bin/headroom-init-codex-cleanup", False),
+    ],
+)
+def test_is_codex_init_hook_command(command: str, expected: bool) -> None:
+    assert wrap_mod._is_codex_init_hook_command(command) is expected
+
+
 def test_unwrap_codex_after_init_then_wrap_removes_init_routing(
     runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

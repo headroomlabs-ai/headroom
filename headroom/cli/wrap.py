@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Mapping, MutableMapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -2136,19 +2136,30 @@ def _remove_claude_wrap_selfheal_hook(settings_path: Path) -> bool:
     marker in the project-local settings.local.json. Returns True if anything
     was removed. Unrelated hooks and user-authored entries are left untouched.
     """
-    return _remove_marked_hooks(settings_path, _WRAP_SELFHEAL_HOOK_MARKER)
+    return _remove_marked_hooks(
+        settings_path, lambda command: _WRAP_SELFHEAL_HOOK_MARKER in command
+    )
 
 
 def _remove_codex_managed_hooks(hooks_path: Path) -> bool:
     """Remove the hooks ``headroom init codex`` added to Codex's hooks.json.
 
-    Matches the ``headroom-init-codex`` marker only, so user-authored hooks
-    survive. The file is deleted when nothing else is left in it. Returns True
-    if anything was removed.
+    Matches only init's own ``init hook ensure ... --marker headroom-init-codex``
+    command under the events init installs, so user-authored hooks survive even
+    when their command mentions the marker. The file is deleted when nothing
+    else is left in it. Returns True if anything was removed.
     """
+    return _remove_marked_hooks(
+        hooks_path, _is_codex_init_hook_command, events=("SessionStart", "PreToolUse")
+    )
+
+
+def _is_codex_init_hook_command(command: str) -> bool:
+    """True for the hook command ``headroom init codex`` writes."""
     from headroom.cli.init import _CODEX_HOOK_MARKER
 
-    return _remove_marked_hooks(hooks_path, _CODEX_HOOK_MARKER)
+    marker_arg = r"""(?:^|\s)--marker\s+(["']?)""" + re.escape(_CODEX_HOOK_MARKER) + r"\1(?:\s|$)"
+    return "init hook ensure" in command and re.search(marker_arg, command) is not None
 
 
 def _hooks_file_has_hooks(hooks_path: Path) -> bool:
@@ -2166,11 +2177,17 @@ def _hooks_file_has_hooks(hooks_path: Path) -> bool:
     return isinstance(hooks, dict) and any(hooks.values())
 
 
-def _remove_marked_hooks(settings_path: Path, marker: str) -> bool:
-    """Drop hook commands containing ``marker`` from a hooks JSON file.
+def _remove_marked_hooks(
+    settings_path: Path,
+    is_managed: Callable[[str], bool],
+    *,
+    events: Collection[str] | None = None,
+) -> bool:
+    """Drop hook commands ``is_managed`` accepts from a hooks JSON file.
 
-    Empty entries, events and the file itself are removed once nothing else is
-    left. Returns True if anything was removed.
+    Only ``events`` are searched when given. Empty entries, events and the file
+    itself are removed once nothing else is left. Returns True if anything was
+    removed.
     """
     if not settings_path.exists():
         return False
@@ -2185,7 +2202,7 @@ def _remove_marked_hooks(settings_path: Path, marker: str) -> bool:
         return False
     changed = False
     for event, entries in list(hooks.items()):
-        if not isinstance(entries, list):
+        if not isinstance(entries, list) or (events is not None and event not in events):
             continue
         retained: list[Any] = []
         for entry in entries:
@@ -2193,7 +2210,7 @@ def _remove_marked_hooks(settings_path: Path, marker: str) -> bool:
                 kept = [
                     item
                     for item in entry["hooks"]
-                    if not (isinstance(item, dict) and marker in str(item.get("command", "")))
+                    if not (isinstance(item, dict) and is_managed(str(item.get("command", ""))))
                 ]
                 if len(kept) != len(entry["hooks"]):
                     changed = True
@@ -4100,12 +4117,22 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         _codex_init_provider_snapshot,
         _drop_empty_codex_features_table,
         _strip_codex_init_block,
+        _strip_codex_init_feature_block,
     )
 
-    def _has_init_markers(text: str) -> bool:
-        return _CODEX_PROVIDER_MARKER_START in text or (
-            not keep_feature_flag and _CODEX_FEATURE_MARKER_START in text
-        )
+    def _has_feature_block(text: str) -> bool:
+        return not keep_feature_flag and _CODEX_FEATURE_MARKER_START in text
+
+    def _strip_init(text: str, *, restore_provider: bool = True) -> str:
+        # The routing strippers treat any root loopback `/v1` URL as Headroom's,
+        # so they only run when init's provider block shows init routed this
+        # file. A features block left by an older unwrap goes on its own, and
+        # a user's own local `openai_base_url` survives.
+        if _CODEX_PROVIDER_MARKER_START in text:
+            return _strip_codex_init_block(
+                text, restore_provider=restore_provider, keep_feature_flag=keep_feature_flag
+            )
+        return _strip_codex_init_feature_block(text) if _has_feature_block(text) else text
 
     config_file, backup_file = _codex_config_paths()
     helper_auth_path = config_file.parent / "auth.json"
@@ -4127,8 +4154,8 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
         # proxy while unwrap reports success (#3749). The snapshot is deleted
         # only once the config is written, so a failed write can be retried.
         snapshot = _read_text(backup_file)
-        if _has_init_markers(snapshot):
-            cleaned = _strip_codex_init_block(snapshot, keep_feature_flag=keep_feature_flag)
+        if _CODEX_PROVIDER_MARKER_START in snapshot or _has_feature_block(snapshot):
+            cleaned = _strip_init(snapshot)
             if not cleaned.strip():
                 config_file.unlink(missing_ok=True)
                 backup_file.unlink()
@@ -4148,8 +4175,9 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
     # Case 2: no backup, but config file exists and has markers — strip them.
     if config_file.exists():
         original = _read_text(config_file)
-        has_init_block = _has_init_markers(original)
-        if has_init_block or _codex_config_has_headroom_markers(original):
+        has_provider_block = _CODEX_PROVIDER_MARKER_START in original
+        has_wrap_markers = _codex_config_has_headroom_markers(original)
+        if has_provider_block or has_wrap_markers or _has_feature_block(original):
             helper_was_referenced = codex_auth_helper_is_referenced(
                 original, str(helper_path.resolve())
             )
@@ -4166,20 +4194,20 @@ def _restore_codex_provider_config(*, keep_feature_flag: bool = False) -> tuple[
             )
             # `headroom init codex` writes its own routing block, and nothing else
             # removes it (#3749). Strip it first so its markers go with its keys.
-            provider_snapshot = _codex_init_provider_snapshot(original) if has_init_block else None
-            content = (
-                _strip_codex_init_block(
-                    original, restore_provider=False, keep_feature_flag=keep_feature_flag
+            provider_snapshot = (
+                _codex_init_provider_snapshot(original) if has_provider_block else None
+            )
+            content = _strip_init(original, restore_provider=False)
+            cleaned = (
+                _strip_codex_headroom_blocks(
+                    content,
+                    remove_mcp=True,
+                    remove_named_mcp=remove_named_mcp,
                 )
-                if has_init_block
-                else original
+                if has_provider_block or has_wrap_markers
+                else content
             )
-            cleaned = _strip_codex_headroom_blocks(
-                content,
-                remove_mcp=True,
-                remove_named_mcp=remove_named_mcp,
-            )
-            if not keep_feature_flag and _CODEX_FEATURE_MARKER_START in original:
+            if _has_feature_block(original):
                 # init's MCP block can follow the [features] header it added,
                 # hiding that the header is empty until the block is gone.
                 cleaned = _drop_empty_codex_features_table(cleaned)
