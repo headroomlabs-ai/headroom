@@ -7,7 +7,7 @@ import pytest
 
 from headroom import paths
 from headroom.cache import compression_store as cs
-from headroom.exceptions import ConfigurationError
+from headroom.exceptions import ConfigurationError, StorageError
 from headroom.proxy.gateway_turn import PendingTurn, PendingTurnRegistry
 
 KB = 1024
@@ -246,3 +246,42 @@ def test_embedded_app_with_stateless_env_refuses_a_shared_store(monkeypatch):
     monkeypatch.setenv("HEADROOM_COMPRESS_SESSION_STORE", "redis://localhost:1")
     with pytest.raises(ConfigurationError, match="HEADROOM_COMPRESS_SESSION_STORE"):
         create_app(ProxyConfig(optimize=False, cache_enabled=False, log_requests=False))
+
+
+def test_ccr_store_never_evicts_an_entry_its_own_pass_returned():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+    with cs.pin_request_entries():
+        first = store.store("aaaaaa", "c")
+        with pytest.raises(StorageError):
+            store.store("bbbbbb", "c")  # room only by evicting ``first``
+    assert store.retrieve(first) is not None
+    second = store.store("bbbbbb", "c")  # the next pass may evict it
+    assert store.retrieve(second) is not None and not store.exists(first)
+
+
+def test_ccr_every_marker_one_pipeline_pass_emits_resolves_under_a_small_budget():
+    import json
+    import re
+
+    from headroom.transforms.pipeline import TransformPipeline
+
+    store = cs.CompressionStore(max_entries=1000, max_bytes=12 * KB)
+    messages: list[dict] = [{"role": "user", "content": "Show the access logs."}]
+    for n in range(4):
+        lines = [f"GET /api/{n}/items/{i} 200 {10 + i % 50}ms" for i in range(300)]
+        call = {
+            "id": f"call_{n}",
+            "type": "function",
+            "function": {"name": "log", "arguments": "{}"},
+        }
+        messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
+        messages.append({"role": "tool", "tool_call_id": f"call_{n}", "content": json.dumps(lines)})
+    messages.append({"role": "user", "content": "Summarize."})
+
+    with cs.request_compression_store(store):
+        result = TransformPipeline().apply(messages, model="gpt-4o", model_limit=128_000)
+    text = json.dumps(result.messages)
+    hashes = set(re.findall(r"(?:hash=|<<ccr:)([0-9a-f]{12,64})", text))
+
+    assert hashes, "the pass should compress at least one output behind a marker"
+    assert all(store.retrieve(h) is not None for h in hashes)

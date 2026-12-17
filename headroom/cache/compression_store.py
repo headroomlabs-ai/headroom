@@ -471,6 +471,20 @@ class CompressionStore:
             # turn a marker is re-encountered, so duplicate stores are common.
             existing = self._backend.get(hash_key)
             size = len(original) + len(compressed)
+            pins = _request_pins.get()
+            oversized = self._content_bytes is not None and 0 < self._max_bytes < size
+            if (
+                oversized
+                and pins
+                and any(k in pins and self._backend.exists(k) for k in self._oversized - {hash_key})
+            ):
+                # Keeping only the newest entry larger than the budget would
+                # drop one this request already returned a marker for.
+                raise StorageError(
+                    f"CCR store already holds an over-budget entry this request "
+                    f"points at; not storing hash={hash_key}, keep the original content"
+                )
+            kept_pinned = False
             if (
                 existing is not None
                 and size > entry_bytes(existing)
@@ -478,12 +492,23 @@ class CompressionStore:
             ):
                 # A longer re-store needs byte room, not a new slot. The expiry
                 # sweep may delete the old entry, so look it up again.
-                self._evict_if_needed(size, replacing=hash_key)
+                kept_pinned = self._evict_if_needed(size, replacing=hash_key)
                 existing = self._backend.get(hash_key)
-            if existing is None:
-                if not self._backend_expires_entries:
-                    self._evict_if_needed(size)
-            else:
+            if existing is None and not self._backend_expires_entries:
+                kept_pinned = self._evict_if_needed(size) or kept_pinned
+            if (
+                kept_pinned
+                and (existing is None or size > entry_bytes(existing))
+                and self._over_capacity(size, replacing=hash_key)
+            ):
+                # The only room left is held by entries this request already
+                # returned markers for. Evicting one would leave its marker
+                # unredeemable, so this output stays verbatim instead.
+                raise StorageError(
+                    f"CCR store is full of entries this request points at; not "
+                    f"storing hash={hash_key}, keep the original content"
+                )
+            if existing is not None:
                 # Hash already present. Different content means a true (extremely
                 # rare with SHA256[:24]) collision; same content is a duplicate
                 # re-store. Either way we overwrite in place.
@@ -502,7 +527,7 @@ class CompressionStore:
                     )
                 # Mark old heap entry as stale since we're replacing it.
                 self._mark_heap_entries_stale()
-            if self._content_bytes is not None and 0 < self._max_bytes < size:
+            if oversized:
                 # Rare. Keep one entry larger than the budget: the newest.
                 for other in self._oversized - {hash_key}:
                     if self._backend.delete(other):
@@ -519,6 +544,8 @@ class CompressionStore:
                 raise StorageError(
                     f"CCR store did not keep hash={hash_key}; keep the original content"
                 )
+            if pins is not None:
+                pins.add(hash_key)
             self._write_seq += 1
             if self._backend_expires_entries:
                 if existing is None:
@@ -986,15 +1013,19 @@ class CompressionStore:
         held: int = self._content_bytes() - (entry_bytes(old) if old is not None else 0)
         return held + incoming_bytes > self._max_bytes
 
-    def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> None:
+    def _evict_if_needed(self, incoming_bytes: int = 0, replacing: str | None = None) -> bool:
         """Evict expired, then oversized, then oldest live entries until there is room.
 
         ``replacing`` is a key being re-stored larger: while it is live it
-        needs byte room only, and it is never evicted to make it.
+        needs byte room only, and it is never evicted to make it. Nor is an
+        entry pinned by :func:`pin_request_entries`: its marker is in the
+        output being built. Returns whether a pinned entry was kept.
 
         MEDIUM FIX #16: Use heap for O(log n) eviction instead of O(n) scan.
         CRITICAL FIX: Track and clean stale heap entries to prevent memory leak.
         """
+        pins: set[str] | frozenset[str] = _request_pins.get() or frozenset()
+        kept_pinned = False
         # Avoid the old full backend items() scan per new-key store().
         # The expiration heap keeps cleanup proportional to expired roots.
 
@@ -1030,7 +1061,7 @@ class CompressionStore:
                 # it still reports the key; a key evicted for room is gone.
                 entry = self._backend.get(hash_key)
                 if entry is None and self._backend.exists(hash_key):
-                    return
+                    return False
             heapq.heappop(self._expiration_heap)
             if (
                 entry is not None
@@ -1046,15 +1077,18 @@ class CompressionStore:
                 self._stale_heap_entries += 1
 
             if not at_capacity or not self._over_capacity(incoming_bytes, replacing):
-                return
+                return False
 
         if not at_capacity:
-            return
+            return False
 
         evicted = 0
         for hash_key in list(self._oversized):
             if not self._over_capacity(incoming_bytes, replacing):
                 break
+            if hash_key in pins and self._backend.exists(hash_key):
+                kept_pinned = True
+                continue
             self._oversized.discard(hash_key)
             if hash_key != replacing and self._backend.delete(hash_key):
                 self._mark_heap_entries_stale()
@@ -1073,6 +1107,10 @@ class CompressionStore:
             # (entry might have been deleted or replaced)
             entry = self._backend.get(hash_key)
             if entry is not None and entry.created_at == created_at:
+                if hash_key in pins:
+                    skipped.append((created_at, hash_key))
+                    kept_pinned = True
+                    continue
                 if not entry.is_expired() and self._enable_feedback and entry.retrieval_count == 0:
                     self._record_eviction_success(entry)
                 self._backend.delete(hash_key)
@@ -1093,6 +1131,7 @@ class CompressionStore:
                 self._max_entries,
                 self._max_bytes,
             )
+        return kept_pinned
 
     def _mark_heap_entries_stale(self) -> None:
         """Record lazy tuples invalidated by deleting or replacing an entry."""
@@ -1358,6 +1397,30 @@ class CompressionStore:
 _request_ccr_store: ContextVar[CompressionStore | None] = ContextVar(
     "headroom_request_ccr_store", default=None
 )
+
+# Hashes stored during the current compression pass (``None`` outside one).
+_request_pins: ContextVar[set[str] | None] = ContextVar("headroom_ccr_request_pins", default=None)
+
+
+@contextmanager
+def pin_request_entries() -> Iterator[None]:
+    """Keep every CCR entry stored in this block from being evicted by a later store in it.
+
+    One compression pass returns a marker for each entry it stores, so making
+    room by evicting an earlier one would hand the model a marker that is
+    already dead. A store that finds no other room raises ``StorageError``
+    and its producer keeps that output verbatim. Nested blocks share the
+    outermost pass's pins.
+    """
+    if _request_pins.get() is not None:
+        yield
+        return
+    token = _request_pins.set(set())
+    try:
+        yield
+    finally:
+        _request_pins.reset(token)
+
 
 # Global store instance (lazy initialization)
 _compression_store: CompressionStore | None = None
