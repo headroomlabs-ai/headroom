@@ -2170,6 +2170,17 @@ def _netcost_message_tokens(message: dict[str, Any], tokenizer: Tokenizer) -> in
 DEFAULT_COMPRESSION_CACHE_MB = 64
 #: Bytes a cache entry costs beyond its text (key, tuple, dict slot).
 _CACHE_ENTRY_OVERHEAD = 256
+
+
+def _entry_size(value: Any) -> int:
+    """Bytes a cached result counts against the budget: text, or a recipe."""
+    if isinstance(value, str):
+        return sys.getsizeof(value) + _CACHE_ENTRY_OVERHEAD
+    from ..cache.block_recipe import recipe_size
+
+    return recipe_size(value) + _CACHE_ENTRY_OVERHEAD
+
+
 #: How long a compression result is kept after it was last used. Results are
 #: mostly one session's tool output, and nothing signals a session's end; a
 #: session idle past the provider's longest prompt-cache TTL (Anthropic: 1 h)
@@ -2301,10 +2312,19 @@ class CompressionCache:
         store: ResultStore | None = None,
         namespace: str = "",
         marker_ttl_seconds: int | None = None,
+        mode: str | None = None,
     ):
         import threading
 
         from ..cache.compression_store import _get_env_default_ttl_seconds
+        from ..cache.prefix_replay import replay_cache_mode
+
+        # "memo": results as text (default). "recipe": results as content-free
+        # recipes (headroom.cache.block_recipe), rebuilt from the re-sent
+        # original; no disk tier. "none": no results kept at all.
+        self.mode = mode or replay_cache_mode()
+        if self.mode != "memo":
+            store = None
 
         # Tier 2: {key: (text, ratio, strategy, stamp, disk_touched, has_marker)},
         # least recently used first. ``stamp`` is the last use, or the creation
@@ -2354,8 +2374,13 @@ class CompressionCache:
         # new. Order: _disk_read_lock, then _lock, then the store's lock.
         self._disk_read_lock = threading.Lock()
 
-    def get(self, key: str, compression_store: Any = None) -> tuple[str, float, str] | None:
+    def get(
+        self, key: str, compression_store: Any = None, content: str | None = None
+    ) -> tuple[str, float, str] | None:
         """Get cached compression result.  Thread-safe.
+
+        In ``recipe`` mode the result is rebuilt from ``content`` (the block's
+        original text); without it a recipe entry is a miss.
 
         Returns (compressed_text, ratio, strategy) or None if not found/expired.
         Use is_skipped() first to check if content is known non-compressible.
@@ -2364,6 +2389,16 @@ class CompressionCache:
         are checked against it, not against the process default.
         """
         t0 = time.perf_counter_ns()
+        if self.mode == "recipe":
+            with self._lock:
+                hit = self._memory_hit_locked(key, t0) if content is not None else None
+                if hit is None:
+                    self._misses += 1
+                    self._record_lookup(t0)
+                    return None
+            from ..cache.block_recipe import apply
+
+            return apply(hit[0], content), hit[1], hit[2]  # type: ignore[arg-type]
         self._drop_if_a_marker_died(key, compression_store)
         with self._lock:
             hit = self._memory_hit_locked(key, t0)
@@ -2502,8 +2537,30 @@ class CompressionCache:
         ratio: float,
         strategy: str,
         marker_hashes: tuple[str, ...] = (),
+        content: str | None = None,
     ) -> None:
-        """Store a compressed result (Tier 2).  Thread-safe."""
+        """Store a compressed result (Tier 2).  Thread-safe.
+
+        ``recipe`` mode keeps a content-free recipe derived from ``content``
+        (the original) instead of the text, and nothing when there is none
+        (no ``content``, a CCR marker, or output that rewrote the content);
+        ``none`` mode keeps nothing.
+        """
+        if self.mode == "none":
+            return
+        if self.mode == "recipe":
+            from ..cache.block_recipe import CCR_MARKER_RE, derive_later
+
+            if content is None or marker_hashes or CCR_MARKER_RE.search(compressed):
+                return
+
+            def store(recipe: Any) -> None:
+                with self._lock:
+                    self._skip.pop(key, None)
+                    self._admit_locked(key, recipe, ratio, strategy)
+
+            derive_later(store, content, compressed, key)
+            return
         with self._lock:
             self._disk_reads.pop(key, None)
             self._skip.pop(key, None)
@@ -2555,9 +2612,11 @@ class CompressionCache:
         whether it carries a CCR marker."""
         self._drop_locked(key)
         now = time.monotonic()
-        has_marker = CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        has_marker = isinstance(compressed, str) and (
+            CCR_RETRIEVAL_MARKER_RE.search(compressed) is not None
+        )
         self._results[key] = (compressed, ratio, strategy, now, now, has_marker)
-        self._bytes += sys.getsizeof(compressed) + _CACHE_ENTRY_OVERHEAD
+        self._bytes += _entry_size(compressed)
         # Least recently used first; the entry just added always stays.
         while self._bytes > self._max_bytes and len(self._results) > 1:
             self._drop_locked(next(iter(self._results)))
@@ -2567,7 +2626,7 @@ class CompressionCache:
     def _drop_locked(self, key: str) -> None:
         entry = self._results.pop(key, None)
         if entry is not None:
-            self._bytes -= sys.getsizeof(entry[0]) + _CACHE_ENTRY_OVERHEAD
+            self._bytes -= _entry_size(entry[0])
         self._marker_hashes.pop(key, None)
 
     def _skip_locked(self, key: str) -> None:
@@ -7765,7 +7824,7 @@ class ContentRouter(Transform):
                 continue
 
             # Tier 2: result cache — reuse compressed output
-            cached = self._cache.get(content_key, kwargs.get("compression_store"))
+            cached = self._cache.get(content_key, kwargs.get("compression_store"), content)
             if cached is not None and not self._cached_markers_retrievable(
                 content_key,
                 compression_store=kwargs.get("compression_store"),
@@ -8048,6 +8107,7 @@ class ContentRouter(Transform):
                             accept_ratio,
                             result.strategy_used.value,
                             marker_hashes=_marker_hashes,
+                            content=task_content,
                         )
                     # Freeze "compress" so the cache-hit path above never
                     # re-applies a tighter min_ratio to this block.
@@ -8362,8 +8422,12 @@ class ContentRouter(Transform):
     def _content_cache_key(
         self, content: str, *, gated: bool = False, bias: float = 1.0, context: str = ""
     ) -> str:
-        """Scope all message shapes to this request's compression policy."""
-        return content_cache_key(
+        """Scope all message shapes to this request's compression policy.
+
+        In ``recipe`` mode the key is an HMAC under a per-process secret, so
+        the cache holds no unkeyed fingerprint of the content either.
+        """
+        key = content_cache_key(
             content,
             self._runtime_target_ratio,
             gated=gated,
@@ -8373,6 +8437,11 @@ class ContentRouter(Transform):
             bias=bias,
             context=context,
         )
+        if self._cache.mode == "recipe":
+            from ..cache.block_recipe import keyed
+
+            return keyed(key)
+        return key
 
     def _get_tool_bias(self, tool_name: str) -> float:
         """Look up compression bias for a tool name.
@@ -9203,7 +9272,7 @@ class ContentRouter(Transform):
             return None, False
 
         # Tier 2: result cache — reuse compressed output
-        cached = self._cache.get(content_key, compression_store)
+        cached = self._cache.get(content_key, compression_store, content)
         if cached is not None and not self._cached_markers_retrievable(
             content_key,
             compression_store=compression_store,
@@ -9308,6 +9377,7 @@ class ContentRouter(Transform):
                     _ll_ratio,
                     _ll_label,
                     marker_hashes=_blk_markers,
+                    content=content,
                 )
             transforms_applied.append(f"router:{strategy_label}:{_ll_label}")
             if compressed_details is not None:
@@ -9366,6 +9436,7 @@ class ContentRouter(Transform):
                     result.compression_ratio,
                     result.strategy_used.value,
                     marker_hashes=_blk_markers,
+                    content=content,
                 )
             # Freeze "compress" so the cache-hit path above never re-applies a
             # tighter min_ratio to this block.

@@ -43,7 +43,13 @@ logger = logging.getLogger(__name__)
 
 PREFIX_MODE_ENV = "HEADROOM_PREFIX_MODE"
 REPLAY_MEMO_MB_ENV = "HEADROOM_REPLAY_MEMO_MB"
+REPLAY_CACHE_ENV = "HEADROOM_REPLAY_CACHE"
 PREFIX_MODES = ("track", "replay")
+#: What survives a request to speed up the next one. ``memo``: compressed text
+#: (the replay memo and the router's block results). ``recipe``: no memo; the
+#: router keeps content-free recipes (headroom.cache.block_recipe). ``none``:
+#: neither.
+REPLAY_CACHE_MODES = ("memo", "recipe", "none")
 DEFAULT_REPLAY_MEMO_MB = 256
 
 _ASSISTANT_ROLES = frozenset({"assistant", "model"})
@@ -76,7 +82,22 @@ def prefix_replay_enabled() -> bool:
     return mode == "replay"
 
 
+def replay_cache_mode() -> str:
+    """``HEADROOM_REPLAY_CACHE``: ``memo`` (default), ``recipe`` or ``none``."""
+    mode = os.environ.get(REPLAY_CACHE_ENV, "memo").strip().lower() or "memo"
+    if mode not in REPLAY_CACHE_MODES:
+        if mode not in _warned_mode:
+            _warned_mode.add(mode)
+            logger.warning(
+                "%s=%r is not one of %s; using 'memo'", REPLAY_CACHE_ENV, mode, REPLAY_CACHE_MODES
+            )
+        return "memo"
+    return mode
+
+
 def _memo_budget_bytes() -> int:
+    if replay_cache_mode() == "none":
+        return 0
     raw = os.environ.get(REPLAY_MEMO_MB_ENV, "").strip()
     if not raw:
         return DEFAULT_REPLAY_MEMO_MB * 1024 * 1024
@@ -107,7 +128,7 @@ class ReplayMemo:
     def size_bytes(self) -> int:
         return self._bytes
 
-    def get(self, key: str) -> list[dict[str, Any]] | None:
+    def get(self, key: str, raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
         with self._lock:
             hit = self._data.get(key)
             if hit is None:
@@ -115,7 +136,9 @@ class ReplayMemo:
             self._data.move_to_end(key)
             return hit[0]
 
-    def put(self, key: str, value: list[dict[str, Any]]) -> None:
+    def put(
+        self, key: str, value: list[dict[str, Any]], raw: list[dict[str, Any]] | None = None
+    ) -> None:
         from ..parser import CCR_RETRIEVAL_MARKER_RE
 
         text = _dumps(value)
@@ -138,19 +161,89 @@ class ReplayMemo:
                 self._bytes -= evicted
 
 
-_memo: ReplayMemo | None = None
+class RecipeMemo:
+    """Tail results as content-free recipes over the raw tail the client re-sends.
+
+    The same contract as :class:`ReplayMemo` (``get``/``put`` by key, LRU by
+    bytes), but an entry is a :mod:`headroom.cache.block_recipe` recipe from
+    the raw tail's JSON to the compressed tail's JSON, under an HMAC of the
+    key: offsets, counts and punctuation, no text. A tail whose result is not
+    expressible that way is not kept, so it is recomputed (to the same bytes).
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self._data: OrderedDict[str, tuple[Any, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    @property
+    def size_bytes(self) -> int:
+        return self._bytes
+
+    def get(self, key: str, raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
+        from .block_recipe import apply, keyed
+
+        if raw is None:
+            return None
+        with self._lock:
+            hit = self._data.get(keyed(key))
+            if hit is None:
+                return None
+            self._data.move_to_end(keyed(key))
+        value: list[dict[str, Any]] = json.loads(apply(hit[0], json.dumps(raw, ensure_ascii=False)))
+        return value
+
+    def put(
+        self, key: str, value: list[dict[str, Any]], raw: list[dict[str, Any]] | None = None
+    ) -> None:
+        from .block_recipe import CCR_MARKER_RE, derive_later, keyed
+
+        if raw is None:
+            return
+        out = json.dumps(value, ensure_ascii=False)
+        if CCR_MARKER_RE.search(out):
+            return  # see ReplayMemo.put
+        k = keyed(key)
+        derive_later(
+            lambda recipe: self._store(k, recipe), json.dumps(raw, ensure_ascii=False), out, k
+        )
+
+    def _store(self, k: str, recipe: Any) -> None:
+        from .block_recipe import recipe_size
+
+        size = recipe_size(recipe) + 64
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            old = self._data.pop(k, None)
+            if old is not None:
+                self._bytes -= old[1]
+            self._data[k] = (recipe, size)
+            self._bytes += size
+            while self._bytes > self.max_bytes:
+                _, (_, evicted) = self._data.popitem(last=False)
+                self._bytes -= evicted
+
+
+_memo: ReplayMemo | RecipeMemo | None = None
 _memo_lock = threading.Lock()
 
 
-def get_replay_memo() -> ReplayMemo | None:
-    """The process memo, sized by ``HEADROOM_REPLAY_MEMO_MB``; None when that is 0."""
+def get_replay_memo() -> ReplayMemo | RecipeMemo | None:
+    """The process memo, sized by ``HEADROOM_REPLAY_MEMO_MB``; None when that is 0.
+
+    A :class:`RecipeMemo` under ``HEADROOM_REPLAY_CACHE=recipe``, a
+    :class:`ReplayMemo` under ``memo``, none under ``none``.
+    """
     global _memo
     budget = _memo_budget_bytes()
     if budget <= 0:
         return None
+    kind = RecipeMemo if replay_cache_mode() == "recipe" else ReplayMemo
     with _memo_lock:
-        if _memo is None or _memo.max_bytes != budget:
-            _memo = ReplayMemo(budget)
+        if not isinstance(_memo, kind) or _memo.max_bytes != budget:
+            _memo = kind(budget)
         return _memo
 
 
@@ -265,7 +358,7 @@ def replay_compress(
     messages: list[dict[str, Any]],
     run_pipeline: Callable[[list[dict[str, Any]], int], tuple[list[dict[str, Any]], Any]],
     *,
-    memo: ReplayMemo | None = None,
+    memo: ReplayMemo | RecipeMemo | None = None,
     memo_scope: str = "",
     breaks: frozenset[int] = frozenset(),
 ) -> tuple[list[dict[str, Any]], Any]:
@@ -287,7 +380,8 @@ def replay_compress(
         out.extend(copy.deepcopy(stripped[pos:start]))  # assistant messages pass through
         key = _chain(key, stripped[pos:end])
         live = end == len(stripped)
-        cached = None if live or memo is None else memo.get(key)
+        raw_tail = stripped[start:end]
+        cached = None if live or memo is None else memo.get(key, raw_tail)
         if cached is None:
             token = _recomputing.set(not live)
             try:
@@ -311,7 +405,7 @@ def replay_compress(
                 segment = copy.deepcopy(stripped[start:end])
             if memo is not None:
                 # The live tail is next turn's first frozen tail.
-                memo.put(key, segment)
+                memo.put(key, segment, raw_tail)
             if live:
                 last_result = result
         else:
