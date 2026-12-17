@@ -325,3 +325,43 @@ def test_tail_recipes_expire_after_idle_time(monkeypatch):
     clock[0] += 200  # nothing used for longer than two periods
     assert memo.get("used", raw) is None
     assert memo.size_bytes == 0
+
+
+def test_json_recipe_maps_nested_strings_in_order():
+    import json
+
+    log = "INFO ok\n" * 40
+    src = [
+        {"role": "assistant", "content": [{"type": "text", "text": "a"}], "n": 1},
+        {"role": "tool", "content": [{"type": "text", "text": log}, {"meta": ["x", "y"]}]},
+    ]
+    dst = json.loads(json.dumps(src))
+    dst[1]["content"][0]["text"] = "INFO ok\n[39 lines omitted]"
+    original, output = json.dumps(src, ensure_ascii=False), json.dumps(dst, ensure_ascii=False)
+    recipe = br.derive_json(original, output)
+    assert recipe is not None and recipe[:1] == b"T"
+    assert br.is_content_free_json(recipe)
+    assert br.apply_json(recipe, original) == output
+
+
+@pytest.mark.parametrize("bad", [b"\x03", b"\x80", b"\x04\x01", b"\x00\x80"])
+def test_malformed_recipes_are_not_content_free(bad):
+    # op 3 does not exist; a cut varint; a keep before offset 0; a cut length.
+    assert not br.is_content_free(bad)
+
+
+def test_tail_memo_byte_count_survives_eviction_across_generations(monkeypatch):
+    import headroom.cache.prefix_replay as pr
+
+    clock = [0.0]
+    monkeypatch.setattr(pr.time, "monotonic", lambda: clock[0])
+    memo = pr.RecipeMemo(3 * (pr._RECIPE_ENTRY_OVERHEAD + 40), idle_s=60)
+    for i in range(3):
+        memo._store(bytes([i]) * 16, b"\x00" + bytes(range(30)) + bytes([i]))
+    clock[0] = 61
+    for i in range(3, 6):  # rotation moves the first three to the older generation
+        memo._store(bytes([i]) * 16, b"\x00" + bytes(range(30)) + bytes([i]))
+    live = [*memo._old.values(), *memo._data.values()]
+    assert memo.size_bytes == sum(len(v) + pr._RECIPE_ENTRY_OVERHEAD for v in live)
+    assert memo.size_bytes <= memo.max_bytes
+    assert not memo._old  # the older generation is evicted first

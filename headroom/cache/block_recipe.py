@@ -205,9 +205,11 @@ def derive(original: str, output: str, *, max_ops: int | None = None) -> Recipe 
     pending_lit: list[str] = []
 
     def flush_lit() -> bool:
-        if pending_lit:
-            lit_id = _intern_literal("".join(pending_lit))
-            pending_lit.clear()
+        text = "".join(pending_lit)
+        pending_lit.clear()
+        # Short pieces keep the shared table small (whitespace runs vary).
+        for i in range(0, len(text), _LITERAL_MAX_CHARS):
+            lit_id = _intern_literal(text[i : i + _LITERAL_MAX_CHARS])
             if lit_id < 0:
                 return False
             ops.append((_LIT, lit_id))
@@ -269,6 +271,8 @@ def derive(original: str, output: str, *, max_ops: int | None = None) -> Recipe 
 _LITERALS: list[str] = []
 _LITERAL_IDS: dict[str, int] = {}
 _LITERALS_MAX = 65536
+_LITERAL_MAX_CHARS = 16
+_literals_full_logged = False
 _literals_lock = threading.Lock()
 
 
@@ -277,7 +281,17 @@ def _intern_literal(text: str) -> int:
     with _literals_lock:
         lit_id = _LITERAL_IDS.get(text)
         if lit_id is None:
-            if len(_LITERALS) >= _LITERALS_MAX or not literal_allowed(text):
+            if not literal_allowed(text):
+                return -1
+            if len(_LITERALS) >= _LITERALS_MAX:
+                global _literals_full_logged
+                if not _literals_full_logged:
+                    _literals_full_logged = True
+                    logger.warning(
+                        "recipe literal table is full (%d); output needing a new "
+                        "literal is recomputed instead of cached",
+                        _LITERALS_MAX,
+                    )
                 return -1
             lit_id = len(_LITERALS)
             _LITERALS.append(text)
@@ -296,6 +310,18 @@ def _varint(out: bytearray, value: int) -> None:
         out.append((value & 0x7F) | 0x80)
         value >>= 7
     out.append(value)
+
+
+def _read_varint(buf: bytes, i: int) -> tuple[int, int]:
+    """The varint at ``buf[i:]`` and the index after it (IndexError if cut short)."""
+    value, shift = 0, 0
+    while True:
+        b = buf[i]
+        i += 1
+        value |= (b & 0x7F) << shift
+        if b < 0x80:
+            return value, i
+        shift += 7
 
 
 def _encode(ops: list[tuple[int, ...]]) -> bytes:
@@ -324,28 +350,26 @@ def _decode(recipe: Recipe) -> list[tuple[int, ...]]:
 
     def varint() -> int:
         nonlocal i
-        value, shift = 0, 0
-        while True:
-            b = recipe[i]
-            i += 1
-            value |= (b & 0x7F) << shift
-            if b < 0x80:
-                return value
-            shift += 7
+        value, i = _read_varint(recipe, i)
+        return value
 
     while i < n:
         tag = varint()
         op, value = tag & 3, tag >> 2
         if op == _KEEP:
             start = q + ((value >> 1) ^ -(value & 1))
+            if start < 0:
+                raise ValueError("negative keep offset in a recipe")
             length = varint()
             ops.append((_KEEP, start, length))
             q = start + length
         elif op == _LIT:
             ops.append((_LIT, value))
-        else:
+        elif op == _MARKER:
             count = varint()
             ops.append((_MARKER, value, *(varint() for _ in range(count))))
+        else:
+            raise ValueError(f"unknown recipe op {op}")
     return ops
 
 
@@ -367,12 +391,14 @@ def is_content_free(recipe: Recipe) -> bool:
     """Structural check: literals are interned punctuation, markers are known templates."""
     try:
         ops = _decode(recipe)
-    except IndexError:
+    except (IndexError, ValueError):
         return False
-    literals = literal_table()
+    with _literals_lock:
+        n_literals = len(_LITERALS)
     for op in ops:
         if op[0] == _LIT:
-            if not (0 <= op[1] < len(literals) and literal_allowed(literals[op[1]])):
+            # Interned literals passed literal_allowed; ids only grow.
+            if not 0 <= op[1] < n_literals:
                 return False
         elif op[0] == _MARKER:
             if not 0 <= op[1] < len(TEMPLATES) or any(not 0 <= a < 10**9 for a in op[2:]):
@@ -442,8 +468,9 @@ def derive_json(original: str, output: str) -> Recipe | None:
     for i, ((sc, sk), (dc, dk)) in enumerate(zip(_string_slots(src), _string_slots(dst))):
         if sc[sk] != dc[dk]:
             recipe = derive(sc[sk], dc[dk])
-            if recipe is None:
-                return None
+            if recipe is None:  # one string has no recipe: try the whole document
+                text = derive(original, output)
+                return None if text is None else b"S" + text
             changed.append((i, recipe))
     _varint(out, len(changed))
     last = 0
@@ -462,14 +489,8 @@ def _json_parts(recipe: Recipe) -> list[tuple[int, bytes]]:
 
     def varint() -> int:
         nonlocal i
-        value, shift = 0, 0
-        while True:
-            b = recipe[i]
-            i += 1
-            value |= (b & 0x7F) << shift
-            if b < 0x80:
-                return value
-            shift += 7
+        value, i = _read_varint(recipe, i)
+        return value
 
     for _ in range(varint()):
         idx += varint()

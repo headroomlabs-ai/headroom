@@ -232,7 +232,7 @@ class RecipeMemo:
     def get(self, key: str, raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
         from .block_recipe import apply_json_value, unpack
 
-        if raw is None:
+        if raw is None or not (self._data or self._old):
             return None
         src = json.dumps(raw, ensure_ascii=False)
         k = self._key(key, src)
@@ -309,6 +309,7 @@ class RecipeMemo:
             self._data = OrderedDict()
         self._bytes -= sum(len(v) + _RECIPE_ENTRY_OVERHEAD for v in gone)
         self._old, self._data = self._data, OrderedDict()
+        self._shared.clear()  # entries keep their copies; only sharing restarts
         self._rotated = now
 
 
