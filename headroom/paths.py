@@ -151,6 +151,15 @@ def retains_content() -> bool:
     return _env("HEADROOM_STATE").lower() in ("", "full", "no_content")
 
 
+def logs_content() -> bool:
+    """Whether upstream text (error bodies) may appear in logs.
+
+    Only at ``HEADROOM_STATE=full``; an unknown value fails closed.
+    """
+
+    return _env("HEADROOM_STATE").lower() in ("", "full")
+
+
 def process_is_stateless() -> bool:
     """True when the process must not write to the workspace.
 

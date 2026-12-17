@@ -82,6 +82,7 @@ from headroom.proxy.helpers import (
     refuse_if_over_budget,
     relocate_system_messages_to_top_level,
     sanitize_forwarded_response_headers,
+    upstream_text_for_log,
 )
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.image_isolation import run_image_compression_isolated
@@ -5119,8 +5120,8 @@ class AnthropicHandlerMixin:
                             logger.warning(
                                 f"[{request_id}] UPSTREAM_ERROR "
                                 f"status={response.status_code} "
-                                f"error_type={err_type} "
-                                f"error_msg={err_msg!r} "
+                                f"error_type={upstream_text_for_log(str(err_type))} "
+                                f"error_msg={upstream_text_for_log(repr(err_msg))} "
                                 f"model={safe_id(model)} "
                                 f"compressed={'yes' if transforms_applied else 'no'} "
                                 f"transforms={transforms_applied} "
