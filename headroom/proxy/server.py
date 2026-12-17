@@ -7308,14 +7308,6 @@ def _proxy_config_from_env() -> ProxyConfig:
     )
 
 
-def _apply_saved_settings_then_preset() -> None:
-    """Saved settings are explicit choices: load them before the preset's defaults."""
-    from headroom import presets, settings_store
-
-    settings_store.apply_to_environ(settings_store.load())
-    presets.apply_preset()
-
-
 def create_app_from_env() -> FastAPI:
     # Seed the coding-profile defaults into the process env BEFORE reading config,
     # so the uvicorn factory launch gets Headroom's out-of-box posture (cache mode,
@@ -7325,7 +7317,7 @@ def create_app_from_env() -> FastAPI:
 
     # A uvicorn worker inherits the parent's preset; a factory launched
     # directly (uvicorn --factory) applies HEADROOM_PRESET here.
-    _apply_saved_settings_then_preset()
+    presets.apply_preset()
     presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
@@ -8070,7 +8062,7 @@ if __name__ == "__main__":
     from headroom import presets
 
     try:
-        _apply_saved_settings_then_preset()  # before the env reads below
+        presets.apply_preset()  # before the env reads below; explicit env wins
         presets.refuse_loosening(
             {**os.environ, **({"HEADROOM_LOG_MESSAGES": "1"} if args.log_messages else {})}
         )
