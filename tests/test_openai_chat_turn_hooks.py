@@ -576,7 +576,14 @@ def test_backend_path_hook_redrive_usage_is_accounted():
 
     async def fake_send(body, headers):
         calls["n"] += 1
-        payload = _search_call_response() if calls["n"] == 1 else _final_response()
+        if calls["n"] == 1:
+            payload = _search_call_response()
+            # Translating-backend cache dialect: top-level Anthropic spellings.
+            payload["usage"]["cache_read_input_tokens"] = 30
+            payload["usage"]["cache_creation_input_tokens"] = 10
+        else:
+            payload = _final_response()
+            payload["usage"]["prompt_tokens_details"] = {"cached_tokens": 40}
         return BackendResponse(
             body=payload,
             status_code=200,
@@ -613,6 +620,8 @@ def test_backend_path_hook_redrive_usage_is_accounted():
     assert any(
         int(lg.get("provider_input_tokens", 0) or 0) == 220
         and int(lg.get("output_tokens", 0) or 0) == 15
+        and int(lg.get("cache_read_tokens", 0) or 0) == 70
+        and int(lg.get("uncached_input_tokens", 0) or 0) == 60
         for lg in logs
     ), logs
 

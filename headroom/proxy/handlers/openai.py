@@ -540,13 +540,20 @@ class TurnHookUsage:
         if isinstance(usage, dict):
             details = usage.get(details_key)
             cached = usage_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+            if not cached:
+                # Translating backends report the Anthropic spellings at the
+                # top level instead of prompt_tokens_details.
+                cached = usage_int(usage.get("cache_read_input_tokens"))
+            written = _reported_cache_write(details)
+            if written is None:
+                written = usage_int(usage.get("cache_creation_input_tokens"))
             entry = (
                 id(payload),
                 payload,
                 usage_int(usage.get(input_key)),
                 usage_int(usage.get(output_key)),
                 cached,
-                _reported_cache_write(details) or 0,
+                written,
             )
         else:
             entry = (id(payload), payload, 0, 0, 0, 0)
@@ -5735,6 +5742,7 @@ class OpenAIHandlerMixin:
                     # opened. Runs once, after CCR resolution, so a turn
                     # that hit both is not hooked twice.
                     _calls_before_hooks = _continuation_calls
+                    _pre_hook_body = backend_response.body
                     if (
                         _th_ctx is not None
                         and isinstance(backend_response.body, dict)
@@ -5755,15 +5763,13 @@ class OpenAIHandlerMixin:
                     # hook's actual messages/tools rather than the original
                     # request. Bounded by the CCR handler's own rounds;
                     # the hook pass above stays single.
-                    if _continuation_calls > _calls_before_hooks:
+                    if (
+                        _continuation_calls > _calls_before_hooks
+                        and backend_response.body is not _pre_hook_body
+                    ):
                         await _resolve_backend_ccr(
                             _continuation_messages or optimized_messages,
                             _continuation_tools,
-                        )
-                    elif _th_ctx is not None:
-                        await _resolve_backend_ccr(
-                            optimized_messages,
-                            _th_ctx.tools if _th_ctx.tools is not None else tools,
                         )
 
                     # Drop the final body the usage block below reads; the
@@ -5831,6 +5837,7 @@ class OpenAIHandlerMixin:
                         total_input_tokens += _continuation_usage.input_tokens
                         output_tokens += _continuation_usage.output_tokens
                         cache_read_tokens += _continuation_usage.cache_read_tokens
+                        cache_write_tokens += _continuation_usage.cache_write_tokens
                         logger.debug(
                             f"[{request_id}] continuation: "
                             f"{_continuation_usage.extra_calls} unaccounted call(s): "
