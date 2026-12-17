@@ -12,7 +12,6 @@ from headroom.proxy.output_verbosity_policy import (
     STEERING_SUFFIX as _STEERING_SUFFIX,
 )
 from headroom.proxy.output_verbosity_policy import (
-    VERBOSITY_LEVELS,
     replace_or_append_steering_block,
     steering_text,
 )
@@ -139,46 +138,19 @@ def _apply_openai_chat_steering_block(body: dict[str, Any], text: str) -> bool:
     return False
 
 
-def _openai_chat_steering_block(messages: list[Any]) -> str | None:
-    """The steering block shaping placed on the steering target of ``messages``, or None.
-
-    Only a block whose text is exactly one this process steers with counts:
-    client-authored text that merely uses the same tags is the client's own.
-    """
-    target_index = openai_chat_steering_target_index(messages)
-    if target_index is None:
-        return None
-    content = messages[target_index].get("content")
-    if isinstance(content, str):
-        texts: list[Any] = [content]
-    elif isinstance(content, list):
-        texts = [part.get("text") for part in content if isinstance(part, dict)]
-    else:
-        return None
-    blocks = [steering_text(level) for level in sorted(VERBOSITY_LEVELS)]
-    for text in texts:
-        if not isinstance(text, str):
-            continue
-        for block in blocks:
-            if block is not None and block in text:
-                return block
-    return None
-
-
-def with_openai_chat_steering_of(sent: Any, messages: Any) -> Any:
-    """``messages`` carrying the steering block ``sent`` went to the provider with.
+def with_openai_chat_steering(messages: Any, block: str | None) -> Any:
+    """``messages`` with the steering block ``block`` placed the way shaping placed it.
 
     A re-drive rebuilds the chat transcript from the hook's view, which never
-    saw the block output shaping placed on the provider body. Sending that
-    view as-is drops the block from the system message the provider already
-    cached and re-bills the whole conversation, twice: once without it, and
-    again on the next client turn, which carries it. ``messages`` is not
-    mutated: the list and the message the block lands on are copies.
+    saw the block output shaping put on the provider body. ``block`` is the
+    exact text shaping applied this turn (None: it applied none, so there is
+    nothing to replay). Placing it again through the same injector on the
+    same client messages yields the same bytes the first round sent, so the
+    provider's cached prefix holds and no other client text is touched.
+    ``messages`` is not mutated: the list and the message the block lands on
+    are copies.
     """
-    if not isinstance(sent, list) or not isinstance(messages, list):
-        return messages
-    block = _openai_chat_steering_block(sent)
-    if block is None:
+    if block is None or not isinstance(messages, list):
         return messages
     copied = list(messages)
     target_index = openai_chat_steering_target_index(copied)

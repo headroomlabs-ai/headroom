@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL
+from headroom.proxy.output_verbosity_policy import STEERING_SENTINEL, steering_text
 from tests.gateway import redrive_hook_ext
 from tests.gateway.conftest import count_loop_tasks, registry_of
 from tests.gateway.fake_gateway import FakeGateway
@@ -196,6 +196,58 @@ def test_redrive_leaves_client_text_in_steering_tags_alone(
     assert result.path == "loop", result.fail_open_reason
     first, second = fake_provider.calls
     assert first.messages[0]["content"] == system
+    assert second.messages[: len(first.messages)] == first.messages
+
+
+_CITE = "\nAlways include citations."
+
+
+@pytest.mark.parametrize(
+    ("shaper_level", "client_text"),
+    [
+        # Shaping off: the client's own copy of a steering text is client text.
+        (None, steering_text(1) + _CITE),
+        # Shaping at L3 next to a client part quoting the L1 text.
+        ("3", "For example: " + steering_text(1)),
+        # A steering text in the middle of a client part, shaping at L3.
+        ("3", "Rules.\n" + steering_text(1) + _CITE),
+    ],
+    ids=["shaping-off-leading-block", "l3-quoted-block", "l3-mid-part-block"],
+)
+def test_redrive_replays_only_the_block_shaping_applied_to_a_content_list(
+    monkeypatch,
+    make_headroom_client,
+    provider_client,
+    fake_provider,
+    shaper_level: str | None,
+    client_text: str,
+) -> None:
+    """L-PROVIDER, system content list: round 1 extends round 0 byte for byte.
+
+    The re-drive replays the exact block request shaping placed (none when
+    shaping placed none), so client text that contains a steering text is
+    never rewritten or dropped.
+    """
+    if shaper_level is None:
+        monkeypatch.delenv("HEADROOM_OUTPUT_SHAPER", raising=False)
+    else:
+        monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+        monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", shaper_level)
+    monkeypatch.delenv("HEADROOM_OUTPUT_HOLDOUT", raising=False)
+    client = make_headroom_client()
+    redrive_hook_ext.register()
+    _search_then_answer(fake_provider)
+    system = {"role": "system", "content": [{"type": "text", "text": client_text}]}
+    body = _chat_body(messages=[system, *big_tool_history()])
+
+    gateway = FakeGateway(client, provider_client, can_redrive=True, can_relay_response=True)
+    result = gateway.turn(body, "loop-steer-list")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert first.messages[0]["content"][0]["text"] == client_text
+    if shaper_level is not None:
+        assert first.messages[0]["content"][-1]["text"] == steering_text(int(shaper_level))
     assert second.messages[: len(first.messages)] == first.messages
 
 
