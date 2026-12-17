@@ -78,6 +78,11 @@ def test_output_is_never_emptied(tmp_path: Path) -> None:
     assert lite.compress("noise 1\nnoise 2\n", lite.load([str(rules)])) == "noise 1\nnoise 2\n"
 
 
+def test_output_is_never_left_blank() -> None:
+    notice = "npm notice New major version of npm available! 10.8.2 -> 11.0.0\n\n"
+    assert lite.compress(notice, lite.load()) == notice
+
+
 def test_install_where_everything_is_already_satisfied() -> None:
     log = "".join(f"Requirement already satisfied: pkg{i} in ./venv (1.{i})\n" for i in range(5))
     log += "Done\n"
@@ -135,14 +140,14 @@ def test_bad_rule_file_fails_at_load_and_names_the_file(tmp_path: Path, rule: st
         lite.load([str(bad)])
 
 
-def _openai_turn(output: str) -> list[dict]:
+def _openai_turn(output: str, tool: str = "bash") -> list[dict]:
     return [
         {"role": "user", "content": "install"},
         {
             "role": "assistant",
             "content": None,
             "tool_calls": [
-                {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+                {"id": "t1", "type": "function", "function": {"name": tool, "arguments": "{}"}}
             ],
         },
         {"role": "tool", "tool_call_id": "t1", "content": output},
@@ -150,7 +155,7 @@ def _openai_turn(output: str) -> list[dict]:
     ]
 
 
-def _anthropic_turn(output: str) -> list[dict]:
+def _anthropic_turn(output: str, tool: str = "Bash") -> list[dict]:
     return [
         {"role": "user", "content": "install"},
         {
@@ -159,7 +164,7 @@ def _anthropic_turn(output: str) -> list[dict]:
                 {
                     "type": "tool_use",
                     "id": "t1",
-                    "name": "Bash",
+                    "name": tool,
                     "input": {"command": "pip install foo"},
                 }
             ],
@@ -269,3 +274,20 @@ def test_router_leaves_frozen_slots_alone_under_net_cost(monkeypatch: pytest.Mon
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     result = router.apply(messages, Tokenizer(EstimatingTokenCounter()), frozen_message_count=4)
     assert _tool_output(result.messages) == PYTEST_RUN
+
+
+@pytest.mark.parametrize("shape", [_openai_turn, _anthropic_turn], ids=["openai", "anthropic"])
+def test_small_mcp_result_stays_verbatim(shape, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core keeps short MCP results byte-exact; Lite must not edit them first."""
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    output = (
+        "npm notice New major version of npm available! 10.8.2 -> 11.0.0\nadded 1 package in 1s\n"
+    )
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    result = router.apply(shape(output, "mcp__example__logs"), Tokenizer(EstimatingTokenCounter()))
+    assert _tool_output(result.messages) == output
+    assert "router:kompress_lite" not in result.transforms_applied

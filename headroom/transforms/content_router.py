@@ -7565,6 +7565,17 @@ class ContentRouter(Transform):
                 tool_name = tool_name_map.get(tool_call_id, "")
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
+                # Small MCP results stay verbatim: twin of the Anthropic
+                # tool_result branch in _process_content_blocks. Checked on the
+                # original bytes, before Kompress-lite edits anything.
+                if _is_small_mcp_result(tool_name, content):
+                    result_slots[i] = message
+                    transforms_applied.append("router:mcp_small_result_verbatim")
+                    route_counts["mcp_small_result"] = route_counts.get("mcp_small_result", 0) + 1
+                    if collect_diagnostics:
+                        _diag[i] = "protected:mcp_small_result"
+                    continue
+
                 # A frozen slot let through for the net-cost gate stays
                 # byte-exact here: lite edits are not priced by that gate.
                 lited = (
@@ -7578,16 +7589,6 @@ class ContentRouter(Transform):
                     content = lited
                     message = {**message, "content": lited}
                     transforms_applied.append("router:kompress_lite")
-
-                # Small MCP results stay verbatim: twin of the Anthropic
-                # tool_result branch in _process_content_blocks.
-                if _is_small_mcp_result(tool_name, content):
-                    result_slots[i] = message
-                    transforms_applied.append("router:mcp_small_result_verbatim")
-                    route_counts["mcp_small_result"] = route_counts.get("mcp_small_result", 0) + 1
-                    if collect_diagnostics:
-                        _diag[i] = "protected:mcp_small_result"
-                    continue
 
                 # Bash-search lossless pre-empt: a read-only search (grep/rg/git
                 # grep) run via a shell tool yields byte-losslessly foldable
@@ -8958,6 +8959,17 @@ class ContentRouter(Transform):
                 tool_text = (
                     _join_tool_result_text_blocks(tool_content) if _tr_list_form else tool_content
                 )
+                # Small MCP results stay verbatim (see _is_small_mcp_result),
+                # judged on the original bytes, before Kompress-lite runs.
+                if _is_small_mcp_result(tool_name, tool_text):
+                    new_blocks.append(block)
+                    transforms_applied.append("router:mcp_small_result_verbatim")
+                    if route_counts is not None:
+                        route_counts["mcp_small_result"] = (
+                            route_counts.get("mcp_small_result", 0) + 1
+                        )
+                    continue
+
                 lited = self._lite_tool_output(
                     tool_text, tool_use_id, tool_name, tool_use_id in excluded_tool_ids
                 )
@@ -8968,16 +8980,6 @@ class ContentRouter(Transform):
                     block = {**block, "content": tool_content}
                     any_compressed = True
                     transforms_applied.append("router:kompress_lite")
-
-                # Small MCP results stay verbatim (see _is_small_mcp_result).
-                if _is_small_mcp_result(tool_name, tool_text):
-                    new_blocks.append(block)
-                    transforms_applied.append("router:mcp_small_result_verbatim")
-                    if route_counts is not None:
-                        route_counts["mcp_small_result"] = (
-                            route_counts.get("mcp_small_result", 0) + 1
-                        )
-                    continue
 
                 # Bash-search lossless pre-empt (twin of the string-form path):
                 # fold read-only search output (grep/rg/git grep) byte-losslessly

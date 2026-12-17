@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 BUILTIN_DIR = Path(__file__).with_name("rules")
 # Bump when the engine's behaviour changes for the same rules (it is part of the digest).
-ENGINE_REVISION = "1"
+ENGINE_REVISION = "2"
 ENV_ENABLE = "HEADROOM_LITE"
 ENV_RULES = "HEADROOM_LITE_RULES"
 
@@ -315,8 +315,8 @@ def compress(text: str, rules: RuleSet | None = None) -> str:
             continue
         for rule in f.rules:
             lines = (_apply_drop if rule.kind == "drop" else _apply_rewrite)(lines, rule)
-    if not lines:
-        return text  # never turn a tool's output into nothing
+    if not any(line.strip() for line in lines):
+        return text  # never turn a tool's output into nothing (or only blank lines)
     out = "\n".join(lines)
     return out + "\n" if trailing else out
 
