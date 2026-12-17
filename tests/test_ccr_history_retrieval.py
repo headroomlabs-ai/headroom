@@ -145,6 +145,88 @@ def test_proxy_serves_retrieval_from_history_after_the_store_is_emptied() -> Non
     assert json.loads(tool_result["content"])["original_content"] == LOGS
 
 
+def test_gemini_retrieval_finds_the_joined_text_of_two_parts() -> None:
+    """Gemini joins a content's text parts with a newline before compressing.
+
+    The raw body holds the parts apart, so the continuation must search the
+    normalized messages too or the joined original reads as missing.
+    """
+    from types import SimpleNamespace
+
+    first, second = LOGS[:5000], LOGS[5000:]
+    joined = first + "\n" + second
+    hash_key = hashlib.sha256(joined.encode()).hexdigest()[:24]
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        memory_enabled=False,
+        image_optimize=False,
+        ccr_inject_tool=True,
+        ccr_handle_responses=True,
+        ccr_context_tracking=False,
+    )
+    sent: list[dict[str, Any]] = []
+
+    def _apply(**kwargs: Any) -> SimpleNamespace:
+        messages = [
+            {**m, "content": f"[logs compressed <<ccr:{hash_key}>>]"}
+            if m.get("content") == joined
+            else m
+            for m in kwargs["messages"]
+        ]
+        return SimpleNamespace(
+            messages=messages,
+            transforms_applied=["fake:ccr"],
+            timing={},
+            tokens_before=1000,
+            tokens_after=10,
+            waste_signals=None,
+        )
+
+    def _provider(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            part = {"functionCall": {"name": "headroom_retrieve", "args": {"hash": hash_key}}}
+        else:
+            part = {"text": "found it"}
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [part]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2},
+            },
+        )
+
+    body = {
+        "contents": [
+            {"role": "user", "parts": [{"text": first}, {"text": second}]},
+            {"role": "model", "parts": [{"text": "Looking."}]},
+            {"role": "user", "parts": [{"text": "show me the line for job 9999"}]},
+        ]
+    }
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        proxy.openai_pipeline.apply = _apply
+        proxy.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_provider))
+        response = client.post("/v1beta/models/gemini-2.5-flash:generateContent?key=k", json=body)
+
+    assert response.status_code == 200, response.text[:300]
+    declared = [
+        fn["name"] for tool in sent[0].get("tools", []) for fn in tool["functionDeclarations"]
+    ]
+    assert "headroom_retrieve" in declared
+    replies = [
+        part["functionResponse"]["response"]
+        for content in sent[1]["contents"]
+        for part in content["parts"]
+        if "functionResponse" in part
+    ]
+    assert replies[0].get("original_content") == joined, replies[0]
+
+
 def _retrieve(history: Any, hash_key: str) -> dict[str, Any]:
     call = {"type": "tool_use", "id": "t", "name": "headroom_retrieve", "input": {"hash": hash_key}}
     tool_result = CCRResponseHandler().serve_withheld_retrievals([call], history=history)[0]

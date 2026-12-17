@@ -1140,7 +1140,9 @@ class GeminiHandlerMixin:
                         native_function_declarations,
                         api_call_fn,
                         provider="google",
-                        history=json.loads(original_body_bytes),
+                        # The normalized messages hold each content's text parts
+                        # newline-joined, as compressed; the raw body holds the rest.
+                        history=[messages, json.loads(original_body_bytes)],
                     )
                     continuation_error = final_resp_json.get("_headroom_continuation_error")
                     if isinstance(continuation_error, dict):
