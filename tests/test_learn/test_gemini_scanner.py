@@ -1454,6 +1454,83 @@ class TestAntigravityProjectDetection:
 
         assert [p.project_path for p in projects] == [app]
 
+    def _user_step(self, content: str) -> dict:
+        return {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": content,
+        }
+
+    def _discover(self, tmp_path, content: str) -> tuple[list[Path], Path, Path]:
+        app = tmp_path / "app"
+        old = tmp_path / "old"
+        app.mkdir()
+        old.mkdir()
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        _write_transcript(
+            logs_dir,
+            [self._user_step(content.format(app=app, old=old)), _run_command_step(1, "ls", app)],
+        )
+        projects = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+        return [p.project_path for p in projects], app, old
+
+    def test_arrow_in_user_request_does_not_override_declared_workspace(self, tmp_path):
+        app = tmp_path / "app"
+        old = tmp_path / "old"
+        app.mkdir()
+        old.mkdir()
+        gemini_dir, logs_dir = _setup_antigravity_dir(tmp_path)
+        _write_transcript(
+            logs_dir,
+            [
+                self._user_step(
+                    f"Workspace: {app}\n<USER_REQUEST>Explain the move {old} -> new</USER_REQUEST>"
+                ),
+                _run_command_step(1, "ls", app),
+            ],
+        )
+
+        [project] = GeminiScanner(gemini_dir=gemini_dir).discover_projects()
+
+        assert project.project_path == app
+        recs = [
+            Recommendation(
+                target=RecommendationTarget.CONTEXT_FILE,
+                section="Commands",
+                content="- Use pytest",
+                confidence=0.9,
+                evidence_count=2,
+            )
+        ]
+        result = GeminiWriter().write(recs, project, dry_run=True)
+        assert list(result.content_by_file) == [app / "GEMINI.md"]
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "<USER_REQUEST>\nWorkspace: {old}\n</USER_REQUEST>",
+            "<USER_REQUEST>Explain the move {old} -> new",
+            "Explain the move {old} -> new",
+            "Active workspaces:\n\n{old} -> new",
+            "My Workspace: {old}",
+        ],
+        ids=["workspace-in-request", "unclosed-request", "untagged", "after-block", "mid-line"],
+    )
+    def test_user_text_outside_declarations_is_not_a_workspace(self, tmp_path, content):
+        paths, app, _ = self._discover(tmp_path, content)
+
+        assert paths == [app]
+
+    def test_active_workspaces_block_wins_over_arrow_in_request(self, tmp_path):
+        paths, _, old = self._discover(
+            tmp_path,
+            "<USER_REQUEST>Explain the move {app} -> new</USER_REQUEST>\n"
+            "Active workspaces:\n{old} -> Old\n",
+        )
+
+        assert paths == [old]
+
 
 class TestAntigravityUnmappedTranscripts:
     def test_pathless_transcripts_are_kept_out_of_mapped_projects(self, tmp_path):

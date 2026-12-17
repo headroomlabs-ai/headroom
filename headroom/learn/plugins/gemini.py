@@ -36,6 +36,15 @@ _ANTIGRAVITY_ARG_ALIASES = {
     "DirectoryPath": "path",
 }
 
+# Workspace declarations in Antigravity user steps. The user's own text sits in
+# <USER_REQUEST> (an unclosed one runs to the end) and is never a declaration.
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>[\s\S]*?(?:</USER_REQUEST>|\Z)")
+_ACTIVE_WORKSPACES_RE = re.compile(
+    r"^[ \t]*Active workspaces:[ \t]*\r?\n((?:[ \t]*\S[^\r\n]*(?:\r?\n|\Z))*)", re.MULTILINE
+)
+_WORKSPACE_MAPPING_RE = re.compile(r"([A-Za-z]:[\\/][^\r\n\t]+?|/[^\r\n\t]+?)\s*->")
+_WORKSPACE_LINE_RE = re.compile(r"^[ \t]*Workspace:[ \t]*([^\r\n]+)", re.MULTILINE)
+
 
 def _optional_id(part: dict) -> str | None:
     """Return a call/response ID, treating malformed (non-string) IDs as missing."""
@@ -270,8 +279,10 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
     def _detect_antigravity_project_path(transcript_path: Path) -> Path | None:
         """Extract the workspace an Antigravity transcript belongs to.
 
-        A workspace declared in a user step wins; otherwise the most frequent
-        command ``Cwd`` does. Search and listing targets are not workspaces,
+        A workspace declared in a user step (a ``path -> name`` line of an
+        ``Active workspaces:`` block, else a ``Workspace:`` line) wins;
+        otherwise the most frequent command ``Cwd`` does. Text the user typed
+        is never a declaration. Search and listing targets are not workspaces,
         and tool output is never parsed for paths: it routinely echoes
         unrelated ``Workspace:`` or ``path ->`` text (git output, file bodies).
         Directories inside Antigravity's own data dir (per-conversation
@@ -302,15 +313,14 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                         step.get("type") == "USER_INPUT"
                         or step.get("source") in ("USER_EXPLICIT", "USER_SYSTEM")
                     ):
-                        for pattern in (
-                            r"([A-Za-z]:[\\/][^\r\n\t]+?|/[^\r\n\t]+?)\s*->",
-                            r"Workspace:\s*([^\r\n]+)",
-                        ):
-                            m = re.search(pattern, content)
-                            if m:
-                                p = Path(m.group(1).strip().strip("[]'\""))
-                                if is_workspace(p):
-                                    return p
+                        content = _USER_REQUEST_RE.sub("", content)
+                        block = _ACTIVE_WORKSPACES_RE.search(content)
+                        mappings = _WORKSPACE_MAPPING_RE.findall(block.group(1)) if block else []
+                        declared = _WORKSPACE_LINE_RE.search(content)
+                        for raw in [*mappings, *([declared.group(1)] if declared else [])]:
+                            p = Path(raw.strip().strip("[]'\""))
+                            if is_workspace(p):
+                                return p
 
                     tool_calls = step.get("tool_calls")
                     if isinstance(tool_calls, list):
