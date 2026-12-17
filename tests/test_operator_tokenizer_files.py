@@ -343,6 +343,8 @@ def test_verify_accepts_a_loadable_local_tokenizer_for_the_model(
     result = _verify(str(cache), "--no-kompress", "--model", "qwen2.5-7b")
     assert result.exit_code == 0, result.output
     assert "OK" in result.output
+    # Copying the cache does not ship the local tokenizer: say where it must be.
+    assert f"NOTE qwen2.5-7b counts with the local tokenizer {target}" in result.output
 
 
 @pytest.mark.parametrize("bad", ["missing", "empty"])
