@@ -25,7 +25,6 @@ import logging
 import re
 import secrets
 import threading
-from array import array
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -36,7 +35,7 @@ from ..parser import CCR_RETRIEVAL_MARKER_RE
 
 logger = logging.getLogger(__name__)
 
-#: Op codes inside a recipe's int array.
+#: Op codes (the low two bits of each op's tag).
 _KEEP, _MARKER, _LIT = 0, 1, 2
 #: A run of the original shorter than this is only kept when nothing else fits.
 MIN_KEEP = 4
@@ -105,7 +104,7 @@ def set_templates(templates: tuple[Template, ...]) -> None:
     _TEMPLATE_CHARS = frozenset("".join(t.fmt for t in templates) + "0123456789")
 
 
-Recipe = tuple[bytes, tuple[str, ...]]
+Recipe = bytes
 
 
 def _common_prefix(a: str, i: int, b: str, j: int) -> int:
@@ -199,25 +198,21 @@ def derive(original: str, output: str, *, max_ops: int | None = None) -> Recipe 
     if any(ch not in present and not literal_allowed(ch) for ch in set(output)):
         return None
     grams = _Grams(original)
-    ints: list[int] = []
-    lits: list[str] = []
-    lit_index: dict[str, int] = {}
+    ops: list[tuple[int, ...]] = []
     pending_lit: list[str] = []
-    ops = 0
 
-    def flush_lit() -> None:
-        nonlocal ops
+    def flush_lit() -> bool:
         if pending_lit:
-            s = "".join(pending_lit)
+            lit_id = _intern_literal("".join(pending_lit))
             pending_lit.clear()
-            ints.extend((_LIT, lit_index.setdefault(s, len(lit_index))))
-            if len(lit_index) > len(lits):
-                lits.append(s)
-            ops += 1
+            if lit_id < 0:
+                return False
+            ops.append((_LIT, lit_id))
+        return True
 
     p, q, n = 0, 0, len(output)
     while p < n:
-        if ops > max_ops:
+        if len(ops) > max_ops:
             return None
         run = _common_prefix(output, p, original, q) if q < len(original) else 0
         if run >= MIN_KEEP or (run and p + run == n):
@@ -226,15 +221,15 @@ def derive(original: str, output: str, *, max_ops: int | None = None) -> Recipe 
             start, run = _find_keep(grams, output, p, q)
         tid, args, tlen = _match_template(output, p) if _TEMPLATE_RX else (-1, (), 0)
         if tid >= 0 and tlen >= run:
-            flush_lit()
-            ints.extend((_MARKER, tid, len(args), *args))
-            ops += 1
+            if not flush_lit():
+                return None
+            ops.append((_MARKER, tid, *args))
             p += tlen
             continue
         if run >= MIN_KEEP:
-            flush_lit()
-            ints.extend((_KEEP, start, run))
-            ops += 1
+            if not flush_lit():
+                return None
+            ops.append((_KEEP, start, run))
             p += run
             q = start + run
             continue
@@ -247,74 +242,157 @@ def derive(original: str, output: str, *, max_ops: int | None = None) -> Recipe 
         idx = original.find(ch, q)
         if idx < 0:
             idx = original.find(ch)
-        if idx < 0:
+        if idx < 0 or not flush_lit():
             return None
-        flush_lit()
         short = max(1, _common_prefix(output, p, original, idx))
-        ints.extend((_KEEP, idx, short))
-        ops += 1
+        ops.append((_KEEP, idx, short))
         p += short
         q = idx + short
-    flush_lit()
-    return array("i", ints).tobytes(), tuple(lits)
+    if not flush_lit():
+        return None
+    return _encode(ops)
+
+
+# ---------------------------------------------------------------- packing
+#
+# A recipe is one ``bytes``: per op a varint tag ``(value << 2) | op`` and,
+# for some ops, more varints. Keep: value = zigzag(start - end of the
+# previous keep), then the length; most keeps continue where the last one
+# ended, so they cost 2-3 bytes. Literal: value = id in the process-wide
+# literal table (punctuation strings, shared by every recipe). Marker:
+# value = template id, then the argument count and the arguments.
+
+#: Interned literal strings (punctuation and whitespace only), by id.
+_LITERALS: list[str] = []
+_LITERAL_IDS: dict[str, int] = {}
+_LITERALS_MAX = 65536
+_literals_lock = threading.Lock()
+
+
+def _intern_literal(text: str) -> int:
+    """The id of a punctuation literal in the shared table; -1 when the table is full."""
+    with _literals_lock:
+        lit_id = _LITERAL_IDS.get(text)
+        if lit_id is None:
+            if len(_LITERALS) >= _LITERALS_MAX or not literal_allowed(text):
+                return -1
+            lit_id = len(_LITERALS)
+            _LITERALS.append(text)
+            _LITERAL_IDS[text] = lit_id
+        return lit_id
+
+
+def literal_table() -> tuple[str, ...]:
+    """Every interned literal (for inspection and tests)."""
+    with _literals_lock:
+        return tuple(_LITERALS)
+
+
+def _varint(out: bytearray, value: int) -> None:
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+
+
+def _encode(ops: list[tuple[int, ...]]) -> bytes:
+    out = bytearray()
+    q = 0
+    for op in ops:
+        if op[0] == _KEEP:
+            delta = op[1] - q
+            _varint(out, ((delta << 1) ^ (delta >> 63)) << 2 | _KEEP)
+            _varint(out, op[2])
+            q = op[1] + op[2]
+        elif op[0] == _LIT:
+            _varint(out, op[1] << 2 | _LIT)
+        else:
+            _varint(out, op[1] << 2 | _MARKER)
+            _varint(out, len(op) - 2)
+            for a in op[2:]:
+                _varint(out, a)
+    return bytes(out)
+
+
+def _decode(recipe: Recipe) -> list[tuple[int, ...]]:
+    """The ops of a packed recipe, keeps with absolute offsets."""
+    ops: list[tuple[int, ...]] = []
+    i, n, q = 0, len(recipe), 0
+
+    def varint() -> int:
+        nonlocal i
+        value, shift = 0, 0
+        while True:
+            b = recipe[i]
+            i += 1
+            value |= (b & 0x7F) << shift
+            if b < 0x80:
+                return value
+            shift += 7
+
+    while i < n:
+        tag = varint()
+        op, value = tag & 3, tag >> 2
+        if op == _KEEP:
+            start = q + ((value >> 1) ^ -(value & 1))
+            length = varint()
+            ops.append((_KEEP, start, length))
+            q = start + length
+        elif op == _LIT:
+            ops.append((_LIT, value))
+        else:
+            count = varint()
+            ops.append((_MARKER, value, *(varint() for _ in range(count))))
+    return ops
 
 
 def apply(recipe: Recipe, original: str) -> str:
     """Rebuild the compressed text from ``original``."""
-    raw, lits = recipe
-    ints = array("i")
-    ints.frombytes(raw)
     out: list[str] = []
-    i, n = 0, len(ints)
-    while i < n:
-        op = ints[i]
-        if op == _KEEP:
-            s = ints[i + 1]
-            out.append(original[s : s + ints[i + 2]])
-            i += 3
-        elif op == _LIT:
-            out.append(lits[ints[i + 1]])
-            i += 2
+    literals = _LITERALS
+    for op in _decode(recipe):
+        if op[0] == _KEEP:
+            out.append(original[op[1] : op[1] + op[2]])
+        elif op[0] == _LIT:
+            out.append(literals[op[1]])
         else:
-            k = ints[i + 2]
-            out.append(TEMPLATES[ints[i + 1]].render(ints[i + 3 : i + 3 + k]))
-            i += 3 + k
+            out.append(TEMPLATES[op[1]].render(op[2:]))
     return "".join(out)
 
 
 def is_content_free(recipe: Recipe) -> bool:
-    """Structural check: literals are punctuation/whitespace, markers are known templates."""
-    raw, lits = recipe
-    if not all(literal_allowed(s) for s in lits):
+    """Structural check: literals are interned punctuation, markers are known templates."""
+    try:
+        ops = _decode(recipe)
+    except IndexError:
         return False
-    ints = array("i")
-    ints.frombytes(raw)
-    i, n = 0, len(ints)
-    while i < n:
-        op = ints[i]
-        if op == _KEEP:
-            i += 3
-        elif op == _LIT:
-            i += 2
-        elif op == _MARKER and 0 <= ints[i + 1] < len(TEMPLATES):
-            if any(not 0 <= a < 10**9 for a in ints[i + 3 : i + 3 + ints[i + 2]]):
+    literals = literal_table()
+    for op in ops:
+        if op[0] == _LIT:
+            if not (0 <= op[1] < len(literals) and literal_allowed(literals[op[1]])):
                 return False
-            i += 3 + ints[i + 2]
-        else:
+        elif op[0] == _MARKER:
+            if not 0 <= op[1] < len(TEMPLATES) or any(not 0 <= a < 10**9 for a in op[2:]):
+                return False
+        elif op[0] != _KEEP:
             return False
     return True
 
 
+def op_count(recipe: Recipe) -> int:
+    """Number of ops in a recipe."""
+    return len(_decode(recipe))
+
+
 def recipe_size(recipe: Recipe) -> int:
-    """Bytes a recipe takes when serialised (ints plus literal text)."""
-    return len(recipe[0]) + sum(len(s.encode()) for s in recipe[1])
+    """Bytes a recipe takes (the shared literal table is counted once, elsewhere)."""
+    return len(recipe)
 
 
 def serialise(recipe: Recipe) -> str:
-    """The recipe as text (numbers in decimal, then the literals), for inspection and tests."""
-    ints = array("i")
-    ints.frombytes(recipe[0])
-    return ",".join(map(str, ints)) + "|" + "\x00".join(recipe[1])
+    """The recipe as text: ``K start len``, ``L literal id``, ``M template args``."""
+    names = {_KEEP: "K", _LIT: "L", _MARKER: "M"}
+    return ";".join(names[op[0]] + "," + ",".join(map(str, op[1:])) for op in _decode(recipe))
 
 
 set_templates(tuple(Template(t) for t in _DEFAULT_TEMPLATES))
@@ -384,5 +462,10 @@ _SECRET = secrets.token_bytes(32)
 
 
 def keyed(key: str) -> str:
-    """HMAC-SHA256 of a cache key under the per-process secret."""
-    return hmac.new(_SECRET, key.encode(), hashlib.sha256).hexdigest()
+    """HMAC-SHA256 of a cache key under the per-process secret, 128 bits as hex."""
+    return keyed_bytes(key).hex()
+
+
+def keyed_bytes(key: str) -> bytes:
+    """HMAC-SHA256 of a cache key under the per-process secret, first 16 bytes."""
+    return hmac.new(_SECRET, key.encode(), hashlib.sha256).digest()[:16]

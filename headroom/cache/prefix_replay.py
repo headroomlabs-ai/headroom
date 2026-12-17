@@ -170,6 +170,11 @@ class ReplayMemo:
                 self._bytes -= evicted
 
 
+#: Bytes a RecipeMemo entry costs beyond its recipe: the 16-byte key and the
+#: recipe as Python bytes objects plus the dict slot (measured).
+_RECIPE_ENTRY_OVERHEAD = 150
+
+
 class RecipeMemo:
     """Tail results as content-free recipes over the raw tail the client re-sends.
 
@@ -182,7 +187,7 @@ class RecipeMemo:
 
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max_bytes
-        self._data: OrderedDict[str, tuple[Any, int]] = OrderedDict()
+        self._data: OrderedDict[bytes, bytes] = OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -191,49 +196,59 @@ class RecipeMemo:
         return self._bytes
 
     def get(self, key: str, raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
-        from .block_recipe import apply, keyed
+        from .block_recipe import apply
 
         if raw is None:
             return None
+        src = json.dumps(raw, ensure_ascii=False)
+        k = self._key(key, src)
         with self._lock:
-            k = keyed(key)
             hit = self._data.get(k)
             if hit is None:
                 return None
             self._data.move_to_end(k)
-        # The source is the key's canonical form (_dumps, sorted keys): a tail
-        # re-sent with another key order has the same key and the same source.
-        value: list[dict[str, Any]] = json.loads(apply(hit[0], _dumps(raw)))
+        value: list[dict[str, Any]] = json.loads(apply(hit, src))
         return value
+
+    @staticmethod
+    def _key(key: str, src: str) -> bytes:
+        """The memo key plus a digest of the tail exactly as sent.
+
+        The source is the tail as the client sent it (its key order), which is
+        also the order the compressed tail has, so a recipe is a few long
+        spans. A tail re-sent with another key order is another entry.
+        """
+        from .block_recipe import keyed_bytes
+
+        return keyed_bytes(key + hashlib.sha256(src.encode()).hexdigest())
 
     def put(
         self, key: str, value: list[dict[str, Any]], raw: list[dict[str, Any]] | None = None
     ) -> None:
-        from .block_recipe import CCR_MARKER_RE, derive_later, keyed
+        from .block_recipe import CCR_MARKER_RE, derive_later
 
         if raw is None:
             return
         out = json.dumps(value, ensure_ascii=False)
         if CCR_MARKER_RE.search(out):
             return  # see ReplayMemo.put
-        k = keyed(key)
-        derive_later(lambda recipe: self._store(k, recipe), _dumps(raw), out, k)
+        src = json.dumps(raw, ensure_ascii=False)
+        k = self._key(key, src)
+        derive_later(lambda recipe: self._store(k, recipe), src, out, k)
 
-    def _store(self, k: str, recipe: Any) -> None:
-        from .block_recipe import recipe_size
-
-        size = recipe_size(recipe) + 64
+    def _store(self, k: bytes, recipe: bytes) -> None:
+        size = len(recipe) + _RECIPE_ENTRY_OVERHEAD
         if size > self.max_bytes:
             return
         with self._lock:
             old = self._data.pop(k, None)
             if old is not None:
-                self._bytes -= old[1]
-            self._data[k] = (recipe, size)
+                self._bytes -= len(old) + _RECIPE_ENTRY_OVERHEAD
+            self._data[k] = recipe
             self._bytes += size
             while self._bytes > self.max_bytes:
-                _, (_, evicted) = self._data.popitem(last=False)
-                self._bytes -= evicted
+                _, evicted = self._data.popitem(last=False)
+                self._bytes -= len(evicted) + _RECIPE_ENTRY_OVERHEAD
 
 
 _memo: ReplayMemo | RecipeMemo | None = None

@@ -130,7 +130,7 @@ def test_recipe_cache_holds_no_input_text(monkeypatch):
     labels = {s.value for s in CompressionStrategy}
     dump = []
     for key, (recipe, ratio, strategy, *_rest) in cache._results.items():
-        assert re.fullmatch(r"[0-9a-f]{64}", key)  # an HMAC, not a content digest
+        assert re.fullmatch(r"[0-9a-f]{32}", key)  # an HMAC, not a content digest
         assert strategy in labels or re.fullmatch(r"lossless_[a-z_]+(\+[a-z_]+)*", strategy)
         assert br.is_content_free(recipe)
         dump.append(br.serialise(recipe))
@@ -175,7 +175,8 @@ def test_rewritten_content_gets_no_recipe():
 @pytest.mark.parametrize("literal", ["a", "Z", "7", "é", "ab"])
 def test_literals_never_carry_letters_or_digits(literal):
     assert not br.literal_allowed(literal)
-    assert not br.is_content_free((b"", (literal,)))
+    assert br._intern_literal(literal) == -1
+    assert all(br.literal_allowed(t) for t in br.literal_table())
 
 
 def test_every_marker_template_is_anchored_by_fixed_words():
@@ -218,8 +219,8 @@ def test_tail_memo_holds_no_text_and_replays_the_same_bytes(monkeypatch):
     hit, _ = replay_compress(copy.deepcopy(convo), run, memo=memo)
     assert hit == strict
     assert memo._data
-    for key, (recipe, _size) in memo._data.items():
-        assert re.fullmatch(r"[0-9a-f]{64}", key)
+    for key, recipe in memo._data.items():
+        assert isinstance(key, bytes) and len(key) == 16
         assert br.is_content_free(recipe)
         assert re.search(r"[A-Za-z]{4}", br.serialise(recipe)) is None
 
@@ -265,7 +266,7 @@ def test_stateless_deployments_default_to_recipes(monkeypatch, prefix_mode, sett
     assert replay_cache_mode() == expected
 
 
-def test_a_tail_resent_with_another_key_order_replays_the_same_content():
+def test_a_tail_resent_with_another_key_order_is_a_miss_not_wrong_text():
     from headroom.cache.prefix_replay import RecipeMemo
 
     memo = RecipeMemo(1 << 20)
@@ -275,7 +276,8 @@ def test_a_tail_resent_with_another_key_order_replays_the_same_content():
     memo.put("k", value, raw)
     br.drain()
     reordered = [{"tool_call_id": "c1", "role": "tool", "content": text}]
-    assert memo.get("k", reordered) == value
+    assert memo.get("k", reordered) is None  # recomputed, never offsets into other text
+    assert memo.get("k", raw) == value
 
 
 def test_a_failing_derivation_is_logged_and_costs_only_a_recompute(monkeypatch, caplog):
