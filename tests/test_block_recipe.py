@@ -263,3 +263,34 @@ def test_stateless_deployments_default_to_recipes(monkeypatch, prefix_mode, sett
     else:
         monkeypatch.setenv("HEADROOM_REPLAY_CACHE", setting)
     assert replay_cache_mode() == expected
+
+
+def test_a_tail_resent_with_another_key_order_replays_the_same_content():
+    from headroom.cache.prefix_replay import RecipeMemo
+
+    memo = RecipeMemo(1 << 20)
+    text = "line one\nline two\nline three\n" * 20
+    raw = [{"role": "tool", "tool_call_id": "c1", "content": text}]
+    value = [{"role": "tool", "tool_call_id": "c1", "content": "line one\n[59 lines omitted]"}]
+    memo.put("k", value, raw)
+    br.drain()
+    reordered = [{"tool_call_id": "c1", "role": "tool", "content": text}]
+    assert memo.get("k", reordered) == value
+
+
+def test_a_failing_derivation_is_logged_and_costs_only_a_recompute(monkeypatch, caplog):
+    from headroom.transforms.content_router import CompressionCache
+
+    def broken(original, output, **kwargs):
+        raise IndexError("boom")
+
+    monkeypatch.setattr(br, "derive", broken)
+    cache = CompressionCache(mode="recipe")
+    with caplog.at_level("ERROR", logger="headroom.cache.block_recipe"):
+        for i in range(br._MAX_PENDING + 5):  # more than the permits: none may leak
+            cache.put(f"k{i}", "out", 0.5, "log", content=f"original {i}")
+            br.drain()
+    assert cache.get("k0", content="original 0") is None
+    assert "recipe derivation failed" in caplog.text
+    assert br._pending.acquire(blocking=False)
+    br._pending.release()

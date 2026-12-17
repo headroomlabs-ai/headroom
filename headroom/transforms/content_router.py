@@ -8437,8 +8437,8 @@ class ContentRouter(Transform):
     ) -> str:
         """Scope all message shapes to this request's compression policy.
 
-        In ``recipe`` mode the key is an HMAC under a per-process secret, so
-        the cache holds no unkeyed fingerprint of the content either.
+        Outside ``memo`` mode the key is an HMAC under a per-process secret,
+        so the skip set and results hold no unkeyed fingerprint of the content.
         """
         key = content_cache_key(
             content,
@@ -8450,7 +8450,7 @@ class ContentRouter(Transform):
             bias=bias,
             context=context,
         )
-        if self._cache.mode == "recipe":
+        if self._cache.mode != "memo":
             from ..cache.block_recipe import keyed
 
             return keyed(key)

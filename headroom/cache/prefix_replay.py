@@ -196,11 +196,14 @@ class RecipeMemo:
         if raw is None:
             return None
         with self._lock:
-            hit = self._data.get(keyed(key))
+            k = keyed(key)
+            hit = self._data.get(k)
             if hit is None:
                 return None
-            self._data.move_to_end(keyed(key))
-        value: list[dict[str, Any]] = json.loads(apply(hit[0], json.dumps(raw, ensure_ascii=False)))
+            self._data.move_to_end(k)
+        # The source is the key's canonical form (_dumps, sorted keys): a tail
+        # re-sent with another key order has the same key and the same source.
+        value: list[dict[str, Any]] = json.loads(apply(hit[0], _dumps(raw)))
         return value
 
     def put(
@@ -214,9 +217,7 @@ class RecipeMemo:
         if CCR_MARKER_RE.search(out):
             return  # see ReplayMemo.put
         k = keyed(key)
-        derive_later(
-            lambda recipe: self._store(k, recipe), json.dumps(raw, ensure_ascii=False), out, k
-        )
+        derive_later(lambda recipe: self._store(k, recipe), _dumps(raw), out, k)
 
     def _store(self, k: str, recipe: Any) -> None:
         from .block_recipe import recipe_size
@@ -249,9 +250,11 @@ def get_replay_memo() -> ReplayMemo | RecipeMemo | None:
     budget = _memo_budget_bytes()
     if budget <= 0:
         return None
-    kind = RecipeMemo if replay_cache_mode() == "recipe" else ReplayMemo
+    kind: type[ReplayMemo] | type[RecipeMemo] = (
+        RecipeMemo if replay_cache_mode() == "recipe" else ReplayMemo
+    )
     with _memo_lock:
-        if not isinstance(_memo, kind) or _memo.max_bytes != budget:
+        if _memo is None or not isinstance(_memo, kind) or _memo.max_bytes != budget:
             _memo = kind(budget)
         return _memo
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import threading
@@ -31,6 +32,10 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from ..parser import CCR_RETRIEVAL_MARKER_RE
+
+logger = logging.getLogger(__name__)
+
 #: Op codes inside a recipe's int array.
 _KEEP, _MARKER, _LIT = 0, 1, 2
 #: A run of the original shorter than this is only kept when nothing else fits.
@@ -38,7 +43,7 @@ MIN_KEEP = 4
 #: Numbers a marker may carry: up to 9 digits, no leading zero.
 _NUM = r"(0|[1-9][0-9]{0,8})"
 
-CCR_MARKER_RE = re.compile(r"Retrieve more: hash=|Retrieve original: hash=|<<ccr:[^>]+>>")
+CCR_MARKER_RE = CCR_RETRIEVAL_MARKER_RE
 
 _EXTRA_SYMBOLS = frozenset("…→←↑↓─│├└┌┐┘┬┴┼•·—–⋯▸▾✓✗")
 
@@ -318,6 +323,8 @@ set_templates(tuple(Template(t) for t in _DEFAULT_TEMPLATES))
 # fragmented output), so it runs off the request path: a recipe that is not
 # ready yet is a miss, recomputed to the same bytes.
 _MAX_PENDING = 256
+#: Originals longer than this get no recipe (recomputed instead).
+MAX_ORIGINAL_CHARS = 256 * 1024
 _pending = threading.BoundedSemaphore(_MAX_PENDING)
 _deriver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="headroom-recipe")
 
@@ -334,6 +341,8 @@ def derive_later(store: Callable[[Recipe], None], original: str, output: str, ke
     ``key`` (an HMAC from :func:`keyed`) names the block; one that had no
     recipe before is skipped. Dropped (never derived) when too many are pending.
     """
+    if len(original) > MAX_ORIGINAL_CHARS:
+        return  # the n-gram index would cost too much memory and GIL time
     with _no_recipe_lock:
         if key in _no_recipe:
             return
@@ -346,14 +355,22 @@ def derive_later(store: Callable[[Recipe], None], original: str, output: str, ke
             if recipe is not None and is_content_free(recipe) and apply(recipe, original) == output:
                 store(recipe)
                 return
-            with _no_recipe_lock:
-                _no_recipe[key] = None
-                while len(_no_recipe) > _NO_RECIPE_MAX:
-                    _no_recipe.popitem(last=False)
+        except (ValueError, IndexError, OverflowError):
+            # A derivation bug costs a recompute, never a request; say so.
+            logger.exception(
+                "recipe derivation failed for block %s; it will be recomputed", key[:12]
+            )
         finally:
             _pending.release()
+        with _no_recipe_lock:
+            _no_recipe[key] = None
+            while len(_no_recipe) > _NO_RECIPE_MAX:
+                _no_recipe.popitem(last=False)
 
-    _deriver.submit(run)
+    try:
+        _deriver.submit(run)
+    except RuntimeError:  # the executor is shut down (interpreter exit)
+        _pending.release()
 
 
 def drain() -> None:
