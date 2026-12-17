@@ -1928,8 +1928,9 @@ class SessionTrackerStore:
     def _tracked_bytes(self) -> int:
         """Approximate bytes the live trackers hold; refreshes ``_sizes``.
 
-        Counts each tracker's latest original/forwarded messages and the older
-        turns it keeps for forks (``_turn_states``), each list once.
+        Counts each tracker's latest original/forwarded messages, the older
+        turns it keeps for forks (``_turn_states``) and its lineage snapshots,
+        each list once.
         """
         sizes: dict[str, tuple[tuple[int, ...], int]] = {}
         for key, tracker in self._trackers.items():
@@ -1939,6 +1940,8 @@ class SessionTrackerStore:
                 if state is not None
                 for messages in (state[3], state[4])
             }
+            for snapshot, _ in self._lineage_history.get(key, ()):
+                lists[id(snapshot)] = snapshot
             ids = tuple(lists)
             cached = self._sizes.get(key)
             if cached is None or cached[0] != ids:
@@ -1947,7 +1950,7 @@ class SessionTrackerStore:
         self._sizes = sizes
         return sum(size for _, size in sizes.values())
 
-    def _enforce_budget(self, keep: str) -> None:
+    def _enforce_budget(self, keep: str | None) -> None:
         """Drop least recently used trackers until within the byte and session budget.
 
         ``keep`` (the tracker this request uses) is never dropped, and a
@@ -1958,9 +1961,10 @@ class SessionTrackerStore:
         """
         total = self._tracked_bytes()
         byte_limit = self._max_bytes
-        if byte_limit > 0 and self._sizes.get(keep, ((), 0))[1] > byte_limit:
+        if keep is not None and byte_limit > 0 and self._sizes.get(keep, ((), 0))[1] > byte_limit:
             byte_limit = 0
-        over_sessions = len(self._trackers) + (keep not in self._trackers) - self._max_sessions
+        admitting = keep is not None and keep not in self._trackers
+        over_sessions = len(self._trackers) + admitting - self._max_sessions
         if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):
             return
         victims = sorted(
@@ -2461,6 +2465,7 @@ class SessionTrackerStore:
             os.remove(path)
         except OSError as exc:
             logger.warning("SessionTrackerStore: could not remove %s: %s", path, exc)
+        self._enforce_budget(keep=None)  # a smaller budget than the saving run had
         logger.info(
             "SessionTrackerStore: restored %d of %d prefix trackers from %s",
             restored,
@@ -2520,6 +2525,8 @@ class SessionTrackerStore:
         """Make ``tracker`` the one under ``key``. Call on the event loop, or
         from a worker thread only for a key already present (replacing a value
         does not resize the dict the loop may be iterating)."""
+        if key not in self._trackers:
+            self._enforce_budget(keep=key)
         self._trackers[key] = tracker
 
     def _decode_state(self, data: Any) -> int:

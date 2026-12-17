@@ -95,6 +95,24 @@ def test_one_oversized_session_does_not_empty_the_store(monkeypatch):
     assert store.peek("small") is not None
 
 
+def test_installing_a_new_key_enforces_the_budget(monkeypatch):
+    """A tracker fetched from the shared store on a usage relay counts too."""
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_SESSIONS", "2")
+    store = SessionTrackerStore()
+    for key in ("a", "b", "c"):
+        store.install(key, PrefixCacheTracker("anthropic"))
+    assert store.active_sessions == 2
+    assert store.peek("c") is not None
+
+
+def test_lineage_snapshots_count_toward_the_budget():
+    store = SessionTrackerStore()
+    store.resolve_tracker("s", "anthropic", _conversation(0, 50 * KB))
+    assert store.memory_stats().size_bytes >= 50 * KB
+
+
 def test_debug_memory_reports_the_session_tracker(monkeypatch):
     monkeypatch.delenv("HEADROOM_SESSION_TRACKER_MAX_MB", raising=False)
     MemoryTracker.reset()
