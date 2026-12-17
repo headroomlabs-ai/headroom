@@ -122,7 +122,15 @@ def process_is_stateless() -> bool:
 
     if _PROCESS_STATELESS:
         return True
-    return _env("HEADROOM_STATELESS").lower() in ("1", "true", "yes", "on")
+    return stateless_env_enabled(_env("HEADROOM_STATELESS"))
+
+
+def stateless_env_enabled(value: str | None) -> bool:
+    """Whether a ``HEADROOM_STATELESS`` value turns stateless mode on.
+
+    The one parser for that variable, so the CLI, presets and persisters agree.
+    """
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 # Purposes for which a "skipped because stateless" notice has already been

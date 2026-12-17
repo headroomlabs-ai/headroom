@@ -1586,12 +1586,7 @@ def proxy(
     )
 
     # Stateless mode: CLI flag or env var
-    is_stateless = stateless or os.environ.get("HEADROOM_STATELESS", "").lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
-    )
+    is_stateless = stateless or _paths.stateless_env_enabled(os.environ.get("HEADROOM_STATELESS"))
 
     # Telemetry is opt-in (off by default). --telemetry opts in; --no-telemetry
     # forces it off. If both are passed, the explicit opt-out wins (fail-closed).

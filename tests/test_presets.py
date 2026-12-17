@@ -99,6 +99,15 @@ def test_cli_preset_reaches_proxy_config(monkeypatch):
     assert config.disable_kompress is True
 
 
+@pytest.mark.parametrize("value", ["1", " true ", "YES", "On "])
+def test_cli_and_preset_agree_on_stateless_values(value):
+    pytest.importorskip("fastapi")
+    env = {presets.PRESET_ENV: "provider-zdr", "HEADROOM_STATELESS": value}
+    result, config = _run_proxy_cli([], env)
+    assert result.exit_code == 0, result.output
+    assert config.stateless is True and config.log_file is None
+
+
 def test_cli_refuses_loosening_with_exit_2():
     pytest.importorskip("fastapi")
     result, config = _run_proxy_cli(

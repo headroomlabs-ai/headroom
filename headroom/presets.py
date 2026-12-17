@@ -13,6 +13,7 @@ import os
 from collections.abc import Callable, Mapping, MutableMapping
 
 from headroom.exceptions import ConfigurationError
+from headroom.paths import stateless_env_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,7 @@ _ZDR_LOOSENING: dict[str, Callable[[str], bool]] = {
     "HEADROOM_LOG_MESSAGES": lambda v: v in _TRUE,
     "HEADROOM_CODEX_WIRE_DEBUG": lambda v: v in _TRUE,
     "HEADROOM_LOG_PAYLOAD_PREVIEW": lambda v: v in _TRUE,
-    "HEADROOM_STATELESS": lambda v: v not in _TRUE,
+    "HEADROOM_STATELESS": lambda v: not stateless_env_enabled(v),
     "HEADROOM_STATE": lambda v: v not in ("no_content", "none"),
     "HEADROOM_TELEMETRY": lambda v: v in (*_TRUE, "enable", "enabled"),
 }

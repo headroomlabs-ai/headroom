@@ -1462,7 +1462,8 @@ class HeadroomProxy(
 
         self.logger = (
             RequestLogger(
-                log_file=config.log_file,
+                # Stateless mode writes nothing to disk, whatever the launch path.
+                log_file=None if config.stateless else config.log_file,
                 log_full_messages=config.log_full_messages,
             )
             if config.log_requests
