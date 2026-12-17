@@ -2531,7 +2531,15 @@ class CompressionCache:
                     del self._disk_writes[key]
 
     def mark_skip(self, key: str) -> None:
-        """Mark content as non-compressible (Tier 1).  Thread-safe."""
+        """Mark content as non-compressible (Tier 1).  Thread-safe.
+
+        Not after a CCR write was refused for room in this pass: the output
+        may have stayed verbatim for that reason alone.
+        """
+        from ..cache.compression_store import store_refused_this_pass
+
+        if store_refused_this_pass():
+            return
         with self._lock:
             self._skip_locked(key)
 

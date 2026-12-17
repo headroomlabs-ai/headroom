@@ -285,3 +285,29 @@ def test_ccr_every_marker_one_pipeline_pass_emits_resolves_under_a_small_budget(
 
     assert hashes, "the pass should compress at least one output behind a marker"
     assert all(store.retrieve(h) is not None for h in hashes)
+
+
+def test_ccr_refused_write_leaves_unrelated_entries_alone():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=100)
+    unrelated = store.store("u" * 39, "u")  # an earlier response's marker
+    with cs.pin_request_entries():
+        store.store("x" * 149, "x")  # over the whole budget, pinned
+        with pytest.raises(StorageError):
+            store.store("n" * 29, "n")  # cannot fit beside it whatever is evicted
+        assert cs.store_refused_this_pass()
+    assert store.retrieve(unrelated) is not None
+    assert not cs.store_refused_this_pass()
+
+
+def test_router_does_not_cache_a_skip_after_a_refused_write():
+    from headroom.transforms.content_router import ContentRouter
+
+    cache = ContentRouter()._cache
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+    with cs.pin_request_entries():
+        store.store("aaaaaa", "c")
+        with pytest.raises(StorageError):
+            store.store("bbbbbb", "c")
+        cache.mark_skip("refused-block")
+    cache.mark_skip("plain-block")
+    assert cache.is_skipped("plain-block") and not cache.is_skipped("refused-block")
