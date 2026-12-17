@@ -891,15 +891,42 @@ class PendingTurnRegistry:
 
 
 def _held_bytes(turn: PendingTurn) -> int:
-    """Approximate bytes a parked turn holds: its body plus the re-drive's growth.
+    """Approximate bytes a parked turn holds: its body plus what the re-drive added.
 
-    The continuation repeats the body's messages and adds to them (retrieved
-    originals, tool results), so only what it adds is charged on top.
+    The continuation shares objects with the body (the transcript, under
+    ``messages`` or a Responses ``input``), so anything already reachable from
+    the body is not charged again; only new objects (retrieved originals, tool
+    results) are.
     """
     held = approx_bytes(turn.body)
     pending = turn.runner.pending_request if turn.runner is not None else None
-    if pending:
-        held += max(0, approx_bytes(pending) - approx_bytes(turn.body.get("messages")))
+    if not pending:
+        return held
+    charged: set[int] = set()
+    stack: list[Any] = [turn.body]
+    while stack:
+        item = stack.pop()
+        if id(item) in charged:
+            continue
+        charged.add(id(item))
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    stack = [pending]
+    while stack:
+        item = stack.pop()
+        if id(item) in charged:
+            continue
+        charged.add(id(item))
+        if isinstance(item, (str, bytes, bytearray)):
+            held += len(item)
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
     return held
 
 

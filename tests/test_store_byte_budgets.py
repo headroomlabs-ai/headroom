@@ -347,3 +347,22 @@ def test_ccr_reused_marker_is_pinned_for_the_pass():
         with pytest.raises(StorageError):
             store.store("bbbbbb", "c")
     assert store.retrieve(cached) is not None
+
+
+def test_responses_redrive_charges_only_what_the_continuation_adds():
+    from types import SimpleNamespace
+
+    from headroom.proxy.gateway_turn import _held_bytes
+
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=10 * KB)
+    transcript = {"role": "user", "content": "x" * 6 * KB}
+    parked = _pending("parked", 0)
+    parked.body = {"input": [transcript]}  # Responses: the transcript is not under messages
+    registry.register(parked)
+    parked.runner = SimpleNamespace(
+        pending_request=[transcript, {"role": "tool", "content": "r" * KB}]
+    )
+    registry.recharge(parked, _held_bytes(parked))
+    assert registry.stats()["bytes"] < 8 * KB
+    registry.register(_pending("new", 1 * KB))
+    assert registry.get("parked") is not None
