@@ -237,20 +237,22 @@ def compact_tool_schema_value(
     if not isinstance(value, dict):
         return value
 
+    in_name_container = _parent_key in TOOL_SCHEMA_NAME_CONTAINERS
     compacted: dict[str, Any] = {}
     for key, child in value.items():
         # Don't drop keys that are *names* inside a JSON Schema name container
         # (`properties`, `$defs`, `definitions`, ...) — a `$defs` entry named
         # "title" is a reusable subschema referenced by `$ref`, not an
         # annotation. Only drop these keys when they are schema annotations.
-        if _parent_key not in TOOL_SCHEMA_NAME_CONTAINERS and key in TOOL_SCHEMA_DROP_KEYS:
+        if not in_name_container and key in TOOL_SCHEMA_DROP_KEYS:
             continue
 
         if key == "description" and isinstance(child, str):
             compacted[key] = " ".join(child.split())
             continue
 
-        compacted[key] = compact_tool_schema_value(child, key)
+        # A name is not a keyword: a field called "definitions" holds a plain schema.
+        compacted[key] = compact_tool_schema_value(child, None if in_name_container else key)
 
     return compacted
 

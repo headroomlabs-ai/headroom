@@ -85,6 +85,12 @@ class TestCompactToolSchemaValue:
         result = compact_tool_schema_value(schema)
         assert "example" in result["definitions"], "definitions entry must survive"
 
+    def test_drops_annotations_inside_field_named_like_container(self) -> None:
+        """A field named 'definitions' holds a schema, not a map of names."""
+        schema = {"properties": {"definitions": {"type": "string", "examples": ["draft"]}}}
+        result = compact_tool_schema_value(schema)
+        assert result == {"properties": {"definitions": {"type": "string"}}}
+
     def test_normalises_description_whitespace(self) -> None:
         schema = {
             "name": "my_tool",
