@@ -353,6 +353,8 @@ Kompress is the ModernBERT/ONNX compressor that ContentRouter falls back to for 
 | `HEADROOM_KOMPRESS_ENDPOINT` | none | Offload ML compression to a remote `/compress` endpoint (e.g. a Modal deployment) instead of running the model locally. |
 | `HEADROOM_KOMPRESS_ENDPOINT_TOKEN` | none | Bearer token for the remote endpoint. |
 | `HEADROOM_KOMPRESS_BACKEND` | `auto` | Compute backend: `auto`, `onnx_cpu`, `onnx_coreml`, `pytorch`, `pytorch_mps`. |
+| `HEADROOM_LITE` | `0` | Kompress-lite: drop known noise lines from tool output (pytest headers and passing progress, pip/npm/cargo/apt chatter, git hints, warnings from installed packages) using the rule files in `headroom/lite/rules/`. Deterministic, so stateless setups get the same bytes every turn. Never touches file reads, never runs in lossless mode, never drops a line naming an error. |
+| `HEADROOM_LITE_RULES` | none | Extra rule files or directories (separated by `:`, `;` on Windows), applied after the built-in ones. Check them with `headroom lite check FILE`; try them with `headroom lite run --rules FILE OUTPUT.txt`. |
 
 ### Reversible compression (CCR) and lossless mode
 

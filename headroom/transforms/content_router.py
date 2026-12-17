@@ -2260,9 +2260,15 @@ def _config_namespace(config: Any) -> str:
     # every HEADROOM_* setting is part of the digest, so changing any of them
     # starts a fresh namespace rather than serving output made under another.
     settings = sorted((k, v) for k, v in os.environ.items() if k.startswith("HEADROOM_"))
+    # Kompress-lite's rules live in files, so their digest (not just the
+    # HEADROOM_LITE_RULES path above) decides the namespace: editing a rule
+    # never serves output made under the old rules.
+    from .. import lite
+
     h = hashlib.blake2b(digest_size=8)
     h.update(
-        f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}".encode()
+        f"{__version__}|{_ROUTING_POLICY_REVISION}|{stable(asdict(config))!r}|{settings!r}"
+        f"|lite={lite.ruleset_version()}".encode()
     )
     return h.hexdigest() + ":"
 
@@ -3508,6 +3514,13 @@ class ContentRouter(Transform):
             )
         except (TypeError, ValueError):
             self._lossy_min_extra_savings = self._DEFAULT_LOSSY_MIN_EXTRA_SAVINGS
+
+        # Kompress-lite (HEADROOM_LITE=1): deterministic noise rules run before
+        # the LOG / TEXT / KOMPRESS strategies. Loaded once; a bad rule file
+        # raises ConfigurationError here, at startup, not mid-request.
+        from .. import lite
+
+        self._lite_rules: lite.RuleSet | None = lite.default_ruleset() if lite.enabled() else None
 
         # TOIN integration for cross-strategy learning
         self._toin: Any = None
@@ -7552,6 +7565,14 @@ class ContentRouter(Transform):
                 tool_name = tool_name_map.get(tool_call_id, "")
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
+                lited = self._lite_tool_output(
+                    content, tool_call_id, tool_name, tool_call_id in excluded_tool_ids
+                )
+                if lited is not None:
+                    content = lited
+                    message = {**message, "content": lited}
+                    transforms_applied.append("router:kompress_lite")
+
                 # Small MCP results stay verbatim: twin of the Anthropic
                 # tool_result branch in _process_content_blocks.
                 if _is_small_mcp_result(tool_name, content):
@@ -8631,6 +8652,29 @@ class ContentRouter(Transform):
             compression_store=compression_store,
         )
 
+    def _lite_tool_output(
+        self, text: Any, tool_call_id: str, tool_name: str, excluded: bool
+    ) -> str | None:
+        """Kompress-lite's rules over one tool output (HEADROOM_LITE=1); None if unchanged.
+
+        Runs before the router's other gates so the noise it drops is gone for
+        all of them: what remains is treated as the tool's output, CCR originals
+        included. File reads (read tools, and shell cat/sed/head whether or not
+        HEADROOM_PROTECT_READS is set) and excluded tools are left alone: the
+        agent patches reads by exact match. Deterministic, so stateless
+        recomputation gives the same bytes.
+        """
+        if self._lite_rules is None or self.config.lossless or not isinstance(text, str):
+            return None
+        if (
+            excluded
+            or is_tool_excluded(tool_name, DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS)
+            or _is_read_command(getattr(self, "_tool_call_commands", {}).get(tool_call_id, ""))
+        ):
+            return None
+        out = self._lite_rules.apply(text)
+        return out if out != text else None
+
     def _process_content_blocks(
         self,
         message: dict[str, Any],
@@ -8908,6 +8952,16 @@ class ContentRouter(Transform):
                 tool_text = (
                     _join_tool_result_text_blocks(tool_content) if _tr_list_form else tool_content
                 )
+                lited = self._lite_tool_output(
+                    tool_text, tool_use_id, tool_name, tool_use_id in excluded_tool_ids
+                )
+                if lited is not None:
+                    tool_text = lited
+                    # Keep the last block's own keys (a cache_control marker) on re-wrap.
+                    tool_content = [{**tool_content[-1], "text": lited}] if _tr_list_form else lited
+                    block = {**block, "content": tool_content}
+                    any_compressed = True
+                    transforms_applied.append("router:kompress_lite")
 
                 # Small MCP results stay verbatim (see _is_small_mcp_result).
                 if _is_small_mcp_result(tool_name, tool_text):

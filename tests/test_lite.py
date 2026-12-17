@@ -1,0 +1,246 @@
+"""Kompress-lite: rule examples, reproducibility, operator rules and router wiring."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from headroom import lite
+from headroom.exceptions import ConfigurationError
+
+ALL = lite.load()
+RULES = [(f, r) for f in ALL.files for r in f.rules]
+
+PYTEST_RUN = (
+    "============================= test session starts ==============================\n"
+    "platform linux -- Python 3.11.9, pytest-8.3.2, pluggy-1.5.0\n"
+    "rootdir: /workspace\n"
+    "collected 3 items\n"
+    "tests/test_a.py::test_one PASSED                                         [ 33%]\n"
+    "tests/test_a.py::test_two FAILED                                         [ 66%]\n"
+    "tests/test_a.py::test_three PASSED                                       [100%]\n"
+    "E   AssertionError: assert 1 == 2\n"
+    "FAILED tests/test_a.py::test_two - AssertionError: assert 1 == 2\n"
+    "========================= 1 failed, 2 passed in 0.12s ==========================\n"
+)
+
+
+@pytest.mark.parametrize("rule_file,rule", RULES, ids=[r.id for _, r in RULES])
+def test_rule_examples(rule_file: lite.RuleFile, rule: lite.Rule) -> None:
+    """Adding a rule with an example adds a test: each example must give exactly its `out`."""
+    one = lite.RuleSet(files=(lite.RuleFile(rule_file.domain, rule_file.source, (), (rule,)),))
+    assert lite.check(one) == []
+
+
+def test_failures_and_counts_survive() -> None:
+    out = lite.compress(PYTEST_RUN, lite.load())
+    for kept in (
+        "tests/test_a.py::test_two FAILED",
+        "E   AssertionError: assert 1 == 2",
+        "FAILED tests/test_a.py::test_two - AssertionError: assert 1 == 2",
+        "1 failed, 2 passed in 0.12s",
+    ):
+        assert kept in out
+    assert "platform linux" not in out and "test_one PASSED" not in out
+
+
+def test_error_lines_are_never_dropped(tmp_path: Path) -> None:
+    rules = tmp_path / "greedy.yaml"
+    rules.write_text("domain: greedy\nrules:\n  - id: greedy.all\n    drop: '.'\n")
+    out = lite.compress("noise\nERROR: disk full\nmore noise\n", lite.load([str(rules)]))
+    assert out == "ERROR: disk full\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Script output that shares words with cargo and pip progress lines.
+        "Compiling report\nChecking database schema ... MISMATCH on users.email\n"
+        "Adding user bob to admins\nVerifying backups: 3 missing\n",
+        "Downloading dataset part 3\nObtaining lock on /var/db\n",
+    ],
+)
+def test_lookalike_output_is_left_alone(text: str) -> None:
+    assert lite.compress(text, lite.load()) == text
+
+
+def test_output_is_never_emptied(tmp_path: Path) -> None:
+    rules = tmp_path / "all.yaml"
+    rules.write_text("domain: all\nrules:\n  - id: all.lines\n    drop: '^noise'\n")
+    assert lite.compress("noise 1\nnoise 2\n", lite.load([str(rules)])) == "noise 1\nnoise 2\n"
+
+
+def test_install_where_everything_is_already_satisfied() -> None:
+    log = "".join(f"Requirement already satisfied: pkg{i} in ./venv (1.{i})\n" for i in range(5))
+    log += "Done\n"
+    assert lite.compress(log, lite.load()) == "[5 already-satisfied requirements]\nDone\n"
+
+
+@pytest.mark.parametrize("seed", ["0", "12345"])
+def test_same_bytes_in_another_process(seed: str) -> None:
+    """Stateless mode recomputes earlier turns in a fresh process: output must not vary."""
+    here = lite.compress(PYTEST_RUN, lite.load())
+    code = (
+        "import sys; from headroom import lite; sys.stdout.write(lite.compress(sys.stdin.read()))"
+    )
+    env = {**os.environ, "PYTHONHASHSEED": seed}
+    env.pop("HEADROOM_LITE_RULES", None)
+    there = subprocess.run(
+        [sys.executable, "-c", code],
+        input=PYTEST_RUN,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    ).stdout
+    assert there == here != PYTEST_RUN
+
+
+def test_operator_rule_file_changes_the_version(tmp_path: Path) -> None:
+    extra = tmp_path / "ours.yaml"
+    extra.write_text(
+        textwrap.dedent(
+            """\
+            domain: ours
+            rules:
+              - id: ours.heartbeat
+                drop: '^heartbeat ok$'
+                examples: [{in: "heartbeat ok\\nstarted\\n", out: "started\\n"}]
+            """
+        )
+    )
+    builtin, with_ours = lite.load(), lite.load([str(tmp_path)])
+    assert with_ours.version != builtin.version
+    assert lite.compress("heartbeat ok\nstarted\n", with_ours) == "started\n"
+    assert lite.check(with_ours) == []
+
+
+def test_bad_rule_file_names_the_file(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("rules:\n  - id: bad.regex\n    drop: '('\n")
+    with pytest.raises(ConfigurationError, match="bad.yaml"):
+        lite.load([str(bad)])
+
+
+def _openai_turn(output: str) -> list[dict]:
+    return [
+        {"role": "user", "content": "install"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t1", "content": output},
+        {"role": "user", "content": "next"},
+    ]
+
+
+def _anthropic_turn(output: str) -> list[dict]:
+    return [
+        {"role": "user", "content": "install"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "Bash",
+                    "input": {"command": "pip install foo"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": output},
+                {"type": "text", "text": "next"},
+            ],
+        },
+    ]
+
+
+def _tool_output(messages: list[dict]) -> str:
+    for m in messages:
+        if m["role"] == "tool":
+            return m["content"]
+        if isinstance(m["content"], list):
+            for b in m["content"]:
+                if b.get("type") == "tool_result":
+                    return b["content"]
+    raise AssertionError("no tool output in messages")
+
+
+@pytest.mark.parametrize("shape", [_openai_turn, _anthropic_turn], ids=["openai", "anthropic"])
+def test_router_applies_rules_only_when_enabled(shape, monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    pip_log = (
+        "".join(f"Requirement already satisfied: pkg{i} in ./venv (1.{i})\n" for i in range(80))
+        + "Successfully installed foo-1.0\n"
+    )
+
+    def route() -> str:
+        router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+        return _tool_output(
+            router.apply(shape(pip_log), Tokenizer(EstimatingTokenCounter())).messages
+        )
+
+    monkeypatch.delenv("HEADROOM_LITE", raising=False)
+    assert "Requirement already satisfied: pkg5 " in route()
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    out = route()
+    assert "Requirement already satisfied" not in out
+    assert "Successfully installed foo-1.0" in out
+
+
+def test_tool_output_compresses_the_same_in_the_next_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn N+1 resends turn N's tool result; its bytes must not change or the prefix cache misses."""
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    turn_n = _anthropic_turn(PYTEST_RUN)
+    turn_n1 = turn_n + [
+        {"role": "assistant", "content": "One test fails; fixing it."},
+        {"role": "user", "content": "go on"},
+    ]
+
+    def first_output(messages: list[dict]) -> str:
+        router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+        return _tool_output(router.apply(messages, Tokenizer(EstimatingTokenCounter())).messages)
+
+    before, after = first_output(turn_n), first_output(turn_n1)
+    assert before == after
+    assert "platform linux" not in before
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [("Read", "/w/x.py"), ("Bash", "cat /w/x.log")],
+    ids=["read-tool", "shell-cat"],
+)
+def test_router_leaves_file_reads_alone(
+    tool: str, command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agents patch file contents by exact match, with or without HEADROOM_PROTECT_READS."""
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    monkeypatch.delenv("HEADROOM_PROTECT_READS", raising=False)
+    messages = _anthropic_turn(PYTEST_RUN)
+    messages[1]["content"][0].update(name=tool, input={"command": command, "file_path": command})
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    out = _tool_output(router.apply(messages, Tokenizer(EstimatingTokenCounter())).messages)
+    assert "platform linux" in out
