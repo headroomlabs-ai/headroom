@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -18,6 +19,9 @@ from .runtime import resolve_codex_routing
 
 logger = logging.getLogger("headroom.providers.codex.model_metadata")
 DEFAULT_CODEX_CLIENT_VERSION = "0.130.0"
+CODEX_CLIENT_VERSION_HEADER = "x-headroom-codex-client-version"
+CODEX_CATALOG_SIZE_HEADER = "x-headroom-codex-catalog-size"
+_SAFE_CLIENT_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]{0,63}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +266,12 @@ async def fetch_chatgpt_codex_model_entries(
             return None
 
         model_ids = [entry["slug"] for entry in model_entries]
-        logger.info("Fetched %d Codex models from upstream model registry", len(model_entries))
-        logger.debug("Fetched Codex model IDs from upstream model registry: %s", model_ids)
+        logger.info(
+            "Fetched %d Codex models from upstream model registry (client_version=%r, models=%s)",
+            len(model_entries),
+            client_version,
+            model_ids,
+        )
         return model_entries
     except Exception:
         logger.exception("Codex model registry fetch failed")
@@ -281,7 +289,12 @@ async def fetch_chatgpt_codex_models_response(
     )
     if model_entries is None:
         return None
-    return models_list_response_from_entries(model_entries)
+    response = models_list_response_from_entries(model_entries)
+    client_version = codex_client_version(requested_client_version)
+    if _SAFE_CLIENT_VERSION.fullmatch(client_version):
+        response.headers[CODEX_CLIENT_VERSION_HEADER] = client_version
+    response.headers[CODEX_CATALOG_SIZE_HEADER] = str(len(model_entries))
+    return response
 
 
 async def fetch_chatgpt_codex_model_get_response(
