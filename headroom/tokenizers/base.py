@@ -358,8 +358,13 @@ _short_counts: ContextVar[dict[tuple[TokenCountCache, str], int] | None] = Conte
 
 
 @contextmanager
-def hook_token_counts() -> Iterator[None]:
+def hook_token_counts(*, reuse: bool = False) -> Iterator[None]:
     """Share exact counts within one synchronous hook chain, per tokenizer."""
+    # Gateway workers already have a per-turn scope for the pipeline and
+    # final recount. A standalone hook chain still owns a fresh cache.
+    if reuse and _short_counts.get() is not None:
+        yield
+        return
     counts: dict[tuple[TokenCountCache, str], int] = {}
     token = _short_counts.set(counts)
     try:

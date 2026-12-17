@@ -199,3 +199,18 @@ def test_short_counts_scoped_bounded_and_isolated():
         first.put("end", 4)
     assert first.get("end") is None
     assert not first._counts
+
+
+def test_hook_reuses_worker_counts_and_releases_them_on_failure():
+    from headroom.tokenizers.base import hook_token_counts
+
+    cache = TokenCountCache()
+    with pytest.raises(RuntimeError), hook_token_counts():
+        cache.put("before", 1)
+        with hook_token_counts(reuse=True):
+            assert cache.get("before") == 1
+            cache.put("during", 2)
+        assert cache.get("during") == 2
+        raise RuntimeError
+    assert cache.get("before") is None
+    assert cache.get("during") is None
