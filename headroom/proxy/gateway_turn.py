@@ -812,6 +812,10 @@ class PendingTurnRegistry:
         # Turns booked on expiry, when no shared store holds their tombstone:
         # turn_id -> (expires_at, tombstone). Bounded like the turns.
         self._tombstones: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        # Shared turns whose owner could not yet confirm its claim (see
+        # retry_claim): outside the live-turn cap, so an eviction for room
+        # never discards a booking, and bounded like it.
+        self._awaiting_claim: OrderedDict[str, PendingTurn] = OrderedDict()
 
     def bury(self, turn_id: str, tombstone: dict[str, Any], ttl_seconds: float) -> None:
         with self._lock:
@@ -831,16 +835,24 @@ class PendingTurnRegistry:
             del self._tombstones[turn_id]
         return tombstone, True
 
-    def retry_claim(self, turn: PendingTurn, seconds: float) -> bool:
+    def retry_claim(self, turn: PendingTurn, seconds: float) -> None:
         """Keep ``turn`` for another expiry in ``seconds``: its owner could not
-        yet confirm that it, and not another replica, books it. ``False``, and
-        not kept, when the registry is full (the turn was evicted for room)."""
+        yet confirm that it, and not another replica, books it. Kept apart from
+        the live turns, at most ``max_entries`` of them; past that the oldest is
+        dropped with a WARNING (a missing row is safer than a double booking)."""
         with self._lock:
-            if len(self._turns) >= self.max_entries:
-                return False
             turn.deadline = self._clock() + seconds
-            self._turns[turn.turn_id] = turn
-        return True
+            self._awaiting_claim[turn.turn_id] = turn
+            self._awaiting_claim.move_to_end(turn.turn_id)
+            overflow = []
+            while len(self._awaiting_claim) > self.max_entries:
+                overflow.append(self._awaiting_claim.popitem(last=False)[0])
+        for turn_id in overflow:
+            logger.warning(
+                "gateway turn %s: too many turns awaiting a claim Redis could not "
+                "confirm; not booking it, as another replica may have",
+                turn_id,
+            )
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
@@ -865,17 +877,18 @@ class PendingTurnRegistry:
         now = self._clock()
         with self._lock:
             dropped = self._sweep_locked(now)
-            turn = self._turns.get(turn_id)
+            turn = self._turns.get(turn_id) or self._awaiting_claim.get(turn_id)
         self._notify(dropped)
         if turn is None and any(t.turn_id == turn_id for t in dropped):
             # Its expiry may have kept it to retry a claim (retry_claim).
             with self._lock:
-                turn = self._turns.get(turn_id)
+                turn = self._awaiting_claim.get(turn_id)
         return turn
 
     def pop(self, turn_id: str) -> PendingTurn | None:
         with self._lock:
-            return self._turns.pop(turn_id, None)
+            turn = self._turns.pop(turn_id, None)
+            return self._awaiting_claim.pop(turn_id, None) or turn
 
     def sweep(self, now: float | None = None) -> list[PendingTurn]:
         with self._lock:
@@ -888,7 +901,10 @@ class PendingTurnRegistry:
         for turn in expired:
             self._turns.pop(turn.turn_id, None)
         self._expired += len(expired)
-        return expired
+        due = [t for t in self._awaiting_claim.values() if t.deadline <= now and not t.in_flight]
+        for turn in due:
+            del self._awaiting_claim[turn.turn_id]
+        return expired + due
 
     def _notify(self, dropped: list[PendingTurn]) -> None:
         if not dropped or self._on_expire is None:
@@ -907,6 +923,7 @@ class PendingTurnRegistry:
         with self._lock:
             return {
                 "pending": len(self._turns),
+                "awaiting_claim": len(self._awaiting_claim),
                 "expired": self._expired,
                 "evicted": self._evicted,
                 "ttl_seconds": self.ttl_seconds,
@@ -1175,13 +1192,9 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
         if claimed is None:
             # Redis could not say whether another replica took the turn:
             # book it only once that is known, not on a guess.
-            if registry is not None and registry.retry_claim(turn, CLAIM_RETRY_SECONDS):
+            if registry is not None:
+                registry.retry_claim(turn, CLAIM_RETRY_SECONDS)
                 return
-            logger.warning(
-                "gateway turn %s: evicted while Redis could not confirm its claim; "
-                "not booking it, as another replica may have",
-                turn.turn_id,
-            )
         if not claimed:
             draft = None  # another replica took the relay and booked it
     turn.outcome_draft = None

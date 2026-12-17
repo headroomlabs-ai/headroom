@@ -1261,22 +1261,35 @@ def test_an_owners_relay_that_expires_its_turn_during_an_outage_can_retry(
     assert [o.output_tokens for o in outcomes] == [7]
 
 
-def test_a_deferred_claim_never_grows_the_registry_past_its_cap(replicas, monkeypatch):
+def test_a_deferred_claim_never_grows_the_registry_past_its_cap(replicas, outcome_spy, monkeypatch):
+    """Cap 1, Redis down: a second turn evicts the first, whose claim cannot
+    be confirmed. It waits outside the live-turn cap, and once Redis is back
+    the sweep books it, once, with no relay."""
     import redis
 
     a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    outcomes = outcome_spy(a)
     proxy = a.app.state.proxy
     registry = proxy.gateway_turns
+    shared = proxy.gateway_shared_turns
     monkeypatch.setattr(registry, "max_entries", 1)
 
     def unreachable(*args: Any, **kwargs: Any) -> Any:
         raise redis.ConnectionError("connection refused")
 
-    compress(a, _chat(big_tool_history(), "conv-cap-1"))
-    monkeypatch.setattr(proxy.gateway_shared_turns, "_take_script", unreachable)
-    compress(a, _chat(big_tool_history(), "conv-cap-2"))  # evicts the first
+    first = compress(a, _chat(big_tool_history(), "conv-cap-1")).json()["turn_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "_take_script", unreachable)
+        compress(a, _chat(big_tool_history(), "conv-cap-2"))  # evicts the first
+        a.portal.call(_yield_loop)
+    assert len(registry) == 1 and outcomes == []
+    shared._guard._skip_until = 0.0  # Redis is back
+    clock.advance(31)
+    a.portal.call(registry.sweep)
     a.portal.call(_yield_loop)
-    assert len(registry) == 1
+    assert len(outcomes) == 1 and len(registry) == 1
+    assert registry.get(first) is None
 
 
 def test_a_final_call_with_zero_input_adds_no_prompt_estimate(make_headroom_client, monkeypatch):
