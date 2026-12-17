@@ -1,0 +1,72 @@
+"""Answer ``headroom_retrieve`` from the request's own history.
+
+Clients resend the whole uncompressed conversation every turn, so the original
+behind a compression marker is usually already in the incoming request. Marker
+hashes are content hashes of that original: ``CompressionStore.store`` keys by
+SHA-256[:24] and the Rust log/search compressors by MD5[:24]. Hashing the
+request's text again finds the original without a stored copy, which is what
+zero-data-retention deployments need and what survives a restart, a store TTL
+expiry or a request landing on another replica.
+
+The index lives only as long as the object holding it (one request or turn),
+is built on first lookup, and holds references into the request it came from.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Iterator
+from typing import Any
+
+
+def _strings(node: Any) -> Iterator[str]:
+    """Every string leaf of a JSON-like request (messages, items, a body)."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _candidates(text: str) -> Iterator[str]:
+    """``text`` and the sections the content router compresses one by one."""
+    yield text
+    if "\n" not in text:
+        return
+    from headroom.transforms.mixed_content import split_into_sections
+
+    for section in split_into_sections(text):
+        if section.content != text:
+            yield section.content
+
+
+class HistoryIndex:
+    """Map a CCR hash to the original text found in a request's history."""
+
+    def __init__(self, history: Any) -> None:
+        self._history = history
+        self._index: dict[str, str] | None = None
+
+    @property
+    def searchable(self) -> bool:
+        """True when there is a request to search."""
+        return self._history is not None
+
+    def get(self, hash_key: str) -> str | None:
+        if self._history is None:
+            return None
+        if self._index is None:
+            self._index = {}
+            for text in _strings(self._history):
+                for candidate in _candidates(text):
+                    data = candidate.encode("utf-8")
+                    for digest in (
+                        hashlib.sha256(data).hexdigest()[:24],
+                        hashlib.md5(data).hexdigest()[:24],  # nosec B324 - Rust marker key
+                    ):
+                        self._index.setdefault(digest, candidate)
+        return self._index.get(hash_key.lower())

@@ -1,0 +1,185 @@
+"""headroom_retrieve answers from the request's own history before the store.
+
+Clients resend the uncompressed conversation every turn, so the original behind
+a marker is in the request even when no stored copy survives: a restart, a TTL
+expiry, another replica, or a deployment that retains nothing. Every test here
+empties the store between compression and retrieval.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fastapi")
+httpx = pytest.importorskip("httpx")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from headroom.cache.backends import InMemoryBackend  # noqa: E402
+from headroom.cache.compression_store import (  # noqa: E402
+    get_compression_store,
+    reset_compression_store,
+)
+from headroom.ccr.response_handler import CCRResponseHandler  # noqa: E402
+from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+
+LOGS = (
+    "\n".join(
+        f"2026-12-16T10:{i // 60:02d}:{i % 60:02d} INFO worker-{i % 7} processed job {i} "
+        f"in {(i * 37) % 900}ms status=ok"
+        for i in range(600)
+    )
+    + "\nERROR worker-3 failed job 9999: timeout"
+)
+MARKER = re.compile(r"(?:hash=|<<ccr:)([0-9a-f]{24})")
+
+
+@pytest.fixture(autouse=True)
+def _store():
+    reset_compression_store()
+    get_compression_store(backend=InMemoryBackend())
+    yield
+    reset_compression_store()
+
+
+def _anthropic_history(*, with_logs: bool = True) -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": "why did job 9999 fail?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": LOGS if with_logs else "(output removed)",
+                }
+            ],
+        },
+        {"role": "assistant", "content": "Looking."},
+        {"role": "user", "content": "show me the full log line for job 9999"},
+    ]
+
+
+def _anthropic_reply(content: list[dict[str, Any]], stop_reason: str) -> dict[str, Any]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-6",
+        "content": content,
+        "stop_reason": stop_reason,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+def test_proxy_serves_retrieval_from_history_after_the_store_is_emptied() -> None:
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        memory_enabled=False,
+        image_optimize=False,
+        ccr_inject_tool=True,
+        ccr_handle_responses=True,
+        ccr_context_tracking=False,
+    )
+    sent: list[dict[str, Any]] = []
+
+    def upstream(body: dict[str, Any]) -> httpx.Response:
+        # Nothing survives past compression: as after a restart, a TTL expiry
+        # or with the continuation served by another replica.
+        sent.append(body)
+        get_compression_store().clear()
+        if len(sent) == 1:
+            return httpx.Response(
+                200, json=_anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")
+            )
+        if len(sent) == 2:
+            hash_key = MARKER.search(json.dumps(body["messages"])).group(1)
+            call = {
+                "type": "tool_use",
+                "id": "toolu_r",
+                "name": "headroom_retrieve",
+                "input": {"hash": hash_key},
+            }
+            return httpx.Response(200, json=_anthropic_reply([call], "tool_use"))
+        return httpx.Response(
+            200, json=_anthropic_reply([{"type": "text", "text": "found it"}], "end_turn")
+        )
+
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+
+        async def _retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            return upstream(body)
+
+        async def _post(url, *, content=None, headers=None, timeout=None):  # noqa: ANN001
+            return upstream(json.loads(content))
+
+        proxy._retry_request = _retry  # type: ignore[assignment]
+        proxy.http_client.post = _post  # type: ignore[assignment]
+        headers = {"x-api-key": "k", "anthropic-version": "2023-06-01"}
+        base = {"model": "claude-sonnet-4-6", "max_tokens": 256}
+        turn1 = client.post(
+            "/v1/messages", json={**base, "messages": _anthropic_history()[:3]}, headers=headers
+        )
+        turn2 = client.post(
+            "/v1/messages", json={**base, "messages": _anthropic_history()}, headers=headers
+        )
+
+    assert turn1.status_code == 200 and turn2.status_code == 200, turn2.text
+    assert turn2.json()["content"][0]["text"] == "found it"
+    tool_result = sent[2]["messages"][-1]["content"][0]
+    assert tool_result["tool_use_id"] == "toolu_r"
+    assert json.loads(tool_result["content"])["original_content"] == LOGS
+
+
+def _retrieve(history: Any, hash_key: str) -> dict[str, Any]:
+    call = {"type": "tool_use", "id": "t", "name": "headroom_retrieve", "input": {"hash": hash_key}}
+    tool_result = CCRResponseHandler().serve_withheld_retrievals([call], history=history)[0]
+    return json.loads(tool_result["content"])
+
+
+def test_a_block_the_client_dropped_is_reported_as_no_longer_available() -> None:
+    hash_key = get_compression_store().store(LOGS, "elided")
+    get_compression_store().clear()
+
+    result = _retrieve(_anthropic_history(with_logs=False), hash_key)
+
+    assert "original_content" not in result
+    assert "no longer available" in result["history"]
+
+
+def test_the_store_still_answers_when_history_lacks_the_original() -> None:
+    hash_key = get_compression_store().store(LOGS, "elided")
+
+    result = _retrieve(_anthropic_history(with_logs=False), hash_key)
+
+    assert result["original_content"] == LOGS
+
+
+def test_a_marker_the_history_answers_counts_as_owned_without_the_store() -> None:
+    from headroom.ccr.history_index import HistoryIndex
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    ours = get_compression_store().store(LOGS, "elided")
+    get_compression_store().clear()
+    foreign = "f" * 24
+    injector = CCRToolInjector(provider="anthropic", inject_tool=False)
+    injector.scan_for_markers(
+        [{"role": "user", "content": f"<<ccr:{ours}>> and <<ccr:{foreign}>>"}]
+    )
+
+    kept = injector.verify_ownership(history=HistoryIndex(_anthropic_history()))
+
+    assert kept == [ours]

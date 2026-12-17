@@ -662,6 +662,9 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # The client's original /v1/compress body, held only for this turn:
+    # headroom_retrieve is answered from it before the CCR store.
+    history: Any = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -1235,6 +1238,7 @@ def make_response_runner(proxy: Any, turn: PendingTurn) -> Callable[..., Any]:
                         ctx.tools,
                         api_call_fn,
                         provider=turn.tool_call_provider,
+                        history=turn.history,
                     )
             except asyncio.CancelledError:
                 raise
@@ -1478,6 +1482,7 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    history: Any = None,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise."""
     registry = getattr(proxy, "gateway_turns", None)
@@ -1501,6 +1506,7 @@ def register_pending_turn(
         client=client,
         ccr_armed=ccr_armed,
         wire_shape=wire_shape,
+        history=history if ccr_armed else None,
     )
     registry.register(turn)
     return turn

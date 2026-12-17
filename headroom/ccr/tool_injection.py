@@ -18,6 +18,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from .history_index import HistoryIndex
+
 # Tool name constant - used for matching tool calls
 CCR_TOOL_NAME = "headroom_retrieve"
 
@@ -384,7 +386,9 @@ class CCRToolInjector:
                     found.append(hash_key)
         return found
 
-    def verify_ownership(self, store: _HashOwnershipStore | None = None) -> list[str]:
+    def verify_ownership(
+        self, store: _HashOwnershipStore | None = None, *, history: HistoryIndex | None = None
+    ) -> list[str]:
         """Drop any detected hash the compression store doesn't recognize.
 
         The bracket-marker shape (``[... hash=...]``) is not unique to
@@ -409,6 +413,8 @@ class CCRToolInjector:
                 ``get_compression_store()`` (request-scoped if set, else
                 the global singleton) — the same resolution every other
                 CCR call site uses.
+            history: Index over the client's original request. A hash its
+                text answers is redeemable too: retrieval falls back to it.
 
         Returns:
             The filtered ``detected_hashes`` list (also updates
@@ -434,7 +440,11 @@ class CCRToolInjector:
                 # for it this turn, the same failure mode as CCR being off.
                 return False
 
-        self._detected_hashes = [h for h in self._detected_hashes if _safe_exists(h)]
+        self._detected_hashes = [
+            h
+            for h in self._detected_hashes
+            if _safe_exists(h) or (history is not None and history.get(h) is not None)
+        ]
         return self._detected_hashes
 
     def inject_tool_definition(
