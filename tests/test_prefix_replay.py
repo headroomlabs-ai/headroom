@@ -400,3 +400,45 @@ def test_gemini_generate_content_resends_previous_turn_bytes(replay_env):
     first, second = sent
     assert first != _gemini(_turns()["turn_a"])["contents"]
     assert second[: len(first)] == first
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "lots"])
+def test_a_memo_size_that_is_not_a_finite_number_falls_back_to_the_default(monkeypatch, raw):
+    from headroom.cache.prefix_replay import DEFAULT_REPLAY_MEMO_MB, _memo_budget_bytes
+
+    monkeypatch.setenv("HEADROOM_REPLAY_MEMO_MB", raw)
+    assert _memo_budget_bytes() == DEFAULT_REPLAY_MEMO_MB * 1024 * 1024
+
+
+def test_replay_never_uses_kompress_whose_readiness_differs_per_replica(monkeypatch):
+    # A warming replica sends prose raw, a ready one would compress it: under
+    # replay the same text must come out the same on both.
+    from types import SimpleNamespace
+
+    from headroom.transforms.content_router import ContentRouter
+
+    class Ready:
+        def is_ready(self):
+            return True
+
+        def compress(self, text, **kwargs):
+            return SimpleNamespace(compressed="short", compressed_tokens=1)
+
+    router = ContentRouter()
+    router._get_kompress = lambda: Ready()
+    prose = "The deploy finished and every worker restarted cleanly. " * 40
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "track")
+    assert router._try_ml_compressor(prose, "")[0] == "short"
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    assert router._try_ml_compressor(prose, "")[0] == prose
+
+
+def test_native_protect_recent_is_the_window_each_turn_had_when_it_was_latest():
+    from headroom.proxy.gateway_native import VIEW_MARKER, view_recent, view_recent_at
+
+    # Three native messages spanning 2, 1 and 2 view messages.
+    body = {VIEW_MARKER: {"starts": [0, 2, 3, 5]}}
+    assert view_recent_at(body, 1, 5) == view_recent(body, 1) == 2
+    assert view_recent_at(body, 1, 3) == 1  # the turn that ended with native message 2
+    assert view_recent_at(body, 2, 3) == 3
+    assert view_recent_at({}, 2, 3) == 2  # not a native body: already view messages

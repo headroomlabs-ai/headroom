@@ -55,7 +55,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from ..cache.prefix_replay import recomputing_earlier_turn
+from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
     DEFAULT_EXCLUDE_TOOLS,
@@ -5905,7 +5905,12 @@ class ContentRouter(Transform):
         # thread on a 274MB download that races the compression timeout and
         # fails open. Until it is cached, route around the deep path.
         # skip_kompress (cold-start fast pass) takes the identical fallback.
-        _yield_governor = getattr(self, "_kompress_yield", None)
+        # Prefix replay recomputes earlier turns on whichever replica gets the
+        # request: Kompress's readiness and load shedding differ per replica,
+        # so a turn that went out raw on one could come back compressed on
+        # another. Replay takes the non-ML fallback below every time.
+        _replay = prefix_replay_enabled()
+        _yield_governor = None if _replay else getattr(self, "_kompress_yield", None)
         _yield_ticket = _yield_governor.admit() if _yield_governor is not None else 0
         if _yield_ticket is None:
             # Same unchanged-bytes passthrough as the ML budget above: the
@@ -5913,7 +5918,11 @@ class ContentRouter(Transform):
             # later turns and the prompt cache holds.
             return content, _estimate_tokens(content)
 
-        if self.config.enable_kompress and not getattr(self, "_runtime_skip_kompress", False):
+        if (
+            self.config.enable_kompress
+            and not _replay
+            and not getattr(self, "_runtime_skip_kompress", False)
+        ):
             compressor = self._get_kompress()
             if compressor:
                 if not compressor.is_ready():

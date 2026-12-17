@@ -32,6 +32,7 @@ between native and view indices.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 from dataclasses import dataclass
@@ -288,6 +289,19 @@ def view_recent(body: Any, native: int) -> int:
     if starts is None or native <= 0:
         return native
     return starts[-1] - starts[max(0, len(starts) - 1 - native)]
+
+
+def view_recent_at(body: Any, native: int, end: int) -> int:
+    """:func:`view_recent` for the request cut after view message *end*.
+
+    Prefix replay re-runs earlier turns on such cuts; each needs the window
+    the turn had when it was the latest.
+    """
+    starts = _starts(body)
+    if starts is None or native <= 0:
+        return native
+    last = bisect.bisect_right(starts, end) - 1
+    return end - starts[max(0, last - native)]
 
 
 def native_count(body: Any, view: int) -> int:

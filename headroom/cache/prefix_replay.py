@@ -81,13 +81,16 @@ def _memo_budget_bytes() -> int:
     if not raw:
         return DEFAULT_REPLAY_MEMO_MB * 1024 * 1024
     try:
-        mb = float(raw)
-    except ValueError:
+        budget = int(float(raw) * 1024 * 1024)
+    except (ValueError, OverflowError):  # not a number, nan, inf
         logger.warning(
-            "%s=%r is not a number; using %d MB", REPLAY_MEMO_MB_ENV, raw, DEFAULT_REPLAY_MEMO_MB
+            "%s=%r is not a finite memo size; using %d MB",
+            REPLAY_MEMO_MB_ENV,
+            raw,
+            DEFAULT_REPLAY_MEMO_MB,
         )
-        mb = DEFAULT_REPLAY_MEMO_MB
-    return max(0, int(mb * 1024 * 1024))
+        budget = DEFAULT_REPLAY_MEMO_MB * 1024 * 1024
+    return max(0, budget)
 
 
 def _dumps(value: Any) -> str:

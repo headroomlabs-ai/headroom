@@ -4631,8 +4631,10 @@ class OpenAIHandlerMixin:
                         "cross_turn_dedup_recoverable": _dedup_pointers_recoverable,
                         **proxy_pipeline_kwargs(self.config),
                     }
-                    result = await self._run_compression_in_executor(
-                        lambda: replay_apply(
+                    _replay_tenant = memo_tenant(tenant_key, headers)
+
+                    def _replay_turn():  # noqa: ANN202 - (TransformResult, int)
+                        res = replay_apply(
                             lambda msgs, frozen: self.openai_pipeline.apply(
                                 messages=msgs,
                                 model=model,
@@ -4643,19 +4645,22 @@ class OpenAIHandlerMixin:
                                 **_replay_kwargs,
                             ),
                             messages,
-                            tenant=memo_tenant(tenant_key, headers),
+                            tenant=_replay_tenant,
                             pipeline="openai",
                             model=model,
                             kwargs=_replay_kwargs,
                             # Hook input is per message; the memo key cannot see it.
                             use_memo=not (_hook_biases or _hook_protect),
-                        ),
-                        timeout=COMPRESSION_TIMEOUT_SECONDS,
+                        )
+                        # Counted here, off the event loop.
+                        return res, tokenizer.count_messages(res.messages)
+
+                    result, optimized_tokens = await self._run_compression_in_executor(
+                        _replay_turn, timeout=COMPRESSION_TIMEOUT_SECONDS
                     )
                     optimized_messages = result.messages
                     transforms_applied = result.transforms_applied
                     pipeline_timing = result.timing
-                    optimized_tokens = tokenizer.count_messages(optimized_messages)
                 elif is_token_mode(self.config.mode):
                     comp_cache = self._get_compression_cache(openai_session_id)
                     from headroom.cache.prefix_tracker import seed_restored_compression_cache
@@ -11786,7 +11791,13 @@ class OpenAIHandlerMixin:
         # below this comment changes behaviour.
         from headroom.proxy.compress_turn import CompressTurnError, begin_compress_turn
         from headroom.proxy.gateway_native import attach_view as attach_native_view
-        from headroom.proxy.gateway_native import native_count, view_count, view_recent, view_shape
+        from headroom.proxy.gateway_native import (
+            native_count,
+            view_count,
+            view_recent,
+            view_recent_at,
+            view_shape,
+        )
         from headroom.proxy.gateway_responses import build_view as build_responses_view
         from headroom.proxy.gateway_responses import is_responses_body
         from headroom.proxy.gateway_responses import mark_view as mark_responses_view
@@ -12332,15 +12343,30 @@ class OpenAIHandlerMixin:
                 # would go out raw where an earlier turn sent it compressed.
                 kwargs = {k: v for k, v in pipeline_kwargs.items() if k != "frozen_message_count"}
                 kwargs["prefix_replay_guaranteed"] = True
+                # A native body's protect_recent counts native messages: each
+                # earlier turn gets the view window it had when it was latest.
+                native_recent = (
+                    int(protect_recent) if native and protect_recent is not None else None
+                )
+
+                def apply(msgs, frozen):  # noqa: ANN001, ANN202
+                    call = dict(kwargs)
+                    if native_recent is not None:
+                        call["protect_recent"] = view_recent_at(body, native_recent, len(msgs))
+                    return pipeline.apply(
+                        messages=msgs, model=model, frozen_message_count=frozen, **call
+                    )
+
                 result = replay_apply(
-                    lambda msgs, frozen: pipeline.apply(
-                        messages=msgs, model=model, frozen_message_count=frozen, **kwargs
-                    ),
+                    apply,
                     messages,
                     tenant=_replay_tenant,
                     pipeline=f"compress:{mode}",
                     model=model,
                     kwargs=kwargs,
+                    # The window depends on native boundaries the memo key
+                    # (view messages only) cannot see.
+                    use_memo=native_recent is None,
                 )
                 final = result.messages
                 if _turn is not None:

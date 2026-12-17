@@ -133,8 +133,9 @@ class GeminiHandlerMixin:
         credential = {"x-goog-api-key": request.query_params.get("key", ""), **headers}
         breaks = self._model_turn_breaks(messages, contents)
         tenant = memo_tenant(resolve_tenant_key(request)[0], credential)
-        result = await self._run_compression_in_executor(
-            lambda: replay_apply(
+
+        def run():  # noqa: ANN202 - TransformResult
+            result = replay_apply(
                 lambda msgs, frozen: self.openai_pipeline.apply(
                     messages=msgs,
                     model=model,
@@ -148,12 +149,14 @@ class GeminiHandlerMixin:
                 model=model,
                 kwargs=kwargs,
                 breaks=breaks,
-            ),
-            timeout=COMPRESSION_TIMEOUT_SECONDS,
-        )
-        result.tokens_before = tokenizer.count_messages(messages)
-        result.tokens_after = tokenizer.count_messages(result.messages)
-        return result
+            )
+            # The live tail's counts cover only that tail: count the whole
+            # request here, still off the event loop.
+            result.tokens_before = tokenizer.count_messages(messages)
+            result.tokens_after = tokenizer.count_messages(result.messages)
+            return result
+
+        return await self._run_compression_in_executor(run, timeout=COMPRESSION_TIMEOUT_SECONDS)
 
     def _gemini_replay_forwarded_prefix(
         self,
