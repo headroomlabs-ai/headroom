@@ -74,18 +74,20 @@ class HistoryIndex:
             # Built in full before it is kept: a failure part-way must not
             # leave a partial index that later lookups trust.
             index: dict[str, str] = {}
+            md5_ok = True
             for text in _strings(self._history):
                 for candidate in _candidates(text):
                     try:
                         data = candidate.encode("utf-8")
                     except UnicodeEncodeError:  # lone surrogate: no producer hashed it
                         continue
-                    for digest in (
-                        hashlib.sha256(data).hexdigest()[:24],
-                        hashlib.md5(data, usedforsecurity=False).hexdigest()[
-                            :24
-                        ],  # Rust marker key
-                    ):
-                        index.setdefault(digest, candidate)
+                    index.setdefault(hashlib.sha256(data).hexdigest()[:24], candidate)
+                    if md5_ok:
+                        try:  # Rust marker key; a FIPS build refuses MD5
+                            md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()[:24]
+                        except ValueError:
+                            md5_ok = False  # SHA-256 markers still resolve
+                            continue
+                        index.setdefault(md5, candidate)
             self._index = index
         return self._index.get(hash_key.lower())

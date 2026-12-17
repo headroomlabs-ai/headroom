@@ -121,7 +121,9 @@ def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRT
     return CCRToolResult(
         tool_call_id=ccr_call.tool_call_id,
         content=json.dumps(
-            {"hash": ccr_call.hash_key, "original_content": original, "original_item_count": 1},
+            # No original_item_count: history holds the text, not the
+            # producer's item count (zero for prose, the array length for JSON).
+            {"hash": ccr_call.hash_key, "original_content": original},
             indent=2,
         ),
         success=True,

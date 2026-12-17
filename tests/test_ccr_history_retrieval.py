@@ -294,6 +294,28 @@ def test_a_fips_md5_refusal_reads_as_unavailable_history(
     assert _ownership_with_failing_history(HistoryIndex(["original tool output"])) == []
 
 
+def test_sha256_markers_resolve_when_md5_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    from headroom.ccr.history_index import HistoryIndex
+
+    def refuse_md5(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("[digital envelope routines] unsupported")
+
+    monkeypatch.setattr(hashlib, "md5", refuse_md5)
+    hash_key = hashlib.sha256(LOGS.encode()).hexdigest()[:24]
+
+    assert HistoryIndex(_anthropic_history()).get(hash_key) == LOGS
+
+
+def test_history_retrieval_reports_no_item_count() -> None:
+    hash_key = get_compression_store().store(LOGS, "elided")
+    get_compression_store().clear()
+
+    result = _retrieve(_anthropic_history(), hash_key)
+
+    assert result["original_content"] == LOGS
+    assert "original_item_count" not in result
+
+
 def test_a_raising_history_index_reads_as_unavailable_history() -> None:
     from headroom.ccr.history_index import HistoryIndex
 
