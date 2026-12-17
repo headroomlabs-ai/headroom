@@ -20,7 +20,11 @@ from typing import Any
 
 
 def _strings(node: Any) -> Iterator[str]:
-    """Every string leaf of a JSON-like request (messages, items, a body)."""
+    """Every string leaf of a JSON-like request (messages, items, a body).
+
+    A list of several text blocks (a tool result with many MCP text items)
+    also yields their join, which is what the content router compresses.
+    """
     stack = [node]
     while stack:
         current = stack.pop()
@@ -30,6 +34,12 @@ def _strings(node: Any) -> Iterator[str]:
             stack.extend(current.values())
         elif isinstance(current, list):
             stack.extend(current)
+            if len(current) > 1 and all(
+                isinstance(b, dict) and b.get("type") == "text" for b in current
+            ):
+                from headroom.transforms.content_router import _join_tool_result_text_blocks
+
+                yield _join_tool_result_text_blocks(current)
 
 
 def _candidates(text: str) -> Iterator[str]:
@@ -63,7 +73,10 @@ class HistoryIndex:
             self._index = {}
             for text in _strings(self._history):
                 for candidate in _candidates(text):
-                    data = candidate.encode("utf-8")
+                    try:
+                        data = candidate.encode("utf-8")
+                    except UnicodeEncodeError:  # lone surrogate: no producer hashed it
+                        continue
                     for digest in (
                         hashlib.sha256(data).hexdigest()[:24],
                         hashlib.md5(data).hexdigest()[:24],  # nosec B324 - Rust marker key

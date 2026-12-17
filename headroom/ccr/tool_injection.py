@@ -570,6 +570,7 @@ class CCRToolInjector:
         tools: list[dict[str, Any]] | None = None,
         *,
         session_has_done_ccr: bool = False,
+        history: HistoryIndex | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, bool]:
         """Process a request, scanning for markers and injecting as needed.
 
@@ -589,6 +590,8 @@ class CCRToolInjector:
             tools: Request tools (may be None).
             session_has_done_ccr: PR-B7 sticky-on flag — when True,
                 register the tool regardless of this turn's marker scan.
+            history: Index over the client's original request; see
+                :meth:`verify_ownership`.
 
         Returns:
             Tuple of (updated_messages, updated_tools, tool_was_injected).
@@ -598,7 +601,7 @@ class CCRToolInjector:
         # Shape-only scanning also matches markers from other context tools;
         # drop hashes this proxy never actually stored before they can
         # drive tool injection (issue #2836).
-        self.verify_ownership()
+        self.verify_ownership(history=history)
 
         if not (self.has_compressed_content or session_has_done_ccr):
             return messages, tools, False

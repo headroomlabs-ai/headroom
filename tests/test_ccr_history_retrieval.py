@@ -8,6 +8,7 @@ empties the store between compression and retrieval.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -183,3 +184,17 @@ def test_a_marker_the_history_answers_counts_as_owned_without_the_store() -> Non
     kept = injector.verify_ownership(history=HistoryIndex(_anthropic_history()))
 
     assert kept == [ours]
+
+
+def test_history_finds_joined_text_blocks_and_skips_lone_surrogates() -> None:
+    from headroom.ccr.history_index import HistoryIndex
+
+    halves = [{"type": "text", "text": LOGS[:5000]}, {"type": "text", "text": LOGS[5000:]}]
+    joined = LOGS[:5000] + "\n" + LOGS[5000:]
+    hash_key = hashlib.sha256(joined.encode()).hexdigest()[:24]
+    history = [
+        {"role": "user", "content": [{"type": "tool_result", "content": "bad \ud800 tail"}]},
+        {"role": "user", "content": [{"type": "tool_result", "content": halves}]},
+    ]
+
+    assert HistoryIndex(history).get(hash_key) == joined
