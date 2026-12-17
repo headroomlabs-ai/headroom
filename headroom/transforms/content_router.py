@@ -7565,8 +7565,14 @@ class ContentRouter(Transform):
                 tool_name = tool_name_map.get(tool_call_id, "")
                 bias = self._get_tool_bias(tool_name) if tool_name else 1.0
 
-                lited = self._lite_tool_output(
-                    content, tool_call_id, tool_name, tool_call_id in excluded_tool_ids
+                # A frozen slot let through for the net-cost gate stays
+                # byte-exact here: lite edits are not priced by that gate.
+                lited = (
+                    None
+                    if i in frozen_unlock_slots
+                    else self._lite_tool_output(
+                        content, tool_call_id, tool_name, tool_call_id in excluded_tool_ids
+                    )
                 )
                 if lited is not None:
                     content = lited

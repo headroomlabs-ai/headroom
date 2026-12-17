@@ -39,8 +39,10 @@ rules:
       - in: |
           Downloading numpy-2.0.0.whl (18.3 MB)
              ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 18.3/18.3 MB 40.1 MB/s eta 0:00:00
+          Successfully installed numpy-2.0.0
         out: |
           Downloading numpy-2.0.0.whl (18.3 MB)
+          Successfully installed numpy-2.0.0
   - id: pip.new-release-notice
     drop: '^\[notice\] (A new release of pip is available|To update, run: )'
     examples:

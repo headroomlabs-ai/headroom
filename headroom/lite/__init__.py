@@ -135,6 +135,14 @@ def _parse_rule(raw: dict[str, Any], domain: str, source: str) -> Rule:
     if kind == "rewrite" and "to" not in raw:
         raise ConfigurationError(f"Kompress-lite rule {rule_id!r} in {source} needs `to`.")
     pattern = _compile(source, rule_id, str(raw[kind]))
+    if kind == "rewrite":
+        try:
+            pattern.sub(str(raw["to"]), "")  # re checks the template's group references here
+        except re.error as exc:
+            raise ConfigurationError(
+                f"Kompress-lite rule {rule_id!r} in {source} has a bad `to`: {exc}. "
+                "Fix it and run `headroom lite check`.",
+            ) from exc
     examples = tuple(
         (str(ex.get("in", "")), str(ex.get("out", ""))) for ex in raw.get("examples") or []
     )
@@ -314,7 +322,12 @@ def compress(text: str, rules: RuleSet | None = None) -> str:
 
 
 def check(rules: RuleSet) -> list[str]:
-    """Run every rule's examples alone and through the whole set; returns problems found."""
+    """Check every rule's examples; returns the problems found.
+
+    An example's ``out`` is what its rule alone makes of ``in``. Through the whole
+    set, ``in`` must also be in its file's scope and still be changed, so an
+    example the proxy would never touch fails here.
+    """
     problems = []
     for f in rules.files:
         for rule in f.rules:
@@ -329,4 +342,10 @@ def check(rules: RuleSet) -> list[str]:
                     problems.append(f"{rule.id} example {n}: want {want!r}, got {got!r}")
                 if compress(got, solo) != got:
                     problems.append(f"{rule.id} example {n}: not idempotent")
+                if not f.applies_to(src):
+                    problems.append(f"{rule.id} example {n}: `in` is outside the file's scope")
+                elif compress(src, rules) == src:
+                    problems.append(
+                        f"{rule.id} example {n}: the whole rule set leaves it unchanged"
+                    )
     return problems

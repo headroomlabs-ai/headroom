@@ -33,8 +33,8 @@ PYTEST_RUN = (
 @pytest.mark.parametrize("rule_file,rule", RULES, ids=[r.id for _, r in RULES])
 def test_rule_examples(rule_file: lite.RuleFile, rule: lite.Rule) -> None:
     """Adding a rule with an example adds a test: each example must give exactly its `out`."""
-    one = lite.RuleSet(files=(lite.RuleFile(rule_file.domain, rule_file.source, (), (rule,)),))
-    assert lite.check(one) == []
+    problems = lite.check(ALL)
+    assert [p for p in problems if p.startswith(f"{rule.id} ")] == []
 
 
 def test_failures_and_counts_survive() -> None:
@@ -63,6 +63,9 @@ def test_error_lines_are_never_dropped(tmp_path: Path) -> None:
         "Compiling report\nChecking database schema ... MISMATCH on users.email\n"
         "Adding user bob to admins\nVerifying backups: 3 missing\n",
         "Downloading dataset part 3\nObtaining lock on /var/db\n",
+        # `npm pack --dry-run` lists what would be published as notices.
+        "npm notice Tarball Contents\nnpm notice 20B index.js\nnpm notice 1.2kB package.json\n"
+        "demo-1.0.0.tgz\n",
     ],
 )
 def test_lookalike_output_is_left_alone(text: str) -> None:
@@ -120,9 +123,14 @@ def test_operator_rule_file_changes_the_version(tmp_path: Path) -> None:
     assert lite.check(with_ours) == []
 
 
-def test_bad_rule_file_names_the_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "rule",
+    ["drop: '('", "rewrite: '(foo)'\n    to: '\\2'"],
+    ids=["bad-regex", "bad-group-reference"],
+)
+def test_bad_rule_file_fails_at_load_and_names_the_file(tmp_path: Path, rule: str) -> None:
     bad = tmp_path / "bad.yaml"
-    bad.write_text("rules:\n  - id: bad.regex\n    drop: '('\n")
+    bad.write_text(f"rules:\n  - id: bad.rule\n    {rule}\n")
     with pytest.raises(ConfigurationError, match="bad.yaml"):
         lite.load([str(bad)])
 
@@ -244,3 +252,20 @@ def test_router_leaves_file_reads_alone(
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     out = _tool_output(router.apply(messages, Tokenizer(EstimatingTokenCounter())).messages)
     assert "platform linux" in out
+
+
+def test_router_leaves_frozen_slots_alone_under_net_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The net-cost gate prices only its own edits; a cached tool result stays byte-exact."""
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+    messages = _openai_turn(PYTEST_RUN) + [
+        {"role": "assistant", "content": "x " * 4000},
+        {"role": "user", "content": "go on"},
+    ]
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    result = router.apply(messages, Tokenizer(EstimatingTokenCounter()), frozen_message_count=4)
+    assert _tool_output(result.messages) == PYTEST_RUN

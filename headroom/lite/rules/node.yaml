@@ -17,7 +17,8 @@ rules:
           [2 npm deprecation warnings]
           added 312 packages in 9s
   - id: npm.notice
-    drop: '^npm (notice|NOTICE)( |$)'
+    # Only the upgrade nag: `npm pack`/`npm publish` print the tarball inventory as notices too.
+    drop: '^npm (notice|NOTICE) (New (major|minor|patch) version of npm available!|Changelog: |To update run: |Run `?npm install -g npm@\S+`? to update!)'
     examples:
       - in: |
           added 1 package in 1s
