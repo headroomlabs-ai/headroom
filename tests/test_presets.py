@@ -36,11 +36,12 @@ def test_explicit_environment_wins(name):
     assert sources["HEADROOM_DISABLE_KOMPRESS"] == "environment"
 
 
-def test_gateway_stateless_keeps_shared_redis_for_ccr():
-    # A session store makes CCR use the same Redis; the preset must not pin memory.
-    env = {presets.PRESET_ENV: "gateway-stateless", "HEADROOM_COMPRESS_SESSION_STORE": "redis://r"}
+def test_gateway_stateless_keeps_ccr_in_memory():
+    # no_content refuses a shared store, so the preset pins CCR to memory.
+    env = {presets.PRESET_ENV: "gateway-stateless"}
     presets.apply_preset(env)
-    assert "HEADROOM_CCR_BACKEND" not in env
+    assert env["HEADROOM_CCR_BACKEND"] == "memory"
+    assert env["HEADROOM_STATE"] == "no_content"
 
 
 @pytest.mark.parametrize(

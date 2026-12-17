@@ -25,9 +25,10 @@ _SET_BY_PRESET_ENV = "_HEADROOM_PRESET_SET"
 # descriptions loads its own model and does not read this variable.
 _NO_IN_REQUEST_KOMPRESS = {"HEADROOM_DISABLE_KOMPRESS": "1"}
 _STATELESS = {
-    # Stateless also keeps CCR in memory unless HEADROOM_COMPRESS_SESSION_STORE
-    # names a shared Redis, which replicas then use for CCR too.
+    # No shared store: HEADROOM_STATE=no_content refuses one. A gateway that
+    # runs a shared Redis uses the provider preset instead.
     "HEADROOM_STATELESS": "1",
+    "HEADROOM_CCR_BACKEND": "memory",
     "ROUTEMEGOOD_PERSIST": "0",
     # Read by builds that know HEADROOM_STATE; ignored by older ones.
     "HEADROOM_STATE": "no_content",
@@ -40,7 +41,6 @@ PRESETS: dict[str, dict[str, str]] = {
     "provider-zdr": {
         **_NO_IN_REQUEST_KOMPRESS,
         **_STATELESS,
-        "HEADROOM_CCR_BACKEND": "memory",
         "HEADROOM_TELEMETRY": "off",
         "HEADROOM_BEACON": "off",
         # The Kiro extension treats an empty value as "do not record".
