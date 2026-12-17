@@ -13,6 +13,7 @@ can't handle the LLM's tool calls.
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import json
 import logging
@@ -266,6 +267,11 @@ class CCRResponseHandler:
             Tuple of (ccr_tool_calls, other_tool_calls)
         """
         return parse_ccr_tool_calls(response, provider)
+
+    def _execute_all(
+        self, ccr_calls: list[CCRToolCall], history: HistoryIndex | None
+    ) -> list[CCRToolResult]:
+        return [self._execute_retrieval(call, history) for call in ccr_calls]
 
     def _execute_retrieval(
         self, ccr_call: CCRToolCall, history: HistoryIndex | None = None
@@ -630,7 +636,9 @@ class CCRResponseHandler:
             logger.info(f"CCR: Handling {len(ccr_calls)} retrieval(s) in round {rounds}")
 
             # Execute all CCR retrievals
-            results = [self._execute_retrieval(call, history_index) for call in ccr_calls]
+            # Off the event loop: a store miss hashes the request's history,
+            # which must not stall other requests.
+            results = await asyncio.to_thread(self._execute_all, ccr_calls, history_index)
 
             # Log retrieval stats
             total_items = sum(r.items_retrieved for r in results)

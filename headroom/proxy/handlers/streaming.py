@@ -667,8 +667,9 @@ class StreamingMixin:
                 )
             ccr_handler = getattr(self, "ccr_response_handler", None)
             if retrieval_calls and ccr_handler is not None:
-                retrieval_results = ccr_handler.serve_withheld_retrievals(
-                    retrieval_calls, history=history
+                # Off the event loop: a store miss hashes the request's history.
+                retrieval_results = await asyncio.to_thread(
+                    ccr_handler.serve_withheld_retrievals, retrieval_calls, history=history
                 )
                 tool_results = [*tool_results, *retrieval_results]
                 logger.info(

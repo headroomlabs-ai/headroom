@@ -349,3 +349,114 @@ def test_text_shaped_tool_arguments_do_not_stop_history_retrieval() -> None:
     get_compression_store().clear()
 
     assert _retrieve(history, hash_key)["original_content"] == LOGS
+
+
+def _router_sections(text: str, *, compress_tagged_content: bool) -> list[str]:
+    """The sections ``ContentRouter._compress_mixed`` sends to a compressor."""
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    router = ContentRouter(ContentRouterConfig(compress_tagged_content=compress_tagged_content))
+    seen: list[str] = []
+
+    def record(content: str, *args: Any, **kwargs: Any) -> tuple[str, int, list[str], bool]:
+        seen.append(content)
+        digest = hashlib.sha256(content.encode()).hexdigest()[:24]
+        return f"[compressed. Retrieve more: hash={digest}]", 5, [], True
+
+    router._apply_strategy_to_content = record  # type: ignore[method-assign]
+    router._compress_mixed(text, context="")
+    return seen
+
+
+@pytest.mark.parametrize("compress_tagged_content", [False, True])
+def test_a_section_after_a_multiline_protected_tag_resolves_from_history(
+    compress_tagged_content: bool,
+) -> None:
+    """A multiline reminder tag right before prose, then a fenced block.
+
+    The router splits the text after replacing the tag block with a
+    placeholder, so the prose section it hashes differs from any section of
+    the raw text. History must select sections the same way.
+    """
+    from headroom.ccr.history_index import HistoryIndex
+
+    prose = "\n".join(
+        f"Step {i}: the deploy script copied the bundle and restarted worker {i % 4}."
+        for i in range(60)
+    )
+    text = (
+        "<system-reminder>\nKeep the tests green.\nNever push to main.\n</system-reminder>\n"
+        + prose
+        + "\n\n```python\nprint('hi')\n```\n"
+    )
+    sections = _router_sections(text, compress_tagged_content=compress_tagged_content)
+    assert sections, "the router compressed no section"
+    index = HistoryIndex([{"role": "user", "content": text}])
+    for section in sections:
+        digest = hashlib.sha256(section.encode()).hexdigest()[:24]
+        assert index.get(digest) == section
+
+
+def test_smartcrusher_row_markers_resolve_from_history() -> None:
+    """A row-drop marker hashes the dropped array as Rust serde_json writes it.
+
+    The client sent it indented, with \\u escapes and a non-ASCII character;
+    the original is the compact form SmartCrusher would have stored.
+    """
+    from headroom.ccr.history_index import HistoryIndex
+    from headroom.transforms.content_router import ContentRouter
+
+    msg = "request completed — status ok, no warnings raised by the handler \\u00e9t\\u00e9"
+    text = "[\n" + ",\n".join(f'  {{"id": {i}, "msg": "{msg}"}}' for i in range(200)) + "\n]"
+    compressed = ContentRouter().compress(text).compressed
+    marker = re.search(r"<<ccr:([0-9a-f]{12}) \d+_rows_offloaded>>", compressed)
+    assert marker, compressed[:200]
+
+    original = HistoryIndex([{"role": "tool", "content": text}]).get(marker.group(1))
+
+    assert original == json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+
+
+def test_row_hash_keeps_numbers_and_key_order_as_written() -> None:
+    from headroom.ccr.history_index import HistoryIndex
+
+    canonical = '[{"b":1.50,"a":1e3,"c":[true,null]}]'
+    pretty = '[ {"b": 1.50, "a": 1e3, "c": [true, null]} ]'
+    digest = hashlib.sha256(canonical.encode()).hexdigest()[:12]
+    assert HistoryIndex({"content": pretty}).get(digest) == canonical
+
+
+def test_history_lookup_runs_off_the_event_loop() -> None:
+    """A store miss hashes the whole history; other requests must keep running."""
+    import asyncio
+    import threading
+
+    handler = CCRResponseHandler()
+    threads: list[str] = []
+    real = handler._execute_retrieval
+
+    def spy(call: Any, history: Any = None) -> Any:
+        threads.append(threading.current_thread().name)
+        return real(call, history)
+
+    handler._execute_retrieval = spy  # type: ignore[method-assign]
+    response = _anthropic_reply(
+        [
+            {
+                "type": "tool_use",
+                "id": "r1",
+                "name": "headroom_retrieve",
+                "input": {"hash": "0" * 24},
+            }
+        ],
+        "tool_use",
+    )
+
+    async def done(messages: Any, tools: Any) -> dict[str, Any]:
+        return _anthropic_reply([{"type": "text", "text": "ok"}], "end_turn")
+
+    async def run() -> None:
+        await handler.handle_response(response, [], None, done, "anthropic", history=[])
+
+    asyncio.run(run())
+    assert threads and threads[0] != threading.main_thread().name
