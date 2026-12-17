@@ -45,7 +45,6 @@ import os
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import ConfigurationError
 from .redis_client import Guard, connect, key_prefix
 
 if TYPE_CHECKING:
@@ -276,13 +275,6 @@ def open_shared_sessions() -> SharedSessions | None:
     url = os.environ.get(STORE_ENV, "").strip()
     if not url:
         return None
-    from headroom.paths import retains_content
-
-    if not retains_content():
-        raise ConfigurationError(
-            f"{STORE_ENV} keeps session transcripts in Redis, which "
-            "HEADROOM_STATE=none forbids; unset one of them."
-        )
     client = connect(url, setting=STORE_ENV)
     ccr = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
     if ccr not in ("", "redis"):

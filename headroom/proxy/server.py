@@ -987,13 +987,14 @@ def _is_refused_browser_request(request: Request) -> bool:
     return fetch_site == "cross-site" and fetch_mode != "navigate"
 
 
-def _apply_state_none(config: ProxyConfig) -> None:
-    """``HEADROOM_STATE=none``: keep no customer content beyond one request.
+def _check_state_none(config: ProxyConfig) -> None:
+    """Refuse settings that keep request content, under ``HEADROOM_STATE=none``.
 
-    Turns off what would keep it (disk writes, the semantic cache) and refuses
-    settings that exist only to keep it. The per-session tracker, compression
-    caches and router result cache consult ``paths.retains_content()`` directly.
+    The one check: ``run_server`` calls it before uvicorn forks workers (a
+    worker that raises is respawned forever) and ``_apply_state_none`` calls it
+    for embedders that build the app directly.
     """
+    from headroom.cache.shared_sessions import STORE_ENV
     from headroom.proxy.helpers import codex_wire_debug_enabled
     from headroom.proxy.probe_recorder import RECORD_DIR_ENV
 
@@ -1003,6 +1004,11 @@ def _apply_state_none(config: ProxyConfig) -> None:
         "--codex-wire-debug / HEADROOM_CODEX_WIRE_DEBUG": codex_wire_debug_enabled(),
         RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
         f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
+        f"{STORE_ENV} (session transcripts in Redis)": bool(os.environ.get(STORE_ENV, "").strip()),
+        "HEADROOM_BACKGROUND_COMPRESSION": os.environ.get("HEADROOM_BACKGROUND_COMPRESSION", "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on"),
     }
     for setting, enabled in keepers.items():
         if enabled:
@@ -1010,6 +1016,16 @@ def _apply_state_none(config: ProxyConfig) -> None:
                 f"{setting} keeps request content outside the request, which "
                 "HEADROOM_STATE=none forbids; unset one of them."
             )
+
+
+def _apply_state_none(config: ProxyConfig) -> None:
+    """``HEADROOM_STATE=none``: keep no customer content beyond one request.
+
+    Turns off what would keep it (disk writes, the semantic cache) and refuses
+    settings that exist only to keep it. The per-session tracker, compression
+    caches and router result cache consult ``paths.retains_content()`` directly.
+    """
+    _check_state_none(config)
     config.stateless = True
     config.cache_enabled = False
     logger.info(
@@ -1589,11 +1605,6 @@ class HeadroomProxy(
         self._background_compression_enabled: bool = os.environ.get(
             "HEADROOM_BACKGROUND_COMPRESSION", ""
         ).strip().lower() in ("1", "true", "yes", "on")
-        if self._background_compression_enabled and not _hr_paths.retains_content():
-            raise ConfigurationError(
-                "HEADROOM_BACKGROUND_COMPRESSION stores results for the next turn, "
-                "which HEADROOM_STATE=none forbids; unset one of them."
-            )
         try:
             self._background_compression_min_tokens: int = int(
                 os.environ.get("HEADROOM_BACKGROUND_COMPRESSION_MIN_TOKENS", "50000")
@@ -7444,6 +7455,16 @@ def run_server(
     _bind = evaluate_bind_policy(config.host, config.proxy_token)
     if _bind.refused:
         print(f"ERROR: {_bind.message()}", file=sys.stderr)
+        sys.exit(2)
+    # Same for HEADROOM_STATE=none: uvicorn respawns a worker that fails in
+    # create_app, so a bad combination must stop the parent instead.
+    from headroom import paths as _hr_paths
+
+    try:
+        if _hr_paths.state_level() == "none":
+            _check_state_none(config)
+    except ConfigurationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     if workers < 1:
         raise ValueError("workers must be >= 1")

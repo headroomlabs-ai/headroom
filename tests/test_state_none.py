@@ -208,3 +208,19 @@ def test_unknown_state_level_is_rejected(monkeypatch, value):
     with pytest.raises(ConfigurationError, match="full, none"):
         create_app(_config())
     assert paths.retains_content() is False  # a typo fails closed
+
+
+def test_run_server_refuses_state_none_conflict_before_forking_workers(monkeypatch, capsys):
+    from headroom.proxy import server
+
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    monkeypatch.setenv("HEADROOM_CODEX_WIRE_DEBUG", "1")
+    forked = []
+    monkeypatch.setattr(server, "_run_uvicorn", lambda *a, **k: forked.append(a))
+
+    with pytest.raises(SystemExit) as exit_info:
+        server.run_server(_config(), workers=2)
+
+    assert exit_info.value.code == 2
+    assert forked == []
+    assert "HEADROOM_CODEX_WIRE_DEBUG" in capsys.readouterr().err
