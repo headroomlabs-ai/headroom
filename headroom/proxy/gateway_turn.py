@@ -735,7 +735,7 @@ class PendingTurn:
     usage: NormalizedUsage | None = None
     # Every counter summed across rounds: the turn's bill.
     billed: NormalizedUsage | None = None
-    # Each provider call's usage, in order. Booked one call at a time, so a
+    # Each billed provider call's usage, in order. Booked one call at a time, so a
     # long-context tier follows each call's own prompt, never their sum.
     call_usages: list[NormalizedUsage] = field(default_factory=list)
     # A second response-half call while one is being driven would race the
@@ -831,12 +831,16 @@ class PendingTurnRegistry:
             del self._tombstones[turn_id]
         return tombstone, True
 
-    def retry_claim(self, turn: PendingTurn, seconds: float) -> None:
+    def retry_claim(self, turn: PendingTurn, seconds: float) -> bool:
         """Keep ``turn`` for another expiry in ``seconds``: its owner could not
-        yet confirm that it, and not another replica, books it."""
-        turn.deadline = self._clock() + seconds
+        yet confirm that it, and not another replica, books it. ``False``, and
+        not kept, when the registry is full (the turn was evicted for room)."""
         with self._lock:
+            if len(self._turns) >= self.max_entries:
+                return False
+            turn.deadline = self._clock() + seconds
             self._turns[turn.turn_id] = turn
+        return True
 
     def register(self, turn: PendingTurn) -> None:
         now = self._clock()
@@ -863,6 +867,10 @@ class PendingTurnRegistry:
             dropped = self._sweep_locked(now)
             turn = self._turns.get(turn_id)
         self._notify(dropped)
+        if turn is None and any(t.turn_id == turn_id for t in dropped):
+            # Its expiry may have kept it to retry a claim (retry_claim).
+            with self._lock:
+                turn = self._turns.get(turn_id)
         return turn
 
     def pop(self, turn_id: str) -> PendingTurn | None:
@@ -1061,25 +1069,30 @@ def _usage_correction(
 def turn_bookings(
     turn: PendingTurn, draft: RequestOutcome, *, status: int, latency_ms: float | None
 ) -> list[RequestOutcome]:
-    """What booking ``turn`` records: its outcome, carrying the last provider
-    call's usage and the turn's status, then one usage correction per earlier
-    call. The turn counts once as a request and a saving, and each call is
-    priced at its own prompt, as the provider billed it."""
+    """What booking ``turn`` records: its outcome, then one usage correction
+    per further billed call. The turn counts once as a request and a saving,
+    and each call is priced at its own prompt, as the provider billed it.
+
+    The outcome carries the first call's usage, the call whose prompt
+    Headroom compressed and estimated, so the estimate stands in only for
+    that call's missing input and never for a later call's. A turn whose
+    final call failed books every billed call as a correction, because the
+    failed outcome itself books no spend."""
     calls = turn.call_usages
-    outcome = complete_outcome(
-        draft, calls[-1] if calls else None, status=status, latency_ms=latency_ms
-    )
+    head = calls[0] if calls and status < 400 else None
+    outcome = complete_outcome(draft, head, status=status, latency_ms=latency_ms)
+    further = calls[1:] if head is not None else calls
     of = {
         "provider": draft.provider,
         "model": draft.model,
         "client": draft.client,
         "project": draft.project,
     }
-    earlier = [
+    later = [
         _usage_correction(f"{draft.request_id}:call{n}", usage, of, status=200, latency_ms=None)
-        for n, usage in enumerate(calls[:-1])
+        for n, usage in enumerate(further, start=len(calls) - len(further))
     ]
-    return [outcome, *earlier]
+    return [outcome, *later]
 
 
 async def book_late_relay(
@@ -1159,11 +1172,16 @@ def on_turn_expired(proxy: Any, turn: PendingTurn) -> None:
     draft = turn.outcome_draft
     if draft is not None:
         claimed = claim_shared_turn(proxy, turn)
-        if claimed is None and registry is not None:
+        if claimed is None:
             # Redis could not say whether another replica took the turn:
             # book it only once that is known, not on a guess.
-            registry.retry_claim(turn, CLAIM_RETRY_SECONDS)
-            return
+            if registry is not None and registry.retry_claim(turn, CLAIM_RETRY_SECONDS):
+                return
+            logger.warning(
+                "gateway turn %s: evicted while Redis could not confirm its claim; "
+                "not booking it, as another replica may have",
+                turn.turn_id,
+            )
         if not claimed:
             draft = None  # another replica took the relay and booked it
     turn.outcome_draft = None
@@ -2573,7 +2591,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
         if usage is not None:
             turn.usage = usage if turn.usage is None else turn.usage.merged_with(usage)
             turn.billed = usage if turn.billed is None else turn.billed.summed_with(usage)
-            turn.call_usages.append(usage)
+            if status < 400:  # a failed call is not billed
+                turn.call_usages.append(usage)
 
         step: Step | None = None
         if turn.hooks_armed and turn.ctx is not None:

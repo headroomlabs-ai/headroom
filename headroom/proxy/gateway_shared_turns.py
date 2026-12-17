@@ -30,6 +30,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import uuid
 from typing import Any
 
 from headroom.cache.redis_client import Guard, key_prefix
@@ -48,14 +49,23 @@ TOMBSTONE_SECONDS = 3600.0
 UNAVAILABLE = object()
 #: Returned by :meth:`SharedTurns.take` when another replica took the record.
 TAKEN = object()
-_TAKEN_VALUE = "__taken__"
+#: Returned by :meth:`SharedTurns.take` when this replica already took it (a
+#: take whose reply was lost): the claim is this replica's.
+MINE = object()
+# A taken marker is this prefix plus the claimant's id, so a claimant whose
+# take committed but whose reply was lost recognises its own claim.
+_TAKEN_PREFIX = "__taken__"
 # GET, and when there was a record, replace it with the taken marker for the
 # record's remaining life plus ARGV[2] ms: atomic, so two replicas can never
 # both read the record, and the marker outlives the record's own window.
 # Delete the record unless another replica's taken marker is there; returns 0
 # when it is (the claim is kept), 1 otherwise.
 _DISCARD = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
+local v = redis.call('GET', KEYS[1])
+if v and string.sub(v, 1, string.len(ARGV[2])) == ARGV[2] then
+  if v == ARGV[1] then return 1 end
+  return 0
+end
 redis.call('DEL', KEYS[1])
 return 1
 """
@@ -78,7 +88,7 @@ return {1, v}
 """
 _TAKE = """
 local v = redis.call('GET', KEYS[1])
-if v and v ~= ARGV[1] then
+if v and string.sub(v, 1, string.len(ARGV[3])) ~= ARGV[3] then
   local left = redis.call('PTTL', KEYS[1])
   if left < 0 then left = 0 end
   redis.call('SET', KEYS[1], ARGV[1], 'PX', left + tonumber(ARGV[2]))
@@ -115,6 +125,8 @@ class SharedTurns:
 
     def __init__(self, client: Any) -> None:
         self._client = client
+        # This replica's taken marker (see _TAKEN_PREFIX).
+        self._marker = f"{_TAKEN_PREFIX}:{uuid.uuid4().hex}"
         self._guard = Guard("gateway turns", "gateway_turn")
         self._prefix = f"{key_prefix()}:turn:"
         self._take_script = client.register_script(_TAKE)
@@ -127,27 +139,30 @@ class SharedTurns:
 
     def take(self, turn_id: str) -> Any:
         """The record, replaced by a taken marker; :data:`TAKEN` when another
-        replica took it; ``None`` when absent (never stored, or expired);
+        replica took it; :data:`MINE` when this one did (an earlier take whose
+        reply was lost); ``None`` when absent (never stored, or expired);
         :data:`UNAVAILABLE` on a Redis error. An unreadable record is reported
         absent."""
         key = self._prefix + turn_id
         marker_ms = int(TOMBSTONE_SECONDS * 1000)
         raw = self._guard.call(
             "read",
-            lambda: self._take_script(keys=[key], args=[_TAKEN_VALUE, marker_ms]),
+            lambda: self._take_script(keys=[key], args=[self._marker, marker_ms, _TAKEN_PREFIX]),
             UNAVAILABLE,
         )
-        if raw is not None and raw is not UNAVAILABLE and _text(raw) == _TAKEN_VALUE:
-            return TAKEN
+        if raw is not None and raw is not UNAVAILABLE and _text(raw).startswith(_TAKEN_PREFIX):
+            return MINE if _text(raw) == self._marker else TAKEN
         return self._decode(key, raw)
 
     def discard(self, turn_id: str) -> Any:
-        """Delete the record, atomically keeping another replica's claim:
-        :data:`TAKEN` when one is there, ``True`` when deleted (or absent),
-        ``False`` when Redis failed."""
+        """Delete the record, atomically keeping any claim: :data:`TAKEN` when
+        another replica's is there, ``True`` when deleted (or absent, or this
+        replica's own claim is there), ``False`` when Redis failed."""
         key = self._prefix + turn_id
         done = self._guard.call(
-            "write", lambda: self._discard_script(keys=[key], args=[_TAKEN_VALUE]), None
+            "write",
+            lambda: self._discard_script(keys=[key], args=[self._marker, _TAKEN_PREFIX]),
+            None,
         )
         if done is None:
             return False

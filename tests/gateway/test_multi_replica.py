@@ -681,14 +681,15 @@ def test_a_relay_with_cache_counts_but_no_prompt_keeps_the_estimate(
 
 
 def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
-    from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
+    from headroom.proxy.gateway_shared_turns import MINE, TAKEN, SharedTurns
 
-    turns = SharedTurns(shared_redis)
+    turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     assert turns.put("r1.abc", {"outcome": {}}, 10)
     assert isinstance(turns.take("r1.abc"), dict)
     key = next(k for k in shared_redis.keys("*turn:r1.abc"))
     first = shared_redis.pttl(key)
-    assert turns.take("r1.abc") is TAKEN
+    assert other.take("r1.abc") is TAKEN
+    assert turns.take("r1.abc") is MINE
     assert shared_redis.pttl(key) <= first
 
 
@@ -922,11 +923,13 @@ def test_a_discard_after_a_failed_take_keeps_another_replicas_claim(shared_redis
     learn the turn was booked elsewhere."""
     from headroom.proxy.gateway_shared_turns import TAKEN, SharedTurns
 
-    turns = SharedTurns(shared_redis)
+    turns, other = SharedTurns(shared_redis), SharedTurns(shared_redis)
     assert turns.put("r1.def", {"outcome": {}}, 10)
-    assert isinstance(turns.take("r1.def"), dict)  # another replica's claim
+    assert isinstance(other.take("r1.def"), dict)  # another replica's claim
     assert turns.discard("r1.def") is TAKEN
     assert turns.take("r1.def") is TAKEN
+    assert other.discard("r1.def") is True  # its own claim stays its own
+    assert other.take("r1.def") is not None
     assert turns.put("r1.ghi", {"outcome": {}}, 10)
     assert turns.discard("r1.ghi") is True
     assert turns.take("r1.ghi") is None
@@ -1196,3 +1199,97 @@ def test_a_fetched_tracker_does_not_undo_an_eviction(replicas, monkeypatch, path
         body = {"turn_id": turn["turn_id"], "status": 200, "usage": usage}
         assert a.post("/v1/compress/response", json=body).status_code == 200
     assert len(store._trackers) == 1, list(store._trackers)
+
+
+def test_an_owner_whose_take_reply_was_lost_books_its_own_claim(replicas, outcome_spy, monkeypatch):
+    """Redis ran the owner's take, but the reply was lost and the fallback
+    delete was skipped. Once Redis answers, the marker the owner finds is its
+    own: it books the turn, once."""
+    import redis
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    outcomes = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    shared = proxy.gateway_shared_turns
+    compress(a, _chat(big_tool_history(), "conv-own-claim"))
+    take = shared._take_script
+
+    def take_then_lose_the_reply(*args: Any, **kwargs: Any) -> Any:
+        take(*args, **kwargs)
+        raise redis.ConnectionError("connection reset by peer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "_take_script", take_then_lose_the_reply)
+        clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+        a.portal.call(proxy.gateway_turns.sweep)
+        a.portal.call(_yield_loop)
+    assert [o for spy in outcomes for o in spy] == []
+    shared._guard._skip_until = 0.0  # Redis is back
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert len([o for spy in outcomes for o in spy]) == 1
+
+
+def test_an_owners_relay_that_expires_its_turn_during_an_outage_can_retry(
+    replicas, outcome_spy, monkeypatch
+):
+    """The relay itself expires the turn (no sweep ran) while Redis answers
+    neither claim call: the gateway must get the retryable 503, and the retry
+    books the turn once Redis is back."""
+    import redis
+
+    a = replicas[0]
+    clock = FakeClock(monkeypatch, replicas)
+    outcomes = outcome_spy(a)
+    proxy = a.app.state.proxy
+    shared = proxy.gateway_shared_turns
+    turn_id = compress(a, _chat(big_tool_history(), "conv-retry")).json()["turn_id"]
+
+    def unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ConnectionError("connection refused")
+
+    clock.advance(proxy.gateway_turns.ttl_seconds + 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(shared, "_take_script", unreachable)
+        first = _relay(a, turn_id)
+    assert first.status_code == 503, first.text
+    assert first.json()["error"]["type"] == "shared_store_unavailable"
+    shared._guard._skip_until = 0.0
+    assert _relay(a, turn_id).status_code == 200
+    assert [o.output_tokens for o in outcomes] == [7]
+
+
+def test_a_deferred_claim_never_grows_the_registry_past_its_cap(replicas, monkeypatch):
+    import redis
+
+    a = replicas[0]
+    proxy = a.app.state.proxy
+    registry = proxy.gateway_turns
+    monkeypatch.setattr(registry, "max_entries", 1)
+
+    def unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ConnectionError("connection refused")
+
+    compress(a, _chat(big_tool_history(), "conv-cap-1"))
+    monkeypatch.setattr(proxy.gateway_shared_turns, "_take_script", unreachable)
+    compress(a, _chat(big_tool_history(), "conv-cap-2"))  # evicts the first
+    a.portal.call(_yield_loop)
+    assert len(registry) == 1
+
+
+def test_a_final_call_with_zero_input_adds_no_prompt_estimate(make_headroom_client, monkeypatch):
+    """Round 0 reports its prompt; the final call reports an explicit zero
+    input and 7 output tokens. The turn costs round 0 plus 7 output tokens:
+    Headroom's prompt estimate must not stand in for the final call's input."""
+    client = make_headroom_client(cost_tracking_enabled=True)
+    tracker = client.app.state.proxy.cost_tracker
+    turn_id = _open_redrive_turn(client)
+    search = _search_call({"prompt_tokens": 1_000, "completion_tokens": 5})
+    assert _relay_round(client, turn_id, 0, search).json()["action"] == "redrive"
+    final = openai_text_response("done", {"prompt_tokens": 0, "completion_tokens": 7})
+    assert _relay_round(client, turn_id, 1, final).json()["action"] == "done"
+    first = tracker.estimate_cost(model="gpt-4o", input_tokens=1_000, output_tokens=5)
+    output = tracker.estimate_cost(model="gpt-4o", input_tokens=0, output_tokens=7)
+    assert tracker.get_period_cost() == pytest.approx((first or 0.0) + (output or 0.0))
