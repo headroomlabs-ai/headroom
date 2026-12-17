@@ -151,6 +151,22 @@ def test_colon_form_truecolor_logs_detect_as_build_not_search() -> None:
     assert compact_lossless(semicolon, "search") == semicolon
 
 
+def test_colon_form_truecolor_level_still_detects() -> None:
+    """The level token itself carries colon-form SGR, so detection depends on
+    stripping ``\\x1b[38:2:...m`` rather than on the timestamp alone."""
+    from headroom.transforms.content_detector import ContentType, detect_content_type
+
+    colon = "\n".join(
+        f"2026-11-17T22:45:{i:02d}Z \x1b[38:2:255:0:0mERROR\x1b[0m timeout id={i}"
+        for i in range(40)
+    )
+    plain = colon.replace("\x1b[38:2:255:0:0m", "").replace("\x1b[0m", "")
+
+    assert detect_content_type(plain).content_type == ContentType.BUILD_OUTPUT
+    assert detect_content_type(colon).content_type == ContentType.BUILD_OUTPUT
+    assert compact_lossless(colon, "search") == colon
+
+
 def test_genuine_grep_output_still_folds() -> None:
     """The guard must not cost us the real feature."""
     grep = "\n".join(
