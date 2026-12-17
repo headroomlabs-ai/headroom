@@ -54,6 +54,7 @@ def test_gateway_stateless_keeps_ccr_in_memory():
         ("HEADROOM_LOG_PAYLOAD_PREVIEW", "1"),
         ("HEADROOM_PROBE_RECORD_DIR", "/var/tmp/probe"),
         ("HEADROOM_DEBUG_PREFIX_MISMATCH", "/var/tmp/mismatch"),
+        ("HEADROOM_PREFIX_STATE_FILE", "/var/tmp/prefix-state.json"),
         ("HEADROOM_DEBUG_DUMP", "full"),
         ("HEADROOM_STATELESS", "0"),
         ("HEADROOM_STATE", "full"),
@@ -64,6 +65,22 @@ def test_provider_zdr_refuses_loosening(var, value):
     with pytest.raises(ConfigurationError, match=f"{var}.*provider-zdr") as err:
         presets.apply_preset({presets.PRESET_ENV: "provider-zdr", var: value})
     assert repr(value) not in str(err.value)  # store URLs hold passwords
+
+
+@pytest.mark.parametrize("value", [" ", "\t", "/var/tmp/mismatch"])
+def test_provider_zdr_never_writes_a_prefix_mismatch_dump(value, monkeypatch, tmp_path):
+    from headroom.proxy.handlers.anthropic import _dump_prefix_mismatch
+
+    monkeypatch.chdir(tmp_path)  # a blank directory name resolves here
+    monkeypatch.setenv(presets.PRESET_ENV, "provider-zdr")
+    monkeypatch.setenv("HEADROOM_DEBUG_PREFIX_MISMATCH", value)
+    try:
+        presets.apply_preset(os.environ)
+    except ConfigurationError:
+        return  # refused at startup
+    user = {"role": "user", "content": "secret plan"}
+    _dump_prefix_mismatch("req1", [user, {"role": "assistant", "content": "a"}], [user])
+    assert not any(tmp_path.rglob("*"))
 
 
 def test_unknown_preset_lists_valid_names():

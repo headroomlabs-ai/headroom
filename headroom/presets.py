@@ -60,10 +60,12 @@ _ZDR_LOOSENING: dict[str, Callable[[str], bool]] = {
     "HEADROOM_LOG_MESSAGES": lambda v: v in _TRUE,
     "HEADROOM_CODEX_WIRE_DEBUG": lambda v: v in _TRUE,
     "HEADROOM_LOG_PAYLOAD_PREVIEW": lambda v: v in _TRUE,
-    # Each writes request content to disk: compression probe recordings and
-    # whole-conversation dumps on a prefix mismatch.
+    # Each writes request content to disk: compression probe recordings,
+    # whole-conversation dumps on a prefix mismatch, and prefix-tracker state
+    # saved at shutdown. Their readers strip the value, so blank means off.
     "HEADROOM_PROBE_RECORD_DIR": lambda v: v != "",
     "HEADROOM_DEBUG_PREFIX_MISMATCH": lambda v: v != "",
+    "HEADROOM_PREFIX_STATE_FILE": lambda v: v != "",
     # full/all/content puts request content into logs (headroom/log_safety.py).
     "HEADROOM_DEBUG_DUMP": lambda v: v in ("full", "all", "content"),
     "HEADROOM_STATELESS": lambda v: not stateless_env_enabled(v),
