@@ -996,6 +996,7 @@ def _check_state_level(config: ProxyConfig, level: str) -> None:
     is respawned forever) and ``_apply_state_level`` calls it for embedders
     that build the app directly.
     """
+    from headroom.cache.compression_store import PAYLOAD_PREVIEW_ENV, payload_preview_enabled
     from headroom.cache.shared_sessions import STORE_ENV
     from headroom.proxy.helpers import codex_wire_debug_enabled
     from headroom.proxy.probe_recorder import RECORD_DIR_ENV
@@ -1006,6 +1007,7 @@ def _check_state_level(config: ProxyConfig, level: str) -> None:
         "--log-messages / HEADROOM_LOG_MESSAGES": config.log_full_messages,
         "--codex-wire-debug / HEADROOM_CODEX_WIRE_DEBUG": codex_wire_debug_enabled(),
         RECORD_DIR_ENV: bool(os.environ.get(RECORD_DIR_ENV, "").strip()),
+        f"{PAYLOAD_PREVIEW_ENV} (tool output in logs)": payload_preview_enabled(),
         f"HEADROOM_CCR_BACKEND={ccr_backend}": ccr_backend not in ("", "memory", "sqlite"),
         "HEADROOM_CCR_RETRIEVAL=file (originals on disk)": ccr_retrieval == "file",
         f"{STORE_ENV} (session transcripts in Redis)": bool(os.environ.get(STORE_ENV, "").strip()),
@@ -1025,14 +1027,16 @@ def _check_state_level(config: ProxyConfig, level: str) -> None:
 def _apply_state_level(config: ProxyConfig, level: str) -> None:
     """Apply a ``HEADROOM_STATE`` stricter than ``full``.
 
-    Both levels write nothing to disk and turn the semantic cache off (it holds
-    whole responses and adds nothing to savings). ``none`` also stops every
+    Both levels write nothing to disk (the JSONL request log included, however
+    the config was built) and turn the semantic cache off (it holds whole
+    responses and adds nothing to savings). ``none`` also stops every
     in-memory store that keeps content for a later turn; those stores consult
     ``paths.retains_content()`` directly.
     """
     _check_state_level(config, level)
     config.stateless = True
     config.cache_enabled = False
+    config.log_file = None
     if level == "none":
         logger.info(
             "HEADROOM_STATE=none: no disk writes, semantic cache off, session prefix "

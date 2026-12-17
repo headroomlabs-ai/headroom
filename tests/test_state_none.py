@@ -35,6 +35,7 @@ def _isolate(monkeypatch, tmp_path):
         "HEADROOM_PROBE_RECORD_DIR",
         "HEADROOM_CCR_BACKEND",
         "HEADROOM_CCR_RETRIEVAL",
+        "HEADROOM_LOG_PAYLOAD_PREVIEW",
     ):
         monkeypatch.delenv(name, raising=False)
     paths.set_process_stateless(False)
@@ -184,6 +185,7 @@ def test_state_none_refuses_the_shared_session_store(monkeypatch):
         ("HEADROOM_PROBE_RECORD_DIR", "/tmp/probe"),
         ("HEADROOM_CCR_BACKEND", "redis"),
         ("HEADROOM_CCR_RETRIEVAL", "file"),
+        ("HEADROOM_LOG_PAYLOAD_PREVIEW", "1"),
     ],
 )
 @pytest.mark.parametrize("level", ["no_content", "none"])
@@ -258,3 +260,44 @@ def test_app_factory_writes_no_runtime_log(monkeypatch, tmp_path, level):
         pass
 
     assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+@pytest.mark.parametrize("level", ["no_content", "none"])
+def test_restricted_levels_write_no_request_log_from_an_embedded_config(
+    monkeypatch, tmp_path, level
+):
+    """A config built in code (or from JSON) keeps its log_file; the level still wins."""
+    monkeypatch.setenv("HEADROOM_STATE", level)
+    config = _config(log_requests=True)
+    config.log_file = str(tmp_path / "requests.jsonl")
+
+    proxy = _drive_two_turns(config)
+
+    assert proxy.logger is not None and len(proxy.logger._logs) == 2
+    assert not (tmp_path / "requests.jsonl").exists()
+
+
+def test_state_none_usage_relay_answers_a_live_session(monkeypatch):
+    monkeypatch.setenv("HEADROOM_STATE", "none")
+    client = TestClient(
+        create_app(_config()), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    )
+    with client:
+        compressed = client.post(
+            "/v1/compress",
+            json={
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": f"hello {CANARY}"}],
+                "config": {"session_id": "conv-8f1c"},
+            },
+        )
+        assert compressed.status_code == 200, compressed.text
+
+        relayed = client.post(
+            "/v1/usage",
+            json={"session_id": "conv-8f1c", "usage": {"cache_read_input_tokens": 11800}},
+        )
+
+    assert relayed.status_code == 200, relayed.text
+    assert relayed.json()["applied"] is False
+    assert relayed.json()["reason"] == "no_transcript_retained"

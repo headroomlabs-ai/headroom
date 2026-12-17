@@ -125,7 +125,7 @@ def _redact_retrieval_log_payload(payload: str) -> str:
     return _API_KEY_VALUE_RE.sub("sk-[REDACTED]", redacted)
 
 
-def _payload_preview_enabled() -> bool:
+def payload_preview_enabled() -> bool:
     """True only when an operator has explicitly opted in. Default: off."""
     raw = os.environ.get(PAYLOAD_PREVIEW_ENV)
     if raw is None:
@@ -134,7 +134,7 @@ def _payload_preview_enabled() -> bool:
 
 
 def _payload_for_retrieval_log(payload: str) -> dict[str, Any]:
-    if not _payload_preview_enabled():
+    if not payload_preview_enabled():
         return {
             "payload_chars": len(payload),
             "payload_preview_chars": 0,
