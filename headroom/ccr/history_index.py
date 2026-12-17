@@ -82,7 +82,9 @@ class HistoryIndex:
                         continue
                     for digest in (
                         hashlib.sha256(data).hexdigest()[:24],
-                        hashlib.md5(data).hexdigest()[:24],  # nosec B324 - Rust marker key
+                        hashlib.md5(data, usedforsecurity=False).hexdigest()[
+                            :24
+                        ],  # Rust marker key
                     ):
                         index.setdefault(digest, candidate)
             self._index = index

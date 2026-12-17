@@ -99,8 +99,22 @@ class ResponseHandlerConfig:
 
 
 def _history_result(ccr_call: CCRToolCall, history: HistoryIndex | None) -> CCRToolResult | None:
-    """The original from the request's own history, or None."""
-    original = history.get(ccr_call.hash_key) if history is not None else None
+    """The original from the request's own history, or None.
+
+    History is a fallback: a failure to index it is logged and reads as a
+    miss, so the caller still answers with the store's result or miss.
+    """
+    if history is None:
+        return None
+    try:
+        original = history.get(ccr_call.hash_key)
+    except Exception as e:  # noqa: BLE001 - a fallback must not replace the miss answer
+        logger.warning(
+            "CCR: history lookup failed for %s (%s); answering from the store only",
+            ccr_call.hash_key,
+            type(e).__name__,
+        )
+        return None
     if original is None:
         return None
     logger.info("CCR: served hash %s from the request's own history", ccr_call.hash_key)
