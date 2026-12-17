@@ -750,11 +750,21 @@ class PendingTurnRegistry:
                     self._bytes -= old.size_bytes
                     self._evicted += 1
                     dropped.append(old)
+            # Bytes held by turns being driven right now cannot be reclaimed.
+            # When the new body does not fit beside them, dropping waiting
+            # turns would lose their replies without making room.
+            in_flight_bytes = sum(
+                t.size_bytes
+                for t in self._turns.values()
+                if t.in_flight and t.turn_id != turn.turn_id
+            )
+            bytes_reachable = in_flight_bytes + turn.size_bytes <= self.max_bytes
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
                 # A body larger than the whole budget does not empty the registry.
                 over_bytes = (
-                    0 < turn.size_bytes <= self.max_bytes
+                    bytes_reachable
+                    and 0 < turn.size_bytes
                     and self._bytes + turn.size_bytes > self.max_bytes
                 )
                 if not over_count and not over_bytes:
@@ -800,6 +810,17 @@ class PendingTurnRegistry:
                     self._bytes,
                 )
         self._notify(dropped)
+
+    def recharge(self, turn: PendingTurn, size_bytes: int) -> None:
+        """Charge ``turn`` ``size_bytes`` from now on (a re-drive grew what it holds).
+
+        The next registration evicts against the new total; nothing in flight
+        is cancelled for it.
+        """
+        with self._lock:
+            if self._turns.get(turn.turn_id) is turn:
+                self._bytes += size_bytes - turn.size_bytes
+            turn.size_bytes = size_bytes
 
     def get(self, turn_id: str) -> PendingTurn | None:
         now = self._clock()
@@ -867,6 +888,19 @@ class PendingTurnRegistry:
                 budget_bytes=self.max_bytes or None,
                 evictions=self._evicted,
             )
+
+
+def _held_bytes(turn: PendingTurn) -> int:
+    """Approximate bytes a parked turn holds: its body plus the re-drive's growth.
+
+    The continuation repeats the body's messages and adds to them (retrieved
+    originals, tool results), so only what it adds is charged on top.
+    """
+    held = approx_bytes(turn.body)
+    pending = turn.runner.pending_request if turn.runner is not None else None
+    if pending:
+        held += max(0, approx_bytes(pending) - approx_bytes(turn.body.get("messages")))
+    return held
 
 
 def _spawn(coro: Any) -> asyncio.Task[Any] | None:
@@ -1928,6 +1962,8 @@ async def handle_compress_response(proxy: Any, request: Any) -> Any:
             else:
                 # Refresh the deadline: the gateway is actively working the turn.
                 turn.deadline = time.time() + (registry.ttl_seconds if registry else 0)
+                if registry is not None:
+                    registry.recharge(turn, _held_bytes(turn))
                 return JSONResponse(_redrive_payload(turn, step))
 
         final_response = step.response if step is not None else None

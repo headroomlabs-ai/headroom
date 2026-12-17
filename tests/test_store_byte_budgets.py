@@ -311,3 +311,39 @@ def test_router_does_not_cache_a_skip_after_a_refused_write():
         cache.mark_skip("refused-block")
     cache.mark_skip("plain-block")
     assert cache.is_skipped("plain-block") and not cache.is_skipped("refused-block")
+
+
+def test_pending_turns_are_not_dropped_when_dropping_them_cannot_make_room():
+    dropped: list[str] = []
+    registry = PendingTurnRegistry(
+        ttl_seconds=100,
+        max_entries=1000,
+        max_bytes=10 * KB,
+        on_expire=lambda t: dropped.append(t.turn_id),
+    )
+    registry.register(_pending("busy", 8 * KB))
+    registry.get("busy").in_flight = True
+    registry.register(_pending("waiting", 1 * KB))
+    registry.register(_pending("new", 3 * KB))  # 8 KB in flight + 3 KB never fits
+    assert dropped == []
+    assert registry.get("waiting") is not None
+
+
+def test_pending_turn_recharged_after_a_redrive_counts_against_the_budget():
+    registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
+    parked = _pending("parked", 10 * KB)
+    registry.register(parked)
+    registry.recharge(parked, 90 * KB)  # the continuation now holds a retrieved original
+    assert registry.stats()["bytes"] == 90 * KB
+    registry.register(_pending("new", 20 * KB))
+    assert registry.get("parked") is None and registry.stats()["bytes"] <= 100 * KB
+
+
+def test_ccr_reused_marker_is_pinned_for_the_pass():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10)
+    cached = store.store("aaaaaa", "c")  # an earlier pass's entry
+    with cs.pin_request_entries():
+        assert store.all_live([cached])  # this pass reuses its marker
+        with pytest.raises(StorageError):
+            store.store("bbbbbb", "c")
+    assert store.retrieve(cached) is not None

@@ -749,7 +749,12 @@ class CompressionStore:
         alone. A key-only ``live`` probe reports that itself; the
         ``get`` fallback asks ``available`` after the lookups, so its state
         reflects whether they actually reached the store.
+
+        Inside a compression pass, keys found live are pinned
+        (:func:`pin_request_entries`): the caller is about to reuse their
+        markers, so later writes in the pass must not evict them.
         """
+        hash_keys = list(hash_keys)
         with self._lock:
             for hash_key in hash_keys:
                 # ``live`` is the key-only probe: the entry's original can be
@@ -777,6 +782,7 @@ class CompressionStore:
                 if entry is None or entry.is_expired():
                     break
             else:
+                self._pin_locked(hash_keys)
                 return True
         # Only the ``get`` fallback is ambiguous: both backends report a failed
         # read as "not found", so ask whether the backend could answer at all.
@@ -1024,6 +1030,12 @@ class CompressionStore:
         old = self._backend.get(replacing) if replacing is not None else None
         held: int = self._content_bytes() - (entry_bytes(old) if old is not None else 0)
         return held + incoming_bytes > self._max_bytes
+
+    def _pin_locked(self, hash_keys: Iterable[str]) -> None:
+        """Pin ``hash_keys`` for the current compression pass, if one is running."""
+        pass_pins = _request_pins.get()
+        if pass_pins is not None:
+            pass_pins.hashes.update(k.lower() for k in hash_keys)
 
     def _pins_leave_no_room(self, size: int, hash_key: str, pins: set[str]) -> bool:
         """The pass's other live entries alone leave no room for ``size`` bytes under ``hash_key``."""
