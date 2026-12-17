@@ -248,3 +248,13 @@ def test_state_no_content_allows_background_compression(monkeypatch):
     monkeypatch.setenv("HEADROOM_BACKGROUND_COMPRESSION", "1")
 
     create_app(_config())
+
+
+@pytest.mark.parametrize("level", ["no_content", "none"])
+def test_app_factory_writes_no_runtime_log(monkeypatch, tmp_path, level):
+    monkeypatch.setenv("HEADROOM_STATE", level)
+
+    with TestClient(create_app()):
+        pass
+
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []

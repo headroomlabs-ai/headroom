@@ -3798,8 +3798,12 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # in tests or library contexts does not silently attach a RotatingFileHandler
     # to the user's live proxy log. Multi-worker processes add their PID so
     # same-port workers never share a RotatingFileHandler target. Stateless
-    # mode must not create a log directory or file.
-    if not config.stateless:
+    # mode must not create a log directory or file; read the process flag too,
+    # since an ASGI factory caller may set it only through the environment
+    # (HEADROOM_STATELESS, or any HEADROOM_STATE but full).
+    from headroom import paths as _hr_paths
+
+    if not config.stateless and not _hr_paths.process_is_stateless():
         _setup_file_logging(
             config.port,
             process_id=os.getpid() if config.worker_processes > 1 else None,
