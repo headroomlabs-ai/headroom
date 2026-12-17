@@ -1953,16 +1953,19 @@ class SessionTrackerStore:
     def _enforce_budget(self, keep: str | None) -> None:
         """Drop least recently used trackers until within the byte and session budget.
 
-        ``keep`` (the tracker this request uses) is never dropped, and a
-        ``keep`` that alone exceeds the byte budget does not empty the store.
-        Losing a tracker costs cache stability only: that conversation's next
-        request starts a fresh tracker, exactly as a new or idle-expired
-        session does.
+        ``keep`` (the tracker this request uses) is never dropped. A ``keep``
+        that alone exceeds the byte budget is left out of the byte count, so it
+        does not empty the store, while the other trackers must still fit the
+        budget. Losing a tracker costs cache stability only: that
+        conversation's next request starts a fresh tracker, exactly as a new
+        or idle-expired session does.
         """
         total = self._tracked_bytes()
         byte_limit = self._max_bytes
-        if keep is not None and byte_limit > 0 and self._sizes.get(keep, ((), 0))[1] > byte_limit:
-            byte_limit = 0
+        if keep is not None and byte_limit > 0:
+            keep_size = self._sizes.get(keep, ((), 0))[1]
+            if keep_size > byte_limit:
+                total -= keep_size
         admitting = keep is not None and keep not in self._trackers
         over_sessions = len(self._trackers) + admitting - self._max_sessions
         if over_sessions <= 0 and not (byte_limit > 0 and total > byte_limit):

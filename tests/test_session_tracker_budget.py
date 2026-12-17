@@ -95,6 +95,25 @@ def test_one_oversized_session_does_not_empty_the_store(monkeypatch):
     assert store.peek("small") is not None
 
 
+def test_oversized_installs_do_not_pile_up(monkeypatch):
+    """Each oversized relay install keeps itself, not every earlier oversized tracker."""
+    from headroom.cache.prefix_tracker import PrefixCacheTracker
+
+    monkeypatch.setenv("HEADROOM_SESSION_TRACKER_MAX_MB", "1")
+    clock = [1000.0]
+    monkeypatch.setattr("headroom.cache.prefix_tracker.time.time", lambda: clock[0])
+    store = SessionTrackerStore()
+    for session, key in enumerate(("one", "two", "three")):
+        clock[0] += 1
+        tracker = PrefixCacheTracker("anthropic")
+        tracker.record_returned(_conversation(session, 600 * KB), _conversation(session, 600 * KB))
+        store.install(key, tracker)
+
+    assert store.peek("three") is not None
+    assert store.peek("one") is None
+    assert store.peek("two") is None
+
+
 def test_installing_a_new_key_enforces_the_budget(monkeypatch):
     """A tracker fetched from the shared store on a usage relay counts too."""
     from headroom.cache.prefix_tracker import PrefixCacheTracker
