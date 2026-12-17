@@ -39,10 +39,11 @@ _ANTIGRAVITY_ARG_ALIASES = {
 # Workspace declarations in Antigravity user steps. The user's own text sits in
 # <USER_REQUEST> (an unclosed one runs to the end) and is never a declaration.
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>[\s\S]*?(?:</USER_REQUEST>|\Z)")
-_ACTIVE_WORKSPACES_RE = re.compile(
-    r"^[ \t]*Active workspaces:[ \t]*\r?\n((?:[ \t]*\S[^\r\n]*(?:\r?\n|\Z))*)", re.MULTILINE
+# A mapping is a whole ``path -> name`` line, so prose that mentions a move is not one.
+_WORKSPACE_MAPPING_RE = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?([A-Za-z]:[\\/][^\r\n\t]*?|/[^\r\n\t]*?)[ \t]*->[ \t]*\S[^\r\n]*\r?$",
+    re.MULTILINE,
 )
-_WORKSPACE_MAPPING_RE = re.compile(r"([A-Za-z]:[\\/][^\r\n\t]+?|/[^\r\n\t]+?)\s*->")
 _WORKSPACE_LINE_RE = re.compile(r"^[ \t]*Workspace:[ \t]*([^\r\n]+)", re.MULTILINE)
 
 
@@ -279,8 +280,8 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
     def _detect_antigravity_project_path(transcript_path: Path) -> Path | None:
         """Extract the workspace an Antigravity transcript belongs to.
 
-        A workspace declared in a user step (a ``path -> name`` line of an
-        ``Active workspaces:`` block, else a ``Workspace:`` line) wins;
+        A workspace declared in a user step (a whole ``path -> name`` line,
+        as in an ``Active workspaces:`` block, else a ``Workspace:`` line) wins;
         otherwise the most frequent command ``Cwd`` does. Text the user typed
         is never a declaration. Search and listing targets are not workspaces,
         and tool output is never parsed for paths: it routinely echoes
@@ -313,10 +314,9 @@ class GeminiPlugin(LearnPlugin, ConversationScanner):
                         step.get("type") == "USER_INPUT"
                         or step.get("source") in ("USER_EXPLICIT", "USER_SYSTEM")
                     ):
-                        content = _USER_REQUEST_RE.sub("", content)
-                        block = _ACTIVE_WORKSPACES_RE.search(content)
-                        mappings = _WORKSPACE_MAPPING_RE.findall(block.group(1)) if block else []
-                        declared = _WORKSPACE_LINE_RE.search(content)
+                        text = _USER_REQUEST_RE.sub("", content)
+                        mappings = _WORKSPACE_MAPPING_RE.findall(text)
+                        declared = _WORKSPACE_LINE_RE.search(text)
                         for raw in [*mappings, *([declared.group(1)] if declared else [])]:
                             p = Path(raw.strip().strip("[]'\""))
                             if is_workspace(p):

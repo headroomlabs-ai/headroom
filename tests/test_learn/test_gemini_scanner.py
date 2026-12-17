@@ -1512,22 +1512,28 @@ class TestAntigravityProjectDetection:
             "<USER_REQUEST>\nWorkspace: {old}\n</USER_REQUEST>",
             "<USER_REQUEST>Explain the move {old} -> new",
             "Explain the move {old} -> new",
-            "Active workspaces:\n\n{old} -> new",
+            "Active workspaces:\nRun {old} -> output",
             "My Workspace: {old}",
         ],
-        ids=["workspace-in-request", "unclosed-request", "untagged", "after-block", "mid-line"],
+        ids=["workspace-in-request", "unclosed-request", "untagged", "prose-in-block", "mid-line"],
     )
     def test_user_text_outside_declarations_is_not_a_workspace(self, tmp_path, content):
         paths, app, _ = self._discover(tmp_path, content)
 
         assert paths == [app]
 
-    def test_active_workspaces_block_wins_over_arrow_in_request(self, tmp_path):
-        paths, _, old = self._discover(
-            tmp_path,
+    @pytest.mark.parametrize(
+        "content",
+        [
             "<USER_REQUEST>Explain the move {app} -> new</USER_REQUEST>\n"
             "Active workspaces:\n{old} -> Old\n",
-        )
+            "The user has 1 active workspace:\r\n- {old} -> Old\r\n",
+            "Active workspaces:\n\n{old} -> Old",
+        ],
+        ids=["after-request", "other-header-crlf-bullet", "blank-after-header"],
+    )
+    def test_workspace_mapping_line_wins_over_cwd(self, tmp_path, content):
+        paths, _, old = self._discover(tmp_path, content)
 
         assert paths == [old]
 
