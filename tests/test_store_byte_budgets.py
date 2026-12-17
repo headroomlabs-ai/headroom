@@ -53,6 +53,19 @@ def test_ccr_small_oversized_small_keeps_the_small_entries():
     assert not store.exists(big)
 
 
+def test_ccr_oversized_index_forgets_shrunk_and_gone_keys():
+    store = cs.CompressionStore(max_entries=1000, max_bytes=10 * KB)
+    shrunk = store.store("s" * 20 * KB, "s")
+    store.store("s" * 20 * KB, "s", explicit_hash=shrunk)
+    store._backend.delete(shrunk)
+    store.store("n" * 20 * KB, "n")  # the next oversized store prunes the gone key
+    assert shrunk not in store._oversized
+    small = store.store("x", "x", explicit_hash="abc123")
+    store.store("y" * 20 * KB, "y", explicit_hash=small)
+    store.store("y", "y", explicit_hash=small)  # re-stored small again
+    assert small not in store._oversized
+
+
 def test_ccr_larger_restore_of_a_hash_makes_byte_room():
     store = cs.CompressionStore(max_entries=1000, max_bytes=10 * KB)
     older = store.store("o" * 4 * KB, "o")

@@ -497,7 +497,11 @@ class CompressionStore:
                 # Mark old heap entry as stale since we're replacing it.
                 self._mark_heap_entries_stale()
             if self._content_bytes is not None and 0 < self._max_bytes < size:
+                # Rare: drop keys that expired or were evicted since, then add.
+                self._oversized = {h for h in self._oversized if self._backend.exists(h)}
                 self._oversized.add(hash_key)
+            else:
+                self._oversized.discard(hash_key)  # a re-store that shrank
 
             if self._backend.set(hash_key, entry) is False:
                 # Only a backend that absorbs its errors (Redis) returns False;
