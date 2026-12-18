@@ -143,16 +143,23 @@ def _windows_pip_update_needs_handoff(method: InstallMethod) -> bool:
     return sys.platform.startswith("win") and method.kind in {"pip", "pip-user"}
 
 
+# After pip replaces the CLI, refresh every managed Docker deployment (pulling
+# stopped ones too) in the new version's code, and only if pip succeeded.
+_WINDOWS_DOCKER_REFRESH_CODE = (
+    "from headroom.cli.update import _update_docker_deployments; "
+    "_update_docker_deployments(check_only=False, assume_yes=True, confirmed=True)"
+)
+
+
 def _build_windows_handoff_argv(argv: list[str]) -> list[str]:
-    # After pip replaces the CLI, refresh any Docker deployments whose profiles
-    # were captured in HEADROOM_HANDOFF_DOCKER_PROFILES: a fresh `headroom
-    # install restart --pull` process per profile, and only if pip succeeded.
+    # Refresh Docker deployments in the handoff child only: doing it in the
+    # parent would keep headroom.exe alive while pip tries to replace it.
     helper = (
-        "import json,os,subprocess,sys,time; time.sleep(1); "
+        "import os,subprocess,sys,time; time.sleep(1); "
         "rc=subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode; "
-        "profiles=json.loads(os.environ.get('HEADROOM_HANDOFF_DOCKER_PROFILES','[]')); "
-        "rc==0 and [subprocess.run([sys.executable,'-P','-m','headroom.cli','install',"
-        "'restart','--pull','--profile',p], check=False) for p in profiles]; "
+        "refresh=os.environ.get('HEADROOM_HANDOFF_DOCKER_REFRESH')=='1'; "
+        "rc==0 and refresh and subprocess.run([sys.executable,'-P','-c',"
+        f"{_WINDOWS_DOCKER_REFRESH_CODE!r}], check=False); "
         "raise SystemExit(rc)"
     )
     return [sys.executable, "-c", helper, *argv[1:]]
@@ -514,20 +521,10 @@ def _docker_update_blocked_reason() -> str | None:
     return None
 
 
-def _running_docker_profiles() -> list[str]:
-    """Profiles of running managed Docker deployments this process may refresh."""
+def _docker_refresh_planned() -> bool:
+    """Whether a managed Docker deployment exists and this process can reach Docker."""
 
-    deployments = _docker_deployments()
-    if not deployments or _docker_update_blocked_reason() is not None:
-        return []
-    profiles: list[str] = []
-    for manifest in deployments:
-        try:
-            if runtime_status(manifest) == "running":
-                profiles.append(manifest.profile)
-        except OSError:
-            continue
-    return profiles
+    return bool(_docker_deployments()) and _docker_update_blocked_reason() is None
 
 
 def _update_docker_deployments(
@@ -653,12 +650,9 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         handoff_argv = _build_windows_handoff_argv(method.argv)
         # Refresh Docker deployments in the handoff child only: doing it here
         # would keep headroom.exe alive while pip tries to replace it.
-        profiles = _running_docker_profiles()
-        handoff_env = (
-            {**os.environ, "HEADROOM_HANDOFF_DOCKER_PROFILES": json.dumps(profiles)}
-            if profiles
-            else None
-        )
+        deployments = _docker_deployments()
+        refresh = bool(deployments) and _docker_update_blocked_reason() is None
+        handoff_env = {**os.environ, "HEADROOM_HANDOFF_DOCKER_REFRESH": "1"} if refresh else None
         try:
             subprocess.Popen(handoff_argv, env=handoff_env)  # noqa: S603 - fixed allowlist plus helper argv
         except FileNotFoundError:
@@ -667,10 +661,10 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
             ) from None
         click.echo("Upgrade started in a child process so pip can replace headroom.exe.")
         click.echo("Wait for the pip output to finish, then rerun `headroom --version`.")
-        if profiles:
+        if refresh:
             click.echo(
                 "Docker deployment(s) "
-                + ", ".join(f"'{p}'" for p in profiles)
+                + ", ".join(f"'{m.profile}'" for m in deployments)
                 + " will be pulled and recreated after the upgrade succeeds."
             )
         return

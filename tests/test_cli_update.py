@@ -353,7 +353,7 @@ def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
             argv=[sys.executable, "-m", "pip", "install", "-U", "headroom-ai"],
         ),
     )
-    _stub_docker_deployment(monkeypatch, calls)
+    _stub_docker_deployment(monkeypatch, calls, status="stopped")
 
     def _popen(argv, *a, **k):
         popen["argv"] = argv
@@ -365,8 +365,11 @@ def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
 
     assert res.exit_code == 0, res.output
     assert calls == []  # parent never pulls: headroom.exe must be free for pip
-    assert popen["env"]["HEADROOM_HANDOFF_DOCKER_PROFILES"] == '["default"]'
-    assert "install" in popen["argv"][2] and "--pull" in popen["argv"][2]
+    # A stopped deployment must still be pulled by the child, or its next start
+    # comes back on the old image.
+    assert popen["env"]["HEADROOM_HANDOFF_DOCKER_REFRESH"] == "1"
+    assert "_update_docker_deployments" in popen["argv"][2]
+    assert "HEADROOM_HANDOFF_DOCKER_REFRESH" in popen["argv"][2]
     assert "pulled and recreated after the upgrade succeeds" in res.output
 
 
