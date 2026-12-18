@@ -154,6 +154,31 @@ class TestMergeSection:
         assert example in result
         assert result.endswith(f"{MARKER_START}\nnew content\n{MARKER_END}\n")
 
+    def test_inline_start_marker_example_is_never_paired(self, tmp_path: Path):
+        notes = f"# Notes\n\nHeadroom opens its block with {MARKER_START} on its own line.\n\nKeep this.\n"
+        existing = tmp_path / "notes.md"
+        existing.write_text(notes)
+        for content in ("first", "second"):
+            existing.write_text(
+                _merge_section(existing, f"{MARKER_START}\n{content}\n{MARKER_END}")
+            )
+        result = existing.read_text()
+        assert result.startswith(notes.rstrip())
+        assert "first" not in result
+        assert result.count("second") == 1
+
+    @pytest.mark.parametrize(
+        "line",
+        ["```inline code``` at the start of a line", "\t```", "\t~~~"],
+        ids=["inline", "tab_backticks", "tab_tildes"],
+    )
+    def test_line_that_is_not_a_fence_does_not_hide_the_block(self, tmp_path: Path, line: str):
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"{line}\n\n{MARKER_START}\nold content\n{MARKER_END}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert "old content" not in result
+        assert result.count("new content") == 1
+
     def test_real_block_after_a_quoted_example_is_replaced(self, tmp_path: Path):
         example = f"```\n{MARKER_START}\nexample\n{MARKER_END}\n```"
         existing = tmp_path / "notes.md"

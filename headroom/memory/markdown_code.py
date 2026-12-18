@@ -20,8 +20,8 @@ def markdown_lines(text: str) -> list[tuple[int, str, bool]]:
         line = raw.rstrip("\r\n")
         start, offset = offset, offset + len(raw)
         stripped = line.strip()
-        indent = len(line) - len(line.lstrip(" "))
-        code_indent = indent >= 4 or line.startswith("\t")
+        indent = _indent_columns(line)
+        code_indent = indent >= 4
         if fence is not None:
             if indent < 4 and stripped.startswith(fence) and not stripped[len(fence) :].strip():
                 fence = None
@@ -32,7 +32,7 @@ def markdown_lines(text: str) -> list[tuple[int, str, bool]]:
                 out.append((start, line, True))
                 continue
             in_indented = False
-        if indent < 4 and stripped[:3] in ("```", "~~~"):
+        if indent < 4 and _is_fence_opener(stripped):
             marker = stripped[0]
             fence = stripped[: len(stripped) - len(stripped.lstrip(marker))]
             previous_blank = False
@@ -47,11 +47,24 @@ def markdown_lines(text: str) -> list[tuple[int, str, bool]]:
     return out
 
 
-def code_line_starts(text: str) -> set[int]:
-    """Start offsets of the lines of ``text`` that sit inside a code block."""
-    return {start for start, _, in_code in markdown_lines(text) if in_code}
+def _indent_columns(line: str) -> int:
+    """Leading indentation in columns, a tab advancing to the next multiple of four (CommonMark)."""
+    columns = 0
+    for ch in line:
+        if ch == " ":
+            columns += 1
+        elif ch == "\t":
+            columns += 4 - columns % 4
+        else:
+            break
+    return columns
 
 
-def line_start(text: str, index: int) -> int:
-    """Start offset of the line holding ``text[index]``."""
-    return text.rfind("\n", 0, index) + 1
+def _is_fence_opener(stripped: str) -> bool:
+    """A code fence opener: three or more backticks or tildes; a backtick fence's info string
+    may not contain a backtick (so ```code``` on a line is inline code, not a fence)."""
+    if stripped[:3] not in ("```", "~~~"):
+        return False
+    marker = stripped[0]
+    info = stripped.lstrip(marker)
+    return marker == "~" or "`" not in info
