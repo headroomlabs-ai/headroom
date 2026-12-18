@@ -349,8 +349,12 @@ def build_provider_section(
     requires_openai_auth: bool = False,
     auth_path: Path | None = None,
     config_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> str:
     """Build a managed Codex provider block.
+
+    ``environ`` is the proxy's settings, for :func:`codex_supports_websockets`
+    (default: this process's environment).
 
     ``requires_openai_auth`` is emitted only for ChatGPT-OAuth users: the flag
     is what makes codex render the account menu, but it also forces codex to
@@ -361,7 +365,7 @@ def build_provider_section(
         "[model_providers.headroom]\n"
         f'name = "{name}"\n'
         f'base_url = "{proxy_base_url(port)}"\n'
-        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
+        f"supports_websockets = {str(codex_supports_websockets(environ or os.environ)).lower()}\n"
         f"{build_codex_auth_config(auth_path, config_path=config_path)}"
     )
     if requires_openai_auth:
@@ -429,6 +433,8 @@ def apply_provider_scope(manifest: DeploymentManifest) -> ManagedMutation | None
             requires_openai_auth=codex_uses_chatgpt_auth(path.parent / "auth.json"),
             auth_path=path.parent / "auth.json",
             config_path=path,
+            # The deployed proxy runs with these, not with this shell's env.
+            environ={**os.environ, **manifest.base_env},
         )
         + f"{_CODEX_MARKER_END}\n"
     )
