@@ -120,6 +120,36 @@ class TestVersionDrift:
         result = check_version_drift(LIVEZ_OK, "0.27.0", docker_profile="work")
         assert "headroom install restart --pull --profile work" in (result.hint or "")
 
+
+def test_docker_managed_profile_prefers_running_named_over_stopped_default(monkeypatch):
+    from types import SimpleNamespace
+
+    def _manifest(profile: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            profile=profile,
+            port=8787,
+            preset="persistent-docker",
+            runtime_kind="docker",
+        )
+
+    manifests = [_manifest("default"), _manifest("work")]
+    monkeypatch.setattr(
+        doctor_mod,
+        "runtime_status",
+        lambda m: "running" if m.profile == "work" else "stopped",
+    )
+    assert doctor_mod._docker_managed_profile(manifests, 8787) == "work"
+
+
+def test_docker_managed_profile_none_when_no_container_running(monkeypatch):
+    from types import SimpleNamespace
+
+    manifest = SimpleNamespace(
+        profile="default", port=8787, preset="persistent-docker", runtime_kind="docker"
+    )
+    monkeypatch.setattr(doctor_mod, "runtime_status", lambda m: "stopped")
+    assert doctor_mod._docker_managed_profile([manifest], 8787) is None
+
     def test_proxy_down_skips(self):
         assert check_version_drift(None, "0.26.0").status == SKIP
 

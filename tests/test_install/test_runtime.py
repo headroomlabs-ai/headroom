@@ -274,6 +274,73 @@ def test_build_runtime_command_preserves_non_ascii_ambient_token(
     assert token not in captured["command"]
 
 
+def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -> None:
+    monkeypatch.delenv("HEADROOM_PROXY_TOKEN", raising=False)
+    calls: list[list[str]] = []
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:2] == ["docker", "inspect"]:
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout='["HEADROOM_PROXY_TOKEN=secret-token",'
+                '"HEADROOM_WORKSPACE_DIR=/tmp/headroom-home","PATH=/usr/bin"]',
+                stderr="",
+            )
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_subprocess_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("headroom.install.runtime.run", fake_run)
+    monkeypatch.setattr("headroom.install.runtime.subprocess.run", fake_subprocess_run)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset=InstallPreset.PERSISTENT_DOCKER.value,
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+    )
+    monkeypatch.setattr(
+        "headroom.install.runtime.build_runtime_command",
+        lambda m: [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            "headroom-default",
+            "--env",
+            "HEADROOM_WORKSPACE_DIR=/tmp/headroom-home",
+            m.image,
+            "--host",
+            "0.0.0.0",
+        ],
+    )
+
+    start_persistent_docker(manifest)
+
+    argv = captured["argv"]
+    assert "secret-token" not in " ".join(argv)
+    env_pos = argv.index("HEADROOM_PROXY_TOKEN")
+    assert argv[env_pos - 1] == "--env"
+    assert argv.index(manifest.image) > env_pos
+    # Explicitly passed env and non-prefixed env stay untouched.
+    assert "HEADROOM_WORKSPACE_DIR" not in argv
+    assert "PATH" not in argv
+    assert captured["env"]["HEADROOM_PROXY_TOKEN"] == "secret-token"
+    assert calls[0][:2] == ["docker", "inspect"]
+    assert calls[1] == ["docker", "rm", "-f", "headroom-default"]
+
+
 def test_build_runtime_command_for_docker_includes_gpu_passthrough(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -1820,6 +1887,7 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     )
     start_persistent_docker(manifest)
     assert calls == [
+        ["docker", "inspect", "--format", "{{json .Config.Env}}", "headroom-default"],
         ["docker", "rm", "-f", "headroom-default"],
         [
             "docker",

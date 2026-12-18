@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -757,10 +758,74 @@ def pull_persistent_docker_image(manifest: DeploymentManifest) -> None:
         raise RuntimeError(f"docker pull failed: {_command_output(pull)}")
 
 
+def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
+    """Environment recorded on the deployment's current container, if any."""
+
+    try:
+        inspect = run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{json .Config.Env}}",
+                manifest.container_name,
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return {}
+    if inspect.returncode != 0:
+        return {}
+    try:
+        entries = json.loads(inspect.stdout or "[]")
+    except ValueError:
+        return {}
+    env: dict[str, str] = {}
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, str) and "=" in entry:
+                name, value = entry.split("=", 1)
+                env[name] = value
+    return env
+
+
+def _container_env_to_preserve(manifest: DeploymentManifest, command: list[str]) -> dict[str, str]:
+    """Prefixed env the old container had that a rebuild would otherwise drop.
+
+    The run command is rebuilt from the manifest plus the caller's environment,
+    so a token or key exported only where the container was first started (e.g.
+    ``HEADROOM_PROXY_TOKEN``) vanished on restart/update. Values are passed to
+    Docker through the process env (``--env NAME``), never argv.
+    """
+
+    existing = _existing_container_env(manifest)
+    if not existing:
+        return {}
+    passed: set[str] = set()
+    for index, part in enumerate(command):
+        if part == "--env" and index + 1 < len(command):
+            passed.add(command[index + 1].split("=", 1)[0])
+    return {
+        name: value
+        for name, value in existing.items()
+        if name.startswith(PASSTHROUGH_ENV_PREFIXES)
+        and name not in passed
+        and name not in os.environ
+    }
+
+
 def start_persistent_docker(manifest: DeploymentManifest) -> None:
     """Start a persistent Docker container with restart policy."""
 
     command = build_runtime_command(manifest)
+    preserved = _container_env_to_preserve(manifest, command)
+    if preserved:
+        image_pos = command.index(manifest.image)
+        env_flags: list[str] = []
+        for name in preserved:
+            env_flags.extend(["--env", name])
+        command[image_pos:image_pos] = env_flags
     docker_cmd = [
         "docker",
         "run",
@@ -777,7 +842,8 @@ def start_persistent_docker(manifest: DeploymentManifest) -> None:
         text=True,
     )
     _require_docker_success(remove, "docker rm")
-    subprocess.run(docker_cmd, check=True)
+    run_env = {**os.environ, **preserved} if preserved else None
+    subprocess.run(docker_cmd, check=True, env=run_env)
 
 
 def stop_runtime(manifest: DeploymentManifest) -> None:

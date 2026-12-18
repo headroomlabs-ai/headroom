@@ -260,6 +260,7 @@ def _stub_docker_deployment(monkeypatch, calls, *, status="running"):
 
     manifest = _fake_docker_manifest()
     monkeypatch.setattr(up, "list_manifests", lambda: [manifest])
+    monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
     monkeypatch.setattr(up, "pull_persistent_docker_image", lambda m: calls.append("pull"))
     monkeypatch.setattr(up, "runtime_status", lambda m: status)
     monkeypatch.setattr(
@@ -308,6 +309,65 @@ def test_update_reports_docker_deployment_without_pulling(monkeypatch):
     assert res.exit_code == 0, res.output
     assert calls == []
     assert "Would pull ghcr.io/headroomlabs-ai/headroom:latest" in res.output
+
+
+def test_update_skips_docker_refresh_inside_container(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+    monkeypatch.setattr(up, "_in_docker", lambda: True)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "headroom install restart --pull" in res.output
+
+
+def test_update_skips_docker_refresh_without_docker_cli(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+    monkeypatch.setattr(up.shutil, "which", lambda name: None)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "headroom install restart --pull" in res.output
+
+
+def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
+    calls: list[str] = []
+    popen: dict = {}
+
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    monkeypatch.setattr(up.sys, "platform", "win32")
+    monkeypatch.setattr(
+        up,
+        "detect_install_method",
+        lambda extras=None: up.InstallMethod(
+            kind="pip",
+            can_self_update=True,
+            argv=[sys.executable, "-m", "pip", "install", "-U", "headroom-ai"],
+        ),
+    )
+    _stub_docker_deployment(monkeypatch, calls)
+
+    def _popen(argv, *a, **k):
+        popen["argv"] = argv
+        popen["env"] = k.get("env")
+        return object()
+
+    monkeypatch.setattr(up.subprocess, "Popen", _popen)
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []  # parent never pulls: headroom.exe must be free for pip
+    assert popen["env"]["HEADROOM_HANDOFF_DOCKER_PROFILES"] == '["default"]'
+    assert "install" in popen["argv"][2] and "--pull" in popen["argv"][2]
+    assert "pulled and recreated after the upgrade succeeds" in res.output
 
 
 def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):

@@ -144,9 +144,16 @@ def _windows_pip_update_needs_handoff(method: InstallMethod) -> bool:
 
 
 def _build_windows_handoff_argv(argv: list[str]) -> list[str]:
+    # After pip replaces the CLI, refresh any Docker deployments whose profiles
+    # were captured in HEADROOM_HANDOFF_DOCKER_PROFILES: a fresh `headroom
+    # install restart --pull` process per profile, and only if pip succeeded.
     helper = (
-        "import subprocess,sys,time; time.sleep(1); "
-        "raise SystemExit(subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode)"
+        "import json,os,subprocess,sys,time; time.sleep(1); "
+        "rc=subprocess.run([sys.executable,*sys.argv[1:]], check=False).returncode; "
+        "profiles=json.loads(os.environ.get('HEADROOM_HANDOFF_DOCKER_PROFILES','[]')); "
+        "rc==0 and [subprocess.run([sys.executable,'-P','-m','headroom.cli','install',"
+        "'restart','--pull','--profile',p], check=False) for p in profiles]; "
+        "raise SystemExit(rc)"
     )
     return [sys.executable, "-c", helper, *argv[1:]]
 
@@ -485,6 +492,43 @@ def _docker_deployments() -> list:
     return [m for m in list_manifests() if runtime_ownership(m) == "docker-supervisor"]
 
 
+def _docker_update_blocked_reason() -> str | None:
+    """Why this process cannot manage Docker deployments, if it cannot.
+
+    The Docker-native wrapper runs `headroom update` inside a temporary
+    container that has the host workspace (and so the deployment manifest)
+    mounted but no Docker CLI or socket; attempting a host lifecycle there only
+    fails. On the host, a missing `docker` binary is equally unusable.
+    """
+
+    if _in_docker():
+        return (
+            "Running inside a container: update Docker deployments from the host "
+            "with `headroom install restart --pull`."
+        )
+    if shutil.which("docker") is None:
+        return (
+            "Docker CLI not found on PATH: update Docker deployments where Docker is "
+            "available with `headroom install restart --pull`."
+        )
+    return None
+
+
+def _running_docker_profiles() -> list[str]:
+    """Profiles of running managed Docker deployments this process may refresh."""
+
+    if _docker_update_blocked_reason() is not None:
+        return []
+    profiles: list[str] = []
+    for manifest in _docker_deployments():
+        try:
+            if runtime_status(manifest) == "running":
+                profiles.append(manifest.profile)
+        except OSError:
+            continue
+    return profiles
+
+
 def _update_docker_deployments(
     *, check_only: bool, assume_yes: bool, confirmed: bool = False
 ) -> None:
@@ -497,6 +541,10 @@ def _update_docker_deployments(
 
     deployments = _docker_deployments()
     if not deployments:
+        return
+    blocked = _docker_update_blocked_reason()
+    if blocked is not None:
+        click.echo(blocked)
         return
     if check_only:
         for manifest in deployments:
@@ -602,15 +650,28 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     click.echo(f"Running: {cmd_str}")
     if _windows_pip_update_needs_handoff(method):
         handoff_argv = _build_windows_handoff_argv(method.argv)
+        # Refresh Docker deployments in the handoff child only: doing it here
+        # would keep headroom.exe alive while pip tries to replace it.
+        profiles = _running_docker_profiles()
+        handoff_env = (
+            {**os.environ, "HEADROOM_HANDOFF_DOCKER_PROFILES": json.dumps(profiles)}
+            if profiles
+            else None
+        )
         try:
-            subprocess.Popen(handoff_argv)  # noqa: S603 - fixed allowlist plus helper argv
+            subprocess.Popen(handoff_argv, env=handoff_env)  # noqa: S603 - fixed allowlist plus helper argv
         except FileNotFoundError:
             raise click.ClickException(
                 f"`{handoff_argv[0]}` was not found on PATH. Upgrade manually: {cmd_str}"
             ) from None
         click.echo("Upgrade started in a child process so pip can replace headroom.exe.")
         click.echo("Wait for the pip output to finish, then rerun `headroom --version`.")
-        _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
+        if profiles:
+            click.echo(
+                "Docker deployment(s) "
+                + ", ".join(f"'{p}'" for p in profiles)
+                + " will be pulled and recreated after the upgrade succeeds."
+            )
         return
 
     try:

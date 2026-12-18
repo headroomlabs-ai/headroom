@@ -32,7 +32,7 @@ from headroom.install.paths import (
     codex_config_path,
     codex_project_config_path,
 )
-from headroom.install.runtime import runtime_ownership
+from headroom.install.runtime import runtime_ownership, runtime_status
 from headroom.install.state import list_manifests
 from headroom.paths import savings_path
 from headroom.providers.claude import (
@@ -1230,14 +1230,22 @@ def _render(checks: list[CheckResult], port: int, installed: str) -> None:
 
 
 def _docker_managed_profile(manifests: Sequence[DeploymentManifest], port: int) -> str | None:
-    """Profile of the managed Docker deployment serving ``port``, if any."""
+    """Profile of the running managed Docker deployment serving ``port``, if any.
+
+    Manifests outlive a stop, so a stopped profile can share the port a newer
+    profile took over. Only a container Docker reports as running owns the port.
+    """
 
     on_port = [m for m in manifests if m.port == port]
-    chosen = next((m for m in on_port if m.profile == "default"), None)
-    if chosen is None and on_port:
-        chosen = on_port[0]
-    if chosen is not None and runtime_ownership(chosen) == "docker-supervisor":
-        return chosen.profile
+    on_port.sort(key=lambda m: m.profile != "default")
+    for manifest in on_port:
+        if runtime_ownership(manifest) != "docker-supervisor":
+            continue
+        try:
+            if runtime_status(manifest) == "running":
+                return manifest.profile
+        except OSError:
+            continue
     return None
 
 
