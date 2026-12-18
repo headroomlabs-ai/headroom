@@ -138,7 +138,7 @@ def _parse_rule(raw: dict[str, Any], domain: str, source: str) -> Rule:
     if kind == "rewrite":
         try:
             pattern.sub(str(raw["to"]), "")  # re checks the template's group references here
-        except re.error as exc:
+        except (re.error, IndexError) as exc:  # IndexError: unknown \g<name> reference
             raise ConfigurationError(
                 f"Kompress-lite rule {rule_id!r} in {source} has a bad `to`: {exc}. "
                 "Fix it and run `headroom lite check`.",
