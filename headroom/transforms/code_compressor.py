@@ -43,6 +43,7 @@ Reference:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -1568,11 +1569,14 @@ class CodeAwareCompressor(Transform):
                         f" Expires in {ttl_min}m.]"
                     )
 
-                # Sized with a same-length stand-in before anything is stored.
-                marked_tokens = self._estimate_tokens(compressed + _marker("0" * 24), tokenizer)
+                # The store key is SHA-256(original)[:24], so the final marker
+                # is sized with its real hash before anything is stored: a
+                # stand-in of equal length can tokenize differently.
+                key = hashlib.sha256(code.encode()).hexdigest()[:24]
+                marked_tokens = self._estimate_tokens(compressed + _marker(key), tokenizer)
                 if marked_tokens < original_tokens:
                     cache_key = self._store_in_ccr(code, compressed, original_tokens)
-                if not cache_key:
+                if cache_key != key:
                     return CodeCompressionResult(
                         compressed=code,
                         original=code,

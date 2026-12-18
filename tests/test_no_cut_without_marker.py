@@ -245,3 +245,54 @@ def test_ccr_off_by_configuration_keeps_the_unmarked_cut() -> None:
 
     assert len(out) < len(original)
     assert not _marker_hashes(out)
+
+
+class _ZeroRunTokenizer:
+    """One token per character, except a run of 24 zeros is one token.
+
+    Under it the real hash costs 23 tokens more than a ``"0" * 24`` stand-in
+    of the same length, so a footer sized with the stand-in undercounts.
+    """
+
+    def count_text(self, text: str) -> int:
+        return len(text.replace("0" * 24, "\0"))
+
+
+def test_code_footer_is_sized_with_its_real_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reported count is the real one, and a cut the footer eats up is refused."""
+    from types import SimpleNamespace
+
+    from headroom.transforms import code_compressor as cc
+
+    original = "def handler(request):\n" + "    value = request.get('field') * 3\n" * 20
+    tokenizer = _ZeroRunTokenizer()
+    candidate = [""]
+    structure = SimpleNamespace(function_bodies=[], imports=[], function_signatures=[])
+    monkeypatch.setattr(cc, "_check_tree_sitter_available", lambda: True)
+    monkeypatch.setattr(cc.CodeAwareCompressor, "_verify_syntax", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        cc.CodeAwareCompressor,
+        "_compress_with_ast",
+        lambda *_a, **_k: (candidate[0], structure, {}),
+    )
+
+    outcomes = set()
+    # Body lengths across the band where the real footer, but not the
+    # stand-in, pushes the output past the input.
+    for body_len in range(len(original) - 120, len(original) - 40):
+        candidate[0] = original[:body_len]
+        store = CompressionStore()
+        with request_compression_store(store):
+            result = cc.CodeAwareCompressor().compress(
+                original, language="python", tokenizer=tokenizer
+            )
+        out = result.compressed
+        assert result.compressed_tokens == tokenizer.count_text(out)
+        if out == original:
+            outcomes.add("whole")
+            assert not store.get_stats()["entry_count"]
+        else:
+            outcomes.add("cut")
+            assert result.compressed_tokens < result.original_tokens
+            assert store.retrieve(result.cache_key).original_content == original
+    assert outcomes == {"whole", "cut"}, "band does not straddle the savings gate"
