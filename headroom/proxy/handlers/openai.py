@@ -1596,8 +1596,9 @@ def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
     if isinstance(choice, dict):
         name = client_retrieval_tool_name(body.get("tools")) or CCR_TOOL_NAME
         if choice.get("type") == "allowed_tools":
-            return any(
-                isinstance(t, dict) and t.get("name") == name for t in choice.get("tools") or []
+            allowed = choice.get("tools")
+            return isinstance(allowed, list) and any(
+                isinstance(t, dict) and t.get("name") == name for t in allowed
             )
         # Any other object forces one tool (function, custom, hosted, mcp).
         return choice.get("type") == "function" and choice.get("name") == name
@@ -7619,9 +7620,13 @@ class OpenAIHandlerMixin:
         # tool as a top-level function beside it. Any other body with no
         # tools gets its original items back instead of markers.
         client_response_tools = body.get("tools")
-        responses_tool_surface = bool(client_response_tools) or any(
-            isinstance(item, dict) and item.get("type") == "additional_tools"
-            for item in body.get("input") or []
+        _responses_input = body.get("input")
+        responses_tool_surface = bool(client_response_tools) or (
+            isinstance(_responses_input, list)
+            and any(
+                isinstance(item, dict) and item.get("type") == "additional_tools"
+                for item in _responses_input
+            )
         )
         responses_retrieval_eligible = bool(
             responses_tool_surface
