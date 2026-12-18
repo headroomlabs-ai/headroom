@@ -297,7 +297,9 @@ def _apply_rewrite(lines: list[str], rule: Rule) -> list[str]:
         cr = line.endswith("\r")
         body = line[:-1] if cr else line
         new = rule.pattern.sub(rule.to, body)
-        if rule.to == "" and new != body and not new.strip():
+        # Judged on the line the rewrite produces: a non-empty template such
+        # as '\1' can still expand to nothing when its group did not match.
+        if new != body and not new.strip():
             if rule.allow_error or not _ERROR_GUARD.search(body):
                 continue  # a rewrite that empties a line removes it, like a drop
             new = body  # an error line survives, as it would a drop rule
