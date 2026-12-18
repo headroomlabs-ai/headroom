@@ -26,6 +26,19 @@ logger = logging.getLogger(__name__)
 # Tool name constant - used for matching tool calls
 CCR_TOOL_NAME = "headroom_retrieve"
 
+# One description for every provider shape. It says what a marker means (content
+# removed, not shown), when to call (before answering, instead of guessing) and
+# that the call is cheap and is not a re-run or a file read: models told "run it
+# once, read no file" otherwise treat retrieval as forbidden. Fixed text, so the
+# tools array stays byte-stable across turns and processes.
+CCR_TOOL_DESCRIPTION = (
+    "Get back the exact original of content Headroom shortened. A marker such as "
+    "[N lines compressed to M. Retrieve more: hash=...] or <<ccr:HASH ...>> means content "
+    "was removed and is not shown. If your answer could depend on it, call this with that "
+    "hash before answering; do not guess. It returns output that was already produced "
+    "(it does not re-run a command or read a file) and is cheap."
+)
+
 
 @runtime_checkable
 class _HashOwnershipStore(Protocol):
@@ -60,11 +73,7 @@ def create_ccr_tool_definition(
         "type": "function",
         "function": {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -85,11 +94,7 @@ def create_ccr_tool_definition(
         # Anthropic uses a slightly different format
         return {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -112,11 +117,7 @@ def create_ccr_tool_definition(
         return {
             "type": "function",
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results. "
-                "The hash is provided in compression markers like [N items compressed... hash=abc123]."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -135,10 +136,7 @@ def create_ccr_tool_definition(
         # Google/Gemini format
         return {
             "name": CCR_TOOL_NAME,
-            "description": (
-                "Retrieve original uncompressed content that was compressed to save tokens. "
-                "Use this when you need more data than what's shown in compressed tool results."
-            ),
+            "description": CCR_TOOL_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
