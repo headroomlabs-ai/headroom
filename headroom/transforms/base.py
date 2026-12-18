@@ -9,6 +9,7 @@ from typing import Any
 from ..config import TransformResult
 from ..log_safety import describe_exception, safe_id
 from ..tokenizer import Tokenizer
+from ..tokenizers.estimator import EstimatingTokenCounter
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,9 @@ def persist_rust_ccr_entry(original: str, compressed: str, cache_key: str, *, so
         return False
 
 
+_TOKEN_ESTIMATOR = EstimatingTokenCounter()
+
+
 def rust_cut_retrievable(
     original: str, compressed: str, cache_key: str | None, *, enable_ccr: bool, source: str
 ) -> bool:
@@ -65,11 +69,13 @@ def rust_cut_retrievable(
     store kept; otherwise the dropped content is lost for good. A marked
     output is persisted here (see :func:`persist_rust_ccr_entry`). An unmarked
     change is accepted only when CCR is off by configuration (the operator's
-    no-marker mode). A change no shorter than the input saves nothing and is
-    refused before anything is stored. On ``False`` the caller returns the
-    input unchanged.
+    no-marker mode). A change that saves no tokens (by the router's shared
+    estimate) is refused before anything is stored. On ``False`` the caller
+    returns the input unchanged.
     """
-    if compressed != original and len(compressed) >= len(original):
+    if compressed != original and _TOKEN_ESTIMATOR.count_text(
+        compressed
+    ) >= _TOKEN_ESTIMATOR.count_text(original):
         return False
     if cache_key is not None:
         return persist_rust_ccr_entry(original, compressed, cache_key, source=source)

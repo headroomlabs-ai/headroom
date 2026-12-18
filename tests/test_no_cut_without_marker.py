@@ -332,3 +332,37 @@ def test_search_grouping_keeps_a_newline_terminated_input_grouped() -> None:
 
     assert "src/very/long/path/to/module.py" in out.splitlines()
     assert "10:def alpha():" in out.splitlines()
+
+
+def test_search_grouping_that_saves_nothing_goes_back_whole() -> None:
+    """One hit per file: the grouped form only adds separators."""
+    from headroom.transforms.search_compressor import SearchCompressor, SearchCompressorConfig
+
+    original = "".join(f"{name}.py:1:hit\n" for name in "abcde")
+    out = SearchCompressor(SearchCompressorConfig(group_by_file=True)).compress(original).compressed
+
+    assert out == original
+
+
+def test_diff_cut_that_saves_tokens_but_not_characters_is_kept() -> None:
+    """Dense CJK context traded for an ASCII footer still saves tokens."""
+    import json
+    from pathlib import Path
+
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.diff_compressor import DiffCompressor, DiffCompressorConfig
+
+    fixture = Path(__file__).parent / "parity/fixtures/diff_compressor/5d950a94b8c22480.json"
+    fx = json.loads(fixture.read_text())
+    original = fx["input"].replace("    return user.is_valid()", "    # " + "验证用户身份" * 12)
+    assert original != fx["input"]
+    store = CompressionStore()
+    with request_compression_store(store):
+        result = DiffCompressor(DiffCompressorConfig(**fx["config"])).compress(original)
+
+    estimate = EstimatingTokenCounter().count_text
+    assert result.compressed != original
+    assert len(result.compressed) > len(original)
+    assert estimate(result.compressed) < estimate(original)
+    assert result.cache_key is not None
+    assert store.retrieve(result.cache_key).original_content == original
