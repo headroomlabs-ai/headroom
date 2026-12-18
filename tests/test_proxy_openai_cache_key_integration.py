@@ -275,3 +275,60 @@ def test_openai_different_custom_upstream_not_served_from_cache(monkeypatch) -> 
         "https://gateway-a.example/v1/chat/completions",
         "https://gateway-b.example/v1/chat/completions",
     ]
+
+
+def test_openai_reordered_response_format_properties_not_served_from_cache() -> None:
+    """Structured outputs follow the schema's property order, so a
+    ``response_format`` schema that only reorders its properties must reach the
+    upstream, while a repeat of either order is served from cache."""
+    seen: list[list[str]] = []
+
+    def response_format(*names: str) -> dict:
+        schema = {
+            "type": "object",
+            "properties": {name: {"type": "string"} for name in names},
+            "required": ["city", "country"],
+            "additionalProperties": False,
+        }
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": "place", "strict": True, "schema": schema},
+        }
+
+    with _make_cached_proxy_client() as client:
+        proxy = client.app.state.proxy
+
+        async def _fake_retry(method, url, headers, body, stream=False, **kwargs):  # noqa: ANN001
+            seen.append(list(body["response_format"]["json_schema"]["schema"]["properties"]))
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"chatcmpl_{len(seen)}",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": f"resp-{len(seen)}"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+                },
+            )
+
+        proxy._retry_request = _fake_retry
+        headers = {"authorization": "Bearer test-key"}
+        city_first = ("city", "country")
+        country_first = ("country", "city")
+        responses = [
+            client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json=_body(response_format=response_format(*order)),
+            )
+            for order in (city_first, country_first, city_first, country_first)
+        ]
+
+    assert [r.status_code for r in responses] == [200] * 4
+    assert [_content(r) for r in responses] == ["resp-1", "resp-2", "resp-1", "resp-2"]
+    assert seen == [list(city_first), list(country_first)]

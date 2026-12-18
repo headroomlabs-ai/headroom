@@ -557,9 +557,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
       0. ``telemetry.session.record_outcome(...)`` — anonymous session beacon
          (opt-in, no-op unless ``HEADROOM_TELEMETRY`` is on). Runs ahead of the
          5xx guard below so session error rates see upstream failures.
-      1. ``handler.metrics.record_request(...)`` — Prometheus / SavingsTracker
-      2. ``handler.cost_tracker.record_tokens(...)`` — cost dashboard
-         (skipped when cost_tracker is None, i.e. ``--no-cost``)
+      1. ``handler.cost_tracker.record_tokens(...)`` — cost dashboard
+         (skipped when cost_tracker is None, i.e. ``--no-cost``). Runs
+         first so the dollars it books at the request's selected price
+         can be carried into the savings history below (#3825): history
+         used to reprice the request through its own estimator, which
+         knows neither operator overrides nor the built-in table, so a
+         fully-cached operator-priced request booked $0.50 in the ledger
+         while daily history reported the $1.50 fallback.
+      2. ``handler.metrics.record_request(...)`` — Prometheus / SavingsTracker
       3. ``handler.logger.log(RequestLog(...))`` — per-request log feed
          (skipped when logger is None, i.e. ``--no-request-logging``)
       4. structured PERF log line — consumed by ``headroom perf``
@@ -814,7 +820,54 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
-    # 1. Prometheus / SavingsTracker.
+    # 1. Cost tracker (optional). Booked first so its selected-price
+    # dollars can be carried into the savings history in step 2 (#3825):
+    # history previously repriced the request through its own estimator
+    # and disagreed with the ledger on operator-priced and built-in-table
+    # models. ``record_tokens`` returns the dollars it booked.
+    booked_input_usd: float | None = None
+    booked_read_usd: float | None = None
+    booked_output_usd: float | None = None
+    cost_tracker = getattr(handler, "cost_tracker", None)
+    if cost_tracker is not None:
+        booked_usd = cost_tracker.record_tokens(
+            outcome.model,
+            booked_tokens_saved,
+            billed_input_tokens,
+            cache_read_tokens=outcome.cache_read_tokens,
+            cache_write_tokens=outcome.cache_write_tokens,
+            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
+            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
+            uncached_tokens=outcome.uncached_input_tokens,
+            cache_inferred=outcome.cache_inferred,
+            output_tokens=outcome.output_tokens,
+            # Same figure already handed to metrics.record_request below. The
+            # cost tracker feeds the dashboard's per-model table, which read
+            # compression only while its own headline counted both layers.
+            tool_schema_saved=tool_search_saved,
+            replayed_saved=replayed_tokens_saved,
+            provider_reported=input_provider_reported,
+            # Per-lookup price + provenance resolved above (#3732): an
+            # unknown-to-LiteLLM model books the provider's fallback price as
+            # an estimated-provenance entry instead of $0, so the selected
+            # budget policy applies to it like any other spend.
+            price_basis=price_basis,
+            pricing=pricing,
+            **({"pricing_override": True} if pricing_override else {}),
+            # Prices the tool savings as metrics.record_request does below.
+            provider=outcome.provider,
+            # The savings tier follows the local count too, as it does for
+            # metrics.record_request; spend stays on the billed count above.
+            local_tokens=outcome.optimized_tokens,
+        )
+        # A tracker that predates the booked-dollars return (test doubles)
+        # yields None or an empty tuple; history then derives the
+        # selection from the resolved price below instead of crashing
+        # the funnel.
+        if isinstance(booked_usd, tuple) and len(booked_usd) == 3:
+            booked_input_usd, booked_read_usd, booked_output_usd = booked_usd
+
+    # 2. Prometheus / SavingsTracker.
     await handler.metrics.record_request(
         provider=outcome.provider,
         model=outcome.model,
@@ -848,36 +901,16 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         # OpenAI never charges.
         cache_inferred=outcome.cache_inferred,
         input_provider_reported=input_provider_reported,
+        # The dollars step 1 booked at this request's selected price,
+        # carried into history verbatim (#3825). All None under
+        # ``--no-cost``, where the resolved price below lets history
+        # derive the same selection itself.
+        selected_input_cost_usd=booked_input_usd,
+        selected_cache_read_cost_usd=booked_read_usd,
+        selected_output_cost_usd=booked_output_usd,
+        selected_pricing=pricing,
+        pricing_override=pricing_override,
     )
-
-    # 2. Cost tracker (optional).
-    cost_tracker = getattr(handler, "cost_tracker", None)
-    if cost_tracker is not None:
-        cost_tracker.record_tokens(
-            outcome.model,
-            booked_tokens_saved,
-            billed_input_tokens,
-            cache_read_tokens=outcome.cache_read_tokens,
-            cache_write_tokens=outcome.cache_write_tokens,
-            cache_write_5m_tokens=outcome.cache_write_5m_tokens,
-            cache_write_1h_tokens=outcome.cache_write_1h_tokens,
-            uncached_tokens=outcome.uncached_input_tokens,
-            cache_inferred=outcome.cache_inferred,
-            output_tokens=outcome.output_tokens,
-            # Same figure already handed to metrics.record_request above. The
-            # cost tracker feeds the dashboard's per-model table, which read
-            # compression only while its own headline counted both layers.
-            tool_schema_saved=tool_search_saved,
-            replayed_saved=replayed_tokens_saved,
-            provider_reported=input_provider_reported,
-            # Per-lookup price + provenance resolved above (#3732): an
-            # unknown-to-LiteLLM model books the provider's fallback price as
-            # an estimated-provenance entry instead of $0, so the selected
-            # budget policy applies to it like any other spend.
-            price_basis=price_basis,
-            pricing=pricing,
-            **({"pricing_override": True} if pricing_override else {}),
-        )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
     #    copied into ``tags["client"]`` so the dashboard's existing

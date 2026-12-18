@@ -97,10 +97,28 @@ def chmod_owner_only(path: Path, mode: int) -> bool:
 
 
 def validate_profile_name(profile: str) -> str:
-    """Validate and normalize a deployment profile name."""
+    """Validate and normalize a deployment profile name.
 
-    if profile in {".", ".."} or not _PROFILE_RE.fullmatch(profile):
+    A trailing dot is accepted here so a deployment created before
+    :func:`validate_new_profile_name` existed can still be loaded, restarted and
+    removed (its runner scripts and supervisor entries pass that exact name).
+    """
+
+    if not _PROFILE_RE.fullmatch(profile) or not profile.strip("."):
         raise click.ClickException(f"Invalid profile name '{profile}'")
+    return profile
+
+
+def validate_new_profile_name(profile: str) -> str:
+    """Validate a name for a profile about to be CREATED.
+
+    Windows drops a trailing dot from a path component, so "demo." would address
+    the directory of "demo" and overwrite its manifest.
+    """
+
+    validate_profile_name(profile)
+    if profile.endswith("."):
+        raise click.ClickException(f"Invalid profile name '{profile}': must not end with a dot")
     return profile
 
 

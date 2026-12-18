@@ -97,6 +97,16 @@ _READ_ENABLED = os.environ.get("HEADROOM_MCP_READ", "off").lower().strip() in (
     "enabled",
 )
 
+# Set HEADROOM_MCP_STATS=off to hide headroom_stats, for hosts that already show
+# savings in their own UI and don't want a second, differently scoped figure.
+_STATS_ENABLED = os.environ.get("HEADROOM_MCP_STATS", "on").lower().strip() not in (
+    "off",
+    "false",
+    "0",
+    "no",
+    "disabled",
+)
+
 DEFAULT_PROXY_URL = os.environ.get("HEADROOM_PROXY_URL", "http://127.0.0.1:8787")
 
 # MCP 2.x removed ``Server.request_context``; the per-request context is now only
@@ -169,11 +179,12 @@ def _format_session_summary(
     with_hr = cost.get("with_headroom_usd", 0)
     saved = cost.get("total_saved_usd", 0)
     pct = cost.get("savings_pct", 0)
+    pct_text = f"{pct}%" if cost.get("savings_pct_available", True) else "rate unavailable"
     if without > 0:
         lines.append("Cost Impact:")
         lines.append(f"  Without Headroom:  ${without:.2f}")
         lines.append(f"  With Headroom:     ${with_hr:.2f}")
-        lines.append(f"  You saved:         ${saved:.2f} ({pct}%)")
+        lines.append(f"  You saved:         ${saved:.2f} ({pct_text})")
         breakdown = cost.get("breakdown", {})
         cache_s = breakdown.get("cache_savings_usd", 0)
         comp_s = breakdown.get("compression_savings_usd", 0)
@@ -801,20 +812,24 @@ class HeadroomMCPServer:
                     "required": ["hash"],
                 },
             ),
-            Tool(
-                name=STATS_TOOL_NAME,
-                description=(
-                    "Show compression statistics for this session: "
-                    "total compressions, tokens saved, estimated cost savings, "
-                    "and recent compression events."
-                ),
-                input_schema={
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
-            ),
         ]
+
+        if _STATS_ENABLED:
+            tools.append(
+                Tool(
+                    name=STATS_TOOL_NAME,
+                    description=(
+                        "Show compression statistics for this session: "
+                        "total compressions, tokens saved, estimated cost savings, "
+                        "and recent compression events."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                )
+            )
 
         # Conditionally add headroom_read (behind feature flag)
         if _READ_ENABLED:
@@ -872,7 +887,7 @@ class HeadroomMCPServer:
                 result = await self._handle_compress(arguments)
             elif name == CCR_TOOL_NAME:
                 result = await self._handle_retrieve(arguments)
-            elif name == STATS_TOOL_NAME:
+            elif name == STATS_TOOL_NAME and _STATS_ENABLED:
                 result = await self._handle_stats()
             elif name == READ_TOOL_NAME and _READ_ENABLED:
                 result = await self._handle_read(arguments)

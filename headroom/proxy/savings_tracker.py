@@ -597,6 +597,7 @@ def estimate_request_savings_usd(
         Region,
         long_context_premium_avoided_usd,
         long_context_threshold,
+        price_deferred_tool_savings,
         price_savings,
         weakest_basis,
     )
@@ -614,9 +615,14 @@ def estimate_request_savings_usd(
     # Compression that kept the prompt under the threshold avoided the long
     # card on the whole request: the removed tokens are priced at that card,
     # and the forwarded input and generated output premiums are added on top.
-    forwarded = max(mix.billed, max(_coerce_int(local_input_tokens), 0))
+    # Decided on the billed count where the provider reported one, since its
+    # tier is what the premium is avoided against; the local count stands in
+    # only without a breakdown. A local count already over the threshold must
+    # not rule out a crossing the billed prompt made.
+    forwarded = mix.billed if mix.has_signal() else max(_coerce_int(local_input_tokens), 0)
     crossed = (
-        not long_context and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
+        forwarded <= threshold
+        and forwarded + max(_coerce_int(compression_tokens_saved), 0) > threshold
     )
 
     def _price(tokens: Any, region: Region, *, long_tier: bool) -> PricedSavings:
@@ -627,8 +633,9 @@ def estimate_request_savings_usd(
             region=region,
             long_context=long_tier,
             provider=provider,
-            # Matches the blended rate the flat estimators fall back to, so an
-            # unpriceable model reports the same dollars it always has.
+            # The blended rate the flat estimators fall back to. For a model the
+            # catalog lacks, it is split by the model family's cache ratios when
+            # the request reported a cache breakdown, and charged flat otherwise.
             fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
         )
 
@@ -637,7 +644,13 @@ def estimate_request_savings_usd(
     compression = _price(
         compression_tokens - replayed_tokens, Region.LIVE_ZONE, long_tier=long_context or crossed
     )
-    tool_schema = _price(tool_schema_tokens_saved, Region.PREFIX, long_tier=long_context)
+    tool_schema = price_deferred_tool_savings(
+        max(_coerce_int(tool_schema_tokens_saved), 0),
+        model=model,
+        mix=mix,
+        provider=provider,
+        fallback_rate_per_token=DEFAULT_FALLBACK_INPUT_COST_PER_TOKEN,
+    )
     # Same tier as the fresh share: the uncompressed prompt would have carried
     # both across the threshold.
     replayed = _price(replayed_tokens, Region.HISTORY, long_tier=long_context or crossed)
@@ -695,6 +708,106 @@ def _fallback_unknown_input_cost_usd(
     if use_breakdown:
         return float(cache_read) * 0.5 * fallback + float(cache_write + uncached) * fallback
     return float(total_input_tokens) * fallback
+
+
+def _selected_spend_usd(
+    model: str,
+    *,
+    input_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    cache_write_5m_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
+    uncached_input_tokens: int = 0,
+    cache_inferred: bool = False,
+    output_tokens: int = 0,
+    selected_pricing: tuple[float, float] | None = None,
+    pricing_override: bool = False,
+    provider: str | None = None,
+) -> tuple[float | None, float | None, float | None]:
+    """Spend at the price selected for this request, mirroring the ledger.
+
+    The cost ledger books each request at one selected price (operator
+    override -> catalog -> provider fallback, #3825). History used to
+    reprice the same request through ``_estimate_input_cost_usd``, which
+    knows neither operator overrides nor the provider's built-in table:
+    a fully-cached request on an operator-priced model booked $0.50 in
+    the ledger while daily history reported the $1.50 unknown-model
+    fallback. When the funnel hands over the dollars the ledger booked,
+    those win outright (see ``record_request``); this derivation is the
+    ``--no-cost`` counterpart, resolving the same selection the ledger
+    would have made: an override prices at the provider's 50% cache-read
+    convention, a catalog row keeps its native cache/context tiers, and
+    a provider-resolved price with no catalog row stands in at that
+    convention. ``(None, None, None)`` when no selected price exists --
+    the caller keeps its estimator for every component.
+    """
+    total_input_tokens = _coerce_int(input_tokens)
+    cache_read = max(_coerce_int(cache_read_tokens), 0)
+    cache_write = 0 if cache_inferred else max(_coerce_int(cache_write_tokens), 0)
+    write_1h = 0 if cache_inferred else min(max(_coerce_int(cache_write_1h_tokens), 0), cache_write)
+    write_5m = cache_write - write_1h
+    uncached = max(_coerce_int(uncached_input_tokens), 0)
+    use_breakdown = (cache_read + cache_write + uncached) > 0
+    billed = (cache_read + cache_write + uncached) if use_breakdown else total_input_tokens
+    if billed <= 0 and _coerce_int(output_tokens) <= 0:
+        return None, None, None
+
+    # Derivation engages only when a price was actually selected for the
+    # request. A direct caller that supplies none keeps the estimator's
+    # semantics exactly -- the estimator is itself catalog-aware, so no
+    # selected price is lost by standing aside here.
+    if selected_pricing is None:
+        return None, None, None
+
+    rates: tuple[float, float, float, float] | None = None
+    output_rate: float | None = None
+    if pricing_override:
+        input_price = float(selected_pricing[0]) / 1_000_000
+        rates = (0.5 * input_price, input_price, input_price, input_price)
+        output_rate = float(selected_pricing[1]) / 1_000_000
+    else:
+        try:
+            from headroom.pricing.counterfactual import (
+                long_context_threshold,
+                resolve_rates,
+            )
+
+            long_context = billed > long_context_threshold(model)
+            catalog = resolve_rates(
+                model, long_context=long_context, provider=provider, for_billing=True
+            )
+        except Exception:  # noqa: BLE001 -- bookkeeping must not break a response
+            catalog = None
+        if catalog is not None:
+            rates = (catalog.read, catalog.write_5m, catalog.write_1h, catalog.uncached)
+            # The catalog priced the input buckets, so the output estimator
+            # reads the same row's output rate (a free row stays $0).
+            output_rate = None
+        elif selected_pricing is not None:
+            input_price = float(selected_pricing[0]) / 1_000_000
+            rates = (0.5 * input_price, input_price, input_price, input_price)
+            output_rate = float(selected_pricing[1]) / 1_000_000
+    if rates is None:
+        return None, None, None
+
+    read_price, write_5m_price, write_1h_price, input_price = rates
+    if use_breakdown:
+        read_usd = float(cache_read) * read_price
+        input_usd = (
+            read_usd
+            + float(write_5m) * write_5m_price
+            + float(write_1h) * write_1h_price
+            + float(uncached) * input_price
+        )
+    else:
+        read_usd = 0.0
+        input_usd = float(total_input_tokens) * input_price
+    if output_rate is not None:
+        output_usd: float | None = float(max(_coerce_int(output_tokens), 0)) * output_rate
+    else:
+        output_usd = _estimate_output_cost_usd(model, max(_coerce_int(output_tokens), 0))
+    return input_usd, read_usd, output_usd
 
 
 def _estimate_input_cost_usd(
@@ -1225,12 +1338,30 @@ class SavingsTracker:
         project: str | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_5m_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         uncached_input_tokens: int = 0,
         # True when the write count duplicates uncached input rather than a
         # separately billed provider bucket.
         cache_inferred: bool = False,
         total_input_tokens: int | None = None,
         total_input_cost_usd: float | None = None,
+        # The dollars the cost ledger booked for THIS request at its
+        # selected price (#3825). History carries them verbatim instead of
+        # repricing the request through the estimator below, which knows
+        # neither operator overrides nor the provider's built-in table --
+        # a fully-cached operator-priced request booked $0.50 in the
+        # ledger while daily history reported the $1.50 fallback. A None
+        # component falls back to ``selected_pricing`` derivation, then
+        # to the estimator, for that component only.
+        selected_input_cost_usd: float | None = None,
+        selected_cache_read_cost_usd: float | None = None,
+        selected_output_cost_usd: float | None = None,
+        # Provider-resolved per-1M (input, output) price for this request,
+        # used to derive the selected dollars when no ledger booked them
+        # (``--no-cost``). ``pricing_override`` marks it operator-selected.
+        selected_pricing: tuple[float, float] | None = None,
+        pricing_override: bool = False,
         # Mixed value types: per-layer dollars plus the string `basis` label
         # that says how soundly they were priced. See
         # ``estimate_request_savings_usd``, which produces it.
@@ -1331,9 +1462,44 @@ class SavingsTracker:
         # an input-only denominator, which overstates the rate. Estimated from
         # the same rate table as the output SAVINGS beside it, so the two are
         # consistent even when litellm has no price for the model.
-        delta_output_cost_usd = _estimate_output_cost_usd(
+        # Selected-price spend for this request (#3825): the ledger's
+        # booked dollars when the funnel carried them over, else the same
+        # selection derived from the provider-resolved price. Each
+        # component falls back independently, so a request the ledger
+        # could price for input but not output keeps its booked input
+        # dollars and estimates only the output side.
+        derived_input_usd, derived_read_usd, derived_output_usd = _selected_spend_usd(
             model,
-            max(_coerce_int(output_tokens), 0),
+            input_tokens=delta_input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_write_5m_tokens=cache_write_5m_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
+            uncached_input_tokens=uncached_input_tokens,
+            cache_inferred=cache_inferred,
+            output_tokens=output_tokens,
+            selected_pricing=selected_pricing,
+            pricing_override=pricing_override,
+            provider=provider,
+        )
+        chosen_input_usd = (
+            selected_input_cost_usd if selected_input_cost_usd is not None else derived_input_usd
+        )
+        chosen_read_usd = (
+            selected_cache_read_cost_usd
+            if selected_cache_read_cost_usd is not None
+            else derived_read_usd
+        )
+        chosen_output_usd = (
+            selected_output_cost_usd if selected_output_cost_usd is not None else derived_output_usd
+        )
+        delta_output_cost_usd = (
+            chosen_output_usd
+            if chosen_output_usd is not None
+            else _estimate_output_cost_usd(
+                model,
+                max(_coerce_int(output_tokens), 0),
+            )
         )
         delta_cache_savings_usd = (
             max(_coerce_float(priced.get("provider_cache")), 0.0)
@@ -1351,15 +1517,19 @@ class SavingsTracker:
         delta_tool_savings_usd = (
             max(_coerce_float(priced.get("tool_schema")), 0.0) if priced is not None else 0.0
         )
-        delta_input_cost_usd = _estimate_input_cost_usd(
-            model,
-            delta_input_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=cache_write_tokens,
-            uncached_input_tokens=uncached_input_tokens,
-            cache_inferred=cache_inferred,
+        delta_input_cost_usd = (
+            chosen_input_usd
+            if chosen_input_usd is not None
+            else _estimate_input_cost_usd(
+                model,
+                delta_input_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+            )
         )
-        # What this request's cache reads cost, priced by the same estimator
+        # What this request's cache reads cost, priced by the same selection
         # that priced the read component of the input bill above, so the two
         # cannot drift. Accumulated into the lifetime block and persisted in
         # every checkpoint: the history rollup diffs this booked figure
@@ -1368,13 +1538,17 @@ class SavingsTracker:
         # without changing the other (the persisted total) whenever the
         # fallback basis moved (#3825 re-review).
         delta_cache_read_cost_usd = (
-            _estimate_input_cost_usd(
-                model,
-                delta_cache_read_tokens,
-                cache_read_tokens=delta_cache_read_tokens,
+            chosen_read_usd
+            if chosen_read_usd is not None
+            else (
+                _estimate_input_cost_usd(
+                    model,
+                    delta_cache_read_tokens,
+                    cache_read_tokens=delta_cache_read_tokens,
+                )
+                if delta_cache_read_tokens > 0
+                else 0.0
             )
-            if delta_cache_read_tokens > 0
-            else 0.0
         )
 
         with self._lock:
@@ -1586,9 +1760,34 @@ class SavingsTracker:
         # provider never billed), not a metric that aggregate stores, so it
         # must not survive into that call.
         cache_inferred = bool(metrics.pop("cache_inferred", False))
+        # Same pop discipline for the selected-price inputs (#3825): they
+        # price this aggregate's input dollars at the price the ledger
+        # booked, and must not survive into the forwarded call.
+        selected_input_usd = metrics.pop("selected_input_cost_usd", None)
+        metrics.pop("selected_cache_read_cost_usd", None)
+        metrics.pop("selected_output_cost_usd", None)
+        selected_pricing = metrics.pop("selected_pricing", None)
+        pricing_override = bool(metrics.pop("pricing_override", False))
+        if selected_input_usd is None:
+            selected_input_usd, _, _ = _selected_spend_usd(
+                model,
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                cache_write_5m_tokens=_coerce_int(metrics.get("cache_write_5m_tokens")),
+                cache_write_1h_tokens=_coerce_int(metrics.get("cache_write_1h_tokens")),
+                uncached_input_tokens=uncached_input_tokens,
+                cache_inferred=cache_inferred,
+                output_tokens=_coerce_int(metrics.get("output_tokens")),
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
+                provider=metrics.get("provider"),
+            )
         metrics.setdefault(
             "input_usd",
-            _estimate_input_cost_usd(
+            selected_input_usd
+            if selected_input_usd is not None
+            else _estimate_input_cost_usd(
                 model,
                 input_tokens,
                 cache_read_tokens=cache_read_tokens,

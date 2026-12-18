@@ -316,13 +316,13 @@ DEFAULT_VERBATIM_EXCLUDE_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# File-READ tools whose output the excluded-tool lossless fold must never
-# REWRITE. A strictly weaker protection than DEFAULT_VERBATIM_EXCLUDE_TOOLS
-# above, and that gap is the whole reason there are two sets: this one gates only
-# the fold, so these tools keep cross-turn dedup and the age-based fall-through.
+# File-READ tools whose output must never be REWRITTEN while it is fresh: not by
+# the excluded-tool lossless fold and not by a cross-turn dedup pointer. A weaker
+# protection than DEFAULT_VERBATIM_EXCLUDE_TOOLS above, and that gap is the
+# reason there are two sets: these tools keep the age-based lossy fall-through.
 #
-# The failure being fixed: a read tool that returns raw file bytes (Codex-style
-# `read`, custom agents, /v1/compress callers naming their own tools) hands
+# The fold: a read tool that returns raw file bytes (Codex-style `read`, custom
+# agents, /v1/compress callers naming their own tools) hands
 # `_lossless_compact_excluded` a pretty-printed JSON file, which json-min's it.
 # That fold is data-lossless and the proxy can invert it -- but the inverse runs
 # on OUR side, while the copy that has to match on disk is typed by the MODEL out
@@ -335,19 +335,18 @@ DEFAULT_VERBATIM_EXCLUDE_TOOLS: frozenset[str] = frozenset(
 # that Read "Returns exact file content needed for Edit tool's old_string
 # matching"; this is what makes that true instead of aspirational.
 #
-# Why NOT just add these to DEFAULT_VERBATIM_EXCLUDE_TOOLS, which would have been
-# the one-line fix: that set also gates cross-turn dedup and the age-based lossy
-# fall-through, and neither shares the failure mode. Dedup replaces a repeat with
-# an in-context pointer to an EARLIER copy that is never rewritten (the
-# keep-earliest invariant in transforms/cross_turn_dedup.py), so the true bytes
-# stay physically in the window for the model to copy from; the fold leaves them
-# nowhere at all. Measured on one file read three times, dedup is worth ~66% of
-# those tokens -- the largest Read-side saving there is, and the one that still
-# fires on Claude Code's `cat -n`-shaped Read output, where the fold never fires
-# in the first place. Buying byte-exactness with dedup would be paying the large
-# bill to plug the small leak. `view` stays in the stricter set above: that was a
-# deliberate, documented call for Copilot and loosening it is not this change's
-# business.
+# Cross-turn dedup (#5064): the fold pointer, `[↑NL same as msg M: 'anchor']`,
+# keeps the earlier copy in the window (keep-earliest), which is why reads were
+# first left dedup-able here. But `msg M` is Headroom's own message index, which
+# no client shows the model, the pointer carries no CCR hash for
+# `headroom_retrieve`, and a re-read after an edit comes back as pointers
+# stitched to the few changed lines. The model re-reads a file to see its
+# current bytes, so it has to be shown them. This costs the Read-side dedup
+# saving (measured at ~66% of the tokens of one file read three times).
+#
+# Three consumers: ContentRouter's two per-block fold guards (OpenAI chat +
+# Anthropic blocks), _cross_turn_dedup_messages's protection set, and
+# proxy/handlers/openai.py's byte_exact_call_ids (Responses fold + dedup).
 DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS: frozenset[str] = frozenset(
     {
         "Read",

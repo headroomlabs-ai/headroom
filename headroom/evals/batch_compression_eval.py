@@ -40,6 +40,12 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
+from headroom.evals.anthropic_compat import (
+    anthropic_response_text,
+    anthropic_thinking_kwargs,
+    anthropic_thinking_params,
+    is_sonnet_5_5,
+)
 from headroom.evals.metrics import (
     compute_exact_match,
     compute_f1,
@@ -47,6 +53,7 @@ from headroom.evals.metrics import (
     compute_semantic_similarity,
 )
 from headroom.offline import guard_egress
+from headroom.tokenizers.tiktoken_counter import TiktokenLoadError, load_encoding
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
 logger = logging.getLogger(__name__)
@@ -74,21 +81,22 @@ class BatchRequest:
 
     custom_id: str
     messages: list[dict[str, Any]]
-    model: str = "claude-sonnet-4-20250514"
+    model: str = "claude-sonnet-5-5"
     max_tokens: int = 1024
     temperature: float = 0.0
 
     def to_anthropic_format(self) -> dict[str, Any]:
         """Convert to Anthropic batch API format."""
-        return {
-            "custom_id": self.custom_id,
-            "params": {
-                "model": self.model,
-                "max_tokens": self.max_tokens,
-                "temperature": self.temperature,
-                "messages": self.messages,
-            },
+        params: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "messages": self.messages,
+            **anthropic_thinking_params(self.model),
         }
+        # Claude Sonnet 5.5 rejects sampling parameters.
+        if not is_sonnet_5_5(self.model):
+            params["temperature"] = self.temperature
+        return {"custom_id": self.custom_id, "params": params}
 
     def to_openai_format(self) -> dict[str, Any]:
         """Convert to OpenAI batch API format."""
@@ -936,7 +944,7 @@ def get_all_test_cases() -> list[BatchTestCase]:
 class TokenCounter:
     """Token counter for evaluation."""
 
-    def __init__(self, model: str = "claude-sonnet-4-20250514"):
+    def __init__(self, model: str = "claude-sonnet-5-5"):
         self.model = model
         self._tokenizer: Any = None
 
@@ -1024,9 +1032,9 @@ class BatchCompressionEvaluator:
     def _get_default_model(self, provider: str) -> str:
         """Get default model for provider."""
         return {
-            "anthropic": "claude-sonnet-4-20250514",
+            "anthropic": "claude-sonnet-5-5",
             "openai": "gpt-4o",
-        }.get(provider, "claude-sonnet-4-20250514")
+        }.get(provider, "claude-sonnet-5-5")
 
     def _init_llm_client(self) -> Any:
         """Initialize LLM client."""
@@ -1059,8 +1067,9 @@ class BatchCompressionEvaluator:
                 model=self.model,
                 max_tokens=1024,
                 messages=messages,
+                **anthropic_thinking_kwargs(self.model),
             )
-            return str(response.content[0].text)
+            return anthropic_response_text(response)
         elif self.provider == "openai":
             response = self._llm_client.chat.completions.create(
                 model=self.model,
@@ -1297,17 +1306,35 @@ class BatchCompressionEvaluator:
 
 @dataclass
 class TokenCountAccuracyResult:
-    """Result of token counting accuracy evaluation."""
+    """Result of token counting accuracy evaluation.
+
+    When the reference tokenizer cannot load (``reference_error`` is set), no
+    accuracy was measured: the scores are ``None`` and each result carries only
+    Headroom's own estimate.
+    """
 
     model: str
     test_cases: int
-    exact_matches: int
-    avg_error_percent: float
-    max_error_percent: float
+    exact_matches: int | None
+    avg_error_percent: float | None
+    max_error_percent: float | None
     results: list[dict[str, Any]] = field(default_factory=list)
+    reference_error: str | None = None
+
+    @property
+    def reference_available(self) -> bool:
+        return self.reference_error is None
 
     def summary(self) -> str:
         """Generate summary."""
+        if (
+            self.exact_matches is None
+            or self.avg_error_percent is None
+            or self.max_error_percent is None
+        ):
+            return f"""=== Token Counting Accuracy ({self.model}) ===
+Test cases: {self.test_cases}
+Accuracy not measured: reference tokenizer unavailable ({self.reference_error})"""
         return f"""=== Token Counting Accuracy ({self.model}) ===
 Test cases: {self.test_cases}
 Exact matches: {self.exact_matches} ({self.exact_matches / self.test_cases:.1%})
@@ -1316,7 +1343,7 @@ Max error: {self.max_error_percent:.2f}%"""
 
 
 def evaluate_token_counting_accuracy(
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5-5",
 ) -> TokenCountAccuracyResult:
     """Evaluate token counting accuracy against provider's official count.
 
@@ -1346,20 +1373,30 @@ def evaluate_token_counting_accuracy(
     results = []
     errors = []
 
+    # Note: In a real implementation, we would call the API and check the
+    # actual token count from the response. For now, we compare against a
+    # reference tokenizer, resolved once up front: without it there is nothing
+    # to measure against, and another estimate must not stand in for it.
+    try:
+        # Bounded and offline-aware, unlike a bare tiktoken.get_encoding.
+        enc = load_encoding("cl100k_base")
+    except (ImportError, TiktokenLoadError) as exc:
+        return TokenCountAccuracyResult(
+            model=model,
+            test_cases=len(test_texts),
+            exact_matches=None,
+            avg_error_percent=None,
+            max_error_percent=None,
+            results=[
+                {"text_length": len(text), "estimated_tokens": token_counter.count_text(text)}
+                for text in test_texts
+            ],
+            reference_error=str(exc),
+        )
+
     for text in test_texts:
         estimated = token_counter.count_text(text)
-
-        # Note: In a real implementation, we would call the API and check
-        # the actual token count from the response. For now, we compare
-        # against a reference tokenizer.
-        try:
-            import tiktoken
-
-            enc = tiktoken.get_encoding("cl100k_base")
-            actual = len(enc.encode(text))
-        except ImportError:
-            # Fallback: assume estimate is close
-            actual = len(text) // 4
+        actual = len(enc.encode(text))
 
         error_percent = abs(estimated - actual) / max(actual, 1) * 100
         errors.append(error_percent)
@@ -1513,6 +1550,8 @@ def main() -> None:
                 json.dump(
                     {
                         "model": token_results.model,
+                        "reference_available": token_results.reference_available,
+                        "reference_error": token_results.reference_error,
                         "test_cases": token_results.test_cases,
                         "exact_matches": token_results.exact_matches,
                         "avg_error_percent": token_results.avg_error_percent,

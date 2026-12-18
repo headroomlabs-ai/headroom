@@ -45,6 +45,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
+from headroom.proxy.upstream_watchdog import gateway_timeout_status
+
 logger = logging.getLogger("headroom.proxy")
 
 DEFAULT_BUFFERED_CCR_GRACE_SECONDS = 5.0
@@ -322,13 +324,14 @@ def buffered_ccr_asgi_call(
                     except Exception as exc:
                         await record_failed(provider=fmt.provider)
                         logger.error(f"[{request_id}] Request failed: {type(exc).__name__}: {exc}")
+                        status = gateway_timeout_status(exc, 502)
                         if committed:
-                            await _send_committed_failure(send, fmt, status=502, body=None)
+                            await _send_committed_failure(send, fmt, status=status, body=None)
                             return
                         await send(
                             {
                                 "type": "http.response.start",
-                                "status": 502,
+                                "status": status,
                                 "headers": [(b"content-type", b"application/json")],
                             }
                         )

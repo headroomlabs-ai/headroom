@@ -17,12 +17,18 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from headroom.offline import pin_litellm_cost_map_local
+from headroom.offline import (
+    OfflineEgressBlocked,
+    guard_egress,
+    note_refusal,
+    pin_litellm_cost_map_local,
+)
 from headroom.providers.bedrock_models import newest_snapshot
 from headroom.proxy.public_errors import client_message
 from headroom.utils import format_exception_message
@@ -265,7 +271,8 @@ def _fetch_bedrock_inference_profiles(
 
     If the API call fails (wrong credentials, network error, permission
     denied, etc.) the function logs a warning and returns a static
-    fallback map so the proxy can still start.
+    fallback map so the proxy can still start. Under ``HEADROOM_OFFLINE`` the
+    call is not made at all and the same static map is returned.
 
     Args:
         region: AWS region (e.g., "us-east-1", "eu-central-1")
@@ -299,6 +306,13 @@ def _fetch_bedrock_inference_profiles(
         return model_map
 
     try:
+        # Discovery is a request Headroom makes on its own, to a host it derived
+        # from the region, so HEADROOM_OFFLINE refuses it (#5143). Forwarding
+        # the caller's requests to Bedrock is user traffic and is not guarded.
+        guard_egress(
+            "Bedrock inference-profile discovery",
+            f"the Bedrock API in {region} (the static model map is used instead)",
+        )
         session = boto3.Session(profile_name=profile_name) if profile_name else boto3.Session()
         bedrock_client = session.client("bedrock", region_name=region)
         response = bedrock_client.list_inference_profiles(typeEquals="SYSTEM_DEFINED")
@@ -330,6 +344,11 @@ def _fetch_bedrock_inference_profiles(
                     model_map[normalized] = f"bedrock/{profile_id}"
 
         logger.info(f"Fetched {len(model_map)} Bedrock inference profiles for region {region}")
+    except OfflineEgressBlocked as blocked:
+        # A policy decision, not a failure. Not cached, so a process that
+        # leaves offline mode discovers profiles on its next backend.
+        note_refusal(blocked, logger)
+        return _build_bedrock_fallback_map(region)
     except Exception as e:
         logger.warning(
             f"Failed to fetch Bedrock inference profiles for region {region}: {e}. "
@@ -657,7 +676,13 @@ def _anthropic_usage_from_litellm(litellm_usage: Any) -> dict[str, Any]:
     details = getattr(litellm_usage, "prompt_tokens_details", None)
     if details is not None:
         cache_read = cache_read or int(getattr(details, "cached_tokens", 0) or 0)
-        cache_write = cache_write or int(getattr(details, "cache_creation_tokens", 0) or 0)
+        # LiteLLM's canonical OpenAI-dialect write field is cache_write_tokens;
+        # cache_creation_tokens is its older alias.
+        cache_write = cache_write or int(
+            getattr(details, "cache_write_tokens", 0)
+            or getattr(details, "cache_creation_tokens", 0)
+            or 0
+        )
     prompt_tokens = int(getattr(litellm_usage, "prompt_tokens", 0) or 0)
     usage: dict[str, Any] = {
         "input_tokens": max(prompt_tokens - cache_read - cache_write, 0),
@@ -716,6 +741,207 @@ def _convert_tool_choice(choice: Any) -> Any:
     return "auto"
 
 
+# Anthropic runs these tools itself. Sent to another vendor's model each would
+# become a function it can call but nobody answers, so they are dropped there.
+# Anthropic's client-executed built-ins (``bash_*``, ``text_editor_*``,
+# ``computer_*``, ``memory_*``) are the caller's to run and are kept.
+_ANTHROPIC_SERVER_TOOL_PREFIXES = (
+    "web_search_",
+    "web_fetch_",
+    "code_execution_",
+    "tool_search_tool_",
+)
+
+# Parameters for client-executed built-ins, which Anthropic declares by type
+# alone (no ``input_schema``). Without them a model from another vendor sees a
+# bare name and has to guess the arguments. Keyed by type prefix; the computer
+# and memory tools keep the bare name, as before.
+_CLIENT_BUILTIN_SCHEMAS: dict[str, dict[str, Any]] = {
+    "bash_": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "The shell command to run."},
+            "restart": {
+                "type": "boolean",
+                "description": "Restart the shell session instead of running a command.",
+            },
+        },
+    },
+    "text_editor_": {
+        "type": "object",
+        "properties": {
+            "command": {
+                "type": "string",
+                "description": "One of view, create, str_replace or insert.",
+            },
+            "path": {"type": "string", "description": "Absolute path of the file."},
+            "file_text": {"type": "string", "description": "Content for create."},
+            "old_str": {"type": "string", "description": "Exact text to replace."},
+            "new_str": {"type": "string", "description": "Replacement or inserted text."},
+            "insert_line": {"type": "integer", "description": "Line to insert after."},
+            "view_range": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "[start, end] lines to view; end -1 means to the end.",
+            },
+        },
+        "required": ["command", "path"],
+    },
+}
+
+
+def _is_anthropic_server_tool(tool: Any) -> bool:
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    return isinstance(kind, str) and kind.startswith(_ANTHROPIC_SERVER_TOOL_PREFIXES)
+
+
+# ``tools`` entries that describe tools rather than define one: a hosted MCP
+# server Anthropic connects to, and a reference to a tool loaded by search
+# (whose definition, when the client has it, is a separate entry).
+_ANTHROPIC_TOOL_METADATA_TYPES = frozenset({"mcp_toolset", "tool_reference"})
+
+
+def _is_anthropic_tool_metadata(tool: Any) -> bool:
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    return isinstance(kind, str) and kind in _ANTHROPIC_TOOL_METADATA_TYPES
+
+
+def _with_builtin_schema(tool: Any) -> Any:
+    """``tool`` with parameters for a client-executed built-in that has none."""
+    kind = tool.get("type") if isinstance(tool, dict) else None
+    if not isinstance(kind, str) or "input_schema" in tool:
+        return tool
+    for prefix, schema in _CLIENT_BUILTIN_SCHEMAS.items():
+        if kind.startswith(prefix):
+            return {**tool, "input_schema": schema}
+    return tool
+
+
+def _translated_tool_kwargs(
+    body: dict[str, Any], *, cross_vendor: bool, bedrock: bool
+) -> tuple[dict[str, Any], str | None]:
+    """The ``tools`` and ``tool_choice`` kwargs for ``body``, and an error.
+
+    The error is set when a request for another vendor's model forces a tool
+    that is not among the tools sent there (an Anthropic server tool, or a name
+    never defined), or demands a tool (``{"type": "any"}`` or the string
+    ``"required"``) when none was defined or none is left: sending the choice
+    anyway would name a function that does not exist, or demand one that cannot
+    be called, which the target rejects or quietly ignores. A choice that does not force a
+    tool is left out when no tool is left, since it cannot stand alone.
+    """
+    kwargs: dict[str, Any] = {}
+    remaining: list[Any] | None = None
+    dropped: set[str] = set()
+    if "tools" in body:
+        tools_in = body["tools"]
+        if cross_vendor:
+            dropped = {str(t.get("name")) for t in tools_in if _is_anthropic_server_tool(t)}
+            tools_in = [
+                _with_builtin_schema(t)
+                for t in tools_in
+                if not _is_anthropic_server_tool(t) and not _is_anthropic_tool_metadata(t)
+            ]
+        # Bedrock Converse API hard-rejects tool names over 64 chars.
+        # Claude Code injects every globally-added claude.ai MCP connector
+        # tool into every request, even disabled ones; a single oversized
+        # name 401s the whole call. Drop them before conversion instead.
+        if bedrock:
+            tools_in = [t for t in tools_in if len(t.get("name", "")) <= 64]
+        remaining = tools_in
+        if tools_in or not cross_vendor:
+            kwargs["tools"] = [_convert_anthropic_tool(t) for t in tools_in]
+    if "tool_choice" not in body:
+        return kwargs, None
+    choice = body["tool_choice"]
+    if cross_vendor:
+        if isinstance(choice, dict):
+            kind, name = choice.get("type"), choice.get("name")
+        else:
+            # The legacy OpenAI string "required" is the same demand as {"type": "any"}.
+            kind, name = ("any" if choice == "required" else choice), None
+        if kind == "any" and not remaining:
+            if not body.get("tools"):
+                return kwargs, (
+                    "tool_choice requires a tool, but the request defines no tools. "
+                    "Define a tool in tools, or do not require one."
+                )
+            return kwargs, (
+                "tool_choice requires a tool, but every tool in the request is one only "
+                "Anthropic runs, so none can be sent to a model from another vendor."
+            )
+        if kind == "tool" and name in dropped:
+            return kwargs, (
+                f"tool_choice forces {name!r}, a tool only Anthropic runs, so it cannot be "
+                "sent to a model from another vendor. Send this request to a Claude model, "
+                "or do not force that tool."
+            )
+        sent_names = {t.get("name") for t in remaining or [] if isinstance(t, dict)}
+        if kind == "tool" and name not in sent_names:
+            return kwargs, (
+                f"tool_choice forces {name!r}, but no tool by that name is left to send to "
+                "a model from another vendor (tools only Anthropic runs are removed). "
+                "Define that tool in tools, or do not force it."
+            )
+    if cross_vendor and remaining is not None and not remaining:
+        return kwargs, None
+    kwargs["tool_choice"] = _convert_tool_choice(choice)
+    return kwargs, None
+
+
+# Anthropic effort -> OpenAI ``reasoning_effort``. ``xhigh``/``max`` clamp to
+# ``high``: litellm refuses ``xhigh`` for the current GPT models before sending.
+_OPENAI_EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+_OPENAI_EFFORT_ORDER = ("low", "medium", "high")
+
+# The lowest effort a model takes, for models that refuse ``low``. OpenAI's GPT-5
+# Pro takes only ``high``; GPT-5.2 Pro and later Pro models start at ``medium``.
+# Matched by name, dated snapshots included, because the litellm catalog in the
+# lock does not record which efforts these models refuse.
+_OPENAI_EFFORT_FLOORS = (
+    (re.compile(r"gpt-5-pro(-\d{4}-\d{2}-\d{2})?"), "high"),
+    (re.compile(r"gpt-5\.\d+-pro(-\d{4}-\d{2}-\d{2})?"), "medium"),
+)
+
+
+def _openai_reasoning_effort(body: dict[str, Any], model: str) -> str | None:
+    """The OpenAI ``reasoning_effort`` a Claude request asks of ``model``, if it asks.
+
+    An explicit ``output_config.effort`` wins. Otherwise a fixed thinking budget
+    is bucketed with the thresholds litellm uses for the reverse mapping
+    (1024/2048/4096). No thinking config, ``disabled`` and bare ``adaptive``
+    return None, so the target model's own default applies: ``none`` is not a
+    safe stand-in, because some models (gpt-6.1-sol) reject it. An effort below
+    the lowest one ``model`` takes is raised to that one.
+    """
+    output_config = body.get("output_config")
+    effort = output_config.get("effort") if isinstance(output_config, dict) else None
+    if isinstance(effort, str) and effort in _OPENAI_EFFORT:
+        wanted = _OPENAI_EFFORT[effort]
+    else:
+        thinking = body.get("thinking")
+        if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+            return None
+        budget = thinking.get("budget_tokens")
+        if not isinstance(budget, int) or isinstance(budget, bool):
+            return None
+        wanted = "low" if budget < 2048 else "medium" if budget < 4096 else "high"
+    name = model.removeprefix("openai/")
+    for pattern, floor in _OPENAI_EFFORT_FLOORS:
+        if pattern.fullmatch(name):
+            return max(wanted, floor, key=_OPENAI_EFFORT_ORDER.index)
+    return wanted
+
+
+def _is_complete_json(text: str) -> bool:
+    """Whether ``text`` is a whole JSON document, not a prefix of one."""
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse_tool_arguments(arguments: Any) -> Any:
     """Parse tool call arguments from string to dict.
 
@@ -747,6 +973,22 @@ def _anthropic_image_to_openai(block: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": "image_url", "image_url": {"url": url}}
 
 
+# Tier value only Anthropic accepts. OpenAI 400s on it ("Invalid value:
+# 'standard_only'", param service_tier); unset is each vendor's default.
+_ANTHROPIC_ONLY_SERVICE_TIER = "standard_only"
+
+
+def _forwards_service_tier(body: dict[str, Any], litellm_model: str) -> bool:
+    """Whether the body's ``service_tier`` may go to ``litellm_model``."""
+    if "service_tier" not in body:
+        return False
+    # Compare with ==, not a set lookup: an invalid non-string value (e.g. a
+    # list) must reach the upstream and get its 400, not raise TypeError here.
+    return body["service_tier"] != _ANTHROPIC_ONLY_SERVICE_TIER or (
+        _is_anthropic_family_model(litellm_model)
+    )
+
+
 def _is_anthropic_family_model(litellm_model: str) -> bool:
     """True when the resolved litellm target speaks the Anthropic Messages
     dialect: the Anthropic API, Bedrock-Claude, Vertex-Claude, Azure-Claude.
@@ -768,6 +1010,23 @@ def _is_anthropic_family_model(litellm_model: str) -> bool:
     """
     m = (litellm_model or "").lower()
     return "claude" in m or "anthropic" in m
+
+
+def _accepts_native_thinking(litellm_model: str) -> bool:
+    """True when ``thinking`` can be passed to litellm as its own argument.
+
+    A Claude model id is not enough: an OpenAI-compatible gateway serving Claude
+    (``openai/claude-...``) uses an adapter that rejects or drops the argument,
+    so it has to keep travelling in ``extra_body``.
+    """
+    if not _is_anthropic_family_model(litellm_model):
+        return False
+    try:
+        model, provider, _, _ = litellm.get_llm_provider(litellm_model)
+        supported = litellm.get_supported_openai_params(model=model, custom_llm_provider=provider)
+    except Exception:
+        return False
+    return "thinking" in (supported or [])
 
 
 def _thinking_block_to_dict(block: Any) -> dict[str, Any]:
@@ -1197,13 +1456,20 @@ class LiteLLMBackend(Backend):
         are dropped: litellm would otherwise ship the unknown field to a
         non-Anthropic provider, which rejects it.
         """
-        converted = []
+        converted: list[dict[str, Any]] = []
+        # User messages built from what tool_result turns could not put in a
+        # tool message. Held until the next message that has no tool_result:
+        # a client may send parallel results as consecutive user messages, and
+        # every tool message of that run has to come before any of this.
+        after_tool_results: list[dict[str, Any]] = []
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
             # Handle string content directly
             if isinstance(content, str):
+                converted.extend(after_tool_results)
+                after_tool_results = []
                 converted.append({"role": role, "content": content})
                 continue
 
@@ -1247,13 +1513,21 @@ class LiteLLMBackend(Backend):
                         if block.get("signature"):
                             thinking_blocks.append(block)
 
+                if not tool_result_blocks:
+                    converted.extend(after_tool_results)
+                    after_tool_results = []
+
                 # tool_result blocks → OpenAI "tool" role messages
                 if tool_result_blocks:
-                    # Do NOT insert a separate user text message here — Bedrock
-                    # requires tool role messages to appear immediately after the
-                    # assistant tool_calls message with no intervening messages.
-                    # Any text alongside tool_result is discarded (Claude Code
-                    # doesn't send text with tool_result blocks in practice).
+                    # Bedrock requires the tool role messages to follow the
+                    # assistant tool_calls message with nothing in between, so
+                    # every tool message of the turn is emitted first. What an
+                    # OpenAI tool message cannot carry (sibling text and image
+                    # blocks, images inside a tool_result) follows in one user
+                    # message, which litellm folds into the same Bedrock or
+                    # Anthropic user turn, after the tool results. That message
+                    # waits in after_tool_results for the run to end.
+                    lifted_images: list[dict[str, Any]] = []
                     for tr in tool_result_blocks:
                         tr_content = tr.get("content", "")
                         if isinstance(tr_content, list):
@@ -1261,14 +1535,32 @@ class LiteLLMBackend(Backend):
                             # ``{"type":"text",...}`` blocks, but a client may put
                             # a bare string in the list. ``b.get`` on a str raised
                             # AttributeError and 500'd the whole request; accept
-                            # bare strings and skip non-text/other blocks.
+                            # bare strings and skip other blocks.
                             text_pieces: list[str] = []
                             for b in tr_content:
                                 if isinstance(b, str):
                                     text_pieces.append(b)
                                 elif isinstance(b, dict) and b.get("type") == "text":
                                     text_pieces.append(b.get("text", ""))
+                                elif isinstance(b, dict) and b.get("type") == "image":
+                                    image_part = _anthropic_image_to_openai(b)
+                                    if image_part:
+                                        lifted_images.append(
+                                            {
+                                                "type": "text",
+                                                "text": "[Image from the result of tool call "
+                                                f"{tr['tool_use_id']}]",
+                                            }
+                                        )
+                                        lifted_images.append(image_part)
                             tr_content = "\n".join(text_pieces)
+                        if tr.get("is_error"):
+                            # An OpenAI tool message has no error field and litellm
+                            # sets none for Anthropic or Bedrock, so the flag stops
+                            # here; the result text itself is still sent.
+                            logger.debug(
+                                "LiteLLM backend: is_error on a tool_result is not forwarded"
+                            )
                         tool_msg: dict[str, Any] = {
                             "role": "tool",
                             "tool_call_id": tr["tool_use_id"],
@@ -1283,7 +1575,13 @@ class LiteLLMBackend(Backend):
                         if "cache_control" in tr:
                             tool_msg["cache_control"] = tr["cache_control"]
                         converted.append(tool_msg)
-                    continue
+                    # Blank text alone is not worth a message: providers reject it.
+                    if not (lifted_images or has_image or any(t.strip() for t in text_parts)):
+                        continue
+                    parts = lifted_images + parts
+                    has_image = has_image or bool(lifted_images)
+                    # A tool_result turn never becomes an assistant message.
+                    tool_use_blocks = []
 
                 # tool_use blocks → OpenAI assistant message with tool_calls
                 if tool_use_blocks:
@@ -1312,7 +1610,8 @@ class LiteLLMBackend(Backend):
                     converted.append(assistant_msg)
                     continue
 
-                # Simple text only (or a thinking-only assistant turn)
+                # Simple text only (or a thinking-only assistant turn), or what
+                # was left of a tool_result turn
                 simple_msg: dict[str, Any] = {
                     "role": role,
                     "content": "\n".join(text_parts) if text_parts else "",
@@ -1328,9 +1627,42 @@ class LiteLLMBackend(Backend):
                     simple_msg["content"] = [p for p in parts if p["type"] == "text"]
                 if preserve_thinking and thinking_blocks and role == "assistant":
                     simple_msg["thinking_blocks"] = thinking_blocks
-                converted.append(simple_msg)
+                if tool_result_blocks:
+                    after_tool_results.append(simple_msg)
+                else:
+                    converted.append(simple_msg)
 
+        converted.extend(after_tool_results)
         return converted
+
+    def _apply_openai_params(self, kwargs: dict[str, Any], body: dict[str, Any]) -> None:
+        """Fit a Claude request's effort, sampling and tool choice to an OpenAI target.
+
+        OpenAI only: it is the provider this mapping was verified against. The
+        effort is left out for a model litellm says takes none (gpt-4o), and so
+        are ``stop``, ``temperature`` and ``top_p`` for a model litellm lists
+        without them (``stop`` on the GPT-5 family). With an effort set,
+        reasoning is active, which rules out ``top_p`` and any ``temperature``
+        but 1. This does not use ``drop_params``: that would also let litellm
+        silently drop a forced ``tool_choice``. A model missing from litellm's
+        catalog (such as gpt-6-luna in older litellm) is listed without
+        ``tool_choice``, so the choice is passed through explicitly instead.
+        """
+        if self.provider != "openai":
+            return
+        model = kwargs["model"].removeprefix("openai/")
+        supported = litellm.get_supported_openai_params(model, custom_llm_provider="openai") or ()
+        effort = _openai_reasoning_effort(body, model)
+        if effort and "reasoning_effort" in supported:
+            kwargs["reasoning_effort"] = effort
+            kwargs.pop("top_p", None)
+            if kwargs.get("temperature", 1) != 1:
+                del kwargs["temperature"]
+        for name in ("stop", "temperature", "top_p"):
+            if name in kwargs and name not in supported:
+                del kwargs[name]
+        if "tool_choice" in kwargs:
+            kwargs["allowed_openai_params"] = ["tool_choice"]
 
     def _system_field_to_message(self, system: Any) -> dict[str, Any]:
         """Convert Anthropic's top-level `system` field to an OpenAI-style message.
@@ -1478,19 +1810,23 @@ class LiteLLMBackend(Backend):
                 kwargs["thinking"] = body["thinking"]
 
             # Tools (convert Anthropic format to OpenAI format)
-            if "tools" in body:
-                tools_in = body["tools"]
-                # Bedrock Converse API hard-rejects tool names over 64 chars.
-                # Claude Code injects every globally-added claude.ai MCP connector
-                # tool into every request, even disabled ones; a single oversized
-                # name 401s the whole call. Drop them before conversion instead.
-                if self.provider == "bedrock":
-                    tools_in = [t for t in tools_in if len(t.get("name", "")) <= 64]
-                kwargs["tools"] = [_convert_anthropic_tool(t) for t in tools_in]
-            if "tool_choice" in body:
-                kwargs["tool_choice"] = _convert_tool_choice(body["tool_choice"])
-            # Standard provider param — forward it instead of silently dropping.
-            if "service_tier" in body:
+            tool_kwargs, tool_error = _translated_tool_kwargs(
+                body, cross_vendor=not preserve_thinking, bedrock=self.provider == "bedrock"
+            )
+            if tool_error:
+                return BackendResponse(
+                    body={
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": tool_error},
+                    },
+                    status_code=400,
+                    error=tool_error,
+                )
+            kwargs.update(tool_kwargs)
+            self._apply_openai_params(kwargs, body)
+            # Standard provider param — forward it instead of silently dropping,
+            # unless it is a tier only Anthropic knows (see _forwards_service_tier).
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
 
             # System prompt (Anthropic puts it in body, OpenAI in messages)
@@ -1594,7 +1930,7 @@ class LiteLLMBackend(Backend):
                 "stream": True,
             }
 
-            if "service_tier" in body:
+            if _forwards_service_tier(body, litellm_model):
                 kwargs["service_tier"] = body["service_tier"]
             if "max_tokens" in body:
                 kwargs["max_tokens"] = body["max_tokens"]
@@ -1608,15 +1944,20 @@ class LiteLLMBackend(Backend):
             # (see send_message for why). Never sent cross-vendor.
             if preserve_thinking and "thinking" in body:
                 kwargs["thinking"] = body["thinking"]
-            if "tools" in body:
-                tools_in = body["tools"]
-                # Bedrock Converse API hard-rejects tool names over 64 chars.
-                # See send_message for the full rationale; same filter here.
-                if self.provider == "bedrock":
-                    tools_in = [t for t in tools_in if len(t.get("name", "")) <= 64]
-                kwargs["tools"] = [_convert_anthropic_tool(t) for t in tools_in]
-            if "tool_choice" in body:
-                kwargs["tool_choice"] = _convert_tool_choice(body["tool_choice"])
+            tool_kwargs, tool_error = _translated_tool_kwargs(
+                body, cross_vendor=not preserve_thinking, bedrock=self.provider == "bedrock"
+            )
+            if tool_error:
+                yield StreamEvent(
+                    event_type="error",
+                    data={
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": tool_error},
+                    },
+                )
+                return
+            kwargs.update(tool_kwargs)
+            self._apply_openai_params(kwargs, body)
             if "system" in body:
                 kwargs["messages"].insert(0, self._system_field_to_message(body["system"]))
 
@@ -1674,8 +2015,92 @@ class LiteLLMBackend(Backend):
             response = await acompletion(**kwargs)
             output_tokens = 0
             current_block_index = -1
-            active_block_type: str | None = None  # "text" or "tool_use"
-            tool_block_map: dict[int, int] = {}  # litellm tc.index → SSE block index
+            active_block_type: str | None = None  # only "text"; see _send_tools
+            # Tool calls are buffered by upstream index and each is sent whole
+            # (content_block_start, its arguments, content_block_stop) when the
+            # stream ends. Upstream may interleave argument fragments across
+            # indices, and text deltas may arrive between fragments of one call,
+            # so no tool block can be closed before the stream is over. Text is
+            # streamed live in its own block meanwhile; the tool blocks follow it.
+            # Some streams (GPT-6 models through litellm's Responses bridge) send
+            # the whole arguments on the opening chunk and then replay them as
+            # deltas. While the deltas together are still a prefix of those
+            # arguments (``replayed``) they are dropped; a delta that departs from
+            # them is appended after them (only the part past them, for a
+            # finished replay with more after it, such as trailing whitespace).
+            pending_tools: dict[int, dict[str, Any]] = {}
+
+            def _add_tool_fragment(call: dict[str, Any], fragment: str) -> None:
+                replayed = call["replayed"]
+                if replayed is None:
+                    call["arguments"] += fragment
+                    return
+                held = call["arguments"]
+                so_far = replayed + fragment
+                if held.startswith(so_far):
+                    call["replayed"] = so_far
+                    return
+                call["replayed"] = None
+                call["arguments"] = held + (
+                    so_far[len(held) :] if so_far.startswith(held) else so_far
+                )
+
+            def _send_tools() -> list[StreamEvent]:
+                nonlocal current_block_index, active_block_type, output_tokens
+                if not pending_tools:
+                    return []
+                events: list[StreamEvent] = []
+                if active_block_type is not None:
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_stop",
+                            data={"type": "content_block_stop", "index": current_block_index},
+                        )
+                    )
+                for tool_index in sorted(pending_tools):
+                    call = pending_tools[tool_index]
+                    current_block_index += 1
+                    block_idx = current_block_index
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_start",
+                            data={
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": call["id"] or f"toolu_{uuid.uuid4().hex[:24]}",
+                                    "name": call["name"],
+                                    "input": {},
+                                },
+                            },
+                        )
+                    )
+                    if call["arguments"]:
+                        output_tokens += 1
+                        events.append(
+                            StreamEvent(
+                                event_type="content_block_delta",
+                                data={
+                                    "type": "content_block_delta",
+                                    "index": block_idx,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": call["arguments"],
+                                    },
+                                },
+                            )
+                        )
+                    events.append(
+                        StreamEvent(
+                            event_type="content_block_stop",
+                            data={"type": "content_block_stop", "index": block_idx},
+                        )
+                    )
+                pending_tools.clear()
+                active_block_type = None
+                return events
+
             stop_reason = "end_turn"
             # Populated from the final usage chunk (stream_options.include_usage=True
             # above). The message_start emitted before this loop always carries
@@ -1792,10 +2217,11 @@ class LiteLLMBackend(Backend):
                 if hasattr(chunk, "usage") and chunk.usage:
                     cu = chunk.usage
                     final_input_tokens = int(getattr(cu, "prompt_tokens", 0) or 0)
-                    final_cache_read_tokens = int(getattr(cu, "cache_read_input_tokens", 0) or 0)
-                    final_cache_write_tokens = int(
-                        getattr(cu, "cache_creation_input_tokens", 0) or 0
-                    )
+                    # Same cache mapping as the non-streaming path, so OpenAI-dialect
+                    # providers that only set prompt_tokens_details are not dropped.
+                    mapped_usage = _anthropic_usage_from_litellm(cu)
+                    final_cache_read_tokens = mapped_usage.get("cache_read_input_tokens", 0)
+                    final_cache_write_tokens = mapped_usage.get("cache_creation_input_tokens", 0)
                     final_output_tokens = int(getattr(cu, "completion_tokens", 0) or 0)
 
                 if not hasattr(chunk, "choices") or not chunk.choices:
@@ -1834,56 +2260,26 @@ class LiteLLMBackend(Backend):
                     for ev in _flush_thinking():
                         yield ev
 
-                # Handle tool_calls in the delta
+                # Handle tool_calls in the delta (buffered; see _send_tools)
                 if hasattr(delta, "tool_calls") and delta.tool_calls:
                     for tc in delta.tool_calls:
                         idx = tc.index if tc.index is not None else 0
-                        if idx not in tool_block_map:
-                            # Close previous block if open
-                            if active_block_type is not None:
-                                yield StreamEvent(
-                                    event_type="content_block_stop",
-                                    data={
-                                        "type": "content_block_stop",
-                                        "index": current_block_index,
-                                    },
-                                )
-                            # Open a new tool_use block
-                            current_block_index += 1
-                            tool_block_map[idx] = current_block_index
-                            active_block_type = "tool_use"
+                        function = tc.function
+                        fragment = (function.arguments if function else None) or ""
+                        call = pending_tools.get(idx)
+                        if call is None:
                             content_started = True
-                            tool_id = tc.id or f"toolu_{uuid.uuid4().hex[:24]}"
-                            tool_name = tc.function.name if tc.function and tc.function.name else ""
-                            yield StreamEvent(
-                                event_type="content_block_start",
-                                data={
-                                    "type": "content_block_start",
-                                    "index": current_block_index,
-                                    "content_block": {
-                                        "type": "tool_use",
-                                        "id": tool_id,
-                                        "name": tool_name,
-                                        "input": {},
-                                    },
-                                },
-                            )
-
-                        # Emit argument deltas
-                        if tc.function and tc.function.arguments:
-                            block_idx = tool_block_map[idx]
-                            yield StreamEvent(
-                                event_type="content_block_delta",
-                                data={
-                                    "type": "content_block_delta",
-                                    "index": block_idx,
-                                    "delta": {
-                                        "type": "input_json_delta",
-                                        "partial_json": tc.function.arguments,
-                                    },
-                                },
-                            )
-                            output_tokens += 1
+                            pending_tools[idx] = {
+                                "id": tc.id,
+                                "name": (function.name if function else None) or "",
+                                "arguments": fragment,
+                                "replayed": "" if _is_complete_json(fragment) else None,
+                            }
+                            continue
+                        call["id"] = call["id"] or tc.id
+                        call["name"] = call["name"] or (function.name if function else None) or ""
+                        if fragment:
+                            _add_tool_fragment(call, fragment)
 
                 # Handle text content in the delta
                 elif hasattr(delta, "content") and delta.content:
@@ -1925,6 +2321,9 @@ class LiteLLMBackend(Backend):
             if thinking_seen and not thinking_flushed:
                 for ev in _flush_thinking():
                     yield ev
+
+            for ev in _send_tools():
+                yield ev
 
             # Close the last open block
             if active_block_type is not None:
@@ -2020,6 +2419,11 @@ class LiteLLMBackend(Backend):
                     kwargs[param] = body[param]
 
             extra_body = _build_openai_extra_body(body)
+            # Anthropic's native thinking config is a litellm kwarg where the
+            # adapter supports it; left in `extra_body` it does not reach the
+            # Anthropic Messages request as the top-level `thinking` field.
+            if "thinking" in extra_body and _accepts_native_thinking(litellm_model):
+                kwargs["thinking"] = extra_body.pop("thinking")
             if extra_body:
                 kwargs["extra_body"] = extra_body
 
@@ -2230,6 +2634,11 @@ class LiteLLMBackend(Backend):
                 kwargs["stream_options"] = body["stream_options"]
 
             extra_body = _build_openai_extra_body(body)
+            # Anthropic's native thinking config is a litellm kwarg where the
+            # adapter supports it; left in `extra_body` it does not reach the
+            # Anthropic Messages request as the top-level `thinking` field.
+            if "thinking" in extra_body and _accepts_native_thinking(litellm_model):
+                kwargs["thinking"] = extra_body.pop("thinking")
             if extra_body:
                 kwargs["extra_body"] = extra_body
 

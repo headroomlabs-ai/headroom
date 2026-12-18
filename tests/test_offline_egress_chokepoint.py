@@ -865,6 +865,271 @@ class TestHuggingFaceDownloadOffline:
             hf_hub_download_local_first("acme/model", "model.onnx", allow_network=False)
 
 
+# ───────────── path 4b: tiktoken's vocabulary download on a cache miss ──────
+
+# tiktoken fetches a BPE vocabulary from openaipublic.blob.core.windows.net the
+# first time an encoding is built, unless the file is in its cache. Headroom
+# builds o200k_base for every Claude token count and cl100k_base for the CCR
+# payload gate, so an air-gapped proxy without a pre-seeded cache downloaded
+# both on its first request. The fake encoding below goes through the real
+# tiktoken registry and the real ``load.read_file_cached``, with a vocabulary
+# small enough to seed into a temporary cache.
+
+_TIKTOKEN_HOST = "openaipublic.blob.core.windows.net"
+_FAKE_ENCODING = "headroom_offline_test"
+_FAKE_VOCAB_URL = f"https://{_TIKTOKEN_HOST}/encodings/{_FAKE_ENCODING}.tiktoken"
+# The .tiktoken format: one "<base64 token> <rank>" line per token.
+_FAKE_VOCAB = b"YQ== 0\nYg== 1\n"
+
+
+def _fake_encoding_constructor() -> dict[str, object]:
+    import tiktoken.load
+
+    return {
+        "name": _FAKE_ENCODING,
+        "pat_str": r"\S|\s",
+        "mergeable_ranks": tiktoken.load.load_tiktoken_bpe(_FAKE_VOCAB_URL),
+        "special_tokens": {},
+    }
+
+
+@pytest.fixture
+def tiktoken_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty TIKTOKEN_CACHE_DIR, no encodings built yet in this process, and
+    Headroom's own load memo cleared, so every load really reaches the cache."""
+    pytest.importorskip("tiktoken")
+    import tiktoken.registry
+
+    from headroom.tokenizers import tiktoken_counter
+
+    cache = tmp_path / "tiktoken"
+    cache.mkdir()
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    if tiktoken.registry.ENCODING_CONSTRUCTORS is None:
+        tiktoken.registry._find_constructors()
+    monkeypatch.setitem(
+        tiktoken.registry.ENCODING_CONSTRUCTORS, _FAKE_ENCODING, _fake_encoding_constructor
+    )
+    monkeypatch.setattr(tiktoken_counter, "_slots", {})
+    tiktoken_counter._get_encoding.cache_clear()
+    yield cache
+    tiktoken_counter._get_encoding.cache_clear()
+
+
+def _seed(cache: Path, url: str, data: bytes) -> None:
+    import hashlib
+
+    (cache / hashlib.sha1(url.encode()).hexdigest()).write_bytes(data)
+
+
+@pytest.fixture
+def vocab_downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every vocabulary download tiktoken attempts, and serve the fake
+    vocabulary, so a test can tell "refused" from "fetched" without a network."""
+    requests = pytest.importorskip("requests")
+    fetched: list[str] = []
+
+    def _get(url: str, *args: object, **kwargs: object) -> object:
+        fetched.append(url)
+        return SimpleNamespace(content=_FAKE_VOCAB, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(requests, "get", _get)
+    return fetched
+
+
+class TestTiktokenVocabOffline:
+    def test_a_cold_cache_refuses_instead_of_dialling(
+        self, offline: None, no_dns: None, no_sockets: None, tiktoken_cache: Path
+    ) -> None:
+        from headroom.tokenizers.tiktoken_counter import TiktokenLoadError, load_encoding
+
+        with pytest.raises(TiktokenLoadError) as excinfo:
+            load_encoding("o200k_base")
+        blocked = excinfo.value.__cause__
+        assert isinstance(blocked, OfflineEgressBlocked)
+        assert _refused_hostname(blocked) == _TIKTOKEN_HOST
+        assert "TIKTOKEN_CACHE_DIR" in str(excinfo.value)
+
+    def test_a_warm_cache_still_loads_offline(
+        self, offline: None, no_sockets: None, tiktoken_cache: Path, vocab_downloads: list[str]
+    ) -> None:
+        from headroom.tokenizers.tiktoken_counter import load_encoding
+
+        _seed(tiktoken_cache, _FAKE_VOCAB_URL, _FAKE_VOCAB)
+        assert load_encoding(_FAKE_ENCODING).encode("ab") == [0, 1]
+        assert vocab_downloads == []
+
+    def test_a_refusal_is_not_remembered(
+        self,
+        offline: None,
+        no_sockets: None,
+        tiktoken_cache: Path,
+        vocab_downloads: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Pre-seeding the cache after a refusal works without a restart: the
+        retry after the short offline cooldown runs in the background and the
+        loader adopts it once it lands."""
+        import time
+
+        from headroom.tokenizers import tiktoken_counter
+        from headroom.tokenizers.tiktoken_counter import (
+            TiktokenLoadError,
+            TiktokenVocabNotCached,
+            load_encoding,
+        )
+
+        monkeypatch.setattr(tiktoken_counter, "_OFFLINE_RETRY_SECONDS", 0.0)
+        with pytest.raises(TiktokenVocabNotCached):
+            load_encoding(_FAKE_ENCODING)
+        assert vocab_downloads == []
+        _seed(tiktoken_cache, _FAKE_VOCAB_URL, _FAKE_VOCAB)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                enc = load_encoding(_FAKE_ENCODING)
+                break
+            except TiktokenLoadError:
+                assert time.monotonic() < deadline, "the seeded vocab was never picked up"
+                time.sleep(0.02)
+        assert enc.encode("a") == [0]
+        assert vocab_downloads == []
+
+    def test_online_a_cold_cache_still_downloads(
+        self, monkeypatch: pytest.MonkeyPatch, tiktoken_cache: Path, vocab_downloads: list[str]
+    ) -> None:
+        from headroom.tokenizers.tiktoken_counter import load_encoding
+
+        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+        assert load_encoding(_FAKE_ENCODING).encode("b") == [1]
+        assert vocab_downloads == [_FAKE_VOCAB_URL]
+
+    def test_a_host_applications_own_load_is_not_refused(
+        self, offline: None, tiktoken_cache: Path, vocab_downloads: list[str]
+    ) -> None:
+        """HEADROOM_OFFLINE governs the connections Headroom decides to make.
+        The guard sits in tiktoken's module, so it must only fire inside a
+        Headroom load, not on the host's own tiktoken use on another thread."""
+        import tiktoken
+
+        from headroom.tokenizers.tiktoken_counter import TiktokenVocabNotCached, load_encoding
+
+        with pytest.raises(TiktokenVocabNotCached):
+            load_encoding(_FAKE_ENCODING)
+        assert tiktoken.get_encoding(_FAKE_ENCODING).encode("a") == [0]
+        assert vocab_downloads == [_FAKE_VOCAB_URL]
+
+    def test_a_tiktoken_without_read_file_fails_closed_offline(
+        self,
+        offline: None,
+        no_dns: None,
+        no_sockets: None,
+        tiktoken_cache: Path,
+        vocab_downloads: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If a future tiktoken drops ``load.read_file``, the download can no
+        longer be told apart from a cache hit, so offline refuses the load."""
+        import tiktoken.load
+
+        from headroom.tokenizers.tiktoken_counter import TiktokenVocabNotCached, load_encoding
+
+        monkeypatch.delattr(tiktoken.load, "read_file")
+        _seed(tiktoken_cache, _FAKE_VOCAB_URL, _FAKE_VOCAB)
+        with pytest.raises(TiktokenVocabNotCached) as excinfo:
+            load_encoding(_FAKE_ENCODING)
+        assert isinstance(excinfo.value.__cause__, OfflineEgressBlocked)
+        assert vocab_downloads == []
+
+    def test_a_tiktoken_without_read_file_still_loads_online(
+        self,
+        tiktoken_cache: Path,
+        vocab_downloads: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import tiktoken.load
+
+        from headroom.tokenizers.tiktoken_counter import load_encoding
+
+        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+        monkeypatch.delattr(tiktoken.load, "read_file")
+        _seed(tiktoken_cache, _FAKE_VOCAB_URL, _FAKE_VOCAB)
+        assert load_encoding(_FAKE_ENCODING).encode("a") == [0]
+
+    def test_a_replaced_read_file_is_guarded_again(
+        self,
+        offline: None,
+        no_sockets: None,
+        tiktoken_cache: Path,
+        vocab_downloads: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A tiktoken.load.read_file replaced after the guard was installed (a
+        module reload, a host's own patch) must not let a download through."""
+        import requests
+        import tiktoken.load
+
+        from headroom.tokenizers import tiktoken_counter
+        from headroom.tokenizers.tiktoken_counter import TiktokenVocabNotCached, load_encoding
+
+        with pytest.raises(TiktokenVocabNotCached):
+            load_encoding(_FAKE_ENCODING)
+        monkeypatch.setattr(
+            tiktoken.load, "read_file", lambda blobpath, *a, **k: requests.get(blobpath).content
+        )
+        # Forget the first refusal, so the next call runs a fresh load through the
+        # replacement instead of replaying the cooldown's refusal.
+        tiktoken_counter._get_encoding.cache_clear()
+        tiktoken_counter._slots.clear()
+        with pytest.raises(TiktokenVocabNotCached):
+            load_encoding(_FAKE_ENCODING)
+        assert getattr(tiktoken.load.read_file, tiktoken_counter._GUARD_MARKER, False)
+        assert vocab_downloads == []
+
+    def test_the_claude_token_counter_falls_back_to_estimation(
+        self, offline: None, no_sockets: None, tiktoken_cache: Path, vocab_downloads: list[str]
+    ) -> None:
+        """The proxy's path: Claude is priced against o200k_base."""
+        from headroom.tokenizers.estimator import EstimatingTokenCounter
+        from headroom.tokenizers.registry import TokenizerRegistry
+
+        TokenizerRegistry.clear_cache()
+        try:
+            counter = TokenizerRegistry.get("claude-haiku-4-5")
+            assert isinstance(counter, EstimatingTokenCounter)
+            assert counter.count_text("hello world") > 0
+        finally:
+            TokenizerRegistry.clear_cache()
+        assert vocab_downloads == []
+
+    def test_the_kompress_payload_counter_does_not_fetch_or_stick(
+        self,
+        offline: None,
+        no_sockets: None,
+        tiktoken_cache: Path,
+        vocab_downloads: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The CCR payload counter used a bare tiktoken.get_encoding. Offline it
+        must count characters without a download, and must not remember the
+        refusal, so a vocabulary that becomes available is used afterwards."""
+        from headroom.tokenizers import tiktoken_counter
+        from headroom.transforms import kompress_compressor as kc
+
+        monkeypatch.setattr(kc, "_payload_encoder", None)
+        assert kc.payload_tokens("alpha beta") == len("alpha beta")
+        assert vocab_downloads == []
+        assert kc._payload_encoder is None
+
+        monkeypatch.setattr(
+            tiktoken_counter,
+            "load_encoding",
+            lambda _name: SimpleNamespace(encode=lambda text, **_kw: text.split()),
+        )
+        assert kc.payload_tokens("alpha beta") == 2
+
+
 # ───────────────── path 3: the Rust HuggingFace fetch (parity) ──────────────
 
 _RUST_OFFLINE = REPO_ROOT / "crates" / "headroom-core" / "src" / "offline.rs"
@@ -2308,6 +2573,64 @@ class TestLearnAndMemoryEvalOffline:
         assert download_locomo(cache_dir=tmp_path) == cached
 
 
+class TestBedrockProfileDiscoveryOffline:
+    """Building the Bedrock backend listed inference profiles through boto3
+    without consulting the switch (#5143). boto3 is replaced by a recorder, so
+    no AWS credential is read and no request is made."""
+
+    def test_discovery_is_skipped_and_the_static_map_routes(
+        self,
+        offline: None,
+        no_sockets: None,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import sys
+
+        import headroom.offline
+
+        # Imported with the switch on, so litellm's import-time pricing fetch
+        # (a different path, pinned elsewhere) stays out of this test.
+        from headroom.backends import litellm as backend_module
+
+        sessions: list[dict] = []
+        profile = {"inferenceProfileId": "eu.anthropic.claude-sonnet-4-20250514-v9:0"}
+        bedrock = SimpleNamespace(
+            list_inference_profiles=lambda **_: {"inferenceProfileSummaries": [profile]}
+        )
+
+        def session(**kwargs: object) -> SimpleNamespace:
+            sessions.append(kwargs)
+            return SimpleNamespace(client=lambda *_, **__: bedrock)
+
+        monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(Session=session))
+        monkeypatch.setattr(backend_module, "_bedrock_profiles_cache", {})
+        monkeypatch.setattr(headroom.offline, "_REPORTED_REFUSALS", set())
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.delenv("HEADROOM_BEDROCK_MODEL_MAP", raising=False)
+
+        def routed() -> str:
+            backend = backend_module.LiteLLMBackend(provider="bedrock", region="eu-central-1")
+            return backend.map_model_id("claude-sonnet-4-20250514")
+
+        # Control: with the switch off the same stub IS reached, so the
+        # silence below is the guard and not a stub nothing calls.
+        monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+        assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v9:0"
+        assert len(sessions) == 1
+
+        monkeypatch.setattr(backend_module, "_bedrock_profiles_cache", {})
+        monkeypatch.setenv("HEADROOM_OFFLINE", "1")
+        with caplog.at_level("WARNING", logger=backend_module.logger.name):
+            assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v1:0"
+            assert routed() == "bedrock/eu.anthropic.claude-sonnet-4-20250514-v1:0"
+        assert len(sessions) == 1, "boto3 was reached under HEADROOM_OFFLINE"
+        refusals = [r.getMessage() for r in caplog.records if "HEADROOM_OFFLINE" in r.getMessage()]
+        assert len(refusals) == 1, refusals
+        assert "Bedrock inference-profile discovery" in refusals[0]
+        assert not any("Failed to fetch" in r.getMessage() for r in caplog.records)
+
+
 class TestHeadroomCloudCompressionOffline:
     """Both Headroom Cloud integrations.
 
@@ -2581,6 +2904,8 @@ _EGRESS_CALLEES = re.compile(
       | (?:openai\.)?(?:Async)?(?:OpenAI|AzureOpenAI)  # provider SDKs build their own
       | (?:anthropic\.)?(?:Async)?Anthropic(?:Bedrock|Vertex)?
       | litellm\.a?completion                          # litellm-routed provider calls
+      | tiktoken\.(?:get_encoding|encoding_for_model)  # vocab download on a cache miss
+      | boto3\.(?:Session|client|resource)             # AWS SDK: every client starts here
       | _call_cli_llm                                  # learn's provider CLIs call their APIs
     )$""",
     re.VERBOSE,
@@ -2826,18 +3151,24 @@ _PERMITTED_CATEGORIES = frozenset(
 
 _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
     "proxy/server.py": (
-        2,
+        1,
         "user-traffic: the proxy forwarding the caller's request to the "
         "upstream they configured. Blocking this would break every air-gapped "
         "deployment that points Headroom at an on-prem model endpoint, which "
-        "is the main reason such a deployment exists.",
+        "is the main reason such a deployment exists. The one site is "
+        "_new_upstream_client, which builds both shared upstream clients "
+        "(HTTP/2 and HTTP/1.1) and their watchdog replacements.",
     ),
     "backends/litellm.py": (
-        4,
+        6,
         "user-traffic: LiteLLMBackend's send/stream paths (Anthropic and "
         "OpenAI shaped) forward the caller's request to the provider the "
         "operator configured as the proxy backend (Bedrock, Vertex, "
-        "OpenRouter, ...). Same role as the proxy's own forwarding above.",
+        "OpenRouter, ...). Same role as the proxy's own forwarding above. "
+        "Two of the six are the boto3 session in _bedrock_count_tokens, which "
+        "answers the caller's own /v1/messages/count_tokens request from that "
+        "same backend. Inference-profile discovery in the same file is "
+        "Headroom's own call and IS guarded.",
     ),
     "telemetry/session.py": (
         1,
@@ -2903,6 +3234,16 @@ _EGRESS_ALLOWLIST: dict[str, tuple[int, str]] = {
         "its duration, so a pre-seeded eval dataset loads from the cache and a "
         "cold one raises without opening a socket. The network load below it "
         "calls guard_egress first.",
+    ),
+    "tokenizers/tiktoken_counter.py": (
+        1,
+        "cache-only: the bounded loader's tiktoken.get_encoding reads the "
+        "vocabulary from tiktoken's cache. tiktoken downloads only on a miss, "
+        "through tiktoken.load.read_file, which _install_read_file_guard wraps "
+        "with guard_egress for the duration of Headroom's own loads, so a "
+        "pre-seeded TIKTOKEN_CACHE_DIR loads offline and a cold cache is "
+        "refused before a socket exists. If a tiktoken version has no "
+        "load.read_file, the load is refused outright under the switch.",
     ),
     "relevance/embedding.py": (
         2,
@@ -3088,6 +3429,21 @@ class TestSiteScannerRules:
     comment, so each bypass that was demonstrated against the old version is
     pinned here.
     """
+
+    def test_a_tiktoken_vocab_load_is_an_egress_site(self) -> None:
+        """tiktoken downloads its vocabulary on a cache miss, so a load
+        counts as a site, also when imported under another name."""
+        source = (
+            "import tiktoken\n"
+            "from tiktoken import encoding_for_model as efm\n"
+            "a = tiktoken.get_encoding('cl100k_base')\n"
+            "b = efm('gpt-4o')\n"
+        )
+        sites = _python_egress_sites(source)
+        assert [site.callee for site in sites] == [
+            "tiktoken.get_encoding",
+            "tiktoken.encoding_for_model",
+        ]
 
     def test_a_guard_in_a_docstring_guards_nothing(self) -> None:
         source = '"""This module would call guard_egress if it were real."""\nimport httpx\nc = httpx.Client()\n'

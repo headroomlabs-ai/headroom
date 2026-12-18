@@ -192,16 +192,13 @@ def test_read_json_edit_anchor_survives(tokenizer):
     assert anchor in shown
 
 
-def test_read_is_still_cross_turn_deduped(tokenizer):
-    """The deliberate line between the two protection sets — hold it.
+@pytest.mark.parametrize("tool", ["Read", "read_file", "Skill"])
+def test_read_is_not_cross_turn_deduped(tool, tokenizer):
+    """A byte-exact tool's repeat is forwarded whole, never as a dedup pointer.
 
-    Read is byte-exact against the FOLD, not blanket-verbatim. The one-line
-    alternative (adding Read to DEFAULT_VERBATIM_EXCLUDE_TOOLS, next to `view`)
-    would also switch off cross-turn dedup, which is worth ~66% of the tokens on
-    a file read three times — the largest Read-side saving there is, and unlike
-    the fold it does not destroy the bytes: keep-earliest guarantees the first,
-    unrewritten copy is still in the window for the model to copy its anchor
-    from. If someone later "simplifies" the two sets into one, this fails.
+    The pointer (``[↑NL same as msg M: 'anchor']``) names Headroom's message
+    index, which the model is never shown, so a folded re-read is unreadable to
+    it even though keep-earliest leaves the first copy in the window (#5064).
     """
     config = ContentRouterConfig()
     config.enable_cross_turn_dedup = True
@@ -211,14 +208,13 @@ def test_read_is_still_cross_turn_deduped(tokenizer):
         messages.append(
             {
                 "role": "assistant",
-                "tool_calls": [{"id": f"c{k}", "function": {"name": "Read", "arguments": "{}"}}],
+                "tool_calls": [{"id": f"c{k}", "function": {"name": tool, "arguments": "{}"}}],
             }
         )
         messages.append({"role": "tool", "tool_call_id": f"c{k}", "content": CODE})
     result = router.apply(messages, tokenizer, compress_user_messages=True)
     outs = [m["content"] for m in result.messages if m.get("role") == "tool"]
-    assert outs[0] == CODE  # keep-earliest: the anchor copy is never rewritten
-    assert len(outs[2]) < len(CODE)  # …and the later repeats still fold to pointers
+    assert outs == [CODE, CODE, CODE]
 
 
 # --- pluggable lossless provider seam ---------------------------------------

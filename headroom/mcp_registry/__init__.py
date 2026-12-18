@@ -14,7 +14,7 @@ without changing the calling code.
 from __future__ import annotations
 
 from .antigravity import AntigravityRegistrar
-from .base import MCPRegistrar, RegisterResult, RegisterStatus, ServerSpec
+from .base import MCPRegistrar, MCPUnregisterError, RegisterResult, RegisterStatus, ServerSpec
 from .claude import ClaudeConfigMutationError, ClaudeRegistrar
 from .codex import CodexRegistrar
 from .display import any_succeeded, format_result, format_results
@@ -39,6 +39,7 @@ __all__ = [
     "CodexRegistrar",
     "GrokRegistrar",
     "MCPRegistrar",
+    "MCPUnregisterError",
     "OpencodeRegistrar",
     "RegisterResult",
     "RegisterStatus",

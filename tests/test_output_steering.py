@@ -176,6 +176,56 @@ def test_openai_chat_steering_handles_list_content() -> None:
     assert parts[1]["text"] == steering_text(1)
 
 
+def _kimi_tool_declaration(name: str) -> dict:
+    """A Kimi ``select_tools`` dynamic tool declaration: a system message with no content."""
+    return {
+        "role": "system",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ],
+    }
+
+
+def test_openai_chat_steering_skips_dynamic_tool_declarations() -> None:
+    from headroom.proxy.output_steering import apply_openai_chat_verbosity_steering
+
+    declarations = [_kimi_tool_declaration("browser_navigate"), _kimi_tool_declaration("read")]
+    body = {
+        "messages": [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Load and use a browser tool."},
+            *[dict(d) for d in declarations],
+        ]
+    }
+    assert apply_openai_chat_verbosity_steering(body, 3) is True
+    # The real system prompt carries the block...
+    assert body["messages"][0]["content"].endswith(steering_text(3))
+    # ...and the declarations stay content-free, as Kimi requires (#5236).
+    assert body["messages"][2:] == declarations
+    # Re-applying stays a no-op rather than moving onto a declaration.
+    assert apply_openai_chat_verbosity_steering(body, 3) is False
+    assert body["messages"][2:] == declarations
+
+
+def test_openai_chat_steering_inserts_system_when_only_tool_declarations() -> None:
+    from headroom.proxy.output_steering import apply_openai_chat_verbosity_steering
+
+    declaration = _kimi_tool_declaration("browser_navigate")
+    body = {"messages": [{"role": "user", "content": "hi"}, dict(declaration)]}
+    assert apply_openai_chat_verbosity_steering(body, 3) is True
+    assert body["messages"] == [
+        {"role": "system", "content": steering_text(3)},
+        {"role": "user", "content": "hi"},
+        declaration,
+    ]
+
+
 def test_openai_chat_steering_level_zero_is_noop() -> None:
     from headroom.proxy.output_steering import apply_openai_chat_verbosity_steering
 

@@ -916,6 +916,18 @@ class PrometheusMetrics:
         # when it is Headroom's local estimate. None (callers predating the
         # split) records nothing in either bucket.
         input_provider_reported: bool | None = None,
+        # The dollars the cost ledger booked for this request at its
+        # selected price (#3825), carried into the savings history so
+        # history and ledger report the same spend. None components fall
+        # back to the selected-price derivation, then the estimator.
+        selected_input_cost_usd: float | None = None,
+        selected_cache_read_cost_usd: float | None = None,
+        selected_output_cost_usd: float | None = None,
+        # Provider-resolved per-1M (input, output) price for this request,
+        # for deriving the selected dollars when no ledger booked them
+        # (``--no-cost``); ``pricing_override`` marks it operator-selected.
+        selected_pricing: tuple[float, float] | None = None,
+        pricing_override: bool = False,
     ):
         """Record metrics for a request.
 
@@ -1169,6 +1181,11 @@ class PrometheusMetrics:
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
                 waste_signals=waste_signals,
+                selected_input_cost_usd=selected_input_cost_usd,
+                selected_cache_read_cost_usd=selected_cache_read_cost_usd,
+                selected_output_cost_usd=selected_output_cost_usd,
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
             )
             total_input_tokens, total_input_cost_usd = self._current_savings_tracker_totals()
             self.savings_tracker.record_request(
@@ -1188,10 +1205,17 @@ class PrometheusMetrics:
                 project=project,
                 cache_read_tokens=cache_read_tokens,
                 cache_write_tokens=cache_write_tokens,
+                cache_write_5m_tokens=cache_write_5m_tokens,
+                cache_write_1h_tokens=cache_write_1h_tokens,
                 uncached_input_tokens=uncached_input_tokens,
                 cache_inferred=cache_inferred,
                 total_input_tokens=total_input_tokens,
                 total_input_cost_usd=total_input_cost_usd,
+                selected_input_cost_usd=selected_input_cost_usd,
+                selected_cache_read_cost_usd=selected_cache_read_cost_usd,
+                selected_output_cost_usd=selected_output_cost_usd,
+                selected_pricing=selected_pricing,
+                pricing_override=pricing_override,
                 output_tokens_saved=output_tokens_saved,
                 output_tokens_saved_high=output_tokens_saved_high,
                 output_tokens=output_tokens,
