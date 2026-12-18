@@ -109,7 +109,6 @@ class DiffCompressor:
             content,
             r.compressed,
             cache_key,
-            cut=r.compressed != content,
             enable_ccr=self.config.enable_ccr,
             source="diff",
         ):

@@ -177,7 +177,6 @@ class SearchCompressor:
             content,
             rust_result.compressed,
             cache_key,
-            cut=rust_result.compressed_match_count < rust_result.original_match_count,
             enable_ccr=self.config.enable_ccr,
             source="search",
         ):

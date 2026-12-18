@@ -59,6 +59,12 @@ def _search_results() -> str:
     )
 
 
+def _search_with_unparsed_lines() -> str:
+    # Lines the parser rejects are dropped although every match is kept.
+    rows = "".join(f"a.py:{i}:x = {i}\n" for i in range(1, 5))
+    return "grep: build: Is a directory\nBinary file x.bin matches\na.py:0:x = 0\n" + rows
+
+
 def _diff() -> str:
     out = []
     for f in range(4):
@@ -106,7 +112,8 @@ def _universal(content: str) -> str:
     compressor = UniversalCompressor(
         UniversalCompressorConfig(use_magika=False, use_kompress=False)
     )
-    # Its originals go to a private store; make that the request's store too.
+    # It keeps originals in a private store with no constructor hook; point
+    # it at the request's store so the refusing store is the one it uses.
     from headroom.cache.compression_store import get_compression_store
 
     compressor._ccr_store = get_compression_store()
@@ -121,6 +128,7 @@ CASES: list[tuple[str, Callable[[str], str], Callable[[], str]]] = [
     ("code", _code, _python_source),
     ("log", _log_compress, _log),
     ("search", _search, _search_results),
+    ("search_unparsed_lines", _search, _search_with_unparsed_lines),
     ("diff", _diff_compress, _diff),
     ("universal", _universal, _log),
 ]
@@ -143,8 +151,13 @@ def test_store_refusal_keeps_the_input_whole(
     assert out == original, "a cut went out although its original could not be stored"
 
 
+# Below the search CCR gate (10 matches), the probe has no marker even with a
+# working store, so it goes back whole there too: no cut to check.
+MARKED_CASES = [c for c in CASES if c[0] != "search_unparsed_lines"]
+
+
 @pytest.mark.parametrize(
-    ("compress", "make_input"), [c[1:] for c in CASES], ids=[c[0] for c in CASES]
+    ("compress", "make_input"), [c[1:] for c in MARKED_CASES], ids=[c[0] for c in MARKED_CASES]
 )
 def test_with_a_working_store_every_cut_is_retrievable(
     compress: Callable[[str], str], make_input: Callable[[], str]
@@ -161,3 +174,15 @@ def test_with_a_working_store_every_cut_is_retrievable(
         (entry := store.retrieve(h)) is not None and entry.original_content == original
         for h in hashes
     )
+
+
+def test_ccr_off_by_configuration_keeps_the_unmarked_cut() -> None:
+    """The operator's no-marker mode (``enable_ccr=False``) still compresses."""
+    from headroom.transforms.log_compressor import LogCompressor, LogCompressorConfig
+
+    original = _log()
+    with request_compression_store(_RefusingStore()):
+        out = LogCompressor(LogCompressorConfig(enable_ccr=False)).compress(original).compressed
+
+    assert len(out) < len(original)
+    assert not _marker_hashes(out)

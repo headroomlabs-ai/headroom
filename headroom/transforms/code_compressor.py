@@ -1547,12 +1547,11 @@ class CodeAwareCompressor(Transform):
                     syntax_valid=True,
                 )
 
-            # A cut needs a stored original behind its marker. One saving
-            # under 20%, or one the store refuses, sends the code back whole.
+            # Every cut needs a stored original behind its marker; one the
+            # store refuses sends the code back whole.
             cache_key = None
             if self.config.enable_ccr and compressed != code:
-                if ratio < 0.8:
-                    cache_key = self._store_in_ccr(code, compressed, original_tokens)
+                cache_key = self._store_in_ccr(code, compressed, original_tokens)
                 if not cache_key:
                     return CodeCompressionResult(
                         compressed=code,

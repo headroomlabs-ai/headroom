@@ -202,7 +202,6 @@ class LogCompressor:
             content,
             rust_result.compressed,
             cache_key,
-            cut=rust_result.compressed_line_count < rust_result.original_line_count,
             enable_ccr=self.config.enable_ccr,
             source="log",
         ):
