@@ -1,0 +1,2 @@
+["gpt-6-sol", [["prime", 0, 0, 5, 0, ["message"], 2], ["control", 6873, 0, 5, 0, ["message"], 2], ["excerpt", 6873, 0, 31, 24, ["reasoning", "message"], 2], ["repeat", 7019, 0, 18, 11, ["reasoning", "message"], 2], ["changed_prefix", 0, 0, 18, 11, ["reasoning", "message"], 2]]]
+["gpt-6.1-terra", [["prime", 0, 0, 5, 0, ["message"], 2], ["control", 6875, 0, 5, 0, ["message"], 2], ["excerpt", 6875, 0, 5, 0, ["message"], 2], ["repeat", 7021, 0, 5, 0, ["message"], 2], ["changed_prefix", 0, 0, 24, 17, ["reasoning", "message"], 2]]]
