@@ -7647,10 +7647,14 @@ class OpenAIHandlerMixin:
                 for item in _responses_input
             )
         )
+        # With no retrieval rounds allowed the handler cannot answer the tool:
+        # it is not offered, and the input goes out with its original items.
+        _ccr_rounds_allowed = getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
         responses_retrieval_eligible = bool(
             responses_tool_surface
             and getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
+            and _ccr_rounds_allowed
             and codex_project_features_allowed
             and isinstance(body.get("input"), list)
             and not body.get("previous_response_id")
@@ -7678,13 +7682,8 @@ class OpenAIHandlerMixin:
                 body_mutation_tracker.mark_mutated("responses_ccr_tool")
         if (
             (
-                (
-                    responses_retrieval_eligible
-                    and not (
-                        _tool_choice_allows_retrieve(body)
-                        and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
-                    )
-                )
+                (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
+                or not _ccr_rounds_allowed
                 or (stream and (body.get("previous_response_id") or body.get("conversation")))
                 or not responses_tool_surface
             )

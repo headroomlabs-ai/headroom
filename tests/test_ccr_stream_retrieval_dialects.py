@@ -513,6 +513,27 @@ def test_a_zero_round_limit_does_not_offer_retrieval_to_a_chat_stream(marker: st
     assert [t["function"]["name"] for t in first["tools"]] == ["Bash"]
 
 
+def test_a_responses_apply_patch_next_to_a_retrieval_reaches_the_client(marker: str) -> None:
+    # The proxy cannot stand in for an apply_patch_call output, so the round is
+    # not continued; the client still gets the patch, not an error.
+    usage = DIALECTS["responses"][4]
+    raw = _responses_round(
+        "x",
+        [
+            ("call_patch", "patch", {"diff": "d"}),
+            ("call_ccr", "headroom_retrieve", {"hash": marker}),
+        ],
+        usage,
+    ).replace(
+        b'"type": "function_call", "id": "fc_call_patch"',
+        b'"type": "apply_patch_call", "id": "fc_call_patch"',
+    )
+    streams, sent = _turns("responses", marker, [[raw]])
+    assert len(sent[0]) == 1
+    assert "apply_patch_call" in streams[0]
+    assert "event: error" not in streams[0] and "headroom_retrieve" not in streams[0]
+
+
 def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker: str) -> None:
     from headroom.proxy.retrieval_stream import ResponsesRetrievalFilter
 
@@ -678,7 +699,8 @@ def test_responses_turn_that_cannot_retrieve_gets_original_items(
     )
     (first,) = sent[0]
     assert not body_carries_ccr_marker(first["input"])
-    assert [t["name"] for t in first.get("tools") or []] in ([], ["Bash", "headroom_retrieve"])
+    offered = ["Bash"] if rounds == 0 else ["Bash", "headroom_retrieve"]
+    assert [t["name"] for t in first.get("tools") or []] in ([], offered)
 
 
 @pytest.mark.parametrize(

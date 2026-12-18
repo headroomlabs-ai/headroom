@@ -128,6 +128,7 @@ def test_non_streaming_ccr_tool_call_is_intercepted_and_resolved():
         calls = _install_two_call_retry(app)
 
         recording_handler = MagicMock()
+        recording_handler.config.max_retrieval_rounds = 3
         recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
         recording_handler.handle_response = AsyncMock(
             return_value={
@@ -177,6 +178,7 @@ def test_ccr_intercept_exception_is_reraised_not_swallowed():
         _install_two_call_retry(app)
 
         failing_handler = MagicMock()
+        failing_handler.config.max_retrieval_rounds = 3
         failing_handler.has_ccr_tool_calls = MagicMock(return_value=True)
         failing_handler.handle_response = AsyncMock(side_effect=RuntimeError("ccr-store-blew-up"))
         server.ccr_response_handler = failing_handler
