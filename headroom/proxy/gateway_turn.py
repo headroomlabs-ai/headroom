@@ -753,8 +753,8 @@ class PendingTurn:
     # A copy is in the shared store (usage-only turn, see gateway_shared_turns):
     # booking it means taking that copy first.
     shared: bool = False
-    # The exact steering block output shaping placed on this OpenAI chat body;
-    # a chat re-drive puts back exactly this. None: shaping placed none.
+    # The exact steering block output shaping placed on this OpenAI chat or
+    # Responses body; a re-drive puts back exactly this. None: shaping placed none.
     steering_block: str | None = None
 
     @property
@@ -1998,8 +1998,9 @@ def shape_gateway_body(
     the steering block: the client resends its own system prompt every turn
     and the block is re-appended deterministically. Never raises.
 
-    Returns the steering block placed on an OpenAI chat body, which a chat
-    re-drive must put back exactly (see ``PendingTurn.steering_block``);
+    Returns the steering block placed on an OpenAI chat or Responses body,
+    which a re-drive must put back exactly (see ``PendingTurn.steering_block``):
+    both rebuild that field from the hook's view, which predates shaping.
     None when none was placed or the body is Anthropic's, whose ``system``
     a re-drive sends unchanged.
     """
@@ -2068,6 +2069,8 @@ def shape_gateway_body(
             if provider_body.get("instructions") is not None:
                 provider_body["instructions"] = copy.deepcopy(provider_body["instructions"])
             result = shape_responses_request(provider_body, settings, level_override=level)
+            if result.changed:
+                block = steering_text(level)
         elif provider == "anthropic":
             if provider_body.get("system") is not None:
                 provider_body["system"] = copy.deepcopy(provider_body["system"])
@@ -2441,6 +2444,16 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
                     "gateway turn %s: re-drive view did not map back; sending the original input",
                     turn.turn_id,
                 )
+            # The view's instructions slot predates output shaping: put the
+            # block back on whatever instructions the hook left, or this round
+            # busts the prefix the provider just cached.
+            from headroom.proxy.output_steering import with_responses_steering
+
+            instructions = with_responses_steering(
+                redrive_body.get("instructions"), turn.steering_block
+            )
+            if instructions is not None:
+                redrive_body["instructions"] = instructions
     else:
         # The hook's view predates output shaping: put back the steering block
         # the provider already has cached, or this round busts the prefix.
