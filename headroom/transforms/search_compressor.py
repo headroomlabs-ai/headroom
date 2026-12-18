@@ -215,6 +215,10 @@ class SearchCompressor:
         """Whether grouped output keeps every input line, so needs no marker."""
         if self._rust_flat is None:
             return False
+        # The grouped heading drops a row's leading whitespace, which the
+        # flat render keeps: " a.py:1:x" would land under "a.py".
+        if any(line[:1].isspace() for line in content.splitlines()):
+            return False
         return bool(self._rust_flat.compress(content, context, bias).compressed == content)
 
 
