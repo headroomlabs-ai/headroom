@@ -902,14 +902,8 @@ class GeminiHandlerMixin:
         is_streaming = query_params.get("alt") == "sse" or request.url.path.endswith(
             ":streamGenerateContent"
         )
-        # The non-streaming path adds headroom_retrieve below when it saved
-        # anything; a stream cannot answer it, nor a model barred from calling it.
-        allowed_names = _gemini_allowed_function_names(body)
-        if (
-            is_streaming
-            or not getattr(self.config, "ccr_inject_tool", True)
-            or (allowed_names is not None and CCR_TOOL_NAME not in allowed_names)
-        ):
+        # A marker no callable retrieval tool can redeem goes out as the client sent it.
+        if is_streaming or not self._gemini_adds_callable_retrieval(body):
             optimized_messages, optimized_tokens = _without_unredeemable_markers(
                 optimized_messages,
                 messages,
@@ -1613,6 +1607,17 @@ class GeminiHandlerMixin:
             upstream_base_url=upstream_base_url,
         )
 
+    def _gemini_adds_callable_retrieval(self, body: dict[str, Any]) -> bool:
+        """Whether buffered generateContent adds a ``headroom_retrieve`` the model may call.
+
+        It adds the tool when it saved anything; a stream cannot answer it, so
+        streams never count, nor a model ``toolConfig`` bars from calling it.
+        """
+        allowed = _gemini_allowed_function_names(body)
+        return bool(getattr(self.config, "ccr_inject_tool", True)) and (
+            allowed is None or CCR_TOOL_NAME in allowed
+        )
+
     async def handle_gemini_count_tokens(
         self,
         request: Request,
@@ -1769,6 +1774,19 @@ class GeminiHandlerMixin:
                 gemini_frozen_count,
                 tokenizer,
             ).messages
+            # countTokens cannot see whether the generateContent that follows
+            # streams, so it previews the buffered call: the cut stays only
+            # when that call would add a retrieval tool the model may call.
+            if not self._gemini_adds_callable_retrieval(body):
+                optimized_messages, _ = _without_unredeemable_markers(
+                    optimized_messages,
+                    messages,
+                    body,
+                    tokenizer=tokenizer,
+                    optimized_tokens=0,
+                    endpoint="countTokens",
+                    request_id=request_id,
+                )
 
         # Convert back to Gemini format for the API call
         if optimized_messages != messages:

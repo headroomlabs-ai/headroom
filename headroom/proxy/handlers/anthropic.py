@@ -3645,7 +3645,7 @@ class AnthropicHandlerMixin:
             # deterministically to the exact bytes forwarded (and thus recorded as the
             # next prefix), so Anthropic always caches/matches the same stripped prefix.
             _strip_streaming_only_content_fields(optimized_messages)
-            if not _bypass and not retrieval_tool_offered(tools):
+            if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
                 restored = restore_unredeemable_markers(
                     optimized_messages,
                     original_client_messages,

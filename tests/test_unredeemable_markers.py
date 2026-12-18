@@ -184,3 +184,63 @@ def test_gemini_retrieval_declared_but_not_callable_restores_the_cut():
     assert forwarded({"mode": "NONE"}) == client
     assert forwarded({"mode": "ANY", "allowedFunctionNames": ["shell"]}) == client
     assert forwarded({"mode": "ANY", "allowedFunctionNames": ["headroom_retrieve"]}) == compressed
+
+
+def test_responses_declared_retrieval_the_model_cannot_call_restores_the_cut():
+    # The retrieval tool is declared, but tool_choice turns calls off or
+    # forces or allows only another tool: the cut can never be redeemed.
+    tools = [
+        {"type": "function", "name": "shell", "parameters": {}},
+        {"type": "function", "name": "mcp__headroom__headroom_retrieve", "parameters": {}},
+    ]
+    barred = [
+        "none",
+        {"type": "function", "name": "shell"},
+        {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "shell"}]},
+    ]
+    for tool_choice in barred:
+        payload = {**_payload(tools), "tool_choice": tool_choice}
+        client_input = copy.deepcopy(payload["input"])
+
+        body, _modified, tokens_saved, *_rest = _run_executor(payload)
+
+        assert body["input"] == client_input, tool_choice
+        assert tokens_saved == 0, tool_choice
+
+    for tool_choice in (
+        "auto",
+        "required",
+        {"type": "function", "name": "mcp__headroom__headroom_retrieve"},
+    ):
+        body, _modified, tokens_saved, *_rest = _run_executor(
+            {**_payload(tools), "tool_choice": tool_choice}
+        )
+        assert body["input"][2]["output"] == _MARKER, tool_choice
+        assert tokens_saved == 900, tool_choice
+
+
+def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():
+    from headroom.ccr.unredeemable import retrieval_tool_offered
+
+    chat_tools = [
+        {"type": "function", "function": {"name": "headroom_retrieve"}},
+        {"type": "function", "function": {"name": "shell"}},
+    ]
+    assert retrieval_tool_offered(chat_tools, None)
+    assert retrieval_tool_offered(chat_tools, "auto")
+    assert not retrieval_tool_offered(chat_tools, "none")
+    assert not retrieval_tool_offered(
+        chat_tools, {"type": "function", "function": {"name": "shell"}}
+    )
+    assert retrieval_tool_offered(
+        chat_tools, {"type": "function", "function": {"name": "headroom_retrieve"}}
+    )
+    assert not retrieval_tool_offered(
+        chat_tools,
+        {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [chat_tools[1]]}},
+    )
+
+    anthropic_tools = [{"name": "headroom_retrieve"}, {"name": "shell"}]
+    assert retrieval_tool_offered(anthropic_tools, {"type": "any"})
+    assert not retrieval_tool_offered(anthropic_tools, {"type": "none"})
+    assert not retrieval_tool_offered(anthropic_tools, {"type": "tool", "name": "shell"})

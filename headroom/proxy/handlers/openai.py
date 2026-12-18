@@ -3773,8 +3773,9 @@ class OpenAIHandlerMixin:
         ``token_counter``: see ``_compress_openai_responses_payload``.
 
         No Responses path adds ``headroom_retrieve`` itself, so unless the
-        client's own tools carry a retrieval tool, items that gained a CCR
-        marker go out as the client sent them (``restore_unredeemable_markers``)."""
+        client's own tools carry a retrieval tool its ``tool_choice`` lets the
+        model call, items that gained a CCR marker go out as the client sent
+        them (``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
         client_input = payload.get("input")
         client_input = list(client_input) if isinstance(client_input, list) else None
@@ -3913,7 +3914,7 @@ class OpenAIHandlerMixin:
         sent = result[0] if result and isinstance(result[0], dict) else {}
         if (
             client_input is not None
-            and not retrieval_tool_offered(sent.get("tools"))
+            and not retrieval_tool_offered(sent.get("tools"), sent.get("tool_choice"))
             # Only Codex's tool-carrier items: a resent earlier call also
             # has a name, but declares nothing.
             and not retrieval_tool_offered(
@@ -3921,7 +3922,8 @@ class OpenAIHandlerMixin:
                     item
                     for item in sent.get("input") or []
                     if isinstance(item, dict) and item.get("type") == "additional_tools"
-                ]
+                ],
+                sent.get("tool_choice"),
             )
         ):
             result = _responses_result_without_unredeemable_markers(
@@ -5039,7 +5041,7 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
-        if not _bypass and not retrieval_tool_offered(tools):
+        if not _bypass and not retrieval_tool_offered(tools, body.get("tool_choice")):
             optimized_messages = restore_unredeemable_markers(
                 optimized_messages,
                 original_client_messages,

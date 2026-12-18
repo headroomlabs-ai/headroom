@@ -24,14 +24,43 @@ def _marker_probe() -> Any:
     return CCRToolInjector(provider="openai", inject_tool=False, inject_system_instructions=False)
 
 
-def retrieval_tool_offered(tools: Any) -> bool:
-    """Whether ``tools`` declares ``headroom_retrieve`` or a Headroom MCP alias of it.
+def retrieval_tool_offered(tools: Any, tool_choice: Any = None) -> bool:
+    """Whether ``tools`` declares ``headroom_retrieve`` (or a Headroom MCP alias) the model may call.
 
     Accepts any provider's tool list. Codex's nesting is read too: an
     ``additional_tools`` input item carries the tools, grouped in ``namespace``
     entries (an MCP server's group holds a bare ``headroom_retrieve``).
+
+    A declared retrieval tool redeems nothing when ``tool_choice`` turns tool
+    calls off or forces or allows only other tools. Reads the OpenAI Chat
+    (``{"type": "function", "function": {"name"}}``), Responses (``{"type":
+    "function", "name"}``, ``allowed_tools``) and Anthropic (``{"type": "none"}``,
+    ``{"type": "tool", "name"}``) forms.
     """
-    return client_retrieval_tool_name([{"name": name} for name in _tool_names(tools)]) is not None
+    allowed = _allowed_tool_names(tool_choice)
+    names = [n for n in _tool_names(tools) if allowed is None or n in allowed]
+    return client_retrieval_tool_name([{"name": name} for name in names]) is not None
+
+
+def _allowed_tool_names(tool_choice: Any) -> set[str] | None:
+    """Tool names ``tool_choice`` leaves callable; ``None`` means every declared tool."""
+    if isinstance(tool_choice, str):
+        return set() if tool_choice == "none" else None
+    if not isinstance(tool_choice, dict):
+        return None
+    kind = tool_choice.get("type")
+    if kind in (None, "auto", "any", "required"):
+        return None
+    if kind == "allowed_tools":
+        spec = tool_choice.get("allowed_tools")
+        listed = (spec if isinstance(spec, dict) else tool_choice).get("tools")
+        return set(_tool_names(listed))
+    if kind == "mcp" and not tool_choice.get("name"):
+        return None  # any tool of that server
+    function = tool_choice.get("function")
+    name = tool_choice.get("name") or (function.get("name") if isinstance(function, dict) else None)
+    # "none" or a hosted tool forced by type allow nothing else; a named tool only itself.
+    return {name} if isinstance(name, str) and name else set()
 
 
 def _tool_names(tools: Any) -> list[str]:
