@@ -758,3 +758,32 @@ def test_unstored_mixed_turn_replays_without_unencrypted_reasoning():
     outputs = {i["call_id"]: i["output"] for i in replay if i.get("type") == "function_call_output"}
     assert outputs["call_r"] == NOT_RUN_OUTPUT
     assert "[1,2,3]" in outputs["call_1"]
+
+
+def test_bypass_request_keeps_its_include():
+    """x-headroom-bypass: the client's body goes upstream as sent."""
+    app = _make_app()
+    with TestClient(app) as client:
+        calls: list[dict] = []
+
+        async def fake_retry(method, url, headers, body, stream=False, **kwargs):
+            calls.append({"body": body, **kwargs})
+            return _final_response(url)
+
+        app.state.proxy._retry_request = fake_retry
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5-codex",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": [_RETRIEVE_TOOL],
+                "store": False,
+                "include": [],
+                "stream": False,
+            },
+            headers={"Authorization": "Bearer sk-test", "x-headroom-bypass": "true"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert calls[0]["body"]["include"] == []
+    assert not calls[0]["body_mutated"]

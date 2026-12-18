@@ -7636,8 +7636,10 @@ class OpenAIHandlerMixin:
                 request_id=request_id,
             )
         serve_responses_retrieval_in_stream = stream and responses_ccr_tool_injected
-        if body.get("store") is False and (
-            responses_ccr_tool_injected or has_ccr_retrieve_tool(client_response_tools)
+        if (
+            body.get("store") is False
+            and not _bypass
+            and (responses_ccr_tool_injected or has_ccr_retrieve_tool(client_response_tools))
         ):
             # A continuation replays this round's reasoning, which an unstored
             # response can carry only encrypted.
