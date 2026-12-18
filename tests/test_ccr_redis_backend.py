@@ -12,6 +12,7 @@ import pytest
 
 fakeredis = pytest.importorskip("fakeredis")
 
+import headroom.cache.compression_store as stores  # noqa: E402
 from headroom.cache.backends.redis import RedisBackend  # noqa: E402
 from headroom.cache.compression_store import (  # noqa: E402
     CompressionStore,
@@ -41,6 +42,21 @@ def test_an_entry_expires_in_redis_when_it_expires(server):
     hash_key = store.store("original " * 40, "short", ttl=60)
     ttl_ms = fakeredis.FakeRedis(server=server).pttl(f"headroom:ccr:{hash_key}")
     assert 0 < ttl_ms <= 60_000
+
+
+def test_global_lookup_keeps_explicit_redis_after_close(server, monkeypatch):
+    monkeypatch.setattr(stores, "_compression_store", None)
+    monkeypatch.setenv("HEADROOM_CCR_BACKEND", "memory")
+    backend = RedisBackend("redis://localhost", client=fakeredis.FakeRedis(server=server))
+    original = stores.get_compression_store(backend=backend)
+    key = original.store("Original Redis result", "Short result")
+    try:
+        original.close()
+        replacement = stores.get_compression_store()
+        assert replacement.get_stats()["backend"]["backend_type"] == "redis"
+        assert replacement.retrieve(key).original_content == "Original Redis result"
+    finally:
+        stores.reset_compression_store()
 
 
 def test_deployments_with_different_prefixes_do_not_share(server, monkeypatch):
