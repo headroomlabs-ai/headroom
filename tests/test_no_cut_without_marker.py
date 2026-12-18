@@ -100,6 +100,12 @@ def _search(content: str) -> str:
     return SearchCompressor().compress(content).compressed
 
 
+def _search_grouped(content: str) -> str:
+    from headroom.transforms.search_compressor import SearchCompressor, SearchCompressorConfig
+
+    return SearchCompressor(SearchCompressorConfig(group_by_file=True)).compress(content).compressed
+
+
 def _diff_compress(content: str) -> str:
     from headroom.transforms.diff_compressor import DiffCompressor
 
@@ -164,6 +170,8 @@ CASES: list[tuple[str, Callable[[str], str], Callable[[], str]]] = [
     ("log", _log_compress, _log),
     ("search", _search, _search_results),
     ("search_unparsed_lines", _search, _search_with_unparsed_lines),
+    # Path grouping alone is lossless, but here it would also drop lines.
+    ("search_grouped_unparsed_lines", _search_grouped, _search_with_unparsed_lines),
     ("diff", _diff_compress, _diff),
     ("relevance_split", _relevance_split, _log),
     ("universal", _universal, _log),
@@ -189,7 +197,7 @@ def test_store_refusal_keeps_the_input_whole(
 
 # Below the search CCR gate (10 matches), the probe has no marker even with a
 # working store, so it goes back whole there too: no cut to check.
-MARKED_CASES = [c for c in CASES if c[0] != "search_unparsed_lines"]
+MARKED_CASES = [c for c in CASES if not c[0].endswith("unparsed_lines")]
 
 
 @pytest.mark.parametrize(
