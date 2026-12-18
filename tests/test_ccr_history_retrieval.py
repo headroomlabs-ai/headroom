@@ -528,17 +528,26 @@ def test_a_row_marker_after_large_unrelated_metadata_resolves_from_history() -> 
     assert original is not None and json.loads(original) == ROWS
 
 
-def test_an_independent_row_array_survives_a_sibling_past_the_budget() -> None:
-    """Deep nesting gives up its own array, not the rows next to it."""
+LIST_ROWS = [dict(row, labels=["prod", "west"]) for row in ROWS]
+
+
+@pytest.mark.parametrize("rows", [ROWS, LIST_ROWS], ids=["scalar-fields", "list-fields"])
+@pytest.mark.parametrize("deep_first", [True, False], ids=["deep-first", "rows-first"])
+def test_an_independent_row_array_survives_a_sibling_past_the_budget(
+    rows: list[dict[str, Any]], deep_first: bool
+) -> None:
+    """Deep nesting gives up its own array, not the rows next to it, in
+    either sibling order, even when the rows hold arrays of their own."""
     from headroom.ccr.history_index import HistoryIndex
 
     deep = json.loads("[" * 40 + json.dumps(["x" * 200] * 200) + "]" * 40)
-    text = json.dumps({"deep": deep, "rows": ROWS}, indent=2)
-    hash_key = _rows_marker(json.dumps({"rows": ROWS}, indent=2))
+    doc = {"deep": deep, "rows": rows} if deep_first else {"rows": rows, "deep": deep}
+    text = json.dumps(doc, indent=2)
+    hash_key = _rows_marker(json.dumps({"rows": rows}, indent=2))
 
     original = HistoryIndex({"content": text}).get(hash_key)
 
-    assert original is not None and json.loads(original) == ROWS
+    assert original is not None and json.loads(original) == rows
 
 
 def test_ownership_is_membership_and_does_not_rebuild_rows(

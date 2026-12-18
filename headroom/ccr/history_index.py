@@ -128,7 +128,10 @@ def _json_arrays(text: str) -> Iterator[str]:
     another array is capped at :data:`MAX_SERIALIZED_FACTOR` times ``text``'s
     length. Past the cap an outermost array is given up, but its independent
     siblings are still written (outermost arrays are disjoint, so together
-    they cost about ``text``'s length).
+    they cost about ``text``'s length): later outermost arrays come out whole,
+    without their descendants, charging the text they repeat to a second cap
+    of the same size, so a row array with list-valued fields is found in
+    either sibling order.
     """
     head = text.lstrip()[:1]
     if head not in ("[", "{") or len(text) > MAX_JSON_CHARS:
@@ -137,7 +140,9 @@ def _json_arrays(text: str) -> Iterator[str]:
         doc = json.loads(text, parse_int=_number, parse_float=_number, parse_constant=_no_constant)
     except (ValueError, RecursionError):
         return
-    budget = [MAX_SERIALIZED_FACTOR * len(text)]
+    # budget[0] while descendants come out too; budget[1] once it is spent.
+    budget = [MAX_SERIALIZED_FACTOR * len(text)] * 2
+    emit_descendants = [True]
     nested: list[str] = []
 
     def write(node: Any, depth: int) -> Generator[str, None, str]:
@@ -166,9 +171,12 @@ def _json_arrays(text: str) -> Iterator[str]:
             items.append((yield from write(item, depth + 1)))
         out = "[" + ",".join(items) + "]"
         if depth > 0:  # repeats text an enclosing array writes again
-            budget[0] -= len(out)
-            if budget[0] < 0:
+            slot = 0 if emit_descendants[0] else 1
+            budget[slot] -= len(out)
+            if budget[slot] < 0:
                 raise _OverBudget
+            if not emit_descendants[0]:
+                return out
         yield out
         return out
 
@@ -183,7 +191,9 @@ def _json_arrays(text: str) -> Iterator[str]:
                 try:
                     yield from write(current, 0)
                 except _OverBudget:
-                    continue  # this array's nesting is too deep; siblings stay
+                    # This array's nesting is too deep; siblings stay, written
+                    # whole from here on.
+                    emit_descendants[0] = False
             elif isinstance(current, str) and current.lstrip()[:1] in ("[", "{"):
                 nested.append(current)
 
