@@ -7591,13 +7591,16 @@ class OpenAIHandlerMixin:
         # the client and answered in a continuation round, which resends the
         # whole input: a turn that names a stored response
         # (previous_response_id / conversation) cannot be continued that way,
-        # so a streaming one goes out without markers instead.
+        # so a streaming one goes out without markers instead. A body with
+        # no tools array still gets the tool: code-mode-only Codex models
+        # (gpt-6.x) send none, and without it their markers were cuts the
+        # model could not undo.
         client_response_tools = body.get("tools")
         responses_retrieval_eligible = bool(
             getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
             and codex_project_features_allowed
-            and client_response_tools
+            and body.get("tool_choice") != "none"
             and isinstance(body.get("input"), list)
             and not body.get("previous_response_id")
             and not body.get("conversation")

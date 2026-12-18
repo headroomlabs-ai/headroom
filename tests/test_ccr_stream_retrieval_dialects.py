@@ -554,3 +554,33 @@ def test_gemini_usage_only_frames_carry_the_turn_total(marker: str) -> None:
     final.feed(_data({"candidates": [text]}) + _data({"usageMetadata": {"promptTokenCount": 250}}))
     closing = b"".join(final.closing_frames(prior_usage=prior))
     assert b'"promptTokenCount": 350' in closing
+
+
+def test_responses_body_without_tools_is_offered_retrieval(
+    marker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Code-mode-only Codex models (gpt-6.x) send no tools array: the model
+    # still gets headroom_retrieve, or the marker is a cut it cannot undo.
+    def no_tools_body(hash_key: str) -> dict[str, Any]:
+        body = _responses_body(hash_key)
+        del body["tools"]
+        return body
+
+    path, headers, _, make_round, usage = DIALECTS["responses"]
+    monkeypatch.setitem(DIALECTS, "responses", (path, headers, no_tools_body, make_round, usage))
+    streams, sent = _turns(
+        "responses",
+        marker,
+        [
+            [
+                make_round(
+                    "Checking. ", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage
+                ),
+                make_round("Line 2: E0425.", [], usage),
+            ]
+        ],
+    )
+    first, continuation = sent[0]
+    assert [t["name"] for t in first["tools"]] == ["headroom_retrieve"]
+    assert "headroom_retrieve" not in streams[0]
+    assert _served("responses", continuation)["original_content"] == ORIGINAL
