@@ -321,22 +321,18 @@ def view_recent_at(body: Any, native: int, end: int) -> int:
     """:func:`view_recent` for the request cut after view message *end*.
 
     Prefix replay re-runs earlier turns on such cuts; each needs the window
-    the turn had when it was the latest. A cut at the end of the view is the
-    current request, which ends after its last native message. An earlier
-    cut ends before the first native model message at view offset *end*:
-    native messages with no view content (image-only Gemini parts) share
-    offsets, so the view offset alone does not say which native message
-    ended the turn.
+    the turn had when it was the latest. A turn ends before the first native
+    model message at view offset *end*, even at the end of the view: native
+    messages with no view content (image-only Gemini parts) share offsets,
+    so the view offset alone does not say which native message ended the
+    turn. With no model message there, a cut at the end of the view is the
+    current request, which ends after its last native message.
     """
     starts = _starts(body)
     if starts is None or native <= 0:
         return native
-    boundary = len(starts) - 1
-    if end < starts[-1]:
-        boundary = next(
-            (i for i in _marker(body).get("models", ()) if starts[i] == end),
-            bisect.bisect_right(starts, end - 1),
-        )
+    fallback = len(starts) - 1 if end >= starts[-1] else bisect.bisect_right(starts, end - 1)
+    boundary = next((i for i in _marker(body).get("models", ()) if starts[i] == end), fallback)
     return end - starts[max(0, boundary - native)]
 
 

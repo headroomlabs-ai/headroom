@@ -577,6 +577,17 @@ def test_native_replay_keeps_the_window_of_a_turn_ended_by_an_image_only_model_r
     assert _replay_windows(later, 1) == [(1, 1), (2, view_recent(later, 1))] == [(1, 1), (2, 1)]
 
 
+def test_native_replay_keeps_the_window_of_a_turn_followed_only_by_image_only_messages():
+    # The image-only model reply and user follow-up add no view messages, so
+    # the earlier user text ends the view. It still belongs to the turn the
+    # model reply ended, which was forwarded with a window of 1.
+    first = ("user", [{"text": "Summarise the attached build log please."}])
+    earlier = _gemini_turn(first)
+    later = _gemini_turn(first, ("model", _IMAGE), ("user", _IMAGE))
+    assert later["_headroom_native_view"]["starts"] == [0, 1, 1, 1]
+    assert _replay_windows(earlier, 1) == _replay_windows(later, 1) == [(1, 1)]
+
+
 def test_native_replay_window_of_a_request_ending_in_image_only_user_content_is_zero():
     # The last native message has no view content, so the request's own
     # protect_recent=1 window holds no view messages.
