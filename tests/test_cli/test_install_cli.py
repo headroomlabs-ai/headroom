@@ -650,6 +650,83 @@ def test_install_status_probes_live_health_response(
     assert ".invalid" not in result.output
 
 
+def test_install_restart_pull_pulls_before_recreating(monkeypatch) -> None:
+    runner = CliRunner()
+    calls: list[str] = []
+
+    class Manifest:
+        targets = ["claude"]
+        port = 8787
+        backend = "anthropic"
+        tool_envs = {}
+        profile = "default"
+        preset = "persistent-docker"
+        runtime_kind = "docker"
+        supervisor_kind = "service"
+        scope = "user"
+        health_url = "http://127.0.0.1:8787/readyz"
+        mutations = [object()]
+
+    monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: Manifest())
+    monkeypatch.setattr("headroom.cli.install.shutil.which", lambda name: "docker")
+    monkeypatch.setattr(
+        "headroom.cli.install.revert_mutations",
+        lambda manifest, **kwargs: calls.append("revert"),
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.apply_mutations", lambda manifest: calls.append("apply") or []
+    )
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda manifest: calls.append("save"))
+    monkeypatch.setattr(
+        "headroom.cli.install.pull_persistent_docker_image",
+        lambda manifest: calls.append("pull"),
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.stop_runtime", lambda manifest: calls.append("stop_runtime")
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.stop_supervisor",
+        lambda manifest: calls.append("stop_supervisor"),
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.start_supervisor",
+        lambda manifest: calls.append("start_supervisor"),
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.start_persistent_docker",
+        lambda manifest: calls.append("start_persistent_docker"),
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.probe_ready", lambda url: calls.append("probe") or False
+    )
+    monkeypatch.setattr(
+        "headroom.cli.install.wait_ready", lambda manifest, timeout_seconds=45, **kwargs: True
+    )
+    monkeypatch.setattr("headroom.cli.install.wait_stopped", lambda manifest: True)
+    monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "stopped")
+
+    result = runner.invoke(main, ["install", "restart", "--pull"])
+
+    assert result.exit_code == 0, result.output
+    assert calls[0] == "pull"
+    assert "start_persistent_docker" in calls
+
+
+def test_install_restart_pull_rejects_non_docker_deployment(monkeypatch) -> None:
+    runner = CliRunner()
+
+    class Manifest:
+        profile = "default"
+        preset = "persistent-service"
+        runtime_kind = "python"
+        supervisor_kind = "service"
+
+    monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: Manifest())
+    result = runner.invoke(main, ["install", "restart", "--pull"])
+    assert result.exit_code != 0
+    assert "--pull" in result.output
+
+
 def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
     runner = CliRunner()
     calls: list[str] = []

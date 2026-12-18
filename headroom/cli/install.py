@@ -30,6 +30,7 @@ from headroom.install.planner import build_manifest, build_tool_envs
 from headroom.install.providers import apply_mutations, revert_mutations
 from headroom.install.runtime import (
     acquire_runtime_start_lock,
+    pull_persistent_docker_image,
     run_foreground,
     runtime_ownership,
     runtime_status,
@@ -1239,11 +1240,26 @@ def install_stop(profile: str) -> None:
 
 @install.command("restart")
 @click.option("--profile", default="default", show_default=True, help="Deployment profile name.")
-def install_restart(profile: str) -> None:
+@click.option(
+    "--pull",
+    "pull_image",
+    is_flag=True,
+    help="Pull the deployment's image before restarting (Docker deployments only).",
+)
+def install_restart(profile: str, pull_image: bool) -> None:
     """Restart a persistent deployment."""
 
     manifest = _require_manifest(profile)
     _reject_task_lifecycle(manifest, "restart")
+    if pull_image:
+        if runtime_ownership(manifest) != "docker-supervisor":
+            raise click.ClickException(
+                f"Deployment '{profile}' is not a Docker deployment; --pull only applies to Docker."
+            )
+        try:
+            pull_persistent_docker_image(manifest)
+        except RuntimeError as e:
+            raise click.ClickException(str(e)) from None
     _deactivate_deployment_mutations(manifest)
     _stop_deployment(manifest)
     _start_deployment(manifest)

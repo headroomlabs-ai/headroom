@@ -32,6 +32,7 @@ from headroom.install.paths import (
     codex_config_path,
     codex_project_config_path,
 )
+from headroom.install.runtime import runtime_ownership
 from headroom.install.state import list_manifests
 from headroom.paths import savings_path
 from headroom.providers.claude import (
@@ -338,8 +339,19 @@ def expected_init_hooks(
     return expected
 
 
-def check_version_drift(livez: dict[str, Any] | None, installed: str) -> CheckResult:
-    """Does the running proxy match the installed package version?"""
+def check_version_drift(
+    livez: dict[str, Any] | None,
+    installed: str,
+    *,
+    docker_profile: str | None = None,
+) -> CheckResult:
+    """Does the running proxy match the installed package version?
+
+    ``docker_profile`` names the managed persistent-docker deployment serving
+    the probed port. Its container keeps the old image until pulled and
+    recreated, so the hint must not send the user to `headroom proxy` (that
+    would start a second proxy on the host and collide with the container port).
+    """
     if livez is None:
         return CheckResult(name="version", status=SKIP, summary="proxy not reachable")
     running = str(livez.get("version") or "unknown")
@@ -362,7 +374,12 @@ def check_version_drift(livez: dict[str, Any] | None, installed: str) -> CheckRe
             name="version",
             status=WARN,
             summary=f"version drift: proxy {running}, installed {installed}",
-            hint="restart the proxy to pick up new code: headroom proxy",
+            hint=(
+                "pull the image and recreate the container: headroom install restart --pull"
+                + ("" if docker_profile == "default" else f" --profile {docker_profile}")
+                if docker_profile is not None
+                else "restart the proxy to pick up new code: headroom proxy"
+            ),
         )
     return CheckResult(
         name="version",
@@ -1212,6 +1229,18 @@ def _render(checks: list[CheckResult], port: int, installed: str) -> None:
         console.print("\n[green bold]all checks passed[/green bold]")
 
 
+def _docker_managed_profile(manifests: Sequence[DeploymentManifest], port: int) -> str | None:
+    """Profile of the managed Docker deployment serving ``port``, if any."""
+
+    on_port = [m for m in manifests if m.port == port]
+    chosen = next((m for m in on_port if m.profile == "default"), None)
+    if chosen is None and on_port:
+        chosen = on_port[0]
+    if chosen is not None and runtime_ownership(chosen) == "docker-supervisor":
+        return chosen.profile
+    return None
+
+
 def resolve_probe_port(
     requested: int | None,
     manifests: Sequence[DeploymentManifest],
@@ -1321,7 +1350,11 @@ def doctor(
     checks = [
         note_live_proxy_elsewhere(check_proxy_liveness(livez, base_url), live_elsewhere),
         check_proxy_readiness(livez, readyz, base_url),
-        check_version_drift(livez, installed),
+        check_version_drift(
+            livez,
+            installed,
+            docker_profile=_docker_managed_profile(manifests, port),
+        ),
         check_claude_routing(
             claude_settings_path(),
             port,

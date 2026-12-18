@@ -745,6 +745,18 @@ def start_detached_agent(profile: str) -> subprocess.Popen[str]:
     return proc
 
 
+def pull_persistent_docker_image(manifest: DeploymentManifest) -> None:
+    """Pull the deployment's image so the next container recreate picks up new code."""
+
+    pull = run(
+        ["docker", "pull", manifest.image],
+        capture_output=True,
+        text=True,
+    )
+    if pull.returncode != 0:
+        raise RuntimeError(f"docker pull failed: {_command_output(pull)}")
+
+
 def start_persistent_docker(manifest: DeploymentManifest) -> None:
     """Start a persistent Docker container with restart policy."""
 

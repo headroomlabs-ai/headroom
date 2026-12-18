@@ -23,6 +23,12 @@ from pathlib import Path
 import click
 
 from headroom._subprocess import run as _subprocess_run
+from headroom.install.runtime import (
+    pull_persistent_docker_image,
+    runtime_ownership,
+    runtime_status,
+)
+from headroom.install.state import list_manifests
 from headroom.update_check import (
     PACKAGE_NAME,
     fetch_latest_version,
@@ -473,6 +479,67 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
     )
 
 
+def _docker_deployments() -> list:
+    """Managed persistent-docker deployments whose container image needs updating."""
+
+    return [m for m in list_manifests() if runtime_ownership(m) == "docker-supervisor"]
+
+
+def _update_docker_deployments(
+    *, check_only: bool, assume_yes: bool, confirmed: bool = False
+) -> None:
+    """Pull and recreate managed persistent-docker deployments, if any.
+
+    Upgrading the CLI alone leaves the container on its old local image, and the
+    old `headroom proxy` restart hint would start a second proxy on the host
+    that collides with the container port (#5349).
+    """
+
+    deployments = _docker_deployments()
+    if not deployments:
+        return
+    if check_only:
+        for manifest in deployments:
+            click.echo(
+                f"Would pull {manifest.image} and recreate container "
+                f"'{manifest.container_name}' (deployment '{manifest.profile}')."
+            )
+        return
+    if not confirmed and not assume_yes:
+        names = ", ".join(f"'{m.profile}'" for m in deployments)
+        if not click.confirm(
+            f"Pull the image and recreate Docker deployment(s) {names}?", default=True
+        ):
+            return
+
+    from .install import (
+        _activate_deployment_mutations,
+        _deactivate_deployment_mutations,
+        _start_deployment,
+        _stop_deployment,
+    )
+
+    for manifest in deployments:
+        try:
+            click.echo(f"Pulling {manifest.image} ...")
+            pull_persistent_docker_image(manifest)
+            if runtime_status(manifest) != "running":
+                click.echo(
+                    f"Deployment '{manifest.profile}' is not running; "
+                    "the next start will use the pulled image."
+                )
+                continue
+            click.echo(f"Recreating deployment '{manifest.profile}'...")
+            _deactivate_deployment_mutations(manifest)
+            _stop_deployment(manifest)
+            _start_deployment(manifest)
+            _activate_deployment_mutations(manifest)
+        except Exception as e:
+            raise click.ClickException(
+                f"Docker deployment '{manifest.profile}' was not updated: {e}"
+            ) from e
+
+
 @main.command("update")
 @click.option("--check", "check_only", is_flag=True, help="Report only; do not upgrade.")
 @click.option("-y", "--yes", "assume_yes", is_flag=True, help="Skip the confirmation prompt.")
@@ -505,6 +572,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         try:
             if Version(latest) <= Version(current):
                 click.echo(f"Headroom is up to date ({current}).")
+                _update_docker_deployments(check_only=check_only, assume_yes=assume_yes)
                 return
         except InvalidVersion:
             pass
@@ -516,6 +584,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
 
     if not method.can_self_update:
         click.echo(method.guidance or "Automatic update is not available for this install.")
+        _update_docker_deployments(check_only=check_only, assume_yes=assume_yes)
         return
 
     assert method.argv is not None
@@ -523,6 +592,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     click.echo(f"Upgrade command: {cmd_str}")
 
     if check_only:
+        _update_docker_deployments(check_only=True, assume_yes=assume_yes)
         return
 
     if not assume_yes and not click.confirm("Proceed with the upgrade?", default=True):
@@ -540,6 +610,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
             ) from None
         click.echo("Upgrade started in a child process so pip can replace headroom.exe.")
         click.echo("Wait for the pip output to finish, then rerun `headroom --version`.")
+        _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
         return
 
     try:
@@ -557,6 +628,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
         click.echo("The upgrade command finished, but the installed version could not be read.")
         click.echo("Run `headroom --version` to confirm it.")
         click.echo("Restart any running `headroom proxy` to pick up the new version.")
+        _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
         return
 
     from packaging.version import InvalidVersion, Version
@@ -575,6 +647,7 @@ def update(check_only: bool, assume_yes: bool, allow_pre: bool, extras: str | No
     # ASCII-only output — emoji can raise UnicodeEncodeError on some Windows consoles.
     click.echo(f"Headroom upgraded to {installed}.")
     click.echo("Restart any running `headroom proxy` to pick up the new version.")
+    _update_docker_deployments(check_only=False, assume_yes=assume_yes, confirmed=True)
 
 
 __all__ = [

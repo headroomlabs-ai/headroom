@@ -110,6 +110,16 @@ class TestVersionDrift:
         assert "drift" in result.summary
         assert "restart" in (result.hint or "")
 
+    def test_docker_deployment_hint_pulls_and_recreates(self):
+        result = check_version_drift(LIVEZ_OK, "0.27.0", docker_profile="default")
+        assert result.status == WARN
+        assert "headroom install restart --pull" in (result.hint or "")
+        assert "headroom proxy" not in (result.hint or "")
+
+    def test_docker_deployment_hint_names_non_default_profile(self):
+        result = check_version_drift(LIVEZ_OK, "0.27.0", docker_profile="work")
+        assert "headroom install restart --pull --profile work" in (result.hint or "")
+
     def test_proxy_down_skips(self):
         assert check_version_drift(None, "0.26.0").status == SKIP
 

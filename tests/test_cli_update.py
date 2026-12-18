@@ -229,6 +229,100 @@ def test_update_windows_non_pip_path_stays_synchronous(monkeypatch):
     assert calls["safe_update"] == ["pipx", "upgrade", "headroom-ai"]
 
 
+def _fake_docker_manifest():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        profile="default",
+        container_name="headroom-default",
+        image="ghcr.io/headroomlabs-ai/headroom:latest",
+        preset="persistent-docker",
+        runtime_kind="docker",
+    )
+
+
+def _stub_cli_upgrade(monkeypatch):
+    monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    monkeypatch.setattr(up, "_in_virtualenv", lambda: True)
+    monkeypatch.setattr(up.sys, "platform", "linux")
+    monkeypatch.setattr(up, "_find_core_pyd", lambda: None)
+
+    class _Result:
+        returncode = 0
+        stdout = "0.27.0\n"
+
+    monkeypatch.setattr(up.subprocess, "run", lambda *a, **k: _Result())
+
+
+def _stub_docker_deployment(monkeypatch, calls, *, status="running"):
+    import headroom.cli.install as install_cli
+
+    manifest = _fake_docker_manifest()
+    monkeypatch.setattr(up, "list_manifests", lambda: [manifest])
+    monkeypatch.setattr(up, "pull_persistent_docker_image", lambda m: calls.append("pull"))
+    monkeypatch.setattr(up, "runtime_status", lambda m: status)
+    monkeypatch.setattr(
+        install_cli,
+        "_deactivate_deployment_mutations",
+        lambda m, **k: calls.append("deactivate"),
+    )
+    monkeypatch.setattr(install_cli, "_stop_deployment", lambda m: calls.append("stop"))
+    monkeypatch.setattr(install_cli, "_start_deployment", lambda m: calls.append("start"))
+    monkeypatch.setattr(
+        install_cli, "_activate_deployment_mutations", lambda m: calls.append("activate")
+    )
+
+
+def test_update_pulls_and_recreates_running_docker_deployment(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull", "deactivate", "stop", "start", "activate"]
+    assert "Recreating deployment 'default'" in res.output
+
+
+def test_update_only_pulls_when_docker_deployment_stopped(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls, status="stopped")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull"]
+    assert "next start will use the pulled image" in res.output
+
+
+def test_update_reports_docker_deployment_without_pulling(monkeypatch):
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--check"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == []
+    assert "Would pull ghcr.io/headroomlabs-ai/headroom:latest" in res.output
+
+
+def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+    _stub_docker_deployment(monkeypatch, calls)
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    assert calls == ["pull", "deactivate", "stop", "start", "activate"]
+    assert "up to date" in res.output
+
+
 def test_update_refuses_in_checkout(monkeypatch):
     monkeypatch.setattr(up, "installed_version", lambda: "0.26.0")
     monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
