@@ -558,12 +558,7 @@ def _update_docker_deployments(
         ):
             return
 
-    from .install import (
-        _activate_deployment_mutations,
-        _deactivate_deployment_mutations,
-        _start_deployment,
-        _stop_deployment,
-    )
+    from .install import _start_deployment, _stop_deployment
 
     failures: list[str] = []
     for manifest in deployments:
@@ -577,10 +572,12 @@ def _update_docker_deployments(
                 )
                 continue
             click.echo(f"Recreating deployment '{manifest.profile}'...")
-            _deactivate_deployment_mutations(manifest)
+            # Container refresh only: deactivating/activating mutations here
+            # would rewrite shared shell settings, switching client routing to
+            # whichever profile updated last (e.g. after an earlier profile's
+            # pull failed) while the originally configured proxy keeps running.
             _stop_deployment(manifest)
             _start_deployment(manifest)
-            _activate_deployment_mutations(manifest)
         except Exception as e:
             # One profile's failure (e.g. a local-only image that cannot be
             # pulled) must not leave later profiles on stale images.

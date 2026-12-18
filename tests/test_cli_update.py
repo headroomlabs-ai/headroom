@@ -263,16 +263,19 @@ def _stub_docker_deployment(monkeypatch, calls, *, status="running"):
     monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
     monkeypatch.setattr(up, "pull_persistent_docker_image", lambda m: calls.append("pull"))
     monkeypatch.setattr(up, "runtime_status", lambda m: status)
-    monkeypatch.setattr(
-        install_cli,
-        "_deactivate_deployment_mutations",
-        lambda m, **k: calls.append("deactivate"),
-    )
+    _forbid_settings_rewrites(monkeypatch, install_cli)
     monkeypatch.setattr(install_cli, "_stop_deployment", lambda m: calls.append("stop"))
     monkeypatch.setattr(install_cli, "_start_deployment", lambda m: calls.append("start"))
-    monkeypatch.setattr(
-        install_cli, "_activate_deployment_mutations", lambda m: calls.append("activate")
-    )
+
+
+def _forbid_settings_rewrites(monkeypatch, install_cli):
+    """Updating containers must never rewrite shared client/shell settings."""
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("update must not deactivate/activate shared settings")
+
+    monkeypatch.setattr(install_cli, "_deactivate_deployment_mutations", _fail)
+    monkeypatch.setattr(install_cli, "_activate_deployment_mutations", _fail)
 
 
 def test_update_pulls_and_recreates_running_docker_deployment(monkeypatch):
@@ -283,7 +286,7 @@ def test_update_pulls_and_recreates_running_docker_deployment(monkeypatch):
     res = CliRunner().invoke(main, ["update", "--yes"])
 
     assert res.exit_code == 0, res.output
-    assert calls == ["pull", "deactivate", "stop", "start", "activate"]
+    assert calls == ["pull", "stop", "start"]
     assert "Recreating deployment 'default'" in res.output
 
 
@@ -385,6 +388,7 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
             profile="dev",
             container_name="headroom-dev",
             image="local-only:dev",
+            port=8787,
             preset="persistent-docker",
             runtime_kind="docker",
         ),
@@ -392,6 +396,7 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
             profile="work",
             container_name="headroom-work",
             image="ghcr.io/headroomlabs-ai/headroom:latest",
+            port=8788,
             preset="persistent-docker",
             runtime_kind="docker",
         ),
@@ -405,24 +410,15 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
             raise RuntimeError("pull access denied for local-only:dev")
 
     monkeypatch.setattr(up, "pull_persistent_docker_image", _pull)
-    monkeypatch.setattr(
-        up, "runtime_status", lambda m: "running" if m.profile == "work" else "stopped"
-    )
-    monkeypatch.setattr(
-        install_cli,
-        "_deactivate_deployment_mutations",
-        lambda m, **k: calls.append(f"deactivate:{m.profile}"),
-    )
+    # Both user-scoped profiles run on distinct ports; refresh must not switch
+    # the shared client routing to whichever profile updated last.
+    monkeypatch.setattr(up, "runtime_status", lambda m: "running")
+    _forbid_settings_rewrites(monkeypatch, install_cli)
     monkeypatch.setattr(
         install_cli, "_stop_deployment", lambda m: calls.append(f"stop:{m.profile}")
     )
     monkeypatch.setattr(
         install_cli, "_start_deployment", lambda m: calls.append(f"start:{m.profile}")
-    )
-    monkeypatch.setattr(
-        install_cli,
-        "_activate_deployment_mutations",
-        lambda m: calls.append(f"activate:{m.profile}"),
     )
 
     res = CliRunner().invoke(main, ["update", "--yes"])
@@ -430,10 +426,8 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
     assert calls == [
         "pull:dev",
         "pull:work",
-        "deactivate:work",
         "stop:work",
         "start:work",
-        "activate:work",
     ]
     assert res.exit_code != 0
     assert "pull access denied for local-only:dev" in res.output
@@ -448,7 +442,7 @@ def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):
     res = CliRunner().invoke(main, ["update", "--yes"])
 
     assert res.exit_code == 0, res.output
-    assert calls == ["pull", "deactivate", "stop", "start", "activate"]
+    assert calls == ["pull", "stop", "start"]
     assert "up to date" in res.output
 
 
