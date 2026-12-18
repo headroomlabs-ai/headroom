@@ -66,6 +66,7 @@ from headroom.providers.codex.config_toml import (
 from headroom.providers.codex.install import (
     CodexAuthConfigError,
     build_codex_auth_config,
+    codex_supports_websockets,
     codex_uses_chatgpt_auth,
 )
 from headroom.providers.codex.threads import retag_to_headroom
@@ -425,7 +426,7 @@ def _ensure_codex_provider(path: Path, port: int) -> None:
         # use the built-in OpenAI name so the capability is preserved.
         'name = "OpenAI"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        "supports_websockets = true\n"
+        f"supports_websockets = {str(codex_supports_websockets(os.environ)).lower()}\n"
         f"{auth_config}"
         f"{requires_openai_auth}"
         f"{_CODEX_PROVIDER_MARKER_END}"
