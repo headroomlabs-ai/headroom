@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import quote, unquote, urlparse
 
+from headroom.ccr_files import bind_file_session, bind_http_file_session
 from headroom.exceptions import StorageError
 from headroom.log_safety import describe_exception, safe_id
 from headroom.proxy.conversation_savings import savings_conversation_key, turn_conversation_key
@@ -37,6 +38,7 @@ from headroom.proxy.helpers import (
     _headroom_bypass_enabled,
     _path_for_log,
     extract_tags,
+    gateway_kompress_setting,
     invalid_request_body_message,
     jitter_delay_ms,
     refuse_if_over_budget,
@@ -3248,7 +3250,10 @@ class OpenAIHandlerMixin:
             routed: RoutedCompressionUnit,
         ) -> tuple[int, str, tuple[object, Any, float]]:
             slot, result, elapsed_ms = _compress_routed_unit(routed)
-            self._store_openai_responses_cached_unit(cache_key, result)
+            # File pointers expire independently of the Responses cache.
+            # Re-render on later turns so a live tool output renews its file.
+            if not getattr(getattr(router, "config", None), "file_retrieval", None):
+                self._store_openai_responses_cached_unit(cache_key, result)
             return unit_idx, cache_key, (slot, result, elapsed_ms)
 
         def _record_routed_result(
@@ -4630,6 +4635,7 @@ class OpenAIHandlerMixin:
         openai_session_id = self.session_tracker_store.compute_session_id(
             request, model, original_client_messages
         )
+        await bind_http_file_session(self, request)
         openai_prefix_tracker = self.session_tracker_store.resolve_tracker(
             openai_session_id, "openai", messages=original_client_messages
         )
@@ -7140,6 +7146,7 @@ class OpenAIHandlerMixin:
         _responses_session_id = self.session_tracker_store.compute_session_id(
             request, model, messages
         )
+        await bind_http_file_session(self, request)
         from headroom.proxy.helpers import (
             get_session_beta_tracker as _get_session_beta_tracker_resp,
         )
@@ -9619,6 +9626,7 @@ class OpenAIHandlerMixin:
                         _compression_started = time.perf_counter()
                         _frame_savings: dict[str, Any] = {}
                         try:
+                            await bind_file_session(self, f"ws:{session_id}")
                             (
                                 _new_inner,
                                 _modified,
@@ -10039,6 +10047,7 @@ class OpenAIHandlerMixin:
                             _compression_started = time.perf_counter()
                             frame_savings: dict[str, Any] = {}
                             try:
+                                await bind_file_session(self, f"ws:{session_id}")
                                 (
                                     new_inner,
                                     modified,
@@ -11707,8 +11716,22 @@ class OpenAIHandlerMixin:
                 await websocket.close()
         return tuple(fallback_usage)  # type: ignore[return-value]
 
-    def _derived_compress_pipeline(self, key: str, **overrides: Any) -> Any:
+    def _derived_compress_pipeline(
+        self, key: str, *, gateway_kompress: bool | None = None, **overrides: Any
+    ) -> Any:
         """Cached ``/v1/compress`` pipeline derived from the live OpenAI router.
+
+        In-request Kompress is off here unless ``HEADROOM_GATEWAY_KOMPRESS=1``
+        (or ``gateway_kompress=True``, for a mode whose whole point is Kompress).
+        With the env unset, an explicit Kompress choice (``compressors``
+        naming ``kompress``, or ``force_kompress_all``) keeps it on; an explicit
+        ``HEADROOM_GATEWAY_KOMPRESS=0`` turns it off regardless.
+        On the gateway path it cost seconds per call on a CPU sidecar (~10 ms a
+        word, up to 14 s on one request) for about 0.3% of the tokens saved;
+        tool-description condensing, which also uses the model, runs at startup
+        or from stored answers and is not affected. It still respects the
+        operator's own switches: it never turns Kompress back on where
+        ``HEADROOM_DISABLE_KOMPRESS*`` turned it off.
 
         ``overrides`` are applied to the live ContentRouter's config, so the
         derived pipeline inherits every operator setting (Kompress on/off,
@@ -11760,6 +11783,17 @@ class OpenAIHandlerMixin:
         base = find_content_router(self.openai_pipeline)
         if base is None:  # ponytail: nothing to derive from — use default pipeline
             return self.openai_pipeline
+        if gateway_kompress is None:
+            gateway_kompress = gateway_kompress_setting()
+        if gateway_kompress is None:
+            # Unset: an operator who chose Kompress by name (`--compressor
+            # kompress`, or forced all text through it) keeps it here too.
+            gateway_kompress = bool(
+                "kompress" in (getattr(self.config, "compressors", None) or ())
+                or getattr(self.config, "force_kompress_all", False)
+            )
+        if not gateway_kompress:
+            overrides["enable_kompress"] = False
         pipeline = TransformPipeline(
             transforms=[ContentRouter(replace(base.config, **overrides), observer=self.metrics)],
             provider=None,  # per-model registry tokenizer — see docstring
@@ -11807,10 +11841,12 @@ class OpenAIHandlerMixin:
         remainder (``lossless_then_lossy``), marker-free like
         :meth:`_no_ccr_pipeline`. Kept as a distinct mode because the
         fold-then-Kompress ordering is a different compression posture, not a
-        different CCR setting.
+        different CCR setting. The one ``/v1/compress`` mode that runs Kompress
+        without ``HEADROOM_GATEWAY_KOMPRESS``: the request names it.
         """
         return self._derived_compress_pipeline(
             "lossy_inline",
+            gateway_kompress=True,  # the caller asked for Kompress by name
             lossless=False,  # lossy mode (not lossless-only)
             lossless_then_lossy=True,  # fold first, then Kompress the remainder
             ccr_inject_marker=False,  # inline, marker-free everywhere
@@ -12355,6 +12391,7 @@ class OpenAIHandlerMixin:
 
                 pipeline_kwargs["context"] = extract_user_query(messages)
 
+            await bind_file_session(self, _session_key if session_id else None)
             # A claimed turn prepares its executor-side work here (tokenizer,
             # hooks, scope binding) — CPU-bound parts run inside the closures
             # below with the rest of the turn.

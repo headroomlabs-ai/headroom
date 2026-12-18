@@ -103,6 +103,7 @@ class GatewayTurn:
         self._obligations: list[str] = []
         self._turn_id: str | None = None
         self._ccr_armed = False
+        self._steering_block: str | None = None
         # Set by the compress handler from the session id (see CompressTurn);
         # hooks see it as ``TurnContext.conversation``.
         self.conversation: str | None = None
@@ -262,7 +263,7 @@ class GatewayTurn:
         steering_tokens = 0
         if not self.native_shape:
             system_before_shaping = self._fields["body"].get("system")
-            shape_gateway_body(
+            self._steering_block = shape_gateway_body(
                 self._fields["body"],
                 provider=self.provider,
                 model_name=self.model_name,
@@ -373,6 +374,7 @@ class GatewayTurn:
             ccr_armed=self._ccr_armed,
             wire_shape="openai_responses" if self.responses_shape else None,
             ttl_seconds=self.caps.turn_ttl_seconds,
+            steering_block=self._steering_block,
         )
         return defer
 

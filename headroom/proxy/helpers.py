@@ -129,6 +129,18 @@ _CODEX_WIRE_DEBUG_ENV = "HEADROOM_CODEX_WIRE_DEBUG"
 _CODEX_WIRE_DEBUG_DIR_ENV = "HEADROOM_CODEX_WIRE_DEBUG_DIR"
 
 
+GATEWAY_KOMPRESS_ENV = "HEADROOM_GATEWAY_KOMPRESS"
+
+
+def gateway_kompress_setting() -> bool | None:
+    """``HEADROOM_GATEWAY_KOMPRESS`` as on (True), off (False) or unset (None)."""
+
+    raw = os.environ.get(GATEWAY_KOMPRESS_ENV, "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
+
+
 def codex_wire_debug_enabled() -> bool:
     """Return whether opt-in Codex wire capture is enabled."""
 
