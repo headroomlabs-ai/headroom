@@ -791,6 +791,7 @@ class StreamingMixin:
         provider: str,
         stream_state: dict[str, Any],
         request_id: str,
+        history: Any = None,
     ) -> AsyncIterator[bytes]:
         """Serve withheld ``headroom_retrieve`` calls and stream continuation rounds.
 
@@ -800,7 +801,8 @@ class StreamingMixin:
         them from the CCR store, send the round and the answers upstream as the
         next streaming request, and forward that round into the same client
         answer. Then close with the last round's closing frames, carrying the
-        usage of every round.
+        usage of every round. ``history`` (the client's original messages,
+        or its request bytes) is what retrieval falls back to on a store miss.
         """
         from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
         from headroom.proxy.retrieval_stream import add_counts
@@ -811,21 +813,34 @@ class StreamingMixin:
             body = None
         headers = {k: v for k, v in outbound_headers.items() if k.lower() != "content-length"}
         ccr_handler = getattr(self, "ccr_response_handler", None)
+        max_rounds = getattr(getattr(ccr_handler, "config", None), "max_retrieval_rounds", 0)
         prior_usage: dict[str, Any] = {}
         rounds = 0
         while True:
             calls = retrieval_filter.retrieval_calls()
-            results = (
-                ccr_handler.serve_retrieval_calls(calls, retrieval_filter.provider)
-                if calls and retrieval_filter.completed and ccr_handler is not None
-                else None
-            )
+            results = None
+            if (
+                calls
+                and retrieval_filter.completed
+                and ccr_handler is not None
+                and rounds < max_rounds
+            ):
+                if isinstance(history, (bytes, bytearray)):
+                    history = await asyncio.to_thread(json.loads, history)
+                # Off the event loop: the store may be remote, and a miss hashes
+                # the request's history.
+                results = await asyncio.to_thread(
+                    ccr_handler.serve_retrieval_calls,
+                    calls,
+                    retrieval_filter.provider,
+                    history=history,
+                )
             next_body = (
                 retrieval_filter.continuation_body(body, results)
                 if results is not None and isinstance(body, dict)
                 else None
             )
-            if next_body is None or rounds >= self._MEMORY_CONTINUATION_MAX_ROUNDS:
+            if next_body is None:
                 if calls:
                     logger.warning(
                         f"[{request_id}] CCR: ending the stream with {len(calls)} "
@@ -2160,6 +2175,11 @@ class StreamingMixin:
                         provider=provider,
                         stream_state=stream_state,
                         request_id=request_id,
+                        history=(
+                            original_messages
+                            if original_messages is not None
+                            else original_body_bytes
+                        ),
                     ):
                         guarded_frame = _client_frame(frame)
                         if guarded_frame:

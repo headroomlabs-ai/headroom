@@ -172,6 +172,10 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
         # Every tool call by upstream index, assembled from its deltas.
         self._calls: dict[int, dict[str, Any]] = {}
         self._text: list[str] = []
+        # Reasoning the provider streamed next to the content; DeepSeek
+        # (reasoning_content) and OpenRouter (reasoning, reasoning_details)
+        # reject a replayed tool-call turn without it.
+        self._reasoning: dict[str, list[Any]] = {}
         self._held: list[tuple[dict[str, Any] | None, bytes]] = []
         self._tail: list[tuple[dict[str, Any] | None, bytes]] = []
 
@@ -210,6 +214,11 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
             changed = True
         if isinstance(delta.get("content"), str):
             self._text.append(delta["content"])
+        for key in ("reasoning_content", "reasoning"):
+            if isinstance(delta.get(key), str):
+                self._reasoning.setdefault(key, []).append(delta[key])
+        if isinstance(delta.get("reasoning_details"), list):
+            self._reasoning.setdefault("reasoning_details", []).extend(delta["reasoning_details"])
         tool_calls = delta.get("tool_calls")
         if isinstance(tool_calls, list):
             client_deltas = [tc for tc in tool_calls if self._record_call(tc)]
@@ -342,9 +351,14 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
         if not isinstance(messages, list) or not isinstance(tool_results, list):
             return None
         calls = [call for _, call in sorted(self._calls.items())]
+        reasoning = {
+            key: parts if key == "reasoning_details" else "".join(parts)
+            for key, parts in self._reasoning.items()
+        }
         assistant = {
             "role": "assistant",
             "content": "".join(self._text) or None,
+            **reasoning,
             "tool_calls": calls,
         }
         not_run = [
@@ -375,6 +389,18 @@ def _with_delta(payload: dict[str, Any] | None, delta: dict[str, Any]) -> dict[s
     assert payload is not None
     return {**payload, "choices": [{**payload["choices"][0], "delta": delta}]}
 
+
+# Output items the client runs, with the output item that answers each. None:
+# the answer has a shape this proxy cannot stand in for, so a round with one
+# next to a retrieval is not continued.
+_RESPONSES_CLIENT_CALLS: dict[str, str | None] = {
+    "function_call": "function_call_output",
+    "custom_tool_call": "custom_tool_call_output",
+    "local_shell_call": None,
+    "shell_call": None,
+    "apply_patch_call": None,
+    "computer_call": None,
+}
 
 _RESPONSES_TERMINAL = ("response.completed", "response.incomplete", "response.failed")
 
@@ -445,11 +471,11 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
             return self._out(payload, frame, None)
         if kind == "response.output_item.added":
             item = payload.get("item") or {}
-            if item.get("type") == "function_call":
-                if item.get("name") == CCR_TOOL_NAME:
-                    self._hidden[index] = dict(item)
-                    self._retained += len(frame)
-                    return []
+            if item.get("type") == "function_call" and item.get("name") == CCR_TOOL_NAME:
+                self._hidden[index] = dict(item)
+                self._retained += len(frame)
+                return []
+            if item.get("type") in _RESPONSES_CLIENT_CALLS:
                 self._client_calls.add(index)
                 self._holding = True
         if index in self._hidden:
@@ -540,17 +566,25 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
                 for i in sorted({*self._done_items, *self._hidden})
             ]
         )
-        not_run = [
-            {
-                "type": "function_call_output",
-                "call_id": item.get("call_id"),
-                "output": NOT_RUN_OUTPUT,
-            }
-            for item in round_output
-            if isinstance(item, dict)
-            and item.get("type") == "function_call"
-            and item.get("name") != CCR_TOOL_NAME
-        ]
+        if body.get("store") is False:
+            # Unstored reasoning is replayable only with its encrypted content.
+            from headroom.proxy.handlers.openai import _responses_stateless_output_items
+
+            round_output = _responses_stateless_output_items(round_output)
+        not_run = []
+        for item in round_output:
+            kind = item.get("type") if isinstance(item, dict) else None
+            if kind not in _RESPONSES_CLIENT_CALLS or (
+                kind == "function_call" and item.get("name") == CCR_TOOL_NAME
+            ):
+                continue
+            output_type = _RESPONSES_CLIENT_CALLS[kind]
+            if output_type is None:
+                # No output this proxy can stand in for; leave the turn to the client.
+                return None
+            not_run.append(
+                {"type": output_type, "call_id": item.get("call_id"), "output": NOT_RUN_OUTPUT}
+            )
         return {**body, "input": [*items, *round_output, *outputs, *not_run]}
 
     def error_frame(self, message: str) -> bytes:
@@ -701,20 +735,28 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         result_parts = results.get("parts")
         if not isinstance(contents, list) or not isinstance(result_parts, list):
             return None
-        not_run = [
-            {
-                "functionResponse": {
-                    **(
-                        {"id": part["functionCall"]["id"]} if part["functionCall"].get("id") else {}
-                    ),
-                    "name": part["functionCall"].get("name"),
-                    "response": {"error": NOT_RUN_OUTPUT},
-                }
+        if len(result_parts) != len(self._calls):
+            return None
+        # One response per call, in call order: Gemini pairs ID-less parallel
+        # calls with their responses by position.
+        retrieved = iter(result_parts)
+        responses = []
+        for part in self._parts:
+            call = part.get("functionCall")
+            if not isinstance(call, dict):
+                continue
+            if call.get("name") == CCR_TOOL_NAME:
+                responses.append(next(retrieved))
+                continue
+            response: dict[str, Any] = {
+                "name": call.get("name"),
+                "response": {"error": NOT_RUN_OUTPUT},
             }
-            for part in self._client_calls
-        ]
+            if call.get("id"):
+                response = {"id": call["id"], **response}
+            responses.append({"functionResponse": response})
         model_turn = {"role": "model", "parts": _merge_text_parts(self._parts)}
-        user_turn = {"role": "user", "parts": [*result_parts, *not_run]}
+        user_turn = {"role": "user", "parts": responses}
         return {**body, "contents": [*contents, model_turn, user_turn]}
 
     def next_round(self) -> RetrievalStreamFilter:
@@ -785,10 +827,12 @@ def restore_unredeemable_markers(
 ) -> list[Any]:
     """``sent`` with each item that gained a CCR marker put back as the client sent it.
 
-    For a streaming request that cannot answer ``headroom_retrieve`` (see the
-    callers for which), a marker is a lossy cut the model can never undo, so
-    the item goes out uncompressed instead. Items are matched by position;
-    when the lists differ in length every item is the client's.
+    Returns ``sent`` itself when nothing changed.
+
+    For a request that cannot answer ``headroom_retrieve`` (see the callers
+    for which), a marker is a lossy cut the model can never undo, so the item
+    goes out uncompressed instead. Items are matched by position; when another
+    transform changed the count, nothing is restored and a warning is logged.
     """
     if not isinstance(originals, list):
         return sent
@@ -808,18 +852,18 @@ def restore_unredeemable_markers(
                 endpoint,
             )
         return sent
-    else:
-        restored = [
-            original if item != original and carries_marker(item) else item
-            for item, original in zip(sent, originals, strict=True)
-        ]
-    changed = sum(1 for a, b in zip(sent, restored, strict=False) if a is not b)
-    if restored is not sent and (changed or len(restored) != len(sent)):
-        logger.info(
-            "[%s] CCR: %s stream cannot answer headroom_retrieve; forwarding %d "
-            "compressed item(s) as the client sent them",
-            request_id,
-            endpoint,
-            changed or len(restored),
-        )
+    restored = [
+        original if item != original and carries_marker(item) else item
+        for item, original in zip(sent, originals, strict=True)
+    ]
+    changed = sum(1 for a, b in zip(sent, restored, strict=True) if a is not b)
+    if not changed:
+        return sent
+    logger.info(
+        "[%s] CCR: %s cannot answer headroom_retrieve; forwarding %d compressed "
+        "item(s) as the client sent them",
+        request_id,
+        endpoint,
+        changed,
+    )
     return restored

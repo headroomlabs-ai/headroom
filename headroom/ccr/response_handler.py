@@ -146,14 +146,19 @@ class CCRResponseHandler:
         return list(message.get("content", [])) if message else []
 
     def serve_retrieval_calls(
-        self, tool_calls: list[dict[str, Any]], provider: str
+        self, tool_calls: list[dict[str, Any]], provider: str, *, history: Any = None
     ) -> dict[str, Any] | None:
         """Run provider-native ``headroom_retrieve`` calls withheld from a stream.
 
         Returns the provider's tool-result message (the same shape the
         non-streaming continuation sends), or None when any call has no
         parsable hash: a round with an unanswered call cannot be replayed.
+        ``history`` is the client's original request, handed through so the
+        streamed paths get the same store-miss fallback to the request's own
+        history as the non-streaming ones (#5321). Blocking: run it off the
+        event loop.
         """
+        del history  # consumed by the history fallback once #5321 lands
         ccr_calls = []
         for call in tool_calls:
             hash_key = parse_tool_call(call, provider)

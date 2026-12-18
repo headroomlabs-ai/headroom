@@ -301,12 +301,16 @@ DIALECTS = {
 
 
 def _turns(
-    dialect: str, marker: str, rounds_per_turn: list[list[bytes]]
+    dialect: str, marker: str, rounds_per_turn: list[list[bytes]], **config_overrides: Any
 ) -> tuple[list[str], list[list[dict]]]:
     """Play one request per entry; return each client stream and the upstream bodies."""
     path, headers, make_body, _, _ = DIALECTS[dialect]
     config = ProxyConfig(
-        optimize=False, cache_enabled=False, rate_limit_enabled=False, memory_enabled=False
+        optimize=False,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        memory_enabled=False,
+        **config_overrides,
     )
     streams: list[str] = []
     sent: list[list[dict]] = []
@@ -452,6 +456,9 @@ def test_a_client_call_next_to_a_retrieval_is_answered_not_run(marker: str, dial
         assert {
             tc["index"] for f in call_frames for tc in f["choices"][0]["delta"]["tool_calls"]
         } == {0}
+    if dialect == "gemini":
+        replies = continuation["contents"][-1]["parts"]
+        assert [r["functionResponse"]["name"] for r in replies] == ["Bash", "headroom_retrieve"]
 
 
 def test_unanswerable_stream_sends_the_original_and_logs_once(
@@ -469,3 +476,54 @@ def test_unanswerable_stream_sends_the_original_and_logs_once(
     assert restored == original
     lines = [r.getMessage() for r in caplog.records]
     assert len(lines) == 1 and "/v1/chat/completions" in lines[0] and "full output" not in lines[0]
+
+
+def test_chat_reasoning_is_replayed_with_the_retrieval_call(marker: str) -> None:
+    """DeepSeek rejects a replayed tool-call turn without its reasoning_content."""
+    usage = DIALECTS["chat"][4]
+    first = _chat_round("x", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage)
+    thinking = _data(_chat_chunk({"reasoning_content": "check the log"}))
+    first = first.replace(b"data: ", thinking + b"data: ", 1)
+    _, sent = _turns("chat", marker, [[first, _chat_round("y", [], usage)]])
+    assistant = sent[0][1]["messages"][-2]
+    assert assistant["reasoning_content"] == "check the log"
+    assert assistant["tool_calls"][0]["function"]["name"] == "headroom_retrieve"
+
+
+def test_the_ccr_round_limit_caps_streamed_continuations(marker: str) -> None:
+    usage = DIALECTS["chat"][4]
+    retrieve = _chat_round("x", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage)
+    streams, sent = _turns("chat", marker, [[retrieve]], ccr_max_retrieval_rounds=0)
+    assert len(sent[0]) == 1, "no continuation past the configured limit"
+    assert "headroom_retrieve" not in streams[0]
+
+
+def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker: str) -> None:
+    from headroom.proxy.retrieval_stream import ResponsesRetrievalFilter
+
+    usage = DIALECTS["responses"][4]
+    raw = _responses_round(
+        "x",
+        [("call_exec", "exec", {"cmd": "ls"}), ("call_ccr", "headroom_retrieve", {"hash": marker})],
+        usage,
+    ).replace(
+        b'"type": "function_call", "id": "fc_call_exec"',
+        b'"type": "custom_tool_call", "id": "fc_call_exec"',
+    )
+    flt = ResponsesRetrievalFilter()
+    forwarded = b"".join(flt.feed(raw)) + b"".join(flt.release_held(drop_client_calls=True))
+    assert b"call_exec" not in forwarded and b"headroom_retrieve" not in forwarded
+    body = flt.continuation_body(
+        {"input": [], "store": False},
+        {
+            "_openai_responses_tool_results": [
+                {"type": "function_call_output", "call_id": "call_ccr"}
+            ]
+        },
+    )
+    assert body is not None
+    assert {
+        "type": "custom_tool_call_output",
+        "call_id": "call_exec",
+        "output": NOT_RUN_OUTPUT,
+    } in body["input"]

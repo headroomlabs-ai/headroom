@@ -1680,6 +1680,36 @@ def _is_openai_chat_stream_ccr_eligible(
     )
 
 
+def _without_unredeemable_markers(
+    result: tuple[Any, ...], client_input: list[Any], *, request_id: str
+) -> tuple[Any, ...]:
+    """A Responses compression result with marker-carrying input items restored.
+
+    The savings it reports shrink by the share of the cut that was undone.
+    """
+    compressed, _, saved, _, _, bytes_before, bytes_after, *_ = result
+    sent = compressed.get("input")
+    if not isinstance(sent, list):
+        return result
+    restored = restore_unredeemable_markers(
+        sent, client_input, endpoint="WS /v1/responses", request_id=request_id
+    )
+    if restored is sent:
+        return result
+    compressed = {**compressed, "input": restored}
+    new_after = len(json.dumps(compressed).encode("utf-8"))
+    cut = bytes_before - bytes_after
+    kept_share = max(0.0, (bytes_before - new_after) / cut) if cut > 0 else 0.0
+    return (
+        compressed,
+        result[1],
+        int(saved * min(kept_share, 1.0)),
+        *result[3:6],
+        new_after,
+        *result[7:],
+    )
+
+
 def _chat_body_has_ccr_marker(body: dict[str, Any]) -> bool:
     """Is there anything in the outgoing messages a resident tool could be called for?
 
@@ -3736,13 +3766,22 @@ class OpenAIHandlerMixin:
         tool_names_by_call_id: dict[str, str] | None = None,
         output_arm_key: str | None = None,
         token_counter: Any = None,
+        retrieval_available: bool = True,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         """``conversation`` is the caller's ``turn_conversation_key``,
         derived before compression rewrites the body; turn hooks see it as
         ``TurnContext.conversation``. ``output_arm_key`` is the holdout key
         for output shaping, when the caller shapes this request again later.
-        ``token_counter``: see ``_compress_openai_responses_payload``."""
+        ``token_counter``: see ``_compress_openai_responses_payload``.
+        ``retrieval_available`` False: nothing can answer ``headroom_retrieve``
+        for this payload, so input items that gained a CCR marker go out as
+        the client sent them (see ``restore_unredeemable_markers``)."""
         timing: dict[str, float] = {}
+        client_input = (
+            json.loads(json.dumps(payload.get("input")))
+            if not retrieval_available and isinstance(payload.get("input"), list)
+            else None
+        )
 
         # Codex >= 0.149.0 nests tool definitions in `input` items of type
         # additional_tools; normalize to the classic top-level array before
@@ -3874,6 +3913,8 @@ class OpenAIHandlerMixin:
                     exc_info=True,
                 )
 
+        if client_input is not None and result and result[1] and isinstance(result[0], dict):
+            result = _without_unredeemable_markers(result, client_input, request_id=request_id)
         if len(result) == 8:
             return (*result, timing)
         return result
@@ -5963,9 +6004,10 @@ class OpenAIHandlerMixin:
                     conversation_key=chat_conversation_key,
                     conversation_tokens_saved=chat_conversation_saved,
                     # The proxy's own headroom_retrieve is withheld from the
-                    # client and answered in a continuation round. A turn
-                    # with no marker has nothing to retrieve and streams as is.
-                    serve_ccr_retrieval=ccr_tool_injected and _chat_body_has_ccr_marker(body),
+                    # client and answered in a continuation round, on every
+                    # turn it is declared: a model may call it for a marker
+                    # an earlier turn carried.
+                    serve_ccr_retrieval=ccr_tool_injected,
                 )
 
             async def _direct_chat_turn() -> Response:
@@ -7593,9 +7635,15 @@ class OpenAIHandlerMixin:
                 endpoint="/v1/responses",
                 request_id=request_id,
             )
-        serve_responses_retrieval_in_stream = (
-            stream and responses_ccr_tool_injected and body_carries_ccr_marker(body.get("input"))
-        )
+        serve_responses_retrieval_in_stream = stream and responses_ccr_tool_injected
+        if responses_ccr_tool_injected and body.get("store") is False:
+            # A continuation replays this round's reasoning, which an unstored
+            # response can carry only encrypted.
+            include = body.get("include")
+            if include is None:
+                body["include"] = ["reasoning.encrypted_content"]
+            elif isinstance(include, list) and "reasoning.encrypted_content" not in include:
+                body["include"] = [*include, "reasoning.encrypted_content"]
 
         # A client that declares headroom_retrieve itself (not one this proxy
         # injected) gets the older treatment: a buffered stream:false upstream
@@ -9559,6 +9607,9 @@ class OpenAIHandlerMixin:
                                 conversation=turn_conversation_key(
                                     _inner, session_id=_responses_session_header(ws_headers)
                                 ),
+                                # The WS relay cannot run a continuation round,
+                                # so headroom_retrieve has nothing to answer it.
+                                retrieval_available=False,
                             )
                             for _timing_name, _timing_ms in _ws_compression_timing.items():
                                 _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -9981,6 +10032,7 @@ class OpenAIHandlerMixin:
                                         session_id=_responses_session_header(ws_headers),
                                     ),
                                     tool_names_by_call_id=dict(ws_tool_names_by_call_id),
+                                    retrieval_available=False,
                                 )
                                 for _timing_name, _timing_ms in frame_compression_timing.items():
                                     _record_ws_compression_timing(_timing_name, _timing_ms)
