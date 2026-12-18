@@ -4,6 +4,7 @@ A preset fills in a few environment variables before the proxy reads its
 configuration. Anything the operator set (environment, settings.json, CLI flag)
 wins, except under ``provider-zdr``: there a value that would keep request
 content longer than a provider's "No content" retention tier allows is refused.
+``gateway-stateless`` refuses a shared session store while CCR stays in memory.
 """
 
 from __future__ import annotations
@@ -115,8 +116,15 @@ def apply_preset(environ: MutableMapping[str, str] = os.environ) -> str | None:
 
 
 def refuse_loosening(environ: Mapping[str, str]) -> None:
-    """Under ``provider-zdr``, raise ConfigurationError for a loosening value."""
-    if active_preset(environ) != _ZDR:
+    """Raise ConfigurationError for a value the active preset cannot honour.
+
+    Under ``provider-zdr``: any value that loosens retention. Under
+    ``gateway-stateless``: a shared session store while CCR stays in memory.
+    """
+    name = active_preset(environ)
+    if name == "gateway-stateless":
+        _refuse_shared_sessions_with_local_ccr(environ)
+    if name != _ZDR:
         return
     for var, loosens in _ZDR_LOOSENING.items():
         if var in environ and loosens(environ[var].strip().lower()):
@@ -126,6 +134,21 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
                 f"{PRESET_ENV}={_ZDR} allows; unset {var} (environment or settings.json) "
                 "or choose another preset."
             )
+
+
+def _refuse_shared_sessions_with_local_ccr(environ: Mapping[str, str]) -> None:
+    # Replicas would share transcripts whose CCR markers resolve only on the
+    # replica that wrote them (headroom/cache/shared_sessions.py).
+    store = environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
+    ccr = environ.get("HEADROOM_CCR_BACKEND", "").strip().lower()
+    if store and ccr == "memory":
+        raise ConfigurationError(
+            f"HEADROOM_COMPRESS_SESSION_STORE is set, but {PRESET_ENV}=gateway-stateless "
+            "keeps tool output (HEADROOM_CCR_BACKEND=memory) on one replica, so another "
+            "replica could not retrieve it. For a gateway with a shared Redis use "
+            f"{PRESET_ENV}=provider; otherwise unset HEADROOM_COMPRESS_SESSION_STORE "
+            "(environment or settings.json)."
+        )
 
 
 def preset_sources(environ: Mapping[str, str] = os.environ) -> list[tuple[str, str, str]]:

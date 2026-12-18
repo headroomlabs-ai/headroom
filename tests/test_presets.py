@@ -44,6 +44,28 @@ def test_gateway_stateless_keeps_ccr_in_memory():
     assert env["HEADROOM_STATE"] == "no_content"
 
 
+def test_gateway_stateless_refuses_a_shared_session_store():
+    # Shared transcripts with replica-local CCR: a replica replaying another
+    # replica's transcript could not retrieve the tool output behind a marker.
+    env = {
+        presets.PRESET_ENV: "gateway-stateless",
+        "HEADROOM_COMPRESS_SESSION_STORE": "redis://:secret@cache:6379/0",
+    }
+    with pytest.raises(ConfigurationError, match="HEADROOM_PRESET=provider") as err:
+        presets.apply_preset(env)
+    assert "HEADROOM_COMPRESS_SESSION_STORE" in str(err.value)
+    assert "secret" not in str(err.value)
+
+
+def test_gateway_stateless_accepts_a_shared_store_with_shared_ccr():
+    env = {
+        presets.PRESET_ENV: "gateway-stateless",
+        "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
+        "HEADROOM_CCR_BACKEND": "redis",
+    }
+    assert presets.apply_preset(env) == "gateway-stateless"
+
+
 @pytest.mark.parametrize(
     ("var", "value"),
     [
