@@ -146,6 +146,23 @@ class TestMergeSection:
         assert r"literal \u" in result
         assert "old content" not in result
 
+    def test_block_quoted_in_a_code_fence_is_kept(self, tmp_path: Path):
+        example = f"```markdown\n{MARKER_START}\nexample\n{MARKER_END}\n```"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"# Notes\n\n{example}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert result.endswith(f"{MARKER_START}\nnew content\n{MARKER_END}\n")
+
+    def test_real_block_after_a_quoted_example_is_replaced(self, tmp_path: Path):
+        example = f"```\n{MARKER_START}\nexample\n{MARKER_END}\n```"
+        existing = tmp_path / "notes.md"
+        existing.write_text(f"{example}\n\n{MARKER_START}\nold content\n{MARKER_END}\n")
+        result = _merge_section(existing, f"{MARKER_START}\nnew content\n{MARKER_END}")
+        assert example in result
+        assert "old content" not in result
+        assert result.count("new content") == 1
+
 
 # =============================================================================
 # Claude Code Writer Tests

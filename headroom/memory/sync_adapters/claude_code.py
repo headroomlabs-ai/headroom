@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from headroom.learn._shared import claude_config_dir
+from headroom.memory.markdown_code import markdown_lines
 from headroom.memory.sync import AgentMemory, AgentMemoryAdapter
 
 _JSON_FRONTMATTER_MARKER = "# headroom-frontmatter: json-v1"
@@ -111,39 +112,6 @@ _WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
 _ADAPTER_INDEX_HEADING = "## Headroom Shared Memory"
 
 
-def _markdown_lines_outside_code(text: str) -> list[str]:
-    """Stripped lines of Markdown ``text`` that are not inside a fenced (``` or ~~~) or an
-    indented code block, so a note that quotes Headroom's markers as an example is not taken
-    for Headroom's own output."""
-    out: list[str] = []
-    fence: str | None = None
-    in_indented = False
-    previous_blank = True
-    for line in text.splitlines():
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip(" "))
-        code_indent = indent >= 4 or line.startswith("\t")
-        if fence is not None:
-            if indent < 4 and stripped.startswith(fence) and not stripped[len(fence) :].strip():
-                fence = None
-            continue
-        if in_indented:
-            if not stripped or code_indent:
-                continue
-            in_indented = False
-        if indent < 4 and stripped[:3] in ("```", "~~~"):
-            marker = stripped[0]
-            fence = stripped[: len(stripped) - len(stripped.lstrip(marker))]
-            previous_blank = False
-            continue
-        if stripped and code_indent and previous_blank:
-            in_indented = True
-            continue
-        out.append(stripped)
-        previous_blank = not stripped
-    return out
-
-
 def _is_headroom_export(path: Path, text: str) -> bool:
     """Whether a memory file was written by Headroom: a note synced by this adapter (it
     carries a ``headroom_id``), a writer topic file (``headroom_<category>.md`` whose
@@ -155,7 +123,7 @@ def _is_headroom_export(path: Path, text: str) -> bool:
         return True
     name = path.name.lower()
     if name == "memory.md":
-        lines = set(_markdown_lines_outside_code(text))
+        lines = {line.strip() for _, line, in_code in markdown_lines(text) if not in_code}
         return _WRITER_BLOCK_START in lines or _ADAPTER_INDEX_HEADING in lines
     if name.startswith("headroom_") and name.endswith(".md"):
         category = path.name[len("headroom_") : -len(".md")]
@@ -495,11 +463,26 @@ class ClaudeCodeAdapter(AgentMemoryAdapter):
 
         if memory_md.exists():
             content = memory_md.read_text(encoding="utf-8")
-            if section_marker in content:
-                # Append to existing section (before next ## or end)
-                idx = content.index(section_marker)
-                # Find end of section (next ## or end of file)
-                next_section = content.find("\n## ", idx + len(section_marker))
+            # Only a heading outside code blocks is the index: a note may quote it as an example.
+            lines = markdown_lines(content)
+            heading = next(
+                (
+                    i
+                    for i, (_, line, in_code) in enumerate(lines)
+                    if not in_code and line.strip() == section_marker
+                ),
+                None,
+            )
+            if heading is not None:
+                # The section ends at the next level-2 heading outside code, or at the end.
+                next_section = next(
+                    (
+                        start - 1
+                        for start, line, in_code in lines[heading + 1 :]
+                        if not in_code and line.startswith("## ")
+                    ),
+                    -1,
+                )
                 if next_section == -1:
                     # Append at end
                     content = content.rstrip() + "\n" + "\n".join(new_entries) + "\n"

@@ -696,3 +696,47 @@ class TestMarkersQuotedInCodeBlocks:
         )
         _session(project_dir, underscore)
         assert claude_project_conflict(underscore, memory_dir) is not None
+
+    def test_writer_export_keeps_a_fenced_managed_block_example(
+        self, tmp_path, siblings, monkeypatch
+    ):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        memory_dir = project_dir / "memory"
+        memory_dir.mkdir(parents=True)
+        example = "```markdown\n<!-- headroom:memory:start -->\nexample\n<!-- headroom:memory:end -->\n```"
+        (memory_dir / "MEMORY.md").write_text(f"# Notes\n\n{example}\n", encoding="utf-8")
+        _session(project_dir, underscore)
+        result = ClaudeCodeMemoryWriter(project_path=underscore).export(
+            _entries("my_app"), dry_run=False
+        )
+        assert result.files_written
+        text = (memory_dir / "MEMORY.md").read_text(encoding="utf-8")
+        assert example in text
+        assert "my_app build step 0" in text.split(example)[1]
+
+    @pytest.mark.asyncio
+    async def test_adapter_index_link_goes_outside_a_fenced_heading_example(
+        self, tmp_path, siblings
+    ):
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        memory_dir = project_dir / "memory"
+        memory_dir.mkdir(parents=True)
+        example = "```markdown\n## Headroom Shared Memory\n- [Example](example.md)\n```"
+        (memory_dir / "MEMORY.md").write_text(
+            f"# Notes\n\n{example}\n\n## Other\n\n- other\n", encoding="utf-8"
+        )
+        _session(project_dir, underscore)
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        release = {"category": "project", "headroom_id": "mem_0001", "source_agent": "headroom"}
+        assert (
+            await adapter.write_memories([{"content": "Release\nmy_app ships with tox", **release}])
+            == 1
+        )
+        text = (memory_dir / "MEMORY.md").read_text(encoding="utf-8")
+        assert example in text
+        after = text.split(example)[1]
+        assert "## Other\n\n- other" in after
+        assert after.count("## Headroom Shared Memory") == 1

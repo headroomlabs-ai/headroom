@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...managed_block import block_pattern, sanitize_block_text
+from ..markdown_code import code_line_starts, line_start
 
 # Marker delimiters for Headroom-managed sections (matches learn/writer.py).
 # Same block pattern and same content sanitising: memory content is
@@ -192,7 +193,19 @@ def _merge_section(file_path: Path, section: str) -> str:
     """Merge a marker-delimited section into an existing file."""
     if file_path.exists():
         existing = file_path.read_text(encoding="utf-8")
-        if MARKER_START in existing:
-            return MARKER_PATTERN.sub(lambda _match: section, existing)
+        # A block whose start marker sits in a code block is an example quoted by the user,
+        # not Headroom's managed section: leave it and add the section outside it.
+        in_code = code_line_starts(existing)
+        blocks = [
+            m
+            for m in MARKER_PATTERN.finditer(existing)
+            if line_start(existing, m.start()) not in in_code
+        ]
+        if blocks:
+            pieces, last = [], 0
+            for m in blocks:
+                pieces += [existing[last : m.start()], section]
+                last = m.end()
+            return "".join(pieces) + existing[last:]
         return existing.rstrip() + "\n\n" + section + "\n"
     return section + "\n"
