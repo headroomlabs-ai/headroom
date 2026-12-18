@@ -588,6 +588,13 @@ def _as_number(value: object, cast: type) -> int | float:
     return out  # type: ignore[no-any-return]
 
 
+# Stage-level Transform lines must account for at least this share of the
+# PERF message total before the human report shows Transform Effectiveness.
+# Below it the table describes a sliver of the savings and its row percentages
+# mislead more than the rows inform (#5348).
+_MIN_TRANSFORM_TABLE_SHARE = 0.10
+
+
 def format_report(report: PerfReport) -> str:
     """Format a PerfReport into a human-readable string."""
     lines: list[str] = []
@@ -840,8 +847,20 @@ def format_report(report: PerfReport) -> str:
             lines.append(f"  Avg msgs:  {sum(msg_counts) // len(msg_counts)}")
             lines.append("")
 
-    # Transform effectiveness (from transform_records)
-    if report.transform_records:
+    # Transform effectiveness (from transform_records).
+    #
+    # Transform lines only cover engines that emit them (today: the SDK
+    # TransformPipeline), while PERF's tok_saved is the per-request running
+    # total across every path. When the stage lines account for only a small
+    # slice of that total, rendering the table invites the wrong conclusion
+    # ("content_router: 0.0% avg reduction" against 10M saved) — omit it
+    # instead (#5348).
+    perf_total = sum(r.tokens_saved for r in report.perf_records)
+    table_total = sum(r.tokens_saved for r in report.transform_records)
+    show_transform_table = bool(report.transform_records) and not (
+        perf_total > 0 and table_total < perf_total * _MIN_TRANSFORM_TABLE_SHARE
+    )
+    if show_transform_table:
         lines.append("Transform Effectiveness")
         lines.append("-" * 40)
         by_name: dict[str, list[TransformRecord]] = {}
@@ -871,8 +890,6 @@ def format_report(report: PerfReport) -> str:
         # byte-lock still logs its "saved" here while the request's PERF line
         # correctly reports 0. So "table covers X of Y" would be a false subset
         # claim in both directions; report the two sums and let the reader judge.
-        table_total = sum(r.tokens_saved for r in report.transform_records)
-        perf_total = sum(r.tokens_saved for r in report.perf_records)
         if table_total != perf_total:
             lines.append(
                 f"  ! stage-level total {table_total:,} != PERF message total {perf_total:,} "
