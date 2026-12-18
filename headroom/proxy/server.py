@@ -1491,6 +1491,9 @@ class HeadroomProxy(
         # HTTP/1.1-only client for ChatGPT passthrough (Cloudflare challenges
         # our HTTP/2 fingerprint on its sensitive account endpoints).
         self.http_client_h1: httpx.AsyncClient | None = None
+        # Extensions append ``observer(url, headers, payload)`` to see each frame
+        # sent upstream on a Responses WebSocket (see _notify_ws_upstream_observers).
+        self.ws_upstream_observers: list[Callable[[str, dict[str, str], str], None]] = []
         # The clients' generation; the watchdog recycles them once per generation.
         self._upstream_generation: UpstreamClientGeneration | None = None
         self._upstream_retirer = UpstreamClientRetirer()
