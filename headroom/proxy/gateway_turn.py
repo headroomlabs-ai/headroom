@@ -2438,6 +2438,13 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         if step.messages is not None:
             from headroom.proxy.gateway_responses import apply_view as apply_responses_view
 
+            # Map the view against the pre-shaping layout: when shaping created
+            # the instructions slot, the hook's view has no slot for it.
+            if (
+                turn.steering_block is not None
+                and redrive_body.get("instructions") == turn.steering_block
+            ):
+                del redrive_body["instructions"]
             redrive_body, applied = apply_responses_view(redrive_body, step.messages)
             if not applied and not view_maps_back(redrive_body, step.messages):
                 logger.warning(

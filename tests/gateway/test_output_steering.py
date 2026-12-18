@@ -430,20 +430,31 @@ def test_label_rides_the_deferred_outcome_and_yields_output_savings(
 
 
 @pytest.mark.parametrize(
-    ("client_instructions", "hook_instructions"),
+    ("client_instructions", "hook_instructions", "hook_user_text"),
     [
-        ("You are Codex.", None),
-        ("You are Codex.", "Hook rewrote the instructions."),
-        (None, None),
+        ("You are Codex.", None, None),
+        ("You are Codex.", "Hook rewrote the instructions.", None),
+        (None, None, None),
+        (None, None, "hi, edited by the hook"),
     ],
-    ids=["client-instructions", "hook-edit", "no-client-instructions"],
+    ids=[
+        "client-instructions",
+        "hook-edit",
+        "no-client-instructions",
+        "no-client-instructions-input-edit",
+    ],
 )
 def test_responses_redrive_keeps_the_steering_shaping_applied(
-    monkeypatch, client_instructions: str | None, hook_instructions: str | None
+    monkeypatch,
+    client_instructions: str | None,
+    hook_instructions: str | None,
+    hook_user_text: str | None,
 ) -> None:
     """A Responses re-drive rebuilds ``instructions`` from the hook's view, which
     predates shaping. Round 1 must carry the block round 0 sent; a hook's own
-    edit to the instructions survives with the block on its tail."""
+    edit to the instructions survives with the block on its tail. With no client
+    instructions, shaping adds a slot the view lacks: the hook's input edit must
+    still be forwarded, not dropped for the original input."""
     import copy
 
     from headroom.proxy import output_shaper
@@ -480,6 +491,8 @@ def test_responses_redrive_keeps_the_steering_shaping_applied(
             dict(m, content=hook_instructions) if message_text(m) == client_instructions else m
             for m in view
         ]
+    if hook_user_text is not None:
+        view = [dict(m, content=hook_user_text) if message_text(m) == "hi" else m for m in view]
     turn = PendingTurn(
         turn_id="t1",
         session_key=None,
@@ -505,3 +518,5 @@ def test_responses_redrive_keeps_the_steering_shaping_applied(
     else:
         assert round1["instructions"] == round0["instructions"]
     assert round1["instructions"].count(STEERING_SENTINEL) == 1
+    sent_user_text = message_text(build_view({"input": round1["input"]}).messages[-1])
+    assert sent_user_text == (hook_user_text or "hi")
