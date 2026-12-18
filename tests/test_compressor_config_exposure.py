@@ -109,6 +109,13 @@ class TestSearchGroupedOutput:
         grp = SearchCompressor(SearchCompressorConfig(group_by_file=True)).compress(self.INPUT)
         assert len(grp.compressed) < len(std.compressed)
 
+    def test_grouped_keeps_indented_paths_unmerged(self):
+        # " reports.py" and "reports.py" are different files; a heading would
+        # strip the space and merge them, so the input goes back unchanged.
+        content = " reports.py:1:alpha\n reports.py:2:beta\nreports.py:3:gamma"
+        result = SearchCompressor(SearchCompressorConfig(group_by_file=True)).compress(content)
+        assert result.compressed == content
+
     def test_grouped_deterministic(self):
         c = SearchCompressor(SearchCompressorConfig(group_by_file=True))
         assert c.compress(self.INPUT).compressed == c.compress(self.INPUT).compressed

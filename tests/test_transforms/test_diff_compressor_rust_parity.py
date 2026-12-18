@@ -67,6 +67,12 @@ def test_rust_backend_matches_recorded_output(fixture_path: Path):
     result = DiffCompressor(cfg).compress(rec["input"])
 
     expected = rec["output"]
+    if expected["compressed"] != rec["input"] and len(expected["compressed"]) >= len(rec["input"]):
+        # The recorded Rust cut outgrew its input once the footer was added;
+        # the wrapper refuses it (see `rust_cut_retrievable`).
+        assert result.compressed == rec["input"]
+        assert result.cache_key is None
+        return
     # Field-by-field surfaces a single divergence rather than dumping the
     # whole result on failure.
     assert result.compressed == expected["compressed"], f"{fixture_path.name}: compressed differs"
