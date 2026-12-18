@@ -9,6 +9,8 @@ P_alive). Flag off (default) preserves exact current behavior.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -287,6 +289,28 @@ class TestNetCostFrozenUnlock:
         assert _tool_slot_compressed(result, messages)
         assert "router:netcost_frozen_unlock" in result.transforms_applied
 
+    @pytest.mark.parametrize("can_publish", [True, False])
+    def test_unlocked_file_retrieval(self, router, tokenizer, monkeypatch, tmp_path, can_publish):
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        original = output()
+        router.config.file_retrieval = FileRetrieval(
+            tmp_path, tmp_path, max_bytes=len(original) if can_publish else 1
+        )
+
+        router.config.smart_crusher_with_compaction = False
+        result = router.apply(_frozen_messages(original, 5), tokenizer, frozen_message_count=2)
+        assert ("router:netcost_frozen_unlock" in result.transforms_applied) == can_publish
+        text = result.messages[1]["content"]
+        assert "<<ccr:" not in text
+        if can_publish:
+            match = re.search(r"Read full output: (.*?\.json)", text)
+            assert match and Path(match[1]).read_text() == original
+        else:
+            assert text == original
+
     def test_flag_on_keeps_frozen_when_suffix_dominates(self, router, tokenizer, monkeypatch):
         # Modest shave, big cached suffix -> gate runs on the unlocked slot
         # but rejects it. The frozen message is left byte-identical and no
@@ -375,6 +399,24 @@ class TestNetCostBatchReclaim:
         # Exactly one deeper slot rode the floor for free.
         assert len(markers) == 1
 
+    def test_quota_fallback_does_not_discount_next_edit(
+        self, router, tokenizer, monkeypatch, tmp_path
+    ):
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first, second = json.dumps(json.loads(output()) * 4), _tool_json(300)
+        router.config.file_retrieval = FileRetrieval(tmp_path, tmp_path, max_bytes=len(second))
+        messages = self._convo(first, second, filler_words=4000)
+        for _ in range(2):
+            result = router.apply([dict(m) for m in messages], tokenizer, frozen_message_count=3)
+            assert result.messages[1]["content"] == first
+            assert result.messages[2]["content"] == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+            assert "router:netcost_frozen_unlock" not in result.transforms_applied
+
     def test_batch_admits_otherwise_blocked_edit(self, router, tokenizer, monkeypatch):
         # Slot 2 (modest shave, large suffix after it) would be blocked on its
         # own S, but slot 1's admit already busted the suffix -- so slot 2 rides
@@ -387,6 +429,102 @@ class TestNetCostBatchReclaim:
         assert self._compressed(result, original, 1)  # floor-setting admit
         assert self._compressed(result, original, 2)  # rode free
         assert "router:netcost_batch_admit" in result.transforms_applied
+
+    @staticmethod
+    def _in_session(files, session_id, call):
+        """Run ``call`` in the task that bound the session, as the proxy does."""
+        import asyncio
+        from types import SimpleNamespace
+
+        from headroom.ccr_files import bind_file_session
+
+        async def run():
+            await bind_file_session(SimpleNamespace(file_retrieval=files), session_id)
+            return call()
+
+        return asyncio.run(run())
+
+    def test_quota_is_reserved_only_for_admitted_edits(
+        self, router, tokenizer, monkeypatch, tmp_path
+    ):
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first = output().replace("Result", "Output")
+        second = output()
+        files = FileRetrieval(tmp_path, tmp_path, max_bytes=62597)
+        router.config.file_retrieval = files
+        messages = self._convo(first, second, filler_words=5)
+        for _ in range(2):
+            result = self._in_session(
+                files,
+                "quota-session",
+                lambda: router.apply(
+                    [dict(m) for m in messages], tokenizer, frozen_message_count=3
+                ),
+            )
+            assert result.messages[1]["content"] == first
+            text = result.messages[2]["content"]
+            match = re.search(r"Read full output: (.*?\.json)", text)
+            assert match and Path(match[1]).read_text() == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+
+    @pytest.mark.parametrize("session_id", ["session-b", None])
+    def test_failed_publish_in_second_session_does_not_discount_next_edit(
+        self, router, tokenizer, monkeypatch, tmp_path, session_id
+    ):
+        # Session A pins a file, leaving no room for slot 1. With a session the
+        # preview sees that; an anonymous turn finds out only on publication.
+        # Either way slot 1 stays inline, and slot 2, blocked on its own suffix,
+        # must not ride slot 1's floor on the fresh pass or the cache-hit pass.
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        first, second = json.dumps(json.loads(output()) * 4), output()
+        pinned = "pinned " * 8000
+        files = FileRetrieval(
+            tmp_path, tmp_path, max_bytes=len(first.encode()) + len(pinned.encode()) - 1
+        )
+        self._in_session(files, "session-a", lambda: files.render(pinned, "<<ccr:0123456789ab>>"))
+        assert len(list(tmp_path.glob("*.txt"))) == 1
+        router.config.file_retrieval = files
+        messages = self._convo(first, second, filler_words=4000)
+        for _ in range(2):
+            result = self._in_session(
+                files,
+                session_id,
+                lambda: router.apply(
+                    [dict(m) for m in messages], tokenizer, frozen_message_count=3
+                ),
+            )
+            assert result.messages[1]["content"] == first
+            assert result.messages[2]["content"] == second
+            assert "router:netcost_batch_admit" not in result.transforms_applied
+            assert "router:netcost_frozen_unlock" not in result.transforms_applied
+
+    def test_admitted_cache_hit_publishes_original(self, router, tokenizer, monkeypatch, tmp_path):
+        # A long suffix blocks the first request, but its compression is cached.
+        # A shorter suffix then admits the cached edit, which must write the
+        # file its hint names.
+        from headroom.ccr_files import FileRetrieval
+        from tests.test_ccr_files import output
+
+        monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
+        router.config.smart_crusher_with_compaction = False
+        tool = output()
+        router.config.file_retrieval = FileRetrieval(tmp_path, tmp_path)
+        blocked = _messages(tool, suffix_filler_words=40000)
+        result = router.apply([dict(m) for m in blocked], tokenizer, frozen_message_count=2)
+        assert result.messages[1]["content"] == tool
+        assert not list(tmp_path.iterdir())
+        admitted = _messages(tool, suffix_filler_words=5)
+        result = router.apply([dict(m) for m in admitted], tokenizer, frozen_message_count=2)
+        match = re.search(r"Read full output: (.*?\.json)", result.messages[1]["content"])
+        assert match and Path(match[1]).read_text() == tool
 
     def test_no_prior_admit_keeps_block(self, router, tokenizer, monkeypatch):
         # Neither candidate beats its own S (both modest shaves under a huge

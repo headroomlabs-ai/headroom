@@ -12,6 +12,8 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_plus
 
+from headroom.ccr_files import bind_http_file_session
+
 if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -188,7 +190,7 @@ class GeminiHandlerMixin:
             confirmed_frozen_count=frozen_count,
         )
 
-    def _gemini_resolve_prefix_tracker(self, request, model, messages):  # noqa: ANN001, ANN202
+    async def _gemini_resolve_prefix_tracker(self, request, model, messages):  # noqa: ANN001, ANN202
         """Session tracker + freeze floor for this Gemini conversation (#3394).
 
         Mirrors the Anthropic/OpenAI handlers: the tracker is fed from the
@@ -197,6 +199,7 @@ class GeminiHandlerMixin:
         ``_stream_response``) so the next turn freezes the forwarded prefix.
         """
         session_id = self.session_tracker_store.compute_session_id(request, model, messages)
+        await bind_http_file_session(self, request)
         tracker = self.session_tracker_store.resolve_tracker(
             session_id, "gemini", messages=messages
         )
@@ -834,7 +837,7 @@ class GeminiHandlerMixin:
                 )
 
         # Prefix freeze floor + compressed-prefix replay (#3394).
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
@@ -1477,7 +1480,7 @@ class GeminiHandlerMixin:
         }
 
         # Prefix freeze floor + compressed-prefix replay (#3394).
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
@@ -1703,7 +1706,7 @@ class GeminiHandlerMixin:
         # Prefix freeze floor + compressed-prefix replay (#3394). Read-only:
         # countTokens feeds the shared session's freeze floor into the pipeline
         # but has no usage to feed back into the tracker.
-        gemini_prefix_tracker, gemini_frozen_count = self._gemini_resolve_prefix_tracker(
+        gemini_prefix_tracker, gemini_frozen_count = await self._gemini_resolve_prefix_tracker(
             request, model, messages
         )
 
