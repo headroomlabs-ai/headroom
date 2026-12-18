@@ -7647,14 +7647,19 @@ class OpenAIHandlerMixin:
                 for item in _responses_input
             )
         )
-        # With no retrieval rounds allowed the handler cannot answer the tool:
-        # it is not offered, and the input goes out with its original items.
-        _ccr_rounds_allowed = getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
+        # A handler allowed no retrieval rounds cannot answer the tool: it is
+        # not offered, and unless the client declares its own retrieval tool
+        # the input goes out with its original items. With no handler, the
+        # client's own tool (e.g. the OpenCode plugin) redeems markers.
+        _ccr_no_rounds = bool(
+            _ccr_response_handler_enabled
+            and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) <= 0
+        )
         responses_retrieval_eligible = bool(
             responses_tool_surface
             and getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
-            and _ccr_rounds_allowed
+            and not _ccr_no_rounds
             and codex_project_features_allowed
             and isinstance(body.get("input"), list)
             and not body.get("previous_response_id")
@@ -7683,7 +7688,7 @@ class OpenAIHandlerMixin:
         if (
             (
                 (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
-                or not _ccr_rounds_allowed
+                or (_ccr_no_rounds and not has_ccr_retrieve_tool(client_response_tools))
                 or (stream and (body.get("previous_response_id") or body.get("conversation")))
                 or not responses_tool_surface
             )
