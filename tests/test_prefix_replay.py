@@ -120,14 +120,17 @@ def test_client_marker_survives_when_compression_merges_blocks():
     assert final[1]["cache_control"] == {"type": "ephemeral"}
 
 
-def test_memo_never_holds_a_retrieval_marker():
-    # The original behind a marker expires on the CCR store's clock; a memo hit
-    # would keep forwarding a marker that no longer resolves.
+@pytest.mark.parametrize(
+    "shortened",
+    ["[3 lines. Retrieve original: hash=abc]", f"[3 lines. Read full output: /ccr/{'a' * 64}.txt]"],
+)
+def test_memo_never_holds_a_retrieval_marker(shortened):
+    # The original behind a marker expires on the CCR store's clock, and a
+    # file behind a hint can be swept; a memo hit would keep forwarding a
+    # reference that no longer resolves.
     def ccr(messages, frozen):
         out = [
-            {**m, "content": "[3 lines. Retrieve original: hash=abc]"}
-            if i >= frozen and m["role"] == "tool"
-            else m
+            {**m, "content": shortened} if i >= frozen and m["role"] == "tool" else m
             for i, m in enumerate(messages)
         ]
         return out, None

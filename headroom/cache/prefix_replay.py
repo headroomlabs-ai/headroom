@@ -119,13 +119,15 @@ class ReplayMemo:
             return hit[0]
 
     def put(self, key: str, value: list[dict[str, Any]]) -> None:
+        from ..ccr_files import FILE_HINT_PREFIX
         from ..parser import CCR_RETRIEVAL_MARKER_RE
 
         text = _dumps(value)
-        if CCR_RETRIEVAL_MARKER_RE.search(text):
-            # The original behind a retrieval marker lives in the CCR store, on
-            # its own clock. Recompute instead, so the router's cache can check
-            # that the original is still retrievable.
+        if CCR_RETRIEVAL_MARKER_RE.search(text) or FILE_HINT_PREFIX in text:
+            # The original behind a retrieval marker lives in the CCR store, and
+            # behind a file hint in a file the sweep may remove, each on its own
+            # clock. Recompute instead, so the router can check the original is
+            # still retrievable or publish its file again.
             return
         size = len(text.encode())
         if size > self.max_bytes:
