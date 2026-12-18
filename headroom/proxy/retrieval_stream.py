@@ -681,7 +681,7 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
             # The round continues, so its closing chunk is not the end of the
             # answer; keep its text and drop its finish reason and usage.
             for payload, _ in self._tail:
-                if "candidates" not in payload:
+                if payload.get("candidates") is None:
                     continue  # this round's usage; the last round's frame carries the sum
                 candidate = payload["candidates"][0]
                 rest = {k: v for k, v in candidate.items() if k != "finishReason"}

@@ -816,7 +816,12 @@ class TestCCRResponseHandling:
             return final
 
         result = await handler.handle_response(
-            {"output": output}, [], None, mock_api_call, "openai_responses"
+            {"output": output},
+            [],
+            None,
+            mock_api_call,
+            "openai_responses",
+            answer_client_calls=True,
         )
 
         assert result is final
@@ -834,6 +839,31 @@ class TestCCRResponseHandling:
         mixed_response = {
             "output": [
                 {"type": "local_shell_call", "call_id": "call_sh", "action": {}},
+                {"type": "function_call", "call_id": "call_user", "name": "f", "arguments": "{}"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_ccr",
+                    "name": CCR_TOOL_NAME,
+                    "arguments": json.dumps({"hash": hash_key}),
+                },
+            ]
+        }
+
+        async def mock_api_call(messages, tools):
+            raise AssertionError("no continuation")
+
+        result = await CCRResponseHandler().handle_response(
+            mixed_response, [], None, mock_api_call, "openai_responses", answer_client_calls=True
+        )
+        assert result is mixed_response
+
+    @pytest.mark.asyncio
+    async def test_handle_response_chained_responses_turn_skips(self):
+        """With previous_response_id the history is not in ``messages``; no replay."""
+        store = get_compression_store()
+        hash_key = store.store(original="[1,2,3]", compressed="[]")
+        mixed_response = {
+            "output": [
                 {"type": "function_call", "call_id": "call_user", "name": "f", "arguments": "{}"},
                 {
                     "type": "function_call",

@@ -7636,7 +7636,9 @@ class OpenAIHandlerMixin:
                 request_id=request_id,
             )
         serve_responses_retrieval_in_stream = stream and responses_ccr_tool_injected
-        if responses_ccr_tool_injected and body.get("store") is False:
+        if body.get("store") is False and (
+            responses_ccr_tool_injected or has_ccr_retrieve_tool(client_response_tools)
+        ):
             # A continuation replays this round's reasoning, which an unstored
             # response can carry only encrypted.
             include = body.get("include")
@@ -7985,6 +7987,9 @@ class OpenAIHandlerMixin:
                             items: list[dict[str, Any]],
                             tls: list[dict[str, Any]] | None,
                         ) -> dict[str, Any]:
+                            if body.get("store") is False:
+                                # Unstored reasoning replays only encrypted.
+                                items = _responses_stateless_input_items(items)
                             continuation_body = {**body, "input": items}
                             if tls is not None:
                                 continuation_body["tools"] = tls
@@ -8033,6 +8038,9 @@ class OpenAIHandlerMixin:
                                 body.get("tools"),
                                 api_call_fn,
                                 provider="openai_responses",
+                                answer_client_calls=not (
+                                    body.get("previous_response_id") or body.get("conversation")
+                                ),
                             )
                             resp_json = final_resp_json
                             # Remove encoding headers since content is now

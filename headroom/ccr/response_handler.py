@@ -510,6 +510,8 @@ class CCRResponseHandler:
             [list[dict[str, Any]], list[dict[str, Any]] | None], Awaitable[dict[str, Any]]
         ],
         provider: str = "anthropic",
+        *,
+        answer_client_calls: bool = False,
     ) -> dict[str, Any]:
         """Handle CCR tool calls in a response.
 
@@ -526,6 +528,10 @@ class CCRResponseHandler:
             api_call_fn: Async function to make API calls.
                          Signature: (messages, tools) -> response
             provider: The provider type.
+            answer_client_calls: Responses only. ``messages`` is the whole
+                history (no ``previous_response_id``), so a turn that calls
+                retrieval next to client calls may be replayed with a "not
+                run" output for each; otherwise that turn is handed back.
 
         Returns:
             The final response (with no CCR tool calls).
@@ -559,7 +565,7 @@ class CCRResponseHandler:
             # the turn as it is for the client to resolve.
             mixed_turn: dict[str, Any] | None = None
             not_run: list[dict[str, Any]] = []
-            if other_calls and provider == "openai_responses":
+            if other_calls and provider == "openai_responses" and answer_client_calls:
                 # Keep the turn whole and answer its client calls "not run"
                 # (dropping one can orphan the reasoning item before it).
                 answers = (

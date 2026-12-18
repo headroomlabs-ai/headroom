@@ -701,3 +701,58 @@ async def test_buffered_responses_ccr_residual_retrieve_call_fails_closed():
     assert payload["error"]["type"] == "server_error"
     assert payload["error"]["code"] == "proxy_error"
     assert payload["error"]["message"] == "Unable to safely complete streamed CCR retrieval."
+
+
+def test_unstored_mixed_turn_replays_without_unencrypted_reasoning():
+    """store:false: the continuation drops reasoning it cannot replay, keeps the
+    client call with a "not run" output, and the first call asks for encrypted
+    reasoning."""
+    from headroom.cache.compression_store import get_compression_store
+    from headroom.ccr.tool_calls import NOT_RUN_OUTPUT
+
+    hash_key = get_compression_store().store(original="[1,2,3]", compressed="[]")
+    app = _make_app()
+    with TestClient(app) as client:
+        calls: list[dict] = []
+
+        async def fake_retry(method, url, headers, body, stream=False, **kwargs):
+            calls.append(body)
+            if len(calls) > 1:
+                return _final_response(url)
+            first = _tool_call_response(url, hash_key)
+            payload = first.json()
+            payload["output"] = [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {
+                    "type": "function_call",
+                    "call_id": "call_r",
+                    "name": "read_file",
+                    "arguments": "{}",
+                },
+                *payload["output"],
+            ]
+            return httpx.Response(200, json=payload, request=httpx.Request("POST", url))
+
+        app.state.proxy._retry_request = fake_retry
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5-codex",
+                "input": [{"role": "user", "content": "look it up"}],
+                "tools": [
+                    _RETRIEVE_TOOL,
+                    {"type": "function", "name": "read_file", "parameters": {}},
+                ],
+                "store": False,
+                "stream": False,
+            },
+            headers={"Authorization": "Bearer sk-test"},
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert "reasoning.encrypted_content" in calls[0]["include"]
+    replay = calls[1]["input"]
+    assert not any(item.get("type") == "reasoning" for item in replay)
+    outputs = {i["call_id"]: i["output"] for i in replay if i.get("type") == "function_call_output"}
+    assert outputs["call_r"] == NOT_RUN_OUTPUT
+    assert "[1,2,3]" in outputs["call_1"]
