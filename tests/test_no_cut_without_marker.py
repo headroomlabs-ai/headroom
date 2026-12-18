@@ -1,0 +1,163 @@
+"""No cut without a retrievable marker, for every lossy compressor.
+
+A compressor that drops content must store the original in the CCR store and
+point at it with a retrieval marker. When the store refuses the write (full,
+disabled, failing), the only safe output is the input itself: a shortened
+text with no way back is silent data loss.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from headroom.cache.compression_store import CompressionStore, request_compression_store
+from headroom.exceptions import StorageError
+
+_MARKER_HASH_RE = re.compile(r"hash=([0-9a-fA-F]{12,64})|<<ccr:([0-9a-fA-F]{12,64})")
+
+
+class _RefusingStore(CompressionStore):
+    """A CCR store that refuses every write, as a full or failing one does."""
+
+    def store(self, *args: Any, **kwargs: Any) -> str:
+        raise StorageError("CCR store refused the write")
+
+
+def _python_source() -> str:
+    functions = "\n\n".join(
+        f"def handler_{i}(request, retries=3):\n"
+        f'    """Handle request kind {i}."""\n'
+        + "".join(
+            f"    value_{j} = request.get('field_{j}', {j}) * retries + {i}\n" for j in range(12)
+        )
+        + f"    return value_0 + value_11 + {i}\n"
+        for i in range(30)
+    )
+    return f"import os\nimport sys\n\n\n{functions}\n"
+
+
+def _log() -> str:
+    lines = []
+    for i in range(400):
+        if i % 97 == 50:
+            lines.append(f"2026-12-17 10:{i % 60:02d}:00 ERROR worker-{i % 7} failed job {i}")
+        else:
+            lines.append(
+                f"2026-12-17 10:{i % 60:02d}:00 INFO worker-{i % 7} processed item {i} in {i % 13}ms"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _search_results() -> str:
+    return "\n".join(
+        f"src/module_{i % 9}/file_{i % 23}.py:{i + 10}:    result = compute_value(item_{i}, flag={i % 2})"
+        for i in range(300)
+    )
+
+
+def _diff() -> str:
+    out = []
+    for f in range(4):
+        out += [
+            f"diff --git a/pkg/file_{f}.py b/pkg/file_{f}.py",
+            f"--- a/pkg/file_{f}.py",
+            f"+++ b/pkg/file_{f}.py",
+        ]
+        for h in range(14):
+            start = h * 40 + 1
+            out.append(f"@@ -{start},13 +{start},13 @@ def block_{h}():")
+            out += [f"     context_line_{h}_{k} = {k}" for k in range(6)]
+            out += [f"-    old_value_{h} = {h}", f"+    new_value_{h} = {h + 1}"]
+            out += [f"     trailing_line_{h}_{k} = {k}" for k in range(6)]
+    return "\n".join(out) + "\n"
+
+
+def _code(content: str) -> str:
+    from headroom.transforms.code_compressor import CodeAwareCompressor
+
+    return CodeAwareCompressor().compress(content, language="python").compressed
+
+
+def _log_compress(content: str) -> str:
+    from headroom.transforms.log_compressor import LogCompressor
+
+    return LogCompressor().compress(content).compressed
+
+
+def _search(content: str) -> str:
+    from headroom.transforms.search_compressor import SearchCompressor
+
+    return SearchCompressor().compress(content).compressed
+
+
+def _diff_compress(content: str) -> str:
+    from headroom.transforms.diff_compressor import DiffCompressor
+
+    return DiffCompressor().compress(content).compressed
+
+
+def _universal(content: str) -> str:
+    from headroom.compression.universal import UniversalCompressor, UniversalCompressorConfig
+
+    compressor = UniversalCompressor(
+        UniversalCompressorConfig(use_magika=False, use_kompress=False)
+    )
+    # Its originals go to a private store; make that the request's store too.
+    from headroom.cache.compression_store import get_compression_store
+
+    compressor._ccr_store = get_compression_store()
+    result = compressor.compress(content)
+    # The marker is the result's key, not text: render it like the others.
+    if result.ccr_key is None:
+        return result.compressed
+    return f"{result.compressed}\n[Retrieve original: hash={result.ccr_key}]"
+
+
+CASES: list[tuple[str, Callable[[str], str], Callable[[], str]]] = [
+    ("code", _code, _python_source),
+    ("log", _log_compress, _log),
+    ("search", _search, _search_results),
+    ("diff", _diff_compress, _diff),
+    ("universal", _universal, _log),
+]
+
+
+def _marker_hashes(text: str) -> set[str]:
+    return {(a or b).lower() for a, b in _MARKER_HASH_RE.findall(text)}
+
+
+@pytest.mark.parametrize(
+    ("compress", "make_input"), [c[1:] for c in CASES], ids=[c[0] for c in CASES]
+)
+def test_store_refusal_keeps_the_input_whole(
+    compress: Callable[[str], str], make_input: Callable[[], str]
+) -> None:
+    original = make_input()
+    with request_compression_store(_RefusingStore()):
+        out = compress(original)
+
+    assert out == original, "a cut went out although its original could not be stored"
+
+
+@pytest.mark.parametrize(
+    ("compress", "make_input"), [c[1:] for c in CASES], ids=[c[0] for c in CASES]
+)
+def test_with_a_working_store_every_cut_is_retrievable(
+    compress: Callable[[str], str], make_input: Callable[[], str]
+) -> None:
+    original = make_input()
+    store = CompressionStore()
+    with request_compression_store(store):
+        out = compress(original)
+
+    assert out != original, "fixture does not exercise a cut"
+    hashes = _marker_hashes(out)
+    assert hashes, "a cut went out with no retrieval marker"
+    assert any(
+        (entry := store.retrieve(h)) is not None and entry.original_content == original
+        for h in hashes
+    )

@@ -165,7 +165,7 @@ impl PyDiffCompressorConfig {
         always_keep_deletions = true,
         enable_ccr = true,
         min_lines_for_ccr = 50,
-        min_compression_ratio_for_ccr = 0.8,
+        min_compression_ratio_for_ccr = 1.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(

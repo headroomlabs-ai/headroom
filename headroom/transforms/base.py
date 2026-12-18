@@ -55,6 +55,29 @@ def persist_rust_ccr_entry(original: str, compressed: str, cache_key: str, *, so
         return False
 
 
+def rust_cut_retrievable(
+    original: str,
+    compressed: str,
+    cache_key: str | None,
+    *,
+    cut: bool,
+    enable_ccr: bool,
+    source: str,
+) -> bool:
+    """Whether a Rust compressor's ``compressed`` output may replace ``original``.
+
+    ``cut`` says the output dropped content (lines, matches, hunks). A cut must
+    carry a retrieval marker whose original the CCR store kept; otherwise the
+    dropped content is lost for good. A marked output is persisted here (see
+    :func:`persist_rust_ccr_entry`). An unmarked cut is accepted only when CCR
+    is off by configuration (the operator's no-marker mode). On ``False`` the
+    caller returns the input unchanged.
+    """
+    if cache_key is not None:
+        return persist_rust_ccr_entry(original, compressed, cache_key, source=source)
+    return not (cut and enable_ccr)
+
+
 class Transform(ABC):
     """Abstract base class for message transforms."""
 

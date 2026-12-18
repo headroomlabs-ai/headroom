@@ -106,8 +106,9 @@ pub struct DiffCompressorConfig {
     /// CCR retrieval marker is emitted only when
     /// `compressed_line_count < original_line_count *
     /// min_compression_ratio_for_ccr`. Lower values demand more aggressive
-    /// compression before we bother emitting the marker. **Rust-only knob**
-    /// — Python hardcodes 0.8. Default: 0.8 (matches Python).
+    /// compression before we bother emitting the marker. Default: 1.0, so
+    /// every cut carries a marker: below a lower gate, trimmed context and
+    /// dropped hunks went out with no way back.
     pub min_compression_ratio_for_ccr: f64,
 }
 
@@ -121,7 +122,7 @@ impl Default for DiffCompressorConfig {
             always_keep_deletions: true,
             enable_ccr: true,
             min_lines_for_ccr: 50,
-            min_compression_ratio_for_ccr: 0.8,
+            min_compression_ratio_for_ccr: 1.0,
         }
     }
 }
@@ -475,9 +476,8 @@ impl DiffCompressor {
         let compressed_line_count = count_split_lines(&compressed_output);
 
         // CCR layer: hash original with MD5[:24], append retrieval marker
-        // *only* if compression met `min_compression_ratio_for_ccr`. Python
-        // hardcodes 0.8 (>20% savings); we expose it as a config knob with
-        // the same default.
+        // *only* if compression met `min_compression_ratio_for_ccr` (default
+        // 1.0: any cut).
         //
         // CRITICAL: `compressed_line_count` is captured BEFORE the CCR marker
         // is appended, both for the marker's own text ("compressed to N")
@@ -1697,10 +1697,10 @@ mod tests {
 
     #[test]
     fn min_compression_ratio_for_ccr_is_configurable() {
-        // With default 0.8, the 8-file synthetic compresses 177→129 (ratio
-        // 0.729) which beats the threshold → CCR marker emitted.
+        // With the default (1.0), the 8-file synthetic compresses 177→129
+        // (ratio 0.729) → CCR marker emitted.
         let r = DiffCompressor::default().compress(&build_synthetic_diff(8), "");
-        assert!(r.cache_key.is_some(), "default 0.8 should emit CCR");
+        assert!(r.cache_key.is_some(), "default should emit CCR");
 
         // With 0.5, the same compression (0.729 ratio) does NOT beat
         // 0.5 → no CCR marker, no cache_key.
@@ -1729,7 +1729,7 @@ mod tests {
         let store = InMemoryCcrStore::new();
         let input = build_synthetic_diff(8);
         let (r, stats) = DiffCompressor::default().compress_with_store(&input, "", Some(&store));
-        let key = r.cache_key.expect("default 0.8 should emit CCR");
+        let key = r.cache_key.expect("default should emit CCR");
         assert!(stats.cache_key_emitted);
         // Marker text must reference the same key.
         assert!(r.compressed.contains(&format!("hash={key}")));

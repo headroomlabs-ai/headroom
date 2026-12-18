@@ -42,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import cast
 
-from .base import persist_rust_ccr_entry
+from .base import rust_cut_retrievable
 
 # ─── Public dataclasses (preserve existing import surface) ──────────────────
 
@@ -141,10 +141,8 @@ class SearchCompressor:
 
         cfg = config or SearchCompressorConfig()
         self.config = cfg
-        # `min_compression_ratio_for_ccr` was inlined as 0.8 in the
-        # Python original; promoted to a config field on the Rust side
-        # but defaulted to 0.8 here so the existing Python config
-        # surface is unchanged.
+        # Every cut carries a retrieval marker (ratio gate 1.0): below the
+        # old 0.8 gate the dropped matches went out with no way back.
         self._rust = _RustSearchCompressor(
             _RustSearchCompressorConfig(
                 max_matches_per_file=cfg.max_matches_per_file,
@@ -156,7 +154,7 @@ class SearchCompressor:
                 boost_errors=cfg.boost_errors,
                 enable_ccr=cfg.enable_ccr,
                 min_matches_for_ccr=cfg.min_matches_for_ccr,
-                min_compression_ratio_for_ccr=0.8,
+                min_compression_ratio_for_ccr=1.0,
                 group_by_file=getattr(cfg, "group_by_file", False),
             )
         )
@@ -175,10 +173,15 @@ class SearchCompressor:
         # store. The Rust crate already wrote to its in-memory test
         # store; promote that to the long-lived Python store so the
         # marker remains retrievable beyond the request lifecycle.
-        if cache_key is not None and not persist_rust_ccr_entry(
-            content, rust_result.compressed, cache_key, source="search"
+        if not rust_cut_retrievable(
+            content,
+            rust_result.compressed,
+            cache_key,
+            cut=rust_result.compressed_match_count < rust_result.original_match_count,
+            enable_ccr=self.config.enable_ccr,
+            source="search",
         ):
-            return SearchCompressionResult(  # unstored original: no marker
+            return SearchCompressionResult(  # no stored original, so nothing may be cut
                 compressed=content,
                 original=content,
                 original_match_count=rust_result.original_match_count,

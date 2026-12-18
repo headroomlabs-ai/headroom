@@ -24,7 +24,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any
 
-from .base import persist_rust_ccr_entry
+from .base import rust_cut_retrievable
 
 
 @dataclass
@@ -105,25 +105,24 @@ class DiffCompressor:
     def compress(self, content: str, context: str = "") -> DiffCompressionResult:
         r = self._rust.compress(content, context or "")
         cache_key: str | None = r.cache_key
-        if cache_key is not None:
-            # Mirror log_compressor.py + search_compressor.py: when the
-            # Rust path emits a CCR retrieval marker, persist the
-            # original payload to Python's CompressionStore so the
-            # marker actually resolves on the LLM's retrieval tool
-            # call. Without this, every diff CCR marker emitted in
-            # production is dangling — the regression fixed in the
-            # audit-cleanup PR.
-            if not persist_rust_ccr_entry(content, r.compressed, cache_key, source="diff"):
-                return DiffCompressionResult(  # unstored original: no marker
-                    compressed=content,
-                    original_line_count=r.original_line_count,
-                    compressed_line_count=r.original_line_count,
-                    files_affected=r.files_affected,
-                    additions=r.additions,
-                    deletions=r.deletions,
-                    hunks_kept=r.hunks_kept + r.hunks_removed,
-                    hunks_removed=0,
-                )
+        if not rust_cut_retrievable(
+            content,
+            r.compressed,
+            cache_key,
+            cut=r.compressed != content,
+            enable_ccr=self.config.enable_ccr,
+            source="diff",
+        ):
+            return DiffCompressionResult(  # no stored original, so nothing may be cut
+                compressed=content,
+                original_line_count=r.original_line_count,
+                compressed_line_count=r.original_line_count,
+                files_affected=r.files_affected,
+                additions=r.additions,
+                deletions=r.deletions,
+                hunks_kept=r.hunks_kept + r.hunks_removed,
+                hunks_removed=0,
+            )
         return DiffCompressionResult(
             compressed=r.compressed,
             original_line_count=r.original_line_count,
