@@ -602,10 +602,15 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             await handler.metrics.record_rate_limited(provider=outcome.provider, source="upstream")
         else:
             await handler.metrics.record_failed(provider=outcome.provider)
+        # Estimated output (e.g. counted from an upstream error body) is not
+        # billed usage; only provider-reported output counts here.
+        output_observed = outcome.output_tokens and (outcome.tags or {}).get(
+            "output_tokens_source", "provider"
+        ) in ("provider", "exact_ceiling")
         if not (
             outcome.billed_calls
             or outcome.provider_input_tokens
-            or outcome.output_tokens
+            or output_observed
             or outcome.cache_read_tokens
             or outcome.cache_write_tokens
         ):

@@ -4516,7 +4516,7 @@ class OpenAIHandlerMixin:
         cache_partition = (
             compute_request_cache_partition(request) if self.cache and not stream else None
         )
-        ccr_handler = self.ccr_response_handler
+        ccr_handler = getattr(self, "ccr_response_handler", None)
         ccr_available = bool(ccr_handler and getattr(ccr_handler.config, "enabled", True))
         client_owns_retrieval = bool(client_retrieval_tool_name(body.get("tools")))
         # Check cache
@@ -7690,7 +7690,7 @@ class OpenAIHandlerMixin:
         )
         owns_ccr = False
         if (
-            self.config.ccr_inject_tool
+            getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
             and codex_project_features_allowed
             and not _bypass
