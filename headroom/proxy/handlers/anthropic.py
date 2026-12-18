@@ -44,6 +44,7 @@ from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.context_tracker import looks_like_claude_code_compact_summary
 from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
 from headroom.log_safety import describe_exception, safe_id
@@ -3642,6 +3643,17 @@ class AnthropicHandlerMixin:
             # deterministically to the exact bytes forwarded (and thus recorded as the
             # next prefix), so Anthropic always caches/matches the same stripped prefix.
             _strip_streaming_only_content_fields(optimized_messages)
+            if not _bypass and not retrieval_tool_offered(tools):
+                restored = restore_unredeemable_markers(
+                    optimized_messages,
+                    original_client_messages,
+                    endpoint="/v1/messages",
+                    request_id=request_id,
+                )
+                if restored is not optimized_messages:
+                    optimized_messages = restored
+                    optimized_tokens = tokenizer.count_messages(optimized_messages)
+                    tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body
             body["messages"] = optimized_messages
             if tools or _original_tools is not None:

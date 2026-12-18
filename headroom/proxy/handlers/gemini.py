@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from headroom.proxy.cost import CostTracker
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
@@ -46,6 +47,37 @@ def _usage_int(value: Any, default: int = 0) -> int:
     if value is None:
         return default
     return int(value)
+
+
+def _without_unredeemable_markers(
+    optimized_messages: list[Any],
+    messages: list[Any],
+    gemini_tools: Any,
+    *,
+    tokenizer: Any,
+    optimized_tokens: int,
+    endpoint: str,
+    request_id: str,
+) -> tuple[list[Any], int]:
+    """Messages with marker-carrying items restored when no retrieval tool is declared.
+
+    ``gemini_tools`` is the request's native ``tools`` array. Returns the
+    messages to forward and their token count.
+    """
+    declarations = [
+        declaration
+        for tool in gemini_tools or []
+        if isinstance(tool, dict)
+        for declaration in tool.get("functionDeclarations") or []
+    ]
+    if retrieval_tool_offered(declarations):
+        return optimized_messages, optimized_tokens
+    restored = restore_unredeemable_markers(
+        optimized_messages, messages, endpoint=endpoint, request_id=request_id
+    )
+    if restored is optimized_messages:
+        return optimized_messages, optimized_tokens
+    return restored, tokenizer.count_messages(restored)
 
 
 class _GeminiContinuationError(Exception):
@@ -840,6 +872,22 @@ class GeminiHandlerMixin:
             if _final.tokens is not None:
                 optimized_tokens = _final.tokens
 
+        query_params = dict(request.query_params)
+        is_streaming = query_params.get("alt") == "sse" or request.url.path.endswith(
+            ":streamGenerateContent"
+        )
+        # The non-streaming path adds headroom_retrieve below when it saved
+        # anything; a stream cannot answer it.
+        if is_streaming or not getattr(self.config, "ccr_inject_tool", True):
+            optimized_messages, optimized_tokens = _without_unredeemable_markers(
+                optimized_messages,
+                messages,
+                body.get("tools"),
+                tokenizer=tokenizer,
+                optimized_tokens=optimized_tokens,
+                endpoint="generateContent",
+                request_id=request_id,
+            )
         tokens_saved = original_tokens - optimized_tokens
         # None on a bypassed turn: its 0 is not the running total. A failed
         # compression still replays the frozen prefix, so its diff is.
@@ -919,10 +967,6 @@ class GeminiHandlerMixin:
             except Exception as e:
                 logger.warning(f"[{request_id}] Memory injection failed (gemini): {e}")
 
-        query_params = dict(request.query_params)
-        is_streaming = query_params.get("alt") == "sse" or request.url.path.endswith(
-            ":streamGenerateContent"
-        )
         native_tools = body.get("tools")
         native_function_declarations = None
 
@@ -1471,6 +1515,16 @@ class GeminiHandlerMixin:
             if _final.tokens is not None:
                 optimized_tokens = _final.tokens
 
+        # Cloud Code requests never get headroom_retrieve added.
+        optimized_messages, optimized_tokens = _without_unredeemable_markers(
+            optimized_messages,
+            messages,
+            request_payload.get("tools"),
+            tokenizer=tokenizer,
+            optimized_tokens=optimized_tokens,
+            endpoint="streamGenerateContent (Cloud Code)",
+            request_id=request_id,
+        )
         if optimized_messages != messages:
             optimized_contents, optimized_system = self._messages_to_gemini_contents(
                 optimized_messages
