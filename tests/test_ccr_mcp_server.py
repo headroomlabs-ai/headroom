@@ -44,6 +44,7 @@ def test_shared_stats_work_without_fcntl(monkeypatch, tmp_path) -> None:
 @pytest.mark.parametrize(
     "bad_row",
     [
+        '{"timestamp":',  # Truncated JSON between two valid events.
         "null",
         "[]",
         '{"timestamp": null}',
