@@ -963,13 +963,21 @@ class GeminiHandlerMixin:
         )
         # A streaming call to headroom_retrieve is withheld from the client and
         # answered in a continuation round, which extends a single answer: a
-        # request for several candidates goes out without markers instead.
+        # request for several candidates, or with no retrieval rounds allowed,
+        # goes out without markers instead.
         ccr_handler = getattr(self, "ccr_response_handler", None)
+        ccr_handler_config = getattr(ccr_handler, "config", None)
         can_answer_retrieval = bool(
             ccr_inject_tool
             and ccr_handler is not None
-            and getattr(getattr(ccr_handler, "config", None), "enabled", True)
-            and (not is_streaming or _gemini_requested_candidates(body) == 1)
+            and getattr(ccr_handler_config, "enabled", True)
+            and (
+                not is_streaming
+                or (
+                    _gemini_requested_candidates(body) == 1
+                    and getattr(ccr_handler_config, "max_retrieval_rounds", 0) > 0
+                )
+            )
         )
         retrieval_tool_injected = False
         # Keyed on the markers in the outgoing body, not on this turn's savings:

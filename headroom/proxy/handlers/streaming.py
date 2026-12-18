@@ -846,6 +846,16 @@ class StreamingMixin:
                         f"[{request_id}] CCR: ending the stream with {len(calls)} "
                         f"headroom_retrieve call(s) unanswered after {rounds} round(s)"
                     )
+                if calls and retrieval_filter.completed:
+                    # The round ended on retrievals it needed answered: closing
+                    # it as a normal finish would report a turn with no answer
+                    # as a success.
+                    yield retrieval_filter.error_frame(
+                        f"{len(calls)} CCR retrieval call(s) left unanswered after "
+                        f"{rounds} continuation round(s) (ccr_max_retrieval_rounds="
+                        f"{max_rounds}); retry the request or raise the limit"
+                    )
+                    return
                 for frame in retrieval_filter.closing_frames(prior_usage=prior_usage):
                     yield frame
                 return
