@@ -143,6 +143,11 @@ class RetrievalStreamFilter:
     def has_client_calls(self) -> bool:
         raise NotImplementedError
 
+    @property
+    def delivers_without_retrieval(self) -> bool:
+        """Whether the round, its retrievals dropped, still hands the client a usable turn."""
+        return self.has_client_calls
+
     def retrieval_calls(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -614,6 +619,15 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
     @property
     def has_client_calls(self) -> bool:
         return bool(self._client_calls)
+
+    @property
+    def delivers_without_retrieval(self) -> bool:
+        # Gemini 3 rejects a replayed turn whose first call lacks the thought
+        # signature; a hidden retrieval may carry the only one.
+        if not self._client_calls:
+            return False
+        signed_retrieval = any("thoughtSignature" in call for call in self._calls)
+        return not signed_retrieval or "thoughtSignature" in self._client_calls[0]
 
     def retrieval_calls(self) -> list[dict[str, Any]]:
         return list(self._calls)

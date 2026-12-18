@@ -534,6 +534,30 @@ def test_a_responses_apply_patch_next_to_a_retrieval_reaches_the_client(marker: 
     assert "event: error" not in streams[0] and "headroom_retrieve" not in streams[0]
 
 
+@pytest.mark.parametrize("lookup_signed", [False, True], ids=["unsigned", "signed"])
+def test_an_exhausted_gemini_round_keeps_the_call_signature(
+    marker: str, lookup_signed: bool
+) -> None:
+    # Hiding a signed retrieval would hand the client an unsigned first call,
+    # which Gemini 3 rejects on replay: fail the turn instead.
+    usage = DIALECTS["gemini"][4]
+    retrieve = ("c1", "headroom_retrieve", {"hash": marker})
+    mixed = _gemini_round("", [retrieve, ("c2", "lookup", {"q": "x"})], usage)
+    if lookup_signed:
+        mixed = mixed.replace(
+            b'"args": {"q": "x"}}', b'"args": {"q": "x"}}, "thoughtSignature": "s2"'
+        )
+    streams, sent = _turns(
+        "gemini",
+        marker,
+        [[_gemini_round("", [retrieve], usage), mixed]],
+        ccr_max_retrieval_rounds=1,
+    )
+    assert len(sent[0]) == 2
+    assert ("lookup" in streams[0]) is lookup_signed
+    assert ('"error"' in streams[0]) is not lookup_signed
+
+
 def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker: str) -> None:
     from headroom.proxy.retrieval_stream import ResponsesRetrievalFilter
 
@@ -732,6 +756,29 @@ def test_chat_stream_keeps_markers_only_when_the_model_can_retrieve(
     )
     (first,) = sent[0]
     assert body_carries_ccr_marker(first["messages"]) is compressed
+
+
+def test_responses_markers_stay_for_a_client_retrieval_tool_without_the_handler(
+    marker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With response handling off, the client's own retrieval tool (e.g. the
+    # OpenCode plugin) redeems markers, so they are not undone.
+    def body(h: str) -> dict[str, Any]:
+        big = _big_log_body(h)
+        retrieve = {"type": "function", "name": "headroom_retrieve", "parameters": {}}
+        return {**big, "tools": [*big["tools"], retrieve]}
+
+    path, headers, _, make_round, usage = DIALECTS["responses"]
+    monkeypatch.setitem(DIALECTS, "responses", (path, headers, body, make_round, usage))
+    _, sent = _turns(
+        "responses",
+        marker,
+        [[make_round("ok", [], usage)]],
+        optimize=True,
+        ccr_handle_responses=False,
+    )
+    (first,) = sent[0]
+    assert body_carries_ccr_marker(first["input"])
 
 
 def test_responses_big_log_is_compressed_when_retrieval_is_offered(
