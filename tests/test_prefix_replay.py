@@ -526,6 +526,72 @@ def test_native_protect_recent_survives_native_messages_with_no_view_content():
     assert view_recent_at(later, 1, 3) == view_recent(later, 1) == 1
 
 
+def _replay_windows(body, native_recent):
+    """The protect_recent window each replayed call of a gateway turn gets."""
+    from types import SimpleNamespace
+
+    from headroom.cache.prefix_replay import replay_apply
+    from headroom.proxy.gateway_native import view_breaks, view_recent_at
+
+    windows = []
+
+    def apply(msgs, frozen):
+        windows.append((len(msgs), view_recent_at(body, native_recent, len(msgs))))
+        return SimpleNamespace(messages=msgs)
+
+    replay_apply(
+        apply,
+        body["messages"],
+        tenant="t",
+        pipeline="p",
+        model="m",
+        kwargs={},
+        use_memo=False,
+        breaks=view_breaks(body),
+    )
+    return windows
+
+
+def _gemini_turn(*contents):
+    from headroom.proxy.gateway_native import attach_view
+
+    body = {"gateway": {}, "contents": [{"role": r, "parts": p} for r, p in contents]}
+    assert attach_view(body)
+    return body
+
+
+_IMAGE = [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]
+
+
+def test_native_replay_keeps_the_window_of_a_turn_ended_by_an_image_only_model_reply():
+    # Turn 1 forwarded [user text] with protect_recent=1: a window of 1. Turn 2
+    # appends an image-only model reply and another user text. The image-only
+    # reply has no view message, but it still ended turn 1, so replay must cut
+    # there and give turn 1 its own window of 1.
+    from headroom.proxy.gateway_native import view_recent
+
+    first = ("user", [{"text": "Summarise the attached build log please."}])
+    earlier = _gemini_turn(first)
+    later = _gemini_turn(first, ("model", _IMAGE), ("user", [{"text": "Now the tests."}]))
+    assert _replay_windows(earlier, 1) == [(1, view_recent(earlier, 1))] == [(1, 1)]
+    assert _replay_windows(later, 1) == [(1, 1), (2, view_recent(later, 1))] == [(1, 1), (2, 1)]
+
+
+def test_native_replay_window_of_a_request_ending_in_image_only_user_content_is_zero():
+    # The last native message has no view content, so the request's own
+    # protect_recent=1 window holds no view messages.
+    from headroom.proxy.gateway_native import view_recent, view_recent_at
+
+    body = _gemini_turn(
+        ("user", [{"text": "Summarise the attached build log please."}]),
+        ("model", [{"text": "Here is the summary."}]),
+        ("user", _IMAGE),
+    )
+    assert view_recent(body, 1) == 0
+    assert view_recent_at(body, 1, len(body["messages"])) == 0
+    assert _replay_windows(body, 1) == [(1, 1), (2, 0)]
+
+
 def test_replay_routes_forced_kompress_the_same_on_ready_and_cold_replicas(monkeypatch):
     # force_kompress (agent-90) picks the Kompress strategy only on a replica
     # whose model is loaded; a cold one runs the structural compressors. Under

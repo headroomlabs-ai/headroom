@@ -3078,9 +3078,11 @@ class OpenAIHandlerMixin:
                 )
             else:
                 large_unit_indexes.append(unit_idx)
-        if (
-            is_cache_mode(getattr(getattr(self, "config", None), "mode", "token"))
-            or prefix_replay_enabled()
+        # A continuation (previous_response_id / conversation) carries only
+        # items never forwarded before, so replay may batch them.
+        incremental = bool(payload.get("previous_response_id") or payload.get("conversation"))
+        if is_cache_mode(getattr(getattr(self, "config", None), "mode", "token")) or (
+            prefix_replay_enabled() and not incremental
         ):
             # Appending outputs can push an old below-floor unit into a batch.
             # Preserve its first-forwarded bytes instead of retroactively
@@ -11833,6 +11835,7 @@ class OpenAIHandlerMixin:
         from headroom.proxy.gateway_native import attach_view as attach_native_view
         from headroom.proxy.gateway_native import (
             native_count,
+            view_breaks,
             view_count,
             view_recent,
             view_recent_at,
@@ -12408,6 +12411,8 @@ class OpenAIHandlerMixin:
                     # The window depends on native boundaries the memo key
                     # (view messages only) cannot see.
                     use_memo=native_recent is None,
+                    # A native model message with no view content still ends a turn.
+                    breaks=view_breaks(body),
                 )
                 final = result.messages
                 if _turn is not None:
