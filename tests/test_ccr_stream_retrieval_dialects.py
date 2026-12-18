@@ -584,3 +584,30 @@ def test_responses_body_without_tools_is_offered_retrieval(
     assert [t["name"] for t in first["tools"]] == ["headroom_retrieve"]
     assert "headroom_retrieve" not in streams[0]
     assert _served("responses", continuation)["original_content"] == ORIGINAL
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "allowed"),
+    [
+        (None, True),
+        ("auto", True),
+        ("required", True),
+        ("none", False),
+        ({"type": "function", "name": "Bash"}, False),
+        ({"type": "function", "name": "headroom_retrieve"}, True),
+        (
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "function", "name": "Bash"}],
+            },
+            False,
+        ),
+    ],
+)
+def test_responses_tool_choice_gates_retrieval(tool_choice: Any, allowed: bool) -> None:
+    # A turn whose tool_choice excludes headroom_retrieve gets its original
+    # items back instead of markers the model cannot redeem.
+    from headroom.proxy.handlers.openai import _tool_choice_allows_retrieve
+
+    assert _tool_choice_allows_retrieve({"tool_choice": tool_choice}) is allowed

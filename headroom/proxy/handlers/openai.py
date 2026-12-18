@@ -1582,6 +1582,22 @@ def _responses_input_to_learner_messages(
     return messages
 
 
+def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
+    """Whether a Responses body's ``tool_choice`` lets the model call ``headroom_retrieve``."""
+    choice = body.get("tool_choice")
+    if choice == "none":
+        return False
+    if isinstance(choice, dict):
+        if choice.get("type") == "function":
+            return choice.get("name") == "headroom_retrieve"
+        if choice.get("type") == "allowed_tools":
+            return any(
+                isinstance(t, dict) and t.get("name") == "headroom_retrieve"
+                for t in choice.get("tools") or []
+            )
+    return True
+
+
 def _should_buffer_openai_responses_stream_ccr(
     *,
     stream: bool,
@@ -7600,7 +7616,6 @@ class OpenAIHandlerMixin:
             getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
             and codex_project_features_allowed
-            and body.get("tool_choice") != "none"
             and isinstance(body.get("input"), list)
             and not body.get("previous_response_id")
             and not body.get("conversation")
@@ -7625,13 +7640,18 @@ class OpenAIHandlerMixin:
             if responses_ccr_tool_injected:
                 body["tools"] = _resp_tools
                 body_mutation_tracker.mark_mutated("responses_ccr_tool")
-        elif (
-            stream
+        if (
+            (
+                (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
+                or (stream and (body.get("previous_response_id") or body.get("conversation")))
+            )
             and getattr(self.config, "ccr_inject_tool", True)
-            and (body.get("previous_response_id") or body.get("conversation"))
             and isinstance(body.get("input"), list)
             and not _bypass
         ):
+            # The tool stays resident (byte-stable tools array) but this
+            # turn's tool_choice forbids calling it, or the turn cannot be
+            # continued: a marker would be a cut the model cannot undo.
             body["input"] = restore_unredeemable_markers(
                 body["input"],
                 json.loads(original_body_bytes).get("input"),
