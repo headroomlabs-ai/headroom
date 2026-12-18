@@ -371,7 +371,10 @@ pub fn lookup_card_on(model: &str, upstream: Option<llm_prices::Provider>) -> Op
     if let Some(card) = vendored(&exact) {
         return Some(card);
     }
-    if upstream == Some(llm_prices::Provider::Bedrock) {
+    // A custom HTTP proxy may leave the upstream unknown. A geo-prefixed
+    // profile still identifies a regional Bedrock rate. Do not override
+    // an explicit non-Bedrock provider or guess for unqualified IDs.
+    if upstream == Some(llm_prices::Provider::Bedrock) || (upstream.is_none() && profile) {
         if let Some(card) = bedrock_catalog_card(id) {
             return Some(card);
         }
@@ -713,6 +716,19 @@ mod tests {
 
     /// A system inference-profile ARN prices like its bare profile id;
     /// opaque application profiles stay unpriced.
+    #[test]
+    fn regional_profile_keeps_its_rate_without_an_upstream_hint() {
+        let id = "ca.anthropic.claude-sonnet-5-5";
+        let arn = format!("arn:aws:bedrock:ca-central-1:123456789012:inference-profile/{id}");
+        let bedrock = lookup_card_on(id, Some(llm_prices::Provider::Bedrock)).unwrap();
+        for name in [id, arn.as_str()] {
+            let card = lookup_card_on(name, None).expect("regional price");
+            assert_eq!(card, bedrock);
+            let cost = card.base.input * 1e6 + card.base.output * 1e5;
+            assert!((cost - 3.30).abs() < 1e-12, "{name}: {cost}");
+        }
+    }
+
     #[test]
     fn system_inference_profile_arn_prices_like_its_id() {
         use llm_prices::Provider;
