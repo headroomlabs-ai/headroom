@@ -312,7 +312,7 @@ def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -
     )
     monkeypatch.setattr(
         "headroom.install.runtime.build_runtime_command",
-        lambda m: [
+        lambda m, **kwargs: [
             "docker",
             "run",
             "--rm",
@@ -320,6 +320,12 @@ def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -
             "headroom-default",
             "--env",
             "HEADROOM_WORKSPACE_DIR=/tmp/headroom-home",
+            *[
+                flag
+                for name in kwargs.get("preserved_env", {})
+                if name != "HEADROOM_WORKSPACE_DIR"
+                for flag in ("--env", name)
+            ],
             m.image,
             "--host",
             "0.0.0.0",
@@ -338,7 +344,40 @@ def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -
     assert "PATH" not in argv
     assert captured["env"]["HEADROOM_PROXY_TOKEN"] == "secret-token"
     assert calls[0][:2] == ["docker", "inspect"]
+    assert "--type" in calls[0] and "container" in calls[0]
     assert calls[1] == ["docker", "rm", "-f", "headroom-default"]
+
+
+def test_build_runtime_command_inserts_preserved_env_before_matching_name_image(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """An image named like the container must still follow the env flags."""
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("HEADROOM_OFFLINE", raising=False)
+    manifest = DeploymentManifest(
+        profile="default",
+        preset="persistent-docker",
+        runtime_kind="docker",
+        supervisor_kind="none",
+        scope="user",
+        provider_mode="manual",
+        targets=[],
+        port=8787,
+        host="127.0.0.1",
+        backend="anthropic",
+        container_name="headroom-default",
+        image="headroom-default",
+    )
+
+    command = build_runtime_command(manifest, preserved_env={"HEADROOM_OFFLINE": "1"})
+
+    image_pos = command.index("--host") - 1
+    assert command[image_pos] == "headroom-default"
+    env_pos = command.index("HEADROOM_OFFLINE")
+    assert command[env_pos - 1] == "--env"
+    assert env_pos < image_pos
+    assert "1" not in command  # value only travels via the docker run env
 
 
 def test_build_runtime_command_for_docker_includes_gpu_passthrough(
@@ -1861,7 +1900,7 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     )
     monkeypatch.setattr(
         "headroom.install.runtime.build_runtime_command",
-        lambda manifest: [
+        lambda manifest, **kwargs: [
             "docker",
             "run",
             "--rm",
@@ -1887,7 +1926,15 @@ def test_start_stop_wait_and_runtime_status_branches(monkeypatch, tmp_path: Path
     )
     start_persistent_docker(manifest)
     assert calls == [
-        ["docker", "inspect", "--format", "{{json .Config.Env}}", "headroom-default"],
+        [
+            "docker",
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{json .Config.Env}}",
+            "headroom-default",
+        ],
         ["docker", "rm", "-f", "headroom-default"],
         [
             "docker",

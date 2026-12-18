@@ -897,6 +897,44 @@ function Parse-InstallProfileArgs {
     return $profile
 }
 
+function Parse-InstallRestartArgs {
+    param([string[]]$Arguments)
+
+    $profile = 'default'
+    $pull = $false
+    $i = 0
+    while ($i -lt $Arguments.Count) {
+        $arg = $Arguments[$i]
+        switch -Regex ($arg) {
+            '^--profile$' {
+                Require-OptionValue -Arguments $Arguments -Index $i -Option '--profile'
+                $profile = $Arguments[$i + 1]
+                $i += 2
+                continue
+            }
+            '^--profile=' {
+                $profile = $arg -replace '^--profile=', ''
+                $i += 1
+                continue
+            }
+            '^--pull$' {
+                $pull = $true
+                $i += 1
+                continue
+            }
+            '^(--help|-\?)$' {
+                Show-InstallHelp
+                exit 0
+            }
+            default {
+                Fail "Unsupported option for 'headroom install restart': $arg"
+            }
+        }
+    }
+
+    return [pscustomobject]@{ Profile = $profile; Pull = $pull }
+}
+
 function Invoke-WithTemporaryEnv {
     param(
         [hashtable]$Environment,
@@ -1610,10 +1648,14 @@ switch ($args[0]) {
                 exit 0
             }
             'restart' {
-                $profile = Parse-InstallProfileArgs -Arguments $installArgs
-                $state = Read-PersistentState -Profile $profile
+                $parsedRestart = Parse-InstallRestartArgs -Arguments $installArgs
+                $state = Read-PersistentState -Profile $parsedRestart.Profile
+                if ($parsedRestart.Pull) {
+                    & docker pull $state.image
+                    if ($LASTEXITCODE -ne 0) { Fail "Failed to pull $($state.image)" }
+                }
                 Start-PersistentDockerInstall -Profile $state.profile -Image $state.image -Port $state.port -Backend $state.backend -AnyllmProvider $state.anyllm_provider -Region $state.region -Mode $state.proxy_mode -Memory ([bool]$state.memory_enabled) -TelemetryEnabled ([bool]$state.telemetry_enabled)
-                Write-Host "Restarted docker-native persistent deployment '$profile'."
+                Write-Host "Restarted docker-native persistent deployment '$($parsedRestart.Profile)'."
                 exit 0
             }
             'remove' {

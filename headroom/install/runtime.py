@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -147,7 +147,9 @@ def _mount_source(home: str, subdir: str) -> str:
     return f"{home}/{subdir}"
 
 
-def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
+def build_runtime_command(
+    manifest: DeploymentManifest, *, preserved_env: Mapping[str, str] | None = None
+) -> list[str]:
     """Build the raw foreground command that runs the proxy."""
 
     if manifest.runtime_kind == RuntimeKind.PYTHON.value:
@@ -234,6 +236,22 @@ def build_runtime_command(manifest: DeploymentManifest) -> list[str]:
         # `--env HEADROOM_BACKEND=<value>`, diverging the container from its
         # deployment config.
         if name.startswith(PASSTHROUGH_ENV_PREFIXES) and name not in runtime_env:
+            command.extend(["--env", name])
+    # Env preserved from the previous container (see start_persistent_docker):
+    # bare `--env NAME` reads the value from the docker run subprocess env, so
+    # secrets never land in argv. Append before the image, never by position.
+    explicit_env = {
+        *runtime_env,
+        OPEN_BIND_ACK_ENV,
+        "HOME",
+        "HF_HOME",
+        "XDG_CACHE_HOME",
+        "PYTHONUNBUFFERED",
+        "HEADROOM_WORKSPACE_DIR",
+        "HEADROOM_CONFIG_DIR",
+    }
+    for name in sorted(preserved_env or ()):
+        if name not in explicit_env and name not in os.environ:
             command.extend(["--env", name])
     # The image ENTRYPOINT already runs `headroom proxy` (see Dockerfile), so
     # the args appended after the image name are only the proxy flags — never
@@ -766,6 +784,8 @@ def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
             [
                 "docker",
                 "inspect",
+                "--type",
+                "container",
                 "--format",
                 "{{json .Config.Env}}",
                 manifest.container_name,
@@ -790,7 +810,9 @@ def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
     return env
 
 
-def _container_env_to_preserve(manifest: DeploymentManifest, command: list[str]) -> dict[str, str]:
+def _preserved_env_to_pass(
+    manifest: DeploymentManifest, existing: Mapping[str, str]
+) -> dict[str, str]:
     """Prefixed env the old container had that a rebuild would otherwise drop.
 
     The run command is rebuilt from the manifest plus the caller's environment,
@@ -799,18 +821,12 @@ def _container_env_to_preserve(manifest: DeploymentManifest, command: list[str])
     Docker through the process env (``--env NAME``), never argv.
     """
 
-    existing = _existing_container_env(manifest)
-    if not existing:
-        return {}
-    passed: set[str] = set()
-    for index, part in enumerate(command):
-        if part == "--env" and index + 1 < len(command):
-            passed.add(command[index + 1].split("=", 1)[0])
+    runtime_env = {**manifest.base_env, **_deployment_env(manifest)}
     return {
         name: value
         for name, value in existing.items()
         if name.startswith(PASSTHROUGH_ENV_PREFIXES)
-        and name not in passed
+        and name not in runtime_env
         and name not in os.environ
     }
 
@@ -818,14 +834,14 @@ def _container_env_to_preserve(manifest: DeploymentManifest, command: list[str])
 def start_persistent_docker(manifest: DeploymentManifest) -> None:
     """Start a persistent Docker container with restart policy."""
 
-    command = build_runtime_command(manifest)
-    preserved = _container_env_to_preserve(manifest, command)
-    if preserved:
-        image_pos = command.index(manifest.image)
-        env_flags: list[str] = []
-        for name in preserved:
-            env_flags.extend(["--env", name])
-        command[image_pos:image_pos] = env_flags
+    preserved = _preserved_env_to_pass(manifest, _existing_container_env(manifest))
+    command = build_runtime_command(manifest, preserved_env=preserved)
+    passed_names = {
+        command[index + 1]
+        for index, part in enumerate(command)
+        if part == "--env" and index + 1 < len(command) and "=" not in command[index + 1]
+    }
+    run_env_values = {name: value for name, value in preserved.items() if name in passed_names}
     docker_cmd = [
         "docker",
         "run",
@@ -842,7 +858,7 @@ def start_persistent_docker(manifest: DeploymentManifest) -> None:
         text=True,
     )
     _require_docker_success(remove, "docker rm")
-    run_env = {**os.environ, **preserved} if preserved else None
+    run_env = {**os.environ, **run_env_values} if run_env_values else None
     subprocess.run(docker_cmd, check=True, env=run_env)
 
 
