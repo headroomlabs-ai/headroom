@@ -1685,6 +1685,8 @@ class CostTracker:
             # reported $0 of savings on $10 of spend. ``passthrough:`` models
             # stay unbooked, matching stats()'s exclusion of them.
             if not model.startswith("passthrough:"):
+                flat_prices: tuple[float, float, float, float] | None
+                cache_aware_prices: tuple[float, float, float, float] | None
                 if fixed_pricing is not None:
                     selected_input_price = fixed_pricing[0] / 1_000_000
                     flat_prices = (
