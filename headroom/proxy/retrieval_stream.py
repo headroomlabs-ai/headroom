@@ -625,8 +625,9 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         if isinstance(payload.get("usageMetadata"), dict):
             self.usage = payload["usageMetadata"]
         candidates = payload.get("candidates")
-        if candidates is None and isinstance(payload.get("usageMetadata"), dict):
-            # A usage-only frame closes the round like the finish chunk does.
+        if not candidates and isinstance(payload.get("usageMetadata"), dict):
+            # A usage-only frame (candidates absent or []) closes the round
+            # like the finish chunk does.
             self._tail.append((payload, frame))
             self._retained += len(frame)
             return []
@@ -681,7 +682,7 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
             # The round continues, so its closing chunk is not the end of the
             # answer; keep its text and drop its finish reason and usage.
             for payload, _ in self._tail:
-                if payload.get("candidates") is None:
+                if not payload.get("candidates"):
                     continue  # this round's usage; the last round's frame carries the sum
                 candidate = payload["candidates"][0]
                 rest = {k: v for k, v in candidate.items() if k != "finishReason"}

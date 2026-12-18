@@ -540,23 +540,30 @@ def test_chat_continuation_chunks_keep_the_first_completion_id(marker: str) -> N
     assert "chatcmpl-2" not in streams[0] and "chatcmpl-1" in streams[0]
 
 
-def test_gemini_usage_only_frames_carry_the_turn_total(marker: str) -> None:
+@pytest.mark.parametrize("no_candidates", [{}, {"candidates": []}], ids=["absent", "empty"])
+def test_gemini_usage_only_frames_carry_the_turn_total(
+    marker: str, no_candidates: dict[str, Any]
+) -> None:
     from headroom.proxy.retrieval_stream import GeminiRetrievalFilter
 
     call = {"functionCall": {"name": "headroom_retrieve", "args": {"hash": marker}}}
     first = _data(
         {"candidates": [{"content": {"role": "model", "parts": [call]}, "finishReason": "STOP"}]}
     )
-    first += _data({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": None}})
+    first += _data(
+        {**no_candidates, "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": None}}
+    )
     flt = GeminiRetrievalFilter()
     assert flt.feed(first) == []
     assert flt.release_held(drop_client_calls=True) == []
     prior = flt.usage
     final = GeminiRetrievalFilter(continuation=True)
     text = {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
-    final.feed(_data({"candidates": [text]}) + _data({"usageMetadata": {"promptTokenCount": 250}}))
+    usage_only = {**no_candidates, "usageMetadata": {"promptTokenCount": 250}}
+    assert final.feed(_data({"candidates": [text]}) + _data(usage_only)) == []
     closing = b"".join(final.closing_frames(prior_usage=prior))
     assert b'"promptTokenCount": 350' in closing
+    assert b'"promptTokenCount": 250' not in closing
 
 
 def test_codex_nested_tools_body_is_offered_retrieval(
