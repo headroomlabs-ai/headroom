@@ -56,7 +56,7 @@ from headroom.proxy.provider_usage import (
 from headroom.proxy.rate_limit_identity import rate_limit_identity
 from headroom.proxy.readiness import WARMING_LABEL as READINESS_WARMING_LABEL
 from headroom.proxy.savings import ItemMeasure, get_item_ledger, prefix_key, responses_items
-from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG
+from headroom.proxy.savings_attribution import SAVINGS_ATTRIBUTION_TAG, drain_scope_savings
 from headroom.proxy.savings_attribution import accumulate as accumulate_savings
 from headroom.proxy.savings_attribution import from_tags as savings_from_tags
 from headroom.proxy.semantic_cache_key_policy import compute_request_cache_partition
@@ -10470,6 +10470,12 @@ class OpenAIHandlerMixin:
                             # turn's own labels describe its output.
                             turn_tags = ws_tags
                             turn_transforms: tuple[str, ...] = ()
+                            # What an extension recorded on this socket's scope
+                            # (record_scope_savings) since the last turn.
+                            accumulate_savings(
+                                ws_turn_savings,
+                                drain_scope_savings(getattr(websocket, "scope", None)),
+                            )
                             if input_delta > 0:
                                 turn_tags = {**ws_tags, **ws_turn_tool_tags}
                                 if ws_turn_savings:
@@ -11158,6 +11164,9 @@ class OpenAIHandlerMixin:
             # Rows, tool-schema tags and labels no per-turn record claimed ride
             # with the residual, under the same input-usage gate as
             # ``residual_tokens_saved``.
+            accumulate_savings(
+                ws_turn_savings, drain_scope_savings(getattr(websocket, "scope", None))
+            )
             if residual_input_tokens > 0:
                 ws_session_tags.update(ws_turn_tool_tags)
                 if ws_turn_savings:

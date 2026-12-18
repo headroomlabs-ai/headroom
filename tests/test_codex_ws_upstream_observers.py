@@ -63,3 +63,39 @@ async def test_a_failing_observer_does_not_break_the_turn_or_the_other_observers
     upstream = await _serve(handler, [_turn("first")])
 
     assert upstream.sent == seen and len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_saving_an_extension_records_on_the_socket_reaches_a_turn_record():
+    """A WebSocket scope outlives one request, so nothing binds its ledger to
+    an outcome the way an HTTP handler does: each turn has to collect it."""
+    from headroom.proxy.savings_attribution import from_tags, record_scope_savings
+
+    client = _FakeWebSocket(frames=[_turn("first")])
+    client.scope = {"type": "websocket"}
+    handler = _DummyOpenAIHandler()
+    handler.ws_upstream_observers = [
+        lambda url, headers, payload: record_scope_savings(
+            client.scope, "cache_keepalive", usd=0.5, estimated=True
+        )
+    ]
+    outcomes: list = []
+
+    async def record(outcome) -> None:
+        outcomes.append(outcome)
+
+    handler._record_request_outcome = record
+    usage = {"input_tokens": 900, "output_tokens": 1}
+    upstream = _FakeUpstream(
+        [
+            json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+            json.dumps({"type": "response.completed", "response": {"id": "r_1", "usage": usage}}),
+        ],
+        hold_after_events=True,
+    )
+    with patch.dict(sys.modules, {"websockets": _make_fake_websockets_module(upstream)}):
+        await handler.handle_openai_responses_ws(client)
+
+    rows = [row for outcome in outcomes for row in from_tags(outcome.tags)]
+    assert [(row["source"], row["usd"]) for row in rows] == [("cache_keepalive", 0.5)]
+    assert client.scope["state"]["headroom_savings_attribution"] == []  # taken once
