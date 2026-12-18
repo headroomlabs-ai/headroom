@@ -1013,6 +1013,13 @@ def _apply_stateless_persistence(config: ProxyConfig) -> None:
     direction). A co-resident stateful proxy would then also stop persisting
     TOIN — acceptable, since not-writing can never leak data.
     """
+    from headroom.cache.compression_store import refuse_shared_store_when_stateless
+    from headroom.paths import process_is_stateless
+
+    # HEADROOM_STATELESS alone (an embedder's create_app) counts too.
+    refuse_shared_store_when_stateless(
+        bool(getattr(config, "stateless", False)) or process_is_stateless()
+    )
     if not getattr(config, "stateless", False):
         return
     from headroom.cache.compression_store import detach_compression_store
@@ -3205,6 +3212,9 @@ def _register_memory_components(proxy: HeadroomProxy, tracker: MemoryTracker) ->
     if "compression_store" not in tracker.registered_components:
         store = get_compression_store()
         tracker.register("compression_store", store.get_memory_stats)
+    gateway_turns = proxy.gateway_turns
+    if gateway_turns is not None and "gateway_pending_turns" not in tracker.registered_components:
+        tracker.register("gateway_pending_turns", gateway_turns.memory_stats)
 
     # Register semantic cache (instance on proxy)
     if proxy.cache and "semantic_cache" not in tracker.registered_components:
@@ -7431,6 +7441,17 @@ def run_server(
     config.profile_seeded_env_keys = frozenset(
         set(config.profile_seeded_env_keys) | set(seeded_env_keys)
     )
+
+    # A shared retrieval/session store with --stateless stops the parent
+    # here; a worker that raised in create_app would be respawned forever.
+    from headroom import paths as _hr_paths
+    from headroom.cache.compression_store import refuse_shared_store_when_stateless
+
+    try:
+        refuse_shared_store_when_stateless(config.stateless or _hr_paths.process_is_stateless())
+    except ConfigurationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     # Refuse an unacknowledged open bind here, before uvicorn forks, so the
     # operator gets one error and an exit code instead of N workers crashing
