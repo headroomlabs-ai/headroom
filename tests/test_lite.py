@@ -28,6 +28,16 @@ PYTEST_RUN = (
     "FAILED tests/test_a.py::test_two - AssertionError: assert 1 == 2\n"
     "========================= 1 failed, 2 passed in 0.12s ==========================\n"
 )
+# A passing run: failing ones under the error-protection cap stay verbatim (#847).
+PYTEST_PASS = (
+    "============================= test session starts ==============================\n"
+    "platform linux -- Python 3.11.9, pytest-8.3.2, pluggy-1.5.0\n"
+    "rootdir: /workspace\n"
+    "collected 2 items\n"
+    "tests/test_a.py::test_one PASSED                                         [ 50%]\n"
+    "tests/test_a.py::test_three PASSED                                       [100%]\n"
+    "============================== 2 passed in 0.12s ===============================\n"
+)
 
 
 @pytest.mark.parametrize("rule_file,rule", RULES, ids=[r.id for _, r in RULES])
@@ -226,7 +236,7 @@ def test_tool_output_compresses_the_same_in_the_next_turn(monkeypatch: pytest.Mo
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 
     monkeypatch.setenv("HEADROOM_LITE", "1")
-    turn_n = _anthropic_turn(PYTEST_RUN)
+    turn_n = _anthropic_turn(PYTEST_PASS)
     turn_n1 = turn_n + [
         {"role": "assistant", "content": "One test fails; fixing it."},
         {"role": "user", "content": "go on"},
@@ -256,7 +266,7 @@ def test_router_leaves_file_reads_alone(
 
     monkeypatch.setenv("HEADROOM_LITE", "1")
     monkeypatch.delenv("HEADROOM_PROTECT_READS", raising=False)
-    messages = _anthropic_turn(PYTEST_RUN)
+    messages = _anthropic_turn(PYTEST_PASS)
     messages[1]["content"][0].update(name=tool, input={"command": command, "file_path": command})
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     out = _tool_output(router.apply(messages, Tokenizer(EstimatingTokenCounter())).messages)
@@ -271,13 +281,13 @@ def test_router_leaves_frozen_slots_alone_under_net_cost(monkeypatch: pytest.Mon
 
     monkeypatch.setenv("HEADROOM_LITE", "1")
     monkeypatch.setenv("HEADROOM_NET_COST_POLICY", "1")
-    messages = _openai_turn(PYTEST_RUN) + [
+    messages = _openai_turn(PYTEST_PASS) + [
         {"role": "assistant", "content": "x " * 4000},
         {"role": "user", "content": "go on"},
     ]
     router = ContentRouter(ContentRouterConfig(enable_kompress=False))
     result = router.apply(messages, Tokenizer(EstimatingTokenCounter()), frozen_message_count=4)
-    assert _tool_output(result.messages) == PYTEST_RUN
+    assert _tool_output(result.messages) == PYTEST_PASS
 
 
 @pytest.mark.parametrize("shape", [_openai_turn, _anthropic_turn], ids=["openai", "anthropic"])
@@ -295,3 +305,78 @@ def test_small_mcp_result_stays_verbatim(shape, monkeypatch: pytest.MonkeyPatch)
     result = router.apply(shape(output, "mcp__example__logs"), Tokenizer(EstimatingTokenCounter()))
     assert _tool_output(result.messages) == output
     assert "router:kompress_lite" not in result.transforms_applied
+
+
+def test_rewrite_that_empties_an_error_line_keeps_it(tmp_path: Path) -> None:
+    """An emptying rewrite removes lines like a drop, so it honours the same error guard."""
+    (tmp_path / "tool.yaml").write_text(
+        "rules:\n  - id: tool.status\n    rewrite: '^tool: .*'\n    to: ''\n"
+    )
+    rules = lite.load([str(tmp_path)])
+    text = "tool: syncing\ntool: ERROR: disk full\ndone\n"
+    assert lite.compress(text, rules) == "tool: ERROR: disk full\ndone\n"
+
+
+def _route(messages: list[dict], router=None, **kwargs):
+    from headroom.tokenizer import Tokenizer
+    from headroom.tokenizers.estimator import EstimatingTokenCounter
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    router = router or ContentRouter(ContentRouterConfig(enable_kompress=False))
+    return router.apply(messages, Tokenizer(EstimatingTokenCounter()), **kwargs)
+
+
+_PIP_NOISE = "".join(
+    f"Requirement already satisfied: pkg{i} in ./venv (1.{i})\n" for i in range(40)
+)
+
+
+@pytest.mark.parametrize("shape", ["anthropic-is-error", "openai-traceback"])
+def test_router_leaves_protected_error_outputs_alone(
+    shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed tool calls stay verbatim (#847); Lite must not edit them before that guard."""
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    if shape == "anthropic-is-error":
+        output = _PIP_NOISE + "build stopped\n"
+        messages = _anthropic_turn(output)
+        messages[2]["content"][0]["is_error"] = True
+    else:
+        output = (
+            _PIP_NOISE + "Traceback (most recent call last):\n"
+            '  File "x.py", line 1\nValueError: bad input\n'
+        )
+        messages = _openai_turn(output)
+    result = _route(messages)
+    assert _tool_output(result.messages) == output
+    assert "router:kompress_lite" not in result.transforms_applied
+
+
+def test_router_keeps_a_cache_breakpoint_on_an_earlier_sub_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lite re-wraps a list into one block; a marker on a non-final block must not vanish."""
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    content = [
+        {"type": "text", "text": _PIP_NOISE, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "Successfully installed foo-1.0\n"},
+    ]
+    # Prefix replay lets a fresh, marked tool_result past the per-block cache guard.
+    result = _route(_anthropic_turn(content), prefix_replay_guaranteed=True)  # type: ignore[arg-type]
+    assert _tool_output(result.messages) == content
+    assert "router:kompress_lite" not in result.transforms_applied
+
+
+def test_lite_edit_survives_a_downstream_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cold (cache miss, downstream rejects) and warm (skip-cache hit) send the same bytes."""
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    words = ["alpha", "river", "stone", "maple", "cloud", "ember", "quartz", "delta"]
+    body = "".join(" ".join(words[(i + j) % 8] for j in range(12)) + f" {i}\n" for i in range(80))
+    output = "npm notice New major version of npm available! 10.8.2 -> 11.0.0\n" + body
+    router = ContentRouter(ContentRouterConfig(enable_kompress=False))
+    cold = _tool_output(_route(_openai_turn(output), router).messages)
+    warm = _tool_output(_route(_openai_turn(output), router).messages)
+    assert cold == warm
+    assert "npm notice" not in cold

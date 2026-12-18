@@ -7433,6 +7433,9 @@ class ContentRouter(Transform):
             del transforms_applied[applied:]
 
         frozen_unlock_slots: set[int] = set()
+        # Slots Kompress-lite edited: a downstream rejection falls back to the
+        # edited message, the same bytes a later skip-cache hit returns.
+        lited_messages: dict[int, dict[str, Any]] = {}
         for i, message in enumerate(messages):
             if i < frozen_message_count:
                 if netcost_enabled and isinstance(message.get("content", ""), str):
@@ -7617,6 +7620,7 @@ class ContentRouter(Transform):
                 if lited is not None:
                     content = lited
                     message = {**message, "content": lited}
+                    lited_messages[i] = message
                     transforms_applied.append("router:kompress_lite")
 
                 # Bash-search lossless pre-empt: a read-only search (grep/rg/git
@@ -8042,7 +8046,7 @@ class ContentRouter(Transform):
                 result,
                 compress_ms,
             ) in zip(pending_tasks, task_results):
-                message = messages[slot_idx]
+                message = lited_messages.get(slot_idx, messages[slot_idx])
                 strategy_key = f"compressor:{result.strategy_used.value}"
                 compressor_timing[strategy_key] = (
                     compressor_timing.get(strategy_key, 0.0) + compress_ms
@@ -8721,7 +8725,13 @@ class ContentRouter(Transform):
         )
 
     def _lite_tool_output(
-        self, text: Any, tool_call_id: str, tool_name: str, excluded: bool
+        self,
+        text: Any,
+        tool_call_id: str,
+        tool_name: str,
+        excluded: bool,
+        *,
+        is_error: bool = False,
     ) -> str | None:
         """Kompress-lite's rules over one tool output (HEADROOM_LITE=1); None if unchanged.
 
@@ -8729,10 +8739,17 @@ class ContentRouter(Transform):
         all of them: what remains is treated as the tool's output, CCR originals
         included. File reads (read tools, and shell cat/sed/head whether or not
         HEADROOM_PROTECT_READS is set) and excluded tools are left alone: the
-        agent patches reads by exact match. Deterministic, so stateless
-        recomputation gives the same bytes.
+        agent patches reads by exact match. So are outputs the error-output
+        guard keeps verbatim (#847), judged here on the unedited text.
+        Deterministic, so stateless recomputation gives the same bytes.
         """
         if self._lite_rules is None or self.config.lossless or not isinstance(text, str):
+            return None
+        if (
+            self.config.protect_error_outputs
+            and len(text) <= self.config.error_protection_max_chars
+            and (is_error or content_has_strong_error_indicators(text))
+        ):
             return None
         if (
             excluded
@@ -9031,8 +9048,21 @@ class ContentRouter(Transform):
                         )
                     continue
 
-                lited = self._lite_tool_output(
-                    tool_text, tool_use_id, tool_name, tool_use_id in excluded_tool_ids
+                # Lite re-wraps a list into one block, which would lose a
+                # cache_control breakpoint on any block but the last.
+                lited = (
+                    None
+                    if _tr_list_form
+                    and any(
+                        isinstance(b, dict) and _carries_cache_control(b) for b in tool_content[:-1]
+                    )
+                    else self._lite_tool_output(
+                        tool_text,
+                        tool_use_id,
+                        tool_name,
+                        tool_use_id in excluded_tool_ids,
+                        is_error=block.get("is_error") is True,
+                    )
                 )
                 if lited is not None:
                     tool_text = lited

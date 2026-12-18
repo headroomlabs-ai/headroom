@@ -298,7 +298,9 @@ def _apply_rewrite(lines: list[str], rule: Rule) -> list[str]:
         body = line[:-1] if cr else line
         new = rule.pattern.sub(rule.to, body)
         if rule.to == "" and new != body and not new.strip():
-            continue  # a rewrite that empties a line removes it
+            if rule.allow_error or not _ERROR_GUARD.search(body):
+                continue  # a rewrite that empties a line removes it, like a drop
+            new = body  # an error line survives, as it would a drop rule
         out.append(new + ("\r" if cr else ""))
     return out
 
