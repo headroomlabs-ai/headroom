@@ -39,6 +39,11 @@ import json
 import logging
 from typing import Any, ClassVar
 
+from headroom.ccr.tool_calls import (
+    NOT_RUN_OUTPUT,
+    RESPONSES_CLIENT_CALLS,
+    responses_not_run_outputs,
+)
 from headroom.ccr.tool_injection import CCR_TOOL_NAME
 from headroom.proxy.memory_tool_stream import (
     DEFAULT_MAX_RETAINED_BYTES,
@@ -49,11 +54,6 @@ from headroom.proxy.memory_tool_stream import (
 from headroom.proxy.sse_byte_buffer_policy import find_sse_event_terminator
 
 logger = logging.getLogger(__name__)
-
-NOT_RUN_OUTPUT = (
-    "Not run: this call was made in the same step as headroom_retrieve, which "
-    "the proxy answered first. Call it again if you still need it."
-)
 
 
 def add_counts(total: dict[str, Any], more: dict[str, Any]) -> dict[str, Any]:
@@ -167,8 +167,11 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
 
     provider = "openai"
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, *, identity: dict[str, Any] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        # The first round's chunk id and created time; every round's chunks
+        # carry them so the client sees one completion.
+        self._identity = identity
         # Every tool call by upstream index, assembled from its deltas.
         self._calls: dict[int, dict[str, Any]] = {}
         self._text: list[str] = []
@@ -197,6 +200,11 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
                 self._tail.append((None, frame))
                 return []
             return self._out(None, frame)
+        if self._identity is None:
+            self._identity = {k: payload[k] for k in ("id", "created") if k in payload}
+        elif any(payload.get(k, v) != v for k, v in self._identity.items()):
+            payload = {**payload, **{k: v for k, v in self._identity.items() if k in payload}}
+            frame = _data_frame(payload)
         if isinstance(payload.get("usage"), dict):
             self.usage = payload["usage"]
         choices = payload.get("choices")
@@ -369,7 +377,9 @@ class ChatRetrievalFilter(RetrievalStreamFilter):
         return {**body, "messages": [*messages, assistant, *tool_results, *not_run]}
 
     def next_round(self) -> RetrievalStreamFilter:
-        return ChatRetrievalFilter(continuation=True, max_retained_bytes=self._max_retained_bytes)
+        return ChatRetrievalFilter(
+            continuation=True, identity=self._identity, max_retained_bytes=self._max_retained_bytes
+        )
 
     def _drop_retained(self) -> None:
         self._held.clear()
@@ -389,18 +399,6 @@ def _with_delta(payload: dict[str, Any] | None, delta: dict[str, Any]) -> dict[s
     assert payload is not None
     return {**payload, "choices": [{**payload["choices"][0], "delta": delta}]}
 
-
-# Output items the client runs, with the output item that answers each. None:
-# the answer has a shape this proxy cannot stand in for, so a round with one
-# next to a retrieval is not continued.
-_RESPONSES_CLIENT_CALLS: dict[str, str | None] = {
-    "function_call": "function_call_output",
-    "custom_tool_call": "custom_tool_call_output",
-    "local_shell_call": None,
-    "shell_call": None,
-    "apply_patch_call": None,
-    "computer_call": None,
-}
 
 _RESPONSES_TERMINAL = ("response.completed", "response.incomplete", "response.failed")
 
@@ -475,7 +473,7 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
                 self._hidden[index] = dict(item)
                 self._retained += len(frame)
                 return []
-            if item.get("type") in _RESPONSES_CLIENT_CALLS:
+            if item.get("type") in RESPONSES_CLIENT_CALLS:
                 self._client_calls.add(index)
                 self._holding = True
         if index in self._hidden:
@@ -571,20 +569,9 @@ class ResponsesRetrievalFilter(RetrievalStreamFilter):
             from headroom.proxy.handlers.openai import _responses_stateless_output_items
 
             round_output = _responses_stateless_output_items(round_output)
-        not_run = []
-        for item in round_output:
-            kind = item.get("type") if isinstance(item, dict) else None
-            if kind not in _RESPONSES_CLIENT_CALLS or (
-                kind == "function_call" and item.get("name") == CCR_TOOL_NAME
-            ):
-                continue
-            output_type = _RESPONSES_CLIENT_CALLS[kind]
-            if output_type is None:
-                # No output this proxy can stand in for; leave the turn to the client.
-                return None
-            not_run.append(
-                {"type": output_type, "call_id": item.get("call_id"), "output": NOT_RUN_OUTPUT}
-            )
+        not_run = responses_not_run_outputs(round_output)
+        if not_run is None:
+            return None
         return {**body, "input": [*items, *round_output, *outputs, *not_run]}
 
     def error_frame(self, message: str) -> bytes:
@@ -638,6 +625,11 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
         if isinstance(payload.get("usageMetadata"), dict):
             self.usage = payload["usageMetadata"]
         candidates = payload.get("candidates")
+        if candidates is None and isinstance(payload.get("usageMetadata"), dict):
+            # A usage-only frame closes the round like the finish chunk does.
+            self._tail.append((payload, frame))
+            self._retained += len(frame)
+            return []
         if not isinstance(candidates, list) or len(candidates) != 1:
             return self._out(payload, frame)
         candidate = candidates[0] if isinstance(candidates[0], dict) else {}
@@ -689,6 +681,8 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
             # The round continues, so its closing chunk is not the end of the
             # answer; keep its text and drop its finish reason and usage.
             for payload, _ in self._tail:
+                if "candidates" not in payload:
+                    continue  # this round's usage; the last round's frame carries the sum
                 candidate = payload["candidates"][0]
                 rest = {k: v for k, v in candidate.items() if k != "finishReason"}
                 body = {
@@ -717,9 +711,15 @@ class GeminiRetrievalFilter(RetrievalStreamFilter):
 
     def _tail_frames(self, *, prior_usage: dict[str, Any], hid_only: bool) -> list[bytes]:
         frames: list[bytes] = []
-        for payload, frame in self._tail:
+        # Gemini repeats the running usage on several closing frames; the
+        # earlier rounds are added once, to the last of them.
+        last_usage = max(
+            (i for i, (p, _) in enumerate(self._tail) if isinstance(p.get("usageMetadata"), dict)),
+            default=-1,
+        )
+        for i, (payload, frame) in enumerate(self._tail):
             usage = payload.get("usageMetadata")
-            if prior_usage and isinstance(usage, dict):
+            if prior_usage and i == last_usage and isinstance(usage, dict):
                 frames.append(
                     _data_frame({**payload, "usageMetadata": add_counts(usage, prior_usage)})
                 )

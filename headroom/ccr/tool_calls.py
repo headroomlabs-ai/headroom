@@ -110,6 +110,46 @@ def drop_tool_calls(
     return response
 
 
+NOT_RUN_OUTPUT = (
+    "Not run: this call was made in the same step as headroom_retrieve, which "
+    "the proxy answered first. Call it again if you still need it."
+)
+
+# Output items the client runs, with the output item that answers each. None:
+# the answer has a shape this proxy cannot stand in for, so a round with one
+# next to a retrieval is not continued.
+RESPONSES_CLIENT_CALLS: dict[str, str | None] = {
+    "function_call": "function_call_output",
+    "custom_tool_call": "custom_tool_call_output",
+    "local_shell_call": None,
+    "shell_call": None,
+    "apply_patch_call": None,
+    "computer_call": None,
+}
+
+
+def responses_not_run_outputs(output_items: Any) -> list[dict[str, Any]] | None:
+    """A "not run" output for each client call in a Responses turn.
+
+    Replaying a turn whose client calls go unanswered is rejected, and
+    removing them can orphan the reasoning item before them, so a turn that
+    also called ``headroom_retrieve`` continues with these answers instead.
+    None when a call has no output shape the proxy can stand in for.
+    """
+    answers: list[dict[str, Any]] = []
+    for item in output_items if isinstance(output_items, list) else []:
+        kind = item.get("type") if isinstance(item, dict) else None
+        if kind not in RESPONSES_CLIENT_CALLS or is_ccr_tool_call(item):
+            continue
+        output_type = RESPONSES_CLIENT_CALLS[kind]
+        if output_type is None:
+            return None
+        answers.append(
+            {"type": output_type, "call_id": item.get("call_id"), "output": NOT_RUN_OUTPUT}
+        )
+    return answers
+
+
 def is_ccr_tool_call(tool_call: dict[str, Any]) -> bool:
     """Return true when a provider-native tool call names the CCR retrieval tool."""
     return (

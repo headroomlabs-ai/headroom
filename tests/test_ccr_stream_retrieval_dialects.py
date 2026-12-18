@@ -527,3 +527,30 @@ def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker:
         "call_id": "call_exec",
         "output": NOT_RUN_OUTPUT,
     } in body["input"]
+
+
+def test_chat_continuation_chunks_keep_the_first_completion_id(marker: str) -> None:
+    usage = DIALECTS["chat"][4]
+    first = _chat_round("x", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage)
+    second = _chat_round("y", [], usage).replace(b'"chatcmpl-1"', b'"chatcmpl-2"')
+    streams, _ = _turns("chat", marker, [[first, second]])
+    assert "chatcmpl-2" not in streams[0] and "chatcmpl-1" in streams[0]
+
+
+def test_gemini_usage_only_frames_carry_the_turn_total(marker: str) -> None:
+    from headroom.proxy.retrieval_stream import GeminiRetrievalFilter
+
+    call = {"functionCall": {"name": "headroom_retrieve", "args": {"hash": marker}}}
+    first = _data(
+        {"candidates": [{"content": {"role": "model", "parts": [call]}, "finishReason": "STOP"}]}
+    )
+    first += _data({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": None}})
+    flt = GeminiRetrievalFilter()
+    assert flt.feed(first) == []
+    assert flt.release_held(drop_client_calls=True) == []
+    prior = flt.usage
+    final = GeminiRetrievalFilter(continuation=True)
+    text = {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
+    final.feed(_data({"candidates": [text]}) + _data({"usageMetadata": {"promptTokenCount": 250}}))
+    closing = b"".join(final.closing_frames(prior_usage=prior))
+    assert b'"promptTokenCount": 350' in closing

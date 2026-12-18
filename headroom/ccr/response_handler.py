@@ -30,6 +30,7 @@ from .tool_calls import (
     has_ccr_tool_calls,
     is_ccr_tool_call,
     parse_ccr_tool_calls,
+    responses_not_run_outputs,
     tool_call_id_for_provider,
 )
 from .tool_injection import CCR_TOOL_NAME, parse_tool_call
@@ -557,7 +558,25 @@ class CCRResponseHandler:
             # where dropping a sibling is not safe (see drop_tool_calls), keeps
             # the turn as it is for the client to resolve.
             mixed_turn: dict[str, Any] | None = None
-            if other_calls:
+            not_run: list[dict[str, Any]] = []
+            if other_calls and provider == "openai_responses":
+                # Keep the turn whole and answer its client calls "not run"
+                # (dropping one can orphan the reasoning item before it).
+                answers = (
+                    None
+                    if any(is_ccr_tool_call(c) for c in other_calls)
+                    else responses_not_run_outputs(current_response.get("output"))
+                )
+                if answers is None:
+                    logger.warning(
+                        "CCR: Skipping CCR handling — model called %d client tool(s) "
+                        "alongside headroom_retrieve that cannot be answered for it",
+                        len(other_calls),
+                    )
+                    break
+                not_run = answers
+                mixed_turn = current_response
+            elif other_calls:
                 trimmed = (
                     current_response
                     if any(is_ccr_tool_call(c) for c in other_calls)
@@ -617,6 +636,7 @@ class CCRResponseHandler:
                 current_messages.extend(tool_result_msg["_openai_tool_results"])
             elif "_openai_responses_tool_results" in tool_result_msg:
                 current_messages.extend(tool_result_msg["_openai_responses_tool_results"])
+                current_messages.extend(not_run)
             else:
                 current_messages.append(tool_result_msg)
 

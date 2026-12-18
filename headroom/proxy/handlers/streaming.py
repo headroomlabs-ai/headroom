@@ -892,7 +892,9 @@ class StreamingMixin:
             for key, value in (
                 self._parse_sse_usage_from_buffer(round_state, provider) or {}
             ).items():
-                stream_state[key] = (stream_state.get(key) or 0) + value
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    # Gemini may report a counter as null; it adds nothing.
+                    stream_state[key] = (stream_state.get(key) or 0) + value
             if round_state.get("response_id"):
                 # The client's response.completed names this round's id.
                 stream_state["response_id"] = round_state["response_id"]
