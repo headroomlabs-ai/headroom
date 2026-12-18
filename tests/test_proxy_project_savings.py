@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from urllib.parse import unquote
 
 import pytest
 
@@ -63,7 +64,8 @@ def test_classify_project_reads_header_case_insensitively():
 
 def test_split_project_path_extracts_and_strips():
     assert split_project_path("/p/frontend/v1/messages") == ("frontend", "/v1/messages")
-    assert split_project_path("/p/my%20repo/v1/chat/completions") == (
+    # Paths as the ASGI server hands them over: already percent-decoded.
+    assert split_project_path("/p/my repo/v1/chat/completions") == (
         "my repo",
         "/v1/chat/completions",
     )
@@ -71,13 +73,13 @@ def test_split_project_path_extracts_and_strips():
     # No prefix / unusable name: path passes through untouched.
     assert split_project_path("/v1/messages") == (None, "/v1/messages")
     assert split_project_path("/p//v1/messages") == (None, "/p//v1/messages")
-    assert split_project_path("/p/%20%20/v1") == (None, "/p/%20%20/v1")
+    assert split_project_path("/p/  /v1") == (None, "/p/  /v1")
 
 
 def test_with_project_prefix_round_trips_through_split():
     url = with_project_prefix("http://127.0.0.1:8787/v1", "my repo")
     assert url == "http://127.0.0.1:8787/p/my%20repo/v1"
-    path = url.removeprefix("http://127.0.0.1:8787")
+    path = unquote(url.removeprefix("http://127.0.0.1:8787"))
     assert split_project_path(path) == ("my repo", "/v1")
 
     # Bare host (anthropic-style base) and unusable names.
