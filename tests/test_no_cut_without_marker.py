@@ -16,6 +16,7 @@ import pytest
 
 from headroom.cache.compression_store import CompressionStore, request_compression_store
 from headroom.exceptions import StorageError
+from headroom.transforms.code_compressor import _check_tree_sitter_available
 
 _MARKER_HASH_RE = re.compile(r"hash=([0-9a-fA-F]{12,64})|<<ccr:([0-9a-fA-F]{12,64})")
 
@@ -197,12 +198,24 @@ def test_store_refusal_keeps_the_input_whole(
 
 # Below the search CCR gate (10 matches), the probe has no marker even with a
 # working store, so it goes back whole there too: no cut to check.
-MARKED_CASES = [c for c in CASES if not c[0].endswith("unparsed_lines")]
+# Without tree-sitter (the [code] extra) the code compressor makes no cut at
+# all, so that case has nothing to check there.
+MARKED_CASES = [
+    pytest.param(
+        compress,
+        make_input,
+        id=name,
+        marks=pytest.mark.skipif(
+            name == "code" and not _check_tree_sitter_available(),
+            reason="tree-sitter not installed",
+        ),
+    )
+    for name, compress, make_input in CASES
+    if not name.endswith("unparsed_lines")
+]
 
 
-@pytest.mark.parametrize(
-    ("compress", "make_input"), [c[1:] for c in MARKED_CASES], ids=[c[0] for c in MARKED_CASES]
-)
+@pytest.mark.parametrize(("compress", "make_input"), MARKED_CASES)
 def test_with_a_working_store_every_cut_is_retrievable(
     compress: Callable[[str], str], make_input: Callable[[], str]
 ) -> None:
