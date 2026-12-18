@@ -99,6 +99,9 @@ class DiffCompressor:
                 always_keep_deletions=cfg.always_keep_deletions,
                 enable_ccr=cfg.enable_ccr,
                 min_lines_for_ccr=cfg.min_lines_for_ccr,
+                # Every cut carries a retrieval marker; below the Rust default
+                # (0.8) trimmed context went out with no way back.
+                min_compression_ratio_for_ccr=1.0,
             )
         )
 

@@ -338,12 +338,13 @@ impl TransformComparator for DiffCompressorComparator {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(50),
-            // Python fixtures don't carry this field; fall back to the
-            // shipped default, which the Python wrapper also uses.
+            // Python fixtures don't carry this field. The Python wrapper
+            // passes 1.0 (every cut carries a marker); the Rust default stays
+            // 0.8 for the store-less live-zone path.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(DiffCompressorConfig::default().min_compression_ratio_for_ccr),
+                .unwrap_or(1.0),
         };
 
         let compressor = DiffCompressor::new(cfg);

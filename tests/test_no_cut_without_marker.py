@@ -124,12 +124,48 @@ def _universal(content: str) -> str:
     return f"{result.compressed}\n[Retrieve original: hash={result.ccr_key}]"
 
 
+class _StubKompress:
+    """Stands in for the Kompress model (not available in CI): keeps every
+    fourth line and stores the original as Kompress does."""
+
+    def is_ready(self) -> bool:
+        return True
+
+    def compress(self, content: str, ccr_original: str | None = None, **_: Any) -> Any:
+        from types import SimpleNamespace
+
+        from headroom.transforms.kompress_compressor import (
+            ccr_retrieval_marker,
+            store_kompress_in_ccr,
+        )
+
+        source = ccr_original if ccr_original is not None else content
+        kept = "\n".join(content.splitlines()[::4])
+        key = store_kompress_in_ccr(source, kept, len(source.split()))
+        if key is None:
+            return SimpleNamespace(compressed=content, compressed_tokens=len(content) // 4)
+        out = kept + ccr_retrieval_marker(len(content.split()), len(kept.split()), source, key)
+        return SimpleNamespace(compressed=out, compressed_tokens=len(out) // 4)
+
+
+def _relevance_split(content: str) -> str:
+    """A log routed with a user question: the relevance split Kompresses its tails."""
+    from headroom.transforms.content_router import ContentRouter
+
+    router = ContentRouter()
+    router._get_kompress = lambda: _StubKompress()  # type: ignore[method-assign]
+    result = router.compress(content, context="why did worker-3 fail job 50?")
+    assert "relevance_split" in result.strategy_chain or result.compressed == content
+    return result.compressed
+
+
 CASES: list[tuple[str, Callable[[str], str], Callable[[], str]]] = [
     ("code", _code, _python_source),
     ("log", _log_compress, _log),
     ("search", _search, _search_results),
     ("search_unparsed_lines", _search, _search_with_unparsed_lines),
     ("diff", _diff_compress, _diff),
+    ("relevance_split", _relevance_split, _log),
     ("universal", _universal, _log),
 ]
 
@@ -170,7 +206,9 @@ def test_with_a_working_store_every_cut_is_retrievable(
     assert out != original, "fixture does not exercise a cut"
     hashes = _marker_hashes(out)
     assert hashes, "a cut went out with no retrieval marker"
-    assert any(
+    # Every marker resolves to the whole input, so a reader holding only the
+    # tool output can recompute and redeem it; a section's hash it cannot.
+    assert all(
         (entry := store.retrieve(h)) is not None and entry.original_content == original
         for h in hashes
     )
