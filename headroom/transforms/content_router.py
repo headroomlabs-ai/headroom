@@ -5742,6 +5742,7 @@ class ContentRouter(Transform):
         context: str,
         question: str | None = None,
         target_ratio: float | None = None,
+        ccr_original: str | None = None,
     ) -> tuple[str, int]:
         """ML-based compression using Kompress.
 
@@ -5756,6 +5757,9 @@ class ContentRouter(Transform):
             content: Content to compress.
             context: User context.
             question: Optional question for QA-aware compression.
+            ccr_original: The whole block ``content`` was cut from. Its marker
+                then points at that block, whose hash a reader can recompute
+                from the tool output alone; a section's hash it cannot.
 
         Returns:
             Tuple of (compressed, token_count).
@@ -5961,7 +5965,9 @@ class ContentRouter(Transform):
                         # protected block is lost from the retrieval path. Only set
                         # it when tags were protected so callers/compressors that
                         # don't accept the kwarg are unaffected on the common path.
-                        if protected:
+                        if ccr_original is not None:
+                            compress_kwargs["ccr_original"] = ccr_original
+                        elif protected:
                             compress_kwargs["ccr_original"] = content
                         # F2.2: forward the request's TOIN read-only gate per
                         # call, as _invoke_smart_crusher does for crush() —
@@ -6274,7 +6280,7 @@ class ContentRouter(Transform):
                 out_parts.append(compact_lossless(text, kind))
                 continue
             try:
-                compressed, _ = self._try_ml_compressor(text, query)
+                compressed, _ = self._try_ml_compressor(text, query, ccr_original=content)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kompress tail failed (%s); keeping verbatim", exc)
                 compressed = compact_lossless(text, kind)
