@@ -810,6 +810,13 @@ def _existing_container_env(manifest: DeploymentManifest) -> dict[str, str]:
     return env
 
 
+# Env vars that form one rotating credential set. Replacing any member (via
+# the manifest or the caller's env) must not keep other members from the
+# previous container: new AWS keys plus an old AWS_SESSION_TOKEN makes Bedrock
+# select temporary-credential auth and reject every request.
+_CREDENTIAL_ENV_GROUPS = (("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"),)
+
+
 def _preserved_env_to_pass(
     manifest: DeploymentManifest, existing: Mapping[str, str]
 ) -> dict[str, str]:
@@ -822,12 +829,20 @@ def _preserved_env_to_pass(
     """
 
     runtime_env = {**manifest.base_env, **_deployment_env(manifest)}
+    replaced: set[str] = set()
+    for group in _CREDENTIAL_ENV_GROUPS:
+        if any(
+            str(runtime_env.get(name) or "").strip() or str(os.environ.get(name) or "").strip()
+            for name in group
+        ):
+            replaced.update(group)
     return {
         name: value
         for name, value in existing.items()
         if name.startswith(PASSTHROUGH_ENV_PREFIXES)
         and name not in runtime_env
         and name not in os.environ
+        and name not in replaced
     }
 
 

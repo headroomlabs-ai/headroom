@@ -348,6 +348,59 @@ def test_start_persistent_docker_preserves_existing_container_env(monkeypatch) -
     assert calls[1] == ["docker", "rm", "-f", "headroom-default"]
 
 
+def test_start_persistent_docker_replaces_aws_credential_set_without_old_token(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    fake.containers["headroom-default"] = {
+        "env": {
+            "AWS_ACCESS_KEY_ID": "old-key",
+            "AWS_SECRET_ACCESS_KEY": "old-secret",
+            "AWS_SESSION_TOKEN": "old-token",
+        },
+        "running": True,
+    }
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "new-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "new-secret")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    start_persistent_docker(docker_manifest())
+
+    env = fake.containers["headroom-default"]["env"]
+    assert env["AWS_ACCESS_KEY_ID"] == "new-key"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "new-secret"
+    assert "AWS_SESSION_TOKEN" not in env
+
+
+def test_start_persistent_docker_keeps_aws_session_creds_when_shell_has_none(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    fake.containers["headroom-default"] = {
+        "env": {
+            "AWS_ACCESS_KEY_ID": "old-key",
+            "AWS_SECRET_ACCESS_KEY": "old-secret",
+            "AWS_SESSION_TOKEN": "old-token",
+        },
+        "running": True,
+    }
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    start_persistent_docker(docker_manifest())
+
+    env = fake.containers["headroom-default"]["env"]
+    assert env["AWS_ACCESS_KEY_ID"] == "old-key"
+    assert env["AWS_SECRET_ACCESS_KEY"] == "old-secret"
+    assert env["AWS_SESSION_TOKEN"] == "old-token"
+
+
 def test_build_runtime_command_inserts_preserved_env_before_matching_name_image(
     monkeypatch, tmp_path: Path
 ) -> None:
