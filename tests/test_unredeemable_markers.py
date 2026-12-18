@@ -246,9 +246,18 @@ def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():
     assert not retrieval_tool_offered(anthropic_tools, {"type": "tool", "name": "shell"})
 
 
-def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
-    # tool_choice none bars the declared retrieval tool, so the full result goes
-    # out; the breakpoint Headroom placed on the cut must move with it.
+def _forward_anthropic_cut(  # noqa: ANN202
+    monkeypatch,  # noqa: ANN001
+    messages,  # noqa: ANN001
+    tools,  # noqa: ANN001
+    tool_choice=None,  # noqa: ANN001
+    *,
+    stored: bool = False,
+    **config_kw,  # noqa: ANN003
+):
+    """Send ``messages`` through /v1/messages with the pipeline cutting the
+    result in ``messages[2]`` to a marker (one the CCR store holds when
+    ``stored``); return the forwarded body."""
     from types import SimpleNamespace
 
     import httpx
@@ -261,21 +270,17 @@ def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
     monkeypatch.setattr(
         "headroom.proxy.handlers.anthropic.CompressionDecision.decide", lambda **_k: decision
     )
-    messages = [
-        {"role": "user", "content": "what failed?"},
-        {
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
-        },
-        {
-            "role": "user",
-            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}],
-        },
-    ]
+
+    marker = _MARKER
+    if stored:
+        from headroom.cache.compression_store import get_compression_store
+
+        hash_key = get_compression_store().store(_LOG, "300 lines compressed")
+        marker = f"[300 lines compressed. Retrieve more: hash={hash_key}]"
 
     def cut(**kwargs):  # noqa: ANN003, ANN202
         out = copy.deepcopy(kwargs["messages"])
-        out[2]["content"][0]["content"] = _MARKER
+        out[2]["content"][0] = {**out[2]["content"][0], "content": marker}
         return SimpleNamespace(
             messages=out,
             transforms_applied=["router:log"],
@@ -308,7 +313,11 @@ def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
         log_requests=False,
         ccr_inject_tool=False,
         image_optimize=False,
+        **config_kw,
     )
+    request = {"model": "claude-sonnet-4-6", "max_tokens": 16, "messages": messages, "tools": tools}
+    if tool_choice is not None:
+        request["tool_choice"] = tool_choice
     with TestClient(create_app(config)) as client:
         proxy = client.app.state.proxy
         proxy.anthropic_pipeline.apply = cut
@@ -316,19 +325,83 @@ def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
         response = client.post(
             "/v1/messages",
             headers={"x-api-key": "k", "anthropic-version": "2023-06-01"},
-            json={
-                "model": "claude-sonnet-4-6",
-                "max_tokens": 16,
-                "messages": messages,
-                "tools": [
-                    {"name": "shell", "input_schema": {"type": "object"}},
-                    {"name": "headroom_retrieve", "input_schema": {"type": "object"}},
-                ],
-                "tool_choice": {"type": "none"},
-            },
+            json=request,
         )
-
     assert response.status_code == 200
-    block = captured["body"]["messages"][2]["content"][-1]
+    return captured["body"]
+
+
+def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
+    # tool_choice none bars the declared retrieval tool, so the full result goes
+    # out; the breakpoint Headroom placed on the cut must move with it.
+    messages = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}],
+        },
+    ]
+    body = _forward_anthropic_cut(
+        monkeypatch,
+        messages,
+        tools=[
+            {"name": "shell", "input_schema": {"type": "object"}},
+            {"name": "headroom_retrieve", "input_schema": {"type": "object"}},
+        ],
+        tool_choice={"type": "none"},
+    )
+
+    block = body["messages"][2]["content"][-1]
     assert block["content"] == _LOG
     assert "cache_control" in block
+
+
+def test_anthropic_restore_keeps_client_checkpoints_beside_ccr_instructions(monkeypatch):
+    # CCR system instructions add a leading message the client never sent; the
+    # breakpoints re-placed after a restore must still align with the client's.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    five_min = {"type": "ephemeral", "ttl": "5m"}
+    messages = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "shell",
+                    "input": {},
+                    "cache_control": one_hour,
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": _LOG,
+                    "cache_control": five_min,
+                }
+            ],
+        },
+    ]
+    body = _forward_anthropic_cut(
+        monkeypatch,
+        messages,
+        tools=[{"name": "shell", "input_schema": {"type": "object"}}],
+        stored=True,
+        ccr_inject_system_instructions=True,
+    )
+
+    assert "Compressed Context Available" in json.dumps(body["system"])
+    call = body["messages"][1]["content"][-1]
+    result = body["messages"][2]["content"][-1]
+    assert result["content"] == _LOG
+    assert call.get("cache_control") == one_hour
+    assert result.get("cache_control") == five_min

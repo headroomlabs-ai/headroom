@@ -3655,10 +3655,17 @@ class AnthropicHandlerMixin:
                 if restored is not optimized_messages:
                     # The restored items carry the client's markers, not the
                     # breakpoint placed on the cut, so place them again.
+                    # CCR instructions may ride in a leading system message the
+                    # client never sent; align past it so every client
+                    # checkpoint keeps its own position and TTL.
+                    aligned_client = original_client_messages
+                    extra = len(restored) - len(original_client_messages)
+                    if extra > 0 and all(m.get("role") == "system" for m in restored[:extra]):
+                        aligned_client = restored[:extra] + original_client_messages
                     optimized_messages = normalize_message_cache_control(
                         restored,
                         previous_forwarded_messages,
-                        client_messages=original_client_messages,
+                        client_messages=aligned_client,
                     )
                     optimized_tokens = tokenizer.count_messages(optimized_messages)
                     tokens_saved = max(0, original_tokens - optimized_tokens)
