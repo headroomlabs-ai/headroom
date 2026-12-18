@@ -3653,7 +3653,13 @@ class AnthropicHandlerMixin:
                     request_id=request_id,
                 )
                 if restored is not optimized_messages:
-                    optimized_messages = restored
+                    # The restored items carry the client's markers, not the
+                    # breakpoint placed on the cut, so place them again.
+                    optimized_messages = normalize_message_cache_control(
+                        restored,
+                        previous_forwarded_messages,
+                        client_messages=original_client_messages,
+                    )
                     optimized_tokens = tokenizer.count_messages(optimized_messages)
                     tokens_saved = max(0, original_tokens - optimized_tokens)
             # Update body

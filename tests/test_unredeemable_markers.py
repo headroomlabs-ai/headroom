@@ -244,3 +244,91 @@ def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():
     assert retrieval_tool_offered(anthropic_tools, {"type": "any"})
     assert not retrieval_tool_offered(anthropic_tools, {"type": "none"})
     assert not retrieval_tool_offered(anthropic_tools, {"type": "tool", "name": "shell"})
+
+
+def test_anthropic_restored_result_keeps_its_cache_breakpoint(monkeypatch):
+    # tool_choice none bars the declared retrieval tool, so the full result goes
+    # out; the breakpoint Headroom placed on the cut must move with it.
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    decision = SimpleNamespace(should_compress=True, passthrough_reason=None)
+    decision.apply_to_tags = lambda tags: None
+    monkeypatch.setattr(
+        "headroom.proxy.handlers.anthropic.CompressionDecision.decide", lambda **_k: decision
+    )
+    messages = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}],
+        },
+    ]
+
+    def cut(**kwargs):  # noqa: ANN003, ANN202
+        out = copy.deepcopy(kwargs["messages"])
+        out[2]["content"][0]["content"] = _MARKER
+        return SimpleNamespace(
+            messages=out,
+            transforms_applied=["router:log"],
+            timing={},
+            tokens_before=1000,
+            tokens_after=100,
+            waste_signals=None,
+        )
+
+    captured: dict = {}
+
+    async def fake_retry(method, url, headers, body, stream=False, **_kw):  # noqa: ANN001, ANN202
+        captured["body"] = body
+        return httpx.Response(
+            200,
+            json={
+                "id": "m1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        )
+
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        ccr_inject_tool=False,
+        image_optimize=False,
+    )
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        proxy.anthropic_pipeline.apply = cut
+        proxy._retry_request = fake_retry
+        response = client.post(
+            "/v1/messages",
+            headers={"x-api-key": "k", "anthropic-version": "2023-06-01"},
+            json={
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 16,
+                "messages": messages,
+                "tools": [
+                    {"name": "shell", "input_schema": {"type": "object"}},
+                    {"name": "headroom_retrieve", "input_schema": {"type": "object"}},
+                ],
+                "tool_choice": {"type": "none"},
+            },
+        )
+
+    assert response.status_code == 200
+    block = captured["body"]["messages"][2]["content"][-1]
+    assert block["content"] == _LOG
+    assert "cache_control" in block
