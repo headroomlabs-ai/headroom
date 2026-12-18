@@ -647,3 +647,29 @@ def test_transform_table_shown_when_stage_lines_cover_total():
     out = analyzer.format_report(_report_with_transform_coverage(1000, 1000))
     assert "Transform Effectiveness" in out
     assert "content_router: 50.0% avg reduction, 1 uses, 1,000 saved" in out
+
+
+def test_transform_table_shown_when_perf_total_is_zero():
+    report = PerfReport(
+        perf_records=[
+            PerfRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                request_id="hr_1",
+                tokens_before=1000,
+                tokens_after=1000,
+                tokens_saved=0,
+            )
+        ],
+        transform_records=[
+            TransformRecord(
+                timestamp="2026-06-05 10:00:00,000",
+                name="content_router",
+                tokens_before=1000,
+                tokens_after=600,
+                tokens_saved=400,
+            )
+        ],
+    )
+    out = analyzer.format_report(report)
+    assert "Transform Effectiveness" in out
+    assert "content_router: 40.0% avg reduction, 1 uses, 400 saved" in out
