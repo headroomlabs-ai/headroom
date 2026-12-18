@@ -517,10 +517,11 @@ def _docker_update_blocked_reason() -> str | None:
 def _running_docker_profiles() -> list[str]:
     """Profiles of running managed Docker deployments this process may refresh."""
 
-    if _docker_update_blocked_reason() is not None:
+    deployments = _docker_deployments()
+    if not deployments or _docker_update_blocked_reason() is not None:
         return []
     profiles: list[str] = []
-    for manifest in _docker_deployments():
+    for manifest in deployments:
         try:
             if runtime_status(manifest) == "running":
                 profiles.append(manifest.profile)
