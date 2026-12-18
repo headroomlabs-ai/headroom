@@ -373,6 +373,72 @@ def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
     assert "pulled and recreated after the upgrade succeeds" in res.output
 
 
+def test_update_continues_after_one_docker_pull_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    import headroom.cli.install as install_cli
+
+    calls: list[str] = []
+    _stub_cli_upgrade(monkeypatch)
+    manifests = [
+        SimpleNamespace(
+            profile="dev",
+            container_name="headroom-dev",
+            image="local-only:dev",
+            preset="persistent-docker",
+            runtime_kind="docker",
+        ),
+        SimpleNamespace(
+            profile="work",
+            container_name="headroom-work",
+            image="ghcr.io/headroomlabs-ai/headroom:latest",
+            preset="persistent-docker",
+            runtime_kind="docker",
+        ),
+    ]
+    monkeypatch.setattr(up, "list_manifests", lambda: manifests)
+    monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
+
+    def _pull(manifest):
+        calls.append(f"pull:{manifest.profile}")
+        if manifest.profile == "dev":
+            raise RuntimeError("pull access denied for local-only:dev")
+
+    monkeypatch.setattr(up, "pull_persistent_docker_image", _pull)
+    monkeypatch.setattr(
+        up, "runtime_status", lambda m: "running" if m.profile == "work" else "stopped"
+    )
+    monkeypatch.setattr(
+        install_cli,
+        "_deactivate_deployment_mutations",
+        lambda m, **k: calls.append(f"deactivate:{m.profile}"),
+    )
+    monkeypatch.setattr(
+        install_cli, "_stop_deployment", lambda m: calls.append(f"stop:{m.profile}")
+    )
+    monkeypatch.setattr(
+        install_cli, "_start_deployment", lambda m: calls.append(f"start:{m.profile}")
+    )
+    monkeypatch.setattr(
+        install_cli,
+        "_activate_deployment_mutations",
+        lambda m: calls.append(f"activate:{m.profile}"),
+    )
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert calls == [
+        "pull:dev",
+        "pull:work",
+        "deactivate:work",
+        "stop:work",
+        "start:work",
+        "activate:work",
+    ]
+    assert res.exit_code != 0
+    assert "pull access denied for local-only:dev" in res.output
+
+
 def test_update_up_to_date_still_updates_docker_deployment(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")

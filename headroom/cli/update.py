@@ -565,6 +565,7 @@ def _update_docker_deployments(
         _stop_deployment,
     )
 
+    failures: list[str] = []
     for manifest in deployments:
         try:
             click.echo(f"Pulling {manifest.image} ...")
@@ -581,9 +582,13 @@ def _update_docker_deployments(
             _start_deployment(manifest)
             _activate_deployment_mutations(manifest)
         except Exception as e:
-            raise click.ClickException(
-                f"Docker deployment '{manifest.profile}' was not updated: {e}"
-            ) from e
+            # One profile's failure (e.g. a local-only image that cannot be
+            # pulled) must not leave later profiles on stale images.
+            failures.append(f"'{manifest.profile}': {e}")
+            click.echo(f"Docker deployment '{manifest.profile}' was not updated: {e}", err=True)
+            continue
+    if failures:
+        raise click.ClickException("Docker deployment(s) not updated: " + "; ".join(failures))
 
 
 @main.command("update")
