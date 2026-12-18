@@ -4977,10 +4977,14 @@ class OpenAIHandlerMixin:
             # tools; drop hashes this proxy never actually stored before
             # they can drive tool injection (issue #2836).
             injector.verify_ownership()
+            # The instructions list this request's retrieval hashes, so a new
+            # hash rewrites the system message; replay sends no frozen copy
+            # back over it, so keep them out and leave the tool markers.
             if (
                 self.config.ccr_inject_system_instructions
                 and (not stream or chat_stream_ccr_eligible)
                 and injector.has_compressed_content
+                and not prefix_replay_enabled()
             ):
                 optimized_messages = injector.inject_into_system_message(
                     optimized_messages, tools=tools

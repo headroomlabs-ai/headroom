@@ -351,6 +351,59 @@ def test_openai_chat_resends_previous_turn_bytes(replay_env, mode):
     assert second[: len(first)] == first
 
 
+@pytest.mark.parametrize("mode", ["token", "cache"])
+def test_openai_chat_ccr_instructions_keep_the_system_message_stable(replay_env, mode):
+    # CCR system instructions list the request's retrieval hashes, so a new
+    # hash on turn b would rewrite the system message turn a sent upstream.
+    def log(tag):
+        lines = [
+            f"2026-12-17 10:{i // 60 % 60:02d}:{i % 60:02d} INFO {tag}-worker-{i % 7} "
+            f"processed batch {i} in {i % 13}ms"
+            for i in range(3000)
+        ]
+        return "\n".join([*lines, f"2026-12-17 11:00:00 ERROR {tag} batch 3000 failed"])
+
+    def call(call_id):
+        function = {"name": "logs", "arguments": "{}"}
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": call_id, "type": "function", "function": function}],
+        }
+
+    turn_a = [
+        {"role": "system", "content": "You are an SRE assistant."},
+        {"role": "user", "content": "Check the alpha logs."},
+        call("c1"),
+        {"role": "tool", "tool_call_id": "c1", "content": log("alpha")},
+        {"role": "user", "content": "What failed?"},
+    ]
+    turn_b = [
+        *turn_a,
+        {"role": "assistant", "content": "Batch 3000 failed."},
+        {"role": "user", "content": "Now the beta logs."},
+        call("c2"),
+        {"role": "tool", "tool_call_id": "c2", "content": log("beta")},
+        {"role": "user", "content": "What failed?"},
+    ]
+    sent = []
+    for messages in (turn_a, turn_b):
+        body = {"model": "gpt-4o", "messages": copy.deepcopy(messages)}
+        headers = {"authorization": "Bearer test-key"}
+        out = _forward_once(
+            "/v1/chat/completions",
+            body,
+            headers,
+            _CHAT_REPLY,
+            mode=mode,
+            ccr_inject_system_instructions=True,
+        )
+        sent.append(out["messages"])
+    first, second = sent
+    assert "Retrieve more: hash=" in first[3]["content"]  # turn a carries a retrieval hash
+    assert second[: len(first)] == first
+
+
 def test_compress_endpoint_resends_previous_turn_bytes(replay_env):
     def compress(messages):
         with _new_app() as client:
@@ -442,3 +495,64 @@ def test_native_protect_recent_is_the_window_each_turn_had_when_it_was_latest():
     assert view_recent_at(body, 1, 3) == 1  # the turn that ended with native message 2
     assert view_recent_at(body, 2, 3) == 3
     assert view_recent_at({}, 2, 3) == 2  # not a native body: already view messages
+
+
+def test_native_protect_recent_survives_native_messages_with_no_view_content():
+    # Image-only Gemini messages add native messages but no view messages, so
+    # several native boundaries share one view offset. The earlier turn must
+    # keep the window it had, not the one of a later image-only message.
+    from headroom.proxy.gateway_native import attach_view, view_recent, view_recent_at
+
+    def gemini(*contents):
+        body = {"gateway": {}, "contents": [{"role": r, "parts": p} for r, p in contents]}
+        assert attach_view(body)
+        return body
+
+    image = [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]
+    ask = ("user", [{"text": "Summarise the attached build log please."}])
+    earlier = gemini(ask)
+    later = gemini(
+        ask,
+        ("model", image),
+        ("user", image),
+        ("model", [{"text": "Here is the summary."}]),
+        ("user", [{"text": "Now list the failing tests."}]),
+    )
+    assert view_recent(earlier, 1) == 1
+    assert view_recent_at(later, 1, 1) == view_recent(earlier, 1)
+    assert view_recent_at(later, 1, 3) == view_recent(later, 1) == 1
+
+
+def test_replay_routes_forced_kompress_the_same_on_ready_and_cold_replicas(monkeypatch):
+    # force_kompress (agent-90) picks the Kompress strategy only on a replica
+    # whose model is loaded; a cold one runs the structural compressors. Under
+    # replay Kompress never runs, so both must take the structural route.
+    import json as _json
+    from types import SimpleNamespace
+
+    from headroom.transforms.content_router import ContentRouter
+
+    class Model:
+        def __init__(self, ready):
+            self.ready = ready
+
+        def is_ready(self):
+            return self.ready
+
+        def ensure_background_load(self):
+            pass
+
+        def compress(self, text, **kwargs):
+            return SimpleNamespace(compressed="short", compressed_tokens=1)
+
+    rows = [{"id": i, "status": "ok", "worker": f"w{i % 5}", "ms": 12} for i in range(300)]
+    content = _json.dumps(rows, indent=2)
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    outputs = []
+    for ready in (True, False):
+        router = ContentRouter()
+        router._get_kompress = lambda ready=ready: Model(ready)
+        router._runtime_force_kompress = True
+        outputs.append(router.compress(content).compressed)
+    assert outputs[0] == outputs[1]
+    assert outputs[0] != content

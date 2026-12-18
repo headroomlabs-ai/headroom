@@ -295,13 +295,16 @@ def view_recent_at(body: Any, native: int, end: int) -> int:
     """:func:`view_recent` for the request cut after view message *end*.
 
     Prefix replay re-runs earlier turns on such cuts; each needs the window
-    the turn had when it was the latest.
+    the turn had when it was the latest. The cut's native boundary is after
+    the native message holding view message ``end - 1``: native messages with
+    no view content (image-only Gemini parts) share that view offset, and
+    counting them would shrink the window the earlier turn had.
     """
     starts = _starts(body)
     if starts is None or native <= 0:
         return native
-    last = bisect.bisect_right(starts, end) - 1
-    return end - starts[max(0, last - native)]
+    boundary = bisect.bisect_right(starts, end - 1)
+    return end - starts[max(0, boundary - native)]
 
 
 def native_count(body: Any, view: int) -> int:

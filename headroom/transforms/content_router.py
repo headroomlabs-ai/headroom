@@ -3777,8 +3777,12 @@ class ContentRouter(Transform):
         structural fallback was never considered. Keep the background warmup,
         but let the regular detector choose a safe structural compressor until
         the model is ready.
+
+        Prefix replay never runs Kompress (see ``_try_ml_compressor``), so it
+        never forces it either: readiness differs per replica, and routing on
+        it would send the same output upstream in different bytes.
         """
-        if not self.config.enable_kompress:
+        if not self.config.enable_kompress or prefix_replay_enabled():
             return False
         try:
             compressor = self._get_kompress()
