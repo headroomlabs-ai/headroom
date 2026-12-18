@@ -7436,6 +7436,13 @@ class ContentRouter(Transform):
         # Slots Kompress-lite edited: a downstream rejection falls back to the
         # edited message, the same bytes a later skip-cache hit returns.
         lited_messages: dict[int, dict[str, Any]] = {}
+
+        def unlite(index: int) -> dict[str, Any]:
+            """The unedited message when its original could not be saved: no cut without a way back."""
+            if lited_messages.pop(index, None) is not None:
+                transforms_applied.remove("router:kompress_lite")
+            return messages[index]
+
         for i, message in enumerate(messages):
             if i < frozen_message_count:
                 if netcost_enabled and isinstance(message.get("content", ""), str):
@@ -7876,7 +7883,7 @@ class ContentRouter(Transform):
                                 published = files.render(source, cached[0])
                                 if published == source:
                                     netcost_rollback(checkpoint)
-                                    result_slots[i] = message
+                                    result_slots[i] = unlite(i)
                                     if collect_diagnostics:
                                         _diag[i] = "passthrough:file_unpublished"
                                     continue
@@ -8147,7 +8154,7 @@ class ContentRouter(Transform):
                             candidate = files.render(source, result.compressed)
                             if candidate == source:
                                 netcost_rollback(checkpoint)
-                                result_slots[slot_idx] = message
+                                result_slots[slot_idx] = unlite(slot_idx)
                                 if collect_diagnostics:
                                     _diag[slot_idx] = "passthrough:file_unpublished"
                                 continue

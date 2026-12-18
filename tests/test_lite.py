@@ -317,6 +317,17 @@ def test_rewrite_that_empties_an_error_line_keeps_it(tmp_path: Path) -> None:
     assert lite.compress(text, rules) == "tool: ERROR: disk full\ndone\n"
 
 
+def test_rewrite_that_expands_to_empty_keeps_the_error_line(tmp_path: Path) -> None:
+    """The guard judges the line a rewrite produces, not its template: '\\1' can expand to ''."""
+    (tmp_path / "tool.yaml").write_text(
+        "rules:\n  - id: tool.status\n    rewrite: '^tool: (?:ERROR: disk full)(ok)?$'\n"
+        "    to: '\\1'\n"
+    )
+    rules = lite.load([str(tmp_path)])
+    text = "tool: ERROR: disk full\ndone\n"
+    assert lite.compress(text, rules) == text
+
+
 def _route(messages: list[dict], router=None, **kwargs):
     from headroom.tokenizer import Tokenizer
     from headroom.tokenizers.estimator import EstimatingTokenCounter
@@ -380,3 +391,31 @@ def test_lite_edit_survives_a_downstream_rejection(monkeypatch: pytest.MonkeyPat
     warm = _tool_output(_route(_openai_turn(output), router).messages)
     assert cold == warm
     assert "npm notice" not in cold
+
+
+@pytest.mark.parametrize("can_publish", [True, False], ids=["saved", "quota-refused"])
+@pytest.mark.parametrize("shape", [_openai_turn, _anthropic_turn], ids=["openai", "anthropic"])
+def test_no_lite_cut_without_a_saved_original(
+    shape, can_publish: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No cut without a way back: when the file quota refuses the original, nothing is cut."""
+    from headroom.ccr_files import FileRetrieval
+    from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
+    from tests.test_ccr_files import output as json_output
+
+    monkeypatch.setenv("HEADROOM_LITE", "1")
+    text = "npm notice New major version of npm available! 10.8.2 -> 11.0.0\n" + json_output()
+    files = FileRetrieval(tmp_path, tmp_path, 60, max_bytes=100000 if can_publish else 1)
+    router = ContentRouter(
+        ContentRouterConfig(
+            enable_kompress=False, file_retrieval=files, smart_crusher_with_compaction=False
+        )
+    )
+    result = _route(shape(text), router)
+    sent = _tool_output(result.messages)
+    if can_publish:
+        assert "npm notice" not in sent
+        assert "router:kompress_lite" in result.transforms_applied
+    else:
+        assert sent == text
+        assert result.tokens_after == result.tokens_before
