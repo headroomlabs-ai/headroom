@@ -182,17 +182,13 @@ class SearchCompressor:
         # store. The Rust crate already wrote to its in-memory test
         # store; promote that to the long-lived Python store so the
         # marker remains retrievable beyond the request lifecycle.
-        # A lossless regrouping needs no marker, but must still save.
-        lossless_regroup = (
-            cache_key is None
-            and len(rust_result.compressed) < len(content)
-            and self._is_lossless_regroup(content, context, bias)
-        )
-        if not lossless_regroup and not rust_cut_retrievable(
+        # A lossless regrouping needs no marker, but must still save tokens.
+        lossless_regroup = cache_key is None and self._is_lossless_regroup(content, context, bias)
+        if not rust_cut_retrievable(
             content,
             rust_result.compressed,
             cache_key,
-            enable_ccr=self.config.enable_ccr,
+            enable_ccr=self.config.enable_ccr and not lossless_regroup,
             source="search",
         ):
             return SearchCompressionResult(  # no stored original, so nothing may be cut
