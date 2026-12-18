@@ -717,6 +717,8 @@ def test_unstored_mixed_turn_replays_without_unencrypted_reasoning():
 
         async def fake_retry(method, url, headers, body, stream=False, **kwargs):
             calls.append(body)
+            if len(calls) == 1:
+                assert kwargs["body_mutated"], "the include change must reach the upstream bytes"
             if len(calls) > 1:
                 return _final_response(url)
             first = _tool_call_response(url, hash_key)

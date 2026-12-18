@@ -7644,8 +7644,10 @@ class OpenAIHandlerMixin:
             include = body.get("include")
             if include is None:
                 body["include"] = ["reasoning.encrypted_content"]
+                body_mutation_tracker.mark_mutated("responses_ccr_encrypted_reasoning")
             elif isinstance(include, list) and "reasoning.encrypted_content" not in include:
                 body["include"] = [*include, "reasoning.encrypted_content"]
+                body_mutation_tracker.mark_mutated("responses_ccr_encrypted_reasoning")
 
         # A client that declares headroom_retrieve itself (not one this proxy
         # injected) gets the older treatment: a buffered stream:false upstream
@@ -7988,8 +7990,13 @@ class OpenAIHandlerMixin:
                             tls: list[dict[str, Any]] | None,
                         ) -> dict[str, Any]:
                             if body.get("store") is False:
-                                # Unstored reasoning replays only encrypted.
-                                items = _responses_stateless_input_items(items)
+                                # This turn's unstored reasoning replays only
+                                # encrypted; the client's own input is kept.
+                                sent = len(_responses_input_to_items(body.get("input")))
+                                items = [
+                                    *items[:sent],
+                                    *_responses_stateless_output_items(items[sent:]),
+                                ]
                             continuation_body = {**body, "input": items}
                             if tls is not None:
                                 continuation_body["tools"] = tls
