@@ -219,7 +219,9 @@ class SearchCompressor:
         # flat render keeps: " a.py:1:x" would land under "a.py".
         if any(line[:1].isspace() for line in content.splitlines()):
             return False
-        return bool(self._rust_flat.compress(content, context, bias).compressed == content)
+        # The flat render also drops the final newline: a format change, not a cut.
+        flat = self._rust_flat.compress(content, context, bias).compressed
+        return bool(flat == content.removesuffix("\n"))
 
 
 __all__ = [

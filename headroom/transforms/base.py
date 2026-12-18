@@ -65,8 +65,12 @@ def rust_cut_retrievable(
     store kept; otherwise the dropped content is lost for good. A marked
     output is persisted here (see :func:`persist_rust_ccr_entry`). An unmarked
     change is accepted only when CCR is off by configuration (the operator's
-    no-marker mode). On ``False`` the caller returns the input unchanged.
+    no-marker mode). A change no shorter than the input saves nothing and is
+    refused before anything is stored. On ``False`` the caller returns the
+    input unchanged.
     """
+    if compressed != original and len(compressed) >= len(original):
+        return False
     if cache_key is not None:
         return persist_rust_ccr_entry(original, compressed, cache_key, source=source)
     return compressed == original or not enable_ccr

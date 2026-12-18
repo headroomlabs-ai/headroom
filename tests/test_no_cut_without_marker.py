@@ -296,3 +296,39 @@ def test_code_footer_is_sized_with_its_real_hash(monkeypatch: pytest.MonkeyPatch
             assert result.compressed_tokens < result.original_tokens
             assert store.retrieve(result.cache_key).original_content == original
     assert outcomes == {"whole", "cut"}, "band does not straddle the savings gate"
+
+
+def test_diff_trim_the_footer_outgrows_goes_back_whole() -> None:
+    """A light trim whose retrieval footer outweighs it is not a saving."""
+    import json
+    from pathlib import Path
+
+    from headroom.transforms.diff_compressor import DiffCompressor, DiffCompressorConfig
+
+    fixture = Path(__file__).parent / "parity/fixtures/diff_compressor/5d950a94b8c22480.json"
+    fx = json.loads(fixture.read_text())
+    original = fx["input"]
+    store = CompressionStore()
+    with request_compression_store(store):
+        result = DiffCompressor(DiffCompressorConfig(**fx["config"])).compress(original)
+
+    assert len(fx["output"]["compressed"]) > len(original), "fixture no longer outgrows"
+    assert result.compressed == original
+    assert store.get_stats()["entry_count"] == 0
+
+
+def test_search_grouping_keeps_a_newline_terminated_input_grouped() -> None:
+    """The flat render's missing final newline is not a dropped match."""
+    from headroom.transforms.search_compressor import SearchCompressor, SearchCompressorConfig
+
+    rows = [
+        "src/very/long/path/to/module.py:10:def alpha():",
+        "src/very/long/path/to/module.py:20:def beta():",
+        "src/very/long/path/to/module.py:30:def gamma():",
+        "src/other.py:5:class Other:",
+    ]
+    original = "\n".join(rows) + "\n"
+    out = SearchCompressor(SearchCompressorConfig(group_by_file=True)).compress(original).compressed
+
+    assert "src/very/long/path/to/module.py" in out.splitlines()
+    assert "10:def alpha():" in out.splitlines()
