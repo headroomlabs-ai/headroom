@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from headroom.proxy.helpers import _reset_session_ccr_tracker_for_test  # noqa: E402
 from headroom.proxy.retrieval_stream import (  # noqa: E402
     NOT_RUN_OUTPUT,
+    body_carries_ccr_marker,
     restore_unredeemable_markers,
 )
 from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
@@ -306,11 +307,13 @@ def _turns(
     """Play one request per entry; return each client stream and the upstream bodies."""
     path, headers, make_body, _, _ = DIALECTS[dialect]
     config = ProxyConfig(
-        optimize=False,
-        cache_enabled=False,
-        rate_limit_enabled=False,
-        memory_enabled=False,
-        **config_overrides,
+        **{
+            "optimize": False,
+            "cache_enabled": False,
+            "rate_limit_enabled": False,
+            "memory_enabled": False,
+            **config_overrides,
+        }
     )
     streams: list[str] = []
     sent: list[list[dict]] = []
@@ -556,34 +559,109 @@ def test_gemini_usage_only_frames_carry_the_turn_total(marker: str) -> None:
     assert b'"promptTokenCount": 350' in closing
 
 
-def test_responses_body_without_tools_is_offered_retrieval(
+def test_codex_nested_tools_body_is_offered_retrieval(
     marker: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Code-mode-only Codex models (gpt-6.x) send no tools array: the model
-    # still gets headroom_retrieve, or the marker is a cut it cannot undo.
-    def no_tools_body(hash_key: str) -> dict[str, Any]:
+    # Codex's default model (gpt-6.3-astra) sends no top-level tools: they
+    # ride an `additional_tools` input item as `namespace` groups. The model
+    # still gets headroom_retrieve, the carrier goes out as sent, and the
+    # tools array is byte-stable across turns so the prompt cache holds.
+    carrier = {
+        "type": "additional_tools",
+        "id": "at_1",
+        "role": "developer",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{"type": "custom", "name": "exec"}],
+            }
+        ],
+    }
+
+    def codex_body(hash_key: str) -> dict[str, Any]:
         body = _responses_body(hash_key)
         del body["tools"]
+        body["input"] = [
+            carrier,
+            {"type": "message", "role": "user", "content": "build it"},
+            {"type": "custom_tool_call", "call_id": "t1", "name": "exec", "input": "make"},
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "t1",
+                "output": f"build log <<ccr:{hash_key}>>",
+            },
+            {"type": "message", "role": "user", "content": "what was the error?"},
+        ]
         return body
 
     path, headers, _, make_round, usage = DIALECTS["responses"]
-    monkeypatch.setitem(DIALECTS, "responses", (path, headers, no_tools_body, make_round, usage))
-    streams, sent = _turns(
-        "responses",
-        marker,
-        [
-            [
-                make_round(
-                    "Checking. ", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage
-                ),
-                make_round("Line 2: E0425.", [], usage),
-            ]
-        ],
-    )
+    monkeypatch.setitem(DIALECTS, "responses", (path, headers, codex_body, make_round, usage))
+    turn = [
+        make_round("Checking. ", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage),
+        make_round("Line 2: E0425.", [], usage),
+    ]
+    streams, sent = _turns("responses", marker, [turn, turn])
     first, continuation = sent[0]
     assert [t["name"] for t in first["tools"]] == ["headroom_retrieve"]
+    assert first["input"][0] == carrier
     assert "headroom_retrieve" not in streams[0]
     assert _served("responses", continuation)["original_content"] == ORIGINAL
+    assert json.dumps(sent[1][0]["tools"]) == json.dumps(first["tools"])
+
+
+_BIG_LOG = "\n".join(
+    [
+        f"2026-12-17 10:{i // 60:02d}:{i % 60:02d} INFO worker-{i % 7} batch {i} ok"
+        for i in range(400)
+    ]
+    + ["2026-12-17 11:00:00 ERROR worker-3 batch 400 failed: E0425 unresolved name"]
+    + [
+        f"2026-12-17 11:{i // 60:02d}:{i % 60:02d} INFO worker-{i % 5} retry {i} ok"
+        for i in range(400)
+    ]
+)
+
+
+def _big_log_body(_: str) -> dict[str, Any]:
+    body = _responses_body("unused")
+    body["input"][2]["output"] = _BIG_LOG
+    return body
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda body: {**body, "tool_choice": "none"},
+        lambda body: {k: v for k, v in body.items() if k != "tools"},
+    ],
+    ids=["tool_choice_none", "no_tools"],
+)
+def test_responses_turn_that_cannot_retrieve_gets_original_items(
+    marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any
+) -> None:
+    # tool_choice forbids the tool, or a non-Codex body declares no tools:
+    # the model cannot redeem a marker, so the client's items go out as sent.
+    path, headers, _, make_round, usage = DIALECTS["responses"]
+    monkeypatch.setitem(
+        DIALECTS,
+        "responses",
+        (path, headers, lambda h: mutate(_big_log_body(h)), make_round, usage),
+    )
+    _, sent = _turns("responses", marker, [[make_round("ok", [], usage)]], optimize=True)
+    (first,) = sent[0]
+    assert not body_carries_ccr_marker(first["input"])
+    assert [t["name"] for t in first.get("tools") or []] in ([], ["Bash", "headroom_retrieve"])
+
+
+def test_responses_big_log_is_compressed_when_retrieval_is_offered(
+    marker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, headers, _, make_round, usage = DIALECTS["responses"]
+    monkeypatch.setitem(DIALECTS, "responses", (path, headers, _big_log_body, make_round, usage))
+    _, sent = _turns("responses", marker, [[make_round("ok", [], usage)]], optimize=True)
+    (first,) = sent[0]
+    assert body_carries_ccr_marker(first["input"]), first["input"][2]["output"][:300]
 
 
 @pytest.mark.parametrize(
@@ -594,6 +672,8 @@ def test_responses_body_without_tools_is_offered_retrieval(
         ("required", True),
         ("none", False),
         ({"type": "function", "name": "Bash"}, False),
+        ({"type": "custom", "name": "exec"}, False),
+        ({"type": "web_search"}, False),
         ({"type": "function", "name": "headroom_retrieve"}, True),
         (
             {

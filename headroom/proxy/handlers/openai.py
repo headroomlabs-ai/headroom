@@ -1583,18 +1583,24 @@ def _responses_input_to_learner_messages(
 
 
 def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
-    """Whether a Responses body's ``tool_choice`` lets the model call ``headroom_retrieve``."""
+    """Whether a Responses body's ``tool_choice`` lets the model call the retrieval tool.
+
+    The tool is the client's own retrieval alias when it declares one,
+    otherwise ``headroom_retrieve``.
+    """
+    from headroom.ccr.tool_calls import CCR_TOOL_NAME, client_retrieval_tool_name
+
     choice = body.get("tool_choice")
     if choice == "none":
         return False
     if isinstance(choice, dict):
-        if choice.get("type") == "function":
-            return choice.get("name") == "headroom_retrieve"
+        name = client_retrieval_tool_name(body.get("tools")) or CCR_TOOL_NAME
         if choice.get("type") == "allowed_tools":
             return any(
-                isinstance(t, dict) and t.get("name") == "headroom_retrieve"
-                for t in choice.get("tools") or []
+                isinstance(t, dict) and t.get("name") == name for t in choice.get("tools") or []
             )
+        # Any other object forces one tool (function, custom, hosted, mcp).
+        return choice.get("type") == "function" and choice.get("name") == name
     return True
 
 
@@ -7607,13 +7613,19 @@ class OpenAIHandlerMixin:
         # the client and answered in a continuation round, which resends the
         # whole input: a turn that names a stored response
         # (previous_response_id / conversation) cannot be continued that way,
-        # so a streaming one goes out without markers instead. A body with
-        # no tools array still gets the tool: code-mode-only Codex models
-        # (gpt-6.x) send none, and without it their markers were cuts the
-        # model could not undo.
+        # so a streaming one goes out without markers instead. Codex's
+        # code-mode-only models (gpt-6.x) send no tools array, only an
+        # `additional_tools` input item of `namespace` groups: they get the
+        # tool as a top-level function beside it. Any other body with no
+        # tools gets its original items back instead of markers.
         client_response_tools = body.get("tools")
+        responses_tool_surface = bool(client_response_tools) or any(
+            isinstance(item, dict) and item.get("type") == "additional_tools"
+            for item in body.get("input") or []
+        )
         responses_retrieval_eligible = bool(
-            getattr(self.config, "ccr_inject_tool", True)
+            responses_tool_surface
+            and getattr(self.config, "ccr_inject_tool", True)
             and _ccr_response_handler_enabled
             and codex_project_features_allowed
             and isinstance(body.get("input"), list)
@@ -7644,6 +7656,7 @@ class OpenAIHandlerMixin:
             (
                 (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
                 or (stream and (body.get("previous_response_id") or body.get("conversation")))
+                or not responses_tool_surface
             )
             and getattr(self.config, "ccr_inject_tool", True)
             and isinstance(body.get("input"), list)
