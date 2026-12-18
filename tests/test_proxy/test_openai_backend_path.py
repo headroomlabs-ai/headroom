@@ -310,6 +310,7 @@ def test_backend_response_with_ccr_tool_call_is_intercepted_and_resolved():
             proxy = client.app.state.proxy
             # Replace the response handler with a recording mock.
             recording_handler = MagicMock()
+            recording_handler.config.max_retrieval_rounds = 3
             recording_handler.has_ccr_tool_calls = MagicMock(return_value=True)
             recording_handler.handle_response = AsyncMock(return_value=final_resp_json)
             proxy.ccr_response_handler = recording_handler
@@ -382,6 +383,7 @@ def test_backend_ccr_intercept_exception_is_reraised_not_swallowed():
             _install_tracker_stub(client)
             proxy = client.app.state.proxy
             failing_handler = MagicMock()
+            failing_handler.config.max_retrieval_rounds = 3
             failing_handler.has_ccr_tool_calls = MagicMock(return_value=True)
             failing_handler.handle_response = AsyncMock(
                 side_effect=RuntimeError("ccr-store-blew-up")

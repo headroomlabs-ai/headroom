@@ -846,10 +846,11 @@ class StreamingMixin:
                         f"[{request_id}] CCR: ending the stream with {len(calls)} "
                         f"headroom_retrieve call(s) unanswered after {rounds} round(s)"
                     )
-                if calls and retrieval_filter.completed:
-                    # The round ended on retrievals it needed answered: closing
-                    # it as a normal finish would report a turn with no answer
-                    # as a success.
+                if calls and retrieval_filter.completed and not retrieval_filter.has_client_calls:
+                    # The round ended on retrievals alone: closing it as a
+                    # normal finish would report a turn with no answer as a
+                    # success. A round that also calls a client tool still
+                    # delivers that call below.
                     yield retrieval_filter.error_frame(
                         f"{len(calls)} CCR retrieval call(s) left unanswered after "
                         f"{rounds} continuation round(s) (ccr_max_retrieval_rounds="
