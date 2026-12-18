@@ -493,12 +493,24 @@ def test_chat_reasoning_is_replayed_with_the_retrieval_call(marker: str) -> None
     assert assistant["tool_calls"][0]["function"]["name"] == "headroom_retrieve"
 
 
-def test_the_ccr_round_limit_caps_streamed_continuations(marker: str) -> None:
+def test_the_ccr_round_limit_fails_a_turn_left_on_a_retrieval(marker: str) -> None:
     usage = DIALECTS["chat"][4]
-    retrieve = _chat_round("x", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage)
-    streams, sent = _turns("chat", marker, [[retrieve]], ccr_max_retrieval_rounds=0)
-    assert len(sent[0]) == 1, "no continuation past the configured limit"
-    assert "headroom_retrieve" not in streams[0]
+    retrieve = _chat_round("", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage)
+    streams, sent = _turns("chat", marker, [[retrieve, retrieve]], ccr_max_retrieval_rounds=1)
+    stream = streams[0]
+    assert len(sent[0]) == 2, "exactly one continuation within the configured limit"
+    assert "headroom_retrieve" not in stream
+    errors = [json.loads(line[6:])["error"] for line in stream.splitlines() if '"error"' in line]
+    assert len(errors) == 1 and "ccr_max_retrieval_rounds=1" in errors[0]["message"]
+    assert '"finish_reason": "stop"' not in stream, "an unanswered turn is not a success"
+    assert "[DONE]" not in stream
+
+
+def test_a_zero_round_limit_does_not_offer_retrieval_to_a_chat_stream(marker: str) -> None:
+    usage = DIALECTS["chat"][4]
+    _, sent = _turns("chat", marker, [[_chat_round("ok", [], usage)]], ccr_max_retrieval_rounds=0)
+    (first,) = sent[0]
+    assert [t["function"]["name"] for t in first["tools"]] == ["Bash"]
 
 
 def test_a_responses_custom_call_next_to_a_retrieval_is_answered_not_run(marker: str) -> None:
@@ -637,28 +649,67 @@ def _big_log_body(_: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "mutate",
+    ("mutate", "rounds"),
     [
-        lambda body: {**body, "tool_choice": "none"},
-        lambda body: {k: v for k, v in body.items() if k != "tools"},
+        (lambda body: {**body, "tool_choice": "none"}, 3),
+        (lambda body: {k: v for k, v in body.items() if k != "tools"}, 3),
+        (lambda body: body, 0),
     ],
-    ids=["tool_choice_none", "no_tools"],
+    ids=["tool_choice_none", "no_tools", "no_rounds"],
 )
 def test_responses_turn_that_cannot_retrieve_gets_original_items(
-    marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any
+    marker: str, monkeypatch: pytest.MonkeyPatch, mutate: Any, rounds: int
 ) -> None:
-    # tool_choice forbids the tool, or a non-Codex body declares no tools:
-    # the model cannot redeem a marker, so the client's items go out as sent.
+    # tool_choice forbids the tool, a non-Codex body declares no tools, or no
+    # retrieval round is allowed: the model cannot redeem a marker, so the
+    # client's items go out as sent.
     path, headers, _, make_round, usage = DIALECTS["responses"]
     monkeypatch.setitem(
         DIALECTS,
         "responses",
         (path, headers, lambda h: mutate(_big_log_body(h)), make_round, usage),
     )
-    _, sent = _turns("responses", marker, [[make_round("ok", [], usage)]], optimize=True)
+    _, sent = _turns(
+        "responses",
+        marker,
+        [[make_round("ok", [], usage)]],
+        optimize=True,
+        ccr_max_retrieval_rounds=rounds,
+    )
     (first,) = sent[0]
     assert not body_carries_ccr_marker(first["input"])
     assert [t["name"] for t in first.get("tools") or []] in ([], ["Bash", "headroom_retrieve"])
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "rounds", "compressed"),
+    [
+        ("auto", 3, True),
+        ("none", 3, False),
+        ({"type": "function", "function": {"name": "Bash"}}, 3, False),
+        ("auto", 0, False),
+    ],
+    ids=["offered", "tool_choice_none", "forced_other_function", "no_rounds"],
+)
+def test_chat_stream_keeps_markers_only_when_the_model_can_retrieve(
+    marker: str, monkeypatch: pytest.MonkeyPatch, tool_choice: Any, rounds: int, compressed: bool
+) -> None:
+    def big_log_body(_: str) -> dict[str, Any]:
+        body = _chat_body("unused")
+        body["messages"][2]["content"] = _BIG_LOG
+        return {**body, "tool_choice": tool_choice}
+
+    path, headers, _, make_round, usage = DIALECTS["chat"]
+    monkeypatch.setitem(DIALECTS, "chat", (path, headers, big_log_body, make_round, usage))
+    _, sent = _turns(
+        "chat",
+        marker,
+        [[make_round("ok", [], usage)]],
+        optimize=True,
+        ccr_max_retrieval_rounds=rounds,
+    )
+    (first,) = sent[0]
+    assert body_carries_ccr_marker(first["messages"]) is compressed
 
 
 def test_responses_big_log_is_compressed_when_retrieval_is_offered(
@@ -710,9 +761,31 @@ def test_malformed_responses_fields_reach_upstream(
             },
             False,
         ),
+        ({"type": "function", "function": {"name": "Bash"}}, False),
+        ({"type": "function", "function": {"name": "headroom_retrieve"}}, True),
+        (
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "headroom_retrieve"}}],
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "Bash"}}],
+                },
+            },
+            False,
+        ),
     ],
 )
-def test_responses_tool_choice_gates_retrieval(tool_choice: Any, allowed: bool) -> None:
+def test_tool_choice_gates_retrieval(tool_choice: Any, allowed: bool) -> None:
     # A turn whose tool_choice excludes headroom_retrieve gets its original
     # items back instead of markers the model cannot redeem.
     from headroom.proxy.handlers.openai import _tool_choice_allows_retrieve

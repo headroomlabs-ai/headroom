@@ -1585,12 +1585,19 @@ def _responses_input_to_learner_messages(
 
 
 def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
-    """Whether a Responses body's ``tool_choice`` lets the model call the retrieval tool.
+    """Whether a Responses or Chat body's ``tool_choice`` lets the model call the retrieval tool.
 
     The tool is the client's own retrieval alias when it declares one,
-    otherwise ``headroom_retrieve``.
+    otherwise ``headroom_retrieve``. Chat nests a tool's name, and its
+    ``allowed_tools`` list, one level deeper than Responses.
     """
     from headroom.ccr.tool_calls import CCR_TOOL_NAME, client_retrieval_tool_name
+
+    def named(tool: Any) -> Any:
+        if not isinstance(tool, dict):
+            return None
+        function = tool.get("function")
+        return function.get("name") if isinstance(function, dict) else tool.get("name")
 
     choice = body.get("tool_choice")
     if choice == "none":
@@ -1598,12 +1605,11 @@ def _tool_choice_allows_retrieve(body: dict[str, Any]) -> bool:
     if isinstance(choice, dict):
         name = client_retrieval_tool_name(body.get("tools")) or CCR_TOOL_NAME
         if choice.get("type") == "allowed_tools":
-            allowed = choice.get("tools")
-            return isinstance(allowed, list) and any(
-                isinstance(t, dict) and t.get("name") == name for t in allowed
-            )
+            nested = choice.get("allowed_tools")
+            allowed = nested.get("tools") if isinstance(nested, dict) else choice.get("tools")
+            return isinstance(allowed, list) and any(named(t) == name for t in allowed)
         # Any other object forces one tool (function, custom, hosted, mcp).
-        return choice.get("type") == "function" and choice.get("name") == name
+        return choice.get("type") == "function" and named(choice) == name
     return True
 
 
@@ -4936,8 +4942,12 @@ class OpenAIHandlerMixin:
         from headroom.proxy.route_advice import resolver_for
 
         _ccr_handler = getattr(self, "ccr_response_handler", None)
+        # Both uses are streaming turns, answered in continuation rounds: with
+        # no rounds allowed the handler cannot answer the tool.
         _chat_ccr_handler_enabled = bool(
-            _ccr_handler and getattr(_ccr_handler.config, "enabled", True)
+            _ccr_handler
+            and getattr(_ccr_handler.config, "enabled", True)
+            and getattr(_ccr_handler.config, "max_retrieval_rounds", 0) > 0
         )
         # Ask the resolver, not the advice: advice it ignores (a Copilot
         # upstream) leaves this request on the direct path.
@@ -5064,9 +5074,11 @@ class OpenAIHandlerMixin:
         if (
             stream
             and self.config.ccr_inject_tool
-            and not chat_stream_retrieval_eligible
+            and not (chat_stream_retrieval_eligible and _tool_choice_allows_retrieve(body))
             and not _bypass
         ):
+            # Also when this turn's tool_choice forbids the retrieval tool: a
+            # marker would be a cut the model cannot undo.
             optimized_messages = restore_unredeemable_markers(
                 optimized_messages,
                 original_client_messages,
@@ -7666,7 +7678,13 @@ class OpenAIHandlerMixin:
                 body_mutation_tracker.mark_mutated("responses_ccr_tool")
         if (
             (
-                (responses_retrieval_eligible and not _tool_choice_allows_retrieve(body))
+                (
+                    responses_retrieval_eligible
+                    and not (
+                        _tool_choice_allows_retrieve(body)
+                        and getattr(_ccr_handler_config, "max_retrieval_rounds", 0) > 0
+                    )
+                )
                 or (stream and (body.get("previous_response_id") or body.get("conversation")))
                 or not responses_tool_surface
             )
@@ -7675,8 +7693,9 @@ class OpenAIHandlerMixin:
             and not _bypass
         ):
             # The tool stays resident (byte-stable tools array) but this
-            # turn's tool_choice forbids calling it, or the turn cannot be
-            # continued: a marker would be a cut the model cannot undo.
+            # turn's tool_choice forbids calling it, no retrieval round is
+            # allowed, or the turn cannot be continued: a marker would be a
+            # cut the model cannot undo.
             body["input"] = restore_unredeemable_markers(
                 body["input"],
                 json.loads(original_body_bytes).get("input"),
