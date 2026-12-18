@@ -52,8 +52,9 @@ def restore_unredeemable_markers(
     """``sent`` with each item that gained a CCR marker put back as the client sent it.
 
     Call it only for a request that offers no retrieval tool. Returns ``sent``
-    itself when nothing changed. Items are matched by position; when another
-    transform changed the count, nothing is restored and a warning is logged.
+    itself when nothing changed. Items are matched by position, past a leading
+    system message the CCR instructions added; when another transform changed
+    the count, nothing is restored and a warning is logged.
     """
     if not isinstance(originals, list):
         return sent
@@ -62,7 +63,18 @@ def restore_unredeemable_markers(
     def carries_marker(item: Any) -> bool:
         return bool(probe.marker_hashes(json.dumps(item, ensure_ascii=False)))
 
-    if len(sent) != len(originals):
+    # The CCR system instructions can add a leading system message the client
+    # never sent. It carries no marker, and the items after it still line up.
+    head: list[Any] = []
+    items = sent
+    if (
+        len(sent) == len(originals) + 1
+        and isinstance(sent[0], dict)
+        and sent[0].get("role") in ("system", "developer")
+        and not carries_marker(sent[0])
+    ):
+        head, items = sent[:1], sent[1:]
+    if len(items) != len(originals):
         if any(map(carries_marker, sent)):
             logger.warning(
                 "[%s] CCR: %s offers no retrieval tool and its items no longer line up "
@@ -73,9 +85,9 @@ def restore_unredeemable_markers(
         return sent
     restored = [
         original if item != original and carries_marker(item) else item
-        for item, original in zip(sent, originals, strict=True)
+        for item, original in zip(items, originals, strict=True)
     ]
-    changed = sum(1 for a, b in zip(sent, restored, strict=True) if a is not b)
+    changed = sum(1 for a, b in zip(items, restored, strict=True) if a is not b)
     if not changed:
         return sent
     logger.info(
@@ -85,4 +97,4 @@ def restore_unredeemable_markers(
         endpoint,
         changed,
     )
-    return restored
+    return head + restored

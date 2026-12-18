@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from headroom.proxy.cost import CostTracker
 
 from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.ccr import CCR_TOOL_NAME
 from headroom.ccr.unredeemable import restore_unredeemable_markers, retrieval_tool_offered
 from headroom.copilot_auth import build_copilot_upstream_url
 from headroom.log_safety import safe_id
@@ -49,28 +50,48 @@ def _usage_int(value: Any, default: int = 0) -> int:
     return int(value)
 
 
+def _gemini_allowed_function_names(request_body: dict[str, Any]) -> set[str] | None:
+    """Names the model may call under the request's ``toolConfig``; ``None`` means any declared.
+
+    Gemini keeps declarations while ``functionCallingConfig`` turns calling
+    off (mode ``NONE``) or limits it to ``allowedFunctionNames``.
+    """
+    config = request_body.get("toolConfig") or request_body.get("tool_config")
+    if not isinstance(config, dict):
+        return None
+    calling = config.get("functionCallingConfig") or config.get("function_calling_config")
+    if not isinstance(calling, dict):
+        return None
+    if str(calling.get("mode", "")).upper() == "NONE":
+        return set()
+    allowed = calling.get("allowedFunctionNames") or calling.get("allowed_function_names")
+    return {str(name) for name in allowed} if isinstance(allowed, list) else None
+
+
 def _without_unredeemable_markers(
     optimized_messages: list[Any],
     messages: list[Any],
-    gemini_tools: Any,
+    request_body: dict[str, Any],
     *,
     tokenizer: Any,
     optimized_tokens: int,
     endpoint: str,
     request_id: str,
 ) -> tuple[list[Any], int]:
-    """Messages with marker-carrying items restored when no retrieval tool is declared.
+    """Messages with marker-carrying items restored when no retrieval tool is callable.
 
-    ``gemini_tools`` is the request's native ``tools`` array. Returns the
-    messages to forward and their token count.
+    ``request_body`` carries the request's native ``tools`` and ``toolConfig``.
+    Returns the messages to forward and their token count.
     """
+    allowed = _gemini_allowed_function_names(request_body)
     declarations = [
         declaration
-        for tool in gemini_tools or []
+        for tool in request_body.get("tools") or []
         if isinstance(tool, dict)
         for declaration in (
             tool.get("functionDeclarations") or tool.get("function_declarations") or []
         )
+        if allowed is None or (isinstance(declaration, dict) and declaration.get("name") in allowed)
     ]
     if retrieval_tool_offered(declarations):
         return optimized_messages, optimized_tokens
@@ -879,12 +900,17 @@ class GeminiHandlerMixin:
             ":streamGenerateContent"
         )
         # The non-streaming path adds headroom_retrieve below when it saved
-        # anything; a stream cannot answer it.
-        if is_streaming or not getattr(self.config, "ccr_inject_tool", True):
+        # anything; a stream cannot answer it, nor a model barred from calling it.
+        allowed_names = _gemini_allowed_function_names(body)
+        if (
+            is_streaming
+            or not getattr(self.config, "ccr_inject_tool", True)
+            or (allowed_names is not None and CCR_TOOL_NAME not in allowed_names)
+        ):
             optimized_messages, optimized_tokens = _without_unredeemable_markers(
                 optimized_messages,
                 messages,
-                body.get("tools"),
+                body,
                 tokenizer=tokenizer,
                 optimized_tokens=optimized_tokens,
                 endpoint="generateContent",
@@ -1521,7 +1547,7 @@ class GeminiHandlerMixin:
         optimized_messages, optimized_tokens = _without_unredeemable_markers(
             optimized_messages,
             messages,
-            request_payload.get("tools"),
+            request_payload,
             tokenizer=tokenizer,
             optimized_tokens=optimized_tokens,
             endpoint="streamGenerateContent (Cloud Code)",
