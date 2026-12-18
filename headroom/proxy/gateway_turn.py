@@ -662,6 +662,9 @@ class PendingTurn:
     # wants "openai" for a Responses turn while the tool-call shape and the
     # re-drive body want "openai_responses".
     wire_shape: str | None = None
+    # The exact steering block output shaping placed on this OpenAI chat body;
+    # a chat re-drive puts back exactly this. None: shaping placed none.
+    steering_block: str | None = None
 
     @property
     def tool_call_provider(self) -> str:
@@ -1380,7 +1383,7 @@ def shape_gateway_body(
     config: Any,
     input_tokens: int,
     transforms: list[str],
-) -> bool:
+) -> str | None:
     """Verbosity steering on the provider body (chat-handler parity, request-only).
 
     Same gates as both chat handlers: ``shaper_enabled_for(config)`` (the
@@ -1400,6 +1403,11 @@ def shape_gateway_body(
     session snapshot taken before this call (``record_returned``) never sees
     the steering block: the client resends its own system prompt every turn
     and the block is re-appended deterministically. Never raises.
+
+    Returns the steering block placed on an OpenAI chat body, which a chat
+    re-drive must put back exactly (see ``PendingTurn.steering_block``);
+    None when none was placed or the body is Anthropic's, whose ``system``
+    a re-drive sends unchanged.
     """
     try:
         from headroom.proxy.output_savings import (
@@ -1419,13 +1427,14 @@ def shape_gateway_body(
             steering_allowed_for,
         )
         from headroom.proxy.output_steering import openai_chat_steering_target_index
+        from headroom.proxy.output_verbosity_policy import steering_text
 
         settings = OutputShaperSettings.from_env(
             enabled=shaper_enabled_for(config),
             steering_enabled=steering_allowed_for(config),
         )
         if not settings.enabled:
-            return False
+            return None
         arm = assign_arm(conversation_key_from_body(provider_body), output_holdout_fraction())
         messages = provider_body.get("messages")
         turn_kind = classify_turn(messages if isinstance(messages, list) else []).value
@@ -1437,9 +1446,10 @@ def shape_gateway_body(
         )
         transforms.append(stratum_label(arm, stratum))
         if arm != "treatment":
-            return False
+            return None
         level, _src = resolve_verbosity_level(settings)
 
+        block = None
         if provider == "anthropic":
             if provider_body.get("system") is not None:
                 provider_body["system"] = copy.deepcopy(provider_body["system"])
@@ -1454,12 +1464,14 @@ def shape_gateway_body(
                     shallow[target_index] = copy.deepcopy(shallow[target_index])
                 provider_body["messages"] = shallow
             result = shape_openai_chat_request(provider_body, settings, level_override=level)
+            if result.changed:
+                block = steering_text(level)
         if result.changed:
             transforms.extend(result.labels or [])
-        return bool(result.changed)
+        return block
     except Exception:  # shaping is best-effort; never fail the turn
         logger.exception("gateway turn: output shaping failed; body left as built")
-        return False
+        return None
 
 
 def register_pending_turn(
@@ -1478,6 +1490,7 @@ def register_pending_turn(
     client: str | None,
     ccr_armed: bool = False,
     wire_shape: str | None = None,
+    steering_block: str | None = None,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise."""
     registry = getattr(proxy, "gateway_turns", None)
@@ -1501,6 +1514,7 @@ def register_pending_turn(
         client=client,
         ccr_armed=ccr_armed,
         wire_shape=wire_shape,
+        steering_block=steering_block,
     )
     registry.register(turn)
     return turn
@@ -1676,7 +1690,11 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
                     turn.turn_id,
                 )
     else:
-        redrive_body["messages"] = step.messages
+        # The hook's view predates output shaping: put back the steering block
+        # the provider already has cached, or this round busts the prefix.
+        from headroom.proxy.output_steering import with_openai_chat_steering
+
+        redrive_body["messages"] = with_openai_chat_steering(step.messages, turn.steering_block)
     if step.tools is not None:
         redrive_body["tools"] = step.tools
     return {
