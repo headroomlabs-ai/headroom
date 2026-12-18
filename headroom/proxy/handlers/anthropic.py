@@ -3215,8 +3215,11 @@ class AnthropicHandlerMixin:
                 injector.scan_for_markers(optimized_messages)
                 # Shape-only scanning also matches markers from other context
                 # tools; drop hashes this proxy never actually stored before
-                # they can drive tool injection (issue #2836).
-                ccr_present_hashes = injector.verify_ownership(history=ccr_history)
+                # they can drive tool injection (issue #2836). Off the event
+                # loop: a store miss indexes the whole request's history.
+                ccr_present_hashes = await asyncio.to_thread(
+                    injector.verify_ownership, history=ccr_history
+                )
                 if inject_system_instructions and injector.has_compressed_content:
                     optimized_messages = injector.inject_into_system_message(
                         optimized_messages, tools=tools
@@ -4764,8 +4767,11 @@ class AnthropicHandlerMixin:
                 # turns stream with ``headroom_retrieve`` withheld from the
                 # client and served by the proxy in a continuation round.
                 owned_marker, new_owned_marker = (
-                    self._outgoing_redeemable_markers(
-                        body, previous_forwarded_messages, ccr_history
+                    await asyncio.to_thread(
+                        self._outgoing_redeemable_markers,
+                        body,
+                        previous_forwarded_messages,
+                        ccr_history,
                     )
                     if retrieve_tool_is_offered
                     else (False, False)

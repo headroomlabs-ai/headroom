@@ -445,7 +445,7 @@ class CCRToolInjector:
             if history is None:
                 return False
             try:
-                return history.get(hash_key) is not None
+                return history.contains(hash_key)
             except Exception as e:  # noqa: BLE001 - history is a fallback, never a request failure
                 # Indexing hashes the request's text (MD5 is refused on FIPS
                 # builds); a failure reads as unavailable history, so the

@@ -4904,8 +4904,11 @@ class OpenAIHandlerMixin:
             injector.scan_for_markers(optimized_messages)
             # Shape-only scanning also matches markers from other context
             # tools; drop hashes this proxy never actually stored before
-            # they can drive tool injection (issue #2836).
-            injector.verify_ownership(history=HistoryIndex(original_client_messages))
+            # they can drive tool injection (issue #2836). Off the event loop:
+            # a store miss indexes the whole request's history.
+            await asyncio.to_thread(
+                injector.verify_ownership, history=HistoryIndex(original_client_messages)
+            )
             if (
                 self.config.ccr_inject_system_instructions
                 and (not stream or chat_stream_ccr_eligible)

@@ -977,8 +977,13 @@ class GeminiHandlerMixin:
             )
             from headroom.ccr.history_index import HistoryIndex
 
-            optimized_messages, injected_funcs, was_injected = injector.process_request(
-                optimized_messages, native_function_declarations, history=HistoryIndex(messages)
+            # Off the event loop: verifying a marker the store misses indexes
+            # the whole request's history.
+            optimized_messages, injected_funcs, was_injected = await asyncio.to_thread(
+                injector.process_request,
+                optimized_messages,
+                native_function_declarations,
+                history=HistoryIndex(messages),
             )
             if was_injected:
                 native_function_declarations = injected_funcs

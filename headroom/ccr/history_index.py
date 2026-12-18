@@ -107,7 +107,7 @@ def _no_constant(name: str) -> Any:
 
 
 class _OverBudget(Exception):
-    pass
+    """Nested arrays wrote more than their share; see :func:`_json_arrays`."""
 
 
 def _json_arrays(text: str) -> Iterator[str]:
@@ -121,9 +121,14 @@ def _json_arrays(text: str) -> Iterator[str]:
     document is searched too, as SmartCrusher recurses into it.
 
     Arrays come out one at a time, innermost first, always in the same order
-    (:class:`_ArrayRef` relies on it). An array holds its descendants' text,
-    so deep nesting multiplies the work: it stops once the arrays written
-    reach :data:`MAX_SERIALIZED_FACTOR` times ``text``'s length.
+    (:class:`_ArrayRef` relies on it). Only arrays and what they hold are
+    serialized: an object outside every array is walked, never written, so
+    metadata beside a row array costs nothing. An array holds its
+    descendants' text, so nesting repeats work; the text of arrays nested in
+    another array is capped at :data:`MAX_SERIALIZED_FACTOR` times ``text``'s
+    length. Past the cap an outermost array is given up, but its independent
+    siblings are still written (outermost arrays are disjoint, so together
+    they cost about ``text``'s length).
     """
     head = text.lstrip()[:1]
     if head not in ("[", "{") or len(text) > MAX_JSON_CHARS:
@@ -135,13 +140,8 @@ def _json_arrays(text: str) -> Iterator[str]:
     budget = [MAX_SERIALIZED_FACTOR * len(text)]
     nested: list[str] = []
 
-    def spend(out: str) -> str:
-        budget[0] -= len(out)
-        if budget[0] < 0:
-            raise _OverBudget
-        return out
-
-    def write(node: Any) -> Generator[str, None, str]:
+    def write(node: Any, depth: int) -> Generator[str, None, str]:
+        """Serialize ``node``, inside ``depth`` enclosing arrays (>= 1)."""
         if isinstance(node, _Number):
             return str(node)
         if isinstance(node, str):
@@ -158,19 +158,38 @@ def _json_arrays(text: str) -> Iterator[str]:
             members = []
             for key, value in node.items():
                 members.append(
-                    json.dumps(key, ensure_ascii=False) + ":" + (yield from write(value))
+                    json.dumps(key, ensure_ascii=False) + ":" + (yield from write(value, depth))
                 )
-            return spend("{" + ",".join(members) + "}")
+            return "{" + ",".join(members) + "}"
         items = []
         for item in node:
-            items.append((yield from write(item)))
-        out = spend("[" + ",".join(items) + "]")
+            items.append((yield from write(item, depth + 1)))
+        out = "[" + ",".join(items) + "]"
+        if depth > 0:  # repeats text an enclosing array writes again
+            budget[0] -= len(out)
+            if budget[0] < 0:
+                raise _OverBudget
         yield out
         return out
 
+    def discover(node: Any) -> Iterator[str]:
+        """Write each outermost array under ``node``; walk everything else."""
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                stack.extend(reversed(list(current.values())))
+            elif isinstance(current, list):
+                try:
+                    yield from write(current, 0)
+                except _OverBudget:
+                    continue  # this array's nesting is too deep; siblings stay
+            elif isinstance(current, str) and current.lstrip()[:1] in ("[", "{"):
+                nested.append(current)
+
     try:
-        yield from write(doc)
-    except (_OverBudget, RecursionError):
+        yield from discover(doc)
+    except RecursionError:
         return
     for inner in nested:
         yield from _json_arrays(inner)
@@ -205,9 +224,23 @@ class HistoryIndex:
         """True when there is a request to search."""
         return self._history is not None
 
+    def contains(self, hash_key: str) -> bool:
+        """True when the history answers ``hash_key``.
+
+        Membership only: a row-drop original is not re-serialized, so
+        ownership checks stay cheap however many row markers miss the store.
+        """
+        if self._history is None:
+            return False
+        return hash_key.lower() in self._entries()
+
     def get(self, hash_key: str) -> str | None:
         if self._history is None:
             return None
+        found = self._entries().get(hash_key.lower())
+        return found.resolve() if isinstance(found, _ArrayRef) else found
+
+    def _entries(self) -> dict[str, str | _ArrayRef]:
         if self._index is None:
             # Built in full before it is kept: a failure part-way must not
             # leave a partial index that later lookups trust.
@@ -239,5 +272,4 @@ class HistoryIndex:
                         digest = hashlib.sha256(array_data).hexdigest()
                         index.setdefault(digest[:_ROW_HASH_CHARS], _ArrayRef(candidate, ordinal))
             self._index = index
-        found = self._index.get(hash_key.lower())
-        return found.resolve() if isinstance(found, _ArrayRef) else found
+        return self._index

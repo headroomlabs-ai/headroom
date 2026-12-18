@@ -81,7 +81,8 @@ def _anthropic_reply(content: list[dict[str, Any]], stop_reason: str) -> dict[st
     }
 
 
-def test_proxy_serves_retrieval_from_history_after_the_store_is_emptied() -> None:
+def _anthropic_turns_with_an_emptied_store() -> tuple[Any, list[dict[str, Any]]]:
+    """Two turns through the proxy; the store is emptied after each send."""
     config = ProxyConfig(
         optimize=True,
         cache_enabled=False,
@@ -137,8 +138,14 @@ def test_proxy_serves_retrieval_from_history_after_the_store_is_emptied() -> Non
         turn2 = client.post(
             "/v1/messages", json={**base, "messages": _anthropic_history()}, headers=headers
         )
+    assert turn1.status_code == 200, turn1.text
+    return turn2, sent
 
-    assert turn1.status_code == 200 and turn2.status_code == 200, turn2.text
+
+def test_proxy_serves_retrieval_from_history_after_the_store_is_emptied() -> None:
+    turn2, sent = _anthropic_turns_with_an_emptied_store()
+
+    assert turn2.status_code == 200, turn2.text
     assert turn2.json()["content"][0]["text"] == "found it"
     tool_result = sent[2]["messages"][-1]["content"][0]
     assert tool_result["tool_use_id"] == "toolu_r"
@@ -320,7 +327,7 @@ def test_a_raising_history_index_reads_as_unavailable_history() -> None:
     from headroom.ccr.history_index import HistoryIndex
 
     class _BrokenIndex(HistoryIndex):
-        def get(self, hash_key: str) -> str | None:
+        def _entries(self) -> Any:
             raise RuntimeError("index failed")
 
     assert _ownership_with_failing_history(_BrokenIndex(["original tool output"])) == []
@@ -492,3 +499,91 @@ def test_history_lookup_runs_off_the_event_loop() -> None:
 
     asyncio.run(run())
     assert threads and threads[0] != threading.main_thread().name
+
+
+def _rows_marker(text: str) -> str:
+    from headroom.transforms.smart_crusher import SmartCrusher, SmartCrusherConfig
+
+    crusher = SmartCrusher(SmartCrusherConfig(lossless_min_savings_ratio=0.99))
+    compressed = str(getattr(crusher.crush(text, "", 1.0), "compressed", ""))
+    marker = re.search(r"<<ccr:([0-9a-f]{12}) \d+_rows_offloaded>>", compressed)
+    assert marker, compressed[-300:]
+    return marker.group(1)
+
+
+ROWS = [{"id": i, "status": "ok", "region": "us-west-2"} for i in range(60)]
+
+
+def test_a_row_marker_after_large_unrelated_metadata_resolves_from_history() -> None:
+    """Metadata objects beside a row array are walked, not serialized, so
+    they cannot spend the budget the rows need."""
+    from headroom.ccr.history_index import HistoryIndex
+
+    meta = {"a": {"b": {"c": {"d": {"e": {"note": "n" * 8000}}}}}}
+    text = json.dumps({"meta": meta, "rows": ROWS}, indent=2)
+    hash_key = _rows_marker(text)
+
+    original = HistoryIndex({"content": text}).get(hash_key)
+
+    assert original is not None and json.loads(original) == ROWS
+
+
+def test_an_independent_row_array_survives_a_sibling_past_the_budget() -> None:
+    """Deep nesting gives up its own array, not the rows next to it."""
+    from headroom.ccr.history_index import HistoryIndex
+
+    deep = json.loads("[" * 40 + json.dumps(["x" * 200] * 200) + "]" * 40)
+    text = json.dumps({"deep": deep, "rows": ROWS}, indent=2)
+    hash_key = _rows_marker(json.dumps({"rows": ROWS}, indent=2))
+
+    original = HistoryIndex({"content": text}).get(hash_key)
+
+    assert original is not None and json.loads(original) == ROWS
+
+
+def test_ownership_is_membership_and_does_not_rebuild_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from headroom.ccr import history_index
+    from headroom.ccr.history_index import HistoryIndex
+    from headroom.ccr.tool_injection import CCRToolInjector
+
+    text = json.dumps(ROWS, indent=2)
+    hash_key = _rows_marker(text)
+
+    def refuse(self: Any) -> str | None:
+        raise AssertionError("ownership must not rebuild the row array")
+
+    monkeypatch.setattr(history_index._ArrayRef, "resolve", refuse)
+    injector = CCRToolInjector(provider="anthropic", inject_tool=False)
+    injector.scan_for_markers(
+        [{"role": "user", "content": f"<<ccr:{hash_key} 45_rows_offloaded>>"}]
+    )
+
+    assert injector.verify_ownership(_NoStore(), history=HistoryIndex({"content": text})) == [
+        hash_key
+    ]
+
+
+def test_pre_forward_ownership_check_runs_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifying a marker the store misses indexes the request's history;
+    the proxy must not do that on the event loop serving other requests."""
+    import asyncio
+
+    from headroom.ccr import history_index
+
+    on_loop: list[bool] = []
+    real = history_index._strings
+
+    def spy(node: Any) -> Any:
+        on_loop.append(asyncio._get_running_loop() is not None)
+        return real(node)
+
+    monkeypatch.setattr(history_index, "_strings", spy)
+
+    turn2, _ = _anthropic_turns_with_an_emptied_store()
+
+    assert turn2.status_code == 200, turn2.text
+    assert on_loop and not any(on_loop), on_loop
