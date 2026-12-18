@@ -12191,22 +12191,22 @@ class OpenAIHandlerMixin:
             _replay = prefix_replay_enabled()
             if _replay:
                 _replay_tenant = memo_tenant(resolve_tenant_key(request)[0], request.headers)
-            if session_id and not _replay:
-                # Namespaced with a NUL separator so sidecar sessions can
-                # never collide with proxy-path session ids: NUL cannot
-                # appear in an HTTP header value, so no client-supplied
-                # x-headroom-session-id on the proxy path can spoof its way
-                # into a sidecar session's tracker or replay cache (the same
-                # trick SessionTrackerStore uses for its synthetic lineage
-                # keys). A plain "compress:" string prefix was spoofable.
-                _session_key = f"compress\x00{session_id}"
+            # Namespaced with a NUL separator so sidecar sessions can
+            # never collide with proxy-path session ids: NUL cannot
+            # appear in an HTTP header value, so no client-supplied
+            # x-headroom-session-id on the proxy path can spoof its way
+            # into a sidecar session's tracker or replay cache (the same
+            # trick SessionTrackerStore uses for its synthetic lineage
+            # keys). A plain "compress:" string prefix was spoofable.
+            _session_key = f"compress\x00{session_id}" if session_id else None
+            if _session_key is not None and not _replay:
                 _tracker_provider = provider_for_body(body, model_name)
                 comp_cache = self._get_compression_cache(_session_key)
                 session_tracker = self.session_tracker_store.get_or_create(
                     _session_key, _tracker_provider
                 )
 
-            await bind_file_session(self, _session_key if session_id else None)
+            await bind_file_session(self, _session_key)
             # A claimed turn prepares its executor-side work here (tokenizer,
             # hooks, scope binding) — CPU-bound parts run inside the closures
             # below with the rest of the turn.
