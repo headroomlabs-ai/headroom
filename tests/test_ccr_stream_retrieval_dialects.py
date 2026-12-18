@@ -1,0 +1,471 @@
+"""``headroom_retrieve`` on streamed OpenAI chat, Responses and Gemini turns.
+
+The proxy offers ``headroom_retrieve`` whenever content carries a marker. On a
+streamed turn the model's call to it must not reach the client, which never
+declared the tool: the stream withholds it, the proxy answers it from the
+compression store, and a continuation round streams into the same answer.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+fastapi = pytest.importorskip("fastapi")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from headroom.proxy.helpers import _reset_session_ccr_tracker_for_test  # noqa: E402
+from headroom.proxy.retrieval_stream import (  # noqa: E402
+    NOT_RUN_OUTPUT,
+    restore_unredeemable_markers,
+)
+from headroom.proxy.server import ProxyConfig, create_app  # noqa: E402
+
+# A tool output the proxy compressed on an earlier turn: the bytes the client
+# sent then, which a retrieval must hand back exactly.
+ORIGINAL = 'line 1 of the build log\nline 2: error E0425 "café" \\u00e9\n'
+
+
+@pytest.fixture
+def marker():
+    from headroom.cache.backends import InMemoryBackend
+    from headroom.cache.compression_store import get_compression_store, reset_compression_store
+
+    reset_compression_store()
+    _reset_session_ccr_tracker_for_test()
+    store = get_compression_store(backend=InMemoryBackend())
+    hash_key = store.store(ORIGINAL, "<<ccr:x>>", original_tokens=100, compressed_tokens=5)
+    try:
+        yield hash_key
+    finally:
+        reset_compression_store()
+        _reset_session_ccr_tracker_for_test()
+
+
+def _sse_response(raw: bytes) -> MagicMock:
+    response = MagicMock()
+    response.headers = httpx.Headers({"content-type": "text/event-stream"})
+    response.status_code = 200
+
+    async def aiter_bytes(raw: bytes = raw):
+        # Split mid-frame so the filter has to reassemble events.
+        yield raw[:37]
+        yield raw[37:]
+
+    response.aiter_bytes = aiter_bytes
+    response.aread = AsyncMock(return_value=b"")
+    response.aclose = AsyncMock()
+    return response
+
+
+def _data(payload: Any) -> bytes:
+    return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def _event(payload: dict[str, Any]) -> bytes:
+    return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+# --- OpenAI chat ------------------------------------------------------------
+
+
+def _chat_chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-test",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+
+
+def _chat_round(
+    text: str, calls: list[tuple[str, str, dict[str, Any]]], usage: dict[str, int]
+) -> bytes:
+    frames = [
+        _data(_chat_chunk({"role": "assistant", "content": ""})),
+        _data(_chat_chunk({"content": text})),
+    ]
+    for index, (call_id, name, args) in enumerate(calls):
+        arguments = json.dumps(args)
+        head = {"index": index, "id": call_id, "type": "function"}
+        frames.append(
+            _data(
+                _chat_chunk({"tool_calls": [{**head, "function": {"name": name, "arguments": ""}}]})
+            )
+        )
+        for piece in (arguments[:5], arguments[5:]):
+            frames.append(
+                _data(
+                    _chat_chunk(
+                        {"tool_calls": [{"index": index, "function": {"arguments": piece}}]}
+                    )
+                )
+            )
+    frames.append(_data(_chat_chunk({}, "tool_calls" if calls else "stop")))
+    frames.append(_data({**_chat_chunk({}), "choices": [], "usage": usage}))
+    frames.append(b"data: [DONE]\n\n")
+    return b"".join(frames)
+
+
+def _chat_body(marker: str) -> dict[str, Any]:
+    return {
+        "model": "gpt-test",
+        "stream": True,
+        "tools": [
+            {"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}
+        ],
+        "messages": [
+            {"role": "user", "content": "build it"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "t1",
+                        "type": "function",
+                        "function": {"name": "Bash", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": f"build log <<ccr:{marker}>>"},
+            {"role": "user", "content": "what was the error?"},
+        ],
+    }
+
+
+# --- OpenAI Responses -------------------------------------------------------
+
+
+def _responses_round(
+    text: str, calls: list[tuple[str, str, dict[str, Any]]], usage: dict[str, int]
+) -> bytes:
+    response = {"id": "resp_1", "object": "response", "status": "in_progress", "output": []}
+    frames = [_event({"type": "response.created", "response": response, "sequence_number": 0})]
+    message = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+    items: list[dict[str, Any]] = [message]
+    for call_id, name, args in calls:
+        items.append(
+            {
+                "type": "function_call",
+                "id": f"fc_{call_id}",
+                "call_id": call_id,
+                "name": name,
+                "arguments": json.dumps(args),
+            }
+        )
+    seq = 1
+    for index, item in enumerate(items):
+        added = (
+            {**item, "arguments": ""}
+            if item["type"] == "function_call"
+            else {**item, "content": []}
+        )
+        frames.append(
+            _event(
+                {
+                    "type": "response.output_item.added",
+                    "output_index": index,
+                    "item": added,
+                    "sequence_number": seq,
+                }
+            )
+        )
+        seq += 1
+        if item["type"] == "function_call":
+            frames.append(
+                _event(
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "output_index": index,
+                        "item_id": item["id"],
+                        "delta": item["arguments"],
+                        "sequence_number": seq,
+                    }
+                )
+            )
+        else:
+            frames.append(
+                _event(
+                    {
+                        "type": "response.output_text.delta",
+                        "output_index": index,
+                        "item_id": item["id"],
+                        "content_index": 0,
+                        "delta": text,
+                        "sequence_number": seq,
+                    }
+                )
+            )
+        seq += 1
+        frames.append(
+            _event(
+                {
+                    "type": "response.output_item.done",
+                    "output_index": index,
+                    "item": item,
+                    "sequence_number": seq,
+                }
+            )
+        )
+        seq += 1
+    done = {**response, "status": "completed", "output": items, "usage": usage}
+    frames.append(_event({"type": "response.completed", "response": done, "sequence_number": seq}))
+    return b"".join(frames)
+
+
+def _responses_body(marker: str) -> dict[str, Any]:
+    return {
+        "model": "gpt-test",
+        "stream": True,
+        "store": False,
+        "tools": [{"type": "function", "name": "Bash", "parameters": {"type": "object"}}],
+        "input": [
+            {"type": "message", "role": "user", "content": "build it"},
+            {"type": "function_call", "call_id": "t1", "name": "Bash", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "t1",
+                "output": f"build log <<ccr:{marker}>>",
+            },
+            {"type": "message", "role": "user", "content": "what was the error?"},
+        ],
+    }
+
+
+# --- Gemini -------------------------------------------------------------------
+
+
+def _gemini_round(
+    text: str, calls: list[tuple[str, str, dict[str, Any]]], usage: dict[str, int]
+) -> bytes:
+    frames = [
+        _data(
+            {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "index": 0}]}
+        )
+    ]
+    parts = [{"functionCall": {"name": name, "args": args}} for _, name, args in calls]
+    if parts:
+        parts[0]["thoughtSignature"] = "sig-1"
+    final = {"content": {"role": "model", "parts": parts}, "finishReason": "STOP", "index": 0}
+    frames.append(_data({"candidates": [final], "usageMetadata": usage}))
+    return b"".join(frames)
+
+
+def _gemini_body(marker: str) -> dict[str, Any]:
+    return {
+        "contents": [
+            {"role": "user", "parts": [{"text": f"build log <<ccr:{marker}>>"}]},
+            {"role": "model", "parts": [{"text": "ok"}]},
+            {"role": "user", "parts": [{"text": "what was the error?"}]},
+        ],
+    }
+
+
+# --- harness ----------------------------------------------------------------
+
+DIALECTS = {
+    "chat": (
+        "/v1/chat/completions",
+        {"authorization": "Bearer test-key"},
+        _chat_body,
+        _chat_round,
+        {"prompt_tokens": 100, "completion_tokens": 7, "total_tokens": 107},
+    ),
+    "responses": (
+        "/v1/responses",
+        {"authorization": "Bearer test-key"},
+        _responses_body,
+        _responses_round,
+        {"input_tokens": 100, "output_tokens": 7, "total_tokens": 107},
+    ),
+    "gemini": (
+        "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
+        {"x-goog-api-key": "test-key"},
+        _gemini_body,
+        _gemini_round,
+        {"promptTokenCount": 100, "candidatesTokenCount": 7, "totalTokenCount": 107},
+    ),
+}
+
+
+def _turns(
+    dialect: str, marker: str, rounds_per_turn: list[list[bytes]]
+) -> tuple[list[str], list[list[dict]]]:
+    """Play one request per entry; return each client stream and the upstream bodies."""
+    path, headers, make_body, _, _ = DIALECTS[dialect]
+    config = ProxyConfig(
+        optimize=False, cache_enabled=False, rate_limit_enabled=False, memory_enabled=False
+    )
+    streams: list[str] = []
+    sent: list[list[dict]] = []
+    with TestClient(create_app(config)) as client:
+        proxy = client.app.state.proxy
+        for rounds in rounds_per_turn:
+            upstream = MagicMock(spec=httpx.AsyncClient)
+            upstream.build_request = MagicMock(return_value=MagicMock())
+            upstream.send = AsyncMock(side_effect=[_sse_response(r) for r in rounds])
+            proxy.http_client = upstream
+            reply = client.post(
+                path, json=make_body(marker), headers={**headers, "x-headroom-session-id": "s1"}
+            )
+            assert reply.status_code == 200, reply.text
+            streams.append(reply.text)
+            sent.append(
+                [json.loads(c.kwargs["content"]) for c in upstream.build_request.call_args_list]
+            )
+    return streams, sent
+
+
+def _visible_text(dialect: str, stream: str) -> str:
+    out = []
+    for line in stream.splitlines():
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        payload = json.loads(line[len("data: ") :])
+        if dialect == "chat" and payload.get("choices"):
+            out.append(payload["choices"][0]["delta"].get("content") or "")
+        elif dialect == "responses" and payload.get("type") == "response.output_text.delta":
+            out.append(payload["delta"])
+        elif dialect == "gemini":
+            for cand in payload.get("candidates") or []:
+                out.extend(p.get("text", "") for p in cand["content"].get("parts", []))
+    return "".join(out)
+
+
+def _served(dialect: str, body: dict[str, Any]) -> dict[str, Any]:
+    """The proxy's answer to the retrieval, as the continuation carried it."""
+    if dialect == "chat":
+        result = next(m for m in body["messages"] if m.get("tool_call_id") == "call_ccr")
+        return json.loads(result["content"])
+    if dialect == "responses":
+        result = next(
+            i
+            for i in body["input"]
+            if i.get("call_id") == "call_ccr" and i["type"] == "function_call_output"
+        )
+        return json.loads(result["output"])
+    parts = body["contents"][-1]["parts"]
+    return parts[0]["functionResponse"]["response"]
+
+
+@pytest.mark.parametrize("dialect", sorted(DIALECTS))
+def test_retrieval_is_served_in_stream_and_never_reaches_the_client(
+    marker: str, dialect: str
+) -> None:
+    _, _, _, make_round, usage = DIALECTS[dialect]
+    streams, sent = _turns(
+        dialect,
+        marker,
+        [
+            [
+                make_round(
+                    "Checking. ", [("call_ccr", "headroom_retrieve", {"hash": marker})], usage
+                ),
+                make_round("Line 2: E0425.", [], usage),
+            ]
+        ],
+    )
+    stream, (first, continuation) = streams[0], sent[0]
+
+    assert "headroom_retrieve" in json.dumps(first.get("tools")), (
+        "the tool is offered on a streaming turn"
+    )
+    assert "headroom_retrieve" not in stream
+    assert _visible_text(dialect, stream) == "Checking. Line 2: E0425."
+    assert _served(dialect, continuation)["original_content"] == ORIGINAL
+    assert continuation.get("stream", True) is not False
+
+    if dialect == "chat":
+        finishes = [c for c in stream.split("\n\n") if '"finish_reason": "' in c]
+        assert len(finishes) == 1 and '"finish_reason": "stop"' in finishes[0]
+        assert stream.rstrip().endswith("data: [DONE]") and stream.count("[DONE]") == 1
+        assert '"prompt_tokens": 200' in stream and '"completion_tokens": 14' in stream
+    elif dialect == "responses":
+        assert stream.count("event: response.created") == 1
+        assert stream.count("event: response.completed") == 1
+        completed = json.loads(stream.split("event: response.completed\ndata: ")[1].split("\n")[0])
+        assert completed["response"]["usage"]["input_tokens"] == 200
+        assert [i["type"] for i in completed["response"]["output"]] == ["message", "message"]
+        indices = [
+            json.loads(line[6:])["output_index"]
+            for line in stream.splitlines()
+            if line.startswith("data: ") and '"output_index"' in line
+        ]
+        assert sorted(set(indices)) == [0, 1]
+    else:
+        assert stream.count('"finishReason"') == 1
+        assert '"promptTokenCount": 200' in stream
+        model_turn = continuation["contents"][-2]
+        assert model_turn["parts"][-1]["thoughtSignature"] == "sig-1", (
+            "the signed call goes back as sent"
+        )
+
+
+@pytest.mark.parametrize("dialect", sorted(DIALECTS))
+def test_tools_are_byte_identical_across_turns(marker: str, dialect: str) -> None:
+    _, _, _, make_round, usage = DIALECTS[dialect]
+    _, sent = _turns(dialect, marker, [[make_round("a", [], usage)], [make_round("b", [], usage)]])
+    first, second = (json.dumps(turn[0]["tools"]) for turn in sent)
+    assert "headroom_retrieve" in first
+    assert first == second
+
+
+@pytest.mark.parametrize("dialect", ["chat", "responses", "gemini"])
+def test_a_client_call_next_to_a_retrieval_is_answered_not_run(marker: str, dialect: str) -> None:
+    _, _, _, make_round, usage = DIALECTS[dialect]
+    calls = [
+        ("call_bash", "Bash", {"command": "ls"}),
+        ("call_ccr", "headroom_retrieve", {"hash": marker}),
+    ]
+    streams, sent = _turns(
+        dialect,
+        marker,
+        [
+            [
+                make_round("x", calls, usage),
+                make_round("y", [("call_bash2", "Bash", {"command": "make"})], usage),
+            ]
+        ],
+    )
+    stream, continuation = streams[0], sent[0][1]
+
+    assert "headroom_retrieve" not in stream
+    assert '"ls"' not in stream and "ls\\" not in stream, "the unrun client call stays hidden"
+    assert "make" in stream, "the model's later call reaches the client"
+    assert NOT_RUN_OUTPUT in json.dumps(continuation)
+    if dialect == "chat":
+        call_frames = [
+            json.loads(line[6:]) for line in stream.splitlines() if '"tool_calls": [{' in line
+        ]
+        assert {
+            tc["index"] for f in call_frames for tc in f["choices"][0]["delta"]["tool_calls"]
+        } == {0}
+
+
+def test_unanswerable_stream_sends_the_original_and_logs_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    original = [{"role": "user", "content": "hi"}, {"role": "tool", "content": "full output"}]
+    sent = [
+        original[0],
+        {"role": "tool", "content": "out [9 lines compressed. hash=0123456789abcdef01234567]"},
+    ]
+    with caplog.at_level(logging.INFO, logger="headroom.proxy.retrieval_stream"):
+        restored = restore_unredeemable_markers(
+            sent, original, endpoint="/v1/chat/completions", request_id="r1"
+        )
+    assert restored == original
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 1 and "/v1/chat/completions" in lines[0] and "full output" not in lines[0]

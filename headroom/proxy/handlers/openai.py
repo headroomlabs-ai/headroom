@@ -156,6 +156,7 @@ from headroom.proxy.project_context import (
     get_current_project,
     set_current_project,
 )
+from headroom.proxy.retrieval_stream import body_carries_ccr_marker, restore_unredeemable_markers
 from headroom.proxy.tenant_key import resolve_tenant_key, set_request_tenant_key
 from headroom.proxy.thinking_tokens import ThinkingTokens, extract_from_usage
 from headroom.proxy.token_counting import gemini_output_tokens
@@ -1607,22 +1608,43 @@ def _should_buffer_openai_responses_stream_ccr(
 
 
 def _should_inject_openai_chat_ccr_tool(
-    *, ccr_inject_tool: bool, stream: bool, buffered_eligible: bool = False
+    *, ccr_inject_tool: bool, stream: bool, stream_eligible: bool = False
 ) -> bool:
     """Return whether chat-completions can redeem an injected CCR tool.
 
-    A plain chat streaming turn forwards SSE events immediately and does not run
-    the response continuation loop, so injecting ``headroom_retrieve`` there
-    makes OpenAI-compatible clients attempt an unknown tool call. The
-    non-streaming path can intercept and resolve it; Responses streaming has a
-    separate buffered-CCR path and is unaffected by this predicate.
-
-    ``buffered_eligible`` is the third case: if this turn carries a marker it
-    will run the continuation loop before replying, so the tool is redeemable.
-    If it carries none, the model has no hash to call it with and the tool stays
-    resident only to keep the tools array byte-stable.
+    The non-streaming path intercepts a ``headroom_retrieve`` call and resolves
+    it. A streaming turn can only when ``stream_eligible``
+    (:func:`_can_serve_openai_chat_stream_retrieval`): the call is then withheld
+    from the client and answered in a continuation round. Elsewhere the client
+    would see a call to a tool it never declared.
     """
-    return bool(ccr_inject_tool and (buffered_eligible or not stream))
+    return bool(ccr_inject_tool and (stream_eligible or not stream))
+
+
+def _can_serve_openai_chat_stream_retrieval(
+    *,
+    body: dict[str, Any],
+    ccr_response_handler_enabled: bool,
+    ccr_inject_tool: bool,
+    routed_to_backend: bool,
+) -> bool:
+    """Return whether a streaming chat turn can answer ``headroom_retrieve`` itself.
+
+    Requiring a non-empty client ``tools`` array keeps the rule from #3810: a
+    request with no tools is not an agent harness and must not be handed a tools
+    array it never sent. A backend route streams through its own path, with no
+    continuation loop, and ``n > 1`` streams several answers a continuation
+    round cannot extend.
+    """
+    n = body.get("n")
+    return bool(
+        body.get("stream")
+        and ccr_response_handler_enabled
+        and ccr_inject_tool
+        and body.get("tools")
+        and not routed_to_backend
+        and not (isinstance(n, int) and n > 1)
+    )
 
 
 def _is_openai_chat_stream_ccr_eligible(
@@ -1636,28 +1658,23 @@ def _is_openai_chat_stream_ccr_eligible(
 ) -> bool:
     """Return whether a streaming chat turn may answer retrievals by buffering.
 
-    Unlike :func:`_should_buffer_openai_responses_stream_ccr` this cannot key on
-    ``headroom_retrieve`` already being in ``tools``: on this path that test is
-    what decides injection, so it would never pass.
+    Opt-in (``enabled``); by default such a turn keeps streaming and the
+    retrieval is answered in-stream. On top of
+    :func:`_can_serve_openai_chat_stream_retrieval`, buffering cannot serve:
 
-    Requiring a non-empty client ``tools`` array keeps the rule from #3810: a
-    request with no tools is not an agent harness and must not be handed a tools
-    array it never sent. The rest are turns buffering cannot serve:
-
-    - A backend route streams through its own path, with no continuation loop.
-    - ``n > 1`` and ``logprobs`` ask for output that resynthesis does not carry.
-    - OpenCode Zen rejects requests Headroom has reshaped (``stream:false`` plus
-      ``accept: application/json``) with ``403 FreeTierError`` (#3656).
+    - ``logprobs``, which resynthesis does not carry.
+    - OpenCode Zen, which rejects requests Headroom has reshaped
+      (``stream:false`` plus ``accept: application/json``) with
+      ``403 FreeTierError`` (#3656).
     """
-    n = body.get("n")
     return bool(
-        body.get("stream")
-        and enabled
-        and ccr_response_handler_enabled
-        and ccr_inject_tool
-        and body.get("tools")
-        and not routed_to_backend
-        and not (isinstance(n, int) and n > 1)
+        enabled
+        and _can_serve_openai_chat_stream_retrieval(
+            body=body,
+            ccr_response_handler_enabled=ccr_response_handler_enabled,
+            ccr_inject_tool=ccr_inject_tool,
+            routed_to_backend=routed_to_backend,
+        )
         and not body.get("logprobs")
         and not is_opencode_zen_base(upstream_base_url)
     )
@@ -1670,17 +1687,8 @@ def _chat_body_has_ccr_marker(body: dict[str, Any]) -> bool:
     injection (#2836). An expired hash can still draw a retrieval call once the
     tool is resident, and only the continuation loop can answer that call.
     """
-    from headroom.ccr.tool_injection import CCRToolInjector
-
     messages = body.get("messages")
-    if not isinstance(messages, list):
-        return False
-    probe = CCRToolInjector(provider="openai", inject_tool=False, inject_system_instructions=False)
-    try:
-        return bool(probe.scan_for_markers(messages))
-    except Exception:  # pragma: no cover - defensive
-        logger.debug("CCR: marker probe failed; keeping the buffered path", exc_info=True)
-        return True
+    return isinstance(messages, list) and body_carries_ccr_marker(messages)
 
 
 def _take_stream_options_for_buffered_chat(body: dict[str, Any]) -> bool:
@@ -4858,40 +4866,46 @@ class OpenAIHandlerMixin:
         from headroom.proxy.route_advice import resolver_for
 
         _ccr_handler = getattr(self, "ccr_response_handler", None)
+        _chat_ccr_handler_enabled = bool(
+            _ccr_handler and getattr(_ccr_handler.config, "enabled", True)
+        )
+        # Ask the resolver, not the advice: advice it ignores (a Copilot
+        # upstream) leaves this request on the direct path.
+        _chat_routed_to_backend = (
+            resolver_for(self).for_request(
+                request, native_providers=("openai",), upstream_url=upstream_base_url
+            )
+            is not None
+        )
+        chat_stream_retrieval_eligible = _can_serve_openai_chat_stream_retrieval(
+            body=body,
+            ccr_response_handler_enabled=_chat_ccr_handler_enabled,
+            ccr_inject_tool=self.config.ccr_inject_tool,
+            routed_to_backend=_chat_routed_to_backend,
+        )
         chat_stream_ccr_eligible = _is_openai_chat_stream_ccr_eligible(
             body=body,
             enabled=self.config.ccr_buffered_chat_streaming,
-            ccr_response_handler_enabled=bool(
-                _ccr_handler and getattr(_ccr_handler.config, "enabled", True)
-            ),
+            ccr_response_handler_enabled=_chat_ccr_handler_enabled,
             ccr_inject_tool=self.config.ccr_inject_tool,
-            # Ask the resolver, not the advice: advice it ignores (a Copilot
-            # upstream) leaves this request on the direct path.
-            routed_to_backend=resolver_for(self).for_request(
-                request, native_providers=("openai",), upstream_url=upstream_base_url
-            )
-            is not None,
+            routed_to_backend=_chat_routed_to_backend,
             upstream_base_url=upstream_base_url,
         )
         can_inject_ccr_tool = _should_inject_openai_chat_ccr_tool(
             ccr_inject_tool=self.config.ccr_inject_tool,
             stream=stream,
-            buffered_eligible=chat_stream_ccr_eligible,
+            stream_eligible=chat_stream_retrieval_eligible,
         )
+        ccr_tool_injected = False
         if (
             self.config.ccr_inject_tool or self.config.ccr_inject_system_instructions
         ) and not _bypass:
-            if self.config.ccr_inject_tool and stream and not chat_stream_ccr_eligible:
-                logger.info(
-                    f"[{request_id}] CCR: skipping retrieval-tool injection for "
-                    "OpenAI chat streaming; this path cannot intercept tool calls"
-                )
             injector = CCRToolInjector(
                 provider="openai",
                 inject_tool=False,  # routed through sticky helper below
                 inject_system_instructions=(
                     self.config.ccr_inject_system_instructions
-                    and (not stream or chat_stream_ccr_eligible)
+                    and (not stream or chat_stream_retrieval_eligible)
                 ),
             )
             injector.scan_for_markers(optimized_messages)
@@ -4901,7 +4915,7 @@ class OpenAIHandlerMixin:
             injector.verify_ownership()
             if (
                 self.config.ccr_inject_system_instructions
-                and (not stream or chat_stream_ccr_eligible)
+                and (not stream or chat_stream_retrieval_eligible)
                 and injector.has_compressed_content
             ):
                 optimized_messages = injector.inject_into_system_message(
@@ -4977,6 +4991,18 @@ class OpenAIHandlerMixin:
         optimized_messages = mirror_client_message_cache_control(
             optimized_messages, original_client_messages
         )
+        if (
+            stream
+            and self.config.ccr_inject_tool
+            and not chat_stream_retrieval_eligible
+            and not _bypass
+        ):
+            optimized_messages = restore_unredeemable_markers(
+                optimized_messages,
+                original_client_messages,
+                endpoint="/v1/chat/completions",
+                request_id=request_id,
+            )
 
         from headroom.proxy.helpers import enforce_cache_breakpoint_budget
 
@@ -5936,6 +5962,10 @@ class OpenAIHandlerMixin:
                     outcome_provider=openai_chat_outcome_provider,
                     conversation_key=chat_conversation_key,
                     conversation_tokens_saved=chat_conversation_saved,
+                    # The proxy's own headroom_retrieve is withheld from the
+                    # client and answered in a continuation round. A turn
+                    # with no marker has nothing to retrieve and streams as is.
+                    serve_ccr_retrieval=ccr_tool_injected and _chat_body_has_ccr_marker(body),
                 )
 
             async def _direct_chat_turn() -> Response:
@@ -7509,23 +7539,75 @@ class OpenAIHandlerMixin:
             except Exception:
                 pass
 
-        # CCR: a stream:true request whose tool list carries headroom_retrieve
-        # can't be intercepted mid-SSE-stream without full event-level
-        # splicing (#1877 proposals B/C, out of scope here). Instead, force
-        # a buffered stream:false upstream call so retrieval can be resolved
-        # server-side, then reconstruct a minimal SSE stream for the client.
-        # Mirrors AnthropicHandler's buffered_stream_ccr decision.
         _ccr_response_handler = getattr(self, "ccr_response_handler", None)
         _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
         _ccr_response_handler_enabled = bool(
             _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
         )
+        # CCR: offer headroom_retrieve, kept resident for the session so the
+        # tools array is byte-stable. A streaming call to it is withheld from
+        # the client and answered in a continuation round, which resends the
+        # whole input: a turn that names a stored response
+        # (previous_response_id / conversation) cannot be continued that way,
+        # so a streaming one goes out without markers instead.
+        client_response_tools = body.get("tools")
+        responses_retrieval_eligible = bool(
+            getattr(self.config, "ccr_inject_tool", True)
+            and _ccr_response_handler_enabled
+            and codex_project_features_allowed
+            and client_response_tools
+            and isinstance(body.get("input"), list)
+            and not body.get("previous_response_id")
+            and not body.get("conversation")
+            and not _bypass
+        )
+        responses_ccr_tool_injected = False
+        if responses_retrieval_eligible:
+            from headroom.proxy.helpers import (
+                apply_session_sticky_ccr_tool,
+                history_references_ccr_tool,
+            )
+
+            _resp_tools, responses_ccr_tool_injected = apply_session_sticky_ccr_tool(
+                provider="openai_responses",
+                session_id=_responses_session_id,
+                request_id=request_id,
+                existing_tools=client_response_tools,
+                has_compressed_content_this_turn=body_carries_ccr_marker(body.get("input")),
+                history_has_ccr_reference=history_references_ccr_tool(body.get("input")),
+                allow_eager=bool(getattr(self.config, "optimize", False)),
+            )
+            if responses_ccr_tool_injected:
+                body["tools"] = _resp_tools
+                body_mutation_tracker.mark_mutated("responses_ccr_tool")
+        elif (
+            stream
+            and getattr(self.config, "ccr_inject_tool", True)
+            and (body.get("previous_response_id") or body.get("conversation"))
+            and isinstance(body.get("input"), list)
+            and not _bypass
+        ):
+            body["input"] = restore_unredeemable_markers(
+                body["input"],
+                json.loads(original_body_bytes).get("input"),
+                endpoint="/v1/responses",
+                request_id=request_id,
+            )
+        serve_responses_retrieval_in_stream = (
+            stream and responses_ccr_tool_injected and body_carries_ccr_marker(body.get("input"))
+        )
+
+        # A client that declares headroom_retrieve itself (not one this proxy
+        # injected) gets the older treatment: a buffered stream:false upstream
+        # call so retrieval can be resolved server-side, then a minimal SSE
+        # stream reconstructed for the client. Mirrors AnthropicHandler's
+        # buffered_stream_ccr decision.
         buffered_stream_ccr = _should_buffer_openai_responses_stream_ccr(
             stream=stream,
             ccr_response_handler_enabled=(
                 _ccr_response_handler_enabled and codex_project_features_allowed
             ),
-            tools=body.get("tools"),
+            tools=client_response_tools,
             is_chatgpt_auth=is_chatgpt_auth,
             upstream_base_url=upstream_base_url,
         )
@@ -7601,6 +7683,7 @@ class OpenAIHandlerMixin:
                     conversation_tokens_saved=tokens_saved,
                     savings_measure=savings_measure,
                     output_arm_key=_output_arm_key,
+                    serve_ccr_retrieval=serve_responses_retrieval_in_stream,
                 )
             else:
 

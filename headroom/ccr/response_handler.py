@@ -30,8 +30,9 @@ from .tool_calls import (
     has_ccr_tool_calls,
     is_ccr_tool_call,
     parse_ccr_tool_calls,
+    tool_call_id_for_provider,
 )
-from .tool_injection import CCR_TOOL_NAME
+from .tool_injection import CCR_TOOL_NAME, parse_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -141,14 +142,41 @@ class CCRResponseHandler:
         A call without a parsable hash gets no result, so the caller can tell
         the round cannot be replayed.
         """
-        ccr_calls, _ = self._parse_ccr_tool_calls({"content": tool_calls}, "anthropic")
+        message = self.serve_retrieval_calls(tool_calls, "anthropic")
+        return list(message.get("content", [])) if message else []
+
+    def serve_retrieval_calls(
+        self, tool_calls: list[dict[str, Any]], provider: str
+    ) -> dict[str, Any] | None:
+        """Run provider-native ``headroom_retrieve`` calls withheld from a stream.
+
+        Returns the provider's tool-result message (the same shape the
+        non-streaming continuation sends), or None when any call has no
+        parsable hash: a round with an unanswered call cannot be replayed.
+        """
+        ccr_calls = []
+        for call in tool_calls:
+            hash_key = parse_tool_call(call, provider)
+            if hash_key is None:
+                return None
+            tool_name = None
+            if provider == "google":
+                function_call = call.get("functionCall") or {}
+                if function_call.get("id"):
+                    tool_name = str(function_call.get("name", CCR_TOOL_NAME))
+            ccr_calls.append(
+                CCRToolCall(
+                    tool_call_id=tool_call_id_for_provider(call, provider),
+                    hash_key=hash_key,
+                    tool_name=tool_name,
+                )
+            )
         if not ccr_calls:
-            return []
+            return None
         with self._retrieval_count_lock:
             self._retrieval_count += len(ccr_calls)
         results = [self._execute_retrieval(call) for call in ccr_calls]
-        message = self._create_tool_result_message(results, "anthropic")
-        return list(message.get("content", []))
+        return self._create_tool_result_message(results, provider)
 
     def has_ccr_tool_calls(
         self,

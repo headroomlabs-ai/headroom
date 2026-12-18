@@ -50,6 +50,7 @@ from headroom.proxy.memory_tool_stream import (
     MemoryToolStreamOverflowError,
     format_receipt,
 )
+from headroom.proxy.retrieval_stream import RetrievalStreamFilter, retrieval_filter_for
 from headroom.proxy.stream_output_tokens import estimate_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
 from headroom.utils import format_exception_message
@@ -780,6 +781,108 @@ class StreamingMixin:
 
     _MEMORY_CONTINUATION_MAX_ROUNDS = 4
 
+    async def _continue_retrieval_stream(
+        self,
+        retrieval_filter: RetrievalStreamFilter,
+        *,
+        url: str,
+        outbound_headers: dict[str, str],
+        outbound_bytes: bytes,
+        provider: str,
+        stream_state: dict[str, Any],
+        request_id: str,
+    ) -> AsyncIterator[bytes]:
+        """Serve withheld ``headroom_retrieve`` calls and stream continuation rounds.
+
+        ``retrieval_filter`` has forwarded one chat, Responses or Gemini round
+        to the client minus the retrieval calls, anything after a client tool
+        call, and the closing frames. While a round ends on retrievals, answer
+        them from the CCR store, send the round and the answers upstream as the
+        next streaming request, and forward that round into the same client
+        answer. Then close with the last round's closing frames, carrying the
+        usage of every round.
+        """
+        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
+        from headroom.proxy.retrieval_stream import add_counts
+
+        try:
+            body = json.loads(outbound_bytes)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = None
+        headers = {k: v for k, v in outbound_headers.items() if k.lower() != "content-length"}
+        ccr_handler = getattr(self, "ccr_response_handler", None)
+        prior_usage: dict[str, Any] = {}
+        rounds = 0
+        while True:
+            calls = retrieval_filter.retrieval_calls()
+            results = (
+                ccr_handler.serve_retrieval_calls(calls, retrieval_filter.provider)
+                if calls and retrieval_filter.completed and ccr_handler is not None
+                else None
+            )
+            next_body = (
+                retrieval_filter.continuation_body(body, results)
+                if results is not None and isinstance(body, dict)
+                else None
+            )
+            if next_body is None or rounds >= self._MEMORY_CONTINUATION_MAX_ROUNDS:
+                if calls:
+                    logger.warning(
+                        f"[{request_id}] CCR: ending the stream with {len(calls)} "
+                        f"headroom_retrieve call(s) unanswered after {rounds} round(s)"
+                    )
+                for frame in retrieval_filter.closing_frames(prior_usage=prior_usage):
+                    yield frame
+                return
+            logger.info(
+                f"[{request_id}] CCR: Served {len(calls)} headroom_retrieve call(s) "
+                f"withheld from the {stream_state['sse_dialect']} stream"
+            )
+            for frame in retrieval_filter.release_held(drop_client_calls=True):
+                yield frame
+            if retrieval_filter.usage:
+                prior_usage = add_counts(prior_usage, retrieval_filter.usage)
+            body = next_body
+            assert self.http_client is not None
+            client = self._select_streaming_client(url)
+            continuation = await client.send(
+                client.build_request("POST", url, content=json.dumps(body), headers=headers),
+                stream=True,
+            )
+            rounds += 1
+            retrieval_filter = retrieval_filter.next_round()
+            round_bytes = bytearray()
+            async with contextlib.aclosing(continuation) as upstream:
+                if upstream.status_code >= 400:
+                    await upstream.aread()
+                    logger.warning(
+                        f"[{request_id}] CCR: continuation round {rounds} failed "
+                        f"with upstream status {upstream.status_code}"
+                    )
+                    yield retrieval_filter.error_frame(
+                        f"Upstream continuation failed with status {upstream.status_code}"
+                    )
+                    return
+                async for chunk in upstream.aiter_bytes():
+                    if len(round_bytes) <= MAX_SSE_BUFFER_SIZE:
+                        round_bytes.extend(chunk)
+                    for frame in retrieval_filter.feed(chunk):
+                        yield frame
+            # The round's usage, read the way the first round's was.
+            round_state: dict[str, Any] = {
+                "sse_buffer": round_bytes,
+                "sse_dialect": stream_state["sse_dialect"],
+                "gemini_candidate_count": 1,
+            }
+            for key, value in (
+                self._parse_sse_usage_from_buffer(round_state, provider) or {}
+            ).items():
+                stream_state[key] = (stream_state.get(key) or 0) + value
+            if round_state.get("response_id"):
+                # The client's response.completed names this round's id.
+                stream_state["response_id"] = round_state["response_id"]
+            logger.info(f"[{request_id}] CCR: continuation round {rounds} streamed")
+
     def _record_ccr_feedback_from_response(
         self, response: dict, provider: str, request_id: str
     ) -> None:
@@ -1476,8 +1579,9 @@ class StreamingMixin:
             and provider == "anthropic"
             and bool(server_memory_tool_names)
         )
-        # Withholding headroom_retrieve needs the Anthropic SSE shape the
-        # filter and the continuation round are written for.
+        # Anthropic withholds headroom_retrieve through the memory filter;
+        # chat, Responses and Gemini streams through a RetrievalStreamFilter.
+        serve_retrieval_other_dialect = serve_ccr_retrieval and provider in ("openai", "gemini")
         serve_ccr_retrieval = serve_ccr_retrieval and provider == "anthropic"
 
         # Open connection before generator to capture upstream response headers
@@ -1836,13 +1940,18 @@ class StreamingMixin:
             )
             # A withheld retrieval needs the round rebuilt for its continuation.
             retrieval_tracking = serve_ccr_retrieval
+            retrieval_filter: RetrievalStreamFilter | None = (
+                retrieval_filter_for(stream_state["sse_dialect"])
+                if serve_retrieval_other_dialect
+                else None
+            )
 
             def _client_frame(frame: bytes) -> bytes:
                 """``_guard_client_bytes``, noting when the terminal event goes out."""
                 nonlocal client_got_terminal
                 guarded = _guard_client_bytes(frame)
                 if guarded and not client_got_terminal:
-                    if memory_filter is None:
+                    if memory_filter is None and retrieval_filter is None:
                         # Unfiltered, the client gets each whole chunk once it
                         # is parsed, so every event the parser has seen.
                         client_got_terminal = stream_state["stream_terminal"]
@@ -1955,9 +2064,12 @@ class StreamingMixin:
                         # Yielded only after the chunk is parsed: a client may
                         # hang up on the terminal event (Codex does), closing
                         # this generator at the yield.
-                        client_frames = (
-                            [chunk] if memory_filter is None else memory_filter.feed(chunk)
-                        )
+                        if memory_filter is not None:
+                            client_frames = memory_filter.feed(chunk)
+                        elif retrieval_filter is not None:
+                            client_frames = retrieval_filter.feed(chunk)
+                        else:
+                            client_frames = [chunk]
                         for frame in client_frames:
                             guarded_frame = _client_frame(frame)
                             if guarded_frame:
@@ -2039,6 +2151,21 @@ class StreamingMixin:
                         if guarded_frame:
                             yield guarded_frame
 
+                if retrieval_filter is not None:
+                    async for frame in self._continue_retrieval_stream(
+                        retrieval_filter,
+                        url=url,
+                        outbound_headers=outbound_headers,
+                        outbound_bytes=outbound_bytes,
+                        provider=provider,
+                        stream_state=stream_state,
+                        request_id=request_id,
+                    ):
+                        guarded_frame = _client_frame(frame)
+                        if guarded_frame:
+                            yield guarded_frame
+                    retrieval_filter = None
+
                 # A stream that ended before its first complete event may
                 # leave held-back bytes in the context guard; release them,
                 # after the memory filter's held tail so the final
@@ -2114,6 +2241,10 @@ class StreamingMixin:
             except MemoryToolStreamOverflowError as e:
                 # The filter dropped what it withheld; end the stream rather
                 # than forward it.
+                if retrieval_filter is not None:
+                    logger.error(f"[{request_id}] CCR: {e}; ending the stream")
+                    yield retrieval_filter.error_frame("Internal error")
+                    return
                 logger.error(f"[{request_id}] Memory: {e}; ending the stream")
                 error_event = public_errors.anthropic_error_body(
                     public_errors.INTERNAL_ERROR, request_id=request_id
