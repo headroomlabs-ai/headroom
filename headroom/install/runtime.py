@@ -831,10 +831,20 @@ def _preserved_env_to_pass(
     }
 
 
-def start_persistent_docker(manifest: DeploymentManifest) -> None:
+def capture_persistent_docker_env(manifest: DeploymentManifest) -> dict[str, str]:
+    """Snapshot the current container's env before the container is removed."""
+
+    return _existing_container_env(manifest)
+
+
+def start_persistent_docker(
+    manifest: DeploymentManifest, *, existing_env: Mapping[str, str] | None = None
+) -> None:
     """Start a persistent Docker container with restart policy."""
 
-    preserved = _preserved_env_to_pass(manifest, _existing_container_env(manifest))
+    if existing_env is None:
+        existing_env = _existing_container_env(manifest)
+    preserved = _preserved_env_to_pass(manifest, existing_env)
     command = build_runtime_command(manifest, preserved_env=preserved)
     passed_names = {
         command[index + 1]

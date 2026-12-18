@@ -168,7 +168,7 @@ def test_install_apply_starts_service_supervisor(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda deployment: calls.append("start_docker"),
+        lambda deployment, **kwargs: calls.append("start_docker"),
     )
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -206,7 +206,7 @@ def test_install_apply_announces_windows_service_fallback(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.build_manifest", lambda **_: Manifest())
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "stopped")
@@ -255,8 +255,8 @@ def test_install_apply_forwards_no_http2_to_build_manifest(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
-    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
+    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.start_detached_agent", lambda profile: None)
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -293,8 +293,8 @@ def _patch_apply_pipeline(monkeypatch, captured: dict[str, object]):
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
-    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
+    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.start_detached_agent", lambda profile: None)
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -418,8 +418,8 @@ def _apply_capturing_build_manifest(monkeypatch) -> dict[str, object]:
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
-    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
+    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.start_detached_agent", lambda profile: None)
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -678,6 +678,10 @@ def test_install_restart_pull_pulls_before_recreating(monkeypatch) -> None:
     )
     monkeypatch.setattr("headroom.cli.install.save_manifest", lambda manifest: calls.append("save"))
     monkeypatch.setattr(
+        "headroom.cli.install.capture_persistent_docker_env",
+        lambda manifest: {},
+    )
+    monkeypatch.setattr(
         "headroom.cli.install.pull_persistent_docker_image",
         lambda manifest: calls.append("pull"),
     )
@@ -694,7 +698,7 @@ def test_install_restart_pull_pulls_before_recreating(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda manifest: calls.append("start_persistent_docker"),
+        lambda manifest, **kwargs: calls.append("start_persistent_docker"),
     )
     monkeypatch.setattr(
         "headroom.cli.install.probe_ready", lambda url: calls.append("probe") or False
@@ -725,6 +729,41 @@ def test_install_restart_pull_rejects_non_docker_deployment(monkeypatch) -> None
     result = runner.invoke(main, ["install", "restart", "--pull"])
     assert result.exit_code != 0
     assert "--pull" in result.output
+
+
+def test_install_restart_preserves_env_across_stop_and_recreate(monkeypatch, tmp_path) -> None:
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    manifest = docker_manifest()
+    fake.containers["headroom-default"] = {
+        "env": {
+            "HEADROOM_PROXY_TOKEN": "secret-token",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "HEADROOM_WORKSPACE_DIR": "/tmp/headroom-home",
+            "HEADROOM_BACKEND": "stale",
+        },
+        "running": True,
+    }
+    monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(
+        "headroom.cli.install._deactivate_deployment_mutations", lambda m, **k: None
+    )
+    monkeypatch.setattr("headroom.cli.install._activate_deployment_mutations", lambda m: None)
+
+    result = CliRunner().invoke(main, ["install", "restart", "--pull"])
+
+    assert result.exit_code == 0, result.output
+    env = fake.containers["headroom-default"]["env"]
+    assert env["HEADROOM_PROXY_TOKEN"] == "secret-token"
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert env["HEADROOM_BACKEND"] == "anthropic"
+    assert env["HEADROOM_WORKSPACE_DIR"] == "/tmp/headroom-home/.headroom"
+    run_calls = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert run_calls
+    assert "secret-token" not in " ".join(run_calls[-1])
+    assert "sk-ant-secret" not in " ".join(run_calls[-1])
 
 
 def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
@@ -1176,8 +1215,8 @@ def test_install_apply_accepts_opencode_target(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
-    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
+    monkeypatch.setattr("headroom.cli.install.start_supervisor", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.start_detached_agent", lambda profile: None)
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -1539,7 +1578,7 @@ def test_install_apply_uses_docker_runtime_for_persistent_docker(monkeypatch) ->
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda deployment: "stopped")
 
@@ -1552,7 +1591,7 @@ def test_install_apply_uses_docker_runtime_for_persistent_docker(monkeypatch) ->
     monkeypatch.setattr("headroom.cli.install.acquire_runtime_start_lock", fake_lock)
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda deployment: calls.append("start_docker"),
+        lambda deployment, **kwargs: calls.append("start_docker"),
     )
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -1609,7 +1648,7 @@ def test_deploy_prefers_docker_when_available(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda deployment: "stopped")
 
@@ -1622,7 +1661,7 @@ def test_deploy_prefers_docker_when_available(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.acquire_runtime_start_lock", fake_lock)
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda deployment: calls.append("start_docker"),
+        lambda deployment, **kwargs: calls.append("start_docker"),
     )
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
@@ -1673,7 +1712,7 @@ def test_deploy_prefers_gpu_docker_when_available(monkeypatch) -> None:
     monkeypatch.setattr("headroom.cli.install.load_manifest", lambda profile: None)
     monkeypatch.setattr("headroom.cli.install.apply_mutations", lambda deployment: [])
     monkeypatch.setattr("headroom.cli.install.install_supervisor", lambda deployment, **kwargs: [])
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda deployment: "stopped")
 
@@ -1684,7 +1723,9 @@ def test_deploy_prefers_gpu_docker_when_available(monkeypatch) -> None:
         yield True
 
     monkeypatch.setattr("headroom.cli.install.acquire_runtime_start_lock", fake_lock)
-    monkeypatch.setattr("headroom.cli.install.start_persistent_docker", lambda deployment: None)
+    monkeypatch.setattr(
+        "headroom.cli.install.start_persistent_docker", lambda deployment, **kwargs: None
+    )
     monkeypatch.setattr(
         "headroom.cli.install.wait_ready", lambda deployment, timeout_seconds=45, **kwargs: True
     )
@@ -1726,7 +1767,7 @@ def test_deploy_falls_back_to_detached_python_without_supervisor(monkeypatch) ->
         "headroom.cli.install.install_supervisor",
         lambda deployment, **kwargs: calls.append(f"supervisor:{deployment.supervisor_kind}") or [],
     )
-    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment: None)
+    monkeypatch.setattr("headroom.cli.install.save_manifest", lambda deployment, **kwargs: None)
     monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
     monkeypatch.setattr("headroom.cli.install.runtime_status", lambda deployment: "stopped")
 
@@ -1869,7 +1910,7 @@ def test_install_agent_ensure_no_spawn_when_lock_not_acquired(monkeypatch) -> No
     )
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda manifest: calls.append("start_docker"),
+        lambda manifest, **kwargs: calls.append("start_docker"),
     )
 
     result = runner.invoke(main, ["install", "agent", "ensure"])
@@ -1926,7 +1967,7 @@ def test_install_agent_ensure_stops_wedged_runtime_before_restart(monkeypatch) -
     )
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda manifest: calls.append("start_docker"),
+        lambda manifest, **kwargs: calls.append("start_docker"),
     )
 
     import contextlib
@@ -1982,7 +2023,7 @@ def test_install_agent_ensure_starts_when_stopped_and_lock_acquired(monkeypatch)
     )
     monkeypatch.setattr(
         "headroom.cli.install.start_persistent_docker",
-        lambda manifest: calls.append("start_docker"),
+        lambda manifest, **kwargs: calls.append("start_docker"),
     )
 
     import contextlib

@@ -120,6 +120,28 @@ class TestVersionDrift:
         result = check_version_drift(LIVEZ_OK, "0.27.0", docker_profile="work")
         assert "headroom install restart --pull --profile work" in (result.hint or "")
 
+    def test_proxy_down_skips(self):
+        assert check_version_drift(None, "0.26.0").status == SKIP
+
+    def test_unknown_version_warns(self):
+        assert check_version_drift({"version": "unknown"}, "0.26.0").status == WARN
+        assert check_version_drift(LIVEZ_OK, "unknown").status == WARN
+
+    @pytest.mark.parametrize(
+        ("running", "installed"),
+        [
+            ("source-build+g6266a1d774b5", "0.26.0"),
+            ("source-build+sha.abcdef123456", "0.26.0"),
+            ("6266a1d", "0.26.0"),
+            ("0.26.0+gabcdef0", "0.26.0"),
+            ("0.26.0", "source-build+sha.abcdef123456"),
+        ],
+    )
+    def test_non_release_version_labels_skip_drift_comparison(self, running, installed):
+        result = check_version_drift({"version": running}, installed)
+        assert result.status == SKIP
+        assert "drift" not in result.summary
+
 
 def test_docker_managed_profile_prefers_running_named_over_stopped_default(monkeypatch):
     from types import SimpleNamespace
@@ -149,28 +171,6 @@ def test_docker_managed_profile_none_when_no_container_running(monkeypatch):
     )
     monkeypatch.setattr(doctor_mod, "runtime_status", lambda m: "stopped")
     assert doctor_mod._docker_managed_profile([manifest], 8787) is None
-
-    def test_proxy_down_skips(self):
-        assert check_version_drift(None, "0.26.0").status == SKIP
-
-    def test_unknown_version_warns(self):
-        assert check_version_drift({"version": "unknown"}, "0.26.0").status == WARN
-        assert check_version_drift(LIVEZ_OK, "unknown").status == WARN
-
-    @pytest.mark.parametrize(
-        ("running", "installed"),
-        [
-            ("source-build+g6266a1d774b5", "0.26.0"),
-            ("source-build+sha.abcdef123456", "0.26.0"),
-            ("6266a1d", "0.26.0"),
-            ("0.26.0+gabcdef0", "0.26.0"),
-            ("0.26.0", "source-build+sha.abcdef123456"),
-        ],
-    )
-    def test_non_release_version_labels_skip_drift_comparison(self, running, installed):
-        result = check_version_drift({"version": running}, installed)
-        assert result.status == SKIP
-        assert "drift" not in result.summary
 
 
 class TestClaudeRouting:

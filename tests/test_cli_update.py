@@ -263,9 +263,10 @@ def _stub_docker_deployment(monkeypatch, calls, *, status="running"):
     monkeypatch.setattr(up.shutil, "which", lambda name: "docker")
     monkeypatch.setattr(up, "pull_persistent_docker_image", lambda m: calls.append("pull"))
     monkeypatch.setattr(up, "runtime_status", lambda m: status)
+    monkeypatch.setattr(up, "capture_persistent_docker_env", lambda m: {})
     _forbid_settings_rewrites(monkeypatch, install_cli)
     monkeypatch.setattr(install_cli, "_stop_deployment", lambda m: calls.append("stop"))
-    monkeypatch.setattr(install_cli, "_start_deployment", lambda m: calls.append("start"))
+    monkeypatch.setattr(install_cli, "_start_deployment", lambda m, **k: calls.append("start"))
 
 
 def _forbid_settings_rewrites(monkeypatch, install_cli):
@@ -376,6 +377,98 @@ def test_update_windows_handoff_defers_docker_refresh_to_child(monkeypatch):
     assert "pulled and recreated after the upgrade succeeds" in res.output
 
 
+def test_update_preserves_existing_container_env_across_recreate(monkeypatch, tmp_path):
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+    manifest = docker_manifest()
+    fake.containers["headroom-default"] = {
+        "env": {
+            "HEADROOM_PROXY_TOKEN": "secret-token",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "HEADROOM_WORKSPACE_DIR": "/tmp/headroom-home",
+            "HEADROOM_BACKEND": "stale",
+        },
+        "running": True,
+    }
+    monkeypatch.setattr(up, "list_manifests", lambda: [manifest])
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code == 0, res.output
+    env = fake.containers["headroom-default"]["env"]
+    assert env["HEADROOM_PROXY_TOKEN"] == "secret-token"
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-secret"
+    assert env["HEADROOM_BACKEND"] == "anthropic"
+    assert env["HEADROOM_WORKSPACE_DIR"] == "/tmp/headroom-home/.headroom"
+    run_calls = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert run_calls
+    assert "secret-token" not in " ".join(run_calls[-1])
+    assert "sk-ant-secret" not in " ".join(run_calls[-1])
+
+
+def test_update_partial_pull_failure_keeps_shared_routing(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from headroom.install import providers
+    from tests._docker_lifecycle import docker_manifest, install_fake_docker
+
+    fake = install_fake_docker(monkeypatch, tmp_path)
+    shell = tmp_path / ".bashrc"
+    monkeypatch.setattr(providers, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(providers, "unix_user_env_targets", lambda: [shell])
+    monkeypatch.setattr(providers, "apply_provider_scope_mutations", lambda manifest: [])
+
+    def _manifest(profile, port):
+        return docker_manifest(
+            profile=profile,
+            port=port,
+            base_env={
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+                "HEADROOM_BACKEND": "anthropic",
+                "HEADROOM_PORT": str(port),
+            },
+        )
+
+    work = _manifest("work", 8788)
+    dev = _manifest("dev", 8787)
+    # Install order leaves dev owning the shared shell endpoint.
+    providers.apply_mutations(work)
+    providers.apply_mutations(dev)
+    text = shell.read_text(encoding="utf-8")
+    assert "127.0.0.1:8787" in text
+    assert "127.0.0.1:8788" not in text
+    for manifest in (dev, work):
+        fake.containers[manifest.container_name] = {
+            "env": dict(manifest.base_env),
+            "running": True,
+        }
+
+    def _pull(manifest):
+        if manifest.profile == "dev":
+            raise RuntimeError("pull access denied for dev")
+        return fake.run(["docker", "pull", manifest.image])
+
+    monkeypatch.setattr(up, "pull_persistent_docker_image", _pull)
+    monkeypatch.setattr(up, "list_manifests", lambda: [dev, work])
+    monkeypatch.setattr(up, "installed_version", lambda: "0.27.0")
+    monkeypatch.setattr(up, "fetch_latest_version", lambda **k: "0.27.0")
+
+    res = CliRunner().invoke(main, ["update", "--yes"])
+
+    assert res.exit_code != 0
+    assert "pull access denied for dev" in res.output
+    assert any(call[:3] == ["docker", "pull", work.image] for call in fake.calls)
+    run_calls = [call for call in fake.calls if call[:2] == ["docker", "run"]]
+    assert any(call[call.index("--name") + 1] == "headroom-work" for call in run_calls)
+    text = shell.read_text(encoding="utf-8")
+    assert "ANTHROPIC_BASE_URL=http://127.0.0.1:8787" in text
+    assert "127.0.0.1:8788" not in text
+
+
 def test_update_continues_after_one_docker_pull_fails(monkeypatch):
     from types import SimpleNamespace
 
@@ -413,12 +506,13 @@ def test_update_continues_after_one_docker_pull_fails(monkeypatch):
     # Both user-scoped profiles run on distinct ports; refresh must not switch
     # the shared client routing to whichever profile updated last.
     monkeypatch.setattr(up, "runtime_status", lambda m: "running")
+    monkeypatch.setattr(up, "capture_persistent_docker_env", lambda m: {})
     _forbid_settings_rewrites(monkeypatch, install_cli)
     monkeypatch.setattr(
         install_cli, "_stop_deployment", lambda m: calls.append(f"stop:{m.profile}")
     )
     monkeypatch.setattr(
-        install_cli, "_start_deployment", lambda m: calls.append(f"start:{m.profile}")
+        install_cli, "_start_deployment", lambda m, **k: calls.append(f"start:{m.profile}")
     )
 
     res = CliRunner().invoke(main, ["update", "--yes"])

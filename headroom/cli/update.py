@@ -24,6 +24,7 @@ import click
 
 from headroom._subprocess import run as _subprocess_run
 from headroom.install.runtime import (
+    capture_persistent_docker_env,
     pull_persistent_docker_image,
     runtime_ownership,
     runtime_status,
@@ -576,8 +577,11 @@ def _update_docker_deployments(
             # would rewrite shared shell settings, switching client routing to
             # whichever profile updated last (e.g. after an earlier profile's
             # pull failed) while the originally configured proxy keeps running.
+            # Snapshot the old container's env before stop removes it, so
+            # restart keeps existing auth/config, not just this shell's env.
+            existing_env = capture_persistent_docker_env(manifest)
             _stop_deployment(manifest)
-            _start_deployment(manifest)
+            _start_deployment(manifest, existing_env=existing_env)
         except Exception as e:
             # One profile's failure (e.g. a local-only image that cannot be
             # pulled) must not leave later profiles on stale images.
