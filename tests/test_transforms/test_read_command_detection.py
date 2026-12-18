@@ -15,9 +15,11 @@ from headroom.tokenizers.estimator import EstimatingTokenCounter
 from headroom.transforms.content_router import (
     ContentRouter,
     ContentRouterConfig,
+    _command_numbers_lines,
     _is_read_command,
     _join_shell_line_continuations,
     _read_output_should_be_protected,
+    _tool_call_command_text,
 )
 
 
@@ -446,3 +448,99 @@ def test_line_numbered_data_read_is_still_released(monkeypatch) -> None:
         _numbered(csv) + _numbered(csv), command="cat -n a.csv b.csv"
     )
     assert not _read_output_should_be_protected(gapped, command="cat data.tsv")
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    "command", ["cat -n a.csv; cat -n b.py", "cat -n a.csv b.py", "nl -ba a.csv && nl -ba b.py"]
+)
+def test_numbered_data_then_source_read_stays_protected(
+    monkeypatch, backend: str, command: str
+) -> None:
+    # A leading CSV fills the tabular detector's 20-row sample, so judging the
+    # joined files released the source read after it. One `cat -n` keeps
+    # counting across files, so there is no reset to split on either.
+    import inspect
+    import json.decoder
+
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", backend)
+    csv = "".join(f"Palo Alto library,North Market {i},{i * 3},open\n" for i in range(30))
+    source = inspect.getsource(json.decoder)
+    if command == "cat -n a.csv b.py":
+        text = _numbered(csv + source)
+    else:
+        text = _numbered(csv) + _numbered(source)
+    assert _read_output_should_be_protected(text, command=command)
+
+
+def test_raw_sequential_id_tsv_is_still_released(monkeypatch) -> None:
+    # Without a numbering command the id column is part of the file, not line numbers.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    tsv = "\n".join(f"{i}\titem_{i:05d}" for i in range(1, 301))
+    assert not _read_output_should_be_protected(tsv, command="cat data.tsv")
+    assert not _read_output_should_be_protected(tsv, command="head -n 300 data.tsv")
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    ("table", "tail"),
+    [
+        (
+            "".join(f"Palo Alto library,North Market {i},{i * 3},open\n" for i in range(30)),
+            "from .x import a, b\nfrom .y import c, d\n__all__ = [a, b]\n",
+        ),
+        (
+            "".join(f"user_{i}\tcity_{i % 5}\t{i * 3}\n" for i in range(30)),
+            "import os\n\n\ndef main():\n    return os.getcwd()\n",
+        ),
+    ],
+    ids=["csv", "tsv"],
+)
+def test_numbered_table_then_short_source_stays_protected(
+    monkeypatch, backend: str, table: str, tail: str
+) -> None:
+    # A few lines of code after a table fit inside the detector's tolerance for
+    # odd rows, and one `cat -n` gives them no numbering restart to split on.
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", backend)
+    assert _read_output_should_be_protected(_numbered(table + tail), command="cat -n a.csv b.py")
+
+
+def test_codex_argv_numbered_source_read_stays_protected(monkeypatch) -> None:
+    # Codex sends shell calls as an argv list, which is flattened before the check.
+    import inspect
+    import json.decoder
+
+    monkeypatch.setenv("HEADROOM_DETECT_BACKEND", "python")
+    command = _tool_call_command_text({"command": ["bash", "-lc", "cat -n a.py"]})
+    assert command == "bash -lc cat -n a.py"
+    text = _numbered(inspect.getsource(json.decoder))
+    assert _read_output_should_be_protected(text, command=command)
+
+
+@pytest.mark.parametrize(
+    ("command", "numbers"),
+    [
+        ("cat -n a.py", True),
+        ("cat -An a.py", True),
+        ("cat -s -b a.py", True),
+        ("cat --number a.py", True),
+        ("cat a.py -n", True),
+        ("/bin/cat -n a.py", True),
+        ("sudo cat -n a.py", True),
+        ("command cat -n a.py", True),
+        ("cd /repo && cat -n a.py", True),
+        ("bash -lc 'cat -n a.py'", True),
+        ("bash -lc cat -n a.py", True),
+        ("sh -c 'wc -l a.py; cat -n a.py'", True),
+        ("sed -n '1,40p' a.py | nl -ba", True),
+        ("cat a.py", False),
+        ("cat -s a-nb.py", False),
+        ("cat -- -n", False),
+        ("cat a.py | head -n 5", False),
+        ("bash -lc 'cat a.py'", False),
+        ("head -n 40 a.py", False),
+        ("sed -n '1,40p' a.py", False),
+    ],
+)
+def test_line_numbering_command(command: str, numbers: bool) -> None:
+    assert _command_numbers_lines(command) is numbers
