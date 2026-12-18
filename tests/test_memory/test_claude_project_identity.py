@@ -625,3 +625,74 @@ class TestExportThatWritesNothing:
         _note(memory_dir, "release", "my_app releases from main")
         adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
         assert [m.content for m in await adapter.read_memories()] == ["my_app releases from main"]
+
+
+class TestConflictingIndexIsNotReadByTheExportPreview:
+    @pytest.mark.parametrize("index", ["unreadable", "invalid_utf8"])
+    def test_is_skipped_without_an_exception_or_changes(
+        self, tmp_path, siblings, monkeypatch, index
+    ):
+        if index == "unreadable" and (not hasattr(os, "geteuid") or os.geteuid() == 0):
+            pytest.skip("needs a non-root POSIX user for an unreadable file")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        dash, underscore = siblings
+        memory_dir = _project_dir(tmp_path, dash) / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / PROJECT_IDENTITY_FILE).write_text(f"{dash}\n", encoding="utf-8")
+        memory_md = memory_dir / "MEMORY.md"
+        memory_md.write_bytes(
+            b"# my-app notes\n" if index == "unreadable" else b"# my-app notes \xff\xfe\n"
+        )
+        before = {p.name: p.stat().st_size for p in memory_dir.iterdir()}
+        if index == "unreadable":
+            memory_md.chmod(0)
+        try:
+            result = ClaudeCodeMemoryWriter(project_path=underscore).export(
+                _entries("my_app"), dry_run=False
+            )
+        finally:
+            memory_md.chmod(0o644)
+        assert result.files_written == []
+        assert {p.name: p.stat().st_size for p in memory_dir.iterdir()} == before
+        assert (memory_dir / PROJECT_IDENTITY_FILE).read_text(encoding="utf-8") == f"{dash}\n"
+
+
+class TestMarkersQuotedInCodeBlocks:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "example",
+        [
+            "```markdown\n## Headroom Shared Memory\n<!-- headroom:memory:start -->\n```",
+            "~~~\n## Headroom Shared Memory\n~~~",
+            "    ## Headroom Shared Memory\n    <!-- headroom:memory:start -->",
+        ],
+        ids=["backtick_fence", "tilde_fence", "indented"],
+    )
+    async def test_native_index_quoting_the_markers_does_not_block_sync(
+        self, tmp_path, siblings, example
+    ):
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        memory_dir = project_dir / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / "MEMORY.md").write_text(
+            f"# Notes\n\nHeadroom's index looks like this:\n\n{example}\n\n- [build](build.md)\n",
+            encoding="utf-8",
+        )
+        _note(memory_dir, "build", "my_app builds with tox")
+        _session(project_dir, underscore)
+        assert claude_project_conflict(underscore, memory_dir) is None
+        adapter = ClaudeCodeAdapter(memory_dir, project_path=underscore)
+        assert [m.content for m in await adapter.read_memories()] == ["my_app builds with tox"]
+
+    def test_heading_after_a_closed_fence_still_marks_an_export(self, tmp_path, siblings):
+        _, underscore = siblings
+        project_dir = _project_dir(tmp_path, underscore)
+        memory_dir = project_dir / "memory"
+        memory_dir.mkdir(parents=True)
+        (memory_dir / "MEMORY.md").write_text(
+            "```\nexample\n```\n\n## Headroom Shared Memory\n\n- [Release](release.md)\n",
+            encoding="utf-8",
+        )
+        _session(project_dir, underscore)
+        assert claude_project_conflict(underscore, memory_dir) is not None

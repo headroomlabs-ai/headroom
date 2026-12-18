@@ -111,6 +111,39 @@ _WRITER_BLOCK_START = "<!-- headroom:memory:start -->"
 _ADAPTER_INDEX_HEADING = "## Headroom Shared Memory"
 
 
+def _markdown_lines_outside_code(text: str) -> list[str]:
+    """Stripped lines of Markdown ``text`` that are not inside a fenced (``` or ~~~) or an
+    indented code block, so a note that quotes Headroom's markers as an example is not taken
+    for Headroom's own output."""
+    out: list[str] = []
+    fence: str | None = None
+    in_indented = False
+    previous_blank = True
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        code_indent = indent >= 4 or line.startswith("\t")
+        if fence is not None:
+            if indent < 4 and stripped.startswith(fence) and not stripped[len(fence) :].strip():
+                fence = None
+            continue
+        if in_indented:
+            if not stripped or code_indent:
+                continue
+            in_indented = False
+        if indent < 4 and stripped[:3] in ("```", "~~~"):
+            marker = stripped[0]
+            fence = stripped[: len(stripped) - len(stripped.lstrip(marker))]
+            previous_blank = False
+            continue
+        if stripped and code_indent and previous_blank:
+            in_indented = True
+            continue
+        out.append(stripped)
+        previous_blank = not stripped
+    return out
+
+
 def _is_headroom_export(path: Path, text: str) -> bool:
     """Whether a memory file was written by Headroom: a note synced by this adapter (it
     carries a ``headroom_id``), a writer topic file (``headroom_<category>.md`` whose
@@ -122,7 +155,7 @@ def _is_headroom_export(path: Path, text: str) -> bool:
         return True
     name = path.name.lower()
     if name == "memory.md":
-        lines = {line.strip() for line in text.splitlines()}
+        lines = set(_markdown_lines_outside_code(text))
         return _WRITER_BLOCK_START in lines or _ADAPTER_INDEX_HEADING in lines
     if name.startswith("headroom_") and name.endswith(".md"):
         category = path.name[len("headroom_") : -len(".md")]

@@ -63,12 +63,17 @@ class ClaudeCodeMemoryWriter(AgentWriter):
     ) -> ExportResult:
         """Export to MEMORY.md, skipping a project folder that is not this project's.
 
-        The folder is claimed only once ranking, deduplication and the token
-        budget leave something to write: an export that writes nothing must
-        not record ownership of a folder a sibling may still use.
+        Ownership is checked before the preview reads the folder's index. The
+        folder is claimed only once ranking, deduplication and the token budget
+        leave something to write: an export that writes nothing must not record
+        ownership of a folder a sibling may still use.
         """
         if output_path is not None or not memories:
             return super().export(memories, output_path=output_path, dry_run=dry_run)
+        # The preview reads the folder's index, which may be another project's (and unreadable
+        # to us): check ownership first, without claiming.
+        if self._shared_folder_conflict(dry_run=True):
+            return ExportResult(dry_run=dry_run)
         preview = super().export(memories, dry_run=True)
         if not preview.files_written:
             preview.dry_run = dry_run
