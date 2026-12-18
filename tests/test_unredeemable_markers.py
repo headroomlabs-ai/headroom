@@ -102,3 +102,23 @@ def test_codex_nested_tools_are_read_and_items_line_up(monkeypatch):
 
     body, *_rest = _run_executor(payload)
     assert _MARKER in json.dumps(body["input"])
+
+
+def test_a_resent_retrieval_call_does_not_count_as_the_tool_being_offered():
+    # An earlier turn called the Headroom MCP retrieve tool; this turn's tools
+    # no longer carry it, so the call item alone cannot redeem a new cut.
+    payload = _payload([{"type": "function", "name": "shell", "parameters": {}}])
+    payload["input"].insert(
+        1,
+        {
+            "type": "function_call",
+            "call_id": "c0",
+            "name": "mcp__headroom__headroom_retrieve",
+            "arguments": "{}",
+        },
+    )
+    client_input = copy.deepcopy(payload["input"])
+
+    body, *_rest = _run_executor(payload)
+
+    assert body["input"] == client_input

@@ -3909,7 +3909,15 @@ class OpenAIHandlerMixin:
         if (
             client_input is not None
             and not retrieval_tool_offered(sent.get("tools"))
-            and not retrieval_tool_offered(sent.get("input"))
+            # Only Codex's tool-carrier items: a resent earlier call also
+            # has a name, but declares nothing.
+            and not retrieval_tool_offered(
+                [
+                    item
+                    for item in sent.get("input") or []
+                    if isinstance(item, dict) and item.get("type") == "additional_tools"
+                ]
+            )
         ):
             result = _responses_result_without_unredeemable_markers(
                 result, client_input, request_id=request_id

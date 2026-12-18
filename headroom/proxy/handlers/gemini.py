@@ -68,7 +68,9 @@ def _without_unredeemable_markers(
         declaration
         for tool in gemini_tools or []
         if isinstance(tool, dict)
-        for declaration in tool.get("functionDeclarations") or []
+        for declaration in (
+            tool.get("functionDeclarations") or tool.get("function_declarations") or []
+        )
     ]
     if retrieval_tool_offered(declarations):
         return optimized_messages, optimized_tokens
