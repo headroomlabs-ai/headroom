@@ -754,22 +754,21 @@ class PendingTurnRegistry:
                     self._evicted += 1
                     dropped.append(old)
             # Bytes held by turns being driven right now cannot be reclaimed.
-            # When the new body does not fit beside them, dropping waiting
-            # turns would lose their replies without making room.
+            # When the new body does not fit beside them, the waiting turns
+            # alone are held to the budget, so evicting never chases room the
+            # in-flight turns keep, and waiting bytes stay bounded.
             in_flight_bytes = sum(
                 t.size_bytes
                 for t in self._turns.values()
                 if t.in_flight and t.turn_id != turn.turn_id
             )
-            bytes_reachable = in_flight_bytes + turn.size_bytes <= self.max_bytes
+            fits_beside_in_flight = in_flight_bytes + turn.size_bytes <= self.max_bytes
+            # A body larger than the whole budget does not empty the registry.
+            limit_bytes = 0 < turn.size_bytes <= self.max_bytes
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
-                # A body larger than the whole budget does not empty the registry.
-                over_bytes = (
-                    bytes_reachable
-                    and 0 < turn.size_bytes
-                    and self._bytes + turn.size_bytes > self.max_bytes
-                )
+                counted = self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                over_bytes = limit_bytes and counted + turn.size_bytes > self.max_bytes
                 if not over_count and not over_bytes:
                     break
                 # Oldest first, but not one being driven right now: evicting
@@ -795,6 +794,8 @@ class PendingTurnRegistry:
                     if not over_count:
                         break
                     _, oldest = self._turns.popitem(last=False)
+                    if oldest.turn_id != turn.turn_id:
+                        in_flight_bytes -= oldest.size_bytes
                 else:
                     del self._turns[oldest.turn_id]
                 self._bytes -= oldest.size_bytes

@@ -328,6 +328,16 @@ def test_pending_turns_are_not_dropped_when_dropping_them_cannot_make_room():
     assert dropped == []
     assert registry.get("waiting") is not None
 
+    # More turns park while the hook is still busy: each fits the budget on
+    # its own, so the waiting turns alone are held to it, oldest out first.
+    for n in range(4):
+        registry.register(_pending(f"later-{n}", 3 * KB))
+    busy = registry.get("busy")
+    assert busy is not None and busy.in_flight
+    assert registry.stats()["bytes"] - busy.size_bytes <= 10 * KB
+    assert dropped == ["waiting", "new", "later-0"]
+    assert [registry.get(f"later-{n}") is not None for n in range(4)] == [False, True, True, True]
+
 
 def test_pending_turn_recharged_after_a_redrive_counts_against_the_budget():
     registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
