@@ -485,3 +485,37 @@ def test_anthropic_restore_anchors_a_rewritten_tail_beside_ccr_instructions(monk
     assert restored[0]["content"] == _LOG
     marked = [i for i, block in enumerate(restored) if "cache_control" in block]
     assert marked == [15]
+
+
+def test_anthropic_reanchored_breakpoint_keeps_the_client_checkpoint_it_lands_on(monkeypatch):
+    # Same rewritten tail, but the client also checkpoints block 15 for an
+    # hour: the final breakpoint re-anchored onto block 15 must not replace it.
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+
+    def blocks(rewritten: bool) -> list[dict]:
+        out = [{"type": "tool_result", "tool_use_id": "t1", "content": _LOG}]
+        out += [{"type": "text", "text": f"note {i}"} for i in range(1, 25)]
+        if rewritten:
+            out[16] = {"type": "text", "text": "note 16, edited"}
+        return out
+
+    head = [
+        {"role": "user", "content": "what failed?"},
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "shell", "input": {}}],
+        },
+    ]
+    current = blocks(rewritten=True)
+    current[15] = {**current[15], "cache_control": one_hour}
+    current[-1] = {**current[-1], "cache_control": {"type": "ephemeral"}}
+    body = _forward_anthropic_cut(
+        monkeypatch,
+        head + [{"role": "user", "content": current}],
+        tools=[{"name": "shell", "input_schema": {"type": "object"}}],
+        instructions_message=True,
+        previous_forwarded=head + [{"role": "user", "content": blocks(rewritten=False)}],
+    )
+
+    restored = body["messages"][-1]["content"]
+    assert restored[15].get("cache_control") == one_hour
