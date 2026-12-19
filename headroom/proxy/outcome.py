@@ -772,12 +772,23 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     if not input_provider_reported and billed_input_tokens > 0:
         _warn_estimated_input(outcome.provider, outcome.model)
 
+    # On a failed turn only provider-reported (or exact-ceiling) output is
+    # measured spend; an estimate from the error body must not inflate the
+    # budget, while observed provider input above still counts.
+    measured_output_tokens = (
+        outcome.output_tokens
+        if not failed
+        or (outcome.tags or {}).get("output_tokens_source", "provider")
+        in ("provider", "exact_ceiling")
+        else 0
+    )
+
     # 1. Prometheus / SavingsTracker.
     await handler.metrics.record_request(
         provider=outcome.provider,
         model=outcome.model,
         input_tokens=billed_input_tokens,
-        output_tokens=outcome.output_tokens,
+        output_tokens=measured_output_tokens,
         tokens_saved=booked_tokens_saved,
         replayed_tokens_saved=replayed_tokens_saved,
         latency_ms=outcome.total_latency_ms,
@@ -823,7 +834,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             cache_write_1h_tokens=outcome.cache_write_1h_tokens,
             uncached_tokens=outcome.uncached_input_tokens,
             cache_inferred=outcome.cache_inferred,
-            output_tokens=outcome.output_tokens,
+            output_tokens=measured_output_tokens,
             # Same figure already handed to metrics.record_request above. The
             # cost tracker feeds the dashboard's per-model table, which read
             # compression only while its own headline counted both layers.
