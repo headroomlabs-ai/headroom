@@ -376,6 +376,7 @@
                         } else {
                             this.banner = data.instruction || 'Saved. Restart the proxy to apply.';
                             this.status = '';
+                            await this.rebaseline(sent, submitted);
                         }
                     } catch (e) {
                         this.status = 'Apply failed: ' + e.message;

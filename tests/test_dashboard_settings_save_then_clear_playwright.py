@@ -71,7 +71,7 @@ class _Store:
         self.apply_posts: list[dict] = []  # bodies posted to /settings/apply
         self.apply_status: int = 200  # a failed apply must not write anything
         self.schema_status: int = 200  # a schema GET can fail after a good write
-        self.apply_mode: str = "docker"  # "service" restarts and polls /health
+        self.apply_mode: str = "docker"  # service | docker | foreground | task
         self.extra_headers: str | None = "Authorization: Bearer sk-test"  # a stored secret
 
     def schema(self) -> dict:
@@ -168,10 +168,20 @@ def _open_settings(page: Page, store: _Store) -> None:  # type: ignore[valid-typ
                     body=json.dumps({"mode": "service", "restarted": True, "ok": True}),
                 )
                 return
+            if store.apply_mode == "docker":
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"mode": "docker", "command": "headroom install restart"}),
+                )
+                return
+            # foreground / task-scheduled: the last branch of applyAndRestart.
             route.fulfill(
                 status=200,
                 content_type="application/json",
-                body=json.dumps({"mode": "docker", "command": "headroom install restart"}),
+                body=json.dumps(
+                    {"mode": store.apply_mode, "instruction": "Restart the proxy to apply."}
+                ),
             )
             return
         if path == "/health":
@@ -591,6 +601,37 @@ def test_a_write_refreshes_fields_another_session_changed() -> None:
         )
         _save(page, store, 2)
         assert store.posts[1] == {
+            "allowed_base_urls": "https://a.example.org,https://b.example.org,https://c.example.org"
+        }
+        browser.close()
+
+
+@pytest.mark.parametrize("mode", ["foreground", "task"])
+def test_a_non_docker_apply_also_refreshes_fields_another_session_changed(mode: str) -> None:
+    # Foreground and task-scheduled installs answer without a host command and
+    # without a restart, so they fall through the apply branches. They persisted
+    # the write just the same and must refresh the other session's changes.
+    store = _Store(allowed="https://b.example.org")
+    store.apply_mode = mode
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        _open_settings(page, store)
+        expect(_input_for(page, "Allowed Base Urls")).to_have_value("https://b.example.org")
+
+        store.allowed = "https://a.example.org,https://b.example.org"
+
+        _input_for(page, "Timeout Seconds").fill("8")
+        _apply(page, store, 1)
+        expect(_input_for(page, "Allowed Base Urls")).to_have_value(
+            "https://a.example.org,https://b.example.org"
+        )
+
+        _input_for(page, "Allowed Base Urls").fill(
+            "https://a.example.org,https://b.example.org,https://c.example.org"
+        )
+        _save(page, store, 1)
+        assert store.posts[0] == {
             "allowed_base_urls": "https://a.example.org,https://b.example.org,https://c.example.org"
         }
         browser.close()
