@@ -126,7 +126,7 @@ def restore_unredeemable_markers(
         return sent
 
     def restore(item: Any, original: Any) -> Any:
-        if item == original or not gained_marker(item, original):
+        if item == original:
             return item
         content, original_content = (
             (item.get("content"), original.get("content"))
@@ -138,16 +138,20 @@ def restore_unredeemable_markers(
             and isinstance(original_content, list)
             and len(content) >= len(original_content)
         ):
-            # Block by block: a block a later pass appended or extended
-            # (injected memory) stays; only the blocks that gained a marker go back.
-            blocks = [
-                old if gained_marker(new, old) else new
-                for new, old in zip(content, original_content)
-            ] + content[len(original_content) :]
-            patched = {**item, "content": blocks}
+            # Block by block, each against its own original: a new cut can
+            # share a hash with a client marker elsewhere in the message. A
+            # block a later pass appended or extended (injected memory) stays.
+            reverted = False
+            blocks = list(content)
+            for k, (new, old) in enumerate(zip(content, original_content)):
+                if gained_marker(new, old):
+                    blocks[k] = old
+                    reverted = True
+            patched = {**item, "content": blocks} if reverted else item
             if not gained_marker(patched, original):
                 return patched
-        return original
+            return original
+        return original if gained_marker(item, original) else item
 
     restored = [restore(item, original) for item, original in zip(items, originals, strict=True)]
     changed = sum(1 for a, b in zip(items, restored, strict=True) if a is not b)

@@ -292,6 +292,22 @@ def test_anthropic_restore_reverts_a_new_cut_beside_a_client_supplied_marker():
     assert out[0]["content"] == [client_result, fresh, remembered]
 
 
+def test_anthropic_restore_reverts_a_new_cut_sharing_a_client_markers_hash():
+    # Identical logs cut to the same hash: the client's copy already holds
+    # the marker, and this turn cut the full copy beside it. The new cut goes
+    # back even though the message as a whole gained no new hash.
+    from headroom.ccr.unredeemable import restore_unredeemable_markers
+
+    client_result = {"type": "tool_result", "tool_use_id": "t1", "content": _MARKER}
+    fresh = {"type": "tool_result", "tool_use_id": "t2", "content": _LOG}
+    client = [{"role": "user", "content": [client_result, fresh]}]
+    sent = [{"role": "user", "content": [client_result, {**fresh, "content": _MARKER}]}]
+
+    out = restore_unredeemable_markers(sent, client, endpoint="/v1/messages", request_id="req-1")
+
+    assert out[0]["content"] == [client_result, fresh]
+
+
 def test_chat_and_anthropic_tool_choice_forms_gate_retrieval():
     from headroom.ccr.unredeemable import retrieval_tool_offered
 
