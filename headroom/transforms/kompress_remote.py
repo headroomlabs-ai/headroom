@@ -64,6 +64,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -142,7 +143,16 @@ class _Group:
 class RemoteKompressBatch:
     """One router apply's parallel workers. Only admitted calls rendezvous here."""
 
-    def __init__(self, workers: int, tasks: int) -> None:
+    def __init__(
+        self,
+        workers: int,
+        tasks: int,
+        budget_left: Callable[[], float | None] | None = None,
+    ) -> None:
+        # The request's ML budget left after the time billed so far. Read under
+        # the lock, with stop_timer billing under it too, so a call that ends
+        # between a caller's budget snapshot and its submit still shortens it.
+        self._budget_left = budget_left
         self._remaining = tasks
         self._workers = min(workers, 1024)
         self._lock = threading.Lock()
@@ -164,13 +174,17 @@ class RemoteKompressBatch:
             self._active += 1
             self._busy_tokens += max(0, tokens)
 
-    def stop_timer(self) -> tuple[float, float]:
+    def stop_timer(
+        self, charge: Callable[[float, float], None] | None = None
+    ) -> tuple[float, float]:
         """Charge the union of active intervals, excluding gaps between waves.
 
         Returns ``(elapsed, seconds_per_token)``. The rate divides the busy
         period's wall time by the tokens of every call in it, so four blocks
         finishing together in one POST project the next block at their
         combined throughput, not as if one block took the whole interval.
+        *charge* bills both to the caller's budget inside the lock, in the same
+        step that moves the unbilled interval's start.
         """
         with self._lock:
             now = time.monotonic()
@@ -179,6 +193,8 @@ class RemoteKompressBatch:
             self._active -= 1
             self._busy_seconds += elapsed
             rate = self._busy_seconds / self._busy_tokens if self._busy_tokens else 0.0
+            if charge is not None:
+                charge(elapsed, rate)
             return elapsed, rate
 
     def task_done(self) -> None:
@@ -198,6 +214,10 @@ class RemoteKompressBatch:
             # Billing stops at the start of the current busy period's unbilled
             # interval, so the budget ends cap after that, not after now.
             start = self._unbilled_since if self._active else time.monotonic()
+            left = self._budget_left() if self._budget_left is not None else None
+            if left is not None:
+                # A call billed since the caller's snapshot has drawn *cap* down.
+                cap = left if cap is None else min(cap, left)
             deadline = None if cap is None else start + cap
             group = self._pending.setdefault(key, _Group())
             index = len(group.contents)

@@ -6049,9 +6049,10 @@ class ContentRouter(Transform):
                             # and not charging for it let a request retry its
                             # way past the ceiling.
                             if batch is not None:
-                                elapsed, batch_rate = batch.stop_timer()
-                                self._charge_ml_time(
-                                    elapsed, text_to_compress, seconds_per_token=batch_rate
+                                batch.stop_timer(
+                                    lambda elapsed, rate: self._charge_ml_time(
+                                        elapsed, text_to_compress, seconds_per_token=rate
+                                    )
                                 )
                             else:
                                 self._charge_ml_time(
@@ -8057,8 +8058,14 @@ class ContentRouter(Transform):
                 ):
                     from .kompress_remote import RemoteKompressBatch
 
-                    self._runtime_state_var.get().remote_batch = RemoteKompressBatch(
-                        max_workers, len(pending_tasks)
+                    _batch_state = self._runtime_state_var.get()
+
+                    def _budget_left(state: _PerRequestRuntimeState = _batch_state) -> float | None:
+                        budget = _ml_stage_deadline_seconds() if state.ml_budget_active else 0.0
+                        return budget - state.ml_elapsed if budget > 0 else None
+
+                    _batch_state.remote_batch = RemoteKompressBatch(
+                        max_workers, len(pending_tasks), budget_left=_budget_left
                     )
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
