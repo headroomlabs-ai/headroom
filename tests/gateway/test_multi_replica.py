@@ -693,7 +693,9 @@ def test_a_repeated_take_does_not_extend_the_taken_marker(shared_redis):
     key = next(k for k in shared_redis.keys("*turn:r1.abc"))
     first = shared_redis.pttl(key)
     assert other.take("r1.abc") is CLAIMED  # unsettled, within its lease
-    assert turns.take("r1.abc") == {"outcome": {}}  # the claimant recovers it
+    assert turns.take("r1.abc") is CLAIMED  # still held by the booking handler
+    turns.release("r1.abc")  # that handler stopped without booking
+    assert turns.take("r1.abc") == {"outcome": {}}  # a retry recovers it
     assert turns.settle("r1.abc")
     assert other.take("r1.abc") is TAKEN
     assert turns.take("r1.abc") is MINE
@@ -1320,9 +1322,12 @@ def test_a_relay_whose_claim_reply_was_lost_is_booked_on_retry(replicas, outcome
     assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
-def test_an_owner_books_a_claim_whose_claimant_never_came_back(replicas, outcome_spy, monkeypatch):
-    """B's take committed but B lost the reply and no retry came. Once the claim
-    has gone unsettled past its lease, A's expiry books the turn, once."""
+def test_an_owner_does_not_book_a_claim_its_claimant_left_unsettled(
+    replicas, outcome_spy, monkeypatch
+):
+    """B's take committed but B lost the reply and no retry came. A cannot tell
+    that from B having booked it, so past the claim's lease A stands down: a
+    missing row is safer than a double booking."""
     from headroom.proxy.gateway_shared_turns import CLAIM_LEASE_SECONDS
 
     a, b, _ = replicas
@@ -1336,7 +1341,52 @@ def test_an_owner_books_a_claim_whose_claimant_never_came_back(replicas, outcome
     clock.advance(max(proxy.gateway_turns.ttl_seconds, CLAIM_LEASE_SECONDS) + 1)
     a.portal.call(proxy.gateway_turns.sweep)
     a.portal.call(_yield_loop)
-    assert len([o for spy in spies for o in spy]) == 1
+    assert [o for spy in spies for o in spy] == []
+
+
+def test_a_retry_while_the_claimant_is_still_booking_is_not_booked_twice(replicas, outcome_spy):
+    """B is still booking its claim (its first handler holds it) when the
+    gateway retries to B: the retry gets a retryable 503, not a second copy of
+    the draft; once the first handler lets go, a retry books it once."""
+    a, b, _ = replicas
+    spies = [outcome_spy(r) for r in replicas]
+    turn_id = compress(a, _chat(big_tool_history(), "conv-inflight")).json()["turn_id"]
+    shared_b = b.app.state.proxy.gateway_shared_turns
+    assert isinstance(shared_b.take(turn_id), dict)  # the first handler's claim
+
+    assert _relay(b, turn_id).status_code == 503
+    assert [o for spy in spies for o in spy] == []
+    shared_b.release(turn_id)  # the first handler failed before booking
+    assert _relay(b, turn_id).status_code == 200
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
+
+
+def test_a_failed_settlement_is_never_booked_again(replicas, outcome_spy, monkeypatch):
+    """B booked the relay but Redis dropped the settle. Neither a retry to B nor
+    A's expiry after the claim's lease may book the turn a second time."""
+    import redis
+
+    from headroom.proxy.gateway_shared_turns import CLAIM_LEASE_SECONDS
+
+    a, b, _ = replicas
+    clock = FakeClock(monkeypatch, replicas)
+    spies = [outcome_spy(r) for r in replicas]
+    proxy = a.app.state.proxy
+    turn_id = compress(a, _chat(big_tool_history(), "conv-unsettled")).json()["turn_id"]
+    shared_b = b.app.state.proxy.gateway_shared_turns
+
+    def unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise redis.ConnectionError("connection reset by peer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shared_b, "_settle_script", unreachable)
+        assert _relay(b, turn_id).status_code == 200
+    shared_b._guard._skip_until = 0.0  # Redis answers again
+    assert _relay(b, turn_id).status_code != 200
+    clock.advance(max(proxy.gateway_turns.ttl_seconds, CLAIM_LEASE_SECONDS) + 1)
+    a.portal.call(proxy.gateway_turns.sweep)
+    a.portal.call(_yield_loop)
+    assert [o.output_tokens for spy in spies for o in spy] == [7]
 
 
 def test_an_owners_relay_that_expires_its_turn_during_an_outage_can_retry(
