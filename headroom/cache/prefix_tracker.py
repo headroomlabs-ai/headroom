@@ -36,6 +36,8 @@ from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
 if TYPE_CHECKING:
     from headroom.memory.tracker import ComponentStats
 
+from .prefix_replay import prefix_replay_enabled
+
 logger = logging.getLogger(__name__)
 
 # Provider cache economics for cost comparisons
@@ -1521,10 +1523,12 @@ class PrefixCacheTracker:
     def _remember_messages(
         self, original: list[dict[str, Any]], forwarded: list[dict[str, Any]]
     ) -> None:
-        """Snapshot this turn's transcript; kept empty in ``HEADROOM_STATE=none``."""
+        """Keep this turn's messages for next turn's replay; no copy is kept in
+        replay mode (``HEADROOM_PREFIX_MODE=replay``), which recomputes them, or
+        in ``HEADROOM_STATE=none``."""
         from headroom.paths import retains_content
 
-        if not retains_content():
+        if prefix_replay_enabled() or not retains_content():
             self._last_original_messages = []
             self._last_forwarded_messages = []
             return
@@ -2082,9 +2086,15 @@ class SessionTrackerStore:
         """
         from headroom.paths import retains_content
 
-        if not messages or not self._default_config.enabled or not retains_content():
-            # No lineage signal, freeze disabled, or HEADROOM_STATE=none (a
-            # lineage snapshot is the transcript): use the session tracker.
+        if (
+            not messages
+            or not self._default_config.enabled
+            or prefix_replay_enabled()
+            or not retains_content()
+        ):
+            # No lineage signal, freeze disabled, replay mode (which keeps no
+            # message snapshots) or HEADROOM_STATE=none (a lineage snapshot is
+            # the transcript): use the session tracker.
             return self.get_or_create(session_id, provider, cache_ttl_seconds)
 
         # Defer the sweep until the request has matched its lineage, allowing
