@@ -391,5 +391,42 @@ def test_configure_and_remove_keep_a_bare_carriage_return(tmp_path: Path, origin
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "original",
+    [
+        b'{\n  // existing override\r  "github.copilot.advanced.debug.overrideProxyUrl": "http://127.0.0.1:9999"\n}\n',
+        b'{\r  // existing override\r  "github.copilot.advanced.debug.overrideProxyUrl": "http://127.0.0.1:9999"\r}\r',
+        b'{\r\n  // existing override\r\n  "github.copilot.advanced.debug.overrideProxyUrl": "http://127.0.0.1:9999"\r\n}\r\n',
+    ],
+    ids=["bare-cr-after-comment", "cr-only-after-comment", "crlf-after-comment"],
+)
+def test_configure_refuses_active_override_after_line_comment_with_any_line_ending(
+    tmp_path: Path, original: bytes
+) -> None:
+    """Line comments end at CR, LF, or CRLF, so an override on the next line is still refused."""
+    path = tmp_path / "settings.json"
+    path.write_bytes(original)
+
+    with pytest.raises(
+        click.ClickException, match="already configures a Copilot endpoint override"
+    ):
+        configure_vscode_proxy_settings(path, "http://127.0.0.1:8787")
+
+    assert path.read_bytes() == original
+
+
+def test_configure_and_remove_handle_line_comment_before_bare_cr_closing_brace(
+    tmp_path: Path,
+) -> None:
+    """_code_end must stop a // comment at bare CR so the closing brace is still found."""
+    path = tmp_path / "settings.json"
+    original = b'{\n  "editor.tabSize": 2\n  // comment\r}\n'
+    path.write_bytes(original)
+
+    assert configure_vscode_proxy_settings(path, "http://127.0.0.1:8787") == "added"
+    assert remove_vscode_proxy_settings(path) is True
+    assert path.read_bytes() == original
+
+
 def test_unrouted_profiles_without_vscode_state(tmp_path: Path) -> None:
     assert unrouted_vscode_profiles(tmp_path) == []

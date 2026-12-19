@@ -102,11 +102,18 @@ def _strip_jsonc_comments(value: str) -> str:
             index += 1
             continue
         if value.startswith("//", index):
-            newline = value.find("\n", index)
-            if newline < 0:
+            next_lf = value.find("\n", index)
+            next_cr = value.find("\r", index)
+            breaks = [pos for pos in (next_lf, next_cr) if pos >= 0]
+            if not breaks:
                 break
-            result.append("\n")
-            index = newline + 1
+            boundary = min(breaks)
+            if value.startswith("\r\n", boundary):
+                result.append("\r\n")
+                index = boundary + 2
+            else:
+                result.append(value[boundary])
+                index = boundary + 1
             continue
         if value.startswith("/*", index):
             end = value.find("*/", index + 2)
@@ -125,7 +132,7 @@ def _strip_jsonc_comments(value: str) -> str:
 def _code_end(value: str) -> int:
     """Return the offset just past the last JSONC token that is not a comment."""
     end = 0
-    for match in re.finditer(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|\S', value, re.DOTALL):
+    for match in re.finditer(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/|\S', value, re.DOTALL):
         if not match.group().startswith(("//", "/*")):
             end = match.end()
     return end
