@@ -280,7 +280,7 @@ async def test_gemini_native_ccr_continuation(monkeypatch: pytest.MonkeyPatch) -
         }
     )
     handler = NativeGeminiHandler([native_ccr_response(), final])
-    handler.ccr_response_handler._execute_retrieval = lambda call: CCRToolResult(
+    handler.ccr_response_handler._execute_retrieval = lambda call, _history=None: CCRToolResult(
         call.tool_call_id,
         json.dumps({"hash": call.hash_key, "original_content": [{"type": "code"}]}),
         True,
@@ -600,7 +600,7 @@ async def test_gemini_native_ccr_residual(monkeypatch: pytest.MonkeyPatch) -> No
     from headroom.ccr.response_handler import CCRToolResult
 
     handler = NativeGeminiHandler([native_ccr_response()] * 4)
-    handler.ccr_response_handler._execute_retrieval = lambda call: CCRToolResult(
+    handler.ccr_response_handler._execute_retrieval = lambda call, _history=None: CCRToolResult(
         "headroom_retrieve", "still unresolved", True, 0
     )
 

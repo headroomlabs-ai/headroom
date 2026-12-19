@@ -522,7 +522,7 @@ def test_ccr_system_instruction_injection_disabled_when_prefix_frozen(monkeypatc
             def scan_for_markers(self, messages):  # noqa: ANN001
                 return []
 
-            def verify_ownership(self, store=None):  # noqa: ANN001
+            def verify_ownership(self, store=None, *, history=None):  # noqa: ANN001
                 return self.detected_hashes
 
         monkeypatch.setattr("headroom.ccr.CCRToolInjector", _FakeInjector)
@@ -594,7 +594,7 @@ def test_ccr_tool_injection_disabled_when_prefix_frozen(monkeypatch) -> None:
             def scan_for_markers(self, messages):  # noqa: ANN001
                 return []
 
-            def verify_ownership(self, store=None):  # noqa: ANN001
+            def verify_ownership(self, store=None, *, history=None):  # noqa: ANN001
                 return self.detected_hashes
 
         monkeypatch.setattr("headroom.ccr.CCRToolInjector", _FakeInjector)

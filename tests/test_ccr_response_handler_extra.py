@@ -199,7 +199,7 @@ async def test_handle_response_openai_success_and_failure(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         handler,
         "_execute_retrieval",
-        lambda call: CCRToolResult(
+        lambda call, _history=None: CCRToolResult(
             tool_call_id=call.tool_call_id,
             content='{"hash":"aaaaaaaaaaaaaaaaaaaaaaaa"}',
             success=True,

@@ -307,6 +307,12 @@ class ClaudeCodePlugin(LearnPlugin, ConversationScanner):
             total_input_tokens=total_input_tokens,
             total_output_tokens=total_output_tokens,
             source=source,
+            # Nested transcripts live at <project>/<parent uuid>/subagents/**.
+            parent_session_id=next(
+                (d.parent.name for d in jsonl_path.parents if d.name == "subagents"), ""
+            )
+            if source != "main"
+            else "",
         )
 
     def _extract_tool_uses(self, d: dict, tool_uses: dict[str, tuple[str, dict]]) -> None:

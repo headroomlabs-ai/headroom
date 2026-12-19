@@ -43,10 +43,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # Keys that are JSON Schema annotations, not constraints.
-# Removing them does not change the set of valid inputs.
+# Removing them does not change the set of valid inputs. ``$id`` is not one:
+# a ``$ref`` can point to it.
 TOOL_SCHEMA_DROP_KEYS: frozenset[str] = frozenset(
     {
-        "$id",
         "$schema",
         "$comment",
         "deprecated",
@@ -58,6 +58,25 @@ TOOL_SCHEMA_DROP_KEYS: frozenset[str] = frozenset(
         "writeOnly",
     }
 )
+
+# JSON Schema keywords whose direct children are *names* (property names,
+# reusable-subschema names, dependency triggers), NOT schema annotations. A
+# child key under one of these must never be dropped even when it happens to
+# equal a name in TOOL_SCHEMA_DROP_KEYS: e.g. a `$defs` entry named "title" is a
+# reusable subschema (referenced by `$ref: #/$defs/title`), and dropping it
+# leaves a dangling reference that breaks the tool schema.
+TOOL_SCHEMA_NAME_CONTAINERS: frozenset[str] = frozenset(
+    {
+        "properties",
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "dependentSchemas",
+    }
+)
+
+# Keywords whose value is literal data, not a schema, so it must not be rewritten.
+_TOOL_SCHEMA_LITERAL_KEYS: frozenset[str] = frozenset({"const", "default", "enum"})
 
 # Parameter names that are self-explanatory.  When ``description``
 # matches the name (case-insensitive prefix), it can be stripped.
@@ -186,6 +205,10 @@ def _cache_get(key: str) -> tuple[dict[str, Any], int, int] | None:
 
 
 def _cache_put(key: str, compacted: dict[str, Any], before: int, after: int) -> None:
+    from headroom.paths import retains_content
+
+    if not retains_content():
+        return  # HEADROOM_STATE=none: schemas are request content
     with _cache_lock:
         if len(_compaction_cache) >= _CACHE_MAX_ENTRIES:
             # Evict oldest entry (first key).
@@ -209,9 +232,11 @@ def compact_tool_schema_value(
 ) -> Any:
     """Recursively compact a tool-schema structure.
 
-    - Drops annotation keys (``TOOL_SCHEMA_DROP_KEYS``) unless they appear
-      as property *names* inside a ``properties`` object (e.g. a field
-      literally named ``"title"`` must survive).
+    - Drops annotation keys (``TOOL_SCHEMA_DROP_KEYS``) unless they appear as
+      *names* inside a name-container keyword (``TOOL_SCHEMA_NAME_CONTAINERS``,
+      e.g. ``properties`` or ``$defs``). A field literally named ``"title"`` or
+      a ``$defs`` subschema named ``"title"`` must survive.
+    - Copies literal values (``const``, ``default``, ``enum``) unchanged.
     - Normalises ``description`` strings by collapsing whitespace.
     """
     if isinstance(value, list):
@@ -220,18 +245,27 @@ def compact_tool_schema_value(
     if not isinstance(value, dict):
         return value
 
+    in_name_container = _parent_key in TOOL_SCHEMA_NAME_CONTAINERS
     compacted: dict[str, Any] = {}
     for key, child in value.items():
-        # Don't drop keys that are property *names* inside a JSON Schema
-        # `properties` object — only drop them when they are schema annotations.
-        if _parent_key != "properties" and key in TOOL_SCHEMA_DROP_KEYS:
+        # Don't drop keys that are *names* inside a JSON Schema name container
+        # (`properties`, `$defs`, `definitions`, ...) — a `$defs` entry named
+        # "title" is a reusable subschema referenced by `$ref`, not an
+        # annotation. Only drop these keys when they are schema annotations.
+        if not in_name_container and key in TOOL_SCHEMA_DROP_KEYS:
+            continue
+
+        if not in_name_container and key in _TOOL_SCHEMA_LITERAL_KEYS:
+            # deepcopy: the result is cached and must not share objects with the request
+            compacted[key] = copy.deepcopy(child)
             continue
 
         if key == "description" and isinstance(child, str):
             compacted[key] = " ".join(child.split())
             continue
 
-        compacted[key] = compact_tool_schema_value(child, key)
+        # A name is not a keyword: a field called "definitions" holds a plain schema.
+        compacted[key] = compact_tool_schema_value(child, None if in_name_container else key)
 
     return compacted
 

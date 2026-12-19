@@ -113,6 +113,22 @@ def record_scope_savings(scope: MutableMapping[str, Any], source: object, **valu
     record_savings({SAVINGS_ATTRIBUTION_TAG: ledger}, source, **values)
 
 
+def drain_scope_savings(scope: MutableMapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Take the rows middleware recorded on ``scope`` since the last call.
+
+    An HTTP request has one outcome, so its handler binds the scope ledger to
+    that outcome's tags (``bind_scope``). A WebSocket scope lives for many
+    turns, so its handler drains the ledger into each turn instead.
+    """
+    state = scope.get("state") if scope is not None else None
+    ledger = state.get(_SCOPE_KEY) if isinstance(state, dict) else None
+    if not isinstance(ledger, list) or not ledger:
+        return []
+    rows = [dict(item) for item in ledger if isinstance(item, dict)]
+    ledger.clear()
+    return rows
+
+
 def record_scope_timing(scope: MutableMapping[str, Any], stage: object, ms: float) -> None:
     """Attribute milliseconds spent outside the handler to a named stage.
 

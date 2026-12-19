@@ -467,7 +467,9 @@ class _StubCCRHandler:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    def serve_withheld_retrievals(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def serve_withheld_retrievals(
+        self, tool_calls: list[dict[str, Any]], history: Any = None
+    ) -> list[dict[str, Any]]:
         self.calls.append(tool_calls[0])
         return [RETRIEVE_RESULT]
 

@@ -14,9 +14,14 @@ The LLM can then call the tool or follow instructions to retrieve more data.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+from .history_index import HistoryIndex
+
+logger = logging.getLogger(__name__)
 
 # Tool name constant - used for matching tool calls
 CCR_TOOL_NAME = "headroom_retrieve"
@@ -382,7 +387,9 @@ class CCRToolInjector:
                     found.append(hash_key)
         return found
 
-    def verify_ownership(self, store: _HashOwnershipStore | None = None) -> list[str]:
+    def verify_ownership(
+        self, store: _HashOwnershipStore | None = None, *, history: HistoryIndex | None = None
+    ) -> list[str]:
         """Drop any detected hash the compression store doesn't recognize.
 
         The bracket-marker shape (``[... hash=...]``) is not unique to
@@ -407,6 +414,8 @@ class CCRToolInjector:
                 ``get_compression_store()`` (request-scoped if set, else
                 the global singleton) — the same resolution every other
                 CCR call site uses.
+            history: Index over the client's original request. A hash its
+                text answers is redeemable too: retrieval falls back to it.
 
         Returns:
             The filtered ``detected_hashes`` list (also updates
@@ -432,7 +441,25 @@ class CCRToolInjector:
                 # for it this turn, the same failure mode as CCR being off.
                 return False
 
-        self._detected_hashes = [h for h in self._detected_hashes if _safe_exists(h)]
+        def _in_history(hash_key: str) -> bool:
+            if history is None:
+                return False
+            try:
+                return history.contains(hash_key)
+            except Exception as e:  # noqa: BLE001 - history is a fallback, never a request failure
+                # Indexing hashes the request's text (MD5 is refused on FIPS
+                # builds); a failure reads as unavailable history, so the
+                # marker is judged by the store alone, as without history.
+                logger.warning(
+                    "CCR: history lookup failed for %s (%s); verifying against the store only",
+                    hash_key,
+                    type(e).__name__,
+                )
+                return False
+
+        self._detected_hashes = [
+            h for h in self._detected_hashes if _safe_exists(h) or _in_history(h)
+        ]
         return self._detected_hashes
 
     def inject_tool_definition(
@@ -558,6 +585,7 @@ class CCRToolInjector:
         tools: list[dict[str, Any]] | None = None,
         *,
         session_has_done_ccr: bool = False,
+        history: HistoryIndex | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, bool]:
         """Process a request, scanning for markers and injecting as needed.
 
@@ -577,6 +605,8 @@ class CCRToolInjector:
             tools: Request tools (may be None).
             session_has_done_ccr: PR-B7 sticky-on flag — when True,
                 register the tool regardless of this turn's marker scan.
+            history: Index over the client's original request; see
+                :meth:`verify_ownership`.
 
         Returns:
             Tuple of (updated_messages, updated_tools, tool_was_injected).
@@ -586,7 +616,7 @@ class CCRToolInjector:
         # Shape-only scanning also matches markers from other context tools;
         # drop hashes this proxy never actually stored before they can
         # drive tool injection (issue #2836).
-        self.verify_ownership()
+        self.verify_ownership(history=history)
 
         if not (self.has_compressed_content or session_has_done_ccr):
             return messages, tools, False
