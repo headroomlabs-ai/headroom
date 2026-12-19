@@ -37,7 +37,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -538,7 +538,9 @@ def _normalize_tool_search_mode(value: str) -> str:
     )
 
 
-def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> str | None:
+def _configure_tool_search_env(
+    env: dict[str, str], flag_value: str | None, *, foundry: bool | None = None
+) -> str | None:
     """Set ``ENABLE_TOOL_SEARCH`` in ``env`` so Claude Code keeps deferring tools.
 
     Precedence:
@@ -548,6 +550,9 @@ def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> s
        left untouched (the user's own Claude Code knob),
     3. the built-in mode-specific default (``true`` normally, ``false`` on
        Foundry).
+
+    ``foundry`` says whether Claude Code runs in Foundry mode; when omitted it is
+    read from ``CLAUDE_CODE_USE_FOUNDRY`` in ``env``.
 
     Returns the value written, or ``None`` when an existing environment value
     was deliberately left in place.
@@ -562,9 +567,9 @@ def _configure_tool_search_env(env: dict[str, str], flag_value: str | None) -> s
     existing = env.get(_TOOL_SEARCH_ENV)
     if existing is not None and existing.strip():
         return None
-    default = (
-        _TOOL_SEARCH_FOUNDRY_DEFAULT if env.get("CLAUDE_CODE_USE_FOUNDRY") else _TOOL_SEARCH_DEFAULT
-    )
+    if foundry is None:
+        foundry = _is_env_truthy(env.get("CLAUDE_CODE_USE_FOUNDRY", ""))
+    default = _TOOL_SEARCH_FOUNDRY_DEFAULT if foundry else _TOOL_SEARCH_DEFAULT
     env[_TOOL_SEARCH_ENV] = default
     return default
 
@@ -1723,6 +1728,7 @@ def _claim_wrap_key(
     current_value: str | None,
     *,
     port: int | None = None,
+    written: str | None = None,
 ) -> None:
     """Register this process as an owner of *key*, recording the true original.
 
@@ -1731,18 +1737,74 @@ def _claim_wrap_key(
     observe was not the pre-wrap one. Without that, a second wrap session
     captures the *first session's* proxy URL as the value to restore, and puts
     a dead proxy back into the file on exit (#3205).
+
+    With no live owner left, the record still holds when the settings value is
+    the URL it says wrap last wrote: every session that wrote it is gone, but
+    the value is wrap's, not the user's, so the recorded original stands.
     """
     owners = _read_wrap_owners(settings_path)
     entry = owners.get(key)
     live = _live_holders(entry)
-    inherited = bool(live) and isinstance(entry, dict) and "original" in entry
+    inherited = (
+        isinstance(entry, dict)
+        and "original" in entry
+        and (bool(live) or _is_recorded_wrap_write(entry, current_value, key=key))
+    )
     original = entry.get("original") if inherited and isinstance(entry, dict) else current_value
     me = _self_holder(port)
     me["inherited"] = inherited
     live = [h for h in live if h.get("pid") != me["pid"]]
     live.append(me)
     owners[key] = {"original": original, "holders": live}
+    if written is not None:
+        # The URL now in the settings file. It outlives the holder that wrote
+        # it when that session exits while a sibling still runs.
+        owners[key]["written"] = written
     _write_wrap_owners(settings_path, owners)
+
+
+def _is_recorded_wrap_write(entry: object, value: object, *, key: str) -> bool:
+    """Whether ``value`` is the URL the owner record says wrap last wrote.
+
+    Records from before ``written`` was stored never match: they cannot tell a
+    URL a departed sibling wrote from one the user typed, and these checks
+    decide whether settings get rewritten. See ``_is_legacy_wrap_leftover``.
+    """
+    if not isinstance(entry, dict) or not isinstance(value, str):
+        # Settings can clear a URL with JSON false; only a string can be wrap's.
+        return False
+    written = entry.get("written")
+    return isinstance(written, str) and value.strip() == written
+
+
+def _is_legacy_wrap_leftover(entry: object, value: object, *, key: str) -> bool:
+    """Whether ``value`` may be a stopped wrap proxy under an old owner record.
+
+    A record written before ``written`` existed does not say which URL wrap
+    wrote, so a departed sibling's URL on a port the record no longer lists
+    looks like the user's. A value that is exactly wrap's proxy URL for a
+    loopback port with nothing listening may be either, so it is only kept out
+    of the upstream choice; nothing is written back on this guess.
+    """
+    if not isinstance(entry, dict) or "written" in entry or not isinstance(value, str):
+        return False
+    port = _wrap_proxy_url_port(value, key=key)
+    return port is not None and _port_bind_error(port) is None
+
+
+def _wrap_proxy_url_port(value: str, *, key: str) -> int | None:
+    """The port of ``value`` if it is exactly the URL wrap writes to ``key``."""
+    if key == "ANTHROPIC_VERTEX_BASE_URL":
+        # The Vertex URL carries the project path, so it has no fixed form.
+        return None
+    match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", value.strip().removesuffix("/anthropic"))
+    if match is None or not 0 < int(match.group(1)) < 65536:
+        return None
+    port = int(match.group(1))
+    expected = f"http://127.0.0.1:{port}"
+    if key == "ANTHROPIC_FOUNDRY_BASE_URL":
+        expected = _foundry_proxy_url(expected)
+    return port if value.strip() == expected else None
 
 
 class _KeyRelease(NamedTuple):
@@ -1800,6 +1862,8 @@ def _release_wrap_key(
     trust_caller = mine is not None and not mine.get("inherited")
     if remaining and not force:
         owners[key] = {"original": original, "holders": remaining}
+        if "written" in entry:
+            owners[key]["written"] = entry["written"]
         _write_wrap_owners(settings_path, owners)
         return _KeyRelease(False, original, trust_caller, remaining[0])
     owners.pop(key, None)
@@ -1952,13 +2016,26 @@ def _check_and_clear_stale_wrap_marker(settings_path: Path, *, key: str) -> str 
             return None
         env_settings = settings.get("env") if isinstance(settings, dict) else None
         current_url = env_settings.get(key) if isinstance(env_settings, dict) else None
-        if current_url != expected_url:
-            # The user (or a newer session) has replaced the crashed writer's URL.
-            # Retire its stale marker without changing the current settings.
-            if _read_wrap_marker(settings_path) == marker:
-                _clear_wrap_marker(settings_path, key=key)
-            return None
         previous = marker.get("previous")
+        if current_url != expected_url:
+            # A sibling that exited while this marker's writer still ran can
+            # leave its own URL in the file. The owner record says wrap wrote
+            # it, so with no owner left it is restored like the marker's own.
+            entry = _read_wrap_owners(settings_path).get(key)
+            if (
+                _is_recorded_wrap_write(entry, current_url, key=key)
+                and not _live_holders(entry)
+                and isinstance(entry, dict)
+                and "original" in entry
+            ):
+                previous = entry["original"]
+            else:
+                # The user (or a newer session) has replaced the crashed
+                # writer's URL. Retire its stale marker without changing the
+                # current settings.
+                if _read_wrap_marker(settings_path) == marker:
+                    _clear_wrap_marker(settings_path, key=key)
+                return None
         click.echo(
             f"headroom: clearing stale {key} left by crashed wrap session (pid {marker.get('pid')})",
             err=True,
@@ -2220,7 +2297,7 @@ def _write_claude_wrap_base_url(
         # Claim before writing, so the recorded original is the value that was
         # there before *any* wrap session touched it -- not the previous
         # session's proxy URL (#3205).
-        _claim_wrap_key(path, key, previous, port=port)
+        _claim_wrap_key(path, key, previous, port=port, written=proxy_url)
         env_map[key] = proxy_url
         payload["env"] = env_map
         _write_text(path, json.dumps(payload, indent=2) + "\n")
@@ -6480,6 +6557,105 @@ def wrap_selfheal(marker: str | None) -> None:
 _LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
+def _is_this_proxy_url(url: str, *, port: int) -> bool:
+    """Whether ``url`` is a loopback URL on this proxy's port (forwarding to it would loop)."""
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        parsed_port = parsed.port
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() in _LOCAL_HOSTNAMES and parsed_port == port
+
+
+def _recorded_wrap_original(
+    settings_path: Path, key: str, current_url: str
+) -> tuple[bool, str | None]:
+    """The pre-wrap value of ``key`` that wrap recorded, if it wrote ``current_url``.
+
+    Only the URL the owner record says wrap last wrote, or the proxy URL of a
+    recorded writer, counts (stale-marker recovery makes the same check):
+    anything else was put there by the user and is not wrap's to replace. The owner record carries the true
+    original across concurrent sessions; the single-writer marker's
+    ``previous`` is the fallback (#3205). ``None`` as the value means the key
+    was absent before wrap wrote it.
+    """
+
+    def wrote(port: object) -> bool:
+        if not isinstance(port, int) or isinstance(port, bool):
+            return False
+        expected = f"http://127.0.0.1:{port}"
+        if key == "ANTHROPIC_FOUNDRY_BASE_URL":
+            expected = _foundry_proxy_url(expected)
+        return current_url.strip() == expected
+
+    entry = _read_wrap_owners(settings_path).get(key)
+    marker = _read_wrap_marker(settings_path)
+    marker = marker if marker is not None and marker.get("key") == key else None
+    holders = entry.get("holders") if isinstance(entry, dict) else None
+    ports = (
+        [h.get("port") for h in holders if isinstance(h, dict)] if isinstance(holders, list) else []
+    )
+    if marker is not None:
+        ports.append(marker.get("port"))
+    if not _is_recorded_wrap_write(entry, current_url, key=key) and not any(
+        wrote(port) for port in ports
+    ):
+        if _is_legacy_wrap_leftover(entry, current_url, key=key):
+            # Maybe a stopped sibling proxy, maybe the user's offline gateway:
+            # forward to neither and fall through to the other layers, as
+            # before the owner record was consulted at all.
+            return True, None
+        return False, None
+    if isinstance(entry, dict) and "original" in entry:
+        return True, entry["original"]
+    if marker is not None and "previous" in marker:
+        return True, marker["previous"]
+    return False, None
+
+
+def _foundry_upstream_from_claude_env(
+    claude_env_layers: Sequence[tuple[str, Mapping[str, object]]],
+    *,
+    port: int,
+    wrap_settings_source: str,
+    wrap_original: tuple[bool, str | None] = (False, None),
+) -> str | None:
+    """The Foundry endpoint Claude Code would use, for the proxy to forward to.
+
+    Read from the same layers as ``CLAUDE_CODE_USE_FOUNDRY`` (shell and Claude
+    settings): ``ANTHROPIC_FOUNDRY_BASE_URL``, else the URL derived from
+    ``ANTHROPIC_FOUNDRY_RESOURCE``. This proxy's own URL is never the upstream:
+    it is dropped from its layer, so a lower-precedence gateway it was hiding
+    still wins. ``wrap_original`` is ``_recorded_wrap_original`` for the
+    settings file wrap writes: when wrap wrote the URL there, the value it
+    recorded before writing stands in for it, so an original gateway, or an
+    original empty value that clears lower layers, is honoured before crash
+    recovery restores it. Any other URL there is the user's and is kept.
+    """
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    wrote, original = wrap_original
+    layers = []
+    for source, values in claude_env_layers:
+        url = str(values.get(key) or "").strip()
+        in_wrap_file = source == wrap_settings_source
+        if url and (_is_this_proxy_url(url, port=port) or (in_wrap_file and wrote)):
+            values = {k: v for k, v in values.items() if k != key}
+            if (
+                in_wrap_file
+                and wrote
+                and isinstance(original, str)
+                and not _is_this_proxy_url(original, port=port)
+            ):
+                values[key] = original
+        layers.append((source, values))
+    claude_env = claude_effective_env(*layers)
+    url = claude_env.get(key, ("", ""))[0]
+    if url:
+        return url
+    resource = claude_env.get("ANTHROPIC_FOUNDRY_RESOURCE", ("", ""))[0]
+    return _foundry_upstream_url(resource) if resource else None
+
+
 def _detect_inbound_anthropic_upstream(port: int) -> str | None:
     """Return a pre-set ANTHROPIC_BASE_URL that is NOT this proxy, else None.
 
@@ -6712,12 +6888,24 @@ def claude(
         # than the full ANTHROPIC_FOUNDRY_BASE_URL.  When the URL is absent we derive
         # it from the resource name so the proxy has an upstream to forward to.
         foundry_upstream = None
-        if os.environ.get("CLAUDE_CODE_USE_FOUNDRY") and not bedrock_on:
-            foundry_upstream = os.environ.get("ANTHROPIC_FOUNDRY_BASE_URL")
-            if not foundry_upstream:
-                resource = os.environ.get("ANTHROPIC_FOUNDRY_RESOURCE", "").strip()
-                if resource:
-                    foundry_upstream = _foundry_upstream_url(resource)
+        # Claude Code reads these flags like CLAUDE_CODE_USE_BEDROCK, from the
+        # shell and its settings files: "0" or "false" leaves the mode off, and
+        # the session goes to ANTHROPIC_BASE_URL.
+        foundry_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_FOUNDRY", ("", ""))[0])
+        if foundry_on and not bedrock_on:
+            foundry_upstream = _foundry_upstream_from_claude_env(
+                _claude_env_sources,
+                port=port,
+                wrap_settings_source=str(_wrap_settings_path),
+                wrap_original=_recorded_wrap_original(
+                    _wrap_settings_path,
+                    "ANTHROPIC_FOUNDRY_BASE_URL",
+                    str(
+                        _claude_settings_env(_wrap_settings_path).get("ANTHROPIC_FOUNDRY_BASE_URL")
+                        or ""
+                    ),
+                ),
+            )
 
         # Detect Vertex mode: with CLAUDE_CODE_USE_VERTEX=1, Claude Code IGNORES
         # ANTHROPIC_BASE_URL and authenticates to Google Vertex with GCP ADC. The
@@ -6727,7 +6915,8 @@ def claude(
         # real regional Vertex host (derived per-request from the path's
         # location) using Claude Code's own ADC token — no API key, no creds held
         # by Headroom. This is the turnkey Vertex compression path.
-        use_vertex = bool(os.environ.get("CLAUDE_CODE_USE_VERTEX")) and not bedrock_on
+        vertex_on = _is_env_truthy(_claude_env.get("CLAUDE_CODE_USE_VERTEX", ("", ""))[0])
+        use_vertex = vertex_on and not bedrock_on
         proxy_url = _claude_proxy_base_url(port)
         vertex_upstream = _vertex_target_api_url_from_claude_env(proxy_url) if use_vertex else None
 
@@ -7002,7 +7191,9 @@ def claude(
 
         # Issue #746: keep Claude Code's on-demand tool loading on through the
         # proxy so tool schemas are not eagerly materialized into local context.
-        _tool_search_value = _configure_tool_search_env(env, tool_search)
+        _tool_search_value = _configure_tool_search_env(
+            env, tool_search, foundry=foundry_on and not use_bedrock
+        )
         if _wrote_project_settings[0]:
             _resolved_tool_search_value = env.get(_TOOL_SEARCH_ENV, "")
             _saved_tool_search[0] = _write_claude_wrap_tool_search(
