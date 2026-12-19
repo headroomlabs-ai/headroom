@@ -39,7 +39,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -1522,12 +1522,15 @@ def request_compression_store(store: CompressionStore | None) -> Iterator[None]:
         _request_ccr_store.reset(token)
 
 
-def refuse_shared_store_when_stateless(stateless: bool) -> None:
+def refuse_shared_store_when_stateless(
+    stateless: bool, environ: Mapping[str, str] = os.environ
+) -> None:
     """Stateless mode keeps retrieval content in this process only.
 
     A shared CCR backend (Redis or a plugin) or the shared ``/v1/compress``
     session store would send original content off the host, so either one
     with ``--stateless`` / ``HEADROOM_STATELESS`` is a startup error.
+    ``environ`` lets a preset check validate settings before they are exported.
 
     Raises:
         ConfigurationError: ``stateless`` and a shared store is configured.
@@ -1536,10 +1539,10 @@ def refuse_shared_store_when_stateless(stateless: bool) -> None:
 
     if not stateless:
         return
-    backend_type = (os.environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
+    backend_type = (environ.get("HEADROOM_CCR_BACKEND") or "").strip().lower()
     if backend_type not in ("", "memory", "sqlite"):
         setting = f"HEADROOM_CCR_BACKEND={backend_type}"
-    elif os.environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip():
+    elif environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip():
         setting = "HEADROOM_COMPRESS_SESSION_STORE"
     else:
         return

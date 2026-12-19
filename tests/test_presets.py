@@ -8,8 +8,10 @@ from unittest.mock import patch
 import pytest
 
 from headroom import presets
+from headroom.cache.compression_store import refuse_shared_store_when_stateless
 from headroom.cli.doctor import check_preset
 from headroom.exceptions import ConfigurationError
+from headroom.paths import stateless_env_enabled
 
 
 @pytest.fixture(autouse=True)
@@ -57,13 +59,38 @@ def test_gateway_stateless_refuses_a_shared_session_store():
     assert "secret" not in str(err.value)
 
 
-def test_gateway_stateless_accepts_a_shared_store_with_shared_ccr():
+@pytest.mark.parametrize(
+    "shared",
+    [
+        {
+            "HEADROOM_CCR_BACKEND": "redis",
+            "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
+        },
+        {"HEADROOM_CCR_BACKEND": "redis"},
+    ],
+    ids=["redis-ccr-and-session-store", "redis-ccr"],
+)
+def test_gateway_stateless_refuses_what_the_stateless_startup_guard_refuses(shared):
+    # The preset turns stateless mode on, and startup then refuses any shared
+    # store (refuse_shared_store_when_stateless); the preset and doctor must too.
+    env = {presets.PRESET_ENV: "gateway-stateless", **shared}
+    with pytest.raises(ConfigurationError, match="HEADROOM_PRESET=provider"):
+        presets.apply_preset(env)
+    assert check_preset({presets.PRESET_ENV: "gateway-stateless", **shared}).status == "fail"
+    with pytest.raises(ConfigurationError):
+        refuse_shared_store_when_stateless(stateless_env_enabled(env["HEADROOM_STATELESS"]), env)
+
+
+def test_gateway_stateless_accepts_a_shared_store_with_shared_ccr_when_stateful():
+    # Only with stateless mode turned off does startup accept a shared store.
     env = {
         presets.PRESET_ENV: "gateway-stateless",
         "HEADROOM_COMPRESS_SESSION_STORE": "redis://cache:6379/0",
         "HEADROOM_CCR_BACKEND": "redis",
+        "HEADROOM_STATELESS": "0",
     }
     assert presets.apply_preset(env) == "gateway-stateless"
+    refuse_shared_store_when_stateless(stateless_env_enabled(env["HEADROOM_STATELESS"]), env)
 
 
 @pytest.mark.parametrize(

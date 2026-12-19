@@ -4,7 +4,8 @@ A preset fills in a few environment variables before the proxy reads its
 configuration. Anything the operator set (environment, settings.json, CLI flag)
 wins, except under ``provider-zdr``: there a value that would keep request
 content longer than a provider's "No content" retention tier allows is refused.
-``gateway-stateless`` refuses a shared session store while CCR stays on one replica.
+``gateway-stateless`` refuses any shared store while stateless mode is on, as
+startup does, and a shared session store while CCR stays on one replica.
 """
 
 from __future__ import annotations
@@ -136,7 +137,8 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
     """Raise ConfigurationError for a value the active preset cannot honour.
 
     Under ``provider-zdr``: any value that loosens retention. Under
-    ``gateway-stateless``: a shared session store while CCR stays on one replica.
+    ``gateway-stateless``: any shared store while stateless mode is on (the
+    startup guard refuses it), else a shared session store with replica-local CCR.
     """
     name = active_preset(environ)
     if name == "gateway-stateless":
@@ -154,8 +156,22 @@ def refuse_loosening(environ: Mapping[str, str]) -> None:
 
 
 def _refuse_shared_sessions_with_local_ccr(environ: Mapping[str, str]) -> None:
-    # Replicas would share transcripts whose CCR markers resolve only on the
-    # replica that wrote them (headroom/cache/shared_sessions.py).
+    # The preset turns stateless mode on, and startup then refuses every shared
+    # store; judge the same effective values here so preset and doctor agree.
+    if stateless_env_enabled(environ.get("HEADROOM_STATELESS")):
+        from headroom.cache.compression_store import refuse_shared_store_when_stateless
+
+        try:
+            refuse_shared_store_when_stateless(True, environ)
+        except ConfigurationError as exc:
+            raise ConfigurationError(
+                f"{exc} {PRESET_ENV}=gateway-stateless runs stateless; for a gateway with "
+                f"a shared Redis use {PRESET_ENV}=provider."
+            ) from exc
+        return
+    # Stateless mode turned off: replicas would share transcripts whose CCR
+    # markers resolve only on the replica that wrote them
+    # (headroom/cache/shared_sessions.py).
     # Unset CCR follows the session store to Redis; memory and SQLite (a file
     # on one host, and memory again in stateless mode) stay on this replica.
     store = environ.get("HEADROOM_COMPRESS_SESSION_STORE", "").strip()
