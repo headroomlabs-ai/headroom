@@ -50,6 +50,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -57,6 +58,7 @@ from typing import TYPE_CHECKING, Any
 
 from headroom.ccr_files import FileRetrieval
 
+from ..cache.compression_store import admit_deferred, defer_writes, without_pins
 from ..cache.prefix_replay import prefix_replay_enabled, recomputing_earlier_turn
 from ..config import (
     DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS,
@@ -3962,6 +3964,64 @@ class ContentRouter(Transform):
         )
         return result, (time.perf_counter() - t0) * 1000
 
+    def _timed_compress_holding_writes(
+        self,
+        hold: bool,
+        content: str,
+        context: str,
+        bias: float,
+        precomputed_detection: DetectionResult | None = None,
+    ) -> tuple[RouterCompressionResult, float, list[Any]]:
+        """:meth:`_timed_compress`, with its CCR writes held back when ``hold``.
+
+        Held writes are returned for ordered admission; otherwise none are.
+        """
+        with defer_writes(hold) as held:
+            result, ms = self._timed_compress(content, context, bias, precomputed_detection)
+        return result, ms, held
+
+    def _admit_in_message_order(
+        self,
+        misses: list[Any],
+        results: list[tuple[RouterCompressionResult, float]],
+        held_writes: list[list[Any]],
+        hits: list[tuple[Any, tuple[str, ...]]],
+        compression_store: Any = None,
+    ) -> tuple[list[Any], list[tuple[RouterCompressionResult, float]]]:
+        """Pin hits' entries and make misses' held writes in message order.
+
+        Under prefix replay every replica must keep the same entries when the
+        store has room for only some, so admission follows message order, not
+        worker timing or what the result cache holds. A miss whose write is
+        refused, or a hit whose entry an earlier write evicted, is compressed
+        again with writes going straight in: its producer then sees the
+        refusal and keeps that output verbatim, as a serial pass would. The
+        returned tasks and results are the misses plus any such hits, for the
+        merge pass (which overwrites the hit's slot).
+        """
+        # (slot, task, miss result or None for a hit, miss held writes, hit hashes)
+        steps: list[tuple[int, Any, Any, list[Any], tuple[str, ...]]] = [
+            (task[0], task, result, held, ())
+            for task, result, held in zip(misses, results, held_writes)
+        ]
+        steps += [(task[0], task, None, [], hashes) for task, hashes in hits]
+        steps.sort(key=lambda step: step[0])
+        tasks: list[Any] = []
+        outcomes: list[tuple[RouterCompressionResult, float]] = []
+        for _, task, result, held, hit_hashes in steps:
+            if result is None:
+                if self._markers_currently_retrievable(
+                    hit_hashes, compression_store=compression_store
+                ):
+                    continue
+            elif admit_deferred(held):
+                tasks.append(task)
+                outcomes.append(result)
+                continue
+            tasks.append(task)
+            outcomes.append(self._timed_compress(task[1], task[2], task[3], task[6]))
+        return tasks, outcomes
+
     def compress(
         self,
         content: str,
@@ -7417,11 +7477,13 @@ class ContentRouter(Transform):
         _PendingTask = tuple[int, str, str, float, str, bool, "DetectionResult | None"]
         pending_tasks: list[_PendingTask] = []
         # Prefix replay must forward the same bytes from every replica. When
-        # the CCR store has room for only some of this pass's entries, the
-        # entries admitted are the first to store: so misses compress one at a
-        # time in message order, and the result cache (a hit pins its entry
-        # ahead of earlier misses) is not read.
+        # the CCR store has room for only some of this pass's entries, which
+        # are kept must not depend on worker timing or on what the result
+        # cache holds: misses compress in parallel with their CCR writes held
+        # back, then hits' entries are pinned and misses' writes are made in
+        # message order (see the admission step after Pass 2).
         replay_admission_in_order = prefix_replay_enabled()
+        ordered_hits: list[tuple[_PendingTask, tuple[str, ...]]] = []
 
         # #856 P2b (flag-gated, default off): net-cost frozen-floor unlock.
         # Without the flag, every message in the provider's prefix cache
@@ -7833,18 +7895,34 @@ class ContentRouter(Transform):
                     _diag[i] = "passthrough:cache_skip"
                 continue
 
-            # Tier 2: result cache — reuse compressed output
-            cached = (
-                None
-                if replay_admission_in_order
-                else self._cache.get(content_key, kwargs.get("compression_store"))
-            )
-            if cached is not None and not self._cached_markers_retrievable(
-                content_key,
-                compression_store=kwargs.get("compression_store"),
-            ):
-                self._cache.invalidate(content_key)
-                cached = None
+            # Tier 2: result cache — reuse compressed output. Under replay the
+            # lookup must not pin the hit's entries yet: they are pinned with
+            # the misses' writes, in message order, after Pass 2.
+            with without_pins() if replay_admission_in_order else nullcontext():
+                cached = self._cache.get(content_key, kwargs.get("compression_store"))
+                if cached is not None and not self._cached_markers_retrievable(
+                    content_key,
+                    compression_store=kwargs.get("compression_store"),
+                ):
+                    self._cache.invalidate(content_key)
+                    cached = None
+            if cached is not None and replay_admission_in_order:
+                hit_hashes = self._cache.get_marker_hashes(content_key)
+                if hit_hashes:
+                    ordered_hits.append(
+                        (
+                            (
+                                i,
+                                content,
+                                context,
+                                msg_bias,
+                                content_key,
+                                enforce_reversibility,
+                                None if force_kompress else detection,
+                            ),
+                            hit_hashes,
+                        )
+                    )
             if cached is not None:
                 cached_compressed, cached_ratio, cached_strategy = cached
                 # Cache-churn fix: if a verdict was frozen for this block on a
@@ -7948,86 +8026,91 @@ class ContentRouter(Transform):
             )
 
         # --- Pass 2: Parallel compression of all cache-miss messages ---
-        if pending_tasks:
+        if pending_tasks or ordered_hits:
             _ccr_store = self._resolve_ccr_store(kwargs.get("compression_store"))
             _ccr_write_seq_before = (
                 getattr(_ccr_store, "write_seq", None) if _ccr_store is not None else None
             )
-            max_workers = (
-                1 if replay_admission_in_order else min(len(pending_tasks), _compress_workers())
-            )
+            max_workers = min(len(pending_tasks), _compress_workers())
             t_parallel_start = time.perf_counter()
+            # Under replay each task's CCR writes are held back, then made in
+            # message order by the admission step below.
+            held_writes: list[list[Any]] = []
 
             if max_workers <= 1 or len(pending_tasks) == 1:
                 # Single task or parallelism disabled — compress inline
                 task_results = []
                 for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
                     t0 = time.perf_counter()
-                    deadline_s = _compression_deadline_seconds() if len(pending_tasks) == 1 else 0.0
-                    if deadline_s:
-                        box: dict[str, Any] = {}
+                    with defer_writes(replay_admission_in_order) as held:
+                        deadline_s = (
+                            _compression_deadline_seconds() if len(pending_tasks) == 1 else 0.0
+                        )
+                        if deadline_s:
+                            box: dict[str, Any] = {}
 
-                        def _run(
-                            _box: dict[str, Any] = box,
-                            _content: str = task_content,
-                            _context: str = task_ctx,
-                            _bias: float = task_bias,
-                            _detection: DetectionResult | None = task_detection,
-                        ) -> None:
-                            try:
-                                _box["result"] = self.compress(
-                                    _content,
-                                    context=_context,
-                                    bias=_bias,
-                                    precomputed_detection=_detection,
+                            def _run(
+                                _box: dict[str, Any] = box,
+                                _content: str = task_content,
+                                _context: str = task_ctx,
+                                _bias: float = task_bias,
+                                _detection: DetectionResult | None = task_detection,
+                            ) -> None:
+                                try:
+                                    _box["result"] = self.compress(
+                                        _content,
+                                        context=_context,
+                                        bias=_bias,
+                                        precomputed_detection=_detection,
+                                    )
+                                except BaseException as exc:  # noqa: BLE001
+                                    _box["error"] = exc
+
+                            # ponytail: daemon watchdog cannot stop native GIL holds; native layer owns that fix.
+                            # #3486/#3556: `threading.Thread` does NOT copy the calling
+                            # thread's `contextvars.Context`, so the watchdog thread
+                            # would otherwise see the ContextVar *default*
+                            # `_PerRequestRuntimeState` instead of the state this
+                            # `apply()` call bound — silently losing force_kompress /
+                            # target_ratio / kompress_model / compression_policy /
+                            # read-protection sets for this request. Snapshot the
+                            # context now and run `_run` inside it on the worker
+                            # thread so it observes exactly what the calling thread
+                            # would have.
+                            _watchdog_ctx = copy_context()
+                            worker = threading.Thread(
+                                target=_watchdog_ctx.run,
+                                args=(_run,),
+                                name="headroom-single-compress-watchdog",
+                                daemon=True,
+                            )
+                            worker.start()
+                            worker.join(deadline_s)
+                            if worker.is_alive():
+                                logger.warning(
+                                    "ContentRouter single-cache-miss compression exceeded %.1fs; "
+                                    "failing open via PASSTHROUGH",
+                                    deadline_s,
                                 )
-                            except BaseException as exc:  # noqa: BLE001
-                                _box["error"] = exc
-
-                        # ponytail: daemon watchdog cannot stop native GIL holds; native layer owns that fix.
-                        # #3486/#3556: `threading.Thread` does NOT copy the calling
-                        # thread's `contextvars.Context`, so the watchdog thread
-                        # would otherwise see the ContextVar *default*
-                        # `_PerRequestRuntimeState` instead of the state this
-                        # `apply()` call bound — silently losing force_kompress /
-                        # target_ratio / kompress_model / compression_policy /
-                        # read-protection sets for this request. Snapshot the
-                        # context now and run `_run` inside it on the worker
-                        # thread so it observes exactly what the calling thread
-                        # would have.
-                        _watchdog_ctx = copy_context()
-                        worker = threading.Thread(
-                            target=_watchdog_ctx.run,
-                            args=(_run,),
-                            name="headroom-single-compress-watchdog",
-                            daemon=True,
-                        )
-                        worker.start()
-                        worker.join(deadline_s)
-                        if worker.is_alive():
-                            logger.warning(
-                                "ContentRouter single-cache-miss compression exceeded %.1fs; "
-                                "failing open via PASSTHROUGH",
-                                deadline_s,
-                            )
-                            r = RouterCompressionResult(
-                                compressed=task_content,
-                                original=task_content,
-                                strategy_used=CompressionStrategy.PASSTHROUGH,
-                            )
-                        elif "error" in box:
-                            raise box["error"]
+                                r = RouterCompressionResult(
+                                    compressed=task_content,
+                                    original=task_content,
+                                    strategy_used=CompressionStrategy.PASSTHROUGH,
+                                )
+                            elif "error" in box:
+                                raise box["error"]
+                            else:
+                                r = box["result"]
                         else:
-                            r = box["result"]
-                    else:
-                        r = self.compress(
-                            task_content,
-                            context=task_ctx,
-                            bias=task_bias,
-                            precomputed_detection=task_detection,
-                        )
-                    compress_ms = (time.perf_counter() - t0) * 1000
-                    task_results.append((r, compress_ms))
+                            r = self.compress(
+                                task_content,
+                                context=task_ctx,
+                                bias=task_bias,
+                                precomputed_detection=task_detection,
+                            )
+                        compress_ms = (time.perf_counter() - t0) * 1000
+                        task_results.append((r, compress_ms))
+                    held_writes.append(held)
             else:
                 # Parallel compression via thread pool.
                 # #3486/#3556: `ThreadPoolExecutor.submit` does NOT copy the
@@ -8039,6 +8122,7 @@ class ContentRouter(Transform):
                 # concurrently — it raises `RuntimeError` — so the snapshot
                 # must not be shared/reused across submissions) and run
                 # `_timed_compress` inside it on the worker thread.
+                task_results = []
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = []
                     for _, task_content, task_ctx, task_bias, _, _, task_detection in pending_tasks:
@@ -8046,14 +8130,27 @@ class ContentRouter(Transform):
                         futures.append(
                             executor.submit(
                                 _task_ctx_snapshot.run,
-                                self._timed_compress,
+                                self._timed_compress_holding_writes,
+                                replay_admission_in_order,
                                 task_content,
                                 task_ctx,
                                 task_bias,
                                 task_detection,
                             )
                         )
-                    task_results = [f.result() for f in futures]
+                    for future in futures:
+                        r, compress_ms, held = future.result()
+                        task_results.append((r, compress_ms))
+                        held_writes.append(held)
+
+            if replay_admission_in_order:
+                pending_tasks, task_results = self._admit_in_message_order(
+                    pending_tasks,
+                    task_results,
+                    held_writes,
+                    ordered_hits,
+                    compression_store=kwargs.get("compression_store"),
+                )
 
             parallel_ms = (time.perf_counter() - t_parallel_start) * 1000
             compressor_timing["parallel_compress_total"] = parallel_ms

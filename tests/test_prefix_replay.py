@@ -919,3 +919,51 @@ def test_two_results_competing_for_the_last_ccr_room_are_admitted_in_message_ord
     assert len(_ccr_hashes(reference)) == 2  # one of the two later writes was refused
     assert _ccr_hashes([reference[4]])  # the first in message order got the room
     assert run(start) == reference
+
+
+def test_replay_compresses_a_tails_results_concurrently(monkeypatch):
+    # Ordered CCR admission must not cost the parallel pass: the two later
+    # results of one tail compress at the same time, and every marker resolves.
+    import threading
+    import time
+
+    from headroom.cache import compression_store as cs
+    from headroom.cache.prefix_replay import replay_apply
+    from headroom.transforms.content_router import ContentRouter
+    from headroom.transforms.pipeline import TransformPipeline
+
+    monkeypatch.setenv("HEADROOM_PREFIX_MODE", "replay")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    original = ContentRouter._timed_compress
+    lock = threading.Lock()
+    running = [0, 0]  # now, most at once
+
+    def slow(self, *args, **kw):
+        with lock:
+            running[0] += 1
+            running[1] = max(running)
+        try:
+            time.sleep(0.3)
+            return original(self, *args, **kw)
+        finally:
+            with lock:
+                running[0] -= 1
+
+    monkeypatch.setattr(ContentRouter, "_timed_compress", slow)
+    store = cs.CompressionStore(max_entries=1000)
+    kwargs = {"model_limit": 128_000}
+    pipeline = TransformPipeline()
+    with cs.request_compression_store(store):
+        sent = replay_apply(
+            lambda m, frozen: pipeline.apply(m, "gpt-4o", frozen_message_count=frozen, **kwargs),
+            _two_result_tail_conversation(),
+            tenant="t",
+            pipeline="openai",
+            model="gpt-4o",
+            kwargs=kwargs,
+            use_memo=False,
+        ).messages
+
+    assert running[1] >= 2, "a tail's results should compress concurrently"
+    assert len(_ccr_hashes(sent)) == 3
+    assert all(store.retrieve(h) is not None for h in _ccr_hashes(sent))
