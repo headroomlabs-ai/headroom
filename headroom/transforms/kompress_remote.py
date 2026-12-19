@@ -151,21 +151,35 @@ class RemoteKompressBatch:
         self._inference = threading.Lock()
         self._active = 0
         self._unbilled_since = 0.0
+        # Seconds and tokens of the current busy period (calls overlapping in time).
+        self._busy_seconds = 0.0
+        self._busy_tokens = 0
 
-    def start_timer(self) -> None:
+    def start_timer(self, tokens: int) -> None:
         with self._lock:
             if not self._active:
                 self._unbilled_since = time.monotonic()
+                self._busy_seconds = 0.0
+                self._busy_tokens = 0
             self._active += 1
+            self._busy_tokens += max(0, tokens)
 
-    def stop_timer(self) -> float:
-        """Charge the union of active intervals, excluding gaps between waves."""
+    def stop_timer(self) -> tuple[float, float]:
+        """Charge the union of active intervals, excluding gaps between waves.
+
+        Returns ``(elapsed, seconds_per_token)``. The rate divides the busy
+        period's wall time by the tokens of every call in it, so four blocks
+        finishing together in one POST project the next block at their
+        combined throughput, not as if one block took the whole interval.
+        """
         with self._lock:
             now = time.monotonic()
             elapsed = now - self._unbilled_since
             self._unbilled_since = now
             self._active -= 1
-            return elapsed
+            self._busy_seconds += elapsed
+            rate = self._busy_seconds / self._busy_tokens if self._busy_tokens else 0.0
+            return elapsed, rate
 
     def task_done(self) -> None:
         """Release a partial wave once no more workers could join it."""

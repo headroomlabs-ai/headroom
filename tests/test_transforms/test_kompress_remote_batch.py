@@ -154,9 +154,50 @@ def test_batch_wall_time_excludes_overlaps_and_idle_gaps(monkeypatch):
     clock = iter([1.0, 4.0, 5.0, 20.0, 22.0])
     monkeypatch.setattr(kompress_remote, "time", SimpleNamespace(monotonic=lambda: next(clock)))
     batch = RemoteKompressBatch(2, 3)
-    batch.start_timer()
-    batch.start_timer()
-    assert batch.stop_timer() == 3
-    assert batch.stop_timer() == 1
-    batch.start_timer()
-    assert batch.stop_timer() == 2
+    batch.start_timer(100)
+    batch.start_timer(300)
+    assert batch.stop_timer() == (3, 3 / 400)
+    assert batch.stop_timer() == (1, 4 / 400)
+    batch.start_timer(50)
+    assert batch.stop_timer() == (2, 2 / 50)
+
+
+def test_router_projects_the_next_wave_at_the_batch_throughput(monkeypatch):
+    # Four blocks share one 0.34 s POST; a 4x larger fifth block then needs
+    # ~0.34 s at that throughput and fits the 1.16 s left of a 1.5 s budget.
+    # Charging the whole interval to one block projected 1.36 s and skipped it.
+    import time
+
+    from headroom.transforms import content_router
+
+    monkeypatch.setenv("HEADROOM_KOMPRESS_ENDPOINT", "https://example.test")
+    monkeypatch.setenv("HEADROOM_KOMPRESS_ENDPOINT_BATCH_PATH", "/compress_batch")
+    monkeypatch.setenv("HEADROOM_COMPRESS_WORKERS", "4")
+    monkeypatch.setattr(content_router, "_ml_stage_deadline_seconds", lambda: 1.5)
+    router = ContentRouter(ContentRouterConfig(ccr_inject_marker=False))
+    paths = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        paths.append(request.url.path)
+        if "contents" in payload:
+            time.sleep(0.34)
+            return httpx.Response(
+                200, json={"results": [{"compressed": c[:30]} for c in payload["contents"]]}
+            )
+        return httpx.Response(200, json={"compressed": payload["content"][:30]})
+
+    client = router._get_remote_kompress()
+    client._client.close()
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
+    large = " ".join(sample(i) for i in range(10, 14))
+    try:
+        msgs = [{"role": "tool", "content": sample(i)} for i in range(4)]
+        msgs.append({"role": "tool", "content": large})
+        result = router.apply(
+            msgs, Tokenizer(), force_kompress=True, min_tokens_to_compress=10, target_ratio=0.3
+        )
+        assert "/compress_batch" in paths
+        assert result.messages[-1]["content"] == large[:30]
+    finally:
+        client.close()

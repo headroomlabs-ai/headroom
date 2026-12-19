@@ -5692,8 +5692,13 @@ class ContentRouter(Transform):
                 return None
         return elided, _estimate_tokens(elided)
 
-    def _charge_ml_time(self, elapsed: float, text: str) -> None:
+    def _charge_ml_time(
+        self, elapsed: float, text: str, *, seconds_per_token: float | None = None
+    ) -> None:
         """Bill *elapsed* seconds of ML work to this request's budget.
+
+        *seconds_per_token* overrides ``elapsed / tokens(text)`` for calls that
+        shared one remote batch, where *elapsed* covers every item in it.
 
         Also records the worst seconds-per-token seen so far, which is what the
         admission check in :meth:`_try_ml_compressor` projects the NEXT block
@@ -5708,6 +5713,9 @@ class ContentRouter(Transform):
             if not state.ml_budget_active:
                 return
             state.ml_elapsed += max(0.0, elapsed)
+            if seconds_per_token is not None:
+                state.ml_seconds_per_token = max(state.ml_seconds_per_token, seconds_per_token)
+                return
             tokens = _estimate_tokens(text)
             if tokens > 0 and elapsed > 0.0:
                 state.ml_seconds_per_token = max(state.ml_seconds_per_token, elapsed / tokens)
@@ -6005,7 +6013,7 @@ class ContentRouter(Transform):
                             compress_kwargs["_batch"] = _ml_state.remote_batch
                         batch = compress_kwargs.get("_batch")
                         if batch is not None:
-                            batch.start_timer()
+                            batch.start_timer(_estimate_tokens(text_to_compress))
                         _ml_started = time.monotonic()
                         try:
                             result = compressor.compress(text_to_compress, **compress_kwargs)
@@ -6015,12 +6023,15 @@ class ContentRouter(Transform):
                             # same non-preemptible wall clock as a passing one,
                             # and not charging for it let a request retry its
                             # way past the ceiling.
-                            elapsed = (
-                                batch.stop_timer()
-                                if batch is not None
-                                else time.monotonic() - _ml_started
-                            )
-                            self._charge_ml_time(elapsed, text_to_compress)
+                            if batch is not None:
+                                elapsed, batch_rate = batch.stop_timer()
+                                self._charge_ml_time(
+                                    elapsed, text_to_compress, seconds_per_token=batch_rate
+                                )
+                            else:
+                                self._charge_ml_time(
+                                    time.monotonic() - _ml_started, text_to_compress
+                                )
                         compressed = result.compressed
                         compressed_tokens = result.compressed_tokens
                         if _yield_governor is not None and _yield_governor.enabled:
