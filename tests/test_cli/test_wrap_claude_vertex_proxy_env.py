@@ -1289,6 +1289,9 @@ def test_wrap_claude_foundry_keeps_the_original_after_a_sibling_exits_and_the_ow
         ("https://user-edit.example/anthropic", "https://user-edit.example/anthropic"),
         # A local gateway of the user's that is running is kept too.
         ("http://127.0.0.1:4000/anthropic", "http://127.0.0.1:4000/anthropic"),
+        # Stopped, it cannot be told from a departed sibling's proxy: neither
+        # is forwarded to, and the shell gateway is used as before.
+        ("http://127.0.0.1:4001/anthropic", "https://gateway.example/anthropic"),
     ],
 )
 def test_wrap_claude_foundry_recovers_a_legacy_owner_record_without_written(
@@ -1383,6 +1386,59 @@ def test_stale_wrap_cleanup_leaves_a_url_cleared_with_false(
     alive.add(2222)
     assert wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key) is None
     assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] is False
+
+
+def test_legacy_owner_record_never_rewrites_a_stopped_loopback_gateway(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An older Headroom left an owner record without "written"; the user then
+    # pointed the key at their own local gateway, which is stopped right now.
+    # Its URL has wrap's form, so it is ambiguous: cleanup and the next claim
+    # must leave it as the user's value instead of restoring the old original.
+    key = "ANTHROPIC_FOUNDRY_BASE_URL"
+    gateway = "https://project.example/anthropic"
+    offline = "http://127.0.0.1:4001/anthropic"
+    settings = tmp_path / ".claude" / "settings.local.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"env": {key: gateway}}), encoding="utf-8")
+    pid = [1111]
+    alive: set[int] = set()
+    monkeypatch.setattr(wrap_mod.os, "getpid", lambda: pid[0])
+    monkeypatch.setattr(wrap_mod, "_pid_alive", lambda p: p in alive)
+    monkeypatch.setattr(wrap_mod, "_proc_identity", lambda p: ("test", float(p)))
+    monkeypatch.setattr(wrap_mod, "_port_bind_error", lambda _port: None)
+    for owner, port in ((1111, 8787), (2222, 8788)):
+        pid[0] = owner
+        alive.add(owner)
+        _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+            wrap_mod._foundry_proxy_url(f"http://127.0.0.1:{port}"),
+            foundry_mode=True,
+            settings_path=settings,
+            port=port,
+        )
+    release = wrap_mod._release_wrap_key(settings, key)
+    wrap_mod._rehome_wrap_marker(
+        settings, key=key, survivor=release.survivor, original=release.original
+    )
+    alive.clear()
+    owners = wrap_mod._read_wrap_owners(settings)
+    del owners[key]["written"]
+    wrap_mod._write_wrap_owners(settings, owners)
+    settings.write_text(json.dumps({"env": {key: offline}}), encoding="utf-8")
+    # The upstream choice forwards to neither it nor the old project gateway.
+    assert wrap_mod._recorded_wrap_original(settings, key, offline) == (True, None)
+
+    pid[0] = 3333
+    alive.add(3333)
+    assert wrap_mod._check_and_clear_stale_wrap_marker(settings, key=key) is None
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"][key] == offline
+    _REAL_WRITE_CLAUDE_WRAP_BASE_URL(
+        wrap_mod._foundry_proxy_url("http://127.0.0.1:8789"),
+        foundry_mode=True,
+        settings_path=settings,
+        port=8789,
+    )
+    assert wrap_mod._read_wrap_owners(settings)[key]["original"] == offline
 
 
 def test_wrap_claim_keeps_a_user_edit_made_after_every_owner_exited(

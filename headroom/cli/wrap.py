@@ -1766,18 +1766,28 @@ def _claim_wrap_key(
 def _is_recorded_wrap_write(entry: object, value: object, *, key: str) -> bool:
     """Whether ``value`` is the URL the owner record says wrap last wrote.
 
-    Records from before ``written`` was stored do not say which URL wrap wrote.
-    For them, a value that is exactly the URL wrap writes for a loopback port
-    with nothing listening on it counts: a sibling that exited may have written
-    it on a port the record no longer lists, and its proxy is gone. A gateway
-    the user set has another form or is still running, so it is kept.
+    Records from before ``written`` was stored never match: they cannot tell a
+    URL a departed sibling wrote from one the user typed, and these checks
+    decide whether settings get rewritten. See ``_is_legacy_wrap_leftover``.
     """
     if not isinstance(entry, dict) or not isinstance(value, str):
         # Settings can clear a URL with JSON false; only a string can be wrap's.
         return False
-    if "written" in entry:
-        written = entry.get("written")
-        return isinstance(written, str) and value.strip() == written
+    written = entry.get("written")
+    return isinstance(written, str) and value.strip() == written
+
+
+def _is_legacy_wrap_leftover(entry: object, value: object, *, key: str) -> bool:
+    """Whether ``value`` may be a stopped wrap proxy under an old owner record.
+
+    A record written before ``written`` existed does not say which URL wrap
+    wrote, so a departed sibling's URL on a port the record no longer lists
+    looks like the user's. A value that is exactly wrap's proxy URL for a
+    loopback port with nothing listening may be either, so it is only kept out
+    of the upstream choice; nothing is written back on this guess.
+    """
+    if not isinstance(entry, dict) or "written" in entry or not isinstance(value, str):
+        return False
     port = _wrap_proxy_url_port(value, key=key)
     return port is not None and _port_bind_error(port) is None
 
@@ -6590,6 +6600,11 @@ def _recorded_wrap_original(
     if not _is_recorded_wrap_write(entry, current_url, key=key) and not any(
         wrote(port) for port in ports
     ):
+        if _is_legacy_wrap_leftover(entry, current_url, key=key):
+            # Maybe a stopped sibling proxy, maybe the user's offline gateway:
+            # forward to neither and fall through to the other layers, as
+            # before the owner record was consulted at all.
+            return True, None
         return False, None
     if isinstance(entry, dict) and "original" in entry:
         return True, entry["original"]
