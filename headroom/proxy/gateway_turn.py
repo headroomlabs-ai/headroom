@@ -863,15 +863,14 @@ class PendingTurnRegistry:
         dropped with a WARNING (a missing row is safer than a double booking)."""
         with self._lock:
             turn.deadline = self._clock() + seconds
-            # Its body is still held, so it stays charged to the byte budget.
+            # Its body is still held, so it stays charged to the byte budget
+            # (admission counts it; only the count bound drops a retry).
             if self._awaiting_claim.get(turn.turn_id) is not turn:
                 self._awaiting_bytes += turn.size_bytes
             self._awaiting_claim[turn.turn_id] = turn
             self._awaiting_claim.move_to_end(turn.turn_id)
             overflow = []
-            while len(self._awaiting_claim) > self.max_entries or (
-                len(self._awaiting_claim) > 1 and 0 < self.max_bytes < self._awaiting_bytes
-            ):
+            while len(self._awaiting_claim) > self.max_entries:
                 _, dropped = self._awaiting_claim.popitem(last=False)
                 self._awaiting_bytes -= dropped.size_bytes
                 overflow.append(dropped.turn_id)
@@ -909,13 +908,19 @@ class PendingTurnRegistry:
                 for t in self._turns.values()
                 if t.in_flight and t.turn_id != turn.turn_id
             )
-            fits_beside_in_flight = in_flight_bytes + turn.size_bytes <= self.max_bytes
+            # Turns awaiting a claim hold their bodies too and cannot be
+            # evicted for room either: count them like the in-flight ones.
+            fits_beside_in_flight = (
+                in_flight_bytes + self._awaiting_bytes + turn.size_bytes <= self.max_bytes
+            )
             # A body larger than the whole budget does not empty the registry.
             limit_bytes = 0 < turn.size_bytes <= self.max_bytes
             while self._turns:
                 over_count = len(self._turns) >= self.max_entries
-                counted = self._awaiting_bytes + (
-                    self._bytes if fits_beside_in_flight else self._bytes - in_flight_bytes
+                counted = (
+                    self._bytes + self._awaiting_bytes
+                    if fits_beside_in_flight
+                    else self._bytes - in_flight_bytes
                 )
                 over_bytes = limit_bytes and counted + turn.size_bytes > self.max_bytes
                 if not over_count and not over_bytes:

@@ -380,7 +380,8 @@ def test_responses_redrive_charges_only_what_the_continuation_adds():
 
 def test_a_turn_awaiting_a_claim_stays_charged_to_the_byte_budget():
     """A turn kept for a claim retry still holds its body: new bodies are
-    admitted against it, and the awaiting turns are held to the budget too."""
+    admitted against it, without evicting for room it alone keeps, and no
+    retry is dropped for bytes (its claim may already be in Redis)."""
     registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
     awaiting = _pending("awaiting", 60 * KB)
     registry.register(awaiting)
@@ -391,9 +392,13 @@ def test_a_turn_awaiting_a_claim_stays_charged_to_the_byte_budget():
     assert registry.get("a") is None and registry.get("b") is not None
     assert registry.get("awaiting") is awaiting
 
-    for i in range(3):
-        extra = _pending(f"late{i}", 60 * KB)
-        registry.register(extra)
-        registry.pop(extra.turn_id)
-        registry.retry_claim(extra, 30)
-    assert registry.stats()["bytes"] <= 100 * KB + 30 * KB
+    big = _pending("big", 90 * KB)
+    registry.register(big)
+    registry.pop("big")
+    registry.retry_claim(big, 30)
+    # Past the budget beside the retries alone: live turns are held to it, and
+    # nothing is evicted for room only the retries keep.
+    registry.register(_pending("c", 30 * KB))
+    registry.register(_pending("d", 30 * KB))
+    assert registry.get("c") is not None and registry.get("d") is not None
+    assert registry.get("awaiting") is awaiting and registry.get("big") is big
