@@ -217,6 +217,17 @@ impl TextCrusher {
             .map(|i| segments[i].as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        // Dropping segments can change Markdown context (a dropped divider
+        // moves a fence into a list; a mid-line split starts a quoted fence).
+        // Keep the input if the output has a fence the input did not.
+        let input_blocks = fence_blocks(content);
+        if has_fence_in_container(&compressed)
+            || fence_blocks(&compressed)
+                .iter()
+                .any(|b| !input_blocks.contains(b))
+        {
+            return Self::passthrough(content, n);
+        }
         let orig_tok = count_tokens(content);
         let comp_tok = count_tokens(&compressed);
         TextCrusherResult {
@@ -429,6 +440,31 @@ fn ends_html_block(line: &str, end: HtmlBlockEnd, skip: usize) -> bool {
             .is_some_and(|rest| rest.contains(m)),
         HtmlBlockEnd::BlankLine => line.trim().is_empty(),
     }
+}
+
+/// Every top-level fenced block in `text`, byte-for-byte from opener to
+/// closer (or to EOF, trailing blank lines included).
+fn fence_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut open: Option<(u8, usize)> = None;
+    for line in text.split('\n') {
+        if let Some(fence) = open {
+            cur.push(line);
+            if is_closing_fence(line, fence) {
+                blocks.push(cur.join("\n"));
+                cur.clear();
+                open = None;
+            }
+        } else if let Some(fence) = opening_fence(line) {
+            open = Some(fence);
+            cur.push(line);
+        }
+    }
+    if open.is_some() {
+        blocks.push(cur.join("\n"));
+    }
+    blocks
 }
 
 /// True if a backtick or tilde fence may open inside a list item or block
@@ -1172,31 +1208,6 @@ Final sentence summarizing throughput and safety guarantees.\n";
         assert_eq!(split_segments("Acme Inc. announced the deal.").len(), 1);
     }
 
-    /// Every top-level fenced block in `text`, byte-for-byte from opener to
-    /// closer (or to EOF, trailing blank lines included).
-    fn fence_blocks(text: &str) -> Vec<String> {
-        let mut blocks = Vec::new();
-        let mut cur: Vec<&str> = Vec::new();
-        let mut open: Option<(u8, usize)> = None;
-        for line in text.split('\n') {
-            if let Some(fence) = open {
-                cur.push(line);
-                if is_closing_fence(line, fence) {
-                    blocks.push(cur.join("\n"));
-                    cur.clear();
-                    open = None;
-                }
-            } else if let Some(fence) = opening_fence(line) {
-                open = Some(fence);
-                cur.push(line);
-            }
-        }
-        if open.is_some() {
-            blocks.push(cur.join("\n"));
-        }
-        blocks
-    }
-
     /// Inputs with a fence inside a list item (each must pass through unchanged).
     const LIST_FENCE_FIXTURES: &[&str] = &[
         "- Example\n\n    ```sh\n    echo inner\n\n```\necho outer\n```\n\nFollowing paragraph.",
@@ -1398,6 +1409,30 @@ Final sentence summarizing throughput and safety guarantees.\n";
                 r.compressed.len() < input.len(),
                 "not compressed:\n{fixture}"
             );
+        }
+    }
+
+    /// Devin cases: dropping a thematic break moves a fence into a list, and
+    /// a mid-line split starts a quoted or listed fence. The output check
+    /// keeps the input whenever selection changes fence structure.
+    #[test]
+    fn selection_that_changes_fence_context_keeps_input() {
+        let prefix = "Routine status line with enough words to rank.\n".repeat(3);
+        for fixture in [
+            "Routine status line with enough words to rank.\nRoutine status line with enough words to rank.\n- Run the deployment check before continuing\n- - -\n  ```sh\n  echo deploy\n```\nVerify the deployment result after the command.",
+            "The generated example uses this prefix. > ```shell-session\nRead the deployment notes before proceeding.",
+            "The generated example uses this prefix. - ```shell-session\nRead the deployment notes before proceeding.",
+        ] {
+            let input = format!("{prefix}{fixture}");
+            for ratio in [None, Some(0.3), Some(0.5)] {
+                let out = TextCrusher::default().compress(&input, "", ratio).compressed;
+                let in_blocks = fence_blocks(&input);
+                assert!(
+                    !has_fence_in_container(&out)
+                        && fence_blocks(&out).iter().all(|b| in_blocks.contains(b)),
+                    "fence context changed ({ratio:?}):\n{out}"
+                );
+            }
         }
     }
 
