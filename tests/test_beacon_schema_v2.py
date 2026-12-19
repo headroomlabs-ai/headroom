@@ -1109,6 +1109,35 @@ def test_only_a_known_credential_kind_is_staged_and_the_harness_is_pooled(beacon
     ]
 
 
+def test_a_login_request_the_middleware_stamps_as_codex_is_counted_under_codex(
+    beacon_on, monkeypatch
+):
+    # Codex Desktop's User-Agent names no known harness; the middleware stamps
+    # X-Client: codex on the Responses path. The credential row must use that
+    # identity, not the headers as they arrived.
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.server import HeadroomProxy, ProxyConfig, create_app
+
+    async def fake_handle(self, request):  # noqa: ANN001
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(HeadroomProxy, "handle_openai_responses", fake_handle)
+    with TestClient(create_app(ProxyConfig())) as client:
+        S._staged_credentials.clear()
+        response = client.post(
+            "/v1/responses",
+            headers={
+                "user-agent": "Codex Desktop/1.2.3",
+                "authorization": "Bearer header.payload.signature",
+            },
+            json={"model": "gpt-5.3-codex"},
+        )
+        assert response.status_code == 200
+        assert dict(S._staged_credentials) == {("codex", "oauth"): 1}
+
+
 def test_the_known_client_list_covers_every_harness_the_proxy_can_name():
     from headroom.proxy.auth_policy import CLIENT_UA_MAP
     from headroom.telemetry.context import _KNOWN_WRAP_AGENTS

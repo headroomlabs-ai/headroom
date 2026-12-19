@@ -4878,9 +4878,16 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                 headers.get("x-claude-code-session-id"), headers.get("x-claude-code-agent-id")
             )
             # Login or API key, per harness, for the same beacon. Only the
-            # kind leaves this call, never any part of the credential.
+            # kind leaves this call, never any part of the credential. `headers`
+            # was copied before the Codex stamp above, so apply the stamp here:
+            # the harness row must be the one the handlers will see.
             try:
-                record_credential(classify_client(headers), classify_credential(headers))
+                client_headers = (
+                    {**headers, "x-client": "codex"}
+                    if request.scope.get("headroom_codex_client_stamped")
+                    else headers
+                )
+                record_credential(classify_client(client_headers), classify_credential(headers))
             except Exception:
                 logger.debug("record_credential failed", exc_info=True)
         try:
