@@ -17,10 +17,10 @@ up with:
    total booked less the starting baseline;
 2. no credit is booked twice: it is at most the same sum taken in send order,
    one frame at a time (so a retry after an unkeyed record books nothing new);
-3. the baseline ends where the last record of the conversation left it: what
-   the record of the newest-sent frame that had ended left (that frame's total
-   plus any deferred credit it booked), or the highest deferred total booked;
-   nothing held for a frame a closed socket never answered;
+3. the baseline ends where ``_expected_left`` says, worked out from the schedule
+   alone: the newest-sent ended frame's total when it completes, else what the
+   last record of any kind left, and never less than the deferred credit that
+   record booked; nothing held for a frame a closed socket never answered;
 4. a transcript that only grows books each removed token once, in any order;
 5. frames that never overlap and never fail book exactly the send-order figures,
    so a later compaction still counts as fresh.
@@ -55,7 +55,6 @@ class _Run:
     records: dict[str, list[int]] = field(default_factory=dict)  # conversation -> steps
     closes: list[int] = field(default_factory=list)  # steps at which the socket closed
     left: dict[str, int] = field(default_factory=dict)  # baseline each record left
-    lefts: dict[tuple[str, int], int] = field(default_factory=dict)  # (conversation, step) -> left
 
 
 def _frame(spec: _Spec) -> _WsFrame:
@@ -131,12 +130,12 @@ def _book(run: _Run, booking: _WsFrame, step: int) -> None:
         novel = run.ledger.novel(key, cap, booking.baseline, floor=booking.floor)
         assert novel is not None
         parts: list[Any] = [(key, novel)]
-        run.left[key] = run.lefts[(key, step)] = run.ledger._seen[key]
+        run.left[key] = run.ledger._seen[key]
     else:
         parts = []
         for key, cap, baseline, floor, _saved in booking.parts:
             parts.append((key, run.ledger.novel(key, cap, baseline, floor=floor)))
-            run.left[key] = run.lefts[(key, step)] = run.ledger._seen[key]
+            run.left[key] = run.ledger._seen[key]
     for key, novel in parts:
         run.fresh[key] = run.fresh.get(key, 0) + novel
         run.records.setdefault(key, []).append(step)
@@ -191,6 +190,43 @@ def _play(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]
     return run
 
 
+def _expected_left(
+    specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]]
+) -> dict[str, int]:
+    """The baseline each conversation ends at, from the schedule alone.
+
+    Nothing here reads the code under test: a record that prices a conversation
+    leaves ``max(base, deferred credit)``. ``base`` is the frame's own total when
+    it is the newest-sent frame of the conversation to have ended on the socket,
+    else what the last record of any kind (keyed, or an unkeyed one booking
+    deferred parts) left. The deferred credit is the largest total among the
+    conversation's frames that ended without a record, since the last record
+    that could book them; a keyed record books its own conversation's, an
+    unkeyed one every conversation's. A close drops both.
+    """
+    credit = {c: t for c, t in start.items() if t}
+    newest: dict[str, int] = {}  # conversation -> newest-sent frame ended on this socket
+    deferred: dict[str, int] = {}  # conversation -> largest total ended without a record
+    for op, i in steps:
+        spec = specs[i] if i >= 0 else None
+        if op == "close":
+            newest, deferred = {}, {}
+        elif op in ("reject", "end") and spec is not None:
+            if spec.conv is not None:
+                newest[spec.conv] = max(newest.get(spec.conv, -1), i)
+            if spec.end == "complete" and op == "end":
+                if spec.kind == "keyed":
+                    held = spec.total if newest[spec.conv] == i else credit.get(spec.conv, 0)
+                    credit[spec.conv] = max(held, deferred.pop(spec.conv, 0))
+                else:  # no conversation of its own: it books every deferred one
+                    for conv, cap in deferred.items():
+                        credit[conv] = max(credit.get(conv, 0), cap)
+                    deferred = {}
+            elif spec.conv is not None:
+                deferred[spec.conv] = max(deferred.get(spec.conv, 0), spec.total)
+    return credit
+
+
 def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int]]) -> str | None:
     run = _play(specs, start, steps)
     for conv, begin in start.items():
@@ -207,19 +243,7 @@ def _check(specs: list[_Spec], start: dict[str, int], steps: list[tuple[str, int
             return f"{conv}: lost credit, fresh {fresh} < {max(0, peak - begin)}"
         if fresh > max(chain, max(0, peak - begin)):
             return f"{conv}: booked twice, fresh {fresh} > send-order {chain}"
-        # The baseline the last record left: the newest-sent frame that had
-        # ended on its socket, or the highest deferred total it booked.
-        at = run.records[conv][-1]
-        opened = max([c for c in run.closes if c < at], default=-1)
-        before = max([r for r in run.records[conv] if opened < r < at], default=opened)
-        ended = [s for s in specs if s.conv == conv and opened < s.resolved_at <= at]
-        deferred = [s.total for s in ended if before < s.resolved_at < at]
-        # An older record that ends late restores what the newest-sent ended
-        # frame's own record left (the deferred credit it booked included),
-        # not that frame's bare total: a frame sent against that credit keeps it.
-        newest = ended[-1]
-        held = run.lefts.get((conv, newest.resolved_at), newest.total)
-        expected = max([held, *deferred])
+        expected = _expected_left(specs, start, steps).get(conv)
         left = run.ledger._seen.get(conv)
         if left != expected:
             return f"{conv}: baseline {left}, the last record left {expected}"

@@ -1599,3 +1599,41 @@ async def test_a_late_completion_keeps_the_credit_a_retry_was_sent_against(
     assert [r[:2] for r in rows] == [(2_048, 0), (1_024, 1_024), (2_048, 2_048)]
     m = handler.metrics
     assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (5_120, 2_048)
+
+
+@pytest.mark.asyncio
+async def test_a_late_completion_keeps_the_credit_an_incremental_record_left(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, _ten_and_one_per_million: Any
+) -> None:
+    """The 12-19 review, second round: A (1,024), B (2,048) and C (1,024) of
+    one conversation are sent and bound. C completes, B fails, and an
+    unchanged incremental frame completes with usage: it names no
+    conversation, so it books B's deferred 2,048 as a part and leaves the
+    conversation at 2,048. The 2,048 retry goes out against that credit. A then
+    completes: it restores what the incremental record left, not C's 1,024,
+    so the retry replays all 2,048 and books none new (2,048 replayed, 0 fresh)."""
+    handler, ledger = _handler(monkeypatch, tmp_path)
+
+    await _run_ws_session(
+        handler,
+        [
+            _create(_ONE_BIG, thread_id="tX"),
+            _create(_TWO_BIG, thread_id="tX"),
+            _create([*_ONE_BIG, _message("user", "Which?")], thread_id="tX"),
+            _create([_message("user", "Go on.")], previous_response_id="resp_3"),
+            _create(_TWO_BIG, thread_id="tX"),
+        ],
+        [
+            [_created(1)],
+            [_created(2)],
+            [_created(3), _completed(3, 0, 3_072), _ended(2, "failed")],
+            [_created(4), _completed(4, 0, 500)],
+            [_completed(1, 0, 1_024), _created(5), _completed(5, 2_048, 1_024)],
+        ],
+        pipelined=frozenset({1, 2}),
+    )
+
+    rows = [_row(e) for e in _rows(ledger)]
+    assert [r[:2] for r in rows] == [(1_024, 0), (2_048, 1_024), (1_024, 1_024), (2_048, 2_048)]
+    m = handler.metrics
+    assert (m.tokens_saved_total, m.new_input_saved_tokens_total) == (6_144, 2_048)
