@@ -104,6 +104,7 @@ class GatewayTurn:
         self._turn_id: str | None = None
         self._ccr_armed = False
         self._steering_block: str | None = None
+        self._breakpoint_placed = False
         # Set by the compress handler from the session id (see CompressTurn);
         # hooks see it as ``TurnContext.conversation``.
         self.conversation: str | None = None
@@ -277,7 +278,9 @@ class GatewayTurn:
             and not (self.responses_shape or self.native_shape)
             and self.provider == "anthropic"
         ):
-            place_unmarked_breakpoint(self._fields["body"], self.body.get("messages"))
+            self._breakpoint_placed = place_unmarked_breakpoint(
+                self._fields["body"], self.body.get("messages")
+            )
         if not (self.responses_shape or self.native_shape) and "anthropic" in (
             self.provider,
             provider_for_model(self.model_name),
@@ -376,6 +379,7 @@ class GatewayTurn:
             ttl_seconds=self.caps.turn_ttl_seconds,
             history=self.body,
             steering_block=self._steering_block,
+            breakpoint_placed=self._breakpoint_placed,
         )
         return defer
 

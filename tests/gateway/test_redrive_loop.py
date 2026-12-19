@@ -512,6 +512,36 @@ def test_anthropic_shape_redrive(headroom_client, fake_provider, make_gateway) -
     assert registry_of(headroom_client).get(result.turn_id) is None
 
 
+def test_an_opted_in_anthropic_redrive_keeps_the_placed_breakpoint(
+    fake_provider, make_gateway
+) -> None:
+    """``place_breakpoint`` marked round 0's transcript, and the provider wrote
+    that prefix to its cache. The re-drive continues from the hook's unmarked
+    messages: it must carry a breakpoint too, or round 1 pays the prefix again."""
+    from tests.gateway.fake_provider import has_cache_control
+
+    redrive_hook_ext.register()
+    fake_provider.script(
+        [
+            anthropic_tool_use_response(
+                SEARCH, {"query": "query db"}, anthropic_usage(200, 9, 0, 150), tool_use_id="t1"
+            ),
+            anthropic_text_response("Rows fetched.", anthropic_usage(260, 7, 150, 0)),
+        ]
+    )
+    gw = make_gateway(can_redrive=True, can_relay_response=True)
+    block = gw.gateway_block
+    gw.gateway_block = lambda body, headers=None: {**block(body, headers), "place_breakpoint": True}
+
+    result = gw.turn(_anthropic_body(), "anthropic-breakpoint")
+
+    assert result.path == "loop", result.fail_open_reason
+    first, second = fake_provider.calls
+    assert has_cache_control(first.messages)
+    assert has_cache_control(second.messages)
+    assert not has_cache_control(_anthropic_body()["messages"])
+
+
 def test_stale_retry_replays_last_redrive_without_double_billing(
     headroom_client, fake_provider, make_gateway
 ) -> None:

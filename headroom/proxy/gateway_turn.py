@@ -774,6 +774,9 @@ class PendingTurn:
     # Responses turns: how many messages the hooks' view of the pre-shaping
     # body had, so a re-drive can tell the view from what a hook appended.
     view_len: int | None = None
+    # ``gateway.place_breakpoint`` marked this Anthropic body's transcript; a
+    # re-drive marks its own the same way, or it pays the cached prefix again.
+    breakpoint_placed: bool = False
 
     @property
     def tool_call_provider(self) -> str:
@@ -2305,6 +2308,7 @@ def register_pending_turn(
     ttl_seconds: float | None = None,
     history: Any = None,
     steering_block: str | None = None,
+    breakpoint_placed: bool = False,
 ) -> PendingTurn | None:
     """Register the turn when there is something to wait for; ``None`` otherwise.
     ``ttl_seconds`` is the gateway's hint, already capped; else the registry's."""
@@ -2333,6 +2337,7 @@ def register_pending_turn(
         wire_shape=wire_shape,
         history=history if ccr_armed else None,
         steering_block=steering_block,
+        breakpoint_placed=breakpoint_placed,
         view_len=(
             len(ctx.messages)
             if ctx is not None and wire_shape == "openai_responses" and ctx.messages is not None
@@ -2702,6 +2707,8 @@ def _redrive_payload(turn: PendingTurn, step: Step) -> dict[str, Any]:
         from headroom.proxy.output_steering import with_openai_chat_steering
 
         redrive_body["messages"] = with_openai_chat_steering(step.messages, turn.steering_block)
+        if turn.breakpoint_placed:
+            place_unmarked_breakpoint(redrive_body, step.messages)
     if step.tools is not None and turn.responses_shape:
         set_responses_tools(redrive_body, step.tools)
     elif step.tools is not None:
