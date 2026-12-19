@@ -712,7 +712,8 @@ fn is_progress_update_of(segment: &str, next: &str) -> bool {
 }
 
 /// True when `segment` carries a progress indicator: `%`, a digit `/` digit
-/// count (`3/10`), or a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`.
+/// count (`3/10`), a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`, or
+/// a curl meter row.
 fn shows_progress(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     let fraction = bytes
@@ -723,25 +724,37 @@ fn shows_progress(segment: &str) -> bool {
         .collect::<Vec<_>>()
         .windows(3)
         .any(|w| w[0] == w[1] && w[1] == w[2] && "#=█▓▒░".contains(w[0]));
-    segment.contains('%') || fraction || bar || curl_meter_time_fields(segment) >= 3
+    segment.contains('%') || fraction || bar || is_curl_meter_row(segment)
 }
 
-/// Count of curl meter time columns in `segment` (`--:--:--` or `0:00:03`);
-/// a curl data row has three (total, spent, left) and no `%`.
-fn curl_meter_time_fields(segment: &str) -> usize {
-    segment
-        .split_whitespace()
-        .filter(|token| {
-            let parts: Vec<&str> = token.split(':').collect();
-            parts.len() == 3
-                && (parts.iter().all(|p| *p == "--")
-                    || parts.iter().enumerate().all(|(i, p)| {
-                        !p.is_empty()
-                            && (i == 0 || p.len() == 2)
-                            && p.bytes().all(|b| b.is_ascii_digit())
-                    }))
+/// True when `segment` is a curl meter data row: twelve columns (three
+/// percentages, sizes and speeds with optional `k`/`M`/`G`/`T`/`P` units,
+/// then total, spent and left times as `--:--:--` or `0:00:03`, then the
+/// current speed). It has no `%`, unlike the meter header.
+fn is_curl_meter_row(segment: &str) -> bool {
+    let columns: Vec<&str> = segment.split_whitespace().collect();
+    let is_amount = |token: &str| {
+        let digits = token.trim_end_matches(['k', 'M', 'G', 'T', 'P']);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    };
+    let is_time = |token: &str| {
+        let parts: Vec<&str> = token.split(':').collect();
+        parts.len() == 3
+            && (parts.iter().all(|p| *p == "--")
+                || parts.iter().enumerate().all(|(i, p)| {
+                    !p.is_empty()
+                        && (i == 0 || p.len() == 2)
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                }))
+    };
+    columns.len() == 12
+        && columns.iter().enumerate().all(|(i, column)| {
+            if (8..11).contains(&i) {
+                is_time(column)
+            } else {
+                is_amount(column)
+            }
         })
-        .count()
 }
 
 /// Levels carried by the `\r`-separated segments of a line, for lines that
@@ -2003,10 +2016,11 @@ impl LogCompressor {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
         // never shares a shape with a classified one. A labeled line with an
-        // unlabeled `\r` segment that is not a progress frame also counts,
-        // ranked by the shape of that text, so an `INFO` frame cannot hide
-        // the cause after it (`INFO Downloading 10%\rpermission denied`)
-        // and a bare redraw beside an `INFO` line is not a candidate.
+        // unlabeled `\r` segment also counts, ranked by the shape of that
+        // segment alone, so an `INFO` frame cannot hide the cause after it
+        // (`INFO Checking cache\rNo space left on device`), while progress
+        // frames beside distinct `INFO` lines share one shape and rank below
+        // a rarer cause.
         let unclassified: Vec<(&LogLine, String)> = log_lines
             .iter()
             .filter_map(|l| {
@@ -2020,9 +2034,7 @@ impl LogCompressor {
                     let causes: Vec<&str> = body
                         .split('\r')
                         .filter(|segment| {
-                            !shows_progress(segment)
-                                && self.levels.classify_with_confidence(segment).0
-                                    == LogLevel::Unknown
+                            self.levels.classify_with_confidence(segment).0 == LogLevel::Unknown
                         })
                         .collect();
                     line_shape(&causes.join(" "))
@@ -4285,5 +4297,28 @@ mod tests {
         assert!(out.contains("0:00:02  0:00:02 --:--:-- 4402k"), "{out}");
         assert!(!out.contains("3150k\r"), "{out}");
         assert!(out.contains("HTTP 503\rHTTP 200"), "{out}");
+    }
+
+    #[test]
+    fn percent_in_unlabeled_cause_beside_info_is_still_a_fallback_candidate() {
+        let special = [(
+            100,
+            "INFO Checking cache\rNo space left on device (100% used)".to_string(),
+        )];
+        let out = compress_without_ccr(&routine_log_with(&special, 200), Default::default());
+        assert!(out.contains("No space left on device (100% used)"), "{out}");
+    }
+
+    #[test]
+    fn timed_http_attempts_are_not_curl_meter_rows() {
+        let line = "HTTP 503 total 0:00:03 spent 0:00:02 left 0:00:01\r\
+                    HTTP 200 total 0:00:04 spent 0:00:04 left 0:00:00\r\
+                    ERROR unexpected response";
+        let out = compress_without_ccr(
+            &routine_log_with(&[(101, line.to_string())], 200),
+            Default::default(),
+        );
+        assert!(out.contains("HTTP 503 total 0:00:03"), "{out}");
+        assert!(out.contains("HTTP 200 total 0:00:04"), "{out}");
     }
 }
