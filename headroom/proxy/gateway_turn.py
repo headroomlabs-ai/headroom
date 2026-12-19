@@ -898,18 +898,18 @@ class PendingTurnRegistry:
 
 
 def _held_bytes(turn: PendingTurn) -> int:
-    """Approximate bytes a parked turn holds: its body plus what the re-drive added.
+    """Approximate bytes a parked turn holds: its body plus what it keeps beside it.
 
-    The continuation shares objects with the body (the transcript, under
-    ``messages`` or a Responses ``input``), so anything already reachable from
-    the body is not charged again; only new objects (retrieved originals, tool
-    results) are.
+    The retrieval history (the client's original body) and the continuation
+    share objects with the body (an unchanged system prompt, the transcript
+    under ``messages`` or a Responses ``input``), so anything already
+    reachable from the body is not charged again; only new objects (original
+    tool outputs, retrieved originals, tool results) are.
     """
     held = approx_bytes(turn.body)
-    if turn.history is not None:  # the client's original body, kept for retrieval
-        held += approx_bytes(turn.history)
     pending = turn.runner.pending_request if turn.runner is not None else None
-    if not pending:
+    extras = [item for item in (turn.history, pending) if item]
+    if not extras:
         return held
     charged: set[int] = set()
     stack: list[Any] = [turn.body]
@@ -923,7 +923,7 @@ def _held_bytes(turn: PendingTurn) -> int:
             stack.extend(item.values())
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
-    stack = [pending]
+    stack = extras
     while stack:
         item = stack.pop()
         if id(item) in charged:

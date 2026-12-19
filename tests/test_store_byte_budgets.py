@@ -177,6 +177,16 @@ def test_pending_turn_charges_the_history_it_keeps_for_retrieval():
     assert registry.get("old") is None and registry.get("armed") is not None
 
 
+def test_pending_turn_history_sharing_the_body_is_charged_once():
+    """An unchanged system prompt the body shares with the history costs once."""
+    turn = _pending("armed", 1 * KB)
+    system = "s" * 60 * KB
+    turn.body["system"] = system
+    turn.history = {"system": system, "messages": turn.body["messages"]}
+    PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB).register(turn)
+    assert turn.size_bytes < 70 * KB
+
+
 def test_pending_keeps_one_turn_larger_than_the_budget():
     registry = PendingTurnRegistry(ttl_seconds=100, max_entries=1000, max_bytes=100 * KB)
     registry.register(_pending("small", 10 * KB))
