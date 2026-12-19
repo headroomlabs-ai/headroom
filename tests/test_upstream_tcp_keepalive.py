@@ -29,7 +29,6 @@ from headroom.proxy.tcp_keepalive import (
     DARWIN_TCP_RXT_CONNDROPTIME,
     PROBE_COUNT,
     PROBE_INTERVAL_SECONDS,
-    WINDOWS_TCP_MAXRT,
     KeepaliveNetworkBackend,
     install_tcp_keepalive,
     keepalive_socket_options,
@@ -121,7 +120,7 @@ def test_options_turn_keepalive_on_with_the_idle_time_this_platform_names() -> N
 def test_options_bound_unacknowledged_data_to_keepalives_whole_detection_window() -> None:
     unacked = unacked_timeout_option(42 + PROBE_INTERVAL_SECONDS * PROBE_COUNT)
 
-    if sys.platform in ("linux", "darwin", "win32"):
+    if sys.platform in ("linux", "darwin"):
         assert unacked is not None
         assert unacked in keepalive_socket_options(42)
 
@@ -131,7 +130,7 @@ def test_options_bound_unacknowledged_data_to_keepalives_whole_detection_window(
     [
         ("linux", 18, (socket.IPPROTO_TCP, 18, 30_000)),
         ("darwin", None, (socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME, 30)),
-        ("win32", None, (socket.IPPROTO_TCP, WINDOWS_TCP_MAXRT, 30)),
+        ("win32", None, None),  # Windows gives up after 5 retransmissions on its own
         ("freebsd14", None, None),
     ],
 )

@@ -28,8 +28,9 @@ the read timeout. So the options also drop a connection whose sent data goes
 unacknowledged for ``idle_seconds + 60``, keepalive's whole detection window,
 so a missed probe or a peer that pauses reading for less than that is not cut
 off (Linux ``TCP_USER_TIMEOUT``, macOS
-``TCP_RXT_CONNDROPTIME``, Windows ``TCP_MAXRT``), and the retry loops resend on
-a fresh connection. A live peer's kernel acknowledges within a round trip,
+``TCP_RXT_CONNDROPTIME``), and the retry loops resend on a fresh connection.
+Windows gets none: it already gives up after five retransmissions (about 19 s
+on loopback), and ``TCP_MAXRT`` would only stretch that to the window. A live peer's kernel acknowledges within a round trip,
 however long the model thinks.
 """
 
@@ -48,9 +49,8 @@ logger = logging.getLogger(__name__)
 
 PROBE_INTERVAL_SECONDS = 10
 PROBE_COUNT = 6
-# Python exports only Linux's TCP_USER_TIMEOUT; these are the platform headers' values.
+# Python exports only Linux's TCP_USER_TIMEOUT; this is the macOS header's value.
 DARWIN_TCP_RXT_CONNDROPTIME = 0x80
-WINDOWS_TCP_MAXRT = 5
 
 
 def unacked_timeout_option(seconds: int) -> tuple[int, int, int] | None:
@@ -60,8 +60,6 @@ def unacked_timeout_option(seconds: int) -> tuple[int, int, int] | None:
         return (socket.IPPROTO_TCP, user_timeout, seconds * 1000)  # milliseconds
     if sys.platform == "darwin":
         return (socket.IPPROTO_TCP, DARWIN_TCP_RXT_CONNDROPTIME, seconds)
-    if sys.platform == "win32":
-        return (socket.IPPROTO_TCP, WINDOWS_TCP_MAXRT, seconds)
     return None
 
 
