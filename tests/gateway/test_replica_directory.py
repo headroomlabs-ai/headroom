@@ -18,6 +18,7 @@ ALLOW = "replica-0,10.0.0.0/8,192.168.1.7,fd00::/8"
 @pytest.fixture
 def directory(monkeypatch: pytest.MonkeyPatch) -> ReplicaDirectory:
     monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW", ALLOW)
+    monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW_HTTP", "true")  # host rules alone
     return ReplicaDirectory(None, "replica-secret")
 
 
@@ -44,6 +45,19 @@ def directory(monkeypatch: pytest.MonkeyPatch) -> ReplicaDirectory:
 )
 def test_allows(directory: ReplicaDirectory, url: str, allowed: bool) -> None:
     assert directory.allows(url) is allowed
+
+
+def test_plaintext_owners_need_an_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The forward carries the proxy token and the provider response: over plain
+    http a network observer reads both, whatever the host allowlist says."""
+    monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW", ALLOW)
+    monkeypatch.delenv("HEADROOM_REPLICA_URL_ALLOW_HTTP", raising=False)
+    directory = ReplicaDirectory(None, "replica-secret")
+    assert directory.allows("https://replica-0:8787") is True
+    assert directory.allows("http://replica-0:8787") is False
+    assert asyncio.run(directory.forward("http://replica-0", {}))[0] is None
+    monkeypatch.setenv("HEADROOM_REPLICA_URL_ALLOW_HTTP", "true")
+    assert ReplicaDirectory(None, "replica-secret").allows("http://replica-0:8787") is True
 
 
 def test_a_cidr_only_list_allows_no_hostname(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,8 +17,10 @@ the owner's URL to the turn, ``<prefix>:replica:turn:{turn_id}``, for the
 turn's whole life; the advertisement is the fallback.
 
 Forwarding is opt-in: the forwarded call carries the provider response and the
-proxy token, so a URL read from Redis is used only when it is http(s) and its
-host is in ``HEADROOM_REPLICA_URL_ALLOW`` (hostnames and/or CIDRs). An owner
+proxy token, so a URL read from Redis is used only when it is https and its
+host is in ``HEADROOM_REPLICA_URL_ALLOW`` (hostnames and/or CIDRs). Plain http
+needs ``HEADROOM_REPLICA_URL_ALLOW_HTTP=true`` too: a host allowlist does not
+keep a network observer from reading both. An owner
 that refuses (401/403), fails (5xx) or cannot be reached counts as unreachable.
 """
 
@@ -41,6 +43,7 @@ logger = logging.getLogger(__name__)
 REPLICA_ID_ENV = "HEADROOM_REPLICA_ID"
 REPLICA_URL_ENV = "HEADROOM_REPLICA_URL"
 REPLICA_URL_ALLOW_ENV = "HEADROOM_REPLICA_URL_ALLOW"
+REPLICA_URL_ALLOW_HTTP_ENV = "HEADROOM_REPLICA_URL_ALLOW_HTTP"
 PROXY_TOKEN_HEADER = "x-headroom-proxy-token"
 REPLICA_HEADER = "x-headroom-replica"
 #: Set on a forwarded response half, so it is never forwarded again.
@@ -92,7 +95,23 @@ class ReplicaDirectory:
         self._allow_hosts, self._allow_nets = _parse_allow(
             os.environ.get(REPLICA_URL_ALLOW_ENV, "")
         )
+        from headroom.proxy.bind_policy import _env_flag
+
+        self._schemes = (
+            ("http", "https") if _env_flag(os.environ, REPLICA_URL_ALLOW_HTTP_ENV) else ("https",)
+        )
         self._proxy_token = proxy_token
+        if (
+            self.url is not None
+            and urlsplit(self.url).scheme == "http"
+            and "http" not in (self._schemes)
+        ):
+            logger.warning(
+                "%s is plain http: other replicas forward to it only with %s=true, "
+                "because the forward carries the proxy token and provider response",
+                REPLICA_URL_ENV,
+                REPLICA_URL_ALLOW_HTTP_ENV,
+            )
         if self.url is not None and not (self._allow_hosts or self._allow_nets):
             logger.warning(
                 "%s is set but %s is not: this replica advertises its URL, but no "
@@ -142,11 +161,12 @@ class ReplicaDirectory:
         return raw.decode() if isinstance(raw, bytes) else raw
 
     def allows(self, url: str) -> bool:
-        """``url`` is http(s) without userinfo, and its host is on the
-        allowlist (a trailing dot is the same DNS name)."""
+        """``url`` is https (or http with ``HEADROOM_REPLICA_URL_ALLOW_HTTP``)
+        without userinfo, and its host is on the allowlist (a trailing dot is
+        the same DNS name)."""
         parts = urlsplit(url)
         host = (parts.hostname or "").lower().rstrip(".")
-        if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc:
+        if parts.scheme not in self._schemes or not host or "@" in parts.netloc:
             return False
         if host in self._allow_hosts:
             return True
@@ -166,7 +186,10 @@ class ReplicaDirectory:
 
         host = urlsplit(url).hostname
         if not self.allows(url):
-            return None, f"owner host {host} is not in {REPLICA_URL_ALLOW_ENV}"
+            return None, (
+                f"owner host {host} is not in {REPLICA_URL_ALLOW_ENV}, or its URL is "
+                f"plain http without {REPLICA_URL_ALLOW_HTTP_ENV}"
+            )
         headers = {FORWARDED_HEADER: self.replica_id}
         if self._proxy_token:
             headers[PROXY_TOKEN_HEADER] = self._proxy_token

@@ -45,7 +45,7 @@ def share_one_redis(monkeypatch: pytest.MonkeyPatch, *, ccr_backend: str | None 
 
 
 def address_replicas(replicas: list[Any], *, owner_token: str | None = None) -> None:
-    """Replica ``i`` advertises ``http://replica-{i}``; every replica forwards
+    """Replica ``i`` advertises ``https://replica-{i}``; every replica forwards
     through a transport that hands the request to that replica's client.
 
     In-process clients are loopback, which the proxy token gate exempts, so
@@ -63,7 +63,7 @@ def address_replicas(replicas: list[Any], *, owner_token: str | None = None) -> 
 
     for index, replica in enumerate(replicas):
         directory = replica.app.state.proxy.gateway_replica
-        directory.url = f"http://replica-{index}"
+        directory.url = f"https://replica-{index}"
         directory.transport = httpx.MockTransport(route)
         directory.advertise()
 
