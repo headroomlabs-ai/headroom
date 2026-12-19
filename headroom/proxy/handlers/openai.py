@@ -3445,7 +3445,10 @@ class OpenAIHandlerMixin:
         from headroom.proxy.helpers import inject_tool_search_deferral_openai
 
         _deferred_tools = inject_tool_search_deferral_openai(
-            working.get("tools"), model, client=client
+            working.get("tools"),
+            model,
+            client=client,
+            tool_choice=working.get("tool_choice"),
         )
         if _deferred_tools is not working.get("tools"):
             if working is payload:

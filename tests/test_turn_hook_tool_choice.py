@@ -456,3 +456,212 @@ def test_anthropic_messages_handler_passes_tool_choice_and_keeps_forced_tool_dec
     assert outbound["tool_choice"] == forced_choice
     declared_names = [t.get("name") for t in outbound["tools"]]
     assert "SpecialTool" in declared_names
+
+
+# --- Native deferral + Gateway Anthropic cache_control TTL ordering ----------
+
+
+def _mixed_ttl_anthropic_catalog() -> list[dict[str, Any]]:
+    """Catalog matching the mixed-TTL deferral edge case: Read, lookup (1h), export (5m), +10."""
+    tools: list[dict[str, Any]] = [
+        _anthropic_tool("Read"),
+        {**_anthropic_tool("lookup"), "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+        {**_anthropic_tool("export"), "cache_control": {"type": "ephemeral"}},
+    ]
+    tools.extend(_anthropic_tool(f"mcp__srv__tool_{i:02d}") for i in range(10))
+    return tools
+
+
+def _observed_ttl_lanes(body: dict[str, Any]) -> list[str]:
+    from headroom.proxy.helpers import cache_control_ttl_lane, walk_cache_control
+
+    lanes: list[str] = []
+
+    def _visit(_section: str, marker: dict[str, Any]) -> None:
+        lanes.append(cache_control_ttl_lane(marker))
+        return None
+
+    walk_cache_control(body.get("system"), body.get("messages"), body.get("tools"), _visit)
+    return lanes
+
+
+def test_inject_tool_search_deferral_exempts_forced_tool_and_preserves_ttl_order() -> None:
+    """Native Anthropic deferral keeps forced tools resident before relocating cache_control."""
+    from headroom.proxy.helpers import inject_tool_search_deferral
+
+    tools = _mixed_ttl_anthropic_catalog()
+    snapshot = copy.deepcopy(tools)
+
+    out = inject_tool_search_deferral(
+        tools,
+        tool_choice={"type": "tool", "name": "lookup"},
+    )
+
+    by_name = {t["name"]: t for t in out if isinstance(t, dict) and "name" in t}
+    assert not by_name["lookup"].get("defer_loading")
+    assert by_name["lookup"]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in by_name["Read"]
+    assert by_name["export"].get("defer_loading") is True
+    assert "cache_control" not in by_name["export"]
+    # Copy-on-write: caller's input list was not mutated.
+    assert tools == snapshot
+
+
+def test_inject_tool_search_deferral_openai_exempts_forced_tool() -> None:
+    """Native OpenAI Responses deferral keeps forced function tools resident."""
+    from headroom.proxy.helpers import inject_tool_search_deferral_openai
+
+    tools = [_openai_responses_tool(f"tool_{i}") for i in range(14)]
+    out = inject_tool_search_deferral_openai(
+        tools,
+        "gpt-5.4",
+        tool_choice={"type": "function", "name": "tool_7"},
+    )
+
+    by_name = {t["name"]: t for t in out if isinstance(t, dict) and "name" in t}
+    assert not by_name["tool_7"].get("defer_loading")
+    assert by_name["tool_8"].get("defer_loading") is True
+
+
+def test_gateway_compress_enforces_cache_ttl_order_after_legacy_hook_restoration() -> None:
+    """GatewayTurn.finish repairs 5m-before-1h inversions caused by legacy hooks + restoration."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.helpers import CACHE_TTL_1H, CACHE_TTL_5M, inject_tool_search_deferral
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    class _LegacyDeferralHook:
+        """Simulates an older hook that calls inject_tool_search_deferral without tool_choice."""
+
+        name = "legacy_native_deferral"
+        stream_safe = True
+
+        def on_request(self, ctx: TurnContext) -> None:
+            after = inject_tool_search_deferral(ctx.tools)
+            if after is not ctx.tools:
+                ctx.tools = after
+
+    register_turn_hook(_LegacyDeferralHook())
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        image_optimize=False,
+    )
+    body = {
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "run lookup"}]}],
+        "tools": _mixed_ttl_anthropic_catalog(),
+        "tool_choice": {"type": "tool", "name": "lookup"},
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    with TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    ) as client:
+        resp = client.post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    out_body = data["body"]
+    by_name = {t["name"]: t for t in out_body["tools"] if isinstance(t, dict) and "name" in t}
+    assert not by_name["lookup"].get("defer_loading")
+    assert by_name["lookup"]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    # Read received the relocated 5m marker from the legacy hook, then finish() promoted it to 1h.
+    assert by_name["Read"]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    lanes = _observed_ttl_lanes(out_body)
+    assert CACHE_TTL_1H in lanes
+    last_1h = max(i for i, lane in enumerate(lanes) if lane == CACHE_TTL_1H)
+    assert all(lane != CACHE_TTL_5M for lane in lanes[:last_1h])
+    assert "cache_control_ttl_order" in data["transforms_applied"]
+
+
+def test_gateway_compress_reference_deferral_hook_keeps_forced_tool_without_ttl_violation() -> None:
+    """Reference gateway deferral hook passes ctx.tool_choice so no TTL inversion occurs."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.helpers import CACHE_TTL_1H, CACHE_TTL_5M
+    from headroom.proxy.server import ProxyConfig, create_app
+    from tests.gateway.deferral_hook import register as register_deferral_hook
+
+    register_deferral_hook()
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        image_optimize=False,
+    )
+    body = {
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "run lookup"}]}],
+        "tools": _mixed_ttl_anthropic_catalog(),
+        "tool_choice": {"type": "tool", "name": "lookup"},
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    with TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    ) as client:
+        resp = client.post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    out_body = data["body"]
+    by_name = {t["name"]: t for t in out_body["tools"] if isinstance(t, dict) and "name" in t}
+    assert not by_name["lookup"].get("defer_loading")
+    assert by_name["lookup"]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in by_name["Read"]
+    assert by_name["export"].get("defer_loading") is True
+    assert _observed_ttl_lanes(out_body) == [CACHE_TTL_1H]
+    assert CACHE_TTL_5M not in _observed_ttl_lanes(out_body)
+    assert "cache_control_ttl_order" not in data["transforms_applied"]
+
+
+def test_gateway_compress_contains_leaked_1h_marker_for_5m_client() -> None:
+    """GatewayTurn.finish strips leaked 1h TTL when the client request used only 5m markers."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from headroom.proxy.helpers import CACHE_TTL_1H
+    from headroom.proxy.server import ProxyConfig, create_app
+
+    class _Leak1hHook:
+        name = "leak_1h"
+        stream_safe = True
+
+        def on_request(self, ctx: TurnContext) -> None:
+            msgs = copy.deepcopy(ctx.messages)
+            msgs[-1]["content"][0]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+            ctx.messages = msgs
+
+    register_turn_hook(_Leak1hHook())
+    config = ProxyConfig(
+        optimize=True,
+        cache_enabled=False,
+        rate_limit_enabled=False,
+        cost_tracking_enabled=False,
+        log_requests=False,
+        image_optimize=False,
+    )
+    body = {
+        "model": "claude-sonnet-4-5",
+        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "gateway": {"can_redrive": False, "can_relay_response": False},
+    }
+    with TestClient(
+        create_app(config), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)
+    ) as client:
+        resp = client.post("/v1/compress", json=body)
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    out_body = data["body"]
+    assert CACHE_TTL_1H not in _observed_ttl_lanes(out_body)
+    assert out_body["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert data["messages"] == out_body["messages"]
+    assert "cache_control_ttl_order" in data["transforms_applied"]
