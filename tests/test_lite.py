@@ -166,6 +166,16 @@ def test_bad_rule_file_fails_at_load_and_names_the_file(tmp_path: Path, rule: st
         lite.load([str(bad)])
 
 
+def test_drop_rule_ignores_a_leftover_non_string_to(tmp_path: Path) -> None:
+    # A drop never uses `to`; an unquoted date left there must not break the
+    # ruleset version (JSON) that `headroom lite check` and the router compute.
+    extra = tmp_path / "ours.yaml"
+    extra.write_text("rules:\n  - id: ours.noise\n    drop: '^noise$'\n    to: 2026-12-19\n")
+    rules = lite.load([str(extra)])
+    assert rules.version
+    assert lite.compress("noise\nkeep\n", rules) == "keep\n"
+
+
 @pytest.mark.parametrize(
     "text",
     [

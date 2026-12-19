@@ -177,7 +177,7 @@ def _parse_rule(raw: Any, domain: str, source: str) -> Rule:
         domain=domain,
         kind=kind,
         pattern=pattern,
-        to=raw.get("to", ""),
+        to=raw["to"] if kind == "rewrite" else "",  # a drop never reads `to`
         with_indented=_flag(raw, "with_indented", rule_id, source),
         allow_error=_flag(raw, "allow_error", rule_id, source),
         keep_first=_flag(raw, "keep_first", rule_id, source),
