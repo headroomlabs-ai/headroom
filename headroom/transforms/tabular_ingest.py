@@ -141,11 +141,16 @@ def _parse_psql_table(content: str) -> tuple[list[str], list[list[str]]] | None:
     raw_rows = [ln.split("|") for ln in body]
     if any(len(r) != len(headers) for r in raw_rows):
         return None
-    # psql pads every cell with a space before ``|``; a value that wraps onto
-    # the next line puts ``+`` (or ``.`` in wrapped mode) there instead, and
-    # the next line holds the rest under empty cells. Joining those lines back
-    # is not supported, so leave the table verbatim.
-    if any(not all(cell.endswith(" ") for cell in raw[:-1]) for raw in raw_rows):
+    # psql pads every cell with a space on both sides of ``|``; a value that
+    # wraps onto the next line puts ``+`` (or ``.`` in wrapped mode) before
+    # the ``|`` instead, and wrapped mode starts the continuation with ``.``
+    # after it. Joining those lines back is not supported, so leave the
+    # table verbatim.
+    if any(
+        not all(cell.endswith(" ") for cell in raw[:-1])
+        or any(cell and not cell.startswith(" ") for cell in raw[1:])
+        for raw in raw_rows
+    ):
         return None
     if declared is not None and declared != len(raw_rows):
         return None

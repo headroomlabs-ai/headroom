@@ -1457,3 +1457,14 @@ def test_psql_right_aligned_column_of_unknown_format_passes_through():
     )
     res = TabularCompressor().compress(text)
     assert res.compressed == text
+
+
+def test_psql_wrapped_last_column_without_footer_passes_through():
+    # Wrapped mode starts a continuation with ``.`` in place of the pad space
+    # after ``|``; with no footer there is no row count to catch the extra line.
+    rows = []
+    for i in range(1, 21):
+        rows.append(f"{i:3} | member | the first part.")
+        rows.append("    |        |. continued")
+    text = "\n".join([" id |  role  | note", "----+--------+------", *rows])
+    assert TabularCompressor().compress(text).compressed == text
