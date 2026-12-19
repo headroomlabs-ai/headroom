@@ -1406,7 +1406,14 @@ class CostTracker:
             uncached_tokens=uncached_tokens,
             output_tokens=output_tokens,
             ref=budget_ref,
-            measured=bool(uncached_tokens or cache_read_tokens or cache_write_tokens),
+            # A provider-reported zero prompt is a measurement too: only the
+            # output was billed, so there is no prompt left to estimate.
+            measured=bool(
+                uncached_tokens
+                or cache_read_tokens
+                or cache_write_tokens
+                or (provider_reported and tokens_sent == 0)
+            ),
         )
         if entry is not None:
             if entry.basis == COST_BASIS_ESTIMATED:
