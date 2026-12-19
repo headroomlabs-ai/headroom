@@ -193,7 +193,7 @@ class _Proxy:
         )
 
 
-def test_flag_off_keeps_the_plain_stream_and_withholds_the_tool():
+def test_flag_off_keeps_the_plain_stream():
     hash_key = _stored_hash()
     with _Proxy([], ccr_buffered_chat_streaming=False) as proxy:
         resp = proxy.post(_request(hash_key))

@@ -26,6 +26,7 @@ from headroom.log_safety import safe_id
 from headroom.proxy.auth_mode import classify_client
 from headroom.proxy.compression_decision import CompressionDecision
 from headroom.proxy.handlers._failure_logging import log_request_failure
+from headroom.proxy.handlers.streaming import _gemini_requested_candidates
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
     extract_tags,
@@ -35,6 +36,7 @@ from headroom.proxy.helpers import (
 from headroom.proxy.identity import resolve_memory_identity
 from headroom.proxy.outcome import RequestOutcome
 from headroom.proxy.rate_limit_identity import rate_limit_identity
+from headroom.proxy.retrieval_stream import restore_unredeemable_markers
 from headroom.proxy.token_counting import gemini_output_tokens
 from headroom.proxy.upstream_watchdog import gateway_timeout_status
 
@@ -962,7 +964,29 @@ class GeminiHandlerMixin:
         ccr_inject_system_instructions = getattr(
             self.config, "ccr_inject_system_instructions", False
         )
-        if ccr_inject_tool and tokens_saved > 0 and not is_streaming:
+        # A streaming call to headroom_retrieve is withheld from the client and
+        # answered in a continuation round, which extends a single answer: a
+        # request for several candidates, or with no retrieval rounds allowed,
+        # goes out without markers instead.
+        ccr_handler = getattr(self, "ccr_response_handler", None)
+        ccr_handler_config = getattr(ccr_handler, "config", None)
+        can_answer_retrieval = bool(
+            ccr_inject_tool
+            and ccr_handler is not None
+            and getattr(ccr_handler_config, "enabled", True)
+            and (
+                not is_streaming
+                or (
+                    _gemini_requested_candidates(body) == 1
+                    and getattr(ccr_handler_config, "max_retrieval_rounds", 0) > 0
+                )
+            )
+        )
+        retrieval_tool_injected = False
+        # Keyed on the markers in the outgoing body, not on this turn's savings:
+        # a replayed prefix still carries markers the model may retrieve, and
+        # the tool must then be declared on every such turn.
+        if can_answer_retrieval:
             from headroom.ccr import CCRToolInjector
 
             seen_names = set()
@@ -989,6 +1013,7 @@ class GeminiHandlerMixin:
                 history=HistoryIndex(messages),
             )
             if was_injected:
+                retrieval_tool_injected = True
                 native_function_declarations = injected_funcs
                 body["tools"] = rebuild_tools(injected_funcs)
             elif native_function_declarations is not None:
@@ -1007,6 +1032,18 @@ class GeminiHandlerMixin:
                 body["systemInstruction"] = optimized_system
             elif "systemInstruction" in body:
                 del body["systemInstruction"]
+        if (
+            is_streaming
+            and ccr_inject_tool
+            and not can_answer_retrieval
+            and isinstance(body.get("contents"), list)
+        ):
+            body["contents"] = restore_unredeemable_markers(
+                body["contents"],
+                contents,
+                endpoint=":streamGenerateContent",
+                request_id=request_id,
+            )
 
         # Build URL - model is extracted from path. Vertex publisher
         # routes use the request's full path under the Vertex base URL;
@@ -1054,6 +1091,7 @@ class GeminiHandlerMixin:
                     original_messages=messages,
                     conversation_key=conversation_key,
                     conversation_tokens_saved=conversation_tokens_saved,
+                    serve_ccr_retrieval=retrieval_tool_injected,
                 )
             else:
                 response = await self._retry_request("POST", url, headers, body)
