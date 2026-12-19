@@ -713,8 +713,8 @@ fn is_progress_update_of(segment: &str, next: &str) -> bool {
 
 /// True when `segment` reads as a progress frame, on affirmative evidence
 /// only: it is a bar (`[=====>`) or a curl meter row, or it ends in a whole
-/// counter (`100%`, `3/10`) and is either nothing but counters or carries a
-/// progress verb (`Downloading libc: 100%`). A message that only ends in a
+/// counter (`100%`, `3/10`) and is either nothing but counters or leads with
+/// a progress verb (`Downloading libc: 100%`). A message that only ends in a
 /// number keeps its diagnostic rank (`No space left on device (used: 100%)`,
 /// `No space left on device: ../..`).
 fn is_progress_frame(segment: &str) -> bool {
@@ -736,8 +736,19 @@ fn is_progress_frame(segment: &str) -> bool {
         })
         .filter(|w| !w.is_empty())
         .collect();
-    let names_progress =
-        words.is_empty() || words.iter().any(|w| PROGRESS_VERBS.contains(&w.as_str()));
+    // The verb must lead the segment, optionally after one `label:` prefix
+    // (git's `remote: Counting objects`): a verb later in the text describes
+    // what failed (`No space left while updating cache (used: 100%)`).
+    let first_is_label = segment
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.ends_with(':'));
+    let lead = if first_is_label { 2 } else { 1 };
+    let names_progress = words.is_empty()
+        || words
+            .iter()
+            .take(lead)
+            .any(|w| PROGRESS_VERBS.contains(&w.as_str()));
     (is_counter && names_progress) || is_bar || is_curl_meter_row(segment)
 }
 
@@ -4461,6 +4472,13 @@ mod tests {
     #[test]
     fn parent_directory_path_in_cause_is_not_a_progress_counter() {
         let cause = "No space left on device: ../..";
+        let out = compress_downloads_then_cache_cause(cause);
+        assert!(out.contains(cause), "{out}");
+    }
+
+    #[test]
+    fn progress_verb_inside_a_diagnostic_is_not_a_progress_frame() {
+        let cause = "No space left while updating cache (used: 100%)";
         let out = compress_downloads_then_cache_cause(cause);
         assert!(out.contains(cause), "{out}");
     }
