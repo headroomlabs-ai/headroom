@@ -12,9 +12,11 @@ This is the gold standard for proving compression doesn't break anything.
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from headroom.evals.anthropic_compat import (
@@ -33,6 +35,21 @@ from headroom.evals.metrics import compute_semantic_similarity
 from headroom.offline import guard_egress
 from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
 from headroom.transforms.smart_crusher import SmartCrusherConfig
+
+_BFCL_NUMBER = re.compile(
+    r"(?<![\w.])[+-]?(?:0x[\da-f_]+|0o[0-7_]+|0b[01_]+|"
+    r"(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:e[+-]?\d[\d_]*)?)"
+)
+
+
+def _bfcl_number_key(token: str) -> Decimal | str:
+    """Compare numeric spellings exactly, keeping unrepresentable values as text."""
+    try:
+        if token.lstrip("+-").startswith(("0x", "0o", "0b")):
+            return Decimal(int(token, 0))
+        return Decimal(token)
+    except (InvalidOperation, ValueError):
+        return token
 
 
 @dataclass
@@ -242,6 +259,13 @@ Answer:"""
             return False
 
         resp_lower = response.lower()
+        numbers = {_bfcl_number_key(token) for token in _BFCL_NUMBER.findall(resp_lower)}
+
+        def matches(value: Any) -> bool:
+            text = str(value).lower()
+            if _BFCL_NUMBER.fullmatch(text):
+                return _bfcl_number_key(text) in numbers
+            return text in resp_lower
 
         for gt_call in gt_list:
             if not isinstance(gt_call, dict):
@@ -260,27 +284,8 @@ Answer:"""
                     if not real_values:
                         continue
                     values_total += 1
-                    for val in real_values:
-                        val_str = str(val).lower()
-                        # Handle scientific notation variants (1e-09 vs 1e-9)
-                        if val_str in resp_lower:
-                            values_found += 1
-                            break
-                        # Try numeric matching for floats/ints
-                        try:
-                            num = float(val)
-                            # Check common string representations
-                            for fmt in [
-                                str(num),
-                                f"{num:.0f}",
-                                f"{num:g}",
-                                str(int(num)) if num == int(num) else "",
-                            ]:
-                                if fmt and fmt.lower() in resp_lower:
-                                    values_found += 1
-                                    break
-                        except (ValueError, TypeError, OverflowError):
-                            pass
+                    if any(matches(value) for value in real_values):
+                        values_found += 1
 
                 # Pass if majority of argument values appear in response
                 # This proves the LLM had the right information after compression
