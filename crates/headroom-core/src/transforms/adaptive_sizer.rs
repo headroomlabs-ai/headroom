@@ -158,15 +158,6 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// Cumulative unique-bigram coverage curve.
-///
-/// Direct port of `compute_unique_bigram_curve` (Python
-/// `adaptive_sizer.py:157-182`). Each item contributes its word-level
-/// bigrams; single-word items contribute `(word, "")`. A spaceless CJK item
-/// (no whitespace to split on) uses character bigrams instead, so CJK lists
-/// produce a real coverage curve rather than one pseudo-bigram per item. The
-/// curve at index `k` is the running count of unique bigrams after seeing
-/// `items[0..=k]`.
 #[inline]
 fn record_bigram(seen: &mut HashMap<String, HashSet<String>>, total: &mut usize, a: &str, b: &str) {
     if let Some(seconds) = seen.get_mut(a) {
@@ -182,6 +173,15 @@ fn record_bigram(seen: &mut HashMap<String, HashSet<String>>, total: &mut usize,
     }
 }
 
+/// Cumulative unique-bigram coverage curve.
+///
+/// Direct port of `compute_unique_bigram_curve` (Python
+/// `adaptive_sizer.py:157-182`). Each item contributes its word-level
+/// bigrams; single-word items contribute `(word, "")`. A spaceless CJK item
+/// (no whitespace to split on) uses character bigrams instead, so CJK lists
+/// produce a real coverage curve rather than one pseudo-bigram per item. The
+/// curve at index `k` is the running count of unique bigrams after seeing
+/// `items[0..=k]`.
 pub fn compute_unique_bigram_curve(items: &[&str]) -> Vec<usize> {
     // Nested map avoids allocating Strings for bigrams already in the set.
     let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
@@ -252,18 +252,6 @@ pub fn compute_unique_bigram_curve(items: &[&str]) -> Vec<usize> {
     curve
 }
 
-/// 64-bit SimHash fingerprint of a text string.
-///
-/// Direct port of `_simhash` (Python `adaptive_sizer.py:185-214`).
-/// Algorithm:
-/// 1. Iterate character 4-grams (sliding window). For input shorter
-///    than 4 chars, the loop runs once with the entire string as the
-///    only "gram". Empty input still iterates once with `""`.
-/// 2. Hash each gram with MD5; take the first 64 bits as a big-endian
-///    `u64`. (Python: `int(hexdigest()[:16], 16)`.)
-/// 3. For each bit position 0..64, increment a vote counter when the
-///    bit is set, decrement when clear.
-/// 4. Final fingerprint: bit `j` is set iff `votes[j] > 0` (strict).
 #[inline]
 fn accumulate_simhash_gram(gram: &[u8], ones: &mut [u32; 64]) {
     let digest = Md5::digest(gram);
@@ -277,6 +265,18 @@ fn accumulate_simhash_gram(gram: &[u8], ones: &mut [u32; 64]) {
     }
 }
 
+/// 64-bit SimHash fingerprint of a text string.
+///
+/// Direct port of `_simhash` (Python `adaptive_sizer.py:185-214`).
+/// Algorithm:
+/// 1. Iterate character 4-grams (sliding window). For input shorter
+///    than 4 chars, the loop runs once with the entire string as the
+///    only "gram". Empty input still iterates once with `""`.
+/// 2. Hash each gram with MD5; take the first 64 bits as a big-endian
+///    `u64`. (Python: `int(hexdigest()[:16], 16)`.)
+/// 3. For each bit position 0..64, increment a vote counter when the
+///    bit is set, decrement when clear.
+/// 4. Final fingerprint: bit `j` is set iff `votes[j] > 0` (strict).
 pub fn simhash(text: &str) -> u64 {
     let mut ones: [u32; 64] = [0; 64];
     let iter_count: usize;
